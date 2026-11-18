@@ -1,0 +1,10 @@
+build/
+build-*/
+compile_commands.json
+.cache/
+.clangd/
+.gdb_history
+*.o
+*.a
+*.so
+*.png

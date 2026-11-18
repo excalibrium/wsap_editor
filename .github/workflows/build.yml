@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FRAMEWORK_REPOSITORY: ${{ vars.WSAP_FRAMEWORK_REPOSITORY || 'berkeguzel/wsap_term' }}
+
+jobs:
+  linux:
+    name: Linux build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the editor
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the framework
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FRAMEWORK_REPOSITORY }}
+          path: framework
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            meson ninja-build pkg-config python3 \
+            libwayland-dev libxkbcommon-dev libx11-dev libxi-dev \
+            libxext-dev libxrandr-dev libdbus-1-dev libegl-dev \
+            libvulkan-dev libfreetype-dev libharfbuzz-dev \
+            libfontconfig-dev libyyjson-dev
+
+      - name: Build the framework SDK
+        run: |
+          meson setup framework/build \
+            -Dframework=true -Dtests=false -Dbenchmarks=false
+          meson install -C framework/build --destdir "$PWD/framework-prefix"
+
+      - name: Build the editor
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/framework-prefix/usr/local/lib/pkgconfig
+          PKG_CONFIG_SYSROOT_DIR: ${{ github.workspace }}/framework-prefix
+        run: |
+          meson setup build
+          ninja -C build
+          meson test -C build --print-errorlogs

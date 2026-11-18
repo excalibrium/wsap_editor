@@ -1,0 +1,44 @@
+#ifndef WSAP_EDITOR_APP_H
+#define WSAP_EDITOR_APP_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "editor_view/editor_view.h"
+#include "paint/scene.h"
+#include "ui/css.h"
+#include "ui/surface.h"
+#include "yasl/yasl.h"
+
+struct app {
+    struct yasl_loop *loop;
+    yasl_surface *surface;
+    struct ui_surface ui;
+    struct ui_editor_view view;
+    struct ui_scene scene;
+    struct font_instance *font;
+    struct css_scale_context scale;
+    uint32_t *frame;
+    int frame_width;
+    int frame_height;
+    const char *path;
+    const char *debug_path;
+    int debug_fd;
+    int debug_watch;
+    int width;
+    int height;
+    uint32_t line;
+    uint32_t column;
+    bool has_location;
+};
+
+struct app *app_create(int argc, char **argv);
+int app_run(struct app *a);
+void app_destroy(struct app *a);
+void app_draw(struct app *a);
+void app_scroll(struct app *a, int lines);
+
+bool app_debug_start(struct app *a);
+void app_debug_stop(struct app *a);
+
+#endif
