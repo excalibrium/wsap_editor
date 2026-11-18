@@ -14,7 +14,8 @@ struct editor_document;
 struct editor_document *editor_document_create(void);
 void editor_document_destroy(struct editor_document *document);
 
-/* Loads the file at `path`. A missing file gives an empty document. */
+/* Loads the file at `path`. A missing file gives an empty document. A NULL
+ * path gives a new empty document with no file. */
 bool editor_document_open(struct editor_document *document, const char *path);
 /* Loads the file again and discards the changes. */
 bool editor_document_reload(struct editor_document *document);

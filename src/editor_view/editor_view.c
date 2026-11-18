@@ -619,18 +619,23 @@ bool ui_editor_view_replace(struct ui_editor_view *view, uint64_t offset,
         remove = length - offset;
     uint32_t first = line_of(state, offset);
     uint32_t last = line_of(state, offset + remove);
+    uint32_t count_before = line_count_of(state);
     if (!editor_document_replace(state->document, offset, remove, insert,
                                  insert_length))
         return false;
     uint32_t new_last = line_of(state, offset + insert_length);
     if (new_last > last)
         last = new_last;
-    changed(view, first, last);
-    /* The line count can change, so the rows of every later line move. */
     uint32_t count = line_count_of(state);
-    if (state->row_capacity > count && ensure_rows(state, count))
-        memset(state->rows + count, 0,
-               (size_t)(state->row_capacity - count) * sizeof(*state->rows));
+    /* When the line count changes, every later line moves to a new row. */
+    if (count != count_before && count > 0 && last + 1 < count)
+        last = count - 1;
+    changed(view, first, last);
+    /* The rows past the new last line hold no document line. Drop them. */
+    for (uint32_t line = count; line < state->row_capacity; line++) {
+        free(state->rows[line].spans);
+        state->rows[line] = (struct ui_editor_row){0};
+    }
     uint64_t caret = offset + insert_length;
     set_caret_offsets(view, caret, caret);
     reveal_caret(view);

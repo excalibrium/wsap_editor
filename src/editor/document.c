@@ -120,8 +120,20 @@ void editor_document_destroy(struct editor_document *document)
 
 bool editor_document_open(struct editor_document *document, const char *path)
 {
-    if (!document || !path)
+    if (!document)
         return false;
+    if (!path) {
+        /* A NULL path gives a new document with no file behind it. */
+        if (!editor_text_set(document->text, "", 0))
+            return false;
+        document->encoding = (struct editor_encoding_info){0};
+        set_path(document, NULL);
+        document->base = (struct editor_file_state){0};
+        document->base_hash = editor_file_hash("", 0);
+        editor_undo_clear(document->undo);
+        journal_close(document, false);
+        return true;
+    }
     size_t length = 0;
     char *bytes = editor_file_read(path, &length);
     if (!bytes && errno != ENOENT)

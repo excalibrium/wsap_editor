@@ -78,7 +78,8 @@ void ui_editor_view_clear(struct ui_editor_view *view);
 /* Returns the widget of `view`. A NULL view gives NULL. */
 struct ui_widget *ui_editor_view_widget(struct ui_editor_view *view);
 
-/* Opens the file at `path`. A missing file gives an empty document. */
+/* Opens the file at `path`. A missing file gives an empty document. A NULL
+ * path opens a new empty document with no file. */
 bool ui_editor_view_open(struct ui_editor_view *view, const char *path);
 /* Replaces the text. The caret moves to the start. */
 bool ui_editor_view_set_text(struct ui_editor_view *view, const char *bytes,
