@@ -3,8 +3,8 @@
 A small code editor. It builds on the WSAP UI framework and the YASL window
 system. It is not a terminal.
 
-The editor document model and the editor viewport widget come from the WSAP
-framework tree. The app shell is local to this repository.
+The editor document model and the editor viewport widget live in this
+repository. The window, render, and widget layer come from the WSAP framework.
 
 ## Build
 
