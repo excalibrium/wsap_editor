@@ -12,8 +12,8 @@ The build needs the WSAP framework SDK. Install the SDK to a staging prefix
 first. The framework repository is a separate checkout.
 
 ```sh
-cd wsap_term
-meson setup build -Dframework=true -Dtests=false -Dbenchmarks=false
+cd wsap_framework
+meson setup build -Dtests=false -Dbenchmarks=false
 meson install -C build --destdir /tmp/wsap-sdk
 ```
 
@@ -61,15 +61,20 @@ Options:
 
 Keys:
 
-- `Page Up` and `Page Down` scroll one page.
-- `Up` and `Down` scroll one line.
-- `Home` and `End` go to the first and last line.
+- Text keys insert text.
+- The arrow keys move the caret. `Shift` with an arrow selects.
+- `Page Up` and `Page Down` move one page.
+- `Home` and `End` go to the start and the end of the line.
+- `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`, and `Ctrl+Y` run the edit
+  commands.
 - `Ctrl+Q` quits.
 
-The mouse wheel scrolls the view.
+The mouse wheel scrolls the view. A drag selects text. A click on the gutter
+toggles a breakpoint or a fold.
 
-The app opens the first file path. It ignores more paths for now. It has no tab
-bar, no LSP, no Git view, and no tree view.
+The app opens the first file path. With no path it starts a new empty
+document. It ignores more paths for now. It has no tab bar, no LSP, no Git
+view, and no tree view.
 
 ## Debug
 
@@ -79,38 +84,42 @@ Start the app with a debug socket:
 wsap_editor --debug-socket /tmp/wsap-editor.sock FILE
 ```
 
-Then use the WSAP debug client:
+Then use the WSAP debug client from the framework checkout:
 
 ```sh
-cd wsap_term
-scripts/wsap-debug -s /tmp/wsap-editor.sock tree
-scripts/wsap-debug -s /tmp/wsap-editor.sock screenshot /tmp/wsap-editor.png
-scripts/wsap-debug -s /tmp/wsap-editor.sock scroll 40
+wsap_framework/scripts/wsap-debug -s /tmp/wsap-editor.sock tree
+wsap_framework/scripts/wsap-debug -s /tmp/wsap-editor.sock lint
+wsap_framework/scripts/wsap-debug -s /tmp/wsap-editor.sock screenshot /tmp/wsap-editor.png
+wsap_framework/scripts/wsap-debug -s /tmp/wsap-editor.sock key a
+wsap_framework/scripts/wsap-debug -s /tmp/wsap-editor.sock scroll 40
 ```
 
-The `tree` command writes the widget tree as JSON. The `screenshot` command
-writes the last frame as a PNG file. The `scroll` command is local to this app.
-It moves the first visible line and returns the new line number.
+The server answers these commands: `help`, `windows`, `state`, `tree`,
+`widget`, `hit`, `scene`, `lint`, `overlay`, `frame`, `screenshot`, `key`,
+`type`, `text`, `move`, `down`, `up`, `click`, `scroll`, `leave`, and `quit`.
+One connection accepts more than one command. The `tree` command writes the
+widget tree as JSON. The `screenshot` command writes the last frame as a PNG
+file. `scroll X Y LINES` sends a wheel event. `scroll LINES` moves the first
+visible line and returns the new line number.
 
 ## Framework boundary
 
-The installed SDK has the UI toolkit, paint, font, render, editor document
-model, and editor view packages. The window UI binding stays private. In
-particular, `src/ui/yasl/client.h` and the symbol `window_ui_mount` are not in
-the installed header set. This app therefore hosts the editor widget with the
-public `ui_surface` API and the public YASL surface API. It does not copy or
-patch framework sources.
+The installed SDK has the UI toolkit, paint, font, and render packages. It
+also installs the window UI binding header `ui/yasl/client.h`, which declares
+`window_ui_mount`. This app does not use the binding. It hosts the editor
+widget with the public `ui_surface` API and the public YASL surface API. It
+does not copy or patch framework sources.
 
-The debug server is local to the app. It uses the public `ui_debug_write_tree`
-function and the public PNG writer.
+The debug server is local to the app. It uses the public debug writers and the public PNG writer.
 
 ## Layout
 
 ```text
 src/app/          app shell, argument parsing, debug socket
-src/editor/       editor document model from the framework
-src/editor_view/  editor viewport widget from the framework
+src/editor/       editor document model
+src/editor_view/  editor viewport widget
 tests/editor/     document model tests
+tests/editor_view/ editor viewport widget tests
 ```
 
 ## License
