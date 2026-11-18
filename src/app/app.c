@@ -5,6 +5,7 @@
 #include "editor/position.h"
 #include "editor/text.h"
 #include "font/font.h"
+#include "ui/debug.h"
 #include "render/render.h"
 #include "render/scene_paint.h"
 
@@ -59,6 +60,216 @@ static char *parse_location(const char *arg, struct app *a)
     return copy;
 }
 
+static unsigned ui_mods(unsigned mods)
+{
+    unsigned out = 0;
+    if (mods & YASL_MOD_SHIFT)
+        out |= UI_MOD_SHIFT;
+    if (mods & YASL_MOD_ALT)
+        out |= UI_MOD_ALT;
+    if (mods & YASL_MOD_CTRL)
+        out |= UI_MOD_CTRL;
+    if (mods & YASL_MOD_SUPER)
+        out |= UI_MOD_SUPER;
+    return out;
+}
+
+static enum ui_key ui_key_of(enum yasl_key key)
+{
+    if (key >= YASL_KEY_F1 && key <= YASL_KEY_F25)
+        return (enum ui_key)(UI_KEY_F1 + (key - YASL_KEY_F1));
+    if (key >= YASL_KEY_KP_0 && key <= YASL_KEY_KP_9)
+        return (enum ui_key)(UI_KEY_KP_0 + (key - YASL_KEY_KP_0));
+    if (key >= YASL_KEY_A && key <= YASL_KEY_Z)
+        return UI_KEY_CHAR;
+    if (key >= YASL_KEY_0 && key <= YASL_KEY_9)
+        return UI_KEY_CHAR;
+    switch (key) {
+    case YASL_KEY_ENTER:        return UI_KEY_ENTER;
+    case YASL_KEY_ESCAPE:       return UI_KEY_ESCAPE;
+    case YASL_KEY_TAB:          return UI_KEY_TAB;
+    case YASL_KEY_BACKSPACE:    return UI_KEY_BACKSPACE;
+    case YASL_KEY_DELETE:       return UI_KEY_DELETE;
+    case YASL_KEY_INSERT:       return UI_KEY_INSERT;
+    case YASL_KEY_UP:           return UI_KEY_UP;
+    case YASL_KEY_DOWN:         return UI_KEY_DOWN;
+    case YASL_KEY_LEFT:         return UI_KEY_LEFT;
+    case YASL_KEY_RIGHT:        return UI_KEY_RIGHT;
+    case YASL_KEY_HOME:         return UI_KEY_HOME;
+    case YASL_KEY_END:          return UI_KEY_END;
+    case YASL_KEY_PAGE_UP:      return UI_KEY_PAGE_UP;
+    case YASL_KEY_PAGE_DOWN:    return UI_KEY_PAGE_DOWN;
+    case YASL_KEY_KP_ENTER:     return UI_KEY_KP_ENTER;
+    case YASL_KEY_KP_DECIMAL:   return UI_KEY_KP_DECIMAL;
+    case YASL_KEY_KP_ADD:       return UI_KEY_KP_ADD;
+    case YASL_KEY_KP_SUBTRACT:  return UI_KEY_KP_SUBTRACT;
+    case YASL_KEY_KP_MULTIPLY:  return UI_KEY_KP_MULTIPLY;
+    case YASL_KEY_KP_DIVIDE:    return UI_KEY_KP_DIVIDE;
+    case YASL_KEY_KP_EQUAL:     return UI_KEY_KP_EQUAL;
+    case YASL_KEY_KP_COMMA:     return UI_KEY_KP_SEPARATOR;
+    case YASL_KEY_KP_CLEAR:     return UI_KEY_KP_BEGIN;
+    default:
+        break;
+    }
+    if (key >= YASL_KEY_SPACE && key < 0x100)
+        return UI_KEY_CHAR;
+    return UI_KEY_NONE;
+}
+
+static uint32_t ui_key_text(const struct yasl_event *event, enum ui_key key)
+{
+    if (key != UI_KEY_CHAR)
+        return 0;
+    uint32_t base = event->key.codepoint;
+    if (!base)
+        base = event->key.key;
+    bool shift = (event->mods & YASL_MOD_SHIFT) != 0;
+    bool caps = (event->mods & YASL_MOD_CAPS) != 0;
+    bool letter = base >= 'a' && base <= 'z';
+    bool shifted = letter ? shift != caps : shift;
+    return shifted && event->key.shifted ? event->key.shifted : base;
+}
+
+static struct ui_event ui_key(const struct yasl_event *event)
+{
+    enum ui_key key = ui_key_of(event->key.key);
+    uint32_t text = ui_key_text(event, key);
+    unsigned mods = ui_mods(event->mods);
+#if defined(__APPLE__)
+    enum ui_edit_bindings bindings = UI_EDIT_BINDINGS_MACOS;
+#else
+    enum ui_edit_bindings bindings = UI_EDIT_BINDINGS_DEFAULT;
+#endif
+    enum ui_key_action action = UI_KEY_PRESS;
+    if (event->action == YASL_KEY_RELEASE)
+        action = UI_KEY_RELEASE;
+    else if (event->action == YASL_KEY_REPEAT)
+        action = UI_KEY_REPEAT;
+    return ui_event_key((struct ui_key_event){
+        .mods = mods,
+        .text = text,
+        .key = key,
+        .edit_unit = ui_edit_unit_for_mods(mods, bindings),
+        .edit_command = ui_edit_command_for_key(key, text, mods, bindings),
+        .action = action,
+    }, event->time_ns / 1000000u);
+}
+
+static int ui_button(unsigned button)
+{
+    switch (button) {
+    case YASL_BUTTON_PRIMARY:   return POINTER_BUTTON_PRIMARY;
+    case YASL_BUTTON_MIDDLE:    return POINTER_BUTTON_MIDDLE;
+    case YASL_BUTTON_SECONDARY: return POINTER_BUTTON_SECONDARY;
+    case YASL_BUTTON_BACK:      return POINTER_BUTTON_EXTRA_1;
+    case YASL_BUTTON_FORWARD:   return POINTER_BUTTON_EXTRA_2;
+    default:                    return POINTER_BUTTON_NONE;
+    }
+}
+
+static struct ui_event ui_pointer(const struct yasl_event *event)
+{
+    enum ui_pointer_kind kind = UI_POINTER_MOTION;
+    if (event->action == YASL_POINTER_DOWN)
+        kind = UI_POINTER_PRESS;
+    else if (event->action == YASL_POINTER_UP)
+        kind = UI_POINTER_RELEASE;
+    else if (event->action == YASL_POINTER_LEAVE)
+        kind = UI_POINTER_LEAVE;
+    return ui_event_pointer((struct ui_pointer_event){
+        .pos = { .x = (int)event->x, .y = (int)event->y },
+        .button = ui_button(event->pointer.button),
+        .mods = ui_mods(event->mods),
+        .kind = kind,
+    }, event->time_ns / 1000000u);
+}
+
+static struct ui_event ui_scroll(const struct yasl_event *event)
+{
+    int lines = (int)event->scroll.lines_y;
+    if (lines == 0 && event->scroll.pixels_y != 0)
+        lines = (int)(event->scroll.pixels_y / 20.0);
+    return ui_event_pointer((struct ui_pointer_event){
+        .pos = { .x = (int)event->x, .y = (int)event->y },
+        .button = POINTER_WHEEL_UP,
+        .scroll_lines = -lines,
+        .mods = ui_mods(event->mods),
+        .kind = UI_POINTER_SCROLL,
+    }, event->time_ns / 1000000u);
+}
+
+static struct ui_event ui_ime(const struct yasl_event *event, bool edit)
+{
+    struct ui_ime_text_event ime = {
+        .data = event->text ? event->text : "",
+        .len = event->length,
+        .begin = (int)event->ime.begin,
+        .end = (int)event->ime.end,
+        .revision = event->ime.revision,
+    };
+    return edit ? ui_event_text_edit(&ime, event->time_ns / 1000000u)
+                : ui_event_composition(&ime, event->time_ns / 1000000u);
+}
+
+static void app_ui_request_frame(void *userdata)
+{
+    struct app *a = userdata;
+    a->draw_pending = true;
+}
+
+static void app_ui_copy_text(void *userdata, const char *text)
+{
+    struct app *a = userdata;
+    if (a->surface && text)
+        yasl_clipboard_set(YASL_CLIPBOARD, text);
+}
+
+static void app_ui_paste_text(void *userdata)
+{
+    struct app *a = userdata;
+    if (a->surface)
+        yasl_clipboard_request(a->surface, YASL_CLIPBOARD);
+}
+
+static void app_ui_copy_primary(void *userdata, const char *text)
+{
+    struct app *a = userdata;
+    if (a->surface && text)
+        yasl_clipboard_set(YASL_PRIMARY, text);
+}
+
+static void app_ui_paste_primary(void *userdata)
+{
+    struct app *a = userdata;
+    if (a->surface)
+        yasl_clipboard_request(a->surface, YASL_PRIMARY);
+}
+
+static void app_ui_set_text_input(void *userdata,
+                                  const struct ui_text_input *input)
+{
+    struct app *a = userdata;
+    if (!a->surface)
+        return;
+    if (!input) {
+        yasl_surface_set_text_input(a->surface, NULL);
+        return;
+    }
+    struct yasl_text_input native = {
+        .purpose = (enum yasl_text_purpose)input->purpose,
+        .text = input->text,
+        .length = input->length,
+        .selection_begin = input->selection_begin,
+        .selection_end = input->selection_end,
+        .revision = input->revision,
+        .caret_x = input->caret_x,
+        .caret_y = input->caret_y,
+        .caret_width = input->caret_width,
+        .caret_height = input->caret_height,
+    };
+    yasl_surface_set_text_input(a->surface, &native);
+}
+
 static void on_event(void *userdata, const yasl_event *event)
 {
     struct app *a = userdata;
@@ -66,46 +277,62 @@ static void on_event(void *userdata, const yasl_event *event)
     case YASL_EVENT_CLOSE:
     case YASL_EVENT_QUIT:
         yasl_loop_quit(a->loop);
-        break;
+        return;
     case YASL_EVENT_REFRESH:
     case YASL_EVENT_WINDOW:
         app_draw(a);
-        break;
-    case YASL_EVENT_SCROLL: {
-        int lines = (int)event->scroll.lines_y;
-        if (lines == 0 && event->scroll.pixels_y != 0)
-            lines = event->scroll.pixels_y > 0 ? 3 : -3;
-        app_scroll(a, lines);
+        return;
+    case YASL_EVENT_KEY: {
+        if (event->action != YASL_KEY_RELEASE &&
+            (event->mods & YASL_MOD_CTRL) &&
+            event->key.key == YASL_KEY_Q) {
+            yasl_loop_quit(a->loop);
+            return;
+        }
+        struct ui_event ui = ui_key(event);
+        ui_surface_dispatch(&a->ui, &ui);
         break;
     }
-    case YASL_EVENT_KEY:
-        if (event->action == YASL_KEY_RELEASE)
-            break;
-        if ((event->mods & YASL_MOD_CTRL) && event->key.key == YASL_KEY_Q)
-            yasl_loop_quit(a->loop);
-        else if (event->key.key == YASL_KEY_PAGE_DOWN)
-            app_scroll(a, 20);
-        else if (event->key.key == YASL_KEY_PAGE_UP)
-            app_scroll(a, -20);
-        else if (event->key.key == YASL_KEY_DOWN)
-            app_scroll(a, 1);
-        else if (event->key.key == YASL_KEY_UP)
-            app_scroll(a, -1);
-        else if (event->key.key == YASL_KEY_HOME) {
-            ui_editor_view_scroll_to_line(&a->view, 0);
-            app_draw(a);
-        } else if (event->key.key == YASL_KEY_END) {
-            const struct editor_text *text =
-                editor_document_text(ui_editor_view_document(&a->view));
-            if (text && editor_text_line_count(text) > 0) {
-                ui_editor_view_scroll_to_line(&a->view,
-                                              editor_text_line_count(text) - 1);
-                app_draw(a);
-            }
+    case YASL_EVENT_TEXT: {
+        struct ui_event ui = ui_event_text(event->text ? event->text : "",
+                                           event->length,
+                                           event->time_ns / 1000000u);
+        ui_surface_dispatch(&a->ui, &ui);
+        break;
+    }
+    case YASL_EVENT_POINTER: {
+        struct ui_event ui = ui_pointer(event);
+        ui_surface_dispatch(&a->ui, &ui);
+        break;
+    }
+    case YASL_EVENT_SCROLL: {
+        struct ui_event ui = ui_scroll(event);
+        ui_surface_dispatch(&a->ui, &ui);
+        break;
+    }
+    case YASL_EVENT_COMPOSITION: {
+        struct ui_event ui = ui_ime(event, false);
+        ui_surface_dispatch(&a->ui, &ui);
+        break;
+    }
+    case YASL_EVENT_TEXT_EDIT: {
+        struct ui_event ui = ui_ime(event, true);
+        ui_surface_dispatch(&a->ui, &ui);
+        break;
+    }
+    case YASL_EVENT_CLIPBOARD:
+        if (event->action == YASL_TRANSFER_OK && event->text) {
+            struct ui_event ui = ui_event_paste(event->text, event->length,
+                                                event->time_ns / 1000000u);
+            ui_surface_dispatch(&a->ui, &ui);
         }
         break;
     default:
         break;
+    }
+    if (a->draw_pending) {
+        a->draw_pending = false;
+        app_draw(a);
     }
 }
 
@@ -122,7 +349,7 @@ struct app *app_create(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help")) {
             app_usage(stdout);
-            free(a);
+            app_destroy(a);
             return NULL;
         } else if (!strcmp(argv[i], "--debug-socket") && i + 1 < argc) {
             a->debug_path = argv[++i];
@@ -141,7 +368,7 @@ struct app *app_create(int argc, char **argv)
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
             fprintf(stderr, "wsap_editor: unknown option %s\n", argv[i]);
             app_usage(stderr);
-            free(a);
+            app_destroy(a);
             return NULL;
         } else {
             if (a->path) {
@@ -154,7 +381,7 @@ struct app *app_create(int argc, char **argv)
     }
     if (a->width < 64 || a->height < 64) {
         fprintf(stderr, "wsap_editor: window size is too small\n");
-        free(a);
+        app_destroy(a);
         return NULL;
     }
 
@@ -165,14 +392,14 @@ struct app *app_create(int argc, char **argv)
     font_apply_settings(NULL, &settings);
     if (!render_init()) {
         fprintf(stderr, "wsap_editor: cannot start the font system\n");
-        free(a);
+        app_destroy(a);
         return NULL;
     }
     a->font = font_instance_default();
     if (!a->font) {
         fprintf(stderr, "wsap_editor: no font instance\n");
         render_shutdown();
-        free(a);
+        app_destroy(a);
         return NULL;
     }
     font_bind_thread(a->font);
@@ -214,8 +441,12 @@ struct app *app_create(int argc, char **argv)
     }
 
     struct ui_surface_host host = {
-        .request_frame = NULL,
-        .double_click_interval_ms = NULL,
+        .request_frame = app_ui_request_frame,
+        .copy_text = app_ui_copy_text,
+        .paste_text = app_ui_paste_text,
+        .copy_primary = app_ui_copy_primary,
+        .paste_primary = app_ui_paste_primary,
+        .set_text_input = app_ui_set_text_input,
     };
     ui_surface_init(&a->ui, &host, a);
     ui_surface_set_sheet(&a->ui, css_default_sheet());
@@ -224,8 +455,9 @@ struct app *app_create(int argc, char **argv)
 
     ui_editor_view_init(&a->view);
     ui_editor_view_set_gutter(&a->view, true);
-    if (!ui_editor_view_open(&a->view, a->path ? a->path : "")) {
-        fprintf(stderr, "wsap_editor: cannot open %s\n", a->path ? a->path : "");
+    if (!ui_editor_view_open(&a->view, a->path)) {
+        fprintf(stderr, "wsap_editor: cannot open %s\n",
+                a->path ? a->path : "the new document");
         app_destroy(a);
         return NULL;
     }
@@ -289,6 +521,21 @@ void app_draw(struct app *a)
     ui_scene_destroy(&a->scene);
     if (!ui_surface_build_scene(&a->ui, &a->scene))
         return;
+    if (a->overlay_flags) {
+        struct ui_debug_view view = {
+            .name = "wsap_editor",
+            .root = root,
+            .surface = &a->ui,
+            .scene = &a->scene,
+        };
+        struct ui_debug_overlay overlay = {
+            .selected = a->overlay_selected,
+            .pointer = a->pointer,
+            .flags = a->overlay_flags,
+            .has_pointer = a->has_pointer,
+        };
+        ui_debug_overlay_append(&a->scene, &view, &overlay);
+    }
 
     for (int i = 0; i < pw * ph; i++)
         pixels[i] = 0xFF1E1E1E;
@@ -324,5 +571,6 @@ void app_destroy(struct app *a)
     }
     render_shutdown();
     free(a->frame);
+    free(a->path);
     free(a);
 }

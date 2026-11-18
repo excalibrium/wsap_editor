@@ -10,6 +10,8 @@
 #include "ui/surface.h"
 #include "yasl/yasl.h"
 
+struct debug_client;
+
 struct app {
     struct yasl_loop *loop;
     yasl_surface *surface;
@@ -21,15 +23,21 @@ struct app {
     uint32_t *frame;
     int frame_width;
     int frame_height;
-    const char *path;
+    char *path;
     const char *debug_path;
     int debug_fd;
     int debug_watch;
+    struct debug_client *debug_clients;
     int width;
     int height;
     uint32_t line;
     uint32_t column;
     bool has_location;
+    bool draw_pending;
+    unsigned overlay_flags;
+    const struct ui_widget *overlay_selected;
+    bool has_pointer;
+    struct vector2i pointer;
 };
 
 struct app *app_create(int argc, char **argv);
