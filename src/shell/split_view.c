@@ -186,7 +186,7 @@ static void split_layout(struct ui_widget *widget, struct rect2i bounds)
     }
     if (!(total_weight > 0.0f))
         total_weight = (float)count;
-    int64_t fit_sum = min_sum;
+    int64_t fit_sum = min_sum > available ? available : min_sum;
 
     int cursor = content.pos.v[axis];
     int used = 0;
@@ -194,6 +194,8 @@ static void split_layout(struct ui_widget *widget, struct rect2i bounds)
     for (size_t i = 0; i < count; i++) {
         struct ui_split_pane *pane = &state->panes[i];
         int minimum = split_pane_min(pane->widget, axis);
+        if (fit_sum < min_sum && min_sum > 0)
+            minimum = (int)((int64_t)minimum * fit_sum / min_sum);
         reserve -= minimum;
         int share;
         if (i + 1 == count) {
