@@ -831,6 +831,25 @@ static void insert_text(struct ui_editor_view *view, const char *bytes,
         ui_editor_view_replace(view, state->caret_offset, 0, bytes, length);
 }
 
+/* Returns the line ending of the line that holds the caret. Enter inserts the
+ * same line ending, so a mixed file keeps each line as its neighbours have
+ * it. A line without a break of its own, such as the last line, gives the
+ * line ending of the document. */
+static enum editor_line_ending line_ending_at(struct ui_editor_state *state,
+                                              uint32_t line)
+{
+    const struct editor_text *text = editor_document_text(state->document);
+    struct editor_line info = line_info(state, line);
+    char pair[2] = {0};
+    uint64_t length = editor_text_copy(text, info.start + info.length, 2,
+                                       pair);
+    if (length == 2 && pair[0] == '\r' && pair[1] == '\n')
+        return EDITOR_LINE_CRLF;
+    if (length >= 1 && pair[0] == '\n')
+        return EDITOR_LINE_LF;
+    return editor_text_line_ending(text);
+}
+
 static void insert_newline(struct ui_editor_view *view)
 {
     struct ui_editor_state *state = view->state;
@@ -846,12 +865,11 @@ static void insert_newline(struct ui_editor_view *view)
     char indent[256];
     size_t take = editor_smart_indent(bytes, length, &language, column, indent,
                                       sizeof(indent));
-    /* Use the line ending of the document, so a save keeps the file
-     * consistent. */
+    /* Use the line ending of the line that holds the caret, so a save keeps
+     * the file consistent. */
     char text[2 + 256];
     size_t at = 0;
-    if (editor_text_line_ending(editor_document_text(state->document)) ==
-        EDITOR_LINE_CRLF) {
+    if (line_ending_at(state, line) == EDITOR_LINE_CRLF) {
         text[at++] = '\r';
         text[at++] = '\n';
     } else {

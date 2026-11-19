@@ -625,6 +625,37 @@ static void test_enter_uses_line_ending(void)
     puts("ok enter uses line ending");
 }
 
+/* Enter uses the line ending of the line that holds the caret. One CRLF line
+ * must not make every later line CRLF. A line without a break of its own
+ * uses the line ending of the document. */
+static void test_enter_uses_caret_line_ending(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "a\nb\r\nc\n", 7));
+    /* Line 0 ends with a lone LF. */
+    assert(ui_editor_view_set_caret(&f.view,
+                                    (struct editor_position){ .line = 0,
+                                                              .character = 1 }));
+    key(&f, UI_KEY_ENTER, 0);
+    expect_view_text(&f, "a\n\nb\r\nc\n");
+    /* Line 2 ends with the CRLF pair. */
+    assert(ui_editor_view_set_caret(&f.view,
+                                    (struct editor_position){ .line = 2,
+                                                              .character = 1 }));
+    key(&f, UI_KEY_ENTER, 0);
+    expect_view_text(&f, "a\n\nb\r\n\r\nc\n");
+    /* The last line has no break of its own, so the document ending
+     * applies. */
+    assert(ui_editor_view_set_caret(&f.view,
+                                    (struct editor_position){ .line = 5,
+                                                              .character = 0 }));
+    key(&f, UI_KEY_ENTER, 0);
+    expect_view_text(&f, "a\n\nb\r\n\r\nc\n\r\n");
+    destroy(&f);
+    puts("ok enter uses the caret line ending");
+}
+
 /* A close request must not drop a modified document. A document with a path
  * saves. A document without a path needs a discard. */
 static void test_close_policy(void)
@@ -737,6 +768,7 @@ int main(void)
     test_redo_maps_caret_through_edit();
     test_backspace_removes_crlf_pair();
     test_enter_uses_line_ending();
+    test_enter_uses_caret_line_ending();
     test_high_dpi_layout_and_pointer();
     ui_widget_shutdown();
     puts("editor-view-test: all tests passed");
