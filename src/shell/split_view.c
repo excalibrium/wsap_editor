@@ -35,9 +35,12 @@ struct ui_split_state {
     /* The divider that a drag moves, or -1. */
     int drag;
     struct vector2i drag_start;
-    /* The extents of the two neighbours at the start of the drag. */
+    /* The extents and the weights of the two neighbours at the start of the
+     * drag. */
     int drag_lead;
     int drag_trail;
+    float drag_lead_weight;
+    float drag_trail_weight;
 };
 
 static struct ui_split_view *split_of(const struct ui_widget *widget)
@@ -117,8 +120,9 @@ static void let_go(struct ui_split_view *split)
 
 /* Gives the divider a new place. The two neighbours keep the sum of their
  * extents. A neighbour cannot shrink below the minimum of its pane. A pointer
- * that did not move on the split axis changes nothing, so a click on the
- * divider keeps the ratio. */
+ * at the start point on the split axis puts back the start weights. Thus a
+ * click keeps the ratio, and a drag that comes back to its start point undoes
+ * itself. */
 static void drag_divider(struct ui_split_view *split, struct vector2i pos)
 {
     struct ui_split_state *state = split->state;
@@ -126,10 +130,20 @@ static void drag_divider(struct ui_split_view *split, struct vector2i pos)
         return;
     int axis = split_axis(split);
     int delta = pos.v[axis] - state->drag_start.v[axis];
-    if (delta == 0)
-        return;
     struct ui_split_pane *lead = &state->panes[state->drag];
     struct ui_split_pane *trail = &state->panes[state->drag + 1];
+    if (delta == 0) {
+        /* The extents at the start can differ from the weights, for example
+         * when the minimums clamp them. Only the start weights give the start
+         * layout back at every size. */
+        if (lead->weight == state->drag_lead_weight &&
+            trail->weight == state->drag_trail_weight)
+            return;
+        lead->weight = state->drag_lead_weight;
+        trail->weight = state->drag_trail_weight;
+        ui_widget_invalidate(&split->widget, UI_WIDGET_INVALIDATE_LAYOUT);
+        return;
+    }
     int min_lead = split_pane_min(lead->widget, axis);
     int min_trail = split_pane_min(trail->widget, axis);
     int pair = state->drag_lead + state->drag_trail;
@@ -306,6 +320,8 @@ static bool split_event(struct ui_widget *widget, const struct ui_event *event)
                                        split_axis(split));
         state->drag_trail = pane_extent(&state->panes[index + 1],
                                         split_axis(split));
+        state->drag_lead_weight = state->panes[index].weight;
+        state->drag_trail_weight = state->panes[index + 1].weight;
         split_hover(split, index);
         ui_widget_capture_pointer(widget);
         return true;

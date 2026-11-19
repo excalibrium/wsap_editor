@@ -257,6 +257,26 @@ static void test_click_keeps_ratio(void)
     puts("ok click keeps the ratio");
 }
 
+/* A drag that comes back to its start point puts the divider back where it
+ * was. */
+static void test_drag_back_to_start(void)
+{
+    struct fixture f;
+    init(&f, ".split-divider { width: 10px; } .pane { min-width: 80px; }",
+         (struct vector2i){ .x = 600, .y = 400 });
+    pointer(&f, UI_POINTER_PRESS, (struct vector2i){ .x = 300, .y = 100 });
+    pointer(&f, UI_POINTER_MOTION, (struct vector2i){ .x = 340, .y = 100 });
+    ui_surface_prepare(&f.surface);
+    assert(width(&f, 0) == 335);
+    pointer(&f, UI_POINTER_MOTION, (struct vector2i){ .x = 300, .y = 120 });
+    pointer(&f, UI_POINTER_RELEASE, (struct vector2i){ .x = 300, .y = 120 });
+    ui_surface_prepare(&f.surface);
+    assert(width(&f, 0) == 295);
+    assert(width(&f, 1) == 295);
+    destroy(&f);
+    puts("ok drag back to start");
+}
+
 /* A window narrower than the two minimums still holds both panes inside the
  * content rect. The minimums shrink in proportion. */
 static void test_narrow_window_fits(void)
@@ -282,6 +302,7 @@ int main(void)
     test_divider_fallback();
     test_divider_fallback_scale();
     test_click_keeps_ratio();
+    test_drag_back_to_start();
     test_narrow_window_fits();
     test_three_panes();
     ui_widget_shutdown();
