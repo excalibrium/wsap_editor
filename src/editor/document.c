@@ -334,6 +334,9 @@ bool editor_document_save(struct editor_document *document)
         document->base = state;
         document->base_hash = editor_file_hash(file_bytes, file_length);
         editor_undo_mark_saved(document->undo);
+        /* The saved group ends here. An edit after the save is a new change
+         * that the modified flag reports. */
+        editor_undo_break(document->undo);
         if (document->journal_path) {
             char *journal_path = string_copy(document->journal_path);
             if (journal_path) {

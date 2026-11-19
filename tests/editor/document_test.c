@@ -136,6 +136,34 @@ static void test_undo_groups(const char *directory)
     unlink(path);
 }
 
+/* A save closes the undo group. The next edit is a new change, so the
+ * document reports that its text differs from the file. */
+static void test_save_breaks_undo_group(const char *directory)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/save-group.txt", directory);
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_insert(document, 0, "a", 1));
+    assert(editor_document_save(document));
+    assert(!editor_document_modified(document));
+
+    /* The typing run continues at the end of the saved group. */
+    assert(editor_document_insert(document, 1, "b", 1));
+    expect_document(document, "ab");
+    assert(editor_document_modified(document));
+    assert(editor_document_save(document));
+    editor_document_destroy(document);
+
+    document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    expect_document(document, "ab");
+    editor_document_destroy(document);
+    unlink(path);
+}
+
 static void test_external_change(const char *directory)
 {
     char path[PATH_MAX];
@@ -298,6 +326,7 @@ int main(void)
     assert(mkdtemp(directory));
     test_save_and_reload(directory);
     test_crlf_round_trip(directory);
+    test_save_breaks_undo_group(directory);
     test_undo_groups(directory);
     test_external_change(directory);
     test_permissions(directory);
