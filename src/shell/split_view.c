@@ -126,6 +126,8 @@ static void drag_divider(struct ui_split_view *split, struct vector2i pos)
         return;
     int axis = split_axis(split);
     int delta = pos.v[axis] - state->drag_start.v[axis];
+    if (delta == 0)
+        return;
     struct ui_split_pane *lead = &state->panes[state->drag];
     struct ui_split_pane *trail = &state->panes[state->drag + 1];
     int min_lead = split_pane_min(lead->widget, axis);
@@ -186,6 +188,9 @@ static void split_layout(struct ui_widget *widget, struct rect2i bounds)
     }
     if (!(total_weight > 0.0f))
         total_weight = (float)count;
+    /* The minimums cannot win over the content rect. When they do not fit,
+     * every minimum shrinks in proportion, so that each pane keeps a place of
+     * its own and no pane leaves the content rect. */
     int64_t fit_sum = min_sum > available ? available : min_sum;
 
     int cursor = content.pos.v[axis];

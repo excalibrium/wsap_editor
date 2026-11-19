@@ -259,6 +259,22 @@ static void test_click_keeps_ratio(void)
     puts("ok click keeps the ratio");
 }
 
+/* A window narrower than the two minimums still holds both panes inside the
+ * content rect. The minimums shrink in proportion. */
+static void test_narrow_window_fits(void)
+{
+    struct fixture f;
+    init(&f, ".split-divider { width: 10px; } .pane { min-width: 80px; }",
+         (struct vector2i){ .x = 60, .y = 400 });
+    assert(width(&f, 0) == 25);
+    assert(width(&f, 1) == 25);
+    assert(f.panes[0].bounds.x == 0);
+    assert(f.panes[1].bounds.x == 35);
+    assert(f.panes[1].bounds.x + f.panes[1].bounds.width <= 60);
+    destroy(&f);
+    puts("ok narrow window fits");
+}
+
 int main(void)
 {
     test_drag_resizes_two_panes();
@@ -268,6 +284,7 @@ int main(void)
     test_divider_fallback();
     test_divider_fallback_scale();
     test_click_keeps_ratio();
+    test_narrow_window_fits();
     test_three_panes();
     ui_widget_shutdown();
     puts("split-view-test: all tests passed");
