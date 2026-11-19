@@ -609,6 +609,55 @@ static void test_escape_cancels_fallback(void)
     puts("ok escape cancels fallback");
 }
 
+/* An edit after a failed save disarms the fallback. The next save request
+ * fails again and keeps the file, and the title states the cause again. A
+ * typed text and a key that edits both disarm it. */
+static void test_edit_disarms_fallback(void)
+{
+    static const char latin1[] = "caf\xE9\n";
+    char path[] = "/tmp/editor-app-disarm-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, latin1, sizeof(latin1) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    type_text(&a, "\xE2\x86\x92");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    assert(strstr(a.title, "save again to write UTF-8"));
+    type_text(&a, "!");
+    assert(!strstr(a.title, "save again"));
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, latin1, sizeof(latin1) - 1);
+    assert(strstr(a.title, "save again to write UTF-8"));
+
+    send_key(&a, YASL_KEY_BACKSPACE, 0, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, latin1, sizeof(latin1) - 1);
+
+    /* A caret move is not an edit, so the next request converts. */
+    send_key(&a, YASL_KEY_RIGHT, 0, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, "\xE2\x86\x92" "caf\xC3\xA9\n", 9);
+    destroy_shell(&a);
+
+    /* The loss fallback of a lossy load works the same way. */
+    static const char lossy[] = "\xFF\xFE" "a\0\0\xD8\n\0";
+    write_file(path, lossy, sizeof(lossy) - 1);
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    assert(strstr(a.title, "lost bytes on load"));
+    type_text(&a, "x");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, lossy, sizeof(lossy) - 1);
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok edit disarms fallback");
+}
+
 /* A UTF-16 surrogate without a pair loads as U+FFFD, so a save would change
  * the file. The first save request keeps the file and asks. The second one
  * writes U+FFFD. */
@@ -829,6 +878,7 @@ int main(void)
     test_save_falls_back_to_utf8();
     test_quit_falls_back_to_utf8();
     test_escape_cancels_fallback();
+    test_edit_disarms_fallback();
     test_lossy_load_asks_before_save();
     test_bad_bom_save_keeps_bytes();
     test_save_as_right_pane();

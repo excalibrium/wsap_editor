@@ -665,6 +665,12 @@ static bool app_apply_scale(struct app *a, double scale)
 void app_event(void *userdata, const yasl_event *event)
 {
     struct app *a = userdata;
+    /* An edit of a pane disarms a save fallback. The user confirms the
+     * fallback for the text that the title described. */
+    uint64_t revisions[2] = {
+        ui_editor_view_text_revision(&a->view),
+        ui_editor_view_text_revision(&a->alt_view),
+    };
     switch (event->type) {
     case YASL_EVENT_CLOSE:
     case YASL_EVENT_QUIT:
@@ -724,8 +730,6 @@ void app_event(void *userdata, const yasl_event *event)
         /* A key release and a caret move are not document changes, so a
          * discard confirmation stays. A key press that changes the text
          * cancels it. */
-        uint64_t view_revision = ui_editor_view_text_revision(&a->view);
-        uint64_t alt_revision = ui_editor_view_text_revision(&a->alt_view);
         struct ui_event ui = ui_key(event);
         bool handled = ui_surface_dispatch(&a->ui, &ui);
         /* The editor takes Tab, and the surface ignores a Tab chord with
@@ -740,8 +744,8 @@ void app_event(void *userdata, const yasl_event *event)
                 ui_surface_focus_next(&a->ui);
         }
         if (a->quit_armed &&
-            (ui_editor_view_text_revision(&a->view) != view_revision ||
-             ui_editor_view_text_revision(&a->alt_view) != alt_revision)) {
+            (ui_editor_view_text_revision(&a->view) != revisions[0] ||
+             ui_editor_view_text_revision(&a->alt_view) != revisions[1])) {
             a->quit_armed = false;
             app_set_title(a);
         }
@@ -787,6 +791,12 @@ void app_event(void *userdata, const yasl_event *event)
         break;
     default:
         break;
+    }
+    if (a->save_fallback &&
+        (ui_editor_view_text_revision(&a->view) != revisions[0] ||
+         ui_editor_view_text_revision(&a->alt_view) != revisions[1])) {
+        a->save_fallback = NULL;
+        app_set_title(a);
     }
     app_sync_status(a);
     if (a->draw_pending) {

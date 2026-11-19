@@ -80,9 +80,9 @@ Keys:
 - `Ctrl+S` saves the focused pane. If the file encoding cannot hold a
   character, the save fails, the file stays, and the title tells why. The
   next save request writes UTF-8 and makes UTF-8 the encoding of the
-  document. `Escape` cancels this. A file that did not load without loss,
-  such as UTF-16 with a surrogate that has no pair, also needs a second save
-  request. That save writes U+FFFD for the lost bytes.
+  document. `Escape` or an edit of the text cancels this. A file that did not
+  load without loss, such as UTF-16 with a surrogate that has no pair, also
+  needs a second save request. That save writes U+FFFD for the lost bytes.
 - `Ctrl+Q` quits. A quit saves each modified document that has a path, with
   the same UTF-8 rule.
 
