@@ -25,15 +25,18 @@ static void init_shell(struct app *a)
     a->debug_watch = -1;
     const struct ui_surface_host host = {0};
     ui_surface_init(&a->ui, &host, a);
-    ui_editor_view_init(&a->view);
-    struct ui_widget *root = ui_editor_view_widget(&a->view);
-    assert(ui_surface_set_root(&a->ui, root));
-    ui_surface_focus(&a->ui, root);
+    assert(app_mount(a));
 }
 
 static void destroy_shell(struct app *a)
 {
+    ui_surface_set_root(&a->ui, NULL);
+    ui_split_view_clear(&a->split);
+    ui_status_bar_clear(&a->status);
+    if (a->shell.widget.ops)
+        ui_widget_destroy(&a->shell.widget);
     ui_editor_view_clear(&a->view);
+    ui_editor_view_clear(&a->alt_view);
     ui_surface_destroy(&a->ui);
 }
 
@@ -140,6 +143,54 @@ static void test_quit_confirmation_clears_on_edit(void)
     puts("ok quit confirmation clears on edit");
 }
 
+/* The status bar follows a caret move and an edit, and a save clears the
+ * modified flag. */
+static void test_status_bar(void)
+{
+    const char path[] = "/tmp/editor-app-status.txt";
+    unlink(path);
+    write_file(path, "one\ntwo\n", 8);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    app_sync_status(&a);
+    char text[UI_STATUS_BAR_TEXT_MAX];
+    ui_status_bar_text(&a.status, text, sizeof(text));
+    assert(!strcmp(text, "editor-app-status.txt  Ln 1, Col 1  UTF-8  LF"));
+
+    struct yasl_event right = {
+        .type = YASL_EVENT_KEY,
+        .key = { .key = YASL_KEY_RIGHT },
+    };
+    app_event(&a, &right);
+    ui_status_bar_text(&a.status, text, sizeof(text));
+    assert(!strcmp(text, "editor-app-status.txt  Ln 1, Col 2  UTF-8  LF"));
+
+    const char typed[] = "X";
+    struct yasl_event input = {
+        .type = YASL_EVENT_TEXT,
+        .text = typed,
+        .length = sizeof(typed) - 1,
+    };
+    app_event(&a, &input);
+    ui_status_bar_text(&a.status, text, sizeof(text));
+    assert(!strcmp(text, "editor-app-status.txt*  Ln 1, Col 3  UTF-8  LF"));
+
+    struct yasl_event save = {
+        .type = YASL_EVENT_KEY,
+        .mods = YASL_MOD_CTRL,
+        .key = { .key = YASL_KEY_S },
+    };
+    app_event(&a, &save);
+    ui_status_bar_text(&a.status, text, sizeof(text));
+    assert(!strcmp(text, "editor-app-status.txt  Ln 1, Col 3  UTF-8  LF"));
+    destroy_shell(&a);
+    expect_file(path, "oXne\ntwo\n");
+    unlink(path);
+    puts("ok status bar");
+}
+
 /* The logical to physical point conversion scales both axes. */
 static void test_dpi_conversion(void)
 {
@@ -156,6 +207,7 @@ int main(void)
     test_close_policy_saves();
     test_close_policy_untitled();
     test_quit_confirmation_clears_on_edit();
+    test_status_bar();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");

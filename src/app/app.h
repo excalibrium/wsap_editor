@@ -7,6 +7,9 @@
 
 #include "editor_view/editor_view.h"
 #include "paint/scene.h"
+#include "ui/box.h"
+#include "shell/split_view.h"
+#include "shell/status_bar.h"
 #include "ui/css.h"
 #include "ui/surface.h"
 #include "yasl/yasl.h"
@@ -17,7 +20,13 @@ struct app {
     struct yasl_loop *loop;
     yasl_surface *surface;
     struct ui_surface ui;
+    /* The active pane. The app saves, quits, and reports this view. */
     struct ui_editor_view view;
+    /* The second pane of the split. It holds a new empty document. */
+    struct ui_editor_view alt_view;
+    struct ui_box shell;
+    struct ui_split_view split;
+    struct ui_status_bar status;
     struct ui_scene scene;
     struct font_instance *font;
     struct css_scale_context scale;
@@ -59,6 +68,12 @@ static inline struct vector2i app_point_pixels(double x, double y,
 /* Returns the app, or NULL with `status` set to the exit status of the
  * process: 0 for --help and 2 for every startup failure. */
 struct app *app_create(int argc, char **argv, int *status);
+/* Creates the two panes, the split, the status bar, and the root widget, and
+ * mounts them on the surface of `a`. The caller opens the documents after
+ * this call. */
+bool app_mount(struct app *a);
+/* Copies the state of the active view into the status bar. */
+void app_sync_status(struct app *a);
 int app_main(int argc, char **argv);
 int app_run(struct app *a);
 /* The display callback. It is public so that a test can send an event. */

@@ -9,6 +9,7 @@
 #include "render/render.h"
 #include "render/scene_paint.h"
 #include "ui/ui.h"
+#include "ui/widget_ops.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -223,7 +224,6 @@ static void app_ui_request_frame(void *userdata)
     struct app *a = userdata;
     a->draw_pending = true;
 }
-
 static void app_ui_copy_text(void *userdata, const char *text)
 {
     struct app *a = userdata;
@@ -290,6 +290,73 @@ static bool app_save(struct app *a)
                 editor_document_path(document), strerror(errno));
         return false;
     }
+    return true;
+}
+
+/* The view that owns the keyboard focus. The status bar follows it. */
+static struct ui_editor_view *app_active_view(struct app *a)
+{
+    struct ui_widget *focused = ui_surface_focused(&a->ui);
+    if (focused && focused == ui_editor_view_widget(&a->alt_view))
+        return &a->alt_view;
+    return &a->view;
+}
+
+void app_sync_status(struct app *a)
+{
+    if (!a)
+        return;
+    struct ui_editor_view *view = app_active_view(a);
+    struct editor_document *document = ui_editor_view_document(view);
+    if (!document)
+        return;
+    ui_status_bar_set_name(&a->status, editor_document_path(document));
+    struct editor_position caret = ui_editor_view_caret(view);
+    ui_status_bar_set_caret(&a->status, caret.line, caret.character);
+    struct editor_encoding_info encoding = editor_document_encoding(document);
+    ui_status_bar_set_encoding(&a->status,
+                               editor_encoding_name(encoding.encoding));
+    ui_status_bar_set_line_ending(&a->status,
+        editor_text_line_ending(editor_document_text(document)) ==
+                EDITOR_LINE_CRLF ? "CRLF" : "LF");
+    ui_status_bar_set_modified(&a->status,
+                               editor_document_modified(document));
+}
+
+bool app_mount(struct app *a)
+{
+    if (!a || a->shell.widget.ops)
+        return a && a->shell.widget.ops;
+    ui_editor_view_init(&a->view);
+    ui_editor_view_set_gutter(&a->view, true);
+    ui_editor_view_init(&a->alt_view);
+    ui_editor_view_set_gutter(&a->alt_view, true);
+    ui_split_view_init(&a->split);
+    ui_split_view_set_orientation(&a->split, UI_SPLIT_HORIZONTAL);
+    if (!ui_split_view_add_pane(&a->split, ui_editor_view_widget(&a->view)) ||
+        !ui_split_view_add_pane(&a->split,
+                                ui_editor_view_widget(&a->alt_view))) {
+        return false;
+    }
+    ui_status_bar_init(&a->status);
+    ui_box_init(&a->shell);
+    ui_box_set_direction(&a->shell, UI_BOX_COLUMN);
+    ui_widget_set_style_identity(&a->shell.widget, "app-shell", NULL,
+                                 "app-shell");
+    if (!ui_widget_add_child(&a->shell.widget,
+                             ui_split_view_widget(&a->split)) ||
+        !ui_widget_add_child(&a->shell.widget,
+                             ui_status_bar_widget(&a->status))) {
+        return false;
+    }
+    if (!ui_surface_set_root(&a->ui, &a->shell.widget))
+        return false;
+    struct ui_widget *primary = ui_editor_view_widget(&a->view);
+    ui_surface_set_default_focus(&a->ui, primary);
+    /* The clipboard host needs a focused widget. The editor takes the focus
+     * before the first click so that Ctrl+V works at once. */
+    ui_surface_focus(&a->ui, primary);
+    app_sync_status(a);
     return true;
 }
 
@@ -386,6 +453,7 @@ void app_event(void *userdata, const yasl_event *event)
             event->key.key == YASL_KEY_S) {
             if (app_save(a))
                 app_draw(a);
+            app_sync_status(a);
             return;
         }
         /* The user works on the document. A discard confirmation must not
@@ -436,6 +504,7 @@ void app_event(void *userdata, const yasl_event *event)
     default:
         break;
     }
+    app_sync_status(a);
     if (a->draw_pending) {
         a->draw_pending = false;
         app_draw(a);
@@ -567,11 +636,19 @@ struct app *app_create(int argc, char **argv, int *status)
     app_apply_scale(a, yasl_surface_get_info(a->surface).scale);
     ui_surface_resize(&a->ui, (struct vector2i){.x = a->width, .y = a->height});
 
-    ui_editor_view_init(&a->view);
-    ui_editor_view_set_gutter(&a->view, true);
+    if (!app_mount(a)) {
+        fprintf(stderr, "wsap_editor: cannot mount the editor shell\n");
+        app_destroy(a);
+        return NULL;
+    }
     if (!ui_editor_view_open(&a->view, a->path)) {
         fprintf(stderr, "wsap_editor: cannot open %s\n",
                 a->path ? a->path : "the new document");
+        app_destroy(a);
+        return NULL;
+    }
+    if (!ui_editor_view_open(&a->alt_view, NULL)) {
+        fprintf(stderr, "wsap_editor: cannot open the second pane\n");
         app_destroy(a);
         return NULL;
     }
@@ -583,16 +660,7 @@ struct app *app_create(int argc, char **argv, int *status)
         ui_editor_view_set_caret(&a->view, pos);
         ui_editor_view_scroll_to_line(&a->view, pos.line);
     }
-    struct ui_widget *root = ui_editor_view_widget(&a->view);
-    if (!root || !ui_surface_set_root(&a->ui, root)) {
-        fprintf(stderr, "wsap_editor: cannot mount the editor view\n");
-        app_destroy(a);
-        return NULL;
-    }
-    ui_surface_set_default_focus(&a->ui, root);
-    /* The clipboard host needs a focused widget. The editor takes the focus
-     * before the first click so that Ctrl+V works at once. */
-    ui_surface_focus(&a->ui, root);
+    app_sync_status(a);
 
     if (a->debug_path && !app_debug_start(a)) {
         fprintf(stderr, "wsap_editor: cannot listen on %s\n", a->debug_path);
@@ -634,7 +702,7 @@ void app_scroll(struct app *a, int lines)
 
 void app_draw(struct app *a)
 {
-    if (!a || !a->surface)
+    if (!a || !a->surface || !a->shell.widget.ops)
         return;
     struct yasl_surface_info info = yasl_surface_get_info(a->surface);
     if (info.pixel_width <= 0 || info.pixel_height <= 0)
@@ -644,9 +712,19 @@ void app_draw(struct app *a)
     if (!pixels || pw <= 0 || ph <= 0)
         return;
 
-    struct ui_widget *root = ui_editor_view_widget(&a->view);
+    int status_h = ui_status_bar_height(&a->status);
+    if (status_h < 1)
+        status_h = 1;
+    if (status_h > ph - 1)
+        status_h = ph - 1;
+    struct ui_widget *root = &a->shell.widget;
+    ui_widget_set_fixed_size(ui_split_view_widget(&a->split),
+                             (struct vector2i){ .x = pw, .y = ph - status_h });
+    ui_widget_set_fixed_size(ui_status_bar_widget(&a->status),
+                             (struct vector2i){ .x = pw, .y = status_h });
     ui_widget_set_fixed_size(root, (struct vector2i){.x = pw, .y = ph});
     ui_surface_resize(&a->ui, (struct vector2i){.x = pw, .y = ph});
+    app_sync_status(a);
     ui_surface_prepare(&a->ui);
 
     ui_scene_destroy(&a->scene);
@@ -691,7 +769,12 @@ void app_destroy(struct app *a)
         return;
     app_debug_stop(a);
     ui_surface_set_root(&a->ui, NULL);
+    ui_split_view_clear(&a->split);
+    ui_status_bar_clear(&a->status);
+    if (a->shell.widget.ops)
+        ui_widget_destroy(&a->shell.widget);
     ui_editor_view_clear(&a->view);
+    ui_editor_view_clear(&a->alt_view);
     ui_surface_destroy(&a->ui);
     ui_scene_destroy(&a->scene);
     if (a->surface)

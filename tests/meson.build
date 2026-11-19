@@ -36,6 +36,7 @@ endforeach
 
 shell_test_src = files(
     'shell/split_view_test.c',
+    'shell/status_bar_test.c',
 )
 
 foreach source : shell_test_src

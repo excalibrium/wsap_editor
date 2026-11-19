@@ -3,7 +3,7 @@
 app_lib = static_library(
     'wsap-editor-app',
     files('app.c', 'debug.c'),
-    link_with: editor_view_lib,
+    link_with: [editor_view_lib, shell_lib],
     include_directories: inc,
     dependencies: framework_deps,
 )

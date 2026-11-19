@@ -1,5 +1,6 @@
 shell_src = files(
     'split_view.c',
+    'status_bar.c',
 )
 
 shell_lib = static_library(
