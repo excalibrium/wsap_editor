@@ -73,6 +73,10 @@ Keys:
 - `Ctrl+Home` and `Ctrl+End` go to the start and the end of the text.
 - `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`, and `Ctrl+Y` run the edit
   commands.
+- `Ctrl+Shift+S` asks for a path and saves the focused pane to it. The
+  status bar becomes a path entry. `Enter` saves and `Escape` cancels. A
+  path that names another file that exists needs a second `Enter`. `Ctrl+S`
+  on a pane with no path, such as the right pane at start, asks too.
 - `Ctrl+S` saves the focused pane. If the file encoding cannot hold a
   character, the save fails, the file stays, and the title tells why. The
   next save request writes UTF-8 and makes UTF-8 the encoding of the
@@ -85,8 +89,9 @@ Keys:
 The mouse wheel scrolls the view. A drag selects text. A click on the gutter
 toggles a breakpoint or a fold.
 
-The app opens the first file path. With no path it starts a new empty
-document. It ignores more paths for now. It has no tab bar, no LSP, no Git
+The app opens the first file path in the left pane. With no path it starts a
+new empty document. The right pane starts with a new empty document, and Save
+As gives it a path. The app ignores more paths for now. It has no tab bar, no LSP, no Git
 view, and no tree view.
 
 ## Debug

@@ -12,6 +12,8 @@
 #include "shell/status_bar.h"
 #include "ui/css.h"
 #include "ui/surface.h"
+#include "ui/widgets/input.h"
+#include "ui/widgets/label.h"
 #include "yasl/yasl.h"
 
 struct debug_client;
@@ -27,7 +29,18 @@ struct app {
     struct ui_box shell;
     struct ui_split_view split;
     struct ui_status_bar status;
+    /* The Save As prompt: a label and a path entry. It takes the place of
+     * the status bar while it is open. */
+    struct ui_box prompt;
+    struct ui_label prompt_label;
+    struct ui_input prompt_input;
+    /* The view that the open prompt saves, or NULL when it is closed. */
+    struct ui_editor_view *prompt_view;
+    /* An existing file that the prompt named. A second Enter replaces it. */
+    char *prompt_replace;
     struct ui_scene scene;
+    /* The app rules. They apply above the UI core rules. */
+    struct css_sheet sheet;
     struct font_instance *font;
     struct css_scale_context scale;
     uint32_t *frame;
@@ -78,6 +91,8 @@ struct app *app_create(int argc, char **argv, int *status);
  * mounts them on the surface of `a`. The caller opens the documents after
  * this call. */
 bool app_mount(struct app *a);
+/* Destroys the widgets that app_mount created and the two views. */
+void app_unmount(struct app *a);
 /* Copies the state of the active view into the status bar. */
 void app_sync_status(struct app *a);
 int app_main(int argc, char **argv);

@@ -62,6 +62,11 @@ void editor_document_accept_loss(struct editor_document *document);
 /* Writes the text to the file, atomically. A save fails with EILSEQ when the
  * document is lossy, or when the file encoding cannot hold a character. */
 bool editor_document_save(struct editor_document *document);
+/* Writes the text to the file at `path`, as editor_document_save does, and
+ * makes `path` the document path. On failure the document keeps its old
+ * path, and errno holds the cause. */
+bool editor_document_save_as(struct editor_document *document,
+                             const char *path);
 /* True when the file changed on disk since the last load or save. */
 bool editor_document_disk_changed(const struct editor_document *document);
 

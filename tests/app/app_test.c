@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,13 +31,7 @@ static void init_shell(struct app *a)
 
 static void destroy_shell(struct app *a)
 {
-    ui_surface_set_root(&a->ui, NULL);
-    ui_split_view_clear(&a->split);
-    ui_status_bar_clear(&a->status);
-    if (a->shell.widget.ops)
-        ui_widget_destroy(&a->shell.widget);
-    ui_editor_view_clear(&a->view);
-    ui_editor_view_clear(&a->alt_view);
+    app_unmount(a);
     ui_surface_destroy(&a->ui);
 }
 
@@ -652,6 +647,105 @@ static void test_bad_bom_save_keeps_bytes(void)
     puts("ok bad bom save keeps bytes");
 }
 
+/* Ctrl+S on the right pane, which has no path, opens the Save As prompt. The
+ * user types a path and presses Enter. The pane then saves to that path, and
+ * the focus goes back to it. */
+static void test_save_as_right_pane(void)
+{
+    char directory[] = "/tmp/editor-app-save-as-XXXXXX";
+    assert(mkdtemp(directory));
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/right.txt", directory);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    struct ui_widget *right = ui_editor_view_widget(&a.alt_view);
+    send_key(&a, YASL_KEY_TAB, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    assert(ui_surface_focused(&a.ui) == right);
+    type_text(&a, "right");
+
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    assert(strstr(a.title, "Save as"));
+    assert(ui_surface_focused(&a.ui) != right);
+    /* Tab and the pane keys stay in the prompt. */
+    send_key(&a, YASL_KEY_TAB, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    type_text(&a, path);
+    expect_view_text(&a.alt_view, "right");
+    send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+    expect_file(path, "right");
+    assert(ui_surface_focused(&a.ui) == right);
+    struct editor_document *document = ui_editor_view_document(&a.alt_view);
+    assert(!strcmp(editor_document_path(document), path));
+    assert(!editor_document_modified(document));
+    char status[UI_STATUS_BAR_TEXT_MAX];
+    ui_status_bar_text(&a.status, status, sizeof(status));
+    assert(!strncmp(status, "right.txt  ", 11));
+
+    /* The pane has a path now, so Ctrl+S saves at once, and a quit saves. */
+    type_text(&a, "X");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file(path, "rightX");
+    type_text(&a, "Y");
+    assert(app_request_quit(&a, false));
+    expect_file(path, "rightXY");
+    destroy_shell(&a);
+    unlink(path);
+    assert(rmdir(directory) == 0);
+    puts("ok save as right pane");
+}
+
+/* Escape closes the prompt and writes nothing. A path that names another file
+ * that exists needs a second Enter. */
+static void test_save_as_cancel_and_replace(void)
+{
+    char directory[] = "/tmp/editor-app-save-as-XXXXXX";
+    assert(mkdtemp(directory));
+    char left[PATH_MAX];
+    char other[PATH_MAX];
+    snprintf(left, sizeof(left), "%s/left.txt", directory);
+    snprintf(other, sizeof(other), "%s/other.txt", directory);
+    write_file(left, "left\n", 5);
+    write_file(other, "other\n", 6);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, left));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    struct ui_widget *pane = ui_editor_view_widget(&a.view);
+    ui_surface_focus(&a.ui, pane);
+    type_text(&a, "A");
+
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL | YASL_MOD_SHIFT, YASL_KEY_PRESS);
+    assert(strstr(a.title, "Save as"));
+    send_key(&a, YASL_KEY_ESCAPE, 0, YASL_KEY_PRESS);
+    assert(ui_surface_focused(&a.ui) == pane);
+    assert(!strcmp(a.title, left));
+    expect_file(left, "left\n");
+    expect_file(other, "other\n");
+
+    /* The entry starts with the path of the pane. Select it and type the
+     * other path. */
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL | YASL_MOD_SHIFT, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_A, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    type_text(&a, other);
+    send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+    expect_file(other, "other\n");
+    assert(strstr(a.title, "exists"));
+    send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+    expect_file(other, "Aleft\n");
+    expect_file(left, "left\n");
+    assert(ui_surface_focused(&a.ui) == pane);
+    assert(!strcmp(editor_document_path(ui_editor_view_document(&a.view)),
+                   other));
+    destroy_shell(&a);
+    unlink(left);
+    unlink(other);
+    assert(rmdir(directory) == 0);
+    puts("ok save as cancel and replace");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -681,6 +775,8 @@ int main(void)
     test_escape_cancels_fallback();
     test_lossy_load_asks_before_save();
     test_bad_bom_save_keeps_bytes();
+    test_save_as_right_pane();
+    test_save_as_cancel_and_replace();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");

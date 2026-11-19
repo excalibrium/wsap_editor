@@ -380,6 +380,31 @@ bool editor_document_save(struct editor_document *document)
     return ok;
 }
 
+bool editor_document_save_as(struct editor_document *document,
+                             const char *path)
+{
+    if (!document || !path || !*path) {
+        errno = EINVAL;
+        return false;
+    }
+    char *copy = string_copy(path);
+    if (!copy) {
+        errno = ENOMEM;
+        return false;
+    }
+    char *old = document->path;
+    document->path = copy;
+    if (editor_document_save(document)) {
+        free(old);
+        return true;
+    }
+    int error = errno;
+    free(copy);
+    document->path = old;
+    errno = error;
+    return false;
+}
+
 bool editor_document_disk_changed(const struct editor_document *document)
 {
     if (!document || !document->path)
