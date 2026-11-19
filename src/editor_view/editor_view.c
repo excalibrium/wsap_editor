@@ -754,6 +754,142 @@ static void move_vertical(struct ui_editor_view *view, int delta, bool extend)
     reveal_caret(view);
 }
 
+/* The most bytes that a caret move reads on each side of the caret. A move
+ * on a long line then costs the same as a move on a short line. */
+#define MOVE_WINDOW 4096
+
+/* The bytes of the caret line near the caret. `bytes` holds the line bytes
+ * from `start`, and `caret` is the caret offset in `bytes`. `at_line_start`
+ * and `at_line_end` tell if the window reaches the line edges. */
+struct move_window {
+    const char *bytes;
+    size_t length;
+    uint64_t start;
+    size_t caret;
+    bool at_line_start;
+    bool at_line_end;
+};
+
+/* Copies the bytes of `info` that are at most MOVE_WINDOW bytes from `caret`
+ * into the scratch buffer. The window starts and ends on a code point
+ * boundary. */
+static bool move_window_read(struct ui_editor_state *state,
+                             struct editor_line info, uint64_t caret,
+                             struct move_window *out)
+{
+    uint64_t line_end = info.start + info.length;
+    if (caret < info.start)
+        caret = info.start;
+    if (caret > line_end)
+        caret = line_end;
+    uint64_t start = caret - info.start > MOVE_WINDOW ? caret - MOVE_WINDOW
+                                                      : info.start;
+    uint64_t end = line_end - caret > MOVE_WINDOW ? caret + MOVE_WINDOW
+                                                  : line_end;
+    /* One byte past a cut end tells if the cut splits a code point. */
+    size_t length = (size_t)(end - start) + (end < line_end ? 1 : 0);
+    if (length + 1 > state->scratch_capacity) {
+        char *scratch = realloc(state->scratch, length + 1);
+        if (!scratch)
+            return false;
+        state->scratch = scratch;
+        state->scratch_capacity = length + 1;
+    }
+    char *bytes = state->scratch;
+    size_t copied = (size_t)editor_text_copy(
+        editor_document_text(state->document), start, length, bytes);
+    if (copied != length)
+        return false;
+    size_t first = 0;
+    size_t last = (size_t)(end - start);
+    size_t at = (size_t)(caret - start);
+    if (start > info.start)
+        while (first < at && ((unsigned char)bytes[first] & 0xC0) == 0x80)
+            first++;
+    if (end < line_end)
+        while (last > at && ((unsigned char)bytes[last] & 0xC0) == 0x80)
+            last--;
+    bytes[last] = '\0';
+    *out = (struct move_window){
+        .bytes = bytes + first,
+        .length = last - first,
+        .start = start + first,
+        .caret = at - first,
+        .at_line_start = start == info.start,
+        .at_line_end = end == line_end,
+    };
+    return true;
+}
+
+static bool is_blank(unsigned char byte)
+{
+    return byte == ' ' || byte == '\t';
+}
+
+/* Returns an offset before `limit` where a character starts in every scan of
+ * the line: after a printable ASCII byte and before an ASCII byte. `first`
+ * selects the first such offset, else the last. A window at the line start,
+ * or a window with no such offset, gives 0. */
+static size_t cluster_safe_start(const struct move_window *w, size_t limit,
+                                 bool first)
+{
+    if (w->at_line_start)
+        return 0;
+    for (size_t n = 1; n < limit; n++) {
+        size_t i = first ? n : limit - n;
+        unsigned char before = (unsigned char)w->bytes[i - 1];
+        unsigned char at = (unsigned char)w->bytes[i];
+        if (before >= 0x20 && before <= 0x7E && at < 0x80)
+            return i;
+    }
+    return 0;
+}
+
+static bool is_ascii_alnum(unsigned char byte)
+{
+    return (byte >= '0' && byte <= '9') || (byte >= 'A' && byte <= 'Z') ||
+           (byte >= 'a' && byte <= 'z');
+}
+
+/* Returns the last offset before the caret where a word starts in every scan
+ * of the line: after a blank and before an ASCII letter or digit. A move to
+ * the left then finds its stop at or after this offset. A window at the line
+ * start gives 0. With no such offset, the window starts at the first offset
+ * where a character starts in every scan. */
+static size_t word_safe_start(const struct move_window *w)
+{
+    if (w->at_line_start)
+        return 0;
+    for (size_t i = w->caret; i-- > 1;)
+        if (is_blank((unsigned char)w->bytes[i - 1]) &&
+            is_ascii_alnum((unsigned char)w->bytes[i]))
+            return i;
+    return cluster_safe_start(w, w->caret, true);
+}
+
+/* Returns the first offset after the caret where a stop of `unit` is in every
+ * scan of the line. For a word start, it is after a blank and before an ASCII
+ * letter or digit. For a word end, it is after an ASCII letter or digit and
+ * before a blank. A move to the right then finds its stop in the window, or
+ * stops at the window end, which is the same stop. A window at the line end,
+ * or a window with no such offset, gives the window length. */
+static size_t word_safe_end(const struct move_window *w, enum ui_edit_unit unit)
+{
+    if (w->at_line_end)
+        return w->length;
+    bool end = unit == UI_EDIT_WORD_END;
+    for (size_t i = w->caret + 1; i < w->length; i++) {
+        unsigned char before = (unsigned char)w->bytes[i - 1];
+        unsigned char at = (unsigned char)w->bytes[i];
+        if (end ? is_ascii_alnum(before) && is_blank(at)
+                : is_blank(before) && is_ascii_alnum(at))
+            return i;
+    }
+    return w->length;
+}
+
+/* Moves the caret one character. A move reads only the bytes near the caret,
+ * from an offset where a character starts in every scan of the line. */
 static void move_horizontal(struct ui_editor_view *view, bool left, bool extend)
 {
     struct ui_editor_state *state = view->state;
@@ -763,39 +899,38 @@ static void move_horizontal(struct ui_editor_view *view, bool left, bool extend)
     if (!editor_text_locate(text, state->caret_offset, &line, &column))
         return;
     struct editor_line info = line_info(state, line);
-    size_t length = 0;
-    const char *bytes = line_bytes(state, line, &length);
-    uint64_t offset = state->caret_offset;
-    if (left) {
-        if (column == 0) {
-            if (line == 0)
-                return;
-            struct editor_line prev = line_info(state, line - 1);
-            move_caret(view, prev.start + prev.length, extend);
+    if (left && column == 0) {
+        if (line == 0)
             return;
-        }
-        size_t pos = 0;
-        while (pos < column && pos < length) {
+        struct editor_line prev = line_info(state, line - 1);
+        move_caret(view, prev.start + prev.length, extend);
+        return;
+    }
+    if (!left && column >= info.length) {
+        if (line + 1 >= line_count_of(state))
+            return;
+        struct editor_line next = line_info(state, line + 1);
+        move_caret(view, next.start, extend);
+        return;
+    }
+    struct move_window w;
+    if (!move_window_read(state, info, state->caret_offset, &w))
+        return;
+    size_t pos;
+    if (left) {
+        pos = cluster_safe_start(&w, w.caret, false);
+        while (pos < w.caret) {
             int width = 0;
-            size_t next = ui_text_cluster_next(bytes, length, pos, &width);
-            if (next >= column)
+            size_t next = ui_text_cluster_next(w.bytes, w.length, pos, &width);
+            if (next >= w.caret)
                 break;
             pos = next;
         }
-        offset = info.start + pos;
     } else {
-        if (column >= info.length) {
-            if (line + 1 >= line_count_of(state))
-                return;
-            struct editor_line next = line_info(state, line + 1);
-            move_caret(view, next.start, extend);
-            return;
-        }
         int width = 0;
-        offset = info.start +
-                 ui_text_cluster_next(bytes, length, (size_t)column, &width);
+        pos = ui_text_cluster_next(w.bytes, w.length, w.caret, &width);
     }
-    move_caret(view, offset, extend);
+    move_caret(view, w.start + pos, extend);
 }
 
 /* Moves the caret to the line start. With `document` it moves to the start of
@@ -840,25 +975,33 @@ static void move_end(struct ui_editor_view *view, bool document, bool extend)
 /* Moves the caret by one word, as Ctrl+Left and Ctrl+Right do. `ui_text_move`
  * finds the stop, so a stop is always on a character boundary. The move stays
  * in the caret line. At a line edge the caret goes to the next line, as one
- * character move does, so it never lands between CR and LF. */
+ * character move does, so it never lands between CR and LF. The move reads
+ * only the bytes near the caret, between offsets where a word starts or ends
+ * in every scan of the line. */
 static void move_word(struct ui_editor_view *view, enum ui_edit_unit unit,
                       bool left, bool extend)
 {
     struct ui_editor_state *state = view->state;
     uint32_t line = line_of(state, state->caret_offset);
     struct editor_line info = line_info(state, line);
-    size_t length = 0;
-    const char *bytes = line_bytes(state, line, &length);
-    size_t pos = state->caret_offset > info.start
-                     ? (size_t)(state->caret_offset - info.start) : 0;
-    if (pos > length)
-        pos = length;
-    if (left ? pos == 0 : pos >= length) {
+    uint64_t column = state->caret_offset > info.start
+                          ? state->caret_offset - info.start : 0;
+    if (left ? column == 0 : column >= info.length) {
         move_horizontal(view, left, extend);
         return;
     }
-    pos = ui_text_move(bytes, length, pos, unit, left);
-    move_caret(view, info.start + (pos > length ? length : pos), extend);
+    struct move_window w;
+    if (!move_window_read(state, info, state->caret_offset, &w))
+        return;
+    size_t start = word_safe_start(&w);
+    size_t end = word_safe_end(&w, unit);
+    if (start > w.caret)
+        start = w.caret;
+    if (end < w.caret)
+        end = w.caret;
+    size_t pos = start + ui_text_move(w.bytes + start, end - start,
+                                      w.caret - start, unit, left);
+    move_caret(view, w.start + (pos > w.length ? w.length : pos), extend);
 }
 
 static void move_page(struct ui_editor_view *view, bool up, bool extend)
