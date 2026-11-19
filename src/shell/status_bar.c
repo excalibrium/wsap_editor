@@ -42,30 +42,52 @@ static const char *base_name(const char *name)
     return slash && slash[1] ? slash + 1 : name;
 }
 
+/* Returns the largest length up to `room` that ends on a code point
+ * boundary of `name`. */
+static size_t name_cut(const char *name, size_t length, size_t room)
+{
+    if (length <= room)
+        return length;
+    size_t cut = room;
+    while (cut > 0 && ((unsigned char)name[cut] & 0xC0) == 0x80)
+        cut--;
+    return cut;
+}
+
+/* Writes the status line. The fixed fields come first: the modified flag, the
+ * caret, the encoding, and the line ending. The name gets the space that is
+ * left, and a cut ends on a code point boundary. */
 static size_t status_text(const struct ui_status_state *state, char *out,
                           size_t capacity)
 {
-    if (!state) {
-        if (out && capacity)
-            out[0] = '\0';
+    if (out && capacity)
+        out[0] = '\0';
+    if (!state || !out || !capacity)
         return 0;
-    }
-    uint64_t line = (uint64_t)state->line + 1;
-    uint64_t column = (uint64_t)state->column + 1;
-    int length = snprintf(out, capacity, "%s%s  Ln %llu, Col %llu  %s  %s",
-                          base_name(status_name(state)),
-                          state->modified ? "*" : "",
-                          (unsigned long long)line,
-                          (unsigned long long)column,
-                          state->encoding[0] ? state->encoding : "UTF-8",
-                          state->ending[0] ? state->ending : "LF");
-    /* snprintf reports the length of the whole line. The bar holds only the
-     * bytes that fit, so it must not report more than it wrote. */
-    if (length < 0)
+    char tail[96];
+    int tail_length = snprintf(tail, sizeof(tail), "%s  Ln %llu, Col %llu  %s  %s",
+                               state->modified ? "*" : "",
+                               (unsigned long long)state->line + 1,
+                               (unsigned long long)state->column + 1,
+                               state->encoding[0] ? state->encoding : "UTF-8",
+                               state->ending[0] ? state->ending : "LF");
+    if (tail_length < 0)
         return 0;
-    if (capacity && (size_t)length >= capacity)
+    size_t fixed = (size_t)tail_length < sizeof(tail) ? (size_t)tail_length
+                                                      : sizeof(tail) - 1;
+    if (fixed >= capacity) {
+        /* The buffer cannot hold the fixed fields. The fields are ASCII, so
+         * any cut is a code point boundary. */
+        memcpy(out, tail, capacity - 1);
+        out[capacity - 1] = '\0';
         return capacity - 1;
-    return (size_t)length;
+    }
+    const char *name = base_name(status_name(state));
+    size_t take = name_cut(name, strlen(name), capacity - 1 - fixed);
+    memcpy(out, name, take);
+    memcpy(out + take, tail, fixed);
+    out[take + fixed] = '\0';
+    return take + fixed;
 }
 
 /* The inner area of the bar, in local coordinates. */

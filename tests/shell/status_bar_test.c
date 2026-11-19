@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -118,12 +119,63 @@ static void test_long_path(void)
     puts("ok long path");
 }
 
+/* True when `text` holds only whole UTF-8 sequences. */
+static bool whole_utf8(const char *text, size_t length)
+{
+    size_t i = 0;
+    while (i < length) {
+        unsigned char lead = (unsigned char)text[i];
+        size_t count = lead < 0x80 ? 1 : (lead & 0xE0) == 0xC0 ? 2
+                     : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4
+                                                                         : 0;
+        if (!count || i + count > length)
+            return false;
+        for (size_t k = 1; k < count; k++)
+            if (((unsigned char)text[i + k] & 0xC0) != 0x80)
+                return false;
+        i += count;
+    }
+    return true;
+}
+
+/* A name that does not fit is cut, and the fixed fields stay. The cut does
+ * not split a UTF-8 sequence. */
+static void test_long_name_keeps_fields(void)
+{
+    struct fixture f;
+    init(&f, NULL);
+    /* Two ASCII bytes, then two-byte characters. A byte cut at an odd
+     * offset splits a character. */
+    static char name[5001];
+    name[0] = 'a';
+    name[1] = 'a';
+    for (size_t i = 2; i + 1 < sizeof(name); i += 2) {
+        name[i] = (char)0xC3;
+        name[i + 1] = (char)0xA9;
+    }
+    name[sizeof(name) - 1] = '\0';
+    ui_status_bar_set_name(&f.bar, name);
+    ui_status_bar_set_modified(&f.bar, true);
+    static char out[UI_STATUS_BAR_TEXT_MAX];
+    size_t length = ui_status_bar_text(&f.bar, out, sizeof(out));
+    assert(length < sizeof(out));
+    assert(strlen(out) == length);
+    assert(whole_utf8(out, length));
+    const char tail[] = "*  Ln 1, Col 1  UTF-8  LF";
+    assert(length > sizeof(tail) - 1);
+    assert(!strcmp(out + length - (sizeof(tail) - 1), tail));
+    assert(!strncmp(out, "aa\xC3\xA9", 4));
+    destroy(&f);
+    puts("ok long name keeps fields");
+}
+
 int main(void)
 {
     test_fields();
     test_modified_flag();
     test_height();
     test_long_path();
+    test_long_name_keeps_fields();
     ui_widget_shutdown();
     puts("status-bar-test: all tests passed");
     return 0;

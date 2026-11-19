@@ -49,7 +49,8 @@ void ui_status_bar_set_modified(struct ui_status_bar *bar, bool modified);
 
 /* Writes the status line to `out`. The line has the form
  * "name[*]  Ln L, Col C  encoding  ending". Returns the length of the line
- * without its terminator. A small buffer cuts the text. */
+ * without its terminator. A small buffer cuts the name first, on a code point
+ * boundary. The fixed fields stay. */
 size_t ui_status_bar_text(const struct ui_status_bar *bar, char *out,
                           size_t capacity);
 /* The preferred height of the bar in pixels. It resolves the height rule of
