@@ -167,8 +167,11 @@ static int ui_button(unsigned button)
     }
 }
 
-static struct ui_event ui_pointer(const struct yasl_event *event)
+static struct ui_event ui_pointer(const struct app *a,
+                                  const struct yasl_event *event)
 {
+    struct vector2i pos =
+        app_point_pixels(event->x, event->y, a->scale.dpi_scale);
     enum ui_pointer_kind kind = UI_POINTER_MOTION;
     if (event->action == YASL_POINTER_DOWN)
         kind = UI_POINTER_PRESS;
@@ -177,20 +180,23 @@ static struct ui_event ui_pointer(const struct yasl_event *event)
     else if (event->action == YASL_POINTER_LEAVE)
         kind = UI_POINTER_LEAVE;
     return ui_event_pointer((struct ui_pointer_event){
-        .pos = { .x = (int)event->x, .y = (int)event->y },
+        .pos = pos,
         .button = ui_button(event->pointer.button),
         .mods = ui_mods(event->mods),
         .kind = kind,
     }, event->time_ns / 1000000u);
 }
 
-static struct ui_event ui_scroll(const struct yasl_event *event)
+static struct ui_event ui_scroll(const struct app *a,
+                                 const struct yasl_event *event)
 {
+    struct vector2i pos =
+        app_point_pixels(event->x, event->y, a->scale.dpi_scale);
     int lines = (int)event->scroll.lines_y;
     if (lines == 0 && event->scroll.pixels_y != 0)
         lines = (int)(event->scroll.pixels_y / 20.0);
     return ui_event_pointer((struct ui_pointer_event){
-        .pos = { .x = (int)event->x, .y = (int)event->y },
+        .pos = pos,
         .button = POINTER_WHEEL_UP,
         .scroll_lines = -lines,
         .mods = ui_mods(event->mods),
@@ -289,7 +295,7 @@ static bool app_save(struct app *a)
 /* Applies the close policy. A modified document with a path saves. A modified
  * untitled document needs a second request. On refusal the window stays open
  * and its title states why. */
-static bool app_request_quit(struct app *a, bool discard)
+bool app_request_quit(struct app *a, bool discard)
 {
     bool take = discard || a->quit_armed;
     enum ui_editor_close_result result =
@@ -319,6 +325,39 @@ static bool app_request_quit(struct app *a, bool discard)
     return false;
 }
 
+/* Rebuilds the font and the layout scale for a surface scale. */
+static bool app_apply_scale(struct app *a, double scale)
+{
+    if (!a)
+        return false;
+    if (!isfinite(scale) || scale <= 0.0)
+        scale = 1.0;
+    float dpi = (float)scale;
+    if (a->font && fabsf(dpi - a->scale.dpi_scale) < 0.001f) {
+        /* The font already matches. The surface still needs the scale. */
+        ui_surface_set_scale(&a->ui, a->scale);
+        return true;
+    }
+    struct font_desc desc = {
+        .size = { .pt = 13, .scale_120 = (uint32_t)lround(scale * 120.0) },
+    };
+    struct font_instance *font = font_instance_acquire(&desc);
+    if (!font)
+        return false;
+    if (a->font)
+        font_instance_unref(a->font);
+    a->font = font;
+    font_bind_thread(font);
+    const struct font_metrics *metrics = font_instance_metrics(font);
+    a->scale = (struct css_scale_context){
+        .dpi_scale = dpi,
+        .cell_w = (float)metrics->cell_w,
+        .cell_h = (float)metrics->cell_h,
+    };
+    ui_surface_set_scale(&a->ui, a->scale);
+    return true;
+}
+
 static void on_event(void *userdata, const yasl_event *event)
 {
     struct app *a = userdata;
@@ -328,7 +367,10 @@ static void on_event(void *userdata, const yasl_event *event)
         app_request_quit(a, false);
         return;
     case YASL_EVENT_REFRESH:
+        app_draw(a);
+        return;
     case YASL_EVENT_WINDOW:
+        app_apply_scale(a, event->window.scale);
         app_draw(a);
         return;
     case YASL_EVENT_KEY: {
@@ -357,12 +399,12 @@ static void on_event(void *userdata, const yasl_event *event)
         break;
     }
     case YASL_EVENT_POINTER: {
-        struct ui_event ui = ui_pointer(event);
+        struct ui_event ui = ui_pointer(a, event);
         ui_surface_dispatch(&a->ui, &ui);
         break;
     }
     case YASL_EVENT_SCROLL: {
-        struct ui_event ui = ui_scroll(event);
+        struct ui_event ui = ui_scroll(a, event);
         ui_surface_dispatch(&a->ui, &ui);
         break;
     }
@@ -451,7 +493,10 @@ struct app *app_create(int argc, char **argv)
         app_destroy(a);
         return NULL;
     }
-    a->font = font_instance_default();
+    struct font_desc font_desc = {
+        .size = { .pt = 13, .scale_120 = 120 },
+    };
+    a->font = font_instance_acquire(&font_desc);
     if (!a->font) {
         fprintf(stderr, "wsap_editor: no font instance\n");
         render_shutdown();
@@ -506,7 +551,7 @@ struct app *app_create(int argc, char **argv)
     };
     ui_surface_init(&a->ui, &host, a);
     ui_surface_set_sheet(&a->ui, css_default_sheet());
-    ui_surface_set_scale(&a->ui, a->scale);
+    app_apply_scale(a, yasl_surface_get_info(a->surface).scale);
     ui_surface_resize(&a->ui, (struct vector2i){.x = a->width, .y = a->height});
 
     ui_editor_view_init(&a->view);
@@ -532,6 +577,9 @@ struct app *app_create(int argc, char **argv)
         return NULL;
     }
     ui_surface_set_default_focus(&a->ui, root);
+    /* The clipboard host needs a focused widget. The editor takes the focus
+     * before the first click so that Ctrl+V works at once. */
+    ui_surface_focus(&a->ui, root);
 
     if (a->debug_path && !app_debug_start(a)) {
         fprintf(stderr, "wsap_editor: cannot listen on %s\n", a->debug_path);
@@ -624,6 +672,10 @@ void app_destroy(struct app *a)
     if (a->loop) {
         yasl_shutdown();
         yasl_loop_destroy(a->loop);
+    }
+    if (a->font) {
+        font_instance_unref(a->font);
+        a->font = NULL;
     }
     render_shutdown();
     free(a->frame);

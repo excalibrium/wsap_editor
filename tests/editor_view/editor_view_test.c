@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "app/app.h"
 #include "editor/annotations.h"
 #include "editor/document.h"
 #include "editor_view/editor_view.h"
@@ -44,7 +45,7 @@ static void copy_text(void *userdata, const char *text)
     assert(f->copied);
 }
 
-static void init(struct fixture *f, struct vector2i size)
+static void init_scale(struct fixture *f, struct vector2i size, float dpi)
 {
     *f = (struct fixture){0};
     const struct ui_surface_host host = {
@@ -53,11 +54,16 @@ static void init(struct fixture *f, struct vector2i size)
     };
     ui_surface_init(&f->surface, &host, f);
     ui_surface_set_scale(&f->surface, (struct css_scale_context){
-        .dpi_scale = 1, .cell_w = 8, .cell_h = 16,
+        .dpi_scale = dpi, .cell_w = 8 * dpi, .cell_h = 16 * dpi,
     });
     ui_editor_view_init(&f->view);
     ui_surface_set_root(&f->surface, ui_editor_view_widget(&f->view));
     ui_surface_resize(&f->surface, size);
+}
+
+static void init(struct fixture *f, struct vector2i size)
+{
+    init_scale(f, size, 1);
 }
 
 static void destroy(struct fixture *f)
@@ -514,6 +520,52 @@ static void test_close_policy(void)
     unlink(path);
 }
 
+/* At a scale of two, the layout uses a cell that is twice as tall, and a
+ * logical pointer at the middle maps to the middle cell. */
+static void test_high_dpi_layout_and_pointer(void)
+{
+    static const char text[] =
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n"
+        "0123456789abcdefghij\n";
+
+    struct fixture one;
+    init_scale(&one, (struct vector2i){ .x = 400, .y = 320 }, 1);
+    assert(ui_editor_view_set_text(&one.view, text, sizeof(text) - 1));
+    paint(&one);
+    int scale_one_height = ui_editor_view_line_height(&one.view, 0);
+    assert(scale_one_height == 16);
+    destroy(&one);
+
+    struct fixture two;
+    init_scale(&two, (struct vector2i){ .x = 400, .y = 320 }, 2);
+    assert(ui_editor_view_set_text(&two.view, text, sizeof(text) - 1));
+    paint(&two);
+    int scale_two_height = ui_editor_view_line_height(&two.view, 0);
+    assert(scale_two_height == 2 * scale_one_height);
+
+    /* The logical window is 200 by 160. Its middle is (100, 80), which is
+     * pixel (200, 160). The gutter is five cells wide, so the middle pixel
+     * maps to line 5 and column 7. */
+    struct vector2i point = app_point_pixels(100, 80, 2);
+    assert(point.x == 200 && point.y == 160);
+    struct editor_position position =
+        ui_editor_view_position_at(&two.view, point);
+    assert(position.line == 5);
+    assert(position.character == 7);
+    destroy(&two);
+    puts("ok high dpi layout and pointer");
+}
+
 int main(void)
 {
     ui_widget_shutdown();
@@ -533,6 +585,7 @@ int main(void)
     test_scroll_frame_cost();
     test_close_policy();
     test_paste_command();
+    test_high_dpi_layout_and_pointer();
     ui_widget_shutdown();
     puts("editor-view-test: all tests passed");
     return 0;

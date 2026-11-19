@@ -2,6 +2,7 @@
 #define WSAP_EDITOR_APP_H
 
 #include <stdbool.h>
+#include <math.h>
 #include <stdint.h>
 
 #include "editor_view/editor_view.h"
@@ -42,12 +43,26 @@ struct app {
     struct vector2i pointer;
 };
 
+/* Converts a logical surface point to physical pixels. YASL reports pointer
+ * and scroll positions in logical units. The UI lays out and paints in
+ * pixels. */
+static inline struct vector2i app_point_pixels(double x, double y,
+                                               double dpi_scale)
+{
+    float scale = ui_dpi_scale((float)dpi_scale);
+    return (struct vector2i){
+        .x = (int)lroundf((float)x * scale),
+        .y = (int)lroundf((float)y * scale),
+    };
+}
+
 struct app *app_create(int argc, char **argv);
 int app_run(struct app *a);
 void app_destroy(struct app *a);
 void app_draw(struct app *a);
 void app_scroll(struct app *a, int lines);
 
+bool app_request_quit(struct app *a, bool discard);
 bool app_debug_start(struct app *a);
 void app_debug_stop(struct app *a);
 

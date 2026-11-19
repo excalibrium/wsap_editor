@@ -652,8 +652,8 @@ static bool cmd_quit(struct app *a, int argc, char **argv,
     (void)argv;
     (void)error;
     (void)capacity;
-    json_bool(j, true);
-    yasl_loop_quit(a->loop);
+    /* A debug quit follows the same policy as Ctrl+Q. */
+    json_bool(j, app_request_quit(a, false));
     return true;
 }
 
