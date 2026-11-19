@@ -52,17 +52,19 @@ static int split_axis(const struct ui_split_view *split)
 }
 
 /* Resolves the thickness of a divider. The split-divider part of the sheet
- * sets it on the main axis. */
+ * sets it on the main axis. The fallback is in logical pixels, so it follows
+ * the scale of the surface. */
 static int split_divider_extent(const struct ui_widget *widget)
 {
     const struct ui_split_view *split = split_of(widget);
     int axis = split_axis(split);
     struct css_style style =
         ui_widget_part_style(widget, "split-divider", CSS_PSEUDO_NONE);
-    int extent = ui_css_resolve_int(style.size[axis], 0,
-                                    SPLIT_DIVIDER_FALLBACK,
+    int fallback = ui_px(widget->style_scale.dpi_scale,
+                         SPLIT_DIVIDER_FALLBACK);
+    int extent = ui_css_resolve_int(style.size[axis], 0, (float)fallback,
                                     &widget->style_scale, true);
-    return extent > 0 ? extent : SPLIT_DIVIDER_FALLBACK;
+    return extent > 0 ? extent : fallback;
 }
 
 /* Resolves the minimum extent of a pane. The min-width or min-height rule of
@@ -114,7 +116,9 @@ static void let_go(struct ui_split_view *split)
 }
 
 /* Gives the divider a new place. The two neighbours keep the sum of their
- * extents. A neighbour cannot shrink below the minimum of its pane. */
+ * extents. A neighbour cannot shrink below the minimum of its pane. A pointer
+ * that did not move on the split axis changes nothing, so a click on the
+ * divider keeps the ratio. */
 static void drag_divider(struct ui_split_view *split, struct vector2i pos)
 {
     struct ui_split_state *state = split->state;
@@ -182,10 +186,11 @@ static void split_layout(struct ui_widget *widget, struct rect2i bounds)
     }
     if (!(total_weight > 0.0f))
         total_weight = (float)count;
+    int64_t fit_sum = min_sum;
 
     int cursor = content.pos.v[axis];
     int used = 0;
-    int64_t reserve = min_sum;
+    int64_t reserve = fit_sum;
     for (size_t i = 0; i < count; i++) {
         struct ui_split_pane *pane = &state->panes[i];
         int minimum = split_pane_min(pane->widget, axis);
