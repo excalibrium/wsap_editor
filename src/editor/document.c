@@ -432,6 +432,8 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     document->base = (struct editor_file_state){0};
     if (document->path)
         editor_file_state_get(document->path, &document->base);
+    /* Keep the encoding of the file, so a save writes the same bytes. */
+    document->encoding = recovery.encoding;
     document->base_hash = recovery.base_hash;
     document->base_length = recovery.base_length;
     editor_undo_clear(document->undo);

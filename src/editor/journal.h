@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "editor/encoding.h"
 #include "editor/file.h"
 
 /* The state that a recovery journal starts from. */
@@ -55,6 +56,8 @@ struct editor_recovery {
     size_t base_length;
     uint64_t caret;
     uint64_t anchor;
+    /* The encoding of the base file. The document saves in it again. */
+    struct editor_encoding_info encoding;
     /* The recovered text. It is NUL terminated. */
     char *text;
     size_t length;

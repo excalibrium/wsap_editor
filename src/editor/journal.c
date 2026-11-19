@@ -477,9 +477,9 @@ enum editor_journal_result editor_journal_replay(const char *path,
          * and a non-UTF-8 encoding change the byte length, and the recorded
          * offsets are document offsets. */
         size_t decoded_length = 0;
+        recovery->encoding = editor_encoding_detect(base, base_length);
         char *decoded = editor_encoding_decode(
-            base, base_length, editor_encoding_detect(base, base_length),
-            &decoded_length);
+            base, base_length, recovery->encoding, &decoded_length);
         if (!decoded) {
             result = EDITOR_JOURNAL_ERROR;
             goto finish;

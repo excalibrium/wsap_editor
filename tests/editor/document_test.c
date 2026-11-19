@@ -35,6 +35,18 @@ static void expect_file(const char *path, const char *expected)
     free(bytes);
 }
 
+/* Compares the file bytes with a range, so a NUL byte is no problem. */
+static void expect_file_bytes(const char *path, const char *expected,
+                              size_t expected_length)
+{
+    size_t length = 0;
+    char *bytes = editor_file_read(path, &length);
+    assert(bytes);
+    assert(length == expected_length);
+    assert(memcmp(bytes, expected, length) == 0);
+    free(bytes);
+}
+
 static void expect_document(const struct editor_document *document,
                             const char *expected)
 {
@@ -380,6 +392,66 @@ static void test_journal_after_undo(const char *directory)
     unlink(path);
 }
 
+/* A recovery keeps the file encoding. A UTF-16LE file with a byte order mark
+ * and a Latin-1 file must save in their own encoding, not in UTF-8. */
+static void test_journal_restore_encoding(const char *directory)
+{
+    char path[PATH_MAX];
+    char journal[PATH_MAX];
+    /* "ab\n" in UTF-16LE with a byte order mark: FF FE 61 00 62 00 0A 00. */
+    snprintf(path, sizeof(path), "%s/utf16.txt", directory);
+    snprintf(journal, sizeof(journal), "%s/utf16.journal", directory);
+    write_file(path, "\xFF\xFE" "a\0b\0\n\0", 8);
+
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_encoding(document).encoding ==
+           EDITOR_ENCODING_UTF16_LE);
+    assert(editor_document_encoding(document).bom);
+    assert(editor_document_journal_attach(document, journal));
+    assert(editor_document_insert(document, 2, "x", 1));
+    editor_document_destroy(document);
+
+    document = editor_document_create();
+    uint64_t caret = 0;
+    uint64_t anchor = 0;
+    assert(editor_document_restore(document, journal, &caret, &anchor) ==
+           EDITOR_JOURNAL_OK);
+    expect_document(document, "abx\n");
+    assert(editor_document_encoding(document).encoding ==
+           EDITOR_ENCODING_UTF16_LE);
+    assert(editor_document_encoding(document).bom);
+    assert(editor_document_save(document));
+    expect_file_bytes(path, "\xFF\xFE" "a\0b\0x\0\n\0", 10);
+    editor_document_destroy(document);
+    unlink(journal);
+    unlink(path);
+
+    snprintf(path, sizeof(path), "%s/latin1-enc.txt", directory);
+    snprintf(journal, sizeof(journal), "%s/latin1-enc.journal", directory);
+    write_file(path, "caf\xE9\n", 5);
+    document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_encoding(document).encoding == EDITOR_ENCODING_LATIN1);
+    assert(editor_document_journal_attach(document, journal));
+    /* The text is "caf\xC3\xA9\n": the insert goes after the e acute. */
+    assert(editor_document_insert(document, 5, "!", 1));
+    editor_document_destroy(document);
+
+    document = editor_document_create();
+    assert(editor_document_restore(document, journal, &caret, &anchor) ==
+           EDITOR_JOURNAL_OK);
+    expect_document(document, "caf\xC3\xA9!\n");
+    assert(editor_document_encoding(document).encoding == EDITOR_ENCODING_LATIN1);
+    assert(editor_document_save(document));
+    expect_file(path, "caf\xE9!\n");
+    editor_document_destroy(document);
+    unlink(journal);
+    unlink(path);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/editor-document-XXXXXX";
@@ -393,6 +465,7 @@ int main(void)
     test_journal_restore(directory);
     test_journal_restore_bom(directory);
     test_journal_restore_latin1(directory);
+    test_journal_restore_encoding(directory);
     test_journal_after_save(directory);
     test_journal_after_undo(directory);
     assert(rmdir(directory) == 0);
