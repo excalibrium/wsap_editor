@@ -67,6 +67,8 @@ struct editor_recovery {
     struct editor_encoding_info encoding;
     /* The decode of the base file lost bytes. */
     bool lossy;
+    /* The base file starts with a UTF-8 mark, but it is not UTF-8. */
+    bool mark_ignored;
     /* The recovered text. It is NUL terminated. */
     char *text;
     size_t length;

@@ -55,6 +55,11 @@ bool editor_document_modified(const struct editor_document *document);
  * U+FFFD in place of the bytes that it lost, so a save would change those
  * bytes. A save then fails with EILSEQ and writes nothing. */
 bool editor_document_lossy(const struct editor_document *document);
+/* True when the file starts with a UTF-8 byte order mark, but the bytes after
+ * it are not UTF-8. The load then used a single-byte encoding, and the mark
+ * is three characters of the text. A UTF-8 save re-encodes every non-ASCII
+ * byte of the file, the mark too. */
+bool editor_document_mark_ignored(const struct editor_document *document);
 /* Clears the lossy flag. Call it when the user accepts the loss. The next
  * save then writes U+FFFD in the file encoding. */
 void editor_document_accept_loss(struct editor_document *document);

@@ -399,6 +399,15 @@ static bool app_save_document(struct app *a, struct editor_document *document,
                  "wsap_editor - %s lost bytes on load - "
                  "save again to write U+FFFD for them",
                  document_name(document));
+    } else if (error == EILSEQ && editor_document_mark_ignored(document)) {
+        a->save_fallback = document;
+        snprintf(title, sizeof(title),
+                 "wsap_editor - %s cannot hold a character of %s - "
+                 "the file starts with a UTF-8 mark but is not UTF-8 - "
+                 "save again to write UTF-8, which re-encodes every "
+                 "non-ASCII byte",
+                 editor_encoding_name(editor_document_encoding(document).encoding),
+                 document_name(document));
     } else if (error == EILSEQ) {
         a->save_fallback = document;
         snprintf(title, sizeof(title),

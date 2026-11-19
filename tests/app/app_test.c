@@ -926,6 +926,35 @@ static void test_save_as_directory(void)
     puts("ok save as directory");
 }
 
+/* A file with a UTF-8 mark and Latin-1 bytes after it loads as Latin-1. The
+ * UTF-8 fallback then changes every non-ASCII byte, the mark too. The title
+ * says so, and the change still needs the second request. */
+static void test_bad_mark_fallback_title(void)
+{
+    static const char bytes[] = "\xEF\xBB\xBF" "a\xE9\n";
+    static const char utf8[] = "\xE2\x86\x92" "\xC3\xAF\xC2\xBB\xC2\xBF"
+                               "a\xC3\xA9\n";
+    char path[] = "/tmp/editor-app-bad-mark-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, bytes, sizeof(bytes) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    type_text(&a, "\xE2\x86\x92");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, bytes, sizeof(bytes) - 1);
+    assert(strstr(a.title, "re-encodes every non-ASCII byte"));
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, utf8, sizeof(utf8) - 1);
+    assert(strstr(a.title, "saved as UTF-8"));
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok bad mark fallback title");
+}
+
 /* A caret key on a long line reads the text near the caret, and the status
  * bar column follows it without a count of the line. One key through the app
  * costs less than a millisecond on a line of 8 MiB. */
@@ -1003,6 +1032,7 @@ int main(void)
     test_save_as_refuses_other_pane_file();
     test_save_refuses_disk_change();
     test_save_as_directory();
+    test_bad_mark_fallback_title();
     test_long_line_key_cost();
     test_dpi_conversion();
     ui_widget_shutdown();

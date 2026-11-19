@@ -27,7 +27,18 @@ struct editor_document {
     struct editor_encoding_info encoding;
     /* The load lost bytes of the file, and no save wrote the text yet. */
     bool lossy;
+    /* The file starts with a UTF-8 byte order mark, but it is not UTF-8. */
+    bool mark_ignored;
 };
+
+/* True when `bytes` start with a UTF-8 byte order mark, but `encoding` is not
+ * UTF-8. The detection then ignored the mark. */
+static bool ignores_mark(const char *bytes, size_t length,
+                         struct editor_encoding_info encoding)
+{
+    return bytes && length >= 3 && memcmp(bytes, "\xEF\xBB\xBF", 3) == 0 &&
+           encoding.encoding != EDITOR_ENCODING_UTF8;
+}
 
 static char *string_copy(const char *text)
 {
@@ -133,6 +144,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
             return false;
         document->encoding = (struct editor_encoding_info){0};
         document->lossy = false;
+        document->mark_ignored = false;
         set_path(document, NULL);
         document->base = (struct editor_file_state){0};
         document->base_hash = editor_file_hash("", 0);
@@ -162,6 +174,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
     }
     document->encoding = encoding;
     document->lossy = lossy;
+    document->mark_ignored = ignores_mark(bytes, length, encoding);
     bool ok = set_path(document, path);
     if (ok) {
         document->base = (struct editor_file_state){0};
@@ -330,6 +343,11 @@ bool editor_document_lossy(const struct editor_document *document)
     return document && document->lossy;
 }
 
+bool editor_document_mark_ignored(const struct editor_document *document)
+{
+    return document && document->mark_ignored;
+}
+
 void editor_document_accept_loss(struct editor_document *document)
 {
     if (document)
@@ -358,6 +376,8 @@ bool editor_document_save(struct editor_document *document)
     struct editor_file_state state;
     bool ok = editor_file_save(document->path, file_bytes, file_length, &state);
     if (ok) {
+        document->mark_ignored = ignores_mark(file_bytes, file_length,
+                                              document->encoding);
         document->base = state;
         document->base_hash = editor_file_hash(file_bytes, file_length);
         document->base_length = length;
@@ -480,6 +500,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     /* Keep the encoding of the file, so a save writes the same bytes. */
     document->encoding = recovery.encoding;
     document->lossy = recovery.lossy;
+    document->mark_ignored = recovery.mark_ignored;
     document->base_hash = recovery.base_hash;
     document->base_length = recovery.base_length;
     editor_undo_clear(document->undo);
