@@ -260,6 +260,58 @@ static void test_journal_restore(const char *directory)
     unlink(path);
 }
 
+/* A delete keeps the journal on. A recovery after typing, a Backspace run,
+ * a Delete run, and a range delete gives the live text. */
+static void test_journal_restore_deletes(const char *directory)
+{
+    char path[PATH_MAX];
+    char journal[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/deletes.txt", directory);
+    snprintf(journal, sizeof(journal), "%s/deletes.journal", directory);
+    write_file(path, "base\n", 5);
+
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_journal_attach(document, journal));
+    assert(editor_document_insert(document, 0, "a", 1));
+    assert(editor_document_insert(document, 1, "b", 1));
+    assert(editor_document_insert(document, 2, "c", 1));
+    assert(editor_document_insert(document, 3, "d", 1));
+    expect_document(document, "abcdbase\n");
+    /* A Backspace run at offset 4: d, then c. */
+    assert(editor_document_delete(document, 3, 1));
+    assert(editor_document_delete(document, 2, 1));
+    /* A Delete run at offset 1: b, then a. */
+    editor_document_break_undo(document);
+    assert(editor_document_delete(document, 0, 1));
+    assert(editor_document_delete(document, 0, 1));
+    /* A range delete, as a cut of a selection does. */
+    assert(editor_document_replace(document, 0, 2, NULL, 0));
+    expect_document(document, "se\n");
+    assert(editor_document_journal_ok(document));
+
+    size_t live_length = 0;
+    char *live = editor_text_dup(editor_document_text(document), &live_length);
+    assert(live);
+    editor_document_destroy(document);
+
+    document = editor_document_create();
+    assert(editor_document_restore(document, journal, NULL, NULL) ==
+           EDITOR_JOURNAL_OK);
+    const struct editor_text *text = editor_document_text(document);
+    assert(editor_text_length(text) == live_length);
+    char *restored = editor_text_dup(text, NULL);
+    assert(restored);
+    assert(memcmp(restored, live, live_length) == 0);
+    free(restored);
+    free(live);
+    editor_document_destroy(document);
+    expect_file(path, "base\n");
+    unlink(journal);
+    unlink(path);
+}
+
 /* A recovery decodes the base file as a load does. The recorded offsets are
  * document offsets, so a byte order mark must not move them. */
 static void test_journal_restore_bom(const char *directory)
@@ -494,6 +546,7 @@ int main(void)
     test_external_change(directory);
     test_permissions(directory);
     test_journal_restore(directory);
+    test_journal_restore_deletes(directory);
     test_journal_restore_bom(directory);
     test_journal_restore_bom_clean(directory);
     test_journal_restore_latin1(directory);

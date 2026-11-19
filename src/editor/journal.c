@@ -212,7 +212,8 @@ bool editor_journal_edit(struct editor_journal *journal, uint64_t offset,
                          uint64_t remove, const char *insert,
                          size_t insert_length)
 {
-    if (!journal || !insert)
+    /* A delete has no inserted bytes, so `insert` can be NULL. */
+    if (!journal || (!insert && insert_length > 0))
         return false;
     struct payload payload = { .ok = true };
     payload_u64(&payload, offset);

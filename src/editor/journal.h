@@ -24,7 +24,8 @@ struct editor_journal;
 /* Creates the journal and writes the session record. */
 struct editor_journal *editor_journal_create(const char *path,
                                              const struct editor_session *session);
-/* Appends one edit record: `remove` bytes at `offset` became `insert`. */
+/* Appends one edit record: `remove` bytes at `offset` became `insert`.
+ * `insert` can be NULL when `insert_length` is 0, as for a delete. */
 bool editor_journal_edit(struct editor_journal *journal, uint64_t offset,
                          uint64_t remove, const char *insert,
                          size_t insert_length);
