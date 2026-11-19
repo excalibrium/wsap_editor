@@ -33,3 +33,10 @@ foreach source : view_test_src
                           include_directories: inc,
                           dependencies: framework_deps))
 endforeach
+
+# The app shell test links the app library. It has no window.
+app_test = executable('app_test', 'app/app_test.c',
+                      link_with: app_lib,
+                      include_directories: inc,
+                      dependencies: framework_deps)
+test('app_test', app_test)

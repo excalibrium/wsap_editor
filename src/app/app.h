@@ -56,7 +56,10 @@ static inline struct vector2i app_point_pixels(double x, double y,
     };
 }
 
-struct app *app_create(int argc, char **argv);
+/* Returns the app, or NULL with `status` set to the exit status of the
+ * process: 0 for --help and 2 for every startup failure. */
+struct app *app_create(int argc, char **argv, int *status);
+int app_main(int argc, char **argv);
 int app_run(struct app *a);
 void app_destroy(struct app *a);
 void app_draw(struct app *a);

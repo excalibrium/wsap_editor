@@ -8,6 +8,7 @@
 #include "ui/debug.h"
 #include "render/render.h"
 #include "render/scene_paint.h"
+#include "ui/ui.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -434,8 +435,11 @@ static void on_event(void *userdata, const yasl_event *event)
     }
 }
 
-struct app *app_create(int argc, char **argv)
+struct app *app_create(int argc, char **argv, int *status)
 {
+    /* Every failure path reports 2 until the app is complete. */
+    if (status)
+        *status = 2;
     struct app *a = calloc(1, sizeof(*a));
     if (!a)
         return NULL;
@@ -447,6 +451,8 @@ struct app *app_create(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help")) {
             app_usage(stdout);
+            if (status)
+                *status = 0;
             app_destroy(a);
             return NULL;
         } else if (!strcmp(argv[i], "--debug-socket") && i + 1 < argc) {
@@ -587,7 +593,21 @@ struct app *app_create(int argc, char **argv)
         return NULL;
     }
     app_draw(a);
+    if (status)
+        *status = 0;
     return a;
+}
+
+int app_main(int argc, char **argv)
+{
+    int status = 0;
+    struct app *app = app_create(argc, argv, &status);
+    if (!app)
+        return status;
+    int result = app_run(app);
+    app_destroy(app);
+    ui_shutdown();
+    return result;
 }
 
 int app_run(struct app *a)
