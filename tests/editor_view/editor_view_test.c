@@ -31,6 +31,8 @@ struct fixture {
     int paste_requests;
 };
 
+static void expect_view_text(struct fixture *f, const char *expected);
+
 static void request_paste(void *userdata)
 {
     struct fixture *f = userdata;
@@ -69,6 +71,7 @@ static void init(struct fixture *f, struct vector2i size)
 static void destroy(struct fixture *f)
 {
     ui_editor_view_clear(&f->view);
+    ui_scene_destroy(&f->scene);
     ui_surface_destroy(&f->surface);
     free(f->copied);
 }
@@ -82,13 +85,19 @@ static void paint(struct fixture *f)
     f->view.widget.ops->paint(&f->view.widget, &paint);
 }
 
-static void key(struct fixture *f, enum ui_key key, unsigned mods)
+static void key_action(struct fixture *f, enum ui_key key, unsigned mods,
+                       enum ui_key_action action)
 {
     ui_widget_event(&f->view.widget, &(struct ui_event){
         .kind = UI_EVENT_KEY,
         .time_ms = 1,
-        .data.key = { .key = key, .mods = mods, .action = UI_KEY_PRESS },
+        .data.key = { .key = key, .mods = mods, .action = action },
     });
+}
+
+static void key(struct fixture *f, enum ui_key key, unsigned mods)
+{
+    key_action(f, key, mods, UI_KEY_PRESS);
 }
 
 static void text(struct fixture *f, const char *bytes)
@@ -101,14 +110,20 @@ static void text(struct fixture *f, const char *bytes)
 }
 
 /* Dispatches an edit command, such as undo or redo. */
-static void command(struct fixture *f, enum ui_edit_command edit)
+static void command_action(struct fixture *f, enum ui_edit_command edit,
+                           enum ui_key_action action)
 {
     ui_widget_event(&f->view.widget, &(struct ui_event){
         .kind = UI_EVENT_KEY,
         .time_ms = 1,
         .data.key = { .key = UI_KEY_CHAR, .edit_command = edit,
-                      .action = UI_KEY_PRESS },
+                      .action = action },
     });
+}
+
+static void command(struct fixture *f, enum ui_edit_command edit)
+{
+    command_action(f, edit, UI_KEY_PRESS);
 }
 
 static void press(struct fixture *f, struct vector2i pos)
@@ -384,6 +399,32 @@ static void test_edit_typing(void)
     puts("ok typing");
 }
 
+/* A held key repeats edits. Three Backspace events (one press and two
+ * repeats) delete three characters. Undo and redo stay press-only. */
+static void test_key_repeat_edits(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "abcdef", 6));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 6}));
+    key(&f, UI_KEY_BACKSPACE, 0);
+    key_action(&f, UI_KEY_BACKSPACE, 0, UI_KEY_REPEAT);
+    key_action(&f, UI_KEY_BACKSPACE, 0, UI_KEY_REPEAT);
+    expect_view_text(&f, "abc");
+
+    /* A repeat must not run the history. */
+    command_action(&f, UI_EDIT_UNDO, UI_KEY_REPEAT);
+    expect_view_text(&f, "abc");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "abcd");
+    command_action(&f, UI_EDIT_REDO, UI_KEY_REPEAT);
+    expect_view_text(&f, "abcd");
+    command(&f, UI_EDIT_REDO);
+    expect_view_text(&f, "abc");
+    destroy(&f);
+    puts("ok key repeat edits");
+}
+
 /* A new line moves every later line to a new row. The later rows must
  * rebuild their spans. */
 static void test_insert_line_rebuilds_following_rows(void)
@@ -449,8 +490,6 @@ static void test_scroll_frame_cost(void)
     destroy(&f);
 }
 
-
-static void expect_view_text(struct fixture *f, const char *expected);
 
 /* Ctrl+V asks the surface host for the clipboard. The host answers with a
  * paste event, and the editor inserts the text. */
@@ -591,6 +630,38 @@ static void test_backspace_removes_crlf_pair(void)
     expect_view_text(&f, "ab\r\ncd\r\n");
     destroy(&f);
     puts("ok backspace removes crlf pair");
+}
+
+/* Delete at the end of a CRLF line removes the whole pair, not only the CR. */
+static void test_delete_removes_crlf_pair(void)
+{
+    char path[] = "/tmp/editor-view-crlf-delete-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(write(fd, "ab\r\ncd\r\n", 8) == 8);
+    assert(close(fd) == 0);
+
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_open(&f.view, path));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
+    key(&f, UI_KEY_END, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == 2);
+    key(&f, UI_KEY_DELETE, 0);
+    expect_view_text(&f, "abcd\r\n");
+    assert(editor_document_save(ui_editor_view_document(&f.view)));
+
+    unsigned char bytes[16] = {0};
+    int read_fd = open(path, O_RDONLY);
+    assert(read_fd >= 0);
+    ssize_t got = read(read_fd, bytes, sizeof(bytes));
+    assert(close(read_fd) == 0);
+    assert(got == 6);
+    const unsigned char expected[] = { 0x61, 0x62, 0x63, 0x64, 0x0d, 0x0a };
+    assert(memcmp(bytes, expected, sizeof(expected)) == 0);
+    destroy(&f);
+    unlink(path);
+    puts("ok delete removes crlf pair");
 }
 
 /* Enter uses the line ending of the document. A CRLF file must not gain a
@@ -757,6 +828,7 @@ int main(void)
     test_sticky_header_and_ticks();
     test_preedit();
     test_edit_typing();
+    test_key_repeat_edits();
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();
     test_scroll_frame_cost();
@@ -767,6 +839,7 @@ int main(void)
     test_undo_maps_caret_through_edit();
     test_redo_maps_caret_through_edit();
     test_backspace_removes_crlf_pair();
+    test_delete_removes_crlf_pair();
     test_enter_uses_line_ending();
     test_enter_uses_caret_line_ending();
     test_high_dpi_layout_and_pointer();

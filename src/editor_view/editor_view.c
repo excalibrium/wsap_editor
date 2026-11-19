@@ -942,6 +942,13 @@ static void delete_forward(struct ui_editor_view *view)
         int width = 0;
         remove = ui_text_cluster_next(bytes, line_length, (size_t)column, &width);
         remove = remove > column ? remove - column : 1;
+    } else {
+        /* A line break is a pair in a CRLF document. Remove both bytes, or
+         * the text keeps a stray LF. */
+        char after[2] = {0};
+        if (editor_text_copy(text, state->caret_offset, 2, after) == 2 &&
+            after[0] == '\r' && after[1] == '\n')
+            remove = 2;
     }
     ui_editor_view_replace(view, state->caret_offset, remove, NULL, 0);
 }
@@ -1749,9 +1756,18 @@ static bool editor_event(struct ui_widget *widget, const struct ui_event *event)
     if (!state || !state->document)
         return false;
     switch (event->kind) {
-    case UI_EVENT_KEY:
-        return event->data.key.action == UI_KEY_PRESS &&
-               editor_key(view, &event->data.key);
+    case UI_EVENT_KEY: {
+        const struct ui_key_event *key = &event->data.key;
+        if (key->action != UI_KEY_PRESS && key->action != UI_KEY_REPEAT)
+            return false;
+        /* Undo and redo change the history, so a held key must not run them
+         * more than once. */
+        if (key->action == UI_KEY_REPEAT &&
+            (key->edit_command == UI_EDIT_UNDO ||
+             key->edit_command == UI_EDIT_REDO))
+            return false;
+        return editor_key(view, key);
+    }
     case UI_EVENT_TEXT:
         if (!event->data.text.len)
             return false;
