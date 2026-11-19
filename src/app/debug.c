@@ -582,7 +582,8 @@ static void inject_pointer(struct app *a, enum ui_pointer_kind kind,
                            struct vector2i point, int button, int lines)
 {
     a->pointer = point;
-    a->has_pointer = true;
+    /* A leave event means that the pointer is not inside. */
+    a->has_pointer = kind != UI_POINTER_LEAVE;
     struct ui_event event = ui_event_pointer((struct ui_pointer_event){
         .pos = point,
         .button = button,
