@@ -61,7 +61,9 @@ Options:
 
 Keys:
 
-- Text keys insert text. `Tab` inserts a tab.
+- Text keys insert text. `Tab` inserts a tab. With a selection, `Tab`
+  replaces the selection with one tab. `Shift+Tab` also inserts a tab.
+  Indent and outdent of the selected lines are not implemented yet.
 - `Ctrl+Tab` and `Ctrl+Shift+Tab` move the focus to the other pane.
 - The arrow keys move the caret. `Shift` with an arrow selects.
 - `Ctrl+Left` and `Ctrl+Right` go to the start of the previous or the next
