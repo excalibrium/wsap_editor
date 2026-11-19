@@ -59,7 +59,13 @@ static size_t status_text(const struct ui_status_state *state, char *out,
                           (unsigned long long)column,
                           state->encoding[0] ? state->encoding : "UTF-8",
                           state->ending[0] ? state->ending : "LF");
-    return length > 0 ? (size_t)length : 0;
+    /* snprintf reports the length of the whole line. The bar holds only the
+     * bytes that fit, so it must not report more than it wrote. */
+    if (length < 0)
+        return 0;
+    if (capacity && (size_t)length >= capacity)
+        return capacity - 1;
+    return (size_t)length;
 }
 
 /* The inner area of the bar, in local coordinates. */

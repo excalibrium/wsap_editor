@@ -4,6 +4,7 @@
 
 #include "shell/status_bar.h"
 #include "ui/css.h"
+#include "paint/scene.h"
 #include "ui/surface.h"
 
 /* The tests of the status bar widget. They set the fields through the public
@@ -92,11 +93,37 @@ static void test_height(void)
     puts("ok height");
 }
 
+/* A path longer than the text buffer is cut. The widget measures and paints
+ * the short text, so it reads no byte past its buffer. */
+static void test_long_path(void)
+{
+    struct fixture f;
+    init(&f, NULL);
+    char path[900];
+    memset(path, 'a', sizeof(path) - 1);
+    path[sizeof(path) - 1] = '\0';
+    /* Keep one separator, so the cut text starts with a short name. */
+    path[sizeof(path) - 2] = '/';
+    ui_status_bar_set_name(&f.bar, path);
+    static char out[UI_STATUS_BAR_TEXT_MAX];
+    size_t length = ui_status_bar_text(&f.bar, out, sizeof(out));
+    assert(length < sizeof(out));
+    assert(strlen(out) == length);
+    /* The measure and the paint of the widget use the same short text. */
+    ui_surface_prepare(&f.surface);
+    struct ui_scene scene = {0};
+    assert(ui_surface_build_scene(&f.surface, &scene));
+    ui_scene_destroy(&scene);
+    destroy(&f);
+    puts("ok long path");
+}
+
 int main(void)
 {
     test_fields();
     test_modified_flag();
     test_height();
+    test_long_path();
     ui_widget_shutdown();
     puts("status-bar-test: all tests passed");
     return 0;
