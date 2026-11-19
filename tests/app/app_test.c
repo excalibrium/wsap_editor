@@ -176,6 +176,73 @@ static void test_quit_confirmation_keeps_on_key_release(void)
     puts("ok quit confirmation keeps on key release");
 }
 
+/* Holding Ctrl+Q sends repeats. A repeat must not confirm the discard; the
+ * next press must. */
+static void test_quit_ignores_key_repeat(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_replace(&a.view, 0, 0, "draft", 5));
+
+    struct yasl_event press = {
+        .type = YASL_EVENT_KEY,
+        .action = YASL_KEY_PRESS,
+        .mods = YASL_MOD_CTRL,
+        .key = { .key = YASL_KEY_Q },
+    };
+    struct yasl_event repeat = press;
+    repeat.action = YASL_KEY_REPEAT;
+    app_event(&a, &press);
+    assert(a.quit_armed);
+    app_event(&a, &repeat);
+    assert(a.quit_armed);
+    app_event(&a, &press);
+    assert(!a.quit_armed);
+    destroy_shell(&a);
+    puts("ok quit ignores key repeat");
+}
+
+/* Holding Ctrl+S sends repeats. Only the press saves the new text. */
+static void test_save_ignores_key_repeat(void)
+{
+    char path[] = "/tmp/editor-app-save-repeat-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, "base\n", 5);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    struct yasl_event typed = {
+        .type = YASL_EVENT_TEXT,
+        .text = "a",
+        .length = 1,
+    };
+    app_event(&a, &typed);
+    struct yasl_event press = {
+        .type = YASL_EVENT_KEY,
+        .action = YASL_KEY_PRESS,
+        .mods = YASL_MOD_CTRL,
+        .key = { .key = YASL_KEY_S },
+    };
+    app_event(&a, &press);
+    expect_file(path, "abase\n");
+
+    typed.text = "b";
+    app_event(&a, &typed);
+    struct yasl_event repeat = press;
+    repeat.action = YASL_KEY_REPEAT;
+    app_event(&a, &repeat);
+    expect_file(path, "abase\n");
+    app_event(&a, &press);
+    expect_file(path, "abbase\n");
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok save ignores key repeat");
+}
+
 /* Compares the text of a view with `expected`. */
 static void expect_view_text(struct ui_editor_view *view, const char *expected)
 {
@@ -351,6 +418,8 @@ int main(void)
     test_close_policy_untitled();
     test_quit_confirmation_clears_on_edit();
     test_quit_confirmation_keeps_on_key_release();
+    test_quit_ignores_key_repeat();
+    test_save_ignores_key_repeat();
     test_close_policy_covers_right_pane();
     test_save_uses_the_focused_view();
     test_status_bar();

@@ -460,7 +460,7 @@ void app_event(void *userdata, const yasl_event *event)
         app_draw(a);
         return;
     case YASL_EVENT_KEY: {
-        if (event->action != YASL_KEY_RELEASE &&
+        if (event->action == YASL_KEY_PRESS &&
             (event->mods & YASL_MOD_CTRL) &&
             event->key.key == YASL_KEY_Q) {
             app_request_quit(a, false);
@@ -473,7 +473,7 @@ void app_event(void *userdata, const yasl_event *event)
             app_set_title(a);
             return;
         }
-        if (event->action != YASL_KEY_RELEASE &&
+        if (event->action == YASL_KEY_PRESS &&
             (event->mods & YASL_MOD_CTRL) &&
             event->key.key == YASL_KEY_S) {
             if (app_save(a))
