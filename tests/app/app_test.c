@@ -900,6 +900,32 @@ static void test_save_refuses_disk_change(void)
     puts("ok save refuses disk change");
 }
 
+/* Save As to a directory states that at once. No Enter replaces it, and the
+ * prompt stays open. */
+static void test_save_as_directory(void)
+{
+    char directory[] = "/tmp/editor-app-dir-XXXXXX";
+    assert(mkdtemp(directory));
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    type_text(&a, "text");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    type_text(&a, directory);
+    for (int i = 0; i < 2; i++) {
+        send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+        assert(strstr(a.title, "is a directory"));
+        assert(!strcmp(ui_label_text(&a.prompt_label), "Save as:"));
+        assert(a.prompt_view == &a.view);
+    }
+    assert(!editor_document_path(ui_editor_view_document(&a.view)));
+    send_key(&a, YASL_KEY_ESCAPE, 0, YASL_KEY_PRESS);
+    destroy_shell(&a);
+    assert(rmdir(directory) == 0);
+    puts("ok save as directory");
+}
+
 /* A caret key on a long line reads the text near the caret, and the status
  * bar column follows it without a count of the line. One key through the app
  * costs less than a millisecond on a line of 8 MiB. */
@@ -976,6 +1002,7 @@ int main(void)
     test_save_as_cancel_and_replace();
     test_save_as_refuses_other_pane_file();
     test_save_refuses_disk_change();
+    test_save_as_directory();
     test_long_line_key_cost();
     test_dpi_conversion();
     ui_widget_shutdown();

@@ -631,13 +631,19 @@ static void app_prompt_accept(struct app *a)
         app_show_title(a, "wsap_editor - Save as: type a path");
         return;
     }
+    struct stat info;
+    if (stat(path, &info) == 0 && S_ISDIR(info.st_mode)) {
+        ui_label_set_text(&a->prompt_label, "Save as:");
+        app_show_titlef(a, "wsap_editor - %s is a directory - "
+                        "type a file name", path);
+        return;
+    }
     if (other_pane_has(a, path)) {
         app_show_titlef(a, "wsap_editor - the other pane has %s open - "
                         "choose another path", path);
         return;
     }
     const char *current = editor_document_path(document);
-    struct stat info;
     if ((!current || strcmp(current, path) != 0) && stat(path, &info) == 0 &&
         (!a->prompt_replace || strcmp(a->prompt_replace, path) != 0)) {
         char *copy = strdup(path);
