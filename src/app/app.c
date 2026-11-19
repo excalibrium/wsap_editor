@@ -487,7 +487,18 @@ void app_event(void *userdata, const yasl_event *event)
         uint64_t view_revision = ui_editor_view_text_revision(&a->view);
         uint64_t alt_revision = ui_editor_view_text_revision(&a->alt_view);
         struct ui_event ui = ui_key(event);
-        ui_surface_dispatch(&a->ui, &ui);
+        bool handled = ui_surface_dispatch(&a->ui, &ui);
+        /* The editor takes Tab, and the surface ignores a Tab chord with
+         * Ctrl. Ctrl+Tab and Ctrl+Shift+Tab move the focus between panes. */
+        if (!handled && event->action == YASL_KEY_PRESS &&
+            event->key.key == YASL_KEY_TAB &&
+            (event->mods & (YASL_MOD_CTRL | YASL_MOD_ALT | YASL_MOD_SUPER)) ==
+                YASL_MOD_CTRL) {
+            if (event->mods & YASL_MOD_SHIFT)
+                ui_surface_focus_prev(&a->ui);
+            else
+                ui_surface_focus_next(&a->ui);
+        }
         if (a->quit_armed &&
             (ui_editor_view_text_revision(&a->view) != view_revision ||
              ui_editor_view_text_revision(&a->alt_view) != alt_revision)) {

@@ -426,6 +426,49 @@ static void test_ctrl_home_end(void)
     puts("ok ctrl home end");
 }
 
+static void send_key(struct app *a, enum yasl_key key, unsigned mods,
+                     enum yasl_key_action action)
+{
+    struct yasl_event event = {
+        .type = YASL_EVENT_KEY,
+        .action = action,
+        .mods = mods,
+        .key = { .key = key },
+    };
+    app_event(a, &event);
+}
+
+/* Tab inserts a tab in the focused pane, also on a repeat. It does not move
+ * the focus. Ctrl+Tab and Ctrl+Shift+Tab move the focus between panes. */
+static void test_tab_keys(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    struct ui_widget *left = ui_editor_view_widget(&a.view);
+    struct ui_widget *right = ui_editor_view_widget(&a.alt_view);
+    ui_surface_focus(&a.ui, left);
+
+    send_key(&a, YASL_KEY_TAB, 0, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_TAB, 0, YASL_KEY_REPEAT);
+    send_key(&a, YASL_KEY_TAB, 0, YASL_KEY_REPEAT);
+    send_key(&a, YASL_KEY_TAB, 0, YASL_KEY_RELEASE);
+    assert(ui_surface_focused(&a.ui) == left);
+    expect_view_text(&a.view, "\t\t\t");
+    expect_view_text(&a.alt_view, "");
+
+    send_key(&a, YASL_KEY_TAB, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_TAB, YASL_MOD_CTRL, YASL_KEY_RELEASE);
+    assert(ui_surface_focused(&a.ui) == right);
+    send_key(&a, YASL_KEY_TAB, YASL_MOD_CTRL | YASL_MOD_SHIFT, YASL_KEY_PRESS);
+    assert(ui_surface_focused(&a.ui) == left);
+    expect_view_text(&a.view, "\t\t\t");
+    expect_view_text(&a.alt_view, "");
+    destroy_shell(&a);
+    puts("ok tab keys");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -449,6 +492,7 @@ int main(void)
     test_status_bar();
     test_status_sync_is_idle();
     test_ctrl_home_end();
+    test_tab_keys();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");

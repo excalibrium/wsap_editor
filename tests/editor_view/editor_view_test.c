@@ -633,6 +633,34 @@ static void test_ctrl_word_moves(void)
     puts("ok ctrl word moves");
 }
 
+/* Tab inserts a tab, and a held Tab inserts more. A Tab chord with Ctrl, Alt,
+ * or Super is not an edit, so the view leaves it to the surface. */
+static void test_tab_inserts_tab(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "ab", 2));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 1}));
+    key(&f, UI_KEY_TAB, 0);
+    key_action(&f, UI_KEY_TAB, 0, UI_KEY_REPEAT);
+    key_action(&f, UI_KEY_TAB, 0, UI_KEY_REPEAT);
+    expect_view_text(&f, "a\t\t\tb");
+    assert(ui_editor_view_caret_offset(&f.view) == 4);
+
+    const unsigned chords[] = { UI_MOD_CTRL, UI_MOD_CTRL | UI_MOD_SHIFT,
+                                UI_MOD_ALT, UI_MOD_SUPER };
+    for (size_t i = 0; i < sizeof(chords) / sizeof(chords[0]); i++) {
+        assert(!ui_widget_event(&f.view.widget, &(struct ui_event){
+            .kind = UI_EVENT_KEY,
+            .time_ms = 1,
+            .data.key = { .key = UI_KEY_TAB, .mods = chords[i] },
+        }));
+    }
+    expect_view_text(&f, "a\t\t\tb");
+    destroy(&f);
+    puts("ok tab inserts tab");
+}
+
 /* A new line moves every later line to a new row. The later rows must
  * rebuild their spans. */
 static void test_insert_line_rebuilds_following_rows(void)
@@ -1043,6 +1071,7 @@ int main(void)
     test_caret_move_splits_undo();
     test_ctrl_home_end();
     test_ctrl_word_moves();
+    test_tab_inserts_tab();
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();
     test_scroll_frame_cost();

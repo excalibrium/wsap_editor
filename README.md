@@ -61,7 +61,8 @@ Options:
 
 Keys:
 
-- Text keys insert text.
+- Text keys insert text. `Tab` inserts a tab.
+- `Ctrl+Tab` and `Ctrl+Shift+Tab` move the focus to the other pane.
 - The arrow keys move the caret. `Shift` with an arrow selects.
 - `Ctrl+Left` and `Ctrl+Right` move one word. A word is a run of letters,
   digits, and underscores.

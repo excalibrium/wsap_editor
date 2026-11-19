@@ -1940,6 +1940,13 @@ static bool editor_key(struct ui_editor_view *view, const struct ui_key_event *k
     case UI_KEY_ENTER:
         insert_newline(view);
         return true;
+    case UI_KEY_TAB:
+        /* Tab inserts a tab. A Tab chord with Ctrl, Alt, or Super goes on to
+         * the app, so the focus can still move between panes. */
+        if (key->mods & (UI_MOD_CTRL | UI_MOD_ALT | UI_MOD_SUPER))
+            return false;
+        insert_text(view, "\t", 1);
+        return true;
     default:
         break;
     }
