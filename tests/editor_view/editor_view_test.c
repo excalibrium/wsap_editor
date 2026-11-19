@@ -100,6 +100,17 @@ static void text(struct fixture *f, const char *bytes)
     });
 }
 
+/* Dispatches an edit command, such as undo or redo. */
+static void command(struct fixture *f, enum ui_edit_command edit)
+{
+    ui_widget_event(&f->view.widget, &(struct ui_event){
+        .kind = UI_EVENT_KEY,
+        .time_ms = 1,
+        .data.key = { .key = UI_KEY_CHAR, .edit_command = edit,
+                      .action = UI_KEY_PRESS },
+    });
+}
+
 static void press(struct fixture *f, struct vector2i pos)
 {
     ui_widget_event(&f->view.widget, &(struct ui_event){
@@ -479,6 +490,48 @@ static void expect_view_text(struct fixture *f, const char *expected)
     free(copy);
 }
 
+/* An undo removes text. The caret must stay inside the text, so the next
+ * key edits. */
+static void test_undo_clamps_caret(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "", 0));
+    text(&f, "abc");
+    expect_view_text(&f, "abc");
+    assert(ui_editor_view_caret_offset(&f.view) == 3);
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "");
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+    text(&f, "x");
+    expect_view_text(&f, "x");
+    destroy(&f);
+    puts("ok undo clamps caret");
+}
+
+/* A redo can remove text as well. The caret must stay inside it. */
+static void test_redo_clamps_caret(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "", 0));
+    text(&f, "abc");
+    command(&f, UI_EDIT_SELECT_ALL);
+    key(&f, UI_KEY_BACKSPACE, 0);
+    expect_view_text(&f, "");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "abc");
+    key(&f, UI_KEY_END, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == 3);
+    command(&f, UI_EDIT_REDO);
+    expect_view_text(&f, "");
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+    text(&f, "y");
+    expect_view_text(&f, "y");
+    destroy(&f);
+    puts("ok redo clamps caret");
+}
+
 /* A close request must not drop a modified document. A document with a path
  * saves. A document without a path needs a discard. */
 static void test_close_policy(void)
@@ -585,6 +638,8 @@ int main(void)
     test_scroll_frame_cost();
     test_close_policy();
     test_paste_command();
+    test_undo_clamps_caret();
+    test_redo_clamps_caret();
     test_high_dpi_layout_and_pointer();
     ui_widget_shutdown();
     puts("editor-view-test: all tests passed");

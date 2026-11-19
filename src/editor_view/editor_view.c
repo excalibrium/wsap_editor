@@ -1610,13 +1610,20 @@ static bool editor_key(struct ui_editor_view *view, const struct ui_key_event *k
         return ui_surface_paste_text(ui_widget_surface(&view->widget));
     case UI_EDIT_UNDO:
         if (editor_document_undo(view->state->document)) {
+            /* The text can be shorter. Keep the caret inside it. */
+            set_caret_offsets(view, view->state->caret_offset,
+                              view->state->anchor_offset);
             changed(view, 0, line_count_of(view->state) ? line_count_of(view->state) - 1 : 0);
+            reveal_caret(view);
             return true;
         }
         return false;
     case UI_EDIT_REDO:
         if (editor_document_redo(view->state->document)) {
+            set_caret_offsets(view, view->state->caret_offset,
+                              view->state->anchor_offset);
             changed(view, 0, line_count_of(view->state) ? line_count_of(view->state) - 1 : 0);
+            reveal_caret(view);
             return true;
         }
         return false;
