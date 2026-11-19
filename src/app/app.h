@@ -34,6 +34,8 @@ struct app {
     uint32_t column;
     bool has_location;
     bool draw_pending;
+    /* The user accepted a close of an untitled modified document. */
+    bool quit_armed;
     unsigned overlay_flags;
     const struct ui_widget *overlay_selected;
     bool has_pointer;

@@ -1,8 +1,12 @@
+#define _GNU_SOURCE
 #include <assert.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "editor/annotations.h"
 #include "editor/document.h"
@@ -418,6 +422,62 @@ static void test_scroll_frame_cost(void)
     destroy(&f);
 }
 
+
+static void expect_view_text(struct fixture *f, const char *expected)
+{
+    const struct editor_text *text =
+        editor_document_text(ui_editor_view_document(&f->view));
+    size_t length = strlen(expected);
+    assert(editor_text_length(text) == length);
+    char *copy = malloc(length + 1);
+    assert(copy);
+    assert(editor_text_copy(text, 0, length, copy) == length);
+    copy[length] = '\0';
+    assert(strcmp(copy, expected) == 0);
+    free(copy);
+}
+
+/* A close request must not drop a modified document. A document with a path
+ * saves. A document without a path needs a discard. */
+static void test_close_policy(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "draft", 5));
+    assert(editor_document_modified(ui_editor_view_document(&f.view)));
+    assert(ui_editor_view_request_close(&f.view, false) ==
+           UI_EDITOR_CLOSE_UNSAVED);
+    expect_view_text(&f, "draft");
+    assert(ui_editor_view_request_close(&f.view, true) ==
+           UI_EDITOR_CLOSE_DISCARDED);
+    destroy(&f);
+
+    char path[] = "/tmp/editor-view-close-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(write(fd, "base\n", 5) == 5);
+    assert(close(fd) == 0);
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_open(&f.view, path));
+    assert(ui_editor_view_replace(&f.view, 0, 0, "new ", 4));
+    assert(ui_editor_view_request_close(&f.view, false) ==
+           UI_EDITOR_CLOSE_READY);
+    assert(!editor_document_modified(ui_editor_view_document(&f.view)));
+    destroy(&f);
+    size_t length = 0;
+    char *saved = NULL;
+    int read_fd = open(path, O_RDONLY);
+    assert(read_fd >= 0);
+    char buffer[64] = {0};
+    ssize_t got = read(read_fd, buffer, sizeof(buffer) - 1);
+    assert(got == 9);
+    assert(memcmp(buffer, "new base\n", 9) == 0);
+    (void)length;
+    (void)saved;
+    assert(close(read_fd) == 0);
+    unlink(path);
+}
+
 int main(void)
 {
     ui_widget_shutdown();
@@ -435,6 +495,7 @@ int main(void)
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();
     test_scroll_frame_cost();
+    test_close_policy();
     ui_widget_shutdown();
     puts("editor-view-test: all tests passed");
     return 0;

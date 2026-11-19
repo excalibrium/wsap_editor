@@ -81,6 +81,25 @@ struct ui_widget *ui_editor_view_widget(struct ui_editor_view *view);
 /* Opens the file at `path`. A missing file gives an empty document. A NULL
  * path opens a new empty document with no file. */
 bool ui_editor_view_open(struct ui_editor_view *view, const char *path);
+
+/* How a close request resolved. */
+enum ui_editor_close_result {
+    /* The text is safe. The caller can close. */
+    UI_EDITOR_CLOSE_READY = 0,
+    /* The document is modified and has no path. The text stays. */
+    UI_EDITOR_CLOSE_UNSAVED,
+    /* The caller discards the modified text. */
+    UI_EDITOR_CLOSE_DISCARDED,
+    /* The save failed. errno holds the cause, and the text stays. */
+    UI_EDITOR_CLOSE_FAILED,
+};
+
+/* Prepares the view to close. A clean document is READY. A modified document
+ * with a path is saved: READY when the save succeeds, or FAILED when it does
+ * not. A modified document without a path returns UNSAVED, or DISCARDED when
+ * `discard` is true. */
+enum ui_editor_close_result ui_editor_view_request_close(
+    struct ui_editor_view *view, bool discard);
 /* Replaces the text. The caret moves to the start. */
 bool ui_editor_view_set_text(struct ui_editor_view *view, const char *bytes,
                              size_t length);

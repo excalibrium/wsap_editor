@@ -270,13 +270,62 @@ static void app_ui_set_text_input(void *userdata,
     yasl_surface_set_text_input(a->surface, &native);
 }
 
+/* Saves the document and reports a failure. */
+static bool app_save(struct app *a)
+{
+    struct editor_document *document = ui_editor_view_document(&a->view);
+    if (!document || !editor_document_path(document)) {
+        fprintf(stderr, "wsap_editor: no file name to save\n");
+        return false;
+    }
+    if (!editor_document_save(document)) {
+        fprintf(stderr, "wsap_editor: cannot save %s: %s\n",
+                editor_document_path(document), strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+/* Applies the close policy. A modified document with a path saves. A modified
+ * untitled document needs a second request. On refusal the window stays open
+ * and its title states why. */
+static bool app_request_quit(struct app *a, bool discard)
+{
+    bool take = discard || a->quit_armed;
+    enum ui_editor_close_result result =
+        ui_editor_view_request_close(&a->view, take);
+    switch (result) {
+    case UI_EDITOR_CLOSE_READY:
+    case UI_EDITOR_CLOSE_DISCARDED:
+        yasl_loop_quit(a->loop);
+        return true;
+    case UI_EDITOR_CLOSE_UNSAVED:
+        a->quit_armed = true;
+        fprintf(stderr,
+                "wsap_editor: unsaved changes; press Ctrl+Q again to discard\n");
+        if (a->surface)
+            yasl_surface_set_title(a->surface,
+                "wsap_editor - unsaved changes - Ctrl+Q again to discard");
+        return false;
+    case UI_EDITOR_CLOSE_FAILED:
+        a->quit_armed = true;
+        fprintf(stderr, "wsap_editor: cannot save the document: %s\n",
+                strerror(errno));
+        if (a->surface)
+            yasl_surface_set_title(a->surface,
+                "wsap_editor - save failed - the window stays open");
+        return false;
+    }
+    return false;
+}
+
 static void on_event(void *userdata, const yasl_event *event)
 {
     struct app *a = userdata;
     switch (event->type) {
     case YASL_EVENT_CLOSE:
     case YASL_EVENT_QUIT:
-        yasl_loop_quit(a->loop);
+        app_request_quit(a, false);
         return;
     case YASL_EVENT_REFRESH:
     case YASL_EVENT_WINDOW:
@@ -286,7 +335,14 @@ static void on_event(void *userdata, const yasl_event *event)
         if (event->action != YASL_KEY_RELEASE &&
             (event->mods & YASL_MOD_CTRL) &&
             event->key.key == YASL_KEY_Q) {
-            yasl_loop_quit(a->loop);
+            app_request_quit(a, false);
+            return;
+        }
+        if (event->action != YASL_KEY_RELEASE &&
+            (event->mods & YASL_MOD_CTRL) &&
+            event->key.key == YASL_KEY_S) {
+            if (app_save(a))
+                app_draw(a);
             return;
         }
         struct ui_event ui = ui_key(event);

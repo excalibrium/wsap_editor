@@ -1796,6 +1796,19 @@ bool ui_editor_view_open(struct ui_editor_view *view, const char *path)
     return true;
 }
 
+enum ui_editor_close_result ui_editor_view_request_close(
+    struct ui_editor_view *view, bool discard)
+{
+    struct ui_editor_state *state = view_state(view);
+    if (!state || !state->document ||
+        !editor_document_modified(state->document))
+        return UI_EDITOR_CLOSE_READY;
+    if (editor_document_path(state->document))
+        return editor_document_save(state->document) ? UI_EDITOR_CLOSE_READY
+                                                     : UI_EDITOR_CLOSE_FAILED;
+    return discard ? UI_EDITOR_CLOSE_DISCARDED : UI_EDITOR_CLOSE_UNSAVED;
+}
+
 bool ui_editor_view_set_text(struct ui_editor_view *view, const char *bytes,
                              size_t length)
 {
