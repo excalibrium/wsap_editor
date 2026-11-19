@@ -176,6 +176,89 @@ static void test_quit_confirmation_keeps_on_key_release(void)
     puts("ok quit confirmation keeps on key release");
 }
 
+/* Compares the text of a view with `expected`. */
+static void expect_view_text(struct ui_editor_view *view, const char *expected)
+{
+    const struct editor_text *text =
+        editor_document_text(ui_editor_view_document(view));
+    size_t length = strlen(expected);
+    assert(editor_text_length(text) == length);
+    char copy[64] = {0};
+    assert(length < sizeof(copy));
+    assert(editor_text_copy(text, 0, length, copy) == length);
+    assert(memcmp(copy, expected, length) == 0);
+}
+
+/* The close policy covers every open document. Text in the right pane must not
+ * be lost on a quit. */
+static void test_close_policy_covers_right_pane(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    ui_surface_focus(&a.ui, ui_editor_view_widget(&a.alt_view));
+    assert(ui_surface_focused(&a.ui) == ui_editor_view_widget(&a.alt_view));
+
+    const char typed[] = "right";
+    struct yasl_event input = {
+        .type = YASL_EVENT_TEXT,
+        .text = typed,
+        .length = sizeof(typed) - 1,
+    };
+    app_event(&a, &input);
+    expect_view_text(&a.alt_view, "right");
+
+    /* The quit refuses, and the text of the right pane stays. */
+    assert(!app_request_quit(&a, false));
+    assert(a.quit_armed);
+    expect_view_text(&a.alt_view, "right");
+    assert(app_request_quit(&a, false));
+    destroy_shell(&a);
+    puts("ok close policy covers right pane");
+}
+
+/* Ctrl+S saves the focused document, not the left one. */
+static void test_save_uses_the_focused_view(void)
+{
+    char left[] = "/tmp/editor-app-left-XXXXXX";
+    int fd = mkstemp(left);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(left, "left\n", 5);
+    char right[] = "/tmp/editor-app-right-XXXXXX";
+    fd = mkstemp(right);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(right, "right\n", 6);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, left));
+    assert(ui_editor_view_open(&a.alt_view, right));
+    ui_surface_focus(&a.ui, ui_editor_view_widget(&a.alt_view));
+
+    const char typed[] = "X";
+    struct yasl_event input = {
+        .type = YASL_EVENT_TEXT,
+        .text = typed,
+        .length = sizeof(typed) - 1,
+    };
+    app_event(&a, &input);
+    struct yasl_event save = {
+        .type = YASL_EVENT_KEY,
+        .mods = YASL_MOD_CTRL,
+        .key = { .key = YASL_KEY_S },
+    };
+    app_event(&a, &save);
+    destroy_shell(&a);
+    expect_file(left, "left\n");
+    expect_file(right, "Xright\n");
+    unlink(left);
+    unlink(right);
+    puts("ok save uses the focused view");
+}
+
 /* The status bar follows a caret move and an edit, and a save clears the
  * modified flag. */
 static void test_status_bar(void)
@@ -241,6 +324,8 @@ int main(void)
     test_close_policy_untitled();
     test_quit_confirmation_clears_on_edit();
     test_quit_confirmation_keeps_on_key_release();
+    test_close_policy_covers_right_pane();
+    test_save_uses_the_focused_view();
     test_status_bar();
     test_dpi_conversion();
     ui_widget_shutdown();

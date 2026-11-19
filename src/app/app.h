@@ -20,9 +20,9 @@ struct app {
     struct yasl_loop *loop;
     yasl_surface *surface;
     struct ui_surface ui;
-    /* The active pane. The app saves, quits, and reports this view. */
+    /* The left pane. The status bar reports it when no pane has the focus. */
     struct ui_editor_view view;
-    /* The second pane of the split. It holds a new empty document. */
+    /* The right pane of the split. It holds its own document. */
     struct ui_editor_view alt_view;
     struct ui_box shell;
     struct ui_split_view split;
@@ -44,7 +44,7 @@ struct app {
     uint32_t column;
     bool has_location;
     bool draw_pending;
-    /* The user accepted a close of an untitled modified document. */
+    /* The user accepted a close of a modified untitled document. */
     bool quit_armed;
     unsigned overlay_flags;
     const struct ui_widget *overlay_selected;

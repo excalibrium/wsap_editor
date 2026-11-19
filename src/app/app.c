@@ -277,10 +277,21 @@ static void app_ui_set_text_input(void *userdata,
     yasl_surface_set_text_input(a->surface, &native);
 }
 
-/* Saves the document and reports a failure. */
+/* The view that owns the keyboard focus. The status bar, the save, and the
+ * close policy follow it. */
+static struct ui_editor_view *app_active_view(struct app *a)
+{
+    struct ui_widget *focused = ui_surface_focused(&a->ui);
+    if (focused && focused == ui_editor_view_widget(&a->alt_view))
+        return &a->alt_view;
+    return &a->view;
+}
+
+/* Saves the focused document and reports a failure. */
 static bool app_save(struct app *a)
 {
-    struct editor_document *document = ui_editor_view_document(&a->view);
+    struct editor_document *document =
+        ui_editor_view_document(app_active_view(a));
     if (!document || !editor_document_path(document)) {
         fprintf(stderr, "wsap_editor: no file name to save\n");
         return false;
@@ -291,15 +302,6 @@ static bool app_save(struct app *a)
         return false;
     }
     return true;
-}
-
-/* The view that owns the keyboard focus. The status bar follows it. */
-static struct ui_editor_view *app_active_view(struct app *a)
-{
-    struct ui_widget *focused = ui_surface_focused(&a->ui);
-    if (focused && focused == ui_editor_view_widget(&a->alt_view))
-        return &a->alt_view;
-    return &a->view;
 }
 
 void app_sync_status(struct app *a)
@@ -371,39 +373,42 @@ static void app_set_title(struct app *a)
     yasl_surface_set_title(a->surface, path ? path : "wsap_editor");
 }
 
-/* Applies the close policy. A modified document with a path saves. A modified
- * untitled document needs a second request. On refusal the window stays open
- * and its title states why. */
+/* Applies the close policy to every open document. A modified document with a
+ * path saves. A modified untitled document needs a second request. On refusal
+ * the window stays open and its title states why. */
 bool app_request_quit(struct app *a, bool discard)
 {
     bool take = discard || a->quit_armed;
-    enum ui_editor_close_result result =
-        ui_editor_view_request_close(&a->view, take);
-    switch (result) {
-    case UI_EDITOR_CLOSE_READY:
-    case UI_EDITOR_CLOSE_DISCARDED:
-        /* The confirmation is spent. */
-        a->quit_armed = false;
-        yasl_loop_quit(a->loop);
-        return true;
-    case UI_EDITOR_CLOSE_UNSAVED:
-        a->quit_armed = true;
-        fprintf(stderr,
-                "wsap_editor: unsaved changes; press Ctrl+Q again to discard\n");
-        if (a->surface)
-            yasl_surface_set_title(a->surface,
-                "wsap_editor - unsaved changes - Ctrl+Q again to discard");
-        return false;
-    case UI_EDITOR_CLOSE_FAILED:
-        a->quit_armed = true;
-        fprintf(stderr, "wsap_editor: cannot save the document: %s\n",
-                strerror(errno));
-        if (a->surface)
-            yasl_surface_set_title(a->surface,
-                "wsap_editor - save failed - the window stays open");
-        return false;
+    struct ui_editor_view *views[] = { &a->view, &a->alt_view };
+    for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); i++) {
+        enum ui_editor_close_result result =
+            ui_editor_view_request_close(views[i], take);
+        switch (result) {
+        case UI_EDITOR_CLOSE_READY:
+        case UI_EDITOR_CLOSE_DISCARDED:
+            continue;
+        case UI_EDITOR_CLOSE_UNSAVED:
+            a->quit_armed = true;
+            fprintf(stderr,
+                    "wsap_editor: unsaved changes; press Ctrl+Q again to discard\n");
+            if (a->surface)
+                yasl_surface_set_title(a->surface,
+                    "wsap_editor - unsaved changes - Ctrl+Q again to discard");
+            return false;
+        case UI_EDITOR_CLOSE_FAILED:
+            a->quit_armed = true;
+            fprintf(stderr, "wsap_editor: cannot save the document: %s\n",
+                    strerror(errno));
+            if (a->surface)
+                yasl_surface_set_title(a->surface,
+                    "wsap_editor - save failed - the window stays open");
+            return false;
+        }
     }
-    return false;
+    /* Every document is safe. The confirmation is spent. */
+    a->quit_armed = false;
+    yasl_loop_quit(a->loop);
+    return true;
 }
 
 /* Rebuilds the font and the layout scale for a surface scale. */
