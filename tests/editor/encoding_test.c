@@ -4,6 +4,7 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -204,14 +205,89 @@ static void test_utf16_lone_surrogate(void)
     free(text);
 }
 
-/* A code point that Latin-1 cannot hold becomes '?'. */
-static void test_latin1_lossy_encode(void)
+/* A code point that Latin-1 cannot hold refuses the save. */
+static void test_latin1_unencodable_fails(void)
 {
     struct editor_encoding_info info = {EDITOR_ENCODING_LATIN1, false};
     size_t length = 0;
+    errno = 0;
     char *encoded = editor_encoding_encode("\xE2\x82\xAC", 3, info, &length);
-    assert(encoded && length == 1 && encoded[0] == '?');
+    assert(encoded == NULL);
+    assert(errno == EILSEQ);
+}
+
+/* A Latin-1 document that gains a code point outside Latin-1 reports the
+ * failed save and leaves the file alone. */
+static void test_latin1_save_fails(const char *directory)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/latin1-fail.txt", directory);
+    write_file(path, "caf\xE9\n", 5);
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_insert(document, 4, "\xE2\x82\xAC", 3));
+    errno = 0;
+    assert(!editor_document_save(document));
+    assert(errno == EILSEQ);
+    size_t length = 0;
+    char *saved = read_file(path, &length);
+    assert(length == 5);
+    assert(memcmp(saved, "caf\xE9\n", 5) == 0);
+    free(saved);
+    editor_document_destroy(document);
+}
+
+/* A code point that Windows-1252 cannot hold refuses the save. */
+static void test_windows_1252_unencodable_fails(void)
+{
+    struct editor_encoding_info info = {EDITOR_ENCODING_WINDOWS_1252, false};
+    size_t length = 0;
+    errno = 0;
+    char *encoded = editor_encoding_encode("\xE4\xB8\x96", 3, info, &length);
+    assert(encoded == NULL);
+    assert(errno == EILSEQ);
+}
+
+/* The bytes 0x80 and 0x81 stay on a Windows-1252 round trip. 0x81 has no
+ * Windows-1252 character, and a save keeps the byte. */
+static void test_windows_1252_undefined_byte_round_trip(void)
+{
+    const char bytes[] = "\x80\x81";
+    struct editor_encoding_info info =
+        editor_encoding_detect(bytes, sizeof(bytes) - 1);
+    assert(info.encoding == EDITOR_ENCODING_WINDOWS_1252);
+    size_t text_length = 0;
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info,
+                                        &text_length);
+    assert(text);
+    size_t length = 0;
+    char *encoded = editor_encoding_encode(text, text_length, info, &length);
+    assert(encoded);
+    assert(length == sizeof(bytes) - 1);
+    assert(memcmp(encoded, bytes, length) == 0);
     free(encoded);
+    free(text);
+}
+
+/* A save with no edit keeps every Windows-1252 byte. */
+static void test_windows_1252_save_keeps_byte(const char *directory)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/windows-1252.txt", directory);
+    write_file(path, "\x80\x81 x\n", 5);
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_encoding(document).encoding ==
+           EDITOR_ENCODING_WINDOWS_1252);
+    assert(editor_document_save(document));
+    size_t length = 0;
+    char *saved = read_file(path, &length);
+    assert(length == 5);
+    assert(memcmp(saved, "\x80\x81 x\n", 5) == 0);
+    free(saved);
+    editor_document_destroy(document);
 }
 
 static void test_utf8_validity(void)
@@ -235,7 +311,11 @@ int main(void)
     test_utf8_default();
     test_utf16le_without_bom();
     test_utf16_lone_surrogate();
-    test_latin1_lossy_encode();
+    test_latin1_unencodable_fails();
+    test_latin1_save_fails(directory);
+    test_windows_1252_unencodable_fails();
+    test_windows_1252_undefined_byte_round_trip();
+    test_windows_1252_save_keeps_byte(directory);
     test_utf8_validity();
     printf("editor encoding tests passed\n");
     return 0;

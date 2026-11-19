@@ -401,23 +401,25 @@ static bool encode_utf16(struct byte_buffer *buffer, uint32_t code, bool little)
     return true;
 }
 
-/* The single-byte code of a code point. A code point that the encoding does
- * not hold becomes '?'. */
-static unsigned char single_byte_of(uint32_t code, enum editor_encoding encoding)
+/* The single-byte code of a code point. Returns -1 when the encoding does not
+ * hold the code point. */
+static int single_byte_of(uint32_t code, enum editor_encoding encoding)
 {
     if (code < 0x80)
-        return (unsigned char)code;
-    if (code <= 0xFF) {
-        if (encoding != EDITOR_ENCODING_WINDOWS_1252 || code < 0x80 || code > 0x9F)
-            return (unsigned char)code;
+        return (int)code;
+    if (encoding == EDITOR_ENCODING_LATIN1)
+        return code <= 0xFF ? (int)code : -1;
+    if (code <= 0xFF && (code < 0x80 || code > 0x9F))
+        return (int)code;
+    for (size_t i = 0; i < 32; i++) {
+        if (windows_1252_high[i] != 0 && windows_1252_high[i] == code)
+            return (int)(0x80 + i);
     }
-    if (encoding == EDITOR_ENCODING_WINDOWS_1252) {
-        for (size_t i = 0; i < 32; i++) {
-            if (windows_1252_high[i] != 0 && windows_1252_high[i] == code)
-                return (unsigned char)(0x80 + i);
-        }
-    }
-    return '?';
+    /* A byte that Windows-1252 does not define stays itself, so a file keeps
+     * the byte on a save. */
+    if (code >= 0x80 && code <= 0x9F && windows_1252_high[code - 0x80] == 0)
+        return (int)code;
+    return -1;
 }
 
 char *editor_encoding_encode(const char *utf8, size_t length,
@@ -465,12 +467,18 @@ char *editor_encoding_encode(const char *utf8, size_t length,
             ok = encode_utf16(&buffer, code, false);
             break;
         case EDITOR_ENCODING_LATIN1:
-        case EDITOR_ENCODING_WINDOWS_1252:
+        case EDITOR_ENCODING_WINDOWS_1252: {
+            int byte = single_byte_of(code, info.encoding);
+            if (byte < 0) {
+                free(buffer.bytes);
+                errno = EILSEQ;
+                return NULL;
+            }
             ok = buffer_reserve(&buffer, 1);
             if (ok)
-                buffer.bytes[buffer.length++] =
-                    (char)single_byte_of(code, info.encoding);
+                buffer.bytes[buffer.length++] = (char)byte;
             break;
+        }
         case EDITOR_ENCODING_UTF8:
         default:
             ok = buffer_put(&buffer, code);
