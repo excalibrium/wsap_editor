@@ -153,14 +153,39 @@ static bool looks_like_utf16_be(const char *bytes, size_t length, size_t skip)
     return pairs > 0 && zero * 2 > pairs;
 }
 
+/* Selects Windows-1252 when a byte in 0x80 to 0x9F is a printable
+ * Windows-1252 character, and Latin-1 for all other bytes. */
+static struct editor_encoding_info single_byte_info(const char *bytes,
+                                                    size_t length)
+{
+    for (size_t i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char)bytes[i];
+        if (byte >= 0x80 && byte <= 0x9F &&
+            windows_1252_high[byte - 0x80] != 0)
+            return (struct editor_encoding_info){
+                .encoding = EDITOR_ENCODING_WINDOWS_1252,
+            };
+    }
+    return (struct editor_encoding_info){
+        .encoding = EDITOR_ENCODING_LATIN1,
+    };
+}
+
 struct editor_encoding_info editor_encoding_detect(const char *bytes, size_t length)
 {
     struct editor_encoding_info info = {EDITOR_ENCODING_UTF8, false};
     if (!bytes || length == 0)
         return info;
-    if (has_prefix(bytes, length, bom_utf8, sizeof(bom_utf8) - 1)) {
-        info.bom = true;
-        return info;
+    size_t utf8_bom = sizeof(bom_utf8) - 1;
+    if (has_prefix(bytes, length, bom_utf8, utf8_bom)) {
+        /* A mark that is followed by bytes that are not UTF-8 is not a
+         * mark. A UTF-8 decode would lose those bytes, and a single-byte
+         * decode keeps every byte. */
+        if (editor_encoding_utf8_valid(bytes + utf8_bom, length - utf8_bom)) {
+            info.bom = true;
+            return info;
+        }
+        return single_byte_info(bytes, length);
     }
     if (has_prefix(bytes, length, bom_utf16_le, sizeof(bom_utf16_le) - 1)) {
         info.encoding = EDITOR_ENCODING_UTF16_LE;
@@ -182,16 +207,7 @@ struct editor_encoding_info editor_encoding_detect(const char *bytes, size_t len
     }
     if (editor_encoding_utf8_valid(bytes, length))
         return info;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char byte = (unsigned char)bytes[i];
-        if (byte >= 0x80 && byte <= 0x9F &&
-            windows_1252_high[byte - 0x80] != 0) {
-            info.encoding = EDITOR_ENCODING_WINDOWS_1252;
-            return info;
-        }
-    }
-    info.encoding = EDITOR_ENCODING_LATIN1;
-    return info;
+    return single_byte_info(bytes, length);
 }
 
 /* A byte buffer that grows as the conversion adds bytes. */
@@ -232,9 +248,10 @@ static bool buffer_put(struct byte_buffer *buffer, uint32_t code)
 }
 
 /* Reads the code point at `offset` of a UTF-16 buffer. A surrogate that has no
- * pair becomes U+FFFD. Returns the byte count that it used. */
+ * pair becomes U+FFFD and sets `*lossy`. Returns the byte count that it
+ * used. */
 static size_t utf16_read(const unsigned char *bytes, size_t length, size_t offset,
-                         bool little, uint32_t *code)
+                         bool little, uint32_t *code, bool *lossy)
 {
     uint32_t unit = little ? (uint32_t)bytes[offset] | ((uint32_t)bytes[offset + 1] << 8)
                            : ((uint32_t)bytes[offset] << 8) | (uint32_t)bytes[offset + 1];
@@ -249,15 +266,17 @@ static size_t utf16_read(const unsigned char *bytes, size_t length, size_t offse
             return 4;
         }
     }
-    if (unit >= 0xD800 && unit <= 0xDFFF)
+    if (unit >= 0xD800 && unit <= 0xDFFF) {
         *code = 0xFFFD;
-    else
+        *lossy = true;
+    } else {
         *code = unit;
+    }
     return 2;
 }
 
 static char *decode_utf16(const char *bytes, size_t length, bool little,
-                          size_t *out_length)
+                          size_t *out_length, bool *lossy)
 {
     if (length % 2 != 0) {
         errno = EINVAL;
@@ -267,7 +286,7 @@ static char *decode_utf16(const char *bytes, size_t length, bool little,
     const unsigned char *in = (const unsigned char *)bytes;
     for (size_t offset = 0; offset + 1 < length;) {
         uint32_t code;
-        offset += utf16_read(in, length, offset, little, &code);
+        offset += utf16_read(in, length, offset, little, &code, lossy);
         if (!buffer_put(&buffer, code)) {
             free(buffer.bytes);
             return NULL;
@@ -312,7 +331,8 @@ static char *decode_single_byte(const char *bytes, size_t length,
     return buffer.bytes;
 }
 
-static char *decode_utf8(const char *bytes, size_t length, size_t *out_length)
+static char *decode_utf8(const char *bytes, size_t length, size_t *out_length,
+                         bool *lossy)
 {
     struct byte_buffer buffer = {0};
     for (size_t offset = 0; offset < length;) {
@@ -321,6 +341,7 @@ static char *decode_utf8(const char *bytes, size_t length, size_t *out_length)
         if (used == 0) {
             code = 0xFFFD;
             used = 1;
+            *lossy = true;
         }
         if (!buffer_put(&buffer, code)) {
             free(buffer.bytes);
@@ -340,8 +361,12 @@ static char *decode_utf8(const char *bytes, size_t length, size_t *out_length)
 }
 
 char *editor_encoding_decode(const char *bytes, size_t length,
-                             struct editor_encoding_info info, size_t *out_length)
+                             struct editor_encoding_info info, size_t *out_length,
+                             bool *out_lossy)
 {
+    bool lossy = false;
+    if (out_lossy)
+        *out_lossy = false;
     if (!bytes && length > 0) {
         errno = EINVAL;
         return NULL;
@@ -363,18 +388,26 @@ char *editor_encoding_decode(const char *bytes, size_t length,
             length -= sizeof(bom_utf16_be) - 1;
         }
     }
+    char *text;
     switch (info.encoding) {
     case EDITOR_ENCODING_UTF16_LE:
-        return decode_utf16(bytes, length, true, out_length);
     case EDITOR_ENCODING_UTF16_BE:
-        return decode_utf16(bytes, length, false, out_length);
+        text = decode_utf16(bytes, length,
+                            info.encoding == EDITOR_ENCODING_UTF16_LE,
+                            out_length, &lossy);
+        break;
     case EDITOR_ENCODING_LATIN1:
     case EDITOR_ENCODING_WINDOWS_1252:
-        return decode_single_byte(bytes, length, info.encoding, out_length);
+        text = decode_single_byte(bytes, length, info.encoding, out_length);
+        break;
     case EDITOR_ENCODING_UTF8:
+    default:
+        text = decode_utf8(bytes, length, out_length, &lossy);
         break;
     }
-    return decode_utf8(bytes, length, out_length);
+    if (text && out_lossy)
+        *out_lossy = lossy;
+    return text;
 }
 
 /* Writes UTF-16 in one byte order. A code point that is UTF-16 too wide becomes

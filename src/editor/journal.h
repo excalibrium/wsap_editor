@@ -65,6 +65,8 @@ struct editor_recovery {
     uint64_t anchor;
     /* The encoding of the base file. The document saves in it again. */
     struct editor_encoding_info encoding;
+    /* The decode of the base file lost bytes. */
+    bool lossy;
     /* The recovered text. It is NUL terminated. */
     char *text;
     size_t length;

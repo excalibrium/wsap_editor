@@ -535,6 +535,53 @@ static void test_journal_restore_encoding(const char *directory)
     unlink(path);
 }
 
+/* A UTF-8 mark that is followed by bytes that are not UTF-8 does not make
+ * the file UTF-8. A save with no edit writes every byte back. */
+static void test_bad_bom_keeps_bytes(const char *directory)
+{
+    static const char bytes[] = "\xEF\xBB\xBF" "a\xE9\n";
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/bad-bom.txt", directory);
+    write_file(path, bytes, sizeof(bytes) - 1);
+
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(!editor_document_lossy(document));
+    assert(editor_document_save(document));
+    expect_file_bytes(path, bytes, sizeof(bytes) - 1);
+    editor_document_destroy(document);
+    unlink(path);
+}
+
+/* A UTF-16 surrogate without a pair cannot come back from the text. A save
+ * fails and writes nothing until the caller accepts the loss. Then the save
+ * writes U+FFFD in its place. */
+static void test_lossy_load_refuses_save(const char *directory)
+{
+    static const char bytes[] = "\xFF\xFE" "a\0\0\xD8\n\0";
+    static const char replaced[] = "\xFF\xFE" "a\0\xFD\xFF\n\0";
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/lone-surrogate.txt", directory);
+    write_file(path, bytes, sizeof(bytes) - 1);
+
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_lossy(document));
+    errno = 0;
+    assert(!editor_document_save(document));
+    assert(errno == EILSEQ);
+    expect_file_bytes(path, bytes, sizeof(bytes) - 1);
+
+    editor_document_accept_loss(document);
+    assert(editor_document_save(document));
+    expect_file_bytes(path, replaced, sizeof(replaced) - 1);
+    assert(!editor_document_lossy(document));
+    editor_document_destroy(document);
+    unlink(path);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/editor-document-XXXXXX";
@@ -553,6 +600,8 @@ int main(void)
     test_journal_restore_encoding(directory);
     test_journal_after_save(directory);
     test_journal_after_undo(directory);
+    test_bad_bom_keeps_bytes(directory);
+    test_lossy_load_refuses_save(directory);
     assert(rmdir(directory) == 0);
     printf("PASS: editor document tests\n");
     return 0;

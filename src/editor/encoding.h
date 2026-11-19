@@ -21,19 +21,22 @@ struct editor_encoding_info {
     bool bom;
 };
 
-/* Finds the encoding of `length` bytes. A byte order mark wins. A NUL byte in
- * every other position selects UTF-16 without a mark. Valid UTF-8 selects
- * UTF-8. A printable byte in 0x80 to 0x9F selects Windows-1252. All other
- * bytes select Latin-1. */
+/* Finds the encoding of `length` bytes. A byte order mark wins. A UTF-8 mark
+ * counts only when valid UTF-8 follows it. A NUL byte in every other position
+ * selects UTF-16 without a mark. Valid UTF-8 selects UTF-8. A printable byte
+ * in 0x80 to 0x9F selects Windows-1252. All other bytes select Latin-1. */
 struct editor_encoding_info editor_encoding_detect(const char *bytes, size_t length);
 
 /* True when the bytes are well-formed UTF-8. */
 bool editor_encoding_utf8_valid(const char *bytes, size_t length);
 
 /* Converts the file bytes to UTF-8. Returns a buffer with a NUL terminator, or
- * NULL with errno set. `length` is optional. An invalid byte becomes U+FFFD. */
+ * NULL with errno set. `length` is optional. An invalid byte or a UTF-16
+ * surrogate without a pair becomes U+FFFD. Then the text cannot give the file
+ * bytes back, and `lossy` is set to true. `lossy` is optional. */
 char *editor_encoding_decode(const char *bytes, size_t length,
-                             struct editor_encoding_info info, size_t *out_length);
+                             struct editor_encoding_info info, size_t *out_length,
+                             bool *lossy);
 
 /* Converts UTF-8 to the file encoding. `bom` adds a byte order mark. Returns a
  * buffer, or NULL with errno set. `length` is optional. A byte that is not

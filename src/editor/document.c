@@ -25,6 +25,8 @@ struct editor_document {
     bool journal_ok;
     /* How the file holds the text. The document text stays UTF-8. */
     struct editor_encoding_info encoding;
+    /* The load lost bytes of the file, and no save wrote the text yet. */
+    bool lossy;
 };
 
 static char *string_copy(const char *text)
@@ -130,6 +132,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         if (!editor_text_set(document->text, "", 0))
             return false;
         document->encoding = (struct editor_encoding_info){0};
+        document->lossy = false;
         set_path(document, NULL);
         document->base = (struct editor_file_state){0};
         document->base_hash = editor_file_hash("", 0);
@@ -145,8 +148,9 @@ bool editor_document_open(struct editor_document *document, const char *path)
     struct editor_encoding_info encoding =
         editor_encoding_detect(bytes ? bytes : "", bytes ? length : 0);
     size_t text_length = 0;
+    bool lossy = false;
     char *decoded = editor_encoding_decode(bytes ? bytes : "", bytes ? length : 0,
-                                           encoding, &text_length);
+                                           encoding, &text_length, &lossy);
     if (!decoded) {
         free(bytes);
         return false;
@@ -157,6 +161,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         return false;
     }
     document->encoding = encoding;
+    document->lossy = lossy;
     bool ok = set_path(document, path);
     if (ok) {
         document->base = (struct editor_file_state){0};
@@ -320,10 +325,25 @@ bool editor_document_modified(const struct editor_document *document)
     return document && editor_undo_modified(document->undo);
 }
 
+bool editor_document_lossy(const struct editor_document *document)
+{
+    return document && document->lossy;
+}
+
+void editor_document_accept_loss(struct editor_document *document)
+{
+    if (document)
+        document->lossy = false;
+}
+
 bool editor_document_save(struct editor_document *document)
 {
     if (!document || !document->path)
         return false;
+    if (document->lossy) {
+        errno = EILSEQ;
+        return false;
+    }
     size_t length = 0;
     char *text = editor_text_dup(document->text, &length);
     if (!text)
@@ -434,6 +454,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
         editor_file_state_get(document->path, &document->base);
     /* Keep the encoding of the file, so a save writes the same bytes. */
     document->encoding = recovery.encoding;
+    document->lossy = recovery.lossy;
     document->base_hash = recovery.base_hash;
     document->base_length = recovery.base_length;
     editor_undo_clear(document->undo);

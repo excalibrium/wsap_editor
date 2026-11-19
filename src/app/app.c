@@ -305,18 +305,24 @@ static const char *document_name(const struct editor_document *document)
     return slash && slash[1] ? slash + 1 : path;
 }
 
-/* Saves `document` and shows the result in the title. A save that fails
- * because the file encoding cannot hold a character arms a fallback. The next
- * request for the same document first tries the file encoding again. If that
- * fails in the same way, it saves the text as UTF-8 without a byte order mark
- * and makes UTF-8 the encoding of the document. */
+/* Saves `document` and shows the result in the title. A save that fails with
+ * EILSEQ arms a fallback, and the next request for the same document applies
+ * it. For a lossy load, the fallback accepts the loss. For a character that
+ * the file encoding cannot hold, the request first tries the file encoding
+ * again. If that fails in the same way, it saves the text as UTF-8 without a
+ * byte order mark and makes UTF-8 the encoding of the document. */
 static bool app_save_document(struct app *a, struct editor_document *document)
 {
     bool armed = a->save_fallback == document;
     a->save_fallback = NULL;
+    bool accepted = false;
+    if (armed && editor_document_lossy(document)) {
+        editor_document_accept_loss(document);
+        accepted = true;
+    }
     bool converted = false;
     bool ok = editor_document_save(document);
-    if (!ok && errno == EILSEQ && armed) {
+    if (!ok && errno == EILSEQ && armed && !accepted) {
         struct editor_encoding_info before = editor_document_encoding(document);
         editor_document_set_encoding(document,
                                      (struct editor_encoding_info){0});
@@ -340,7 +346,13 @@ static bool app_save_document(struct app *a, struct editor_document *document)
         return true;
     }
     int error = errno;
-    if (error == EILSEQ) {
+    if (error == EILSEQ && editor_document_lossy(document)) {
+        a->save_fallback = document;
+        snprintf(title, sizeof(title),
+                 "wsap_editor - %s lost bytes on load - "
+                 "save again to write U+FFFD for them",
+                 document_name(document));
+    } else if (error == EILSEQ) {
         a->save_fallback = document;
         snprintf(title, sizeof(title),
                  "wsap_editor - %s cannot hold a character of %s - "

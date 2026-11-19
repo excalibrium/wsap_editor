@@ -51,7 +51,16 @@ bool editor_document_can_redo(const struct editor_document *document);
 /* True when the text differs from the last load or save. */
 bool editor_document_modified(const struct editor_document *document);
 
-/* Writes the text to the file, atomically. */
+/* True when the load could not keep every byte of the file. The text holds
+ * U+FFFD in place of the bytes that it lost, so a save would change those
+ * bytes. A save then fails with EILSEQ and writes nothing. */
+bool editor_document_lossy(const struct editor_document *document);
+/* Clears the lossy flag. Call it when the user accepts the loss. The next
+ * save then writes U+FFFD in the file encoding. */
+void editor_document_accept_loss(struct editor_document *document);
+
+/* Writes the text to the file, atomically. A save fails with EILSEQ when the
+ * document is lossy, or when the file encoding cannot hold a character. */
 bool editor_document_save(struct editor_document *document);
 /* True when the file changed on disk since the last load or save. */
 bool editor_document_disk_changed(const struct editor_document *document);

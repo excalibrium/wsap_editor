@@ -60,7 +60,8 @@ static void test_utf8_bom(void)
     assert(info.encoding == EDITOR_ENCODING_UTF8);
     assert(info.bom);
     size_t length = 0;
-    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length);
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length,
+                                        NULL);
     assert(text);
     assert(length == 6);
     assert(memcmp(text, "hello\n", 6) == 0);
@@ -107,7 +108,8 @@ static void test_utf16be_bom(void)
     struct editor_encoding_info info = editor_encoding_detect(bytes, sizeof(bytes) - 1);
     assert(info.encoding == EDITOR_ENCODING_UTF16_BE);
     size_t length = 0;
-    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length);
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length,
+                                        NULL);
     assert(text && length == 2 && memcmp(text, "hi", 2) == 0);
     free(text);
 
@@ -127,7 +129,8 @@ static void test_windows_1252_byte(void)
     assert(info.encoding == EDITOR_ENCODING_WINDOWS_1252);
     assert(!info.bom);
     size_t length = 0;
-    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length);
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length,
+                                        NULL);
     assert(text);
     const char expected[] = "a\xE2\x80\x9Cq\xE2\x80\x9D \xE2\x82\xAC";
     assert(length == sizeof(expected) - 1);
@@ -141,7 +144,8 @@ static void test_latin1_byte(void)
     struct editor_encoding_info info = editor_encoding_detect(bytes, sizeof(bytes) - 1);
     assert(info.encoding == EDITOR_ENCODING_LATIN1);
     size_t length = 0;
-    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length);
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length,
+                                        NULL);
     assert(text);
     const char expected[] = "caf\xC3\xA9";
     assert(length == sizeof(expected) - 1);
@@ -186,19 +190,24 @@ static void test_utf16le_without_bom(void)
     assert(info.encoding == EDITOR_ENCODING_UTF16_LE);
     assert(!info.bom);
     size_t length = 0;
-    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length);
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length,
+                                        NULL);
     assert(text && length == 2 && memcmp(text, "hi", 2) == 0);
     free(text);
 }
 
-/* A surrogate that has no pair becomes the replacement character. */
+/* A surrogate that has no pair becomes the replacement character, and the
+ * decode reports the loss. */
 static void test_utf16_lone_surrogate(void)
 {
     const char bytes[] = "\xFF\xFE\0\xD8x\0";
     struct editor_encoding_info info = editor_encoding_detect(bytes, sizeof(bytes) - 1);
     size_t length = 0;
-    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length);
+    bool lossy = false;
+    char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info, &length,
+                                        &lossy);
     assert(text);
+    assert(lossy);
     const char expected[] = "\xEF\xBF\xBDx";
     assert(length == sizeof(expected) - 1);
     assert(memcmp(text, expected, length) == 0);
@@ -259,7 +268,7 @@ static void test_windows_1252_undefined_byte_round_trip(void)
     assert(info.encoding == EDITOR_ENCODING_WINDOWS_1252);
     size_t text_length = 0;
     char *text = editor_encoding_decode(bytes, sizeof(bytes) - 1, info,
-                                        &text_length);
+                                        &text_length, NULL);
     assert(text);
     size_t length = 0;
     char *encoded = editor_encoding_encode(text, text_length, info, &length);

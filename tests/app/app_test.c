@@ -600,6 +600,58 @@ static void test_escape_cancels_fallback(void)
     puts("ok escape cancels fallback");
 }
 
+/* A UTF-16 surrogate without a pair loads as U+FFFD, so a save would change
+ * the file. The first save request keeps the file and asks. The second one
+ * writes U+FFFD. */
+static void test_lossy_load_asks_before_save(void)
+{
+    static const char bytes[] = "\xFF\xFE" "a\0\0\xD8\n\0";
+    static const char replaced[] = "\xFF\xFE" "a\0\xFD\xFF\n\0";
+    char path[] = "/tmp/editor-app-lossy-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, bytes, sizeof(bytes) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    /* A close with no edit writes nothing. */
+    assert(app_request_quit(&a, false));
+    expect_file_bytes(path, bytes, sizeof(bytes) - 1);
+
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, bytes, sizeof(bytes) - 1);
+    assert(strstr(a.title, "lost bytes on load"));
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, replaced, sizeof(replaced) - 1);
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok lossy load asks before save");
+}
+
+/* A UTF-8 mark followed by a Latin-1 byte loads as single-byte text. A save
+ * with no edit keeps every byte. */
+static void test_bad_bom_save_keeps_bytes(void)
+{
+    static const char bytes[] = "\xEF\xBB\xBF" "a\xE9\n";
+    char path[] = "/tmp/editor-app-bad-bom-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, bytes, sizeof(bytes) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, bytes, sizeof(bytes) - 1);
+    assert(!strcmp(a.title, path));
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok bad bom save keeps bytes");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -627,6 +679,8 @@ int main(void)
     test_save_falls_back_to_utf8();
     test_quit_falls_back_to_utf8();
     test_escape_cancels_fallback();
+    test_lossy_load_asks_before_save();
+    test_bad_bom_save_keeps_bytes();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");
