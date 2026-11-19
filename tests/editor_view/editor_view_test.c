@@ -575,6 +575,24 @@ static void test_redo_maps_caret_through_edit(void)
     puts("ok redo maps caret through edit");
 }
 
+/* In a CRLF document, Backspace at column 0 removes the whole pair. A remove
+ * of the LF alone leaves a stray CR. */
+static void test_backspace_removes_crlf_pair(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "ab\r\ncd\r\n", 8));
+    assert(editor_text_line_ending(editor_document_text(
+               ui_editor_view_document(&f.view))) == EDITOR_LINE_CRLF);
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 2}));
+    key(&f, UI_KEY_ENTER, 0);
+    expect_view_text(&f, "ab\r\n\r\ncd\r\n");
+    key(&f, UI_KEY_BACKSPACE, 0);
+    expect_view_text(&f, "ab\r\ncd\r\n");
+    destroy(&f);
+    puts("ok backspace removes crlf pair");
+}
+
 /* Enter uses the line ending of the document. A CRLF file must not gain a
  * lone LF line. */
 static void test_enter_uses_line_ending(void)
@@ -717,6 +735,7 @@ int main(void)
     test_redo_clamps_caret();
     test_undo_maps_caret_through_edit();
     test_redo_maps_caret_through_edit();
+    test_backspace_removes_crlf_pair();
     test_enter_uses_line_ending();
     test_high_dpi_layout_and_pointer();
     ui_widget_shutdown();

@@ -889,6 +889,13 @@ static void delete_backward(struct ui_editor_view *view)
             pos = next;
         }
         remove = column - pos;
+    } else if (state->caret_offset >= 2) {
+        /* A line break is a pair in a CRLF document. Remove both bytes, or
+         * the text keeps a stray CR. */
+        char before[2] = {0};
+        editor_text_copy(text, state->caret_offset - 2, 2, before);
+        if (before[0] == '\r' && before[1] == '\n')
+            remove = 2;
     }
     ui_editor_view_replace(view, state->caret_offset - remove, remove, NULL, 0);
 }
