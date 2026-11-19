@@ -1606,6 +1606,8 @@ static bool editor_key(struct ui_editor_view *view, const struct ui_key_event *k
         return copy_selection(view, false);
     case UI_EDIT_CUT:
         return copy_selection(view, true);
+    case UI_EDIT_PASTE:
+        return ui_surface_paste_text(ui_widget_surface(&view->widget));
     case UI_EDIT_UNDO:
         if (editor_document_undo(view->state->document)) {
             changed(view, 0, line_count_of(view->state) ? line_count_of(view->state) - 1 : 0);

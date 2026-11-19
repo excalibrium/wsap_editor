@@ -27,7 +27,14 @@ struct fixture {
     struct ui_scene scene;
     struct css_sheet sheet;
     char *copied;
+    int paste_requests;
 };
+
+static void request_paste(void *userdata)
+{
+    struct fixture *f = userdata;
+    f->paste_requests++;
+}
 
 static void copy_text(void *userdata, const char *text)
 {
@@ -40,7 +47,10 @@ static void copy_text(void *userdata, const char *text)
 static void init(struct fixture *f, struct vector2i size)
 {
     *f = (struct fixture){0};
-    const struct ui_surface_host host = { .copy_text = copy_text };
+    const struct ui_surface_host host = {
+        .copy_text = copy_text,
+        .paste_text = request_paste,
+    };
     ui_surface_init(&f->surface, &host, f);
     ui_surface_set_scale(&f->surface, (struct css_scale_context){
         .dpi_scale = 1, .cell_w = 8, .cell_h = 16,
@@ -423,6 +433,32 @@ static void test_scroll_frame_cost(void)
 }
 
 
+static void expect_view_text(struct fixture *f, const char *expected);
+
+/* Ctrl+V asks the surface host for the clipboard. The host answers with a
+ * paste event, and the editor inserts the text. */
+static void test_paste_command(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "", 0));
+    ui_surface_focus(&f.surface, &f.view.widget);
+    assert(ui_surface_focused(&f.surface) == &f.view.widget);
+    ui_widget_event(&f.view.widget, &(struct ui_event){
+        .kind = UI_EVENT_KEY,
+        .time_ms = 1,
+        .data.key = { .key = UI_KEY_CHAR,
+                      .edit_command = UI_EDIT_PASTE,
+                      .action = UI_KEY_PRESS },
+    });
+    assert(f.paste_requests == 1);
+    struct ui_event paste = ui_event_paste("pasted", 6, 1);
+    assert(ui_surface_dispatch(&f.surface, &paste));
+    expect_view_text(&f, "pasted");
+    destroy(&f);
+    puts("ok paste command");
+}
+
 static void expect_view_text(struct fixture *f, const char *expected)
 {
     const struct editor_text *text =
@@ -496,6 +532,7 @@ int main(void)
     test_delete_line_drops_rows();
     test_scroll_frame_cost();
     test_close_policy();
+    test_paste_command();
     ui_widget_shutdown();
     puts("editor-view-test: all tests passed");
     return 0;
