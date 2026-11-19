@@ -61,6 +61,8 @@ static inline struct vector2i app_point_pixels(double x, double y,
 struct app *app_create(int argc, char **argv, int *status);
 int app_main(int argc, char **argv);
 int app_run(struct app *a);
+/* The display callback. It is public so that a test can send an event. */
+void app_event(void *userdata, const yasl_event *event);
 void app_destroy(struct app *a);
 void app_draw(struct app *a);
 void app_scroll(struct app *a, int lines);

@@ -359,7 +359,7 @@ static bool app_apply_scale(struct app *a, double scale)
     return true;
 }
 
-static void on_event(void *userdata, const yasl_event *event)
+void app_event(void *userdata, const yasl_event *event)
 {
     struct app *a = userdata;
     switch (event->type) {
@@ -388,11 +388,15 @@ static void on_event(void *userdata, const yasl_event *event)
                 app_draw(a);
             return;
         }
+        /* The user works on the document. A discard confirmation must not
+         * apply to the next change. */
+        a->quit_armed = false;
         struct ui_event ui = ui_key(event);
         ui_surface_dispatch(&a->ui, &ui);
         break;
     }
     case YASL_EVENT_TEXT: {
+        a->quit_armed = false;
         struct ui_event ui = ui_event_text(event->text ? event->text : "",
                                            event->length,
                                            event->time_ns / 1000000u);
@@ -410,17 +414,20 @@ static void on_event(void *userdata, const yasl_event *event)
         break;
     }
     case YASL_EVENT_COMPOSITION: {
+        a->quit_armed = false;
         struct ui_event ui = ui_ime(event, false);
         ui_surface_dispatch(&a->ui, &ui);
         break;
     }
     case YASL_EVENT_TEXT_EDIT: {
+        a->quit_armed = false;
         struct ui_event ui = ui_ime(event, true);
         ui_surface_dispatch(&a->ui, &ui);
         break;
     }
     case YASL_EVENT_CLIPBOARD:
         if (event->action == YASL_TRANSFER_OK && event->text) {
+            a->quit_armed = false;
             struct ui_event ui = ui_event_paste(event->text, event->length,
                                                 event->time_ns / 1000000u);
             ui_surface_dispatch(&a->ui, &ui);
@@ -526,7 +533,7 @@ struct app *app_create(int argc, char **argv, int *status)
     struct yasl_options options = {
         .app_id = "org.wsap.editor",
         .loop = a->loop,
-        .on_event = on_event,
+        .on_event = app_event,
         .userdata = a,
     };
     if (yasl_init(&options) != 0) {

@@ -113,6 +113,33 @@ static void test_close_policy_untitled(void)
     puts("ok close policy untitled");
 }
 
+/* A discard confirmation applies to the change that the user saw when the
+ * shell asked. An edit after the refusal needs a new confirmation. */
+static void test_quit_confirmation_clears_on_edit(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_replace(&a.view, 0, 0, "draft", 5));
+    assert(!app_request_quit(&a, false));
+    assert(a.quit_armed);
+
+    /* The user declines and types more. */
+    const char text[] = " more";
+    struct yasl_event event = {
+        .type = YASL_EVENT_TEXT,
+        .text = text,
+        .length = sizeof(text) - 1,
+    };
+    app_event(&a, &event);
+    assert(!a.quit_armed);
+    /* The next request asks about the larger change. */
+    assert(!app_request_quit(&a, false));
+    assert(a.quit_armed);
+    destroy_shell(&a);
+    puts("ok quit confirmation clears on edit");
+}
+
 /* The logical to physical point conversion scales both axes. */
 static void test_dpi_conversion(void)
 {
@@ -128,6 +155,7 @@ int main(void)
     test_exit_status();
     test_close_policy_saves();
     test_close_policy_untitled();
+    test_quit_confirmation_clears_on_edit();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");
