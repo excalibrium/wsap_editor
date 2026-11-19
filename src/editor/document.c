@@ -29,6 +29,8 @@ struct editor_document {
     bool lossy;
     /* The file starts with a UTF-8 byte order mark, but it is not UTF-8. */
     bool mark_ignored;
+    /* The count of text changes. */
+    uint64_t revision;
 };
 
 /* True when `bytes` start with a UTF-8 byte order mark, but `encoding` is not
@@ -145,6 +147,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         document->encoding = (struct editor_encoding_info){0};
         document->lossy = false;
         document->mark_ignored = false;
+        document->revision++;
         set_path(document, NULL);
         document->base = (struct editor_file_state){0};
         document->base_hash = editor_file_hash("", 0);
@@ -172,6 +175,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         free(bytes);
         return false;
     }
+    document->revision++;
     document->encoding = encoding;
     document->lossy = lossy;
     document->mark_ignored = ignores_mark(bytes, length, encoding);
@@ -206,6 +210,11 @@ bool editor_document_reload(struct editor_document *document)
     bool ok = editor_document_open(document, path);
     free(path);
     return ok;
+}
+
+uint64_t editor_document_revision(const struct editor_document *document)
+{
+    return document ? document->revision : 0;
 }
 
 const char *editor_document_path(const struct editor_document *document)
@@ -248,6 +257,7 @@ bool editor_document_replace(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_TYPING,
                              offset, remove, insert, insert_length))
         return false;
+    document->revision++;
     if (document->journal && document->journal_ok &&
         !editor_journal_edit(document->journal, offset, remove, insert, insert_length))
         document->journal_ok = false;
@@ -271,6 +281,7 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_DELETE,
                              offset, length, NULL, 0))
         return false;
+    document->revision++;
     if (document->journal && document->journal_ok &&
         !editor_journal_edit(document->journal, offset, length, NULL, 0))
         document->journal_ok = false;
@@ -307,6 +318,7 @@ bool editor_document_undo(struct editor_document *document,
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_undo(document->undo, document->text, range))
         return false;
+    document->revision++;
     journal_whole_text(document, old_length);
     return true;
 }
@@ -319,6 +331,7 @@ bool editor_document_redo(struct editor_document *document,
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_redo(document->undo, document->text, range))
         return false;
+    document->revision++;
     journal_whole_text(document, old_length);
     return true;
 }
@@ -489,6 +502,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
         editor_recovery_destroy(&recovery);
         return result;
     }
+    document->revision++;
     if (!editor_text_set(document->text, recovery.text, recovery.length) ||
         !set_path(document, recovery.path)) {
         editor_recovery_destroy(&recovery);

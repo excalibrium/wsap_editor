@@ -872,6 +872,25 @@ static void test_caret_column_edge_edits(void)
     puts("ok caret column edge edits");
 }
 
+/* A change of the document that does not pass through the view, with the
+ * same length, must not leave an old caret column. */
+static void test_caret_column_after_document_edit(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "abcdef", 6));
+    assert(ui_editor_view_set_caret(&f.view,
+        (struct editor_position){ .line = 0, .character = 4 }));
+    assert(ui_editor_view_caret(&f.view).character == 4);
+    assert(editor_document_replace(ui_editor_view_document(&f.view), 0, 3,
+                                   "\xE6\x97\xA5", 3));
+    assert(ui_editor_view_caret_offset(&f.view) == 4);
+    assert(ui_editor_view_caret(&f.view).character == 2);
+    expect_caret_column(&f);
+    destroy(&f);
+    puts("ok caret column after document edit");
+}
+
 /* Tab inserts a tab, and a held Tab inserts more. A Tab chord with Ctrl, Alt,
  * or Super is not an edit, so the view leaves it to the surface. */
 static void test_tab_inserts_tab(void)
@@ -1313,6 +1332,7 @@ int main(void)
     test_long_line_moves();
     test_caret_column_matches_full_count();
     test_caret_column_edge_edits();
+    test_caret_column_after_document_edit();
     test_tab_inserts_tab();
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();

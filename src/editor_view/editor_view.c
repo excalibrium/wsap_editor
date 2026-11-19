@@ -83,11 +83,11 @@ enum ui_editor_edit_run {
 
 /* The line and the code point column of one caret offset. The status bar
  * reads the caret on each event. A read counts only the bytes between this
- * offset and the caret, not the whole line. The cache holds for one text
- * generation and length. */
+ * offset and the caret, not the whole line. The cache holds for one
+ * document revision, so a change of the document through any path drops
+ * it. */
 struct ui_editor_column_cache {
-    uint64_t generation;
-    uint64_t length;
+    uint64_t revision;
     uint64_t offset;
     uint64_t line_start;
     uint32_t line;
@@ -724,7 +724,7 @@ static unsigned char byte_at(const struct editor_text *text, uint64_t offset)
 
 /* Keeps the column cache valid across an edit of [offset, offset + remove)
  * that inserts `insert`. Call it before the edit. The edit then moves the
- * text generation by one.
+ * document revision by one.
  * - An edit after the cached offset keeps the cache.
  * - A delete at the cached offset keeps it.
  * - An edit before it on its line shifts it by the bytes and the code points
@@ -739,14 +739,12 @@ static void column_cache_edit(struct ui_editor_state *state, uint64_t offset,
     const struct editor_text *text = editor_document_text(state->document);
     uint64_t length = editor_text_length(text);
     bool current = cache->valid &&
-                   cache->generation == state->text_generation &&
-                   cache->length == length;
+                   cache->revision == editor_document_revision(state->document);
     cache->valid = false;
     if (!current || remove > length - offset)
         return;
     struct ui_editor_column_cache next = *cache;
-    next.generation = state->text_generation + 1;
-    next.length = length - remove + insert_length;
+    next.revision = cache->revision + 1;
     next.valid = true;
     if (offset > cache->offset) {
         *cache = next;
@@ -810,11 +808,9 @@ static struct editor_position caret_position(struct ui_editor_state *state)
 {
     struct ui_editor_column_cache *cache = &state->column_cache;
     const struct editor_text *text = editor_document_text(state->document);
-    uint64_t length = editor_text_length(text);
     uint64_t caret = state->caret_offset;
     bool current = cache->valid &&
-                   cache->generation == state->text_generation &&
-                   cache->length == length;
+                   cache->revision == editor_document_revision(state->document);
     if (current && cache->offset == caret)
         return (struct editor_position){ cache->line, cache->column };
     struct editor_position position = {0};
@@ -850,8 +846,7 @@ static struct editor_position caret_position(struct ui_editor_state *state)
         return position;
     }
     *cache = (struct ui_editor_column_cache){
-        .generation = state->text_generation,
-        .length = length,
+        .revision = editor_document_revision(state->document),
         .offset = caret,
         .line_start = line_start,
         .line = line,
@@ -882,9 +877,8 @@ static bool edit_text(struct ui_editor_view *view, enum ui_editor_edit_run run,
     if (state->edit_run != run)
         end_edit_run(state);
     bool deletes = run == UI_EDITOR_RUN_BACKSPACE || run == UI_EDITOR_RUN_DELETE;
-    /* column_cache_edit sets the cache for the generation that changed()
-     * makes after the edit. A failed edit makes no new generation, so it puts
-     * the old cache back. */
+    /* column_cache_edit sets the cache for the revision after the edit. A
+     * failed edit makes no new revision, so it puts the old cache back. */
     struct ui_editor_column_cache cache_before = state->column_cache;
     column_cache_edit(state, offset, remove, insert, insert_length);
     bool ok = deletes && insert_length == 0
@@ -895,6 +889,9 @@ static bool edit_text(struct ui_editor_view *view, enum ui_editor_edit_run run,
         state->column_cache = cache_before;
         return false;
     }
+    if (state->column_cache.revision !=
+        editor_document_revision(state->document))
+        state->column_cache.valid = false;
     state->edit_run = run;
     uint32_t new_last = line_of(state, offset + insert_length);
     if (new_last > last)

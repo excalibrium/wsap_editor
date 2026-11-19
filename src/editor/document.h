@@ -22,6 +22,10 @@ bool editor_document_open(struct editor_document *document, const char *path);
 bool editor_document_reload(struct editor_document *document);
 
 const char *editor_document_path(const struct editor_document *document);
+/* A count that changes with each change of the text: an edit, an undo, a
+ * redo, a load, and a restore. A caller compares two reads to find a text
+ * change. */
+uint64_t editor_document_revision(const struct editor_document *document);
 const struct editor_text *editor_document_text(const struct editor_document *document);
 
 /* How the file holds the text. The document text stays UTF-8, and a save
