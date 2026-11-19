@@ -1887,6 +1887,11 @@ bool ui_editor_view_set_text(struct ui_editor_view *view, const char *bytes,
     return true;
 }
 
+uint64_t ui_editor_view_text_revision(const struct ui_editor_view *view)
+{
+    return view_state(view) ? view->state->text_generation : 0;
+}
+
 struct editor_document *ui_editor_view_document(struct ui_editor_view *view)
 {
     return view_state(view) ? view->state->document : NULL;

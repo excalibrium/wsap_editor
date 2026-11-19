@@ -157,6 +157,9 @@ bool ui_editor_view_set_matches(struct ui_editor_view *view,
 bool ui_editor_view_set_caret(struct ui_editor_view *view,
                               struct editor_position caret);
 struct editor_position ui_editor_view_caret(const struct ui_editor_view *view);
+/* A number that changes each time the text changes. A caller uses it to
+ * detect a document change. */
+uint64_t ui_editor_view_text_revision(const struct ui_editor_view *view);
 /* The caret as a byte offset of the text. */
 uint64_t ui_editor_view_caret_offset(const struct ui_editor_view *view);
 /* Moves the caret to the document position under a local point. */

@@ -360,6 +360,17 @@ bool app_mount(struct app *a)
     return true;
 }
 
+/* Sets the window title to the file name of the active document. */
+static void app_set_title(struct app *a)
+{
+    if (!a->surface)
+        return;
+    struct editor_document *document =
+        ui_editor_view_document(app_active_view(a));
+    const char *path = document ? editor_document_path(document) : NULL;
+    yasl_surface_set_title(a->surface, path ? path : "wsap_editor");
+}
+
 /* Applies the close policy. A modified document with a path saves. A modified
  * untitled document needs a second request. On refusal the window stays open
  * and its title states why. */
@@ -371,6 +382,8 @@ bool app_request_quit(struct app *a, bool discard)
     switch (result) {
     case UI_EDITOR_CLOSE_READY:
     case UI_EDITOR_CLOSE_DISCARDED:
+        /* The confirmation is spent. */
+        a->quit_armed = false;
         yasl_loop_quit(a->loop);
         return true;
     case UI_EDITOR_CLOSE_UNSAVED:
@@ -449,6 +462,13 @@ void app_event(void *userdata, const yasl_event *event)
             return;
         }
         if (event->action != YASL_KEY_RELEASE &&
+            event->key.key == YASL_KEY_ESCAPE && a->quit_armed) {
+            /* The user cancels the discard confirmation. */
+            a->quit_armed = false;
+            app_set_title(a);
+            return;
+        }
+        if (event->action != YASL_KEY_RELEASE &&
             (event->mods & YASL_MOD_CTRL) &&
             event->key.key == YASL_KEY_S) {
             if (app_save(a))
@@ -456,11 +476,19 @@ void app_event(void *userdata, const yasl_event *event)
             app_sync_status(a);
             return;
         }
-        /* The user works on the document. A discard confirmation must not
-         * apply to the next change. */
-        a->quit_armed = false;
+        /* A key release and a caret move are not document changes, so a
+         * discard confirmation stays. A key press that changes the text
+         * cancels it. */
+        uint64_t view_revision = ui_editor_view_text_revision(&a->view);
+        uint64_t alt_revision = ui_editor_view_text_revision(&a->alt_view);
         struct ui_event ui = ui_key(event);
         ui_surface_dispatch(&a->ui, &ui);
+        if (a->quit_armed &&
+            (ui_editor_view_text_revision(&a->view) != view_revision ||
+             ui_editor_view_text_revision(&a->alt_view) != alt_revision)) {
+            a->quit_armed = false;
+            app_set_title(a);
+        }
         break;
     }
     case YASL_EVENT_TEXT: {

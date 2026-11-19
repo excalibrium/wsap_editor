@@ -143,6 +143,39 @@ static void test_quit_confirmation_clears_on_edit(void)
     puts("ok quit confirmation clears on edit");
 }
 
+/* A key release must keep the discard confirmation. The user presses Ctrl+Q,
+ * lets go of Q, and presses Ctrl+Q again. The second request discards. */
+static void test_quit_confirmation_keeps_on_key_release(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_replace(&a.view, 0, 0, "draft", 5));
+
+    struct yasl_event press = {
+        .type = YASL_EVENT_KEY,
+        .action = YASL_KEY_PRESS,
+        .mods = YASL_MOD_CTRL,
+        .key = { .key = YASL_KEY_Q },
+    };
+    app_event(&a, &press);
+    assert(a.quit_armed);
+
+    struct yasl_event release = {
+        .type = YASL_EVENT_KEY,
+        .action = YASL_KEY_RELEASE,
+        .key = { .key = YASL_KEY_Q },
+    };
+    app_event(&a, &release);
+    assert(a.quit_armed);
+
+    /* The second Ctrl+Q discards the text. */
+    app_event(&a, &press);
+    assert(!a.quit_armed);
+    destroy_shell(&a);
+    puts("ok quit confirmation keeps on key release");
+}
+
 /* The status bar follows a caret move and an edit, and a save clears the
  * modified flag. */
 static void test_status_bar(void)
@@ -207,6 +240,7 @@ int main(void)
     test_close_policy_saves();
     test_close_policy_untitled();
     test_quit_confirmation_clears_on_edit();
+    test_quit_confirmation_keeps_on_key_release();
     test_status_bar();
     test_dpi_conversion();
     ui_widget_shutdown();
