@@ -891,6 +891,67 @@ static void test_caret_column_after_document_edit(void)
     puts("ok caret column after document edit");
 }
 
+/* A move never stops inside a character, also when a character or a run
+ * with no word break is longer than the part of the line that a move reads
+ * near the caret. */
+static void test_long_cluster_moves(void)
+{
+    enum { MARKS = 3999 };
+    size_t length = 3 * MARKS;
+    char *text_bytes = malloc(length + 1);
+    assert(text_bytes);
+    /* e with a combining acute accent, many times, with no blank. */
+    for (size_t i = 0; i < length; i += 3)
+        memcpy(text_bytes + i, "e\xCC\x81", 3);
+    text_bytes[length] = '\0';
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, text_bytes, length));
+    uint64_t caret = 0;
+    int presses = 0;
+    while (caret < length) {
+        key(&f, UI_KEY_RIGHT, UI_MOD_CTRL);
+        uint64_t next = ui_editor_view_caret_offset(&f.view);
+        assert(next > caret);
+        assert(on_cluster_edge(text_bytes, length, (size_t)next));
+        caret = next;
+        assert(++presses < 16);
+    }
+    while (caret > 0) {
+        key(&f, UI_KEY_LEFT, UI_MOD_CTRL);
+        uint64_t next = ui_editor_view_caret_offset(&f.view);
+        assert(next < caret);
+        assert(on_cluster_edge(text_bytes, length, (size_t)next));
+        caret = next;
+    }
+    destroy(&f);
+    free(text_bytes);
+
+    /* One character: a, 3000 combining acute accents, and then b. */
+    length = 1 + 2 * 3000 + 1;
+    text_bytes = malloc(length + 1);
+    assert(text_bytes);
+    text_bytes[0] = 'a';
+    for (size_t i = 0; i < 3000; i++)
+        memcpy(text_bytes + 1 + 2 * i, "\xCC\x81", 2);
+    text_bytes[length - 1] = 'b';
+    text_bytes[length] = '\0';
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, text_bytes, length));
+    key(&f, UI_KEY_HOME, UI_MOD_CTRL);
+    key(&f, UI_KEY_RIGHT, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == length - 1);
+    key(&f, UI_KEY_RIGHT, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == length);
+    key(&f, UI_KEY_LEFT, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == length - 1);
+    key(&f, UI_KEY_LEFT, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+    destroy(&f);
+    free(text_bytes);
+    puts("ok long cluster moves");
+}
+
 /* Tab inserts a tab, and a held Tab inserts more. A Tab chord with Ctrl, Alt,
  * or Super is not an edit, so the view leaves it to the surface. */
 static void test_tab_inserts_tab(void)
@@ -1330,6 +1391,7 @@ int main(void)
     test_ctrl_home_end();
     test_ctrl_word_moves();
     test_long_line_moves();
+    test_long_cluster_moves();
     test_caret_column_matches_full_count();
     test_caret_column_edge_edits();
     test_caret_column_after_document_edit();

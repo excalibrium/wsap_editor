@@ -974,21 +974,21 @@ struct move_window {
 };
 
 /* Copies the bytes of `info` that are at most MOVE_WINDOW bytes from `caret`
- * into the scratch buffer. The window starts and ends on a code point
- * boundary. */
+ * into the scratch buffer, or the whole line when `whole` is true. The window
+ * starts and ends on a code point boundary. */
 static bool move_window_read(struct ui_editor_state *state,
                              struct editor_line info, uint64_t caret,
-                             struct move_window *out)
+                             bool whole, struct move_window *out)
 {
     uint64_t line_end = info.start + info.length;
     if (caret < info.start)
         caret = info.start;
     if (caret > line_end)
         caret = line_end;
-    uint64_t start = caret - info.start > MOVE_WINDOW ? caret - MOVE_WINDOW
-                                                      : info.start;
-    uint64_t end = line_end - caret > MOVE_WINDOW ? caret + MOVE_WINDOW
-                                                  : line_end;
+    uint64_t start = !whole && caret - info.start > MOVE_WINDOW
+                         ? caret - MOVE_WINDOW : info.start;
+    uint64_t end = !whole && line_end - caret > MOVE_WINDOW
+                       ? caret + MOVE_WINDOW : line_end;
     /* One byte past a cut end tells if the cut splits a code point. */
     size_t length = (size_t)(end - start) + (end < line_end ? 1 : 0);
     if (length + 1 > state->scratch_capacity) {
@@ -1029,10 +1029,13 @@ static bool is_blank(unsigned char byte)
     return byte == ' ' || byte == '\t';
 }
 
+/* A safe start that the window does not hold. */
+#define NO_SAFE_START SIZE_MAX
+
 /* Returns an offset before `limit` where a character starts in every scan of
  * the line: after a printable ASCII byte and before an ASCII byte. `first`
- * selects the first such offset, else the last. A window at the line start,
- * or a window with no such offset, gives 0. */
+ * selects the first such offset, else the last. A window at the line start
+ * gives 0. A window with no such offset gives NO_SAFE_START. */
 static size_t cluster_safe_start(const struct move_window *w, size_t limit,
                                  bool first)
 {
@@ -1045,7 +1048,7 @@ static size_t cluster_safe_start(const struct move_window *w, size_t limit,
         if (before >= 0x20 && before <= 0x7E && at < 0x80)
             return i;
     }
-    return 0;
+    return NO_SAFE_START;
 }
 
 static bool is_ascii_alnum(unsigned char byte)
@@ -1057,8 +1060,8 @@ static bool is_ascii_alnum(unsigned char byte)
 /* Returns the last offset before the caret where a word starts in every scan
  * of the line: after a blank and before an ASCII letter or digit. A move to
  * the left then finds its stop at or after this offset. A window at the line
- * start gives 0. With no such offset, the window starts at the first offset
- * where a character starts in every scan. */
+ * start gives 0. With no such offset, the result is the first offset where a
+ * character starts in every scan, or NO_SAFE_START. */
 static size_t word_safe_start(const struct move_window *w)
 {
     if (w->at_line_start)
@@ -1091,8 +1094,35 @@ static size_t word_safe_end(const struct move_window *w, enum ui_edit_unit unit)
     return w->length;
 }
 
-/* Moves the caret one character. A move reads only the bytes near the caret,
- * from an offset where a character starts in every scan of the line. */
+/* Finds the stop of a one character move in the window `w`. Returns false
+ * when the window cannot tell: it has no safe start for a move to the left,
+ * or the character after the caret reaches a window end that is not a line
+ * end. */
+static bool character_stop(const struct move_window *w, bool left,
+                           size_t *stop)
+{
+    if (left) {
+        size_t pos = cluster_safe_start(w, w->caret, false);
+        if (pos == NO_SAFE_START)
+            return false;
+        while (pos < w->caret) {
+            int width = 0;
+            size_t next = ui_text_cluster_next(w->bytes, w->length, pos,
+                                               &width);
+            if (next >= w->caret)
+                break;
+            pos = next;
+        }
+        *stop = pos;
+        return true;
+    }
+    int width = 0;
+    *stop = ui_text_cluster_next(w->bytes, w->length, w->caret, &width);
+    return *stop < w->length || w->at_line_end;
+}
+
+/* Moves the caret one character. A move reads only the bytes near the caret.
+ * When the character is longer than that, the move reads the whole line. */
 static void move_horizontal(struct ui_editor_view *view, bool left, bool extend)
 {
     struct ui_editor_state *state = view->state;
@@ -1117,21 +1147,13 @@ static void move_horizontal(struct ui_editor_view *view, bool left, bool extend)
         return;
     }
     struct move_window w;
-    if (!move_window_read(state, info, state->caret_offset, &w))
+    size_t pos = 0;
+    if (!move_window_read(state, info, state->caret_offset, false, &w))
         return;
-    size_t pos;
-    if (left) {
-        pos = cluster_safe_start(&w, w.caret, false);
-        while (pos < w.caret) {
-            int width = 0;
-            size_t next = ui_text_cluster_next(w.bytes, w.length, pos, &width);
-            if (next >= w.caret)
-                break;
-            pos = next;
-        }
-    } else {
-        int width = 0;
-        pos = ui_text_cluster_next(w.bytes, w.length, w.caret, &width);
+    if (!character_stop(&w, left, &pos)) {
+        if (!move_window_read(state, info, state->caret_offset, true, &w))
+            return;
+        character_stop(&w, left, &pos);
     }
     move_caret(view, w.start + pos, extend);
 }
@@ -1175,12 +1197,49 @@ static void move_end(struct ui_editor_view *view, bool document, bool extend)
     move_caret(view, info.start + info.length, extend);
 }
 
+/* Finds the stop of a word move in the window `w`. Returns false when the
+ * window cannot tell: it has no safe start, or a move to the right reaches
+ * the window end with no character edge after the caret. A move to the right
+ * that reaches a window end which is not a line end steps back to the last
+ * character edge, so it never stops inside a character. */
+static bool word_stop(const struct move_window *w, enum ui_edit_unit unit,
+                      bool left, size_t *stop)
+{
+    size_t start = word_safe_start(w);
+    if (start == NO_SAFE_START)
+        return false;
+    size_t end = word_safe_end(w, unit);
+    if (start > w->caret)
+        start = w->caret;
+    if (end < w->caret)
+        end = w->caret;
+    size_t pos = start + ui_text_move(w->bytes + start, end - start,
+                                      w->caret - start, unit, left);
+    if (!left && pos >= w->length && !w->at_line_end) {
+        /* The character at the cut can go on past the window. */
+        pos = start;
+        for (;;) {
+            int width = 0;
+            size_t next = ui_text_cluster_next(w->bytes, w->length, pos,
+                                               &width);
+            if (next >= w->length)
+                break;
+            pos = next;
+        }
+        if (pos <= w->caret)
+            return false;
+    }
+    *stop = pos > w->length ? w->length : pos;
+    return true;
+}
+
 /* Moves the caret by one word, as Ctrl+Left and Ctrl+Right do. `ui_text_move`
  * finds the stop, so a stop is always on a character boundary. The move stays
  * in the caret line. At a line edge the caret goes to the next line, as one
  * character move does, so it never lands between CR and LF. The move reads
  * only the bytes near the caret, between offsets where a word starts or ends
- * in every scan of the line. */
+ * in every scan of the line. When the window cannot tell the stop, the move
+ * reads the whole line. */
 static void move_word(struct ui_editor_view *view, enum ui_edit_unit unit,
                       bool left, bool extend)
 {
@@ -1194,17 +1253,15 @@ static void move_word(struct ui_editor_view *view, enum ui_edit_unit unit,
         return;
     }
     struct move_window w;
-    if (!move_window_read(state, info, state->caret_offset, &w))
+    size_t pos = 0;
+    if (!move_window_read(state, info, state->caret_offset, false, &w))
         return;
-    size_t start = word_safe_start(&w);
-    size_t end = word_safe_end(&w, unit);
-    if (start > w.caret)
-        start = w.caret;
-    if (end < w.caret)
-        end = w.caret;
-    size_t pos = start + ui_text_move(w.bytes + start, end - start,
-                                      w.caret - start, unit, left);
-    move_caret(view, w.start + (pos > w.length ? w.length : pos), extend);
+    if (!word_stop(&w, unit, left, &pos)) {
+        if (!move_window_read(state, info, state->caret_offset, true, &w))
+            return;
+        word_stop(&w, unit, left, &pos);
+    }
+    move_caret(view, w.start + pos, extend);
 }
 
 static void move_page(struct ui_editor_view *view, bool up, bool extend)
