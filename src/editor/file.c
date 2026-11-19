@@ -180,58 +180,40 @@ static void sync_directory(const char *path)
     close(fd);
 }
 
-static mode_t target_mode(const char *path)
-{
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
-        return st.st_mode & 07777;
-    mode_t mask = umask(0);
-    umask(mask);
-    return (mode_t)(0666 & ~mask);
-}
-
 bool editor_file_save(const char *path, const char *bytes, size_t length,
                       struct editor_file_state *state)
 {
     if (!path || !bytes)
         return false;
-    char temp[EDITOR_PATH_MAX];
-    int used = snprintf(temp, sizeof(temp), "%s.tmp.XXXXXX", path);
-    if (used < 0 || (size_t)used >= sizeof(temp)) {
-        errno = ENAMETOOLONG;
-        return false;
-    }
-    int fd = mkstemp(temp);
+    /* Open the path itself. The call follows a symbolic link, and it keeps the
+     * inode of an existing file. Hard links, the owner, the mode, the ACLs, and
+     * the extended attributes then stay. A save writes in place, so a crash
+     * during the write can leave a partial file. */
+    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
     if (fd < 0)
         return false;
-    if (!write_all(fd, bytes, length) || fchmod(fd, target_mode(path)) < 0 ||
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        int error = errno ? errno : EINVAL;
+        close(fd);
+        errno = error;
+        return false;
+    }
+    if (!write_all(fd, bytes, length) || ftruncate(fd, (off_t)length) < 0 ||
         fsync(fd) < 0) {
         int error = errno ? errno : EIO;
         close(fd);
-        unlink(temp);
         errno = error;
         return false;
     }
-    struct stat st;
-    if (fstat(fd, &st) < 0) {
-        int error = errno;
+    if (state && fstat(fd, &st) < 0) {
+        int error = errno ? errno : EIO;
         close(fd);
-        unlink(temp);
         errno = error;
         return false;
     }
-    if (close(fd) < 0) {
-        int error = errno;
-        unlink(temp);
-        errno = error;
+    if (close(fd) < 0)
         return false;
-    }
-    if (rename(temp, path) < 0) {
-        int error = errno;
-        unlink(temp);
-        errno = error;
-        return false;
-    }
     sync_directory(path);
     if (state) {
         *state = (struct editor_file_state){

@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 #include <unistd.h>
 
 #include "editor/file.h"
@@ -73,18 +76,23 @@ static void test_read_and_save(const char *directory)
     unlink(path);
 }
 
-static void test_mode_and_rename(const char *directory)
+static void test_mode_and_inode(const char *directory)
 {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/mode.txt", directory);
     write_file(path, "old", 3);
     assert(chmod(path, 0640) == 0);
-    ino_t before = file_inode(path);
+    struct stat before;
+    assert(stat(path, &before) == 0);
 
     struct editor_file_state state;
     assert(editor_file_save(path, "new text", 8, &state));
     assert(file_mode(path) == 0640);
-    assert(file_inode(path) != before);
+    /* A save keeps the inode, so hard links and metadata stay. */
+    assert(file_inode(path) == before.st_ino);
+    struct stat after;
+    assert(stat(path, &after) == 0);
+    assert(after.st_uid == before.st_uid);
     assert(editor_file_check(&state, path) == EDITOR_FILE_UNCHANGED);
 
     size_t length = 0;
@@ -96,6 +104,81 @@ static void test_mode_and_rename(const char *directory)
     /* No temporary file stays behind. */
     assert(directory_entries(directory) == 1);
     unlink(path);
+}
+
+/* A save through a symbolic link writes the target and keeps the link. */
+static void test_symlink_save(const char *directory)
+{
+    char target[PATH_MAX];
+    char link[PATH_MAX];
+    snprintf(target, sizeof(target), "%s/target.txt", directory);
+    snprintf(link, sizeof(link), "%s/link.txt", directory);
+    write_file(target, "old", 3);
+    assert(symlink("target.txt", link) == 0);
+
+    struct editor_file_state state;
+    assert(editor_file_save(link, "new", 3, &state));
+    struct stat st;
+    assert(lstat(link, &st) == 0);
+    assert(S_ISLNK(st.st_mode));
+    char resolved[PATH_MAX];
+    ssize_t count = readlink(link, resolved, sizeof(resolved) - 1);
+    assert(count > 0);
+    resolved[count] = '\0';
+    assert(strcmp(resolved, "target.txt") == 0);
+    size_t length = 0;
+    char *read = editor_file_read(target, &length);
+    assert(read);
+    assert(length == 3);
+    assert(memcmp(read, "new", 3) == 0);
+    free(read);
+    unlink(link);
+    unlink(target);
+}
+
+/* A save keeps every hard link to the inode. */
+static void test_hard_link_save(const char *directory)
+{
+    char first[PATH_MAX];
+    char second[PATH_MAX];
+    snprintf(first, sizeof(first), "%s/first.txt", directory);
+    snprintf(second, sizeof(second), "%s/second.txt", directory);
+    write_file(first, "old", 3);
+    assert(link(first, second) == 0);
+    ino_t inode = file_inode(first);
+
+    struct editor_file_state state;
+    assert(editor_file_save(first, "new text", 8, &state));
+    assert(file_inode(first) == inode);
+    assert(file_inode(second) == inode);
+    size_t length = 0;
+    char *read = editor_file_read(second, &length);
+    assert(read);
+    assert(length == 8);
+    assert(memcmp(read, "new text", 8) == 0);
+    free(read);
+    unlink(first);
+    unlink(second);
+}
+
+/* A save keeps an extended attribute. */
+static void test_xattr_save(const char *directory)
+{
+#ifdef __linux__
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/xattr.txt", directory);
+    write_file(path, "old", 3);
+    assert(setxattr(path, "user.editor", "keep", 4, 0) == 0);
+    struct editor_file_state state;
+    assert(editor_file_save(path, "new", 3, &state));
+    char value[8] = {0};
+    ssize_t got = getxattr(path, "user.editor", value, sizeof(value));
+    assert(got == 4);
+    assert(memcmp(value, "keep", 4) == 0);
+    unlink(path);
+#else
+    (void)directory;
+#endif
 }
 
 static void test_new_file_mode(const char *directory)
@@ -170,7 +253,10 @@ int main(void)
     char directory[] = "/tmp/editor-file-XXXXXX";
     assert(mkdtemp(directory));
     test_read_and_save(directory);
-    test_mode_and_rename(directory);
+    test_mode_and_inode(directory);
+    test_symlink_save(directory);
+    test_hard_link_save(directory);
+    test_xattr_save(directory);
     test_new_file_mode(directory);
     test_missing_file(directory);
     test_external_change(directory);
