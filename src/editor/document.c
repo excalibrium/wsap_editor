@@ -254,6 +254,22 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
     return true;
 }
 
+/* Journals the whole text as one edit. An undo and a redo change text that
+ * the journal already holds, so one record per operation keeps the replay in
+ * step with the document. */
+static void journal_whole_text(struct editor_document *document,
+                               uint64_t old_length)
+{
+    if (!document->journal || !document->journal_ok)
+        return;
+    size_t length = 0;
+    char *text = editor_text_dup(document->text, &length);
+    if (!text ||
+        !editor_journal_edit(document->journal, 0, old_length, text, length))
+        document->journal_ok = false;
+    free(text);
+}
+
 void editor_document_break_undo(struct editor_document *document)
 {
     if (document)
@@ -262,12 +278,24 @@ void editor_document_break_undo(struct editor_document *document)
 
 bool editor_document_undo(struct editor_document *document)
 {
-    return document && editor_undo_undo(document->undo, document->text);
+    if (!document)
+        return false;
+    uint64_t old_length = editor_text_length(document->text);
+    if (!editor_undo_undo(document->undo, document->text))
+        return false;
+    journal_whole_text(document, old_length);
+    return true;
 }
 
 bool editor_document_redo(struct editor_document *document)
 {
-    return document && editor_undo_redo(document->undo, document->text);
+    if (!document)
+        return false;
+    uint64_t old_length = editor_text_length(document->text);
+    if (!editor_undo_redo(document->undo, document->text))
+        return false;
+    journal_whole_text(document, old_length);
+    return true;
 }
 
 bool editor_document_can_undo(const struct editor_document *document)

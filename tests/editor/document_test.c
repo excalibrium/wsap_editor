@@ -255,6 +255,43 @@ static void test_journal_after_save(const char *directory)
     unlink(path);
 }
 
+/* A recovery must replay the text that the user sees, including an undo and
+ * a redo. */
+static void test_journal_after_undo(const char *directory)
+{
+    char path[PATH_MAX];
+    char journal[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/undo-journal.txt", directory);
+    snprintf(journal, sizeof(journal), "%s/undo-journal.journal", directory);
+    write_file(path, "base\n", 5);
+
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_journal_attach(document, journal));
+    assert(editor_document_insert(document, 0, "ab", 2));
+    expect_document(document, "abbase\n");
+    assert(editor_document_undo(document));
+    expect_document(document, "base\n");
+
+    struct editor_recovery recovery = {0};
+    assert(editor_journal_replay(journal, &recovery) == EDITOR_JOURNAL_OK);
+    assert(recovery.length == 5);
+    assert(memcmp(recovery.text, "base\n", 5) == 0);
+    editor_recovery_destroy(&recovery);
+
+    assert(editor_document_redo(document));
+    expect_document(document, "abbase\n");
+    editor_document_destroy(document);
+    memset(&recovery, 0, sizeof(recovery));
+    assert(editor_journal_replay(journal, &recovery) == EDITOR_JOURNAL_OK);
+    assert(recovery.length == 7);
+    assert(memcmp(recovery.text, "abbase\n", 7) == 0);
+    editor_recovery_destroy(&recovery);
+    unlink(journal);
+    unlink(path);
+}
+
 int main(void)
 {
     char directory[] = "/tmp/editor-document-XXXXXX";
@@ -266,6 +303,7 @@ int main(void)
     test_permissions(directory);
     test_journal_restore(directory);
     test_journal_after_save(directory);
+    test_journal_after_undo(directory);
     assert(rmdir(directory) == 0);
     printf("PASS: editor document tests\n");
     return 0;
