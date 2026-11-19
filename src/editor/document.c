@@ -17,6 +17,9 @@ struct editor_document {
     /* The file state and the base text hash at the last load or save. */
     struct editor_file_state base;
     uint64_t base_hash;
+    /* The byte length of the base text after decode. The journal replay
+     * starts from that text, not from the file bytes. */
+    uint64_t base_length;
     struct editor_journal *journal;
     char *journal_path;
     bool journal_ok;
@@ -83,8 +86,8 @@ static bool journal_start(struct editor_document *document, const char *path)
         document->journal_ok = false;
         return false;
     }
-    bool ok = editor_journal_edit(document->journal, 0, document->base.size, text,
-                                  length);
+    bool ok = editor_journal_edit(document->journal, 0, document->base_length,
+                                  text, length);
     free(text);
     if (!ok)
         document->journal_ok = false;
@@ -130,6 +133,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         set_path(document, NULL);
         document->base = (struct editor_file_state){0};
         document->base_hash = editor_file_hash("", 0);
+        document->base_length = 0;
         editor_undo_clear(document->undo);
         journal_close(document, false);
         return true;
@@ -159,6 +163,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         if (bytes)
             editor_file_state_get(path, &document->base);
         document->base_hash = editor_file_hash(bytes ? bytes : "", length);
+        document->base_length = text_length;
         editor_undo_clear(document->undo);
     }
     free(decoded);
@@ -333,6 +338,7 @@ bool editor_document_save(struct editor_document *document)
     if (ok) {
         document->base = state;
         document->base_hash = editor_file_hash(file_bytes, file_length);
+        document->base_length = length;
         editor_undo_mark_saved(document->undo);
         /* The saved group ends here. An edit after the save is a new change
          * that the modified flag reports. */
@@ -425,6 +431,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     if (document->path)
         editor_file_state_get(document->path, &document->base);
     document->base_hash = recovery.base_hash;
+    document->base_length = recovery.base_length;
     editor_undo_clear(document->undo);
     if (editor_file_hash(recovery.text, recovery.length) != recovery.base_hash)
         editor_undo_mark_modified(document->undo);

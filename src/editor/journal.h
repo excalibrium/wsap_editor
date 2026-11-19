@@ -51,6 +51,8 @@ struct editor_recovery {
     char *path;
     struct editor_file_state base;
     uint64_t base_hash;
+    /* The byte length of the base text after decode. */
+    size_t base_length;
     uint64_t caret;
     uint64_t anchor;
     /* The recovered text. It is NUL terminated. */

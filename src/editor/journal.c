@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "editor/encoding.h"
 #include "editor/text.h"
 
 #define EDITOR_JOURNAL_MAGIC "WSAPEDJ1"
@@ -472,6 +473,20 @@ enum editor_journal_result editor_journal_replay(const char *path,
             result = EDITOR_JOURNAL_BASE_CHANGED;
             goto finish;
         }
+        /* The replay starts from the text, as a load does. A byte order mark
+         * and a non-UTF-8 encoding change the byte length, and the recorded
+         * offsets are document offsets. */
+        size_t decoded_length = 0;
+        char *decoded = editor_encoding_decode(
+            base, base_length, editor_encoding_detect(base, base_length),
+            &decoded_length);
+        if (!decoded) {
+            result = EDITOR_JOURNAL_ERROR;
+            goto finish;
+        }
+        free(base);
+        base = decoded;
+        base_length = decoded_length;
     }
     struct editor_text *text = editor_text_create();
     if (!text) {
@@ -505,6 +520,7 @@ finish:
         session.path = NULL;
         recovery->base = session.base;
         recovery->base_hash = session.base_hash;
+        recovery->base_length = base_length;
         recovery->caret = caret;
         recovery->anchor = anchor;
         recovery->truncated = truncated;
