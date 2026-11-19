@@ -237,24 +237,22 @@ static void test_divider_fallback_scale(void)
 }
 
 /* A click on the divider does not change the ratio. Only a drag moves the
- * boundary. */
+ * boundary. In a window narrower than the two minimums, the panes do not show
+ * the ratio, so the test grows the window after the click. */
 static void test_click_keeps_ratio(void)
 {
     struct fixture f;
     init(&f, ".split-divider { width: 10px; } .pane { min-width: 80px; }",
          (struct vector2i){ .x = 120, .y = 400 });
-    struct rect2i before;
-    assert(ui_split_view_divider_rect(&f.split, 0, &before));
-    int first = width(&f, 0);
-    int second = width(&f, 1);
-    struct vector2i point = { .x = before.x + 1, .y = 100 };
+    struct rect2i divider;
+    assert(ui_split_view_divider_rect(&f.split, 0, &divider));
+    struct vector2i point = { .x = divider.x + 1, .y = 100 };
     pointer(&f, UI_POINTER_PRESS, point);
     pointer(&f, UI_POINTER_RELEASE, point);
-    struct rect2i after;
-    assert(ui_split_view_divider_rect(&f.split, 0, &after));
-    assert(after.x == before.x && after.width == before.width);
-    assert(width(&f, 0) == first);
-    assert(width(&f, 1) == second);
+    ui_surface_resize(&f.surface, (struct vector2i){ .x = 600, .y = 400 });
+    ui_surface_prepare(&f.surface);
+    assert(width(&f, 0) == 295);
+    assert(width(&f, 1) == 295);
     destroy(&f);
     puts("ok click keeps the ratio");
 }
