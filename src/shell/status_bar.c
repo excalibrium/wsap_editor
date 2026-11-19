@@ -42,16 +42,27 @@ static const char *base_name(const char *name)
     return slash && slash[1] ? slash + 1 : name;
 }
 
-/* Returns the largest length up to `room` that ends on a code point
- * boundary of `name`. */
+/* Returns the largest length up to `room` that ends after a whole code point
+ * of `name`. A name that ends inside a UTF-8 sequence loses that sequence. */
 static size_t name_cut(const char *name, size_t length, size_t room)
 {
-    if (length <= room)
-        return length;
-    size_t cut = room;
-    while (cut > 0 && ((unsigned char)name[cut] & 0xC0) == 0x80)
-        cut--;
-    return cut;
+    size_t cut = length <= room ? length : room;
+    if (cut < length)
+        while (cut > 0 && ((unsigned char)name[cut] & 0xC0) == 0x80)
+            cut--;
+    /* Find the lead byte of the last sequence, and drop the sequence if it
+     * has fewer bytes than its lead byte asks for. */
+    size_t lead = cut;
+    while (lead > 0 && cut - lead < 3 &&
+           ((unsigned char)name[lead - 1] & 0xC0) == 0x80)
+        lead--;
+    if (lead == 0)
+        return cut;
+    unsigned char byte = (unsigned char)name[lead - 1];
+    size_t need = (byte & 0xE0) == 0xC0 ? 2
+                : (byte & 0xF0) == 0xE0 ? 3
+                : (byte & 0xF8) == 0xF0 ? 4 : 1;
+    return cut - (lead - 1) < need ? lead - 1 : cut;
 }
 
 /* Writes the status line. The fixed fields come first: the modified flag, the

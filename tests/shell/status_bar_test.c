@@ -169,6 +169,22 @@ static void test_long_name_keeps_fields(void)
     puts("ok long name keeps fields");
 }
 
+/* A short name that ends inside a UTF-8 sequence loses that sequence. The
+ * line holds only whole code points. */
+static void test_name_ends_inside_sequence(void)
+{
+    struct fixture f;
+    init(&f, NULL);
+    ui_status_bar_set_name(&f.bar, "abc\xE6\x97");
+    assert(!strcmp(text(&f), "abc  Ln 1, Col 1  UTF-8  LF"));
+    ui_status_bar_set_name(&f.bar, "\xF0\x9F\x98");
+    assert(!strcmp(text(&f), "  Ln 1, Col 1  UTF-8  LF"));
+    ui_status_bar_set_name(&f.bar, "x\xC3\xA9");
+    assert(!strcmp(text(&f), "x\xC3\xA9  Ln 1, Col 1  UTF-8  LF"));
+    destroy(&f);
+    puts("ok name ends inside sequence");
+}
+
 int main(void)
 {
     test_fields();
@@ -176,6 +192,7 @@ int main(void)
     test_height();
     test_long_path();
     test_long_name_keeps_fields();
+    test_name_ends_inside_sequence();
     ui_widget_shutdown();
     puts("status-bar-test: all tests passed");
     return 0;
