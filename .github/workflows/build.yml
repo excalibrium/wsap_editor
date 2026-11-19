@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -40,7 +40,7 @@ jobs:
             libx11-dev libxi-dev libxext-dev libxrandr-dev \
             libdbus-1-dev libegl-dev libvulkan-dev libicu-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-            libglib2.0-dev
+            libglib2.0-dev gcc-14 g++-14
           python3 -m pip install --break-system-packages "meson>=1.12.0"
 
       - name: Install yyjson
@@ -54,12 +54,18 @@ jobs:
           sudo ldconfig
 
       - name: Build the framework SDK
+        env:
+          CC: gcc-14
+          CXX: g++-14
         run: |
-          meson setup framework/build -Dtests=false -Dbenchmarks=false
+          meson setup framework/build framework -Dtests=false -Dbenchmarks=false
+          ninja -C framework/build
           meson install -C framework/build --destdir "$PWD/framework-prefix"
 
       - name: Build the editor
         env:
+          CC: gcc-14
+          CXX: g++-14
           PKG_CONFIG_PATH: ${{ github.workspace }}/framework-prefix/usr/local/lib/pkgconfig
           PKG_CONFIG_SYSROOT_DIR: ${{ github.workspace }}/framework-prefix
         run: |

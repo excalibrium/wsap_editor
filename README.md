@@ -125,3 +125,10 @@ tests/editor_view/ editor viewport widget tests
 ## License
 
 MIT. The copyright holder is Berke Güzel.
+
+## Third-party notices
+
+The editor holds no third-party code of its own.
+Its framework dependency ships the third-party notices and the Rust crate list in
+`THIRD_PARTY.md` in the `wsap_framework` repository.
+The document model and the viewport widget here are MIT, as this repository.
