@@ -15,19 +15,6 @@
 #include "app/app.h"
 #include "editor/document.h"
 
-/* The limit for one caret key on a long line. A sanitizer makes every call
- * slower, so its build gets more time. */
-#if defined(__SANITIZE_ADDRESS__)
-#define KEY_COST_MS 10.0
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define KEY_COST_MS 10.0
-#endif
-#endif
-#ifndef KEY_COST_MS
-#define KEY_COST_MS 1.0
-#endif
-
 /* The tests of the app shell. They drive the command line, the close policy,
  * and the save flag without a window. A missing surface or loop is allowed,
  * so the shell logic runs with no display server. */
@@ -955,45 +942,61 @@ static void test_bad_mark_fallback_title(void)
     puts("ok bad mark fallback title");
 }
 
-/* A caret key on a long line reads the text near the caret, and the status
- * bar column follows it without a count of the line. One key through the app
- * costs less than a millisecond on a line of 8 MiB. */
-static void test_long_line_key_cost(void)
+/* Returns the shortest time of one caret key through the app, in
+ * milliseconds, on a line of `length` bytes. The keys are Left, Right,
+ * Ctrl+Left, and Ctrl+Right near the line end. The status bar column must
+ * follow the caret. */
+static double line_key_ms(size_t length)
 {
-    enum { LENGTH = 8 << 20, KEYS = 20 };
-    char *line = malloc(LENGTH);
+    enum { KEYS = 20 };
+    char *line = malloc(length);
     assert(line);
-    for (size_t i = 0; i < LENGTH; i++)
+    for (size_t i = 0; i < length; i++)
         line[i] = i % 8 == 7 ? ' ' : (char)('a' + i % 7);
     struct app a;
     init_shell(&a);
     assert(ui_editor_view_open(&a.view, NULL));
-    assert(ui_editor_view_replace(&a.view, 0, 0, line, LENGTH));
+    assert(ui_editor_view_replace(&a.view, 0, 0, line, length));
     free(line);
     /* The first key after the text change counts the line once. */
     send_key(&a, YASL_KEY_END, YASL_MOD_CTRL, YASL_KEY_PRESS);
     send_key(&a, YASL_KEY_LEFT, 0, YASL_KEY_PRESS);
-
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (int i = 0; i < KEYS; i++) {
-        send_key(&a, YASL_KEY_LEFT, i % 2 ? YASL_MOD_CTRL : 0,
-                 YASL_KEY_PRESS);
-        send_key(&a, YASL_KEY_RIGHT, i % 2 ? 0 : YASL_MOD_CTRL,
-                 YASL_KEY_PRESS);
+    double best = 0;
+    for (int round = 0; round < 5; round++) {
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (int i = 0; i < KEYS; i++) {
+            send_key(&a, YASL_KEY_LEFT, i % 2 ? YASL_MOD_CTRL : 0,
+                     YASL_KEY_PRESS);
+            send_key(&a, YASL_KEY_RIGHT, i % 2 ? 0 : YASL_MOD_CTRL,
+                     YASL_KEY_PRESS);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        double ms = ((double)(end.tv_sec - start.tv_sec) * 1e3 +
+                     (double)(end.tv_nsec - start.tv_nsec) / 1e6) / (2 * KEYS);
+        if (round == 0 || ms < best)
+            best = ms;
     }
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    double ms = ((double)(end.tv_sec - start.tv_sec) * 1e3 +
-                 (double)(end.tv_nsec - start.tv_nsec) / 1e6) / (2 * KEYS);
-    printf("long line key: %.3f ms\n", ms);
     struct editor_position caret = ui_editor_view_caret(&a.view);
     char status[UI_STATUS_BAR_TEXT_MAX];
     ui_status_bar_text(&a.status, status, sizeof(status));
     char expected[64];
     snprintf(expected, sizeof(expected), "Ln 1, Col %u ", caret.character + 1);
     assert(strstr(status, expected));
-    assert(ms < KEY_COST_MS);
     destroy_shell(&a);
+    return best;
+}
+
+/* A caret key on a long line reads the text near the caret, and the status
+ * bar column follows it without a count of the line. One key on a line of
+ * 8 MiB costs about the same as one key on a line of 16 KiB. */
+static void test_long_line_key_cost(void)
+{
+    double short_ms = line_key_ms(16 << 10);
+    double long_ms = line_key_ms(8 << 20);
+    printf("line key: %.4f ms at 16 KiB, %.4f ms at 8 MiB\n", short_ms,
+           long_ms);
+    assert(long_ms < 4 * short_ms);
     puts("ok long line key cost");
 }
 

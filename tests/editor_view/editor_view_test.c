@@ -680,54 +680,68 @@ static double elapsed_ms(struct timespec start, struct timespec end)
            (double)(end.tv_nsec - start.tv_nsec) / 1e6;
 }
 
-/* A caret move near the end of a long line reads only the text near the
- * caret. The stops are the same as on a short line: Ctrl+Left goes to the
- * start of the previous word, Ctrl+Right to the start of the next word, and
- * Left and Right move one character. */
-static void test_long_line_moves(void)
+/* Runs Ctrl+Left, Ctrl+Right, Left, and Right `moves` times each from the
+ * end of a line of `length` bytes, and checks each stop. The line holds words
+ * of seven letters, each with a space after it. Returns the shortest time of
+ * one move in several rounds, in milliseconds. */
+static double line_move_ms(size_t length, int moves)
 {
-    enum { LENGTH = 1 << 20, MOVES = 100 };
-    char *line = malloc(LENGTH);
+    char *line = malloc(length);
     assert(line);
-    /* Words of seven letters, each with a space after it. */
-    for (size_t i = 0; i < LENGTH; i++)
+    for (size_t i = 0; i < length; i++)
         line[i] = i % 8 == 7 ? ' ' : (char)('a' + i % 7);
     struct fixture f;
     init(&f, (struct vector2i){ .x = 400, .y = 320 });
-    assert(ui_editor_view_set_text(&f.view, line, LENGTH));
+    assert(ui_editor_view_set_text(&f.view, line, length));
     free(line);
-    key(&f, UI_KEY_END, UI_MOD_CTRL);
-    assert(ui_editor_view_caret_offset(&f.view) == LENGTH);
-
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (int i = 1; i <= MOVES; i++) {
-        key(&f, UI_KEY_LEFT, UI_MOD_CTRL);
-        assert(ui_editor_view_caret_offset(&f.view) ==
-               (uint64_t)LENGTH - 8u * (uint64_t)i);
+    double best = 0;
+    for (int round = 0; round < 5; round++) {
+        key(&f, UI_KEY_END, UI_MOD_CTRL);
+        assert(ui_editor_view_caret_offset(&f.view) == length);
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (int i = 1; i <= moves; i++) {
+            key(&f, UI_KEY_LEFT, UI_MOD_CTRL);
+            assert(ui_editor_view_caret_offset(&f.view) ==
+                   (uint64_t)length - 8u * (uint64_t)i);
+        }
+        for (int i = moves - 1; i >= 0; i--) {
+            key(&f, UI_KEY_RIGHT, UI_MOD_CTRL);
+            uint64_t want = i ? (uint64_t)length - 8u * (uint64_t)i : length;
+            assert(ui_editor_view_caret_offset(&f.view) == want);
+        }
+        for (int i = 1; i <= moves; i++) {
+            key(&f, UI_KEY_LEFT, 0);
+            assert(ui_editor_view_caret_offset(&f.view) ==
+                   (uint64_t)length - (uint64_t)i);
+        }
+        for (int i = moves - 1; i >= 0; i--) {
+            key(&f, UI_KEY_RIGHT, 0);
+            assert(ui_editor_view_caret_offset(&f.view) ==
+                   (uint64_t)length - (uint64_t)i);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        double ms = elapsed_ms(start, end) / (4 * moves);
+        if (round == 0 || ms < best)
+            best = ms;
     }
-    for (int i = MOVES - 1; i >= 0; i--) {
-        key(&f, UI_KEY_RIGHT, UI_MOD_CTRL);
-        uint64_t want = i ? (uint64_t)LENGTH - 8u * (uint64_t)i : LENGTH;
-        assert(ui_editor_view_caret_offset(&f.view) == want);
-    }
-    for (int i = 1; i <= MOVES; i++) {
-        key(&f, UI_KEY_LEFT, 0);
-        assert(ui_editor_view_caret_offset(&f.view) ==
-               (uint64_t)LENGTH - (uint64_t)i);
-    }
-    for (int i = MOVES - 1; i >= 0; i--) {
-        key(&f, UI_KEY_RIGHT, 0);
-        assert(ui_editor_view_caret_offset(&f.view) ==
-               (uint64_t)LENGTH - (uint64_t)i);
-    }
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    double per_move = elapsed_ms(start, end) / (4 * MOVES);
-    printf("long line move: %.3f ms\n", per_move);
-    /* A scan from the line start costs some milliseconds for each move. A
-     * scan near the caret costs some microseconds, also under a sanitizer. */
-    assert(per_move < 0.5);
     destroy(&f);
+    return best;
+}
+
+/* A caret move near the end of a long line reads only the text near the
+ * caret. The stops are the same as on a short line: Ctrl+Left goes to the
+ * start of the previous word, Ctrl+Right to the start of the next word, and
+ * Left and Right move one character. A move on a line of 1 MiB costs about
+ * the same as a move on a line of 16 KiB. A scan from the line start costs
+ * some times more. */
+static void test_long_line_moves(void)
+{
+    double short_ms = line_move_ms(16 << 10, 100);
+    double long_ms = line_move_ms(1 << 20, 100);
+    printf("line move: %.4f ms at 16 KiB, %.4f ms at 1 MiB\n", short_ms,
+           long_ms);
+    assert(long_ms < 4 * short_ms);
     puts("ok long line moves");
 }
 
