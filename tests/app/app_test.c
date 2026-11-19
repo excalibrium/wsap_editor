@@ -469,6 +469,137 @@ static void test_tab_keys(void)
     puts("ok tab keys");
 }
 
+/* Compares the bytes of a file with `expected`. */
+static void expect_file_bytes(const char *path, const char *expected,
+                              size_t length)
+{
+    char bytes[64] = {0};
+    assert(length < sizeof(bytes));
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t got = read(fd, bytes, sizeof(bytes) - 1);
+    assert(close(fd) == 0);
+    assert(got == (ssize_t)length);
+    assert(memcmp(bytes, expected, length) == 0);
+}
+
+static void type_text(struct app *a, const char *text)
+{
+    struct yasl_event event = {
+        .type = YASL_EVENT_TEXT,
+        .text = text,
+        .length = strlen(text),
+    };
+    app_event(a, &event);
+}
+
+/* A Latin-1 file cannot hold U+2192. The first save fails, keeps the file,
+ * and the title states the cause. The second save writes UTF-8 and changes
+ * the document encoding. A quit then works. */
+static void test_save_falls_back_to_utf8(void)
+{
+    static const char latin1[] = "caf\xE9\n";
+    static const char utf8[] = "\xE2\x86\x92" "caf\xC3\xA9\n";
+    char path[] = "/tmp/editor-app-encoding-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, latin1, sizeof(latin1) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    struct editor_document *document = ui_editor_view_document(&a.view);
+    assert(editor_document_encoding(document).encoding ==
+           EDITOR_ENCODING_LATIN1);
+    type_text(&a, "\xE2\x86\x92");
+
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, latin1, sizeof(latin1) - 1);
+    assert(strstr(a.title, "ISO-8859-1 cannot hold a character"));
+    assert(strstr(a.title, "save again to write UTF-8"));
+    assert(editor_document_modified(document));
+
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, utf8, sizeof(utf8) - 1);
+    assert(strstr(a.title, "saved as UTF-8"));
+    assert(editor_document_encoding(document).encoding ==
+           EDITOR_ENCODING_UTF8);
+    assert(!editor_document_encoding(document).bom);
+    assert(!editor_document_modified(document));
+    char status[UI_STATUS_BAR_TEXT_MAX];
+    ui_status_bar_text(&a.status, status, sizeof(status));
+    assert(strstr(status, "  UTF-8  "));
+
+    /* Later edits save as UTF-8 at once, and the quit saves them. */
+    type_text(&a, "x");
+    send_key(&a, YASL_KEY_Q, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    assert(!editor_document_modified(document));
+    assert(app_request_quit(&a, false));
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok save falls back to utf8");
+}
+
+/* A quit and a window close are save requests too. The first one fails and
+ * keeps the window. The second one saves as UTF-8, and the close completes. */
+static void test_quit_falls_back_to_utf8(void)
+{
+    static const char latin1[] = "caf\xE9\n";
+    static const char utf8[] = "\xE2\x86\x92" "caf\xC3\xA9\n";
+    char path[] = "/tmp/editor-app-quit-encoding-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, latin1, sizeof(latin1) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    struct editor_document *document = ui_editor_view_document(&a.view);
+    type_text(&a, "\xE2\x86\x92");
+
+    struct yasl_event close_event = { .type = YASL_EVENT_CLOSE };
+    app_event(&a, &close_event);
+    expect_file_bytes(path, latin1, sizeof(latin1) - 1);
+    assert(strstr(a.title, "ISO-8859-1 cannot hold a character"));
+    assert(editor_document_modified(document));
+
+    app_event(&a, &close_event);
+    expect_file_bytes(path, utf8, sizeof(utf8) - 1);
+    assert(!editor_document_modified(document));
+    assert(app_request_quit(&a, false));
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok quit falls back to utf8");
+}
+
+/* Escape cancels the UTF-8 fallback. The next save fails again and keeps the
+ * file. */
+static void test_escape_cancels_fallback(void)
+{
+    static const char latin1[] = "caf\xE9\n";
+    char path[] = "/tmp/editor-app-escape-encoding-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, latin1, sizeof(latin1) - 1);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    type_text(&a, "\xE2\x86\x92");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_ESCAPE, 0, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file_bytes(path, latin1, sizeof(latin1) - 1);
+    assert(strstr(a.title, "save again to write UTF-8"));
+    assert(editor_document_modified(ui_editor_view_document(&a.view)));
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok escape cancels fallback");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -493,6 +624,9 @@ int main(void)
     test_status_sync_is_idle();
     test_ctrl_home_end();
     test_tab_keys();
+    test_save_falls_back_to_utf8();
+    test_quit_falls_back_to_utf8();
+    test_escape_cancels_fallback();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");

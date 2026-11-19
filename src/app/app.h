@@ -46,6 +46,12 @@ struct app {
     bool draw_pending;
     /* The user accepted a close of a modified untitled document. */
     bool quit_armed;
+    /* The document whose last save failed because its file encoding cannot
+     * hold a character. The next save request for it writes UTF-8. */
+    struct editor_document *save_fallback;
+    /* The window title. The app keeps it so that a test without a window
+     * can read it. */
+    char title[512];
     unsigned overlay_flags;
     const struct ui_widget *overlay_selected;
     bool has_pointer;

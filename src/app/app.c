@@ -287,6 +287,76 @@ static struct ui_editor_view *app_active_view(struct app *a)
     return &a->view;
 }
 
+/* Shows `text` as the window title. */
+static void app_show_title(struct app *a, const char *text)
+{
+    snprintf(a->title, sizeof(a->title), "%s", text);
+    if (a->surface)
+        yasl_surface_set_title(a->surface, a->title);
+}
+
+/* The last path component of the document path, or "Untitled". */
+static const char *document_name(const struct editor_document *document)
+{
+    const char *path = editor_document_path(document);
+    if (!path)
+        return "Untitled";
+    const char *slash = strrchr(path, '/');
+    return slash && slash[1] ? slash + 1 : path;
+}
+
+/* Saves `document` and shows the result in the title. A save that fails
+ * because the file encoding cannot hold a character arms a fallback. The next
+ * request for the same document first tries the file encoding again. If that
+ * fails in the same way, it saves the text as UTF-8 without a byte order mark
+ * and makes UTF-8 the encoding of the document. */
+static bool app_save_document(struct app *a, struct editor_document *document)
+{
+    bool armed = a->save_fallback == document;
+    a->save_fallback = NULL;
+    bool converted = false;
+    bool ok = editor_document_save(document);
+    if (!ok && errno == EILSEQ && armed) {
+        struct editor_encoding_info before = editor_document_encoding(document);
+        editor_document_set_encoding(document,
+                                     (struct editor_encoding_info){0});
+        ok = editor_document_save(document);
+        if (!ok) {
+            int error = errno;
+            editor_document_set_encoding(document, before);
+            errno = error;
+        }
+        converted = ok;
+    }
+    char title[sizeof(a->title)];
+    if (ok) {
+        if (converted)
+            snprintf(title, sizeof(title), "%s - saved as UTF-8",
+                     editor_document_path(document));
+        else
+            snprintf(title, sizeof(title), "%s",
+                     editor_document_path(document));
+        app_show_title(a, title);
+        return true;
+    }
+    int error = errno;
+    if (error == EILSEQ) {
+        a->save_fallback = document;
+        snprintf(title, sizeof(title),
+                 "wsap_editor - %s cannot hold a character of %s - "
+                 "save again to write UTF-8",
+                 editor_encoding_name(editor_document_encoding(document).encoding),
+                 document_name(document));
+    } else {
+        snprintf(title, sizeof(title), "wsap_editor - cannot save %s: %s",
+                 document_name(document), strerror(error));
+    }
+    fprintf(stderr, "%s\n", title);
+    app_show_title(a, title);
+    errno = error;
+    return false;
+}
+
 /* Saves the focused document and reports a failure. */
 static bool app_save(struct app *a)
 {
@@ -296,12 +366,7 @@ static bool app_save(struct app *a)
         fprintf(stderr, "wsap_editor: no file name to save\n");
         return false;
     }
-    if (!editor_document_save(document)) {
-        fprintf(stderr, "wsap_editor: cannot save %s: %s\n",
-                editor_document_path(document), strerror(errno));
-        return false;
-    }
-    return true;
+    return app_save_document(a, document);
 }
 
 void app_sync_status(struct app *a)
@@ -365,22 +430,28 @@ bool app_mount(struct app *a)
 /* Sets the window title to the file name of the active document. */
 static void app_set_title(struct app *a)
 {
-    if (!a->surface)
-        return;
     struct editor_document *document =
         ui_editor_view_document(app_active_view(a));
     const char *path = document ? editor_document_path(document) : NULL;
-    yasl_surface_set_title(a->surface, path ? path : "wsap_editor");
+    app_show_title(a, path ? path : "wsap_editor");
 }
 
 /* Applies the close policy to every open document. A modified document with a
- * path saves. A modified untitled document needs a second request. On refusal
- * the window stays open and its title states why. */
+ * path saves, with the fallback of app_save_document. A modified untitled
+ * document needs a second request. On refusal the window stays open and its
+ * title states why. */
 bool app_request_quit(struct app *a, bool discard)
 {
     bool take = discard || a->quit_armed;
     struct ui_editor_view *views[] = { &a->view, &a->alt_view };
     for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); i++) {
+        struct editor_document *document = ui_editor_view_document(views[i]);
+        if (document && editor_document_path(document) &&
+            editor_document_modified(document)) {
+            if (!app_save_document(a, document))
+                return false;
+            continue;
+        }
         enum ui_editor_close_result result =
             ui_editor_view_request_close(views[i], take);
         switch (result) {
@@ -391,17 +462,14 @@ bool app_request_quit(struct app *a, bool discard)
             a->quit_armed = true;
             fprintf(stderr,
                     "wsap_editor: unsaved changes; press Ctrl+Q again to discard\n");
-            if (a->surface)
-                yasl_surface_set_title(a->surface,
-                    "wsap_editor - unsaved changes - Ctrl+Q again to discard");
+            app_show_title(a,
+                "wsap_editor - unsaved changes - Ctrl+Q again to discard");
             return false;
         case UI_EDITOR_CLOSE_FAILED:
-            a->quit_armed = true;
             fprintf(stderr, "wsap_editor: cannot save the document: %s\n",
                     strerror(errno));
-            if (a->surface)
-                yasl_surface_set_title(a->surface,
-                    "wsap_editor - save failed - the window stays open");
+            app_show_title(a,
+                "wsap_editor - save failed - the window stays open");
             return false;
         }
     }
@@ -467,9 +535,12 @@ void app_event(void *userdata, const yasl_event *event)
             return;
         }
         if (event->action != YASL_KEY_RELEASE &&
-            event->key.key == YASL_KEY_ESCAPE && a->quit_armed) {
-            /* The user cancels the discard confirmation. */
+            event->key.key == YASL_KEY_ESCAPE &&
+            (a->quit_armed || a->save_fallback)) {
+            /* The user cancels the discard confirmation or the UTF-8
+             * fallback. */
             a->quit_armed = false;
+            a->save_fallback = NULL;
             app_set_title(a);
             return;
         }
@@ -705,6 +776,7 @@ struct app *app_create(int argc, char **argv, int *status)
         ui_editor_view_scroll_to_line(&a->view, pos.line);
     }
     app_sync_status(a);
+    app_set_title(a);
 
     if (a->debug_path && !app_debug_start(a)) {
         fprintf(stderr, "wsap_editor: cannot listen on %s\n", a->debug_path);

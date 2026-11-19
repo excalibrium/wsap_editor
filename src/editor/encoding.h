@@ -36,8 +36,9 @@ char *editor_encoding_decode(const char *bytes, size_t length,
                              struct editor_encoding_info info, size_t *out_length);
 
 /* Converts UTF-8 to the file encoding. `bom` adds a byte order mark. Returns a
- * buffer, or NULL with errno set. `length` is optional. A code point that the
- * encoding cannot hold becomes '?'. */
+ * buffer, or NULL with errno set. `length` is optional. A byte that is not
+ * valid UTF-8 counts as U+FFFD. A code point that the encoding cannot hold
+ * stops the conversion: the result is NULL, and errno is EILSEQ. */
 char *editor_encoding_encode(const char *utf8, size_t length,
                              struct editor_encoding_info info, size_t *out_length);
 

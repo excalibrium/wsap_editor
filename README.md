@@ -73,7 +73,12 @@ Keys:
 - `Ctrl+Home` and `Ctrl+End` go to the start and the end of the text.
 - `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`, and `Ctrl+Y` run the edit
   commands.
-- `Ctrl+Q` quits.
+- `Ctrl+S` saves the focused pane. If the file encoding cannot hold a
+  character, the save fails, the file stays, and the title tells why. The
+  next save request writes UTF-8 and makes UTF-8 the encoding of the
+  document. `Escape` cancels this.
+- `Ctrl+Q` quits. A quit saves each modified document that has a path, with
+  the same UTF-8 rule.
 
 The mouse wheel scrolls the view. A drag selects text. A click on the gutter
 toggles a breakpoint or a fold.
