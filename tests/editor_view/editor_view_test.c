@@ -400,7 +400,8 @@ static void test_edit_typing(void)
 }
 
 /* A held key repeats edits. Three Backspace events (one press and two
- * repeats) delete three characters. Undo and redo stay press-only. */
+ * repeats) delete three characters. The run is one undo group. Undo and redo
+ * stay press-only. */
 static void test_key_repeat_edits(void)
 {
     struct fixture f;
@@ -416,13 +417,121 @@ static void test_key_repeat_edits(void)
     command_action(&f, UI_EDIT_UNDO, UI_KEY_REPEAT);
     expect_view_text(&f, "abc");
     command(&f, UI_EDIT_UNDO);
-    expect_view_text(&f, "abcd");
+    expect_view_text(&f, "abcdef");
     command_action(&f, UI_EDIT_REDO, UI_KEY_REPEAT);
-    expect_view_text(&f, "abcd");
+    expect_view_text(&f, "abcdef");
     command(&f, UI_EDIT_REDO);
     expect_view_text(&f, "abc");
     destroy(&f);
     puts("ok key repeat edits");
+}
+
+/* A Backspace run over a multi-byte character and a CRLF pair is one undo
+ * group. One undo gives the original text and puts the caret after it. */
+static void test_backspace_run_undo(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    /* The text is a, e acute, a space, b, x. */
+    assert(ui_editor_view_set_text(&f.view, "a\xC3\xA9 bx", 6));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 4}));
+    key(&f, UI_KEY_BACKSPACE, 0);
+    key_action(&f, UI_KEY_BACKSPACE, 0, UI_KEY_REPEAT);
+    key_action(&f, UI_KEY_BACKSPACE, 0, UI_KEY_REPEAT);
+    expect_view_text(&f, "ax");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "a\xC3\xA9 bx");
+    assert(ui_editor_view_caret_offset(&f.view) == 5);
+    destroy(&f);
+
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "ab\r\ncd", 6));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){1, 2}));
+    for (int i = 0; i < 4; i++)
+        key(&f, UI_KEY_BACKSPACE, 0);
+    expect_view_text(&f, "a");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "ab\r\ncd");
+    assert(ui_editor_view_caret_offset(&f.view) == 6);
+    command(&f, UI_EDIT_REDO);
+    expect_view_text(&f, "a");
+    destroy(&f);
+    puts("ok backspace run undo");
+}
+
+/* A Backspace run and a Delete run are two undo groups, even when they meet
+ * at one caret position. */
+static void test_backspace_and_delete_runs_split(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "abcdef", 6));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 3}));
+    key(&f, UI_KEY_BACKSPACE, 0);
+    key(&f, UI_KEY_BACKSPACE, 0);
+    expect_view_text(&f, "adef");
+    key(&f, UI_KEY_DELETE, 0);
+    key_action(&f, UI_KEY_DELETE, 0, UI_KEY_REPEAT);
+    expect_view_text(&f, "af");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "adef");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "abcdef");
+    destroy(&f);
+    puts("ok backspace and delete runs split");
+}
+
+/* Typing after a delete run starts a new undo group. */
+static void test_typing_after_delete_splits(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "abc", 3));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 3}));
+    key(&f, UI_KEY_BACKSPACE, 0);
+    key(&f, UI_KEY_BACKSPACE, 0);
+    text(&f, "x");
+    text(&f, "y");
+    expect_view_text(&f, "axy");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "a");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "abc");
+    destroy(&f);
+    puts("ok typing after delete splits");
+}
+
+/* A caret move ends an undo group. Typing at the same place after the move
+ * starts a new group. */
+static void test_caret_move_splits_undo(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "", 0));
+    text(&f, "a");
+    text(&f, "b");
+    key(&f, UI_KEY_LEFT, 0);
+    key(&f, UI_KEY_RIGHT, 0);
+    text(&f, "c");
+    expect_view_text(&f, "abc");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "ab");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "");
+    destroy(&f);
+
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "abcd", 4));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 4}));
+    key(&f, UI_KEY_BACKSPACE, 0);
+    key(&f, UI_KEY_LEFT, 0);
+    key(&f, UI_KEY_RIGHT, 0);
+    key(&f, UI_KEY_BACKSPACE, 0);
+    expect_view_text(&f, "ab");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "abc");
+    destroy(&f);
+    puts("ok caret move splits undo");
 }
 
 /* A new line moves every later line to a new row. The later rows must
@@ -829,6 +938,10 @@ int main(void)
     test_preedit();
     test_edit_typing();
     test_key_repeat_edits();
+    test_backspace_run_undo();
+    test_backspace_and_delete_runs_split();
+    test_typing_after_delete_splits();
+    test_caret_move_splits_undo();
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();
     test_scroll_frame_cost();

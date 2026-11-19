@@ -71,6 +71,15 @@ struct ui_editor_inlay {
     enum ui_editor_inlay_place place;
 };
 
+/* The kind of the last edit at the caret. A Backspace run and a Delete run
+ * each join one undo group, so a change of the kind ends the group. */
+enum ui_editor_edit_run {
+    UI_EDITOR_RUN_NONE = 0,
+    UI_EDITOR_RUN_TYPING,
+    UI_EDITOR_RUN_BACKSPACE,
+    UI_EDITOR_RUN_DELETE,
+};
+
 struct ui_editor_state {
     struct editor_document *document;
     const struct editor_diagnostics *diagnostics;
@@ -108,6 +117,7 @@ struct ui_editor_state {
     int gutter_width;
     int goal_column;
     struct ui_editor_paint_stats stats;
+    enum ui_editor_edit_run edit_run;
     bool wrap;
     bool gutter;
     bool caret_valid;
@@ -573,8 +583,10 @@ static uint64_t offset_at_cell(struct ui_editor_state *state, uint32_t line,
     return info.start + offset;
 }
 
-static void set_caret_offsets(struct ui_editor_view *view, uint64_t caret,
-                              uint64_t anchor)
+/* Sets the caret and the anchor. An edit calls it to put the caret after the
+ * new text. */
+static void place_caret(struct ui_editor_view *view, uint64_t caret,
+                        uint64_t anchor)
 {
     struct ui_editor_state *state = view->state;
     uint64_t length = editor_text_length(editor_document_text(state->document));
@@ -583,6 +595,22 @@ static void set_caret_offsets(struct ui_editor_view *view, uint64_t caret,
     state->caret_valid = true;
     state->goal_column = -1;
     invalidate_paint(view);
+}
+
+/* Ends the current undo group. The next edit starts a new group. */
+static void end_edit_run(struct ui_editor_state *state)
+{
+    editor_document_break_undo(state->document);
+    state->edit_run = UI_EDITOR_RUN_NONE;
+}
+
+/* Moves the caret and the anchor. Call it for a move that is not an edit. The
+ * move ends the current undo group, as in most editors. */
+static void set_caret_offsets(struct ui_editor_view *view, uint64_t caret,
+                              uint64_t anchor)
+{
+    end_edit_run(view->state);
+    place_caret(view, caret, anchor);
 }
 
 /* Returns one byte of the text, or zero past the end. */
@@ -634,10 +662,12 @@ static void reveal_caret(struct ui_editor_view *view)
         ui_editor_view_scroll_to_line(view, line);
 }
 
-/* Changes the text and keeps the caret and the row cache correct. */
-bool ui_editor_view_replace(struct ui_editor_view *view, uint64_t offset,
-                            uint64_t remove, const char *insert,
-                            size_t insert_length)
+/* Changes the text and keeps the caret and the row cache correct. `run` tells
+ * how the edit joins the undo history. A Backspace run and a Delete run each
+ * record one delete group. Other edits record typing. */
+static bool edit_text(struct ui_editor_view *view, enum ui_editor_edit_run run,
+                      uint64_t offset, uint64_t remove, const char *insert,
+                      size_t insert_length)
 {
     struct ui_editor_state *state = state_of(view);
     if (!state || !state->document)
@@ -650,9 +680,16 @@ bool ui_editor_view_replace(struct ui_editor_view *view, uint64_t offset,
     uint32_t first = line_of(state, offset);
     uint32_t last = line_of(state, offset + remove);
     uint32_t count_before = line_count_of(state);
-    if (!editor_document_replace(state->document, offset, remove, insert,
-                                 insert_length))
+    if (state->edit_run != run)
+        end_edit_run(state);
+    bool deletes = run == UI_EDITOR_RUN_BACKSPACE || run == UI_EDITOR_RUN_DELETE;
+    bool ok = deletes && insert_length == 0
+                  ? editor_document_delete(state->document, offset, remove)
+                  : editor_document_replace(state->document, offset, remove,
+                                            insert, insert_length);
+    if (!ok)
         return false;
+    state->edit_run = run;
     uint32_t new_last = line_of(state, offset + insert_length);
     if (new_last > last)
         last = new_last;
@@ -667,9 +704,17 @@ bool ui_editor_view_replace(struct ui_editor_view *view, uint64_t offset,
         state->rows[line] = (struct ui_editor_row){0};
     }
     uint64_t caret = offset + insert_length;
-    set_caret_offsets(view, caret, caret);
+    place_caret(view, caret, caret);
     reveal_caret(view);
     return true;
+}
+
+bool ui_editor_view_replace(struct ui_editor_view *view, uint64_t offset,
+                            uint64_t remove, const char *insert,
+                            size_t insert_length)
+{
+    return edit_text(view, UI_EDITOR_RUN_TYPING, offset, remove, insert,
+                     insert_length);
 }
 
 /* Sets the caret from a document position and keeps the selection when
@@ -915,7 +960,8 @@ static void delete_backward(struct ui_editor_view *view)
         if (before[0] == '\r' && before[1] == '\n')
             remove = 2;
     }
-    ui_editor_view_replace(view, state->caret_offset - remove, remove, NULL, 0);
+    edit_text(view, UI_EDITOR_RUN_BACKSPACE, state->caret_offset - remove, remove,
+              NULL, 0);
 }
 
 static void delete_forward(struct ui_editor_view *view)
@@ -950,7 +996,7 @@ static void delete_forward(struct ui_editor_view *view)
             after[0] == '\r' && after[1] == '\n')
             remove = 2;
     }
-    ui_editor_view_replace(view, state->caret_offset, remove, NULL, 0);
+    edit_text(view, UI_EDITOR_RUN_DELETE, state->caret_offset, remove, NULL, 0);
 }
 
 static void scroll_pixels(struct ui_editor_view *view, int delta)
