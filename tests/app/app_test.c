@@ -402,6 +402,30 @@ static void test_status_sync_is_idle(void)
     puts("ok status sync is idle");
 }
 
+/* Ctrl+Home and Ctrl+End reach the view and go to the start and the end of
+ * the text, not of the line. */
+static void test_ctrl_home_end(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_replace(&a.view, 0, 0, "left\nsecond\n", 12));
+    assert(ui_editor_view_set_caret(&a.view, (struct editor_position){1, 6}));
+    struct yasl_event key = {
+        .type = YASL_EVENT_KEY,
+        .action = YASL_KEY_PRESS,
+        .mods = YASL_MOD_CTRL,
+        .key = { .key = YASL_KEY_HOME },
+    };
+    app_event(&a, &key);
+    assert(ui_editor_view_caret_offset(&a.view) == 0);
+    key.key.key = YASL_KEY_END;
+    app_event(&a, &key);
+    assert(ui_editor_view_caret_offset(&a.view) == 12);
+    destroy_shell(&a);
+    puts("ok ctrl home end");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -424,6 +448,7 @@ int main(void)
     test_save_uses_the_focused_view();
     test_status_bar();
     test_status_sync_is_idle();
+    test_ctrl_home_end();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");

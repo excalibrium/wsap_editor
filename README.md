@@ -63,8 +63,11 @@ Keys:
 
 - Text keys insert text.
 - The arrow keys move the caret. `Shift` with an arrow selects.
+- `Ctrl+Left` and `Ctrl+Right` move one word. A word is a run of letters,
+  digits, and underscores.
 - `Page Up` and `Page Down` move one page.
 - `Home` and `End` go to the start and the end of the line.
+- `Ctrl+Home` and `Ctrl+End` go to the start and the end of the text.
 - `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Z`, and `Ctrl+Y` run the edit
   commands.
 - `Ctrl+Q` quits.

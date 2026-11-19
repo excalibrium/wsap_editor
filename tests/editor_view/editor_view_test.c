@@ -91,7 +91,9 @@ static void key_action(struct fixture *f, enum ui_key key, unsigned mods,
     ui_widget_event(&f->view.widget, &(struct ui_event){
         .kind = UI_EVENT_KEY,
         .time_ms = 1,
-        .data.key = { .key = key, .mods = mods, .action = action },
+        .data.key = { .key = key, .mods = mods, .action = action,
+                      .edit_unit = ui_edit_unit_for_mods(
+                          mods, UI_EDIT_BINDINGS_DEFAULT) },
     });
 }
 
@@ -534,6 +536,103 @@ static void test_caret_move_splits_undo(void)
     puts("ok caret move splits undo");
 }
 
+/* Ctrl+Home and Ctrl+End go to the start and the end of the text. With Shift
+ * they extend the selection. */
+static void test_ctrl_home_end(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "left\nsecond\n", 12));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){1, 6}));
+    key(&f, UI_KEY_HOME, UI_MOD_CTRL);
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+    key(&f, UI_KEY_END, UI_MOD_CTRL);
+    assert(ui_editor_view_caret_offset(&f.view) == 12);
+    assert(!ui_editor_view_selection(&f.view, NULL, NULL));
+
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 2}));
+    key(&f, UI_KEY_END, UI_MOD_CTRL | UI_MOD_SHIFT);
+    uint64_t start = 0, end = 0;
+    assert(ui_editor_view_selection(&f.view, &start, &end));
+    assert(start == 2 && end == 12);
+    key(&f, UI_KEY_HOME, UI_MOD_CTRL | UI_MOD_SHIFT);
+    assert(ui_editor_view_selection(&f.view, &start, &end));
+    assert(start == 0 && end == 2);
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+
+    /* Without Ctrl, Home and End stay on the caret line. */
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){1, 2}));
+    key(&f, UI_KEY_END, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == 11);
+    key(&f, UI_KEY_HOME, 0);
+    assert(ui_editor_view_caret_offset(&f.view) == 5);
+    destroy(&f);
+    puts("ok ctrl home end");
+}
+
+/* Presses `key` with `mods` and checks the caret offset after each press. */
+static void expect_moves(struct fixture *f, enum ui_key key, unsigned mods,
+                         const uint64_t *offsets, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        key_action(f, key, mods, UI_KEY_PRESS);
+        assert(ui_editor_view_caret_offset(&f->view) == offsets[i]);
+    }
+}
+
+/* Ctrl+Left and Ctrl+Right move by word. A word is a run of letters, digits,
+ * and underscores. A move skips spaces, and a punctuation run is one stop. */
+static void test_ctrl_word_moves(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "foo_bar  baz.qux(1);", 20));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
+    const uint64_t right[] = { 7, 12, 13, 16, 17, 18, 20, 20 };
+    expect_moves(&f, UI_KEY_RIGHT, UI_MOD_CTRL, right, 8);
+    const uint64_t left[] = { 18, 17, 16, 13, 12, 9, 0, 0 };
+    expect_moves(&f, UI_KEY_LEFT, UI_MOD_CTRL, left, 8);
+
+    /* Shift extends the selection by a word. */
+    key(&f, UI_KEY_RIGHT, UI_MOD_CTRL | UI_MOD_SHIFT);
+    uint64_t start = 0, end = 0;
+    assert(ui_editor_view_selection(&f.view, &start, &end));
+    assert(start == 0 && end == 7);
+    destroy(&f);
+
+    /* A word counts code points, not bytes. The text is c cedilla, e acute,
+     * an underscore, 1, a space, three CJK ideographs, !, and x. */
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    const char utf8[] = "\xC3\xA7\xC3\xA9_1 "
+                        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E!x";
+    assert(ui_editor_view_set_text(&f.view, utf8, sizeof(utf8) - 1));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
+    const uint64_t utf8_right[] = { 6, 16, 17, 18 };
+    expect_moves(&f, UI_KEY_RIGHT, UI_MOD_CTRL, utf8_right, 4);
+    const uint64_t utf8_left[] = { 17, 16, 7, 0 };
+    expect_moves(&f, UI_KEY_LEFT, UI_MOD_CTRL, utf8_left, 4);
+    /* From inside a word, the move goes to the edge of that word. */
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 6}));
+    assert(ui_editor_view_caret_offset(&f.view) == 10);
+    key(&f, UI_KEY_LEFT, UI_MOD_CTRL);
+    assert(ui_editor_view_caret_offset(&f.view) == 7);
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 6}));
+    key(&f, UI_KEY_RIGHT, UI_MOD_CTRL);
+    assert(ui_editor_view_caret_offset(&f.view) == 16);
+    destroy(&f);
+
+    /* A line break is one stop. The caret never lands between CR and LF. */
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "ab  \r\ncd", 8));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
+    const uint64_t crlf_right[] = { 2, 4, 6, 8 };
+    expect_moves(&f, UI_KEY_RIGHT, UI_MOD_CTRL, crlf_right, 4);
+    const uint64_t crlf_left[] = { 6, 4, 0 };
+    expect_moves(&f, UI_KEY_LEFT, UI_MOD_CTRL, crlf_left, 3);
+    destroy(&f);
+    puts("ok ctrl word moves");
+}
+
 /* A new line moves every later line to a new row. The later rows must
  * rebuild their spans. */
 static void test_insert_line_rebuilds_following_rows(void)
@@ -942,6 +1041,8 @@ int main(void)
     test_backspace_and_delete_runs_split();
     test_typing_after_delete_splits();
     test_caret_move_splits_undo();
+    test_ctrl_home_end();
+    test_ctrl_word_moves();
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();
     test_scroll_frame_cost();
