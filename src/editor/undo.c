@@ -230,11 +230,37 @@ bool editor_undo_replace(struct editor_undo *undo, struct editor_text *text,
     return true;
 }
 
-bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text)
+/* Reports the text range that `group` covers after an undo or a redo. The
+ * changes of a group touch one contiguous range. The range after an undo holds
+ * the restored bytes, and the range after a redo holds the inserted bytes. */
+static struct editor_edit_range group_range(const struct editor_group *group,
+                                            bool undo)
+{
+    uint64_t start = group->changes[0].offset;
+    uint64_t insert = 0;
+    uint64_t remove = 0;
+    for (int i = 0; i < group->count; i++) {
+        const struct editor_change *change = &group->changes[i];
+        /* A delete run goes forward at one offset or backward. The minimum
+         * recorded offset is the first byte that it removed. */
+        if (group->kind == EDITOR_EDIT_DELETE && change->offset < start)
+            start = change->offset;
+        insert += change->insert_length;
+        remove += change->remove_length;
+    }
+    return (struct editor_edit_range){
+        .offset = start,
+        .length = undo ? remove : insert,
+    };
+}
+
+bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text,
+                      struct editor_edit_range *range)
 {
     if (!undo || !text || undo->applied == 0)
         return false;
     struct editor_group *group = &undo->groups[undo->applied - 1];
+    struct editor_edit_range changed = group_range(group, true);
     for (int i = group->count - 1; i >= 0; i--) {
         struct editor_change *change = &group->changes[i];
         if (!editor_text_replace(text, change->offset, change->insert_length,
@@ -242,14 +268,18 @@ bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text)
             return false;
     }
     undo->applied--;
+    if (range)
+        *range = changed;
     return true;
 }
 
-bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text)
+bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text,
+                      struct editor_edit_range *range)
 {
     if (!undo || !text || undo->applied >= undo->count)
         return false;
     struct editor_group *group = &undo->groups[undo->applied];
+    struct editor_edit_range changed = group_range(group, false);
     for (int i = 0; i < group->count; i++) {
         struct editor_change *change = &group->changes[i];
         if (!editor_text_replace(text, change->offset, change->remove_length,
@@ -257,6 +287,8 @@ bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text)
             return false;
     }
     undo->applied++;
+    if (range)
+        *range = changed;
     return true;
 }
 

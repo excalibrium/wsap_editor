@@ -9,6 +9,14 @@
 
 struct editor_undo;
 
+/* The text range that an undo or a redo changed. */
+struct editor_edit_range {
+    /* The first byte offset of the range in the text after the operation. */
+    uint64_t offset;
+    /* The byte length of the range after the operation. */
+    uint64_t length;
+};
+
 /* How an edit joins the undo history. */
 enum editor_edit_kind {
     /* Text typed at the caret. Adjacent typing joins one undo group. */
@@ -31,8 +39,13 @@ bool editor_undo_replace(struct editor_undo *undo, struct editor_text *text,
                          uint64_t remove, const char *insert,
                          size_t insert_length);
 
-bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text);
-bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text);
+/* Reverses the last group. `range` is optional: it reports the text range that
+ * the operation changed. */
+bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text,
+                      struct editor_edit_range *range);
+/* Applies the next redo group. `range` is optional, as for the undo. */
+bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text,
+                      struct editor_edit_range *range);
 /* Ends the current undo group. The next edit starts a new group. */
 void editor_undo_break(struct editor_undo *undo);
 bool editor_undo_can_undo(const struct editor_undo *undo);

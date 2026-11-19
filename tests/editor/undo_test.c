@@ -41,11 +41,11 @@ static void test_typing_group(void)
     replace(undo, text, EDITOR_EDIT_TYPING, 2, 0, "c");
     expect_text(text, "abc");
     assert(editor_undo_can_undo(undo));
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
     assert(!editor_undo_can_undo(undo));
     assert(editor_undo_can_redo(undo));
-    assert(editor_undo_redo(undo, text));
+    assert(editor_undo_redo(undo, text, NULL));
     expect_text(text, "abc");
 
     editor_undo_destroy(undo);
@@ -61,11 +61,11 @@ static void test_break(void)
     editor_undo_break(undo);
     replace(undo, text, EDITOR_EDIT_TYPING, 3, 0, "d");
     expect_text(text, "abcd");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abc");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
-    assert(!editor_undo_undo(undo, text));
+    assert(!editor_undo_undo(undo, text, NULL));
     editor_undo_destroy(undo);
     editor_text_destroy(text);
 }
@@ -81,9 +81,9 @@ static void test_delete_runs(void)
     replace(undo, text, EDITOR_EDIT_DELETE, 2, 1, NULL);
     replace(undo, text, EDITOR_EDIT_DELETE, 1, 1, NULL);
     expect_text(text, "a");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abcd");
-    assert(editor_undo_redo(undo, text));
+    assert(editor_undo_redo(undo, text, NULL));
     expect_text(text, "a");
 
     editor_undo_clear(undo);
@@ -91,7 +91,7 @@ static void test_delete_runs(void)
     for (int i = 0; i < 3; i++)
         replace(undo, text, EDITOR_EDIT_DELETE, 0, 1, NULL);
     expect_text(text, "d");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abcd");
     editor_undo_destroy(undo);
     editor_text_destroy(text);
@@ -106,25 +106,25 @@ static void test_groups_stay_apart(void)
     replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "a");
     replace(undo, text, EDITOR_EDIT_COMMAND, 1, 0, "b");
     expect_text(text, "ab");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "a");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
 
     replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "a");
     replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "x");
     expect_text(text, "xa");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "a");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
 
     replace(undo, text, EDITOR_EDIT_COMMAND, 0, 0, "abc");
     replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "z");
     expect_text(text, "zabc");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abc");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
     editor_undo_destroy(undo);
     editor_text_destroy(text);
@@ -138,15 +138,15 @@ static void test_replace_and_undo(void)
     assert(editor_text_set(text, "abcdef", 6));
     replace(undo, text, EDITOR_EDIT_COMMAND, 2, 3, "XY");
     expect_text(text, "abXYf");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abcdef");
-    assert(editor_undo_redo(undo, text));
+    assert(editor_undo_redo(undo, text, NULL));
     expect_text(text, "abXYf");
 
     /* A failed edit leaves the text and the history alone. */
     assert(!editor_undo_replace(undo, text, EDITOR_EDIT_TYPING, 100, 0, "x", 1));
     expect_text(text, "abXYf");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abcdef");
     editor_undo_destroy(undo);
     editor_text_destroy(text);
@@ -169,11 +169,11 @@ static void test_modified_state(void)
     editor_undo_break(undo);
     replace(undo, text, EDITOR_EDIT_TYPING, 2, 0, "c");
     assert(editor_undo_modified(undo));
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     assert(!editor_undo_modified(undo));
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     assert(editor_undo_modified(undo));
-    assert(editor_undo_redo(undo, text));
+    assert(editor_undo_redo(undo, text, NULL));
     assert(!editor_undo_modified(undo));
 
     editor_undo_mark_modified(undo);
@@ -182,7 +182,7 @@ static void test_modified_state(void)
     assert(!editor_undo_modified(undo));
 
     /* A new edit drops the redo part of the history. */
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     editor_undo_break(undo);
     replace(undo, text, EDITOR_EDIT_TYPING, 1, 0, "z");
     assert(!editor_undo_can_redo(undo));
@@ -199,15 +199,15 @@ static void test_redo_cleared(void)
     replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "a");
     editor_undo_break(undo);
     replace(undo, text, EDITOR_EDIT_TYPING, 1, 0, "b");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "a");
     assert(editor_undo_can_redo(undo));
     replace(undo, text, EDITOR_EDIT_TYPING, 1, 0, "c");
     expect_text(text, "ac");
     assert(!editor_undo_can_redo(undo));
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "a");
-    assert(editor_undo_undo(undo, text));
+    assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
     editor_undo_destroy(undo);
     editor_text_destroy(text);

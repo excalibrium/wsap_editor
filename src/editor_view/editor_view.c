@@ -585,6 +585,36 @@ static void set_caret_offsets(struct ui_editor_view *view, uint64_t caret,
     invalidate_paint(view);
 }
 
+/* Returns one byte of the text, or zero past the end. */
+static unsigned char text_byte(const struct editor_text *text, uint64_t offset,
+                               uint64_t length)
+{
+    char byte = 0;
+    if (offset >= length)
+        return 0;
+    editor_text_copy(text, offset, 1, &byte);
+    return (unsigned char)byte;
+}
+
+/* Snaps a byte offset to a UTF-8 boundary and to a CRLF boundary. An offset
+ * inside a multi-byte sequence moves to the start of the sequence. An offset
+ * between CR and LF moves before the pair. */
+static uint64_t snap_offset(struct ui_editor_state *state, uint64_t offset)
+{
+    const struct editor_text *text = editor_document_text(state->document);
+    uint64_t length = editor_text_length(text);
+    if (offset > length)
+        offset = length;
+    while (offset > 0 &&
+           (text_byte(text, offset, length) & 0xC0) == 0x80)
+        offset--;
+    if (offset > 0 && offset < length &&
+        text_byte(text, offset - 1, length) == '\r' &&
+        text_byte(text, offset, length) == '\n')
+        offset--;
+    return offset;
+}
+
 /* Moves the first visible line so that the caret row is inside the view. */
 static void reveal_caret(struct ui_editor_view *view)
 {
@@ -1617,25 +1647,30 @@ static bool editor_key(struct ui_editor_view *view, const struct ui_key_event *k
         return copy_selection(view, true);
     case UI_EDIT_PASTE:
         return ui_surface_paste_text(ui_widget_surface(&view->widget));
-    case UI_EDIT_UNDO:
-        if (editor_document_undo(view->state->document)) {
-            /* The text can be shorter. Keep the caret inside it. */
-            set_caret_offsets(view, view->state->caret_offset,
-                              view->state->anchor_offset);
+    case UI_EDIT_UNDO: {
+        struct editor_edit_range range = {0};
+        if (editor_document_undo(view->state->document, &range)) {
+            /* The text moved. Put the caret at the end of the edit and snap
+             * it to a boundary, so the next key cannot split a sequence. */
+            uint64_t caret = snap_offset(view->state, range.offset + range.length);
+            set_caret_offsets(view, caret, caret);
             changed(view, 0, line_count_of(view->state) ? line_count_of(view->state) - 1 : 0);
             reveal_caret(view);
             return true;
         }
         return false;
-    case UI_EDIT_REDO:
-        if (editor_document_redo(view->state->document)) {
-            set_caret_offsets(view, view->state->caret_offset,
-                              view->state->anchor_offset);
+    }
+    case UI_EDIT_REDO: {
+        struct editor_edit_range range = {0};
+        if (editor_document_redo(view->state->document, &range)) {
+            uint64_t caret = snap_offset(view->state, range.offset + range.length);
+            set_caret_offsets(view, caret, caret);
             changed(view, 0, line_count_of(view->state) ? line_count_of(view->state) - 1 : 0);
             reveal_caret(view);
             return true;
         }
         return false;
+    }
     default:
         break;
     }

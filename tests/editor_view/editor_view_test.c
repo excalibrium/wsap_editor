@@ -532,6 +532,49 @@ static void test_redo_clamps_caret(void)
     puts("ok redo clamps caret");
 }
 
+/* An undo moves text back. The caret must follow the edit, not stay at its old
+ * byte offset. A stale offset lands inside a UTF-8 sequence, and the next key
+ * writes invalid UTF-8. */
+static void test_undo_maps_caret_through_edit(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    /* The text is "a\xC3\xA9 b": a, e acute, a space, b. */
+    assert(ui_editor_view_set_text(&f.view, "a\xC3\xA9 b", 5));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
+    text(&f, "zz");
+    expect_view_text(&f, "zza\xC3\xA9 b");
+    assert(ui_editor_view_caret_offset(&f.view) == 2);
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "a\xC3\xA9 b");
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+    text(&f, "x");
+    expect_view_text(&f, "xa\xC3\xA9 b");
+    destroy(&f);
+    puts("ok undo maps caret through edit");
+}
+
+/* A redo puts the caret after the text that it restored. */
+static void test_redo_maps_caret_through_edit(void)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "a\xC3\xA9 b", 5));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
+    text(&f, "zz");
+    expect_view_text(&f, "zza\xC3\xA9 b");
+    command(&f, UI_EDIT_UNDO);
+    expect_view_text(&f, "a\xC3\xA9 b");
+    assert(ui_editor_view_caret_offset(&f.view) == 0);
+    command(&f, UI_EDIT_REDO);
+    expect_view_text(&f, "zza\xC3\xA9 b");
+    assert(ui_editor_view_caret_offset(&f.view) == 2);
+    text(&f, "y");
+    expect_view_text(&f, "zzya\xC3\xA9 b");
+    destroy(&f);
+    puts("ok redo maps caret through edit");
+}
+
 /* Enter uses the line ending of the document. A CRLF file must not gain a
  * lone LF line. */
 static void test_enter_uses_line_ending(void)
@@ -672,6 +715,8 @@ int main(void)
     test_paste_command();
     test_undo_clamps_caret();
     test_redo_clamps_caret();
+    test_undo_maps_caret_through_edit();
+    test_redo_maps_caret_through_edit();
     test_enter_uses_line_ending();
     test_high_dpi_layout_and_pointer();
     ui_widget_shutdown();

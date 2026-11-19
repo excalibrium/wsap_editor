@@ -115,9 +115,9 @@ static void test_undo_groups(const char *directory)
     assert(editor_document_insert(document, 1, "b", 1));
     assert(editor_document_insert(document, 2, "c", 1));
     expect_document(document, "abc");
-    assert(editor_document_undo(document));
+    assert(editor_document_undo(document, NULL));
     expect_document(document, "");
-    assert(editor_document_redo(document));
+    assert(editor_document_redo(document, NULL));
     expect_document(document, "abc");
 
     editor_document_break_undo(document);
@@ -125,13 +125,13 @@ static void test_undo_groups(const char *directory)
     editor_document_break_undo(document);
     assert(editor_document_insert(document, 4, "e", 1));
     expect_document(document, "abcde");
-    assert(editor_document_undo(document));
+    assert(editor_document_undo(document, NULL));
     expect_document(document, "abcd");
-    assert(editor_document_undo(document));
+    assert(editor_document_undo(document, NULL));
     expect_document(document, "abc");
-    assert(editor_document_undo(document));
+    assert(editor_document_undo(document, NULL));
     expect_document(document, "");
-    assert(!editor_document_undo(document));
+    assert(!editor_document_undo(document, NULL));
     editor_document_destroy(document);
     unlink(path);
 }
@@ -359,7 +359,7 @@ static void test_journal_after_undo(const char *directory)
     assert(editor_document_journal_attach(document, journal));
     assert(editor_document_insert(document, 0, "ab", 2));
     expect_document(document, "abbase\n");
-    assert(editor_document_undo(document));
+    assert(editor_document_undo(document, NULL));
     expect_document(document, "base\n");
 
     struct editor_recovery recovery = {0};
@@ -368,7 +368,7 @@ static void test_journal_after_undo(const char *directory)
     assert(memcmp(recovery.text, "base\n", 5) == 0);
     editor_recovery_destroy(&recovery);
 
-    assert(editor_document_redo(document));
+    assert(editor_document_redo(document, NULL));
     expect_document(document, "abbase\n");
     editor_document_destroy(document);
     memset(&recovery, 0, sizeof(recovery));

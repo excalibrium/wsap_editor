@@ -8,6 +8,7 @@
 #include "editor/encoding.h"
 #include "editor/journal.h"
 #include "editor/text.h"
+#include "editor/undo.h"
 
 struct editor_document;
 
@@ -41,8 +42,10 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
 
 /* Ends the current undo group. Call it before a command that is not typing. */
 void editor_document_break_undo(struct editor_document *document);
-bool editor_document_undo(struct editor_document *document);
-bool editor_document_redo(struct editor_document *document);
+bool editor_document_undo(struct editor_document *document,
+                          struct editor_edit_range *range);
+bool editor_document_redo(struct editor_document *document,
+                          struct editor_edit_range *range);
 bool editor_document_can_undo(const struct editor_document *document);
 bool editor_document_can_redo(const struct editor_document *document);
 /* True when the text differs from the last load or save. */

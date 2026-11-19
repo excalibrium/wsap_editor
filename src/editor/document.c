@@ -281,23 +281,25 @@ void editor_document_break_undo(struct editor_document *document)
         editor_undo_break(document->undo);
 }
 
-bool editor_document_undo(struct editor_document *document)
+bool editor_document_undo(struct editor_document *document,
+                          struct editor_edit_range *range)
 {
     if (!document)
         return false;
     uint64_t old_length = editor_text_length(document->text);
-    if (!editor_undo_undo(document->undo, document->text))
+    if (!editor_undo_undo(document->undo, document->text, range))
         return false;
     journal_whole_text(document, old_length);
     return true;
 }
 
-bool editor_document_redo(struct editor_document *document)
+bool editor_document_redo(struct editor_document *document,
+                          struct editor_edit_range *range)
 {
     if (!document)
         return false;
     uint64_t old_length = editor_text_length(document->text);
-    if (!editor_undo_redo(document->undo, document->text))
+    if (!editor_undo_redo(document->undo, document->text, range))
         return false;
     journal_whole_text(document, old_length);
     return true;
