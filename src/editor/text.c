@@ -344,15 +344,19 @@ static uint64_t count_newlines(const struct editor_text *text,
     if (limit <= piece_start)
         return count_newlines(text, node->left, base, limit);
     uint64_t count = node_newlines(node->left);
-    uint64_t stop = limit < piece_end ? limit : piece_end;
+    if (limit >= piece_end) {
+        /* The whole piece comes before the limit. Its count holds. */
+        count += node->piece.newlines;
+        if (limit == piece_end)
+            return count;
+        return count + count_newlines(text, node->right, piece_end, limit);
+    }
     const char *bytes = source_data(text, node->piece.added) + node->piece.start;
-    for (uint64_t i = piece_start; i < stop; i++) {
+    for (uint64_t i = piece_start; i < limit; i++) {
         if (bytes[i - piece_start] == '\n')
             count++;
     }
-    if (limit <= piece_end)
-        return count;
-    return count + count_newlines(text, node->right, piece_end, limit);
+    return count;
 }
 
 static void copy_node(const struct editor_text *text, const struct editor_node *node,
