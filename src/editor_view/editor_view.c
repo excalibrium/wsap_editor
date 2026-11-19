@@ -816,10 +816,19 @@ static void insert_newline(struct ui_editor_view *view)
     char indent[256];
     size_t take = editor_smart_indent(bytes, length, &language, column, indent,
                                       sizeof(indent));
-    char text[257];
-    text[0] = '\n';
-    memcpy(text + 1, indent, take);
-    insert_text(view, text, take + 1);
+    /* Use the line ending of the document, so a save keeps the file
+     * consistent. */
+    char text[2 + 256];
+    size_t at = 0;
+    if (editor_text_line_ending(editor_document_text(state->document)) ==
+        EDITOR_LINE_CRLF) {
+        text[at++] = '\r';
+        text[at++] = '\n';
+    } else {
+        text[at++] = '\n';
+    }
+    memcpy(text + at, indent, take);
+    insert_text(view, text, at + take);
 }
 
 static void delete_backward(struct ui_editor_view *view)

@@ -532,6 +532,38 @@ static void test_redo_clamps_caret(void)
     puts("ok redo clamps caret");
 }
 
+/* Enter uses the line ending of the document. A CRLF file must not gain a
+ * lone LF line. */
+static void test_enter_uses_line_ending(void)
+{
+    char path[] = "/tmp/editor-view-crlf-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(write(fd, "a\r\nb\r\n", 6) == 6);
+    assert(close(fd) == 0);
+
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_open(&f.view, path));
+    ui_editor_view_set_caret(&f.view,
+                             (struct editor_position){ .line = 0,
+                                                       .character = 1 });
+    key(&f, UI_KEY_ENTER, 0);
+    expect_view_text(&f, "a\r\n\r\nb\r\n");
+    assert(editor_document_save(ui_editor_view_document(&f.view)));
+
+    char bytes[64] = {0};
+    int read_fd = open(path, O_RDONLY);
+    assert(read_fd >= 0);
+    ssize_t got = read(read_fd, bytes, sizeof(bytes) - 1);
+    assert(close(read_fd) == 0);
+    assert(got == 8);
+    assert(memcmp(bytes, "a\r\n\r\nb\r\n", 8) == 0);
+    destroy(&f);
+    unlink(path);
+    puts("ok enter uses line ending");
+}
+
 /* A close request must not drop a modified document. A document with a path
  * saves. A document without a path needs a discard. */
 static void test_close_policy(void)
@@ -640,6 +672,7 @@ int main(void)
     test_paste_command();
     test_undo_clamps_caret();
     test_redo_clamps_caret();
+    test_enter_uses_line_ending();
     test_high_dpi_layout_and_pointer();
     ui_widget_shutdown();
     puts("editor-view-test: all tests passed");
