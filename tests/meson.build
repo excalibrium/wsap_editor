@@ -34,6 +34,18 @@ foreach source : view_test_src
                           dependencies: framework_deps))
 endforeach
 
+shell_test_src = files(
+    'shell/split_view_test.c',
+)
+
+foreach source : shell_test_src
+    name = fs.stem(source)
+    test(name, executable(name, source,
+                          link_with: shell_lib,
+                          include_directories: inc,
+                          dependencies: framework_deps))
+endforeach
+
 # The app shell test links the app library. It has no window.
 app_test = executable('app_test', 'app/app_test.c',
                       link_with: app_lib,
