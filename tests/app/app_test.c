@@ -4,15 +4,59 @@
 #endif
 
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "app/app.h"
+#include "editor/document.h"
 
-/* The tests of the app shell. They drive the command line and the close
- * policy without a window. A missing surface or loop is allowed, so the
- * shell logic runs with no display server. */
+/* The tests of the app shell. They drive the command line, the close policy,
+ * and the save flag without a window. A missing surface or loop is allowed,
+ * so the shell logic runs with no display server. */
+
+/* Builds a shell with a view and a surface host but no window. */
+static void init_shell(struct app *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->debug_fd = -1;
+    a->debug_watch = -1;
+    const struct ui_surface_host host = {0};
+    ui_surface_init(&a->ui, &host, a);
+    ui_editor_view_init(&a->view);
+    struct ui_widget *root = ui_editor_view_widget(&a->view);
+    assert(ui_surface_set_root(&a->ui, root));
+    ui_surface_focus(&a->ui, root);
+}
+
+static void destroy_shell(struct app *a)
+{
+    ui_editor_view_clear(&a->view);
+    ui_surface_destroy(&a->ui);
+}
+
+static void write_file(const char *path, const char *bytes, size_t length)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    assert(write(fd, bytes, length) == (ssize_t)length);
+    assert(close(fd) == 0);
+}
+
+static void expect_file(const char *path, const char *expected)
+{
+    char bytes[64] = {0};
+    size_t length = strlen(expected);
+    assert(length < sizeof(bytes));
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t got = read(fd, bytes, sizeof(bytes) - 1);
+    assert(close(fd) == 0);
+    assert(got == (ssize_t)length);
+    assert(memcmp(bytes, expected, length) == 0);
+}
 
 /* The process reports a startup failure with a nonzero status. Only --help
  * exits with 0, because it did what the user asked. */
@@ -30,9 +74,62 @@ static void test_exit_status(void)
     puts("ok exit status");
 }
 
+/* A modified document with a path saves on a close request, and the save
+ * clears the modified flag. */
+static void test_close_policy_saves(void)
+{
+    char path[] = "/tmp/editor-app-close-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, "base\n", 5);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    assert(ui_editor_view_replace(&a.view, 0, 0, "new ", 4));
+    assert(editor_document_modified(ui_editor_view_document(&a.view)));
+    assert(app_request_quit(&a, false));
+    assert(!editor_document_modified(ui_editor_view_document(&a.view)));
+    assert(!a.quit_armed);
+    destroy_shell(&a);
+    expect_file(path, "new base\n");
+    unlink(path);
+    puts("ok close policy saves");
+}
+
+/* A modified document without a path needs two requests. The second request
+ * discards the text. */
+static void test_close_policy_untitled(void)
+{
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_replace(&a.view, 0, 0, "draft", 5));
+    assert(!app_request_quit(&a, false));
+    assert(a.quit_armed);
+    assert(app_request_quit(&a, false));
+    destroy_shell(&a);
+    puts("ok close policy untitled");
+}
+
+/* The logical to physical point conversion scales both axes. */
+static void test_dpi_conversion(void)
+{
+    struct vector2i point = app_point_pixels(100, 80, 2);
+    assert(point.x == 200 && point.y == 160);
+    point = app_point_pixels(10, 20, 1);
+    assert(point.x == 10 && point.y == 20);
+    puts("ok dpi conversion");
+}
+
 int main(void)
 {
     test_exit_status();
+    test_close_policy_saves();
+    test_close_policy_untitled();
+    test_dpi_conversion();
+    ui_widget_shutdown();
     puts("app-test: all tests passed");
     return 0;
 }
