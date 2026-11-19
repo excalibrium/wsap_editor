@@ -28,6 +28,13 @@ bool editor_text_position(const struct editor_text *text, uint64_t offset,
                           enum editor_column column,
                           struct editor_position *position);
 
+/* Counts the column units of `length` bytes, as editor_text_position counts
+ * them. An invalid byte counts as one unit. Call it on a range that starts
+ * and ends where a code point starts: on a byte that is not a UTF-8
+ * continuation byte, or at the end of the text. */
+uint64_t editor_column_units(const char *bytes, uint64_t length,
+                             enum editor_column column);
+
 /* Converts a position to a byte offset. Returns false past the end of the
  * line, or inside a code point. */
 bool editor_text_offset_at(const struct editor_text *text,

@@ -1,6 +1,7 @@
 #include "editor/position.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* Decodes one code point. Invalid or truncated input gives U+FFFD with a
  * width of one byte, so a scan always moves forward. */
@@ -52,6 +53,37 @@ static uint32_t code_point_units(uint32_t code_point, enum editor_column column)
     return 1;
 }
 
+uint64_t editor_column_units(const char *bytes, uint64_t length,
+                             enum editor_column column)
+{
+    uint64_t index = 0;
+    uint64_t units = 0;
+    if (column == EDITOR_COLUMN_UTF8)
+        return length;
+    while (index < length) {
+        /* Eight ASCII bytes are eight units in every column kind. */
+        if (length - index >= 8) {
+            uint64_t word;
+            memcpy(&word, bytes + index, sizeof(word));
+            if (!(word & 0x8080808080808080ull)) {
+                index += 8;
+                units += 8;
+                continue;
+            }
+        }
+        if ((unsigned char)bytes[index] < 0x80) {
+            index++;
+            units++;
+            continue;
+        }
+        uint64_t width;
+        uint32_t code_point = utf8_decode(bytes + index, length - index, &width);
+        units += code_point_units(code_point, column);
+        index += width;
+    }
+    return units;
+}
+
 /* Copies the line content into a fresh buffer. */
 static char *line_copy(const struct editor_text *text, const struct editor_line *line)
 {
@@ -98,14 +130,7 @@ bool editor_text_position(const struct editor_text *text, uint64_t offset,
     char *bytes = line_copy(text, &span);
     if (!bytes)
         return false;
-    uint64_t index = 0;
-    uint64_t units = 0;
-    while (index < byte_column) {
-        uint64_t width;
-        uint32_t code_point = utf8_decode(bytes + index, byte_column - index, &width);
-        units += code_point_units(code_point, column);
-        index += width;
-    }
+    uint64_t units = editor_column_units(bytes, byte_column, column);
     free(bytes);
     if (units > UINT32_MAX)
         return false;

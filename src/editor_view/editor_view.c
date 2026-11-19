@@ -1,6 +1,7 @@
 #include "editor_view/editor_view.h"
 
 #include "editor/edit.h"
+#include "editor/position.h"
 #include "editor/text.h"
 #include "paint/text_run.h"
 #include "ui/css.h"
@@ -80,6 +81,20 @@ enum ui_editor_edit_run {
     UI_EDITOR_RUN_DELETE,
 };
 
+/* The line and the code point column of one caret offset. The status bar
+ * reads the caret on each event. A read counts only the bytes between this
+ * offset and the caret, not the whole line. The cache holds for one text
+ * generation and length. */
+struct ui_editor_column_cache {
+    uint64_t generation;
+    uint64_t length;
+    uint64_t offset;
+    uint64_t line_start;
+    uint32_t line;
+    uint32_t column;
+    bool valid;
+};
+
 struct ui_editor_state {
     struct editor_document *document;
     const struct editor_diagnostics *diagnostics;
@@ -110,6 +125,7 @@ struct ui_editor_state {
     size_t scratch_capacity;
     uint64_t caret_offset;
     uint64_t anchor_offset;
+    struct ui_editor_column_cache column_cache;
     int scroll_x;
     int first_line;
     int content_width;
@@ -662,6 +678,189 @@ static void reveal_caret(struct ui_editor_view *view)
         ui_editor_view_scroll_to_line(view, line);
 }
 
+static bool is_continuation(unsigned char byte)
+{
+    return (byte & 0xC0) == 0x80;
+}
+
+/* Counts the code points of the text in [start, end), as editor_text_position
+ * counts them. `start` and `end` must be where a code point starts. The count
+ * copies the text in chunks and cuts each chunk where a code point starts, so
+ * no sequence spans two chunks. */
+static uint64_t count_code_points(const struct editor_text *text,
+                                  uint64_t start, uint64_t end)
+{
+    enum { CHUNK = 16384 };
+    char buffer[CHUNK];
+    uint64_t units = 0;
+    while (start < end) {
+        size_t length = end - start > CHUNK ? CHUNK : (size_t)(end - start);
+        length = (size_t)editor_text_copy(text, start, length, buffer);
+        if (!length)
+            break;
+        if (start + length < end) {
+            /* A code point is at most four bytes long. If none of the last
+             * four bytes starts one, the chunk end starts one. */
+            for (size_t i = length - 1; i + 4 >= length && i > 0; i--)
+                if (!is_continuation((unsigned char)buffer[i])) {
+                    length = i;
+                    break;
+                }
+        }
+        units += editor_column_units(buffer, length, EDITOR_COLUMN_UTF32);
+        start += length;
+    }
+    return units;
+}
+
+/* Returns the byte at `offset`, or 0 past the end. */
+static unsigned char byte_at(const struct editor_text *text, uint64_t offset)
+{
+    char byte = 0;
+    if (offset < editor_text_length(text))
+        editor_text_copy(text, offset, 1, &byte);
+    return (unsigned char)byte;
+}
+
+/* Keeps the column cache valid across an edit of [offset, offset + remove)
+ * that inserts `insert`. Call it before the edit. The edit then moves the
+ * text generation by one.
+ * - An edit after the cached offset keeps the cache.
+ * - A delete at the cached offset keeps it.
+ * - An edit before it on its line shifts it by the bytes and the code points
+ *   that the edit inserts and removes.
+ * Each case also needs every code point boundary to stay. Any other edit
+ * drops the cache, and the next read counts the line again. */
+static void column_cache_edit(struct ui_editor_state *state, uint64_t offset,
+                              uint64_t remove, const char *insert,
+                              size_t insert_length)
+{
+    struct ui_editor_column_cache *cache = &state->column_cache;
+    const struct editor_text *text = editor_document_text(state->document);
+    uint64_t length = editor_text_length(text);
+    bool current = cache->valid &&
+                   cache->generation == state->text_generation &&
+                   cache->length == length;
+    cache->valid = false;
+    if (!current || remove > length - offset)
+        return;
+    struct ui_editor_column_cache next = *cache;
+    next.generation = state->text_generation + 1;
+    next.length = length - remove + insert_length;
+    next.valid = true;
+    if (offset > cache->offset) {
+        *cache = next;
+        return;
+    }
+    if (offset == cache->offset && remove) {
+        /* A delete at the cached offset keeps the bytes before it. The byte
+         * that comes to the offset must start a code point, and it must not
+         * put the offset between CR and LF. */
+        if (insert_length)
+            return;
+        unsigned char after = byte_at(text, offset + remove);
+        if (is_continuation(after) ||
+            (after == '\n' && offset > 0 && byte_at(text, offset - 1) == '\r'))
+            return;
+        *cache = next;
+        return;
+    }
+    if (offset < cache->line_start || offset + remove > cache->offset ||
+        remove > 4096)
+        return;
+    if (insert_length &&
+        (is_continuation((unsigned char)insert[0]) ||
+         memchr(insert, '\n', insert_length)))
+        return;
+    /* The removed bytes must hold no line break, and both edit edges must
+     * start a code point. */
+    char removed[4096 + 1];
+    uint64_t read = length - offset > remove ? remove + 1 : remove;
+    if (editor_text_copy(text, offset, read, removed) != read ||
+        memchr(removed, '\n', (size_t)remove) ||
+        (read && is_continuation((unsigned char)removed[0])) ||
+        (read > remove && is_continuation((unsigned char)removed[remove])))
+        return;
+    /* The shifted offset must not come between CR and LF. */
+    unsigned char before;
+    if (offset + remove < cache->offset)
+        before = byte_at(text, cache->offset - 1);
+    else if (insert_length)
+        before = (unsigned char)insert[insert_length - 1];
+    else
+        before = offset > 0 ? byte_at(text, offset - 1) : 0;
+    if (before == '\r' && byte_at(text, cache->offset) == '\n')
+        return;
+    uint64_t gone = editor_column_units(removed, remove, EDITOR_COLUMN_UTF32);
+    uint64_t added = editor_column_units(insert, insert_length,
+                                         EDITOR_COLUMN_UTF32);
+    if (cache->column + added < gone ||
+        cache->column + added - gone > UINT32_MAX)
+        return;
+    next.offset = cache->offset - remove + insert_length;
+    next.column = (uint32_t)(cache->column + added - gone);
+    *cache = next;
+}
+
+/* Returns the caret as a line and a code point column, the same value as
+ * editor_text_position gives. A read counts from the cached offset when it
+ * is on the caret line and nearer than the line start. Else it counts from
+ * the line start once. */
+static struct editor_position caret_position(struct ui_editor_state *state)
+{
+    struct ui_editor_column_cache *cache = &state->column_cache;
+    const struct editor_text *text = editor_document_text(state->document);
+    uint64_t length = editor_text_length(text);
+    uint64_t caret = state->caret_offset;
+    bool current = cache->valid &&
+                   cache->generation == state->text_generation &&
+                   cache->length == length;
+    if (current && cache->offset == caret)
+        return (struct editor_position){ cache->line, cache->column };
+    struct editor_position position = {0};
+    uint32_t line = 0;
+    uint64_t byte_column = 0;
+    if (!editor_text_locate(text, caret, &line, &byte_column))
+        return position;
+    /* A caret inside a code point or between CR and LF has no column. The
+     * full conversion handles these cases. */
+    unsigned char at = byte_at(text, caret);
+    bool odd = is_continuation(at) || byte_column > UINT32_MAX ||
+               (at == '\n' && caret > 0 && byte_at(text, caret - 1) == '\r');
+    if (odd) {
+        editor_text_position(text, caret, EDITOR_COLUMN_UTF32, &position);
+        return position;
+    }
+    uint64_t line_start = caret - byte_column;
+    uint64_t column;
+    if (current && cache->line_start == line_start &&
+        (caret > cache->offset ? caret - cache->offset
+                               : cache->offset - caret) < byte_column) {
+        if (caret > cache->offset)
+            column = cache->column +
+                     count_code_points(text, cache->offset, caret);
+        else
+            column = cache->column -
+                     count_code_points(text, caret, cache->offset);
+    } else {
+        column = count_code_points(text, line_start, caret);
+    }
+    if (column > UINT32_MAX) {
+        editor_text_position(text, caret, EDITOR_COLUMN_UTF32, &position);
+        return position;
+    }
+    *cache = (struct ui_editor_column_cache){
+        .generation = state->text_generation,
+        .length = length,
+        .offset = caret,
+        .line_start = line_start,
+        .line = line,
+        .column = (uint32_t)column,
+        .valid = true,
+    };
+    return (struct editor_position){ line, (uint32_t)column };
+}
+
 /* Changes the text and keeps the caret and the row cache correct. `run` tells
  * how the edit joins the undo history. A Backspace run and a Delete run each
  * record one delete group. Other edits record typing. */
@@ -683,12 +882,19 @@ static bool edit_text(struct ui_editor_view *view, enum ui_editor_edit_run run,
     if (state->edit_run != run)
         end_edit_run(state);
     bool deletes = run == UI_EDITOR_RUN_BACKSPACE || run == UI_EDITOR_RUN_DELETE;
+    /* column_cache_edit sets the cache for the generation that changed()
+     * makes after the edit. A failed edit makes no new generation, so it puts
+     * the old cache back. */
+    struct ui_editor_column_cache cache_before = state->column_cache;
+    column_cache_edit(state, offset, remove, insert, insert_length);
     bool ok = deletes && insert_length == 0
                   ? editor_document_delete(state->document, offset, remove)
                   : editor_document_replace(state->document, offset, remove,
                                             insert, insert_length);
-    if (!ok)
+    if (!ok) {
+        state->column_cache = cache_before;
         return false;
+    }
     state->edit_run = run;
     uint32_t new_last = line_of(state, offset + insert_length);
     if (new_last > last)
@@ -2402,13 +2608,10 @@ bool ui_editor_view_set_caret(struct ui_editor_view *view,
 
 struct editor_position ui_editor_view_caret(const struct ui_editor_view *view)
 {
-    struct editor_position position = {0};
     struct ui_editor_state *state = view_state(view);
     if (!state || !state->document)
-        return position;
-    editor_text_position(editor_document_text(state->document),
-                         state->caret_offset, EDITOR_COLUMN_UTF32, &position);
-    return position;
+        return (struct editor_position){0};
+    return caret_position(state);
 }
 
 uint64_t ui_editor_view_caret_offset(const struct ui_editor_view *view)

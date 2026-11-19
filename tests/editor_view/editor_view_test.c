@@ -11,6 +11,7 @@
 #include "app/app.h"
 #include "editor/annotations.h"
 #include "editor/document.h"
+#include "editor/position.h"
 #include "editor_view/editor_view.h"
 #include "ui/debug.h"
 #include "ui/event.h"
@@ -730,6 +731,147 @@ static void test_long_line_moves(void)
     puts("ok long line moves");
 }
 
+/* Compares the caret position of the view with a full count of the caret
+ * line. */
+static void expect_caret_column(struct fixture *f)
+{
+    struct editor_position full = {0};
+    editor_text_position(editor_document_text(ui_editor_view_document(&f->view)),
+                         ui_editor_view_caret_offset(&f->view),
+                         EDITOR_COLUMN_UTF32, &full);
+    struct editor_position caret = ui_editor_view_caret(&f->view);
+    assert(caret.line == full.line);
+    assert(caret.character == full.character);
+}
+
+static uint32_t next_random(uint32_t *seed)
+{
+    *seed = *seed * 1664525u + 1013904223u;
+    return *seed >> 8;
+}
+
+/* The caret line and column always equal a full count of the caret line,
+ * after every step of a random run of moves, edits, undo, and redo. The text
+ * has ASCII, UTF-8, CJK, CRLF lines, and a line of 1 MiB. */
+static void test_caret_column_matches_full_count(void)
+{
+    enum { LONG = 1 << 20, STEPS = 1500 };
+    static const char head[] =
+        "plain ascii line\n"
+        "caf\xC3\xA9 na\xC3\xAFve e\xCC\x81t\xC3\xA9\r\n"
+        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xE4\xB8\xAD\xE6\x96\x87\r\n"
+        "emoji \xF0\x9F\x98\x80 and \xE2\x86\x92 arrow\n";
+    static const char tail[] = "\nlast line \xC3\xBC\n";
+    size_t length = sizeof(head) - 1 + LONG + sizeof(tail) - 1;
+    char *bytes = malloc(length);
+    assert(bytes);
+    memcpy(bytes, head, sizeof(head) - 1);
+    char *line = bytes + sizeof(head) - 1;
+    /* The long line mixes ASCII words with two-byte and three-byte
+     * characters. */
+    for (size_t i = 0; i < LONG;) {
+        size_t left = LONG - i;
+        if (i % 61 == 0 && left >= 3) {
+            memcpy(line + i, "\xE4\xB8\xAD", 3);
+            i += 3;
+        } else if (i % 17 == 0 && left >= 2) {
+            memcpy(line + i, "\xC3\xA9", 2);
+            i += 2;
+        } else {
+            line[i] = i % 8 == 7 ? ' ' : (char)('a' + i % 7);
+            i++;
+        }
+    }
+    memcpy(line + LONG, tail, sizeof(tail) - 1);
+
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, bytes, length));
+    free(bytes);
+    expect_caret_column(&f);
+
+    static const char *const inserts[] = {
+        "x", "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x98\x80", "ab cd",
+        "\r\n", "\n", "e\xCC\x81",
+    };
+    static const enum ui_key moves[] = {
+        UI_KEY_LEFT, UI_KEY_RIGHT, UI_KEY_UP, UI_KEY_DOWN, UI_KEY_HOME,
+        UI_KEY_END, UI_KEY_PAGE_UP, UI_KEY_PAGE_DOWN,
+    };
+    uint32_t seed = 12345;
+    for (int step = 0; step < STEPS; step++) {
+        uint32_t pick = next_random(&seed) % 100;
+        if (pick < 35) {
+            unsigned mods = next_random(&seed) % 3 == 0 ? UI_MOD_CTRL : 0;
+            key(&f, moves[next_random(&seed) % 8], mods);
+        } else if (pick < 55) {
+            text(&f, inserts[next_random(&seed) % 8]);
+        } else if (pick < 65) {
+            key(&f, UI_KEY_BACKSPACE, 0);
+        } else if (pick < 72) {
+            key(&f, UI_KEY_DELETE, 0);
+        } else if (pick < 78) {
+            command(&f, UI_EDIT_UNDO);
+        } else if (pick < 82) {
+            command(&f, UI_EDIT_REDO);
+        } else if (pick < 88) {
+            /* A jump into the long line, near its end or anywhere. */
+            uint32_t column = next_random(&seed) % 2
+                ? (uint32_t)(LONG / 2 - next_random(&seed) % 64)
+                : next_random(&seed) % (LONG / 2);
+            ui_editor_view_set_caret(&f.view,
+                (struct editor_position){ .line = 4, .character = column });
+        } else if (pick < 94) {
+            key(&f, UI_KEY_END, UI_MOD_CTRL);
+            key(&f, UI_KEY_UP, 0);
+            key(&f, UI_KEY_UP, 0);
+            key(&f, UI_KEY_END, 0);
+        } else {
+            /* A selection that typing replaces. */
+            key(&f, UI_KEY_LEFT, UI_MOD_SHIFT);
+            key(&f, UI_KEY_LEFT, UI_MOD_SHIFT | UI_MOD_CTRL);
+            text(&f, inserts[next_random(&seed) % 8]);
+        }
+        expect_caret_column(&f);
+    }
+    destroy(&f);
+    puts("ok caret column matches full count");
+}
+
+/* Sets `bytes`, reads the caret at `character` of line 0, and applies one
+ * edit. The caret position after the edit must equal a full count. */
+static void check_edge_edit(const char *bytes, uint32_t character,
+                            uint64_t offset, uint64_t remove,
+                            const char *insert)
+{
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, bytes, strlen(bytes)));
+    assert(ui_editor_view_set_caret(&f.view,
+        (struct editor_position){ .line = 0, .character = character }));
+    expect_caret_column(&f);
+    assert(ui_editor_view_replace(&f.view, offset, remove, insert,
+                                  insert ? strlen(insert) : 0));
+    expect_caret_column(&f);
+    destroy(&f);
+}
+
+/* Edits that join or split a UTF-8 sequence, or that put the caret between CR
+ * and LF, change the column in a way that a shift cannot follow. The caret
+ * position still equals a full count. */
+static void test_caret_column_edge_edits(void)
+{
+    /* An insert at the caret that completes a sequence before it. */
+    check_edge_edit("a\xE4Z", 2, 2, 0, "\xB8\xAD");
+    /* A delete at the caret that brings LF after CR. */
+    check_edge_edit("ab\rZ\ncd", 3, 3, 1, NULL);
+    /* An edit before the caret that ends with CR before LF. */
+    check_edge_edit("abZ\ncd", 3, 2, 1, "\r");
+    /* A delete at the caret that brings a continuation byte to it. */
+    check_edge_edit("ab\xE4\xB8\xAD" "c", 2, 2, 1, NULL);
+    puts("ok caret column edge edits");
+}
+
 /* Tab inserts a tab, and a held Tab inserts more. A Tab chord with Ctrl, Alt,
  * or Super is not an edit, so the view leaves it to the surface. */
 static void test_tab_inserts_tab(void)
@@ -1169,6 +1311,8 @@ int main(void)
     test_ctrl_home_end();
     test_ctrl_word_moves();
     test_long_line_moves();
+    test_caret_column_matches_full_count();
+    test_caret_column_edge_edits();
     test_tab_inserts_tab();
     test_insert_line_rebuilds_following_rows();
     test_delete_line_drops_rows();

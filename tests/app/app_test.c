@@ -9,10 +9,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "app/app.h"
 #include "editor/document.h"
+
+/* The limit for one caret key on a long line. A sanitizer makes every call
+ * slower, so its build gets more time. */
+#if defined(__SANITIZE_ADDRESS__)
+#define KEY_COST_MS 10.0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define KEY_COST_MS 10.0
+#endif
+#endif
+#ifndef KEY_COST_MS
+#define KEY_COST_MS 1.0
+#endif
 
 /* The tests of the app shell. They drive the command line, the close policy,
  * and the save flag without a window. A missing surface or loop is allowed,
@@ -746,6 +760,48 @@ static void test_save_as_cancel_and_replace(void)
     puts("ok save as cancel and replace");
 }
 
+/* A caret key on a long line reads the text near the caret, and the status
+ * bar column follows it without a count of the line. One key through the app
+ * costs less than a millisecond on a line of 8 MiB. */
+static void test_long_line_key_cost(void)
+{
+    enum { LENGTH = 8 << 20, KEYS = 20 };
+    char *line = malloc(LENGTH);
+    assert(line);
+    for (size_t i = 0; i < LENGTH; i++)
+        line[i] = i % 8 == 7 ? ' ' : (char)('a' + i % 7);
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, NULL));
+    assert(ui_editor_view_replace(&a.view, 0, 0, line, LENGTH));
+    free(line);
+    /* The first key after the text change counts the line once. */
+    send_key(&a, YASL_KEY_END, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_LEFT, 0, YASL_KEY_PRESS);
+
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int i = 0; i < KEYS; i++) {
+        send_key(&a, YASL_KEY_LEFT, i % 2 ? YASL_MOD_CTRL : 0,
+                 YASL_KEY_PRESS);
+        send_key(&a, YASL_KEY_RIGHT, i % 2 ? 0 : YASL_MOD_CTRL,
+                 YASL_KEY_PRESS);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    double ms = ((double)(end.tv_sec - start.tv_sec) * 1e3 +
+                 (double)(end.tv_nsec - start.tv_nsec) / 1e6) / (2 * KEYS);
+    printf("long line key: %.3f ms\n", ms);
+    struct editor_position caret = ui_editor_view_caret(&a.view);
+    char status[UI_STATUS_BAR_TEXT_MAX];
+    ui_status_bar_text(&a.status, status, sizeof(status));
+    char expected[64];
+    snprintf(expected, sizeof(expected), "Ln 1, Col %u ", caret.character + 1);
+    assert(strstr(status, expected));
+    assert(ms < KEY_COST_MS);
+    destroy_shell(&a);
+    puts("ok long line key cost");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -777,6 +833,7 @@ int main(void)
     test_bad_bom_save_keeps_bytes();
     test_save_as_right_pane();
     test_save_as_cancel_and_replace();
+    test_long_line_key_cost();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");
