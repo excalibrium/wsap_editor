@@ -64,8 +64,8 @@ Keys:
 - Text keys insert text. `Tab` inserts a tab.
 - `Ctrl+Tab` and `Ctrl+Shift+Tab` move the focus to the other pane.
 - The arrow keys move the caret. `Shift` with an arrow selects.
-- `Ctrl+Left` and `Ctrl+Right` move one word. A word is a run of letters,
-  digits, and underscores.
+- `Ctrl+Left` and `Ctrl+Right` go to the start of the previous or the next
+  word in the line. At a line edge they go to the next line.
 - `Page Up` and `Page Down` move one page.
 - `Home` and `End` go to the start and the end of the line.
 - `Ctrl+Home` and `Ctrl+End` go to the start and the end of the text.

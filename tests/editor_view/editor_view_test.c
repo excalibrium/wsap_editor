@@ -16,6 +16,7 @@
 #include "ui/event.h"
 #include "ui/widget_ops.h"
 #include "ui/surface.h"
+#include "ui/text_break.h"
 #include "ui/ui.h"
 #include "ui/widget_ops.h"
 
@@ -570,65 +571,104 @@ static void test_ctrl_home_end(void)
     puts("ok ctrl home end");
 }
 
-/* Presses `key` with `mods` and checks the caret offset after each press. */
-static void expect_moves(struct fixture *f, enum ui_key key, unsigned mods,
-                         const uint64_t *offsets, size_t count)
+struct cluster_check {
+    size_t offset;
+    bool edge;
+};
+
+static bool cluster_edge_cb(size_t start, size_t end, void *userdata)
 {
+    struct cluster_check *check = userdata;
+    if (check->offset == start || check->offset == end)
+        check->edge = true;
+    return !check->edge && end < check->offset;
+}
+
+/* Returns true when `offset` is on a character edge of `text`. */
+static bool on_cluster_edge(const char *text, size_t length, size_t offset)
+{
+    struct cluster_check check = { .offset = offset, .edge = offset == 0 };
+    ui_text_each_grapheme(text, length, cluster_edge_cb, &check);
+    return check.edge;
+}
+
+/* Presses Ctrl and `key` for each stop of `offsets`. It checks each caret
+ * offset, and that each stop is on a character edge of the text. */
+static void expect_word_stops(struct fixture *f, const char *text,
+                              enum ui_key key, const uint64_t *offsets,
+                              size_t count)
+{
+    size_t length = strlen(text);
     for (size_t i = 0; i < count; i++) {
-        key_action(f, key, mods, UI_KEY_PRESS);
-        assert(ui_editor_view_caret_offset(&f->view) == offsets[i]);
+        key_action(f, key, UI_MOD_CTRL, UI_KEY_PRESS);
+        uint64_t caret = ui_editor_view_caret_offset(&f->view);
+        assert(caret == offsets[i]);
+        assert(on_cluster_edge(text, length, (size_t)caret));
     }
 }
 
-/* Ctrl+Left and Ctrl+Right move by word. A word is a run of letters, digits,
- * and underscores. A move skips spaces, and a punctuation run is one stop. */
-static void test_ctrl_word_moves(void)
+/* Sets `text`, puts the caret at the start, and checks the word stops to the
+ * right and back to the left. */
+static void check_word_stops(const char *text, const uint64_t *right,
+                             size_t right_count, const uint64_t *left,
+                             size_t left_count)
 {
     struct fixture f;
     init(&f, (struct vector2i){ .x = 400, .y = 320 });
-    assert(ui_editor_view_set_text(&f.view, "foo_bar  baz.qux(1);", 20));
+    assert(ui_editor_view_set_text(&f.view, text, strlen(text)));
     assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
-    const uint64_t right[] = { 7, 12, 13, 16, 17, 18, 20, 20 };
-    expect_moves(&f, UI_KEY_RIGHT, UI_MOD_CTRL, right, 8);
-    const uint64_t left[] = { 18, 17, 16, 13, 12, 9, 0, 0 };
-    expect_moves(&f, UI_KEY_LEFT, UI_MOD_CTRL, left, 8);
+    expect_word_stops(&f, text, UI_KEY_RIGHT, right, right_count);
+    expect_word_stops(&f, text, UI_KEY_LEFT, left, left_count);
+    destroy(&f);
+}
+
+/* Ctrl+Left and Ctrl+Right move by word, with the word breaks of the UI text
+ * layer. Right goes to the start of the next word, and left goes to the start
+ * of the previous word. A stop is never inside a character, so a keycap, an
+ * emoji with a variation selector, and a combining mark stay whole. */
+static void test_ctrl_word_moves(void)
+{
+    const uint64_t ascii_right[] = { 9, 17, 20, 20 };
+    const uint64_t ascii_left[] = { 17, 9, 0, 0 };
+    check_word_stops("foo_bar  baz.qux(1);", ascii_right, 4, ascii_left, 4);
+
+    /* c cedilla, e acute, an underscore, 1, a space, three CJK ideographs,
+     * !, and x. A word counts characters, not bytes. */
+    const uint64_t utf8_right[] = { 7, 10, 13, 17, 18 };
+    const uint64_t utf8_left[] = { 17, 13, 10, 7, 0 };
+    check_word_stops("\xC3\xA7\xC3\xA9_1 "
+                     "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E!x",
+                     utf8_right, 5, utf8_left, 5);
+
+    /* a, the keycap #, U+FE0F, U+20E3, a double exclamation mark with U+FE0F,
+     * b, the copyright sign with U+FE0F, and c. */
+    const uint64_t emoji_right[] = { 17, 25, 26 };
+    const uint64_t emoji_left[] = { 25, 17, 0 };
+    check_word_stops("a #\xEF\xB8\x8F\xE2\x83\xA3 \xE2\x80\xBC\xEF\xB8\x8F b "
+                     "\xC2\xA9\xEF\xB8\x8F c",
+                     emoji_right, 3, emoji_left, 3);
+
+    /* "cafe" with a combining acute accent (Mn), and ! with a combining
+     * enclosing circle (Me). */
+    const uint64_t mark_right[] = { 7, 13, 14 };
+    const uint64_t mark_left[] = { 13, 7, 0 };
+    check_word_stops("cafe\xCC\x81 x!\xE2\x83\x9D y",
+                     mark_right, 3, mark_left, 3);
+
+    /* A line break is one stop. The caret never lands between CR and LF. */
+    const uint64_t crlf_right[] = { 4, 6, 8 };
+    const uint64_t crlf_left[] = { 6, 4, 0 };
+    check_word_stops("ab  \r\ncd", crlf_right, 3, crlf_left, 3);
 
     /* Shift extends the selection by a word. */
+    struct fixture f;
+    init(&f, (struct vector2i){ .x = 400, .y = 320 });
+    assert(ui_editor_view_set_text(&f.view, "foo bar", 7));
+    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
     key(&f, UI_KEY_RIGHT, UI_MOD_CTRL | UI_MOD_SHIFT);
     uint64_t start = 0, end = 0;
     assert(ui_editor_view_selection(&f.view, &start, &end));
-    assert(start == 0 && end == 7);
-    destroy(&f);
-
-    /* A word counts code points, not bytes. The text is c cedilla, e acute,
-     * an underscore, 1, a space, three CJK ideographs, !, and x. */
-    init(&f, (struct vector2i){ .x = 400, .y = 320 });
-    const char utf8[] = "\xC3\xA7\xC3\xA9_1 "
-                        "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E!x";
-    assert(ui_editor_view_set_text(&f.view, utf8, sizeof(utf8) - 1));
-    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
-    const uint64_t utf8_right[] = { 6, 16, 17, 18 };
-    expect_moves(&f, UI_KEY_RIGHT, UI_MOD_CTRL, utf8_right, 4);
-    const uint64_t utf8_left[] = { 17, 16, 7, 0 };
-    expect_moves(&f, UI_KEY_LEFT, UI_MOD_CTRL, utf8_left, 4);
-    /* From inside a word, the move goes to the edge of that word. */
-    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 6}));
-    assert(ui_editor_view_caret_offset(&f.view) == 10);
-    key(&f, UI_KEY_LEFT, UI_MOD_CTRL);
-    assert(ui_editor_view_caret_offset(&f.view) == 7);
-    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 6}));
-    key(&f, UI_KEY_RIGHT, UI_MOD_CTRL);
-    assert(ui_editor_view_caret_offset(&f.view) == 16);
-    destroy(&f);
-
-    /* A line break is one stop. The caret never lands between CR and LF. */
-    init(&f, (struct vector2i){ .x = 400, .y = 320 });
-    assert(ui_editor_view_set_text(&f.view, "ab  \r\ncd", 8));
-    assert(ui_editor_view_set_caret(&f.view, (struct editor_position){0, 0}));
-    const uint64_t crlf_right[] = { 2, 4, 6, 8 };
-    expect_moves(&f, UI_KEY_RIGHT, UI_MOD_CTRL, crlf_right, 4);
-    const uint64_t crlf_left[] = { 6, 4, 0 };
-    expect_moves(&f, UI_KEY_LEFT, UI_MOD_CTRL, crlf_left, 3);
+    assert(start == 0 && end == 4);
     destroy(&f);
     puts("ok ctrl word moves");
 }

@@ -9,7 +9,6 @@
 #include "ui/surface.h"
 #include "ui/text_break.h"
 #include "ui/widget_ops.h"
-#include "util/unicode/utf8.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -838,80 +837,12 @@ static void move_end(struct ui_editor_view *view, bool document, bool extend)
     move_caret(view, info.start + info.length, extend);
 }
 
-/* The class of a code point for a word move. */
-enum word_class {
-    WORD_SPACE,
-    WORD_PUNCT,
-    WORD_CHAR,
-};
-
-/* Returns the word class of `cp`. A word is a run of letters, digits, and
- * underscores. A code point past ASCII is a letter, unless it is a space or
- * a common punctuation mark. */
-static enum word_class word_class_of(uint32_t cp)
-{
-    if (cp < 0x80) {
-        if (cp == ' ' || (cp >= '\t' && cp <= '\r'))
-            return WORD_SPACE;
-        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
-            (cp >= '0' && cp <= '9') || cp == '_')
-            return WORD_CHAR;
-        return WORD_PUNCT;
-    }
-    if (cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
-        cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
-        cp == 0x3000 || cp == 0xFEFF)
-        return WORD_SPACE;
-    if ((cp >= 0x00A1 && cp <= 0x00BF && cp != 0x00AA && cp != 0x00B5 &&
-         cp != 0x00BA) ||
-        cp == 0x00D7 || cp == 0x00F7 || (cp >= 0x2010 && cp <= 0x2027) ||
-        (cp >= 0x2030 && cp <= 0x205E) || (cp >= 0x3001 && cp <= 0x3003) ||
-        (cp >= 0x3008 && cp <= 0x3011) || (cp >= 0xFF01 && cp <= 0xFF0F) ||
-        (cp >= 0xFF1A && cp <= 0xFF20))
-        return WORD_PUNCT;
-    return WORD_CHAR;
-}
-
-/* Returns the class of the code point at `pos` and sets `*next` to its end.
- * A byte that is not valid UTF-8 is one punctuation mark. */
-static enum word_class class_at(const char *bytes, size_t length, size_t pos,
-                                size_t *next)
-{
-    uint32_t cp = 0;
-    int size = unicode_utf8_decode_one(bytes + pos, length - pos, &cp);
-    if (size <= 0) {
-        *next = pos + 1;
-        return WORD_PUNCT;
-    }
-    *next = pos + (size_t)size;
-    return word_class_of(cp);
-}
-
-/* Returns the class of the code point that ends at `pos` and sets `*prev` to
- * its start. */
-static enum word_class class_before(const char *bytes, size_t length,
-                                    size_t pos, size_t *prev)
-{
-    size_t start = pos - 1;
-    while (start > 0 && pos - start < 4 &&
-           ((unsigned char)bytes[start] & 0xC0) == 0x80)
-        start--;
-    size_t end = 0;
-    enum word_class kind = class_at(bytes, length, start, &end);
-    if (end != pos) {
-        /* The bytes before `pos` are not one valid sequence. Step one byte. */
-        *prev = pos - 1;
-        return WORD_PUNCT;
-    }
-    *prev = start;
-    return kind;
-}
-
-/* Moves the caret by one word, as Ctrl+Left and Ctrl+Right do. The move skips
- * spaces, then one run of word characters or of punctuation. Left stops at
- * the start of the run, and right stops at its end. At a line edge the caret
- * goes to the next line, as one character move does. */
-static void move_word(struct ui_editor_view *view, bool left, bool extend)
+/* Moves the caret by one word, as Ctrl+Left and Ctrl+Right do. `ui_text_move`
+ * finds the stop, so a stop is always on a character boundary. The move stays
+ * in the caret line. At a line edge the caret goes to the next line, as one
+ * character move does, so it never lands between CR and LF. */
+static void move_word(struct ui_editor_view *view, enum ui_edit_unit unit,
+                      bool left, bool extend)
 {
     struct ui_editor_state *state = view->state;
     uint32_t line = line_of(state, state->caret_offset);
@@ -922,52 +853,12 @@ static void move_word(struct ui_editor_view *view, bool left, bool extend)
                      ? (size_t)(state->caret_offset - info.start) : 0;
     if (pos > length)
         pos = length;
-    if (left) {
-        if (pos == 0) {
-            move_horizontal(view, true, extend);
-            return;
-        }
-        size_t prev = pos;
-        enum word_class kind = class_before(bytes, length, pos, &prev);
-        while (kind == WORD_SPACE && prev > 0) {
-            pos = prev;
-            kind = class_before(bytes, length, pos, &prev);
-        }
-        if (kind != WORD_SPACE) {
-            enum word_class run = kind;
-            while (kind == run) {
-                pos = prev;
-                if (pos == 0)
-                    break;
-                kind = class_before(bytes, length, pos, &prev);
-            }
-        } else {
-            pos = 0;
-        }
-    } else {
-        if (pos >= length) {
-            move_horizontal(view, false, extend);
-            return;
-        }
-        size_t next = pos;
-        enum word_class kind = class_at(bytes, length, pos, &next);
-        while (kind == WORD_SPACE && next < length) {
-            pos = next;
-            kind = class_at(bytes, length, pos, &next);
-        }
-        if (kind != WORD_SPACE) {
-            enum word_class run = kind;
-            while (kind == run) {
-                pos = next;
-                if (pos >= length)
-                    break;
-                kind = class_at(bytes, length, pos, &next);
-            }
-        } else {
-            pos = length;
-        }
+    if (left ? pos == 0 : pos >= length) {
+        move_horizontal(view, left, extend);
+        return;
     }
-    move_caret(view, info.start + pos, extend);
+    pos = ui_text_move(bytes, length, pos, unit, left);
+    move_caret(view, info.start + (pos > length ? length : pos), extend);
 }
 
 static void move_page(struct ui_editor_view *view, bool up, bool extend)
@@ -1904,7 +1795,7 @@ static bool editor_key(struct ui_editor_view *view, const struct ui_key_event *k
     case UI_KEY_RIGHT: {
         bool left = key->key == UI_KEY_LEFT;
         if (key->edit_unit == UI_EDIT_WORD || key->edit_unit == UI_EDIT_WORD_END)
-            move_word(view, left, shift);
+            move_word(view, key->edit_unit, left, shift);
         else if (key->edit_unit == UI_EDIT_LINE && left)
             move_home(view, false, shift);
         else if (key->edit_unit == UI_EDIT_LINE)
