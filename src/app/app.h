@@ -62,6 +62,9 @@ struct app {
     /* The document whose last save failed because its file encoding cannot
      * hold a character. The next save request for it writes UTF-8. */
     struct editor_document *save_fallback;
+    /* The armed fallback is for a file that changed on disk. The next save
+     * request overwrites it. */
+    bool save_overwrite;
     /* The window title. The app keeps it so that a test without a window
      * can read it. */
     char title[512];

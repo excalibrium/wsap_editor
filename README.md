@@ -75,16 +75,20 @@ Keys:
   commands.
 - `Ctrl+Shift+S` asks for a path and saves the focused pane to it. The
   status bar becomes a path entry. `Enter` saves and `Escape` cancels. A
-  path that names another file that exists needs a second `Enter`. `Ctrl+S`
-  on a pane with no path, such as the right pane at start, asks too.
-- `Ctrl+S` saves the focused pane. If the file encoding cannot hold a
-  character, the save fails, the file stays, and the title tells why. The
-  next save request writes UTF-8 and makes UTF-8 the encoding of the
-  document. `Escape` or an edit of the text cancels this. A file that did not
-  load without loss, such as UTF-16 with a surrogate that has no pair, also
-  needs a second save request. That save writes U+FFFD for the lost bytes.
+  path that names another file that exists needs a second `Enter`. The
+  prompt refuses the file of the other pane. `Ctrl+S` on a pane with no
+  path, such as the right pane at start, asks too.
+- `Ctrl+S` saves the focused pane. Some saves need a second save request.
+  The first request keeps the file, and the title tells why. `Escape` or an
+  edit of the text cancels the second step.
+  - If the file changed on disk after the load or the last save, the next
+    request overwrites the file.
+  - If the file encoding cannot hold a character, the next request writes
+    UTF-8 and makes UTF-8 the encoding of the document.
+  - If the file did not load without loss, such as UTF-16 with a surrogate
+    that has no pair, the next request writes U+FFFD for the lost bytes.
 - `Ctrl+Q` quits. A quit saves each modified document that has a path, with
-  the same UTF-8 rule.
+  the same rules. A quit is a save request.
 
 The mouse wheel scrolls the view. A drag selects text. A click on the gutter
 toggles a breakpoint or a fold.

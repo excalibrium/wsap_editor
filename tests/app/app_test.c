@@ -809,6 +809,97 @@ static void test_save_as_cancel_and_replace(void)
     puts("ok save as cancel and replace");
 }
 
+/* Save As refuses the file of the other pane, also through another spelling
+ * of the path, and also when the file does not exist yet. The prompt stays
+ * open, and no file changes. */
+static void test_save_as_refuses_other_pane_file(void)
+{
+    char directory[] = "/tmp/editor-app-same-XXXXXX";
+    assert(mkdtemp(directory));
+    char left[PATH_MAX];
+    char other[PATH_MAX];
+    snprintf(left, sizeof(left), "%s/left.txt", directory);
+    snprintf(other, sizeof(other), "%s/../%s/./left.txt", directory,
+             strrchr(directory, '/') + 1);
+    write_file(left, "left\n", 5);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, left));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    ui_surface_focus(&a.ui, ui_editor_view_widget(&a.alt_view));
+    type_text(&a, "R");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    type_text(&a, other);
+    send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+    assert(strstr(a.title, "other pane"));
+    assert(a.prompt_view == &a.alt_view);
+    send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+    assert(a.prompt_view == &a.alt_view);
+    expect_file(left, "left\n");
+    assert(!editor_document_path(ui_editor_view_document(&a.alt_view)));
+    send_key(&a, YASL_KEY_ESCAPE, 0, YASL_KEY_PRESS);
+    destroy_shell(&a);
+    unlink(left);
+
+    /* The left pane names a file that does not exist yet. */
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, left));
+    assert(ui_editor_view_open(&a.alt_view, NULL));
+    ui_surface_focus(&a.ui, ui_editor_view_widget(&a.alt_view));
+    type_text(&a, "R");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    type_text(&a, other);
+    send_key(&a, YASL_KEY_ENTER, 0, YASL_KEY_PRESS);
+    assert(strstr(a.title, "other pane"));
+    assert(a.prompt_view == &a.alt_view);
+    assert(access(left, F_OK) != 0);
+    send_key(&a, YASL_KEY_ESCAPE, 0, YASL_KEY_PRESS);
+    destroy_shell(&a);
+    assert(rmdir(directory) == 0);
+    puts("ok save as refuses other pane file");
+}
+
+/* A file that changed on disk after the load is not overwritten at once. The
+ * first save request keeps the new file and states why. The second request,
+ * also a quit, overwrites it. Escape disarms the overwrite. */
+static void test_save_refuses_disk_change(void)
+{
+    char path[] = "/tmp/editor-app-disk-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    write_file(path, "base\n", 5);
+
+    struct app a;
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    type_text(&a, "L");
+    write_file(path, "changed elsewhere\n", 18);
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file(path, "changed elsewhere\n");
+    assert(strstr(a.title, "changed on disk - save again to overwrite"));
+    /* A quit is the second save request. */
+    assert(app_request_quit(&a, false));
+    expect_file(path, "Lbase\n");
+    destroy_shell(&a);
+
+    /* Escape disarms. */
+    write_file(path, "base\n", 5);
+    init_shell(&a);
+    assert(ui_editor_view_open(&a.view, path));
+    write_file(path, "changed elsewhere\n", 18);
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_ESCAPE, 0, YASL_KEY_PRESS);
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file(path, "changed elsewhere\n");
+    send_key(&a, YASL_KEY_S, YASL_MOD_CTRL, YASL_KEY_PRESS);
+    expect_file(path, "base\n");
+    destroy_shell(&a);
+    unlink(path);
+    puts("ok save refuses disk change");
+}
+
 /* A caret key on a long line reads the text near the caret, and the status
  * bar column follows it without a count of the line. One key through the app
  * costs less than a millisecond on a line of 8 MiB. */
@@ -883,6 +974,8 @@ int main(void)
     test_bad_bom_save_keeps_bytes();
     test_save_as_right_pane();
     test_save_as_cancel_and_replace();
+    test_save_as_refuses_other_pane_file();
+    test_save_refuses_disk_change();
     test_long_line_key_cost();
     test_dpi_conversion();
     ui_widget_shutdown();

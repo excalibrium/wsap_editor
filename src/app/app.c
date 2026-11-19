@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include "app/app.h"
 
@@ -13,6 +13,7 @@
 #include "ui/widget_ops.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -334,17 +335,33 @@ static bool save_once(struct editor_document *document, const char *path)
 }
 
 /* Saves `document` and shows the result in the title. A NULL `path` keeps the
- * document path. A save that fails with EILSEQ arms a fallback, and the next
- * request for the same document applies it. For a lossy load, the fallback
- * accepts the loss. For a character that the file encoding cannot hold, the
- * request first tries the file encoding again. If that fails in the same way,
- * it saves the text as UTF-8 without a byte order mark and makes UTF-8 the
- * encoding of the document. */
+ * document path. Some failures arm a fallback, and the next request for the
+ * same document applies it:
+ * - A file that changed on disk since the load or the last save: the next
+ *   request overwrites it.
+ * - A lossy load: the next request accepts the loss.
+ * - A character that the file encoding cannot hold: the next request first
+ *   tries the file encoding again. If that fails in the same way, it saves
+ *   the text as UTF-8 without a byte order mark and makes UTF-8 the encoding
+ *   of the document. */
 static bool app_save_document(struct app *a, struct editor_document *document,
                               const char *path)
 {
-    bool armed = a->save_fallback == document;
+    bool overwrite = a->save_fallback == document && a->save_overwrite;
+    bool armed = a->save_fallback == document && !a->save_overwrite;
     a->save_fallback = NULL;
+    a->save_overwrite = false;
+    const char *current = editor_document_path(document);
+    bool own_file = !path || (current && strcmp(current, path) == 0);
+    if (own_file && !overwrite && editor_document_disk_changed(document)) {
+        a->save_fallback = document;
+        a->save_overwrite = true;
+        app_show_titlef(a, "wsap_editor - %s changed on disk - "
+                        "save again to overwrite", document_name(document));
+        fprintf(stderr, "%s\n", a->title);
+        errno = EEXIST;
+        return false;
+    }
     bool accepted = false;
     if (armed && editor_document_lossy(document)) {
         editor_document_accept_loss(document);
@@ -552,9 +569,55 @@ static void app_prompt_close(struct app *a, bool keep_title)
         app_set_title(a);
 }
 
+/* Writes the absolute path of `path` to `out`, with no symbolic link in it.
+ * A missing file resolves through its directory, so the path of a new file
+ * resolves too. Returns false when the directory does not exist. */
+static bool resolve_path(const char *path, char *out, size_t size)
+{
+    char *real = realpath(path, NULL);
+    if (real) {
+        snprintf(out, size, "%s", real);
+        free(real);
+        return true;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    if (!*name)
+        return false;
+    char directory[PATH_MAX];
+    if (!slash)
+        snprintf(directory, sizeof(directory), ".");
+    else if (slash == path)
+        snprintf(directory, sizeof(directory), "/");
+    else
+        snprintf(directory, sizeof(directory), "%.*s", (int)(slash - path),
+                 path);
+    real = realpath(directory, NULL);
+    if (!real)
+        return false;
+    snprintf(out, size, "%s/%s", strcmp(real, "/") ? real : "", name);
+    free(real);
+    return true;
+}
+
+/* True when `path` names the file of the document in the other pane. */
+static bool other_pane_has(struct app *a, const char *path)
+{
+    struct ui_editor_view *other =
+        a->prompt_view == &a->view ? &a->alt_view : &a->view;
+    const char *open = editor_document_path(ui_editor_view_document(other));
+    char mine[PATH_MAX];
+    char theirs[PATH_MAX];
+    if (!open || !resolve_path(path, mine, sizeof(mine)) ||
+        !resolve_path(open, theirs, sizeof(theirs)))
+        return false;
+    return strcmp(mine, theirs) == 0;
+}
+
 /* Saves the pane of the prompt to the path in the entry. A path that names
- * another file that exists needs a second Enter. A failed save keeps the
- * prompt open, and the title states why. */
+ * another file that exists needs a second Enter. The prompt refuses the file
+ * of the other pane, because two panes on one file overwrite each other. A
+ * failed save keeps the prompt open, and the title states why. */
 static void app_prompt_accept(struct app *a)
 {
     struct editor_document *document =
@@ -566,6 +629,11 @@ static void app_prompt_accept(struct app *a)
     }
     if (!path || !*path) {
         app_show_title(a, "wsap_editor - Save as: type a path");
+        return;
+    }
+    if (other_pane_has(a, path)) {
+        app_show_titlef(a, "wsap_editor - the other pane has %s open - "
+                        "choose another path", path);
         return;
     }
     const char *current = editor_document_path(document);
