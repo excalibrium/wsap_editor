@@ -291,6 +291,37 @@ static void test_journal_restore_bom(const char *directory)
     unlink(path);
 }
 
+/* A recovery rewrites no text, so the document is not modified. A byte order
+ * mark changes the file bytes but not the text, so the mark must not show as
+ * an edit. */
+static void test_journal_restore_bom_clean(const char *directory)
+{
+    char path[PATH_MAX];
+    char journal[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/bom-clean.txt", directory);
+    snprintf(journal, sizeof(journal), "%s/bom-clean.journal", directory);
+    write_file(path, "\xEF\xBB\xBF" "abc\n", 7);
+
+    struct editor_document *document = editor_document_create();
+    assert(document);
+    assert(editor_document_open(document, path));
+    assert(editor_document_journal_attach(document, journal));
+    assert(!editor_document_modified(document));
+    /* A crash keeps the journal and leaves the file alone. */
+    editor_document_destroy(document);
+
+    document = editor_document_create();
+    uint64_t caret = 0;
+    uint64_t anchor = 0;
+    assert(editor_document_restore(document, journal, &caret, &anchor) ==
+           EDITOR_JOURNAL_OK);
+    expect_document(document, "abc\n");
+    assert(!editor_document_modified(document));
+    editor_document_destroy(document);
+    unlink(journal);
+    unlink(path);
+}
+
 /* A Latin-1 file becomes UTF-8 text. A record at a document offset must apply
  * to that text, not to the file bytes. */
 static void test_journal_restore_latin1(const char *directory)
@@ -464,6 +495,7 @@ int main(void)
     test_permissions(directory);
     test_journal_restore(directory);
     test_journal_restore_bom(directory);
+    test_journal_restore_bom_clean(directory);
     test_journal_restore_latin1(directory);
     test_journal_restore_encoding(directory);
     test_journal_after_save(directory);

@@ -437,7 +437,11 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     document->base_hash = recovery.base_hash;
     document->base_length = recovery.base_length;
     editor_undo_clear(document->undo);
-    if (editor_file_hash(recovery.text, recovery.length) != recovery.base_hash)
+    /* Compare the recovered text with the base text. The base file hash
+     * covers the file bytes, and a byte order mark or an encoding change
+     * makes those bytes differ from the text. */
+    if (editor_file_hash(recovery.text, recovery.length) !=
+        recovery.base_text_hash)
         editor_undo_mark_modified(document->undo);
     if (caret)
         *caret = recovery.caret;

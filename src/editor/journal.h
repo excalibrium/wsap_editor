@@ -14,7 +14,8 @@ struct editor_session {
     char *path;
     /* The state of the file when the session started. */
     struct editor_file_state base;
-    /* The hash of the base text. */
+    /* The hash of the bytes of the base file. A record replays only when the
+     * file still holds these bytes. */
     uint64_t base_hash;
 };
 
@@ -51,7 +52,12 @@ struct editor_recovery {
     /* The document file, or NULL for an untitled document. */
     char *path;
     struct editor_file_state base;
+    /* The hash of the bytes of the base file. */
     uint64_t base_hash;
+    /* The hash of the base text after decode. A document compares the
+     * recovered text with it, so a byte order mark or an encoding change does
+     * not look like an edit. */
+    uint64_t base_text_hash;
     /* The byte length of the base text after decode. */
     size_t base_length;
     uint64_t caret;

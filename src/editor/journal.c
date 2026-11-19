@@ -463,6 +463,7 @@ enum editor_journal_result editor_journal_replay(const char *path,
     enum editor_journal_result result = EDITOR_JOURNAL_OK;
     char *base = NULL;
     size_t base_length = 0;
+    uint64_t base_text_hash = editor_file_hash("", 0);
     if (session.base.present) {
         base = session.path ? editor_file_read(session.path, &base_length) : NULL;
         if (!base) {
@@ -508,6 +509,7 @@ enum editor_journal_result editor_journal_replay(const char *path,
         }
         recovery->edits++;
     }
+    base_text_hash = editor_file_hash(base ? base : "", base_length);
     recovery->text = editor_text_dup(text, &recovery->length);
     editor_text_destroy(text);
     if (!recovery->text) {
@@ -520,6 +522,7 @@ finish:
         session.path = NULL;
         recovery->base = session.base;
         recovery->base_hash = session.base_hash;
+        recovery->base_text_hash = base_text_hash;
         recovery->base_length = base_length;
         recovery->caret = caret;
         recovery->anchor = anchor;
