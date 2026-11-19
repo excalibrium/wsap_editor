@@ -226,17 +226,25 @@ struct ui_widget *ui_status_bar_widget(struct ui_status_bar *bar)
     return &bar->widget;
 }
 
-/* Replaces a short text field. An empty text shows the fallback. */
-static void set_field(char *field, size_t capacity, const char *value)
+/* Replaces a short text field. An empty text shows the fallback. Returns true
+ * when the field changed, so an unchanged field asks for no paint. */
+static bool set_field(char *field, size_t capacity, const char *value)
 {
     if (!capacity)
-        return;
-    snprintf(field, capacity, "%s", value ? value : "");
+        return false;
+    const char *text = value ? value : "";
+    if (strncmp(field, text, capacity - 1) == 0)
+        return false;
+    snprintf(field, capacity, "%s", text);
+    return true;
 }
 
 void ui_status_bar_set_name(struct ui_status_bar *bar, const char *name)
 {
     if (!ensure_state(bar))
+        return;
+    const char *current = bar->state->name;
+    if ((!current && !name) || (current && name && strcmp(current, name) == 0))
         return;
     char *copy = name ? strdup(name) : NULL;
     if (name && !copy)
@@ -263,8 +271,9 @@ void ui_status_bar_set_encoding(struct ui_status_bar *bar,
 {
     if (!ensure_state(bar))
         return;
-    set_field(bar->state->encoding, sizeof(bar->state->encoding), encoding);
-    status_changed(bar);
+    if (set_field(bar->state->encoding, sizeof(bar->state->encoding),
+                  encoding))
+        status_changed(bar);
 }
 
 void ui_status_bar_set_line_ending(struct ui_status_bar *bar,
@@ -272,8 +281,8 @@ void ui_status_bar_set_line_ending(struct ui_status_bar *bar,
 {
     if (!ensure_state(bar))
         return;
-    set_field(bar->state->ending, sizeof(bar->state->ending), ending);
-    status_changed(bar);
+    if (set_field(bar->state->ending, sizeof(bar->state->ending), ending))
+        status_changed(bar);
 }
 
 void ui_status_bar_set_modified(struct ui_status_bar *bar, bool modified)

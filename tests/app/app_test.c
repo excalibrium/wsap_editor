@@ -308,6 +308,33 @@ static void test_status_bar(void)
 }
 
 /* The logical to physical point conversion scales both axes. */
+/* A sync that changes no field of the status bar asks for no frame. Pointer
+ * motion must not repaint the window. */
+static void test_status_sync_is_idle(void)
+{
+    struct app a;
+    init_shell(&a);
+    ui_surface_take_frame_request(&a.ui);
+    app_sync_status(&a);
+    app_sync_status(&a);
+    assert(!ui_surface_frame_pending(&a.ui));
+    /* A field that changes asks for a frame. */
+    assert(ui_editor_view_set_caret(&a.view,
+                                    (struct editor_position){ .line = 0,
+                                                              .character = 0 }));
+    app_sync_status(&a);
+    struct yasl_event motion = {
+        .type = YASL_EVENT_POINTER,
+        .action = YASL_POINTER_MOVE,
+        .x = 4,
+        .y = 4,
+    };
+    app_event(&a, &motion);
+    assert(ui_surface_frame_pending(&a.ui));
+    destroy_shell(&a);
+    puts("ok status sync is idle");
+}
+
 static void test_dpi_conversion(void)
 {
     struct vector2i point = app_point_pixels(100, 80, 2);
@@ -327,6 +354,7 @@ int main(void)
     test_close_policy_covers_right_pane();
     test_save_uses_the_focused_view();
     test_status_bar();
+    test_status_sync_is_idle();
     test_dpi_conversion();
     ui_widget_shutdown();
     puts("app-test: all tests passed");
