@@ -1,0 +1,208 @@
+#ifndef EDITOR_SYNTAX_H
+#define EDITOR_SYNTAX_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Supported syntax highlighting languages. */
+enum wsap_lang {
+    WSAP_LANG_PLAIN = 0,
+    WSAP_LANG_C,
+    WSAP_LANG_CPP,
+    WSAP_LANG_RUST,
+    WSAP_LANG_PYTHON,
+    WSAP_LANG_JS,
+    WSAP_LANG_TS,
+    WSAP_LANG_JSON,
+    WSAP_LANG_TOML,
+    WSAP_LANG_YAML,
+    WSAP_LANG_SHELL,
+    WSAP_LANG_HTML,
+    WSAP_LANG_CSS,
+    WSAP_LANG_GO,
+    WSAP_LANG_ZIG,
+    WSAP_LANG_SQL,
+    WSAP_LANG_MAKEFILE,
+    WSAP_LANG_DIFF,
+    WSAP_LANG_LUA,
+    WSAP_LANG_MARKDOWN,
+    WSAP_LANG_QUERY,
+    WSAP_LANG_VIMDOC,
+    WSAP_LANG_COUNT,
+};
+
+/* Semantic token category used for syntax coloring. */
+enum wsap_tok_kind {
+    WSAP_TOK_DEFAULT = 0,
+    WSAP_TOK_KEYWORD,
+    WSAP_TOK_TYPE,
+    WSAP_TOK_STRING,
+    WSAP_TOK_COMMENT,
+    WSAP_TOK_NUMBER,
+    WSAP_TOK_FUNCTION,
+    WSAP_TOK_CONSTANT,
+    WSAP_TOK_OPERATOR,
+    WSAP_TOK_PUNCTUATION,
+    WSAP_TOK_PREPROC,
+    WSAP_TOK_ATTRIBUTE,
+    WSAP_TOK_HEADING,
+    WSAP_TOK_EMPHASIS,
+    WSAP_TOK_LINK,
+    WSAP_TOK_VARIABLE,
+    WSAP_TOK_FIELD,
+    WSAP_TOK_PROPERTY,
+    WSAP_TOK_TAG,
+    WSAP_TOK_ERROR,
+};
+
+/* A single highlighted span relative to the start of a line. */
+struct wsap_tok {
+    /* Byte offset from the start of the line. */
+    uint32_t start;
+    /* Byte length of the token. */
+    uint32_t len;
+    /* Token kind from enum wsap_tok_kind. */
+    uint8_t kind;
+};
+
+/* Category of a foldable line range. */
+enum wsap_fold_kind {
+    WSAP_FOLD_BLOCK = 0,
+    WSAP_FOLD_COMMENT,
+    WSAP_FOLD_PREPROC,
+    WSAP_FOLD_REGION,
+};
+
+/* A foldable multi-line region with its nesting depth. */
+struct wsap_syntax_fold {
+    uint32_t start_line;
+    uint32_t end_line;
+    /* Zero-based nesting depth inside enclosing fold ranges. */
+    uint32_t depth;
+    /* Fold category from enum wsap_fold_kind. */
+    uint8_t kind;
+};
+
+/* Structural category of an outline symbol. */
+enum wsap_symbol_kind {
+    WSAP_SYM_FUNCTION = 0,
+    WSAP_SYM_METHOD,
+    WSAP_SYM_STRUCT,
+    WSAP_SYM_ENUM,
+    WSAP_SYM_TYPE,
+    WSAP_SYM_CLASS,
+    WSAP_SYM_INTERFACE,
+    WSAP_SYM_MODULE,
+    WSAP_SYM_CONSTANT,
+    WSAP_SYM_VARIABLE,
+    WSAP_SYM_HEADING,
+    WSAP_SYM_SECTION,
+};
+
+/* An outline symbol extracted from a parsed syntax tree or lexer scan. */
+struct wsap_symbol {
+    char name[128];
+    uint8_t kind;
+    uint32_t start_line;
+    uint32_t end_line;
+    uint32_t start_col;
+    uint32_t depth;
+};
+
+/* Opaque syntax engine holding parser state, line states, folds, and symbols. */
+struct wsap_syntax;
+
+/* Detects a language from file path (filename and extension) and optional
+ * first line (shebang or diff header). Returns WSAP_LANG_PLAIN when no rule
+ * matches. */
+enum wsap_lang wsap_lang_detect(const char *path, const char *first_line);
+
+/* Returns the human-readable display name of lang. */
+const char *wsap_lang_name(enum wsap_lang lang);
+
+/* Returns the line-comment prefix of lang, or NULL when lang has none. */
+const char *wsap_lang_comment_line(enum wsap_lang lang);
+
+/* Writes the block-comment opening and closing delimiters of lang to open and
+ * close when non-NULL. Returns false when lang does not define block comments. */
+bool wsap_lang_comment_block(enum wsap_lang lang, const char **open,
+                             const char **close);
+
+/* Allocates a syntax engine configured for lang. Returns NULL on allocation
+ * failure. */
+struct wsap_syntax *wsap_syntax_create(enum wsap_lang lang);
+
+/* Destroys syn and releases all parser and cached buffer allocations. */
+void wsap_syntax_destroy(struct wsap_syntax *syn);
+
+/* Changes the active language of syn and clears cached parse state. */
+void wsap_syntax_set_lang(struct wsap_syntax *syn, enum wsap_lang lang);
+
+/* Returns the active language of syn. */
+enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn);
+
+/* Parses len UTF-8 bytes from utf8, using tree-sitter when enabled for the
+ * active language and falling back to the built-in lexer otherwise. Rebuilds
+ * cached line entry states, folds, and symbols. Returns false on allocation
+ * failure. */
+bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len);
+
+/* Notifies the active incremental syntax tree of a byte-and-point edit so the
+ * next wsap_syntax_parse call can reuse unchanged subtrees. No-op when
+ * tree-sitter is inactive or no tree exists. */
+void wsap_syntax_edit(struct wsap_syntax *syn, uint32_t start_byte,
+                      uint32_t old_end_byte, uint32_t new_end_byte,
+                      uint32_t start_row, uint32_t start_col,
+                      uint32_t old_end_row, uint32_t old_end_col,
+                      uint32_t new_end_row, uint32_t new_end_col);
+
+/* Emits sorted syntax tokens for one line into out_toks (up to max_toks).
+ * line_start is the byte offset of the line inside the parsed buffer; line_len
+ * and utf8_line describe the line content without its terminator. Returns the
+ * number of tokens written. */
+size_t wsap_syntax_tokens_for_line(const struct wsap_syntax *syn,
+                                   uint32_t line_idx, uint32_t line_start,
+                                   uint32_t line_len, const char *utf8_line,
+                                   struct wsap_tok *out_toks, size_t max_toks);
+
+/* Copies up to max_folds cached fold ranges into out_folds. Returns the total
+ * number of fold ranges available (caller compares against max_folds to detect
+ * truncation). */
+size_t wsap_syntax_folds(const struct wsap_syntax *syn,
+                         struct wsap_syntax_fold *out_folds, size_t max_folds);
+
+/* Copies up to max_syms cached outline symbols into out_syms. Returns the
+ * total number of symbols available. */
+size_t wsap_syntax_symbols(const struct wsap_syntax *syn,
+                           struct wsap_symbol *out_syms, size_t max_syms);
+
+/* Expands the byte range [start, end) to the smallest enclosing syntax node or
+ * structural delimiter range strictly larger than [start, end). Returns false
+ * when no strictly larger range exists. */
+bool wsap_syntax_select_larger(const struct wsap_syntax *syn, uint32_t start,
+                               uint32_t end, uint32_t *out_s, uint32_t *out_e);
+
+/* Shrinks the byte range [start, end) to the first child syntax node or inner
+ * structural range strictly smaller than [start, end). Returns false when no
+ * smaller range exists. */
+bool wsap_syntax_select_smaller(const struct wsap_syntax *syn, uint32_t start,
+                                uint32_t end, uint32_t *out_s, uint32_t *out_e);
+
+/* Moves the byte range [start, end) to the next sibling syntax node or
+ * structural range. Returns false when no next sibling exists. */
+bool wsap_syntax_select_next(const struct wsap_syntax *syn, uint32_t start,
+                             uint32_t end, uint32_t *out_s, uint32_t *out_e);
+
+/* Moves the byte range [start, end) to the previous sibling syntax node or
+ * structural range. Returns false when no previous sibling exists. */
+bool wsap_syntax_select_prev(const struct wsap_syntax *syn, uint32_t start,
+                             uint32_t end, uint32_t *out_s, uint32_t *out_e);
+
+/* Finds the byte range of the innermost symbol definition enclosing offset.
+ * Returns false when offset does not fall inside any symbol. */
+bool wsap_syntax_select_enclosing_symbol(const struct wsap_syntax *syn,
+                                         uint32_t offset, uint32_t *out_s,
+                                         uint32_t *out_e);
+
+#endif

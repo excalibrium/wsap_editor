@@ -1,10 +1,10 @@
 project(
     'wsap_editor',
     'c',
-    version: '0.1.0',
+    version: '0.2.0',
     license: 'MIT',
     license_files: 'LICENSE',
-    meson_version: '>=1.3.0',
+    meson_version: '>=1.6.0',
     default_options: [
         'c_std=c23',
         'buildtype=release',
@@ -15,25 +15,182 @@ project(
 )
 
 cc = meson.get_compiler('c')
+system = host_machine.system()
 
-# The framework SDK comes from pkg-config. This project does not build or
-# copy framework sources.
-framework_deps = [
-    dependency('wsap-ui', static: true),
-    dependency('wsap-paint', static: true),
-    dependency('wsap-font', static: true),
-    dependency('wsap-base', static: true),
-    dependency('wsap-render', static: true),
-    dependency('yasl', static: true),
-    cc.find_library('m', required: false),
-    cc.find_library('dl', required: false),
-    dependency('threads'),
+add_project_arguments(
+    cc.get_supported_arguments(
+        '-Werror=implicit-function-declaration',
+        '-Werror=incompatible-pointer-types',
+        '-Werror=return-type',
+        '-ffunction-sections',
+        '-fdata-sections',
+    ),
+    language: 'c',
+)
+add_project_link_arguments(
+    cc.get_supported_link_arguments('-Wl,--gc-sections'),
+    language: 'c',
+)
+
+asset_defines = [
+    '-DWSAP_EDITOR_DATADIR="' + (get_option('prefix') / get_option('datadir') / 'wsap_editor') + '"',
 ]
+if get_option('dev_paths')
+    asset_defines += [
+        '-DWSAP_EDITOR_DEV_ASSETS_DIR="' + (meson.project_source_root() / 'assets') + '"',
+    ]
+endif
+add_project_arguments(asset_defines, language: 'c')
+
+m_dep = cc.find_library('m', required: false)
+dl_dep = cc.find_library('dl', required: system == 'linux')
+util_dep = cc.find_library('util', required: false)
+thread_dep = dependency('threads')
+yyjson_dep = dependency('yyjson')
+pcre2_dep = dependency('libpcre2-8', required: get_option('pcre2'))
+git2_dep = dependency('libgit2', required: get_option('git'))
+png_dep = dependency('libpng', required: false)
+jpeg_dep = dependency('libjpeg', required: false)
+webp_dep = dependency('libwebp', required: false)
+rsvg_dep = dependency('librsvg-2.0', required: get_option('rsvg'))
+cairo_dep = dependency('cairo', required: get_option('rsvg'))
+
+ts_dep = dependency('tree-sitter', required: get_option('tree_sitter'))
+ts_c_dep = dependency('tree-sitter-c', required: false)
+ts_lua_dep = dependency('tree-sitter-lua', required: false)
+ts_md_dep = dependency('tree-sitter-markdown', required: false)
+ts_query_dep = dependency('tree-sitter-query', required: false)
+ts_vimdoc_dep = dependency('tree-sitter-vimdoc', required: false)
+
+feature_deps = [m_dep, dl_dep, thread_dep, yyjson_dep]
+feature_defines = []
+
+if pcre2_dep.found()
+    feature_defines += ['-DWSAP_HAS_PCRE2=1']
+    feature_deps += [pcre2_dep]
+endif
+if git2_dep.found()
+    feature_defines += ['-DWSAP_HAS_LIBGIT2=1']
+    feature_deps += [git2_dep]
+endif
+if ts_dep.found()
+    feature_defines += ['-DWSAP_HAS_TREE_SITTER=1']
+    feature_deps += [ts_dep]
+    if ts_c_dep.found()
+        feature_defines += ['-DWSAP_HAS_TS_C=1']
+        feature_deps += [ts_c_dep]
+    endif
+    if ts_lua_dep.found()
+        feature_defines += ['-DWSAP_HAS_TS_LUA=1']
+        feature_deps += [ts_lua_dep]
+    endif
+    if ts_md_dep.found()
+        feature_defines += ['-DWSAP_HAS_TS_MARKDOWN=1']
+        feature_deps += [ts_md_dep]
+    endif
+    if ts_query_dep.found()
+        feature_defines += ['-DWSAP_HAS_TS_QUERY=1']
+        feature_deps += [ts_query_dep]
+    endif
+    if ts_vimdoc_dep.found()
+        feature_defines += ['-DWSAP_HAS_TS_VIMDOC=1']
+        feature_deps += [ts_vimdoc_dep]
+    endif
+endif
+if png_dep.found()
+    feature_defines += ['-DWSAP_HAS_LIBPNG=1']
+    feature_deps += [png_dep]
+endif
+if jpeg_dep.found()
+    feature_defines += ['-DWSAP_HAS_LIBJPEG=1']
+    feature_deps += [jpeg_dep]
+endif
+if webp_dep.found()
+    feature_defines += ['-DWSAP_HAS_LIBWEBP=1']
+    feature_deps += [webp_dep]
+endif
+if rsvg_dep.found() and cairo_dep.found()
+    feature_defines += ['-DWSAP_HAS_RSVG=1']
+    feature_deps += [rsvg_dep, cairo_dep]
+endif
+add_project_arguments(feature_defines, language: 'c')
+
+vulkan_opt = get_option('vulkan_render')
+vulkan_str = 'auto'
+if vulkan_opt.enabled()
+    vulkan_str = 'enabled'
+elif vulkan_opt.disabled()
+    vulkan_str = 'disabled'
+endif
+wui_tk_options = [
+    'tests=false',
+    'host_sdl3=disabled',
+    'host_yasl=enabled',
+    'vulkan_render=' + vulkan_str,
+    'json=enabled',
+    'accessibility=disabled',
+    'cell_grid=enabled',
+    'cpu_render=enabled',
+    'yasl:default_library=static',
+    'yasl:install=false',
+    'yasl:tests=false',
+    'yasl:examples=false',
+]
+wui_tk_sub = subproject('wui_tk', default_options: wui_tk_options)
+wui_tk_base_dep = dependency('wui_tk-base')
+wui_tk_scene_dep = dependency('wui_tk-scene')
+wui_tk_font_dep = dependency('wui_tk-font')
+wui_tk_render_dep = dependency('wui_tk-render')
+wui_tk_ui_dep = dependency('wui_tk-ui')
+wui_tk_host_yasl_dep = dependency('wui_tk-host-yasl')
+yasl_dep = dependency('yasl')
+
+vtcore_sub = subproject('wsap_vtcore', default_options: [
+    'default_library=static',
+    'tests=false',
+])
+vtcore_dep = dependency('wsap_vtcore')
+
+has_vulkan = wui_tk_sub.get_variable('has_vulkan')
+if has_vulkan
+    vulkan_dep = dependency('vulkan', version: '>=1.3.0')
+endif
+
+core_deps = [m_dep, dl_dep, thread_dep]
+ui_deps = [
+    wui_tk_base_dep,
+    wui_tk_scene_dep,
+    wui_tk_font_dep,
+    wui_tk_render_dep,
+    wui_tk_ui_dep,
+    wui_tk_host_yasl_dep,
+    yasl_dep,
+    vtcore_dep,
+    util_dep,
+] + feature_deps
+
+if has_vulkan
+    ui_deps += [vulkan_dep]
+endif
 
 subdir('src')
-subdir('tests')
+if get_option('tests')
+    subdir('tests')
+endif
+
+install_subdir('assets/keymaps', install_dir: get_option('datadir') / 'wsap_editor')
 
 summary({
-    'Framework': 'pkg-config',
-    'App': true,
-}, section: 'wsap_editor')
+    'wui_tk': true,
+    'YASL': true,
+    'Vulkan': has_vulkan,
+    'wsap_vtcore': true,
+    'yyjson': yyjson_dep.found(),
+    'PCRE2': pcre2_dep.found(),
+    'libgit2': git2_dep.found(),
+    'tree-sitter': ts_dep.found(),
+    'libpng': png_dep.found(),
+    'libjpeg': jpeg_dep.found(),
+    'libwebp': webp_dep.found(),
+    'librsvg': rsvg_dep.found() and cairo_dep.found(),
+}, section: 'wsap_editor', bool_yn: true)

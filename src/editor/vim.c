@@ -1,0 +1,1754 @@
+#include "editor/vim.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "editor/edit.h"
+#include "editor/text.h"
+
+#define VIM_MAX_COUNT 9999u
+#define VIM_SHIFT_WIDTH 4u
+
+static const struct editor_language VIM_BRACKET_LANG = {
+    .name = "vim",
+    .quotes = "\"'",
+    .indent = "    ",
+};
+
+static bool is_utf8_cont(unsigned char b)
+{
+    return (b & 0xC0u) == 0x80u;
+}
+
+static size_t utf8_encode(uint32_t cp, char out[4])
+{
+    if (cp <= 0x7Fu) {
+        out[0] = (char)cp;
+        return 1u;
+    }
+    if (cp <= 0x7FFu) {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2u;
+    }
+    if (cp <= 0xFFFFu) {
+        out[0] = (char)(0xE0u | (cp >> 12));
+        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3u;
+    }
+    if (cp <= 0x10FFFFu) {
+        out[0] = (char)(0xF0u | (cp >> 18));
+        out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[3] = (char)(0x80u | (cp & 0x3Fu));
+        return 4u;
+    }
+    return 0u;
+}
+
+static bool is_word_byte(unsigned char c)
+{
+    return isalnum(c) || c == '_' || c >= 0x80u;
+}
+
+static bool is_space_byte(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int char_class(unsigned char c)
+{
+    if (is_space_byte(c)) {
+        return 0;
+    }
+    if (is_word_byte(c)) {
+        return 1;
+    }
+    return 2;
+}
+
+static char *copy_slice(const struct editor_text *text, uint64_t start, uint64_t end,
+                        size_t *out_len)
+{
+    if (end < start) {
+        end = start;
+    }
+    uint64_t len = end - start;
+    char *buf = malloc((size_t)len + 1u);
+    if (!buf) {
+        if (out_len) {
+            *out_len = 0u;
+        }
+        return NULL;
+    }
+    uint64_t got = len > 0u ? editor_text_copy(text, start, len, buf) : 0u;
+    buf[got] = '\0';
+    if (out_len) {
+        *out_len = (size_t)got;
+    }
+    return buf;
+}
+
+static unsigned char byte_at(const struct editor_text *text, uint64_t off)
+{
+    char ch = 0;
+    if (editor_text_copy(text, off, 1u, &ch) != 1u) {
+        return 0u;
+    }
+    return (unsigned char)ch;
+}
+
+static uint64_t utf8_next(const struct editor_text *text, uint64_t off, uint64_t total)
+{
+    if (off >= total) {
+        return total;
+    }
+    off++;
+    while (off < total && is_utf8_cont(byte_at(text, off))) {
+        off++;
+    }
+    return off;
+}
+
+static uint64_t utf8_prev(const struct editor_text *text, uint64_t off)
+{
+    if (off == 0u) {
+        return 0u;
+    }
+    off--;
+    while (off > 0u && is_utf8_cont(byte_at(text, off))) {
+        off--;
+    }
+    return off;
+}
+
+static void reset_pending(struct wsap_vim_state *v)
+{
+    v->pending_count = 0u;
+    v->pending_op = 0;
+    v->pending_textobj = 0;
+}
+
+static uint32_t take_count(struct wsap_vim_state *v)
+{
+    uint32_t c = v->pending_count > 0u ? v->pending_count : 1u;
+    v->pending_count = 0u;
+    return c;
+}
+
+static uint64_t clamp_line_normal(const struct editor_text *text, uint32_t line_idx,
+                                  uint64_t off)
+{
+    struct editor_line ln;
+    if (!editor_text_line(text, line_idx, &ln)) {
+        return editor_text_length(text);
+    }
+    if (ln.length == 0u) {
+        return ln.start;
+    }
+    uint64_t line_last = utf8_prev(text, ln.start + ln.length);
+    if (off < ln.start) {
+        return ln.start;
+    }
+    if (off > line_last) {
+        return line_last;
+    }
+    return off;
+}
+
+static uint64_t clamp_off_for_mode(const struct wsap_vim_state *v,
+                                   const struct editor_text *text, uint64_t off)
+{
+    uint64_t total = editor_text_length(text);
+    if (off > total) {
+        off = total;
+    }
+    if (v->mode == WSAP_VIM_NORMAL) {
+        uint32_t line_idx = 0u;
+        if (editor_text_locate(text, off, &line_idx, NULL)) {
+            return clamp_line_normal(text, line_idx, off);
+        }
+    }
+    return off;
+}
+
+static void set_caret(struct wsap_cursor *sel, uint64_t off, bool keep_col)
+{
+    sel->anchor = off;
+    sel->head = off;
+    if (!keep_col) {
+        sel->has_preferred_col = false;
+    }
+}
+
+static void set_visual_head(struct wsap_vim_state *v, const struct editor_text *text,
+                            struct wsap_cursor *sel, uint64_t head, bool keep_col)
+{
+    uint64_t total = editor_text_length(text);
+    if (head > total) {
+        head = total;
+    }
+    if (v->mode == WSAP_VIM_VISUAL_LINE) {
+        uint32_t al = 0u, hl = 0u;
+        (void)editor_text_locate(text, v->visual_anchor <= total ? v->visual_anchor : total,
+                                 &al, NULL);
+        (void)editor_text_locate(text, head, &hl, NULL);
+        struct editor_line la, lh;
+        if (editor_text_line(text, al, &la) && editor_text_line(text, hl, &lh)) {
+            if (al <= hl) {
+                sel->anchor = la.start;
+                sel->head = lh.end;
+            } else {
+                sel->anchor = la.end;
+                sel->head = lh.start;
+            }
+        }
+    } else {
+        sel->anchor = v->visual_anchor <= total ? v->visual_anchor : total;
+        sel->head = head;
+    }
+    if (!keep_col) {
+        sel->has_preferred_col = false;
+    }
+}
+
+static void store_yank(struct wsap_vim_state *v, const struct editor_text *text,
+                       uint64_t start, uint64_t end, bool linewise)
+{
+    if (end < start) {
+        uint64_t tmp = start;
+        start = end;
+        end = tmp;
+    }
+    uint64_t len = end - start;
+    if (len >= sizeof(v->yank_buf)) {
+        len = sizeof(v->yank_buf) - 1u;
+    }
+    uint64_t got = len > 0u ? editor_text_copy(text, start, len, v->yank_buf) : 0u;
+    v->yank_buf[got] = '\0';
+    v->yank_len = (size_t)got;
+    v->yank_linewise = linewise;
+    v->active_reg_valid = true;
+}
+
+static uint64_t first_non_blank(const struct editor_text *text, uint32_t line_idx)
+{
+    struct editor_line ln;
+    if (!editor_text_line(text, line_idx, &ln)) {
+        return 0u;
+    }
+    size_t len = 0u;
+    char *s = copy_slice(text, ln.start, ln.start + ln.length, &len);
+    if (!s) {
+        return ln.start;
+    }
+    size_t i = 0u;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) {
+        i++;
+    }
+    free(s);
+    if (i >= len && len > 0u) {
+        return utf8_prev(text, ln.start + len);
+    }
+    return ln.start + i;
+}
+
+static uint64_t move_vertical(const struct editor_text *text, struct wsap_cursor *sel,
+                              int delta, bool normal_clamp)
+{
+    uint32_t line_idx = 0u;
+    uint64_t col = 0u;
+    if (!editor_text_locate(text, sel->head, &line_idx, &col)) {
+        return sel->head;
+    }
+    if (!sel->has_preferred_col) {
+        sel->preferred_col = col;
+        sel->has_preferred_col = true;
+    }
+    uint32_t lcount = editor_text_line_count(text);
+    if (lcount == 0u) {
+        return 0u;
+    }
+    int64_t target = (int64_t)line_idx + (int64_t)delta;
+    if (target < 0) {
+        target = 0;
+    }
+    if (target >= (int64_t)lcount) {
+        target = (int64_t)lcount - 1;
+    }
+    struct editor_line ln;
+    if (!editor_text_line(text, (uint32_t)target, &ln)) {
+        return sel->head;
+    }
+    uint64_t next_col = sel->preferred_col < ln.length ? sel->preferred_col : ln.length;
+    uint64_t off = ln.start + next_col;
+    while (off > ln.start && is_utf8_cont(byte_at(text, off))) {
+        off--;
+    }
+    return normal_clamp ? clamp_line_normal(text, (uint32_t)target, off) : off;
+}
+
+static uint64_t motion_word_fwd(const struct editor_text *text, uint64_t off, bool for_change)
+{
+    uint64_t total = editor_text_length(text);
+    if (off >= total) {
+        return total;
+    }
+    int cls = char_class(byte_at(text, off));
+    if (cls != 0) {
+        while (off < total && char_class(byte_at(text, off)) == cls) {
+            off = utf8_next(text, off, total);
+        }
+        if (for_change) {
+            return off;
+        }
+    }
+    while (off < total && char_class(byte_at(text, off)) == 0) {
+        off = utf8_next(text, off, total);
+    }
+    return off;
+}
+
+static uint64_t motion_word_end(const struct editor_text *text, uint64_t off, bool inclusive_end)
+{
+    uint64_t total = editor_text_length(text);
+    if (off >= total) {
+        return total;
+    }
+    uint64_t p = utf8_next(text, off, total);
+    while (p < total && char_class(byte_at(text, p)) == 0) {
+        p = utf8_next(text, p, total);
+    }
+    if (p >= total) {
+        return inclusive_end ? total : utf8_prev(text, total);
+    }
+    int cls = char_class(byte_at(text, p));
+    uint64_t last = p;
+    while (p < total && char_class(byte_at(text, p)) == cls) {
+        last = p;
+        p = utf8_next(text, p, total);
+    }
+    return inclusive_end ? p : last;
+}
+
+static uint64_t motion_word_back(const struct editor_text *text, uint64_t off)
+{
+    if (off == 0u) {
+        return 0u;
+    }
+    uint64_t p = utf8_prev(text, off);
+    while (p > 0u && char_class(byte_at(text, p)) == 0) {
+        p = utf8_prev(text, p);
+    }
+    int cls = char_class(byte_at(text, p));
+    while (p > 0u) {
+        uint64_t prev = utf8_prev(text, p);
+        if (char_class(byte_at(text, prev)) != cls) {
+            break;
+        }
+        p = prev;
+    }
+    return p;
+}
+
+static bool motion_find_char(const struct editor_text *text, uint64_t off,
+                             char target, bool fwd, bool till, uint32_t count,
+                             uint64_t *out_off)
+{
+    uint32_t line_idx = 0u;
+    if (!editor_text_locate(text, off, &line_idx, NULL)) {
+        return false;
+    }
+    struct editor_line ln;
+    if (!editor_text_line(text, line_idx, &ln)) {
+        return false;
+    }
+    size_t len = 0u;
+    char *s = copy_slice(text, ln.start, ln.start + ln.length, &len);
+    if (!s || len == 0u) {
+        free(s);
+        return false;
+    }
+    size_t cur = off > ln.start ? (size_t)(off - ln.start) : 0u;
+    if (cur >= len) {
+        cur = len - 1u;
+    }
+    bool found = false;
+    for (uint32_t rep = 0u; rep < count; rep++) {
+        found = false;
+        if (fwd) {
+            for (size_t i = cur + 1u; i < len; i++) {
+                if (s[i] == target) {
+                    cur = i;
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            for (size_t i = cur; i > 0u; i--) {
+                if (s[i - 1u] == target) {
+                    cur = i - 1u;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            break;
+        }
+    }
+    free(s);
+    if (!found) {
+        return false;
+    }
+    uint64_t pos = ln.start + cur;
+    if (till) {
+        if (fwd && pos > ln.start) {
+            pos = utf8_prev(text, pos);
+        } else if (!fwd && pos + 1u < ln.start + len) {
+            pos = utf8_next(text, pos, ln.start + len);
+        }
+    }
+    *out_off = pos;
+    return true;
+}
+
+static bool motion_bracket_match(const struct editor_text *text, uint64_t off,
+                                 uint64_t *out_off)
+{
+    uint64_t total = editor_text_length(text);
+    if (total == 0u) {
+        return false;
+    }
+    /* Match editor_bracket_match within a 128 KiB window centered on off. */
+    uint64_t win_start = off > 65536u ? off - 65536u : 0u;
+    uint64_t win_end = total - off > 65536u ? off + 65536u : total;
+    size_t win_len = 0u;
+    char *win = copy_slice(text, win_start, win_end, &win_len);
+    if (!win) {
+        return false;
+    }
+    size_t local = (size_t)(off - win_start);
+    if (local < win_len && editor_bracket_kind(win[local]) == EDITOR_BRACKET_NONE) {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, off, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln)) {
+            uint64_t line_end = ln.start + ln.length;
+            size_t scan_end = line_end < win_end ? (size_t)(line_end - win_start) : win_len;
+            for (size_t i = local; i < scan_end; i++) {
+                if (editor_bracket_kind(win[i]) != EDITOR_BRACKET_NONE &&
+                    win[i] != '<' && win[i] != '>') {
+                    local = i;
+                    break;
+                }
+            }
+        }
+    }
+    size_t match = 0u;
+    bool ok = local < win_len &&
+              win[local] != '<' && win[local] != '>' &&
+              editor_bracket_match(win, win_len, &VIM_BRACKET_LANG, local, &match);
+    free(win);
+    if (!ok) {
+        return false;
+    }
+    *out_off = win_start + match;
+    return true;
+}
+
+static bool line_is_blank(const struct editor_text *text, uint32_t idx)
+{
+    struct editor_line ln;
+    if (!editor_text_line(text, idx, &ln)) {
+        return true;
+    }
+    size_t len = 0u;
+    char *s = copy_slice(text, ln.start, ln.start + ln.length, &len);
+    if (!s) {
+        return false;
+    }
+    bool blank = true;
+    for (size_t i = 0u; i < len; i++) {
+        if (s[i] != ' ' && s[i] != '\t') {
+            blank = false;
+            break;
+        }
+    }
+    free(s);
+    return blank;
+}
+
+static uint64_t motion_paragraph(const struct editor_text *text, uint64_t off, bool fwd)
+{
+    uint32_t lcount = editor_text_line_count(text);
+    uint32_t line_idx = 0u;
+    if (lcount == 0u || !editor_text_locate(text, off, &line_idx, NULL)) {
+        return off;
+    }
+    int64_t i = (int64_t)line_idx;
+    if (fwd) {
+        while (i + 1 < (int64_t)lcount && line_is_blank(text, (uint32_t)i)) {
+            i++;
+        }
+        while (i + 1 < (int64_t)lcount && !line_is_blank(text, (uint32_t)i)) {
+            i++;
+        }
+        if (i == (int64_t)line_idx && i + 1 < (int64_t)lcount) {
+            i++;
+        }
+    } else {
+        while (i > 0 && line_is_blank(text, (uint32_t)i)) {
+            i--;
+        }
+        while (i > 0 && !line_is_blank(text, (uint32_t)i)) {
+            i--;
+        }
+    }
+    struct editor_line ln;
+    return editor_text_line(text, (uint32_t)i, &ln) ? ln.start : off;
+}
+
+static bool find_text_object(const struct editor_text *text, uint64_t off,
+                             char kind, bool around, uint64_t *out_start, uint64_t *out_end)
+{
+    uint64_t total = editor_text_length(text);
+    if (total == 0u) {
+        return false;
+    }
+    if (kind == 'w') {
+        if (off >= total) {
+            return false;
+        }
+        uint64_t s = off;
+        uint64_t e = utf8_next(text, off, total);
+        int cls = char_class(byte_at(text, s));
+        while (s > 0u) {
+            uint64_t prev = utf8_prev(text, s);
+            if (char_class(byte_at(text, prev)) != cls) {
+                break;
+            }
+            s = prev;
+        }
+        while (e < total && char_class(byte_at(text, e)) == cls) {
+            e = utf8_next(text, e, total);
+        }
+        if (around) {
+            uint64_t e2 = e;
+            while (e2 < total && char_class(byte_at(text, e2)) == 0) {
+                e2 = utf8_next(text, e2, total);
+            }
+            if (e2 > e) {
+                e = e2;
+            } else {
+                while (s > 0u) {
+                    uint64_t prev = utf8_prev(text, s);
+                    if (char_class(byte_at(text, prev)) != 0) {
+                        break;
+                    }
+                    s = prev;
+                }
+            }
+        }
+        *out_start = s;
+        *out_end = e;
+        return e >= s;
+    }
+    if (kind == '"' || kind == '\'' || kind == '`') {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (!editor_text_locate(text, off, &line_idx, NULL) ||
+            !editor_text_line(text, line_idx, &ln)) {
+            return false;
+        }
+        size_t len = 0u;
+        char *buf = copy_slice(text, ln.start, ln.start + ln.length, &len);
+        if (!buf) {
+            return false;
+        }
+        size_t cur = off > ln.start ? (size_t)(off - ln.start) : 0u;
+        size_t q_open = SIZE_MAX, q_close = SIZE_MAX;
+        size_t i = 0u;
+        while (i < len) {
+            if (buf[i] == kind) {
+                size_t open = i++;
+                while (i < len) {
+                    if (buf[i] == '\\' && i + 1u < len) {
+                        i += 2u;
+                        continue;
+                    }
+                    if (buf[i] == kind) {
+                        break;
+                    }
+                    i++;
+                }
+                if (i < len) {
+                    size_t close = i++;
+                    if (cur >= open && cur <= close) {
+                        q_open = open;
+                        q_close = close;
+                        break;
+                    }
+                    if (open > cur) {
+                        q_open = open;
+                        q_close = close;
+                        break;
+                    }
+                }
+            } else {
+                i++;
+            }
+        }
+        free(buf);
+        if (q_open == SIZE_MAX || q_close == SIZE_MAX) {
+            return false;
+        }
+        *out_start = ln.start + (around ? q_open : q_open + 1u);
+        *out_end = ln.start + (around ? q_close + 1u : q_close);
+        return true;
+    }
+
+    char open_ch = 0, close_ch = 0;
+    if (kind == '(' || kind == ')' || kind == 'b') {
+        open_ch = '(';
+        close_ch = ')';
+    } else if (kind == '{' || kind == '}' || kind == 'B') {
+        open_ch = '{';
+        close_ch = '}';
+    } else if (kind == '[' || kind == ']') {
+        open_ch = '[';
+        close_ch = ']';
+    } else if (kind == '<' || kind == '>') {
+        open_ch = '<';
+        close_ch = '>';
+    } else {
+        return false;
+    }
+
+    uint64_t win_start = off > 65536u ? off - 65536u : 0u;
+    uint64_t win_end = total - off > 65536u ? off + 65536u : total;
+    size_t win_len = 0u;
+    char *win = copy_slice(text, win_start, win_end, &win_len);
+    if (!win || win_len == 0u) {
+        free(win);
+        return false;
+    }
+    size_t cur = (size_t)(off - win_start);
+    if (cur >= win_len) {
+        cur = win_len - 1u;
+    }
+    int depth = 0;
+    size_t found_open = SIZE_MAX;
+    for (size_t i = cur + 1u; i > 0u; i--) {
+        char c = win[i - 1u];
+        if (i - 1u < cur && c == close_ch) {
+            depth++;
+        } else if (c == open_ch) {
+            if (depth == 0) {
+                found_open = i - 1u;
+                break;
+            }
+            depth--;
+        }
+    }
+    if (found_open == SIZE_MAX) {
+        free(win);
+        return false;
+    }
+    depth = 0;
+    size_t found_close = SIZE_MAX;
+    for (size_t i = found_open + 1u; i < win_len; i++) {
+        char c = win[i];
+        if (c == open_ch) {
+            depth++;
+        } else if (c == close_ch) {
+            if (depth == 0) {
+                found_close = i;
+                break;
+            }
+            depth--;
+        }
+    }
+    free(win);
+    if (found_close == SIZE_MAX) {
+        return false;
+    }
+    *out_start = win_start + (around ? found_open : found_open + 1u);
+    *out_end = win_start + (around ? found_close + 1u : found_close);
+    return true;
+}
+
+static bool line_range_offsets(const struct editor_text *text, uint32_t start_line,
+                               uint32_t end_line, uint64_t *out_start, uint64_t *out_end)
+{
+    uint32_t lcount = editor_text_line_count(text);
+    if (lcount == 0u || start_line >= lcount) {
+        return false;
+    }
+    if (end_line >= lcount) {
+        end_line = lcount - 1u;
+    }
+    struct editor_line la, lb;
+    if (!editor_text_line(text, start_line, &la) || !editor_text_line(text, end_line, &lb)) {
+        return false;
+    }
+    *out_start = la.start;
+    *out_end = lb.end;
+    return true;
+}
+
+static void indent_lines(struct editor_document *doc, struct wsap_cursor *sel,
+                         uint32_t l0, uint32_t l1, bool shift_right)
+{
+    const struct editor_text *text = editor_document_text(doc);
+    uint32_t lcount = editor_text_line_count(text);
+    if (lcount == 0u || l0 >= lcount) {
+        return;
+    }
+    if (l1 >= lcount) {
+        l1 = lcount - 1u;
+    }
+    editor_document_break_undo(doc);
+    static const char SPACES[] = "    ";
+    for (uint32_t i = l1 + 1u; i > l0; i--) {
+        uint32_t idx = i - 1u;
+        struct editor_line ln;
+        if (!editor_text_line(editor_document_text(doc), idx, &ln)) {
+            continue;
+        }
+        if (shift_right) {
+            if (ln.length > 0u) {
+                (void)editor_document_insert(doc, ln.start, SPACES, VIM_SHIFT_WIDTH);
+            }
+        } else {
+            size_t len = 0u;
+            char *s = copy_slice(editor_document_text(doc), ln.start, ln.start + ln.length, &len);
+            if (!s) {
+                continue;
+            }
+            size_t rm = 0u;
+            if (len > 0u && s[0] == '\t') {
+                rm = 1u;
+            } else {
+                while (rm < len && rm < VIM_SHIFT_WIDTH && s[rm] == ' ') {
+                    rm++;
+                }
+            }
+            free(s);
+            if (rm > 0u) {
+                (void)editor_document_delete(doc, ln.start, rm);
+            }
+        }
+    }
+    set_caret(sel, first_non_blank(editor_document_text(doc), l0), false);
+}
+
+static void apply_operator_range(struct wsap_vim_state *v, struct editor_document *doc,
+                                 struct wsap_cursor *sel, char op,
+                                 uint64_t start, uint64_t end, bool linewise)
+{
+    const struct editor_text *text = editor_document_text(doc);
+    uint64_t total = editor_text_length(text);
+    if (end < start) {
+        uint64_t tmp = start;
+        start = end;
+        end = tmp;
+    }
+    if (start > total) {
+        start = total;
+    }
+    if (end > total) {
+        end = total;
+    }
+    if (op == '>' || op == '<') {
+        uint32_t l0 = 0u, l1 = 0u;
+        (void)editor_text_locate(text, start, &l0, NULL);
+        uint64_t end_probe = (linewise && end > start) ? end - 1u : end;
+        (void)editor_text_locate(text, end_probe, &l1, NULL);
+        indent_lines(doc, sel, l0, l1, op == '>');
+        v->mode = WSAP_VIM_NORMAL;
+        reset_pending(v);
+        return;
+    }
+    if (op == 'y') {
+        store_yank(v, text, start, end, linewise);
+        uint64_t dest = clamp_off_for_mode(v, text, start);
+        v->mode = WSAP_VIM_NORMAL;
+        set_caret(sel, clamp_off_for_mode(v, text, dest), false);
+        reset_pending(v);
+        return;
+    }
+    if (op == 'd' || op == 'c') {
+        store_yank(v, text, start, end, linewise);
+        editor_document_break_undo(doc);
+        if (op == 'c' && linewise && end > start) {
+            /* Keep the trailing line break when changing whole lines. */
+            uint64_t last_byte = byte_at(text, end - 1u);
+            if (last_byte == '\n') {
+                end--;
+                if (end > start && byte_at(text, end - 1u) == '\r') {
+                    end--;
+                }
+            }
+        }
+        if (end > start) {
+            (void)editor_document_delete(doc, start, end - start);
+        }
+        if (op == 'c') {
+            v->mode = WSAP_VIM_INSERT;
+            set_caret(sel, start, false);
+        } else {
+            v->mode = WSAP_VIM_NORMAL;
+            uint64_t next = clamp_off_for_mode(v, editor_document_text(doc), start);
+            set_caret(sel, next, false);
+        }
+        reset_pending(v);
+    }
+}
+
+static bool search_buffer_simple(const struct editor_text *text, const char *needle,
+                                 uint64_t from, bool fwd, uint64_t *out_off)
+{
+    size_t nlen = needle ? strlen(needle) : 0u;
+    if (nlen == 0u) {
+        return false;
+    }
+    size_t full_len = 0u;
+    char *full = editor_text_dup(text, &full_len);
+    if (!full || full_len < nlen) {
+        free(full);
+        return false;
+    }
+    bool found = false;
+    if (fwd) {
+        uint64_t start = from + 1u;
+        if (start > full_len) {
+            start = 0u;
+        }
+        for (size_t i = (size_t)start; i + nlen <= full_len; i++) {
+            if (memcmp(full + i, needle, nlen) == 0) {
+                *out_off = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            for (size_t i = 0u; i < (size_t)start && i + nlen <= full_len; i++) {
+                if (memcmp(full + i, needle, nlen) == 0) {
+                    *out_off = i;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        size_t limit = from < full_len ? (size_t)from : full_len;
+        for (size_t i = limit; i > 0u; i--) {
+            if (i - 1u + nlen <= full_len && memcmp(full + i - 1u, needle, nlen) == 0) {
+                *out_off = i - 1u;
+                found = true;
+                break;
+            }
+        }
+        if (!found && full_len >= nlen) {
+            for (size_t i = full_len - nlen + 1u; i > limit; i--) {
+                if (memcmp(full + i - 1u, needle, nlen) == 0) {
+                    *out_off = i - 1u;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    free(full);
+    return found;
+}
+
+static void put_yank(struct wsap_vim_state *v, struct editor_document *doc,
+                     struct wsap_cursor *sel, bool after)
+{
+    if (!v->active_reg_valid || v->yank_len == 0u) {
+        return;
+    }
+    const struct editor_text *text = editor_document_text(doc);
+    editor_document_break_undo(doc);
+    if (v->yank_linewise) {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (!editor_text_locate(text, sel->head, &line_idx, NULL) ||
+            !editor_text_line(text, line_idx, &ln)) {
+            return;
+        }
+        uint64_t pos = after ? ln.end : ln.start;
+        bool need_leading_nl = after && ln.end == ln.start + ln.length;
+        bool has_trailing_nl = v->yank_buf[v->yank_len - 1u] == '\n';
+        if (need_leading_nl) {
+            (void)editor_document_insert(doc, pos, "\n", 1u);
+            pos++;
+        }
+        (void)editor_document_insert(doc, pos, v->yank_buf, v->yank_len);
+        if (!has_trailing_nl) {
+            (void)editor_document_insert(doc, pos + v->yank_len, "\n", 1u);
+        }
+        set_caret(sel, first_non_blank(editor_document_text(doc), after ? line_idx + 1u : line_idx),
+                  false);
+    } else {
+        uint64_t total = editor_text_length(text);
+        uint64_t pos = sel->head;
+        if (after && pos < total) {
+            struct editor_line ln;
+            uint32_t line_idx = 0u;
+            if (editor_text_locate(text, pos, &line_idx, NULL) &&
+                editor_text_line(text, line_idx, &ln) && ln.length > 0u) {
+                pos = utf8_next(text, pos, ln.start + ln.length);
+            }
+        }
+        (void)editor_document_insert(doc, pos, v->yank_buf, v->yank_len);
+        uint64_t end = pos + v->yank_len;
+        set_caret(sel, end > pos ? utf8_prev(editor_document_text(doc), end) : pos, false);
+    }
+}
+
+static struct wsap_vim_result exec_command_line(struct wsap_vim_state *v,
+                                                struct editor_document *doc,
+                                                struct wsap_cursor *sel)
+{
+    struct wsap_vim_result res = { .consumed = true };
+    v->cmd_buf[v->cmd_len] = '\0';
+    char lead = v->cmd_len > 0u ? v->cmd_buf[0] : '\0';
+    const char *arg = v->cmd_len > 1u ? v->cmd_buf + 1 : "";
+    while (lead == ':' && (*arg == ' ' || *arg == '\t')) {
+        arg++;
+    }
+
+    if (lead == '/' || lead == '?') {
+        bool fwd = (lead == '/');
+        if (arg[0] != '\0') {
+            snprintf(v->last_search, sizeof(v->last_search), "%s", arg);
+            v->last_search_fwd = fwd;
+        }
+        res.action = WSAP_VIM_ACT_SEARCH;
+        res.arg = fwd ? 1u : (uint32_t)-1;
+        snprintf(res.text, sizeof(res.text), "%s", v->last_search);
+        uint64_t hit = 0u;
+        if (search_buffer_simple(editor_document_text(doc), v->last_search, sel->head, fwd,
+                                 &hit)) {
+            set_caret(sel, hit, false);
+        }
+    } else if (lead == ':') {
+        if (strcmp(arg, "w") == 0 || strcmp(arg, "write") == 0) {
+            res.action = WSAP_VIM_ACT_WRITE;
+        } else if (strcmp(arg, "q") == 0 || strcmp(arg, "quit") == 0) {
+            res.action = WSAP_VIM_ACT_QUIT;
+        } else if (strcmp(arg, "wq") == 0 || strcmp(arg, "x") == 0) {
+            res.action = WSAP_VIM_ACT_WRITE_QUIT;
+        } else if (strcmp(arg, "q!") == 0 || strcmp(arg, "quit!") == 0) {
+            res.action = WSAP_VIM_ACT_FORCE_QUIT;
+        } else if (arg[0] >= '0' && arg[0] <= '9') {
+            char *endp = NULL;
+            unsigned long lno = strtoul(arg, &endp, 10);
+            if (endp && *endp == '\0' && lno >= 1ul) {
+                uint32_t target = lno > UINT32_MAX ? UINT32_MAX : (uint32_t)lno;
+                uint32_t lcount = editor_text_line_count(editor_document_text(doc));
+                if (lcount > 0u) {
+                    uint32_t idx = target <= lcount ? target - 1u : lcount - 1u;
+                    set_caret(sel, first_non_blank(editor_document_text(doc), idx), false);
+                }
+                res.action = WSAP_VIM_ACT_GOTO_LINE;
+                res.arg = target;
+            }
+        }
+    }
+    v->mode = WSAP_VIM_NORMAL;
+    v->cmd_len = 0u;
+    v->cmd_buf[0] = '\0';
+    reset_pending(v);
+    return res;
+}
+
+static void start_command(struct wsap_vim_state *v, char prefix)
+{
+    reset_pending(v);
+    v->mode = WSAP_VIM_COMMAND;
+    v->cmd_buf[0] = prefix;
+    v->cmd_buf[1] = '\0';
+    v->cmd_len = 1u;
+}
+
+static bool resolve_motion(struct wsap_vim_state *v, const struct editor_text *text,
+                           struct wsap_cursor *sel, uint32_t cp, uint32_t count,
+                           char op, uint64_t *out_pos, bool *out_inclusive,
+                           bool *out_linewise, bool *out_keep_col)
+{
+    uint64_t total = editor_text_length(text);
+    uint32_t line_idx = 0u;
+    struct editor_line ln = { 0 };
+    (void)editor_text_locate(text, sel->head, &line_idx, NULL);
+    (void)editor_text_line(text, line_idx, &ln);
+
+    *out_inclusive = false;
+    *out_linewise = false;
+    *out_keep_col = false;
+    uint64_t pos = sel->head;
+
+    switch (cp) {
+    case 'h':
+        for (uint32_t i = 0u; i < count; i++) {
+            if (pos > ln.start) {
+                pos = utf8_prev(text, pos);
+            }
+        }
+        *out_pos = pos;
+        return true;
+    case 'l':
+        for (uint32_t i = 0u; i < count; i++) {
+            uint64_t next = utf8_next(text, pos, ln.start + ln.length);
+            pos = (op == 0 && v->mode == WSAP_VIM_NORMAL)
+                ? clamp_line_normal(text, line_idx, next) : next;
+        }
+        *out_pos = pos;
+        return true;
+    case 'j':
+        *out_pos = move_vertical(text, sel, (int)count, op == 0 && v->mode == WSAP_VIM_NORMAL);
+        *out_linewise = (op != 0);
+        *out_keep_col = true;
+        return true;
+    case 'k':
+        *out_pos = move_vertical(text, sel, -(int)count, op == 0 && v->mode == WSAP_VIM_NORMAL);
+        *out_linewise = (op != 0);
+        *out_keep_col = true;
+        return true;
+    case 'w':
+        for (uint32_t i = 0u; i < count; i++) {
+            pos = motion_word_fwd(text, pos, op == 'c' && i + 1u == count);
+        }
+        *out_pos = pos;
+        return true;
+    case 'b':
+        for (uint32_t i = 0u; i < count; i++) {
+            pos = motion_word_back(text, pos);
+        }
+        *out_pos = pos;
+        return true;
+    case 'e':
+        for (uint32_t i = 0u; i < count; i++) {
+            pos = motion_word_end(text, pos, op != 0 && i + 1u == count);
+        }
+        *out_pos = pos;
+        return true;
+    case '0':
+        *out_pos = ln.start;
+        return true;
+    case '^':
+        *out_pos = first_non_blank(text, line_idx);
+        return true;
+    case '$':
+        if (op != 0 || v->mode != WSAP_VIM_NORMAL) {
+            *out_pos = ln.start + ln.length;
+        } else {
+            *out_pos = clamp_line_normal(text, line_idx, ln.start + ln.length);
+        }
+        return true;
+    case '%':
+        *out_inclusive = true;
+        return motion_bracket_match(text, sel->head, out_pos);
+    case '{':
+        for (uint32_t i = 0u; i < count; i++) {
+            pos = motion_paragraph(text, pos, false);
+        }
+        *out_pos = pos;
+        return true;
+    case '}':
+        for (uint32_t i = 0u; i < count; i++) {
+            pos = motion_paragraph(text, pos, true);
+        }
+        *out_pos = pos;
+        return true;
+    case ';':
+    case ',': {
+        if (v->last_find_char == 0) {
+            return false;
+        }
+        bool fwd = (cp == ';') ? v->last_find_fwd : !v->last_find_fwd;
+        bool ok = motion_find_char(text, pos, v->last_find_char, fwd, v->last_find_till,
+                                   count, &pos);
+        if (!ok) {
+            return false;
+        }
+        if (op != 0 && fwd) {
+            pos = utf8_next(text, pos, total);
+        }
+        *out_pos = pos;
+        return true;
+    }
+    case 'n':
+    case 'N': {
+        if (v->last_search[0] == '\0') {
+            return false;
+        }
+        bool fwd = (cp == 'n') ? v->last_search_fwd : !v->last_search_fwd;
+        for (uint32_t i = 0u; i < count; i++) {
+            if (!search_buffer_simple(text, v->last_search, pos, fwd, &pos)) {
+                return false;
+            }
+        }
+        *out_pos = pos;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+static void apply_motion_or_op(struct wsap_vim_state *v, struct editor_document *doc,
+                               struct wsap_cursor *sel, uint64_t dest,
+                               bool inclusive, bool linewise, bool keep_col)
+{
+    const struct editor_text *text = editor_document_text(doc);
+    if (v->pending_op != 0) {
+        char op = v->pending_op;
+        if (linewise) {
+            uint32_t l0 = 0u, l1 = 0u;
+            (void)editor_text_locate(text, sel->head, &l0, NULL);
+            (void)editor_text_locate(text, dest, &l1, NULL);
+            if (l1 < l0) {
+                uint32_t tmp = l0;
+                l0 = l1;
+                l1 = tmp;
+            }
+            uint64_t rs = 0u, re = 0u;
+            if (line_range_offsets(text, l0, l1, &rs, &re)) {
+                apply_operator_range(v, doc, sel, op, rs, re, true);
+            }
+            return;
+        }
+        uint64_t start = sel->head;
+        uint64_t end = dest;
+        if (end < start) {
+            uint64_t tmp = start;
+            start = end;
+            end = tmp;
+        }
+        if (inclusive) {
+            end = utf8_next(text, end, editor_text_length(text));
+        }
+        apply_operator_range(v, doc, sel, op, start, end, false);
+        return;
+    }
+    if (v->mode == WSAP_VIM_VISUAL || v->mode == WSAP_VIM_VISUAL_LINE) {
+        set_visual_head(v, text, sel, dest, keep_col);
+    } else {
+        set_caret(sel, clamp_off_for_mode(v, text, dest), keep_col);
+    }
+}
+
+static void line_op_count(struct wsap_vim_state *v, struct editor_document *doc,
+                          struct wsap_cursor *sel, char op, uint32_t count)
+{
+    const struct editor_text *text = editor_document_text(doc);
+    uint32_t line_idx = 0u;
+    (void)editor_text_locate(text, sel->head, &line_idx, NULL);
+    uint64_t rs = 0u, re = 0u;
+    if (line_range_offsets(text, line_idx, line_idx + count - 1u, &rs, &re)) {
+        apply_operator_range(v, doc, sel, op, rs, re, true);
+    }
+}
+
+void wsap_vim_init(struct wsap_vim_state *v)
+{
+    if (!v) {
+        return;
+    }
+    memset(v, 0, sizeof(*v));
+}
+
+void wsap_vim_set_enabled(struct wsap_vim_state *v, bool enabled)
+{
+    if (!v || v->enabled == enabled) {
+        return;
+    }
+    v->enabled = enabled;
+    v->mode = WSAP_VIM_NORMAL;
+    v->cmd_len = 0u;
+    v->cmd_buf[0] = '\0';
+    reset_pending(v);
+}
+
+const char *wsap_vim_status_label(const struct wsap_vim_state *v)
+{
+    if (!v || !v->enabled) {
+        return "";
+    }
+    switch (v->mode) {
+    case WSAP_VIM_NORMAL:      return "NORMAL";
+    case WSAP_VIM_INSERT:      return "INSERT";
+    case WSAP_VIM_VISUAL:      return "VISUAL";
+    case WSAP_VIM_VISUAL_LINE: return "V-LINE";
+    case WSAP_VIM_COMMAND:     return v->cmd_buf;
+    default:                   return "NORMAL";
+    }
+}
+
+struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
+                                           struct editor_document *doc,
+                                           struct wsap_cursor *sel,
+                                           uint32_t cp,
+                                           enum wsap_vim_special_key special,
+                                           bool ctrl, bool alt)
+{
+    struct wsap_vim_result res = { 0 };
+    if (!v || !v->enabled || !doc || !sel) {
+        return res;
+    }
+    const struct editor_text *text = editor_document_text(doc);
+    uint64_t total = editor_text_length(text);
+    if (sel->head > total) {
+        sel->head = total;
+    }
+    if (sel->anchor > total) {
+        sel->anchor = total;
+    }
+
+    if (v->mode == WSAP_VIM_INSERT) {
+        if (special == WSAP_VIM_KEY_ESC) {
+            v->mode = WSAP_VIM_NORMAL;
+            reset_pending(v);
+            uint32_t line_idx = 0u;
+            struct editor_line ln;
+            if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+                editor_text_line(text, line_idx, &ln) && sel->head > ln.start) {
+                set_caret(sel, clamp_line_normal(text, line_idx, utf8_prev(text, sel->head)),
+                          false);
+            } else {
+                set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
+            }
+            res.consumed = true;
+            return res;
+        }
+        return res;
+    }
+
+    if (v->mode == WSAP_VIM_COMMAND) {
+        res.consumed = true;
+        if (special == WSAP_VIM_KEY_ESC) {
+            v->mode = WSAP_VIM_NORMAL;
+            v->cmd_len = 0u;
+            v->cmd_buf[0] = '\0';
+            reset_pending(v);
+            return res;
+        }
+        if (special == WSAP_VIM_KEY_BACKSPACE) {
+            if (v->cmd_len <= 1u) {
+                v->mode = WSAP_VIM_NORMAL;
+                v->cmd_len = 0u;
+                v->cmd_buf[0] = '\0';
+                reset_pending(v);
+                return res;
+            }
+            v->cmd_len--;
+            while (v->cmd_len > 1u && is_utf8_cont((unsigned char)v->cmd_buf[v->cmd_len])) {
+                v->cmd_len--;
+            }
+            v->cmd_buf[v->cmd_len] = '\0';
+            return res;
+        }
+        if (special == WSAP_VIM_KEY_ENTER) {
+            return exec_command_line(v, doc, sel);
+        }
+        if (!ctrl && !alt && cp >= 0x20u) {
+            char enc[4];
+            size_t elen = utf8_encode(cp, enc);
+            if (elen > 0u && v->cmd_len + elen < sizeof(v->cmd_buf)) {
+                memcpy(v->cmd_buf + v->cmd_len, enc, elen);
+                v->cmd_len += elen;
+                v->cmd_buf[v->cmd_len] = '\0';
+            }
+        }
+        return res;
+    }
+
+    if (special == WSAP_VIM_KEY_ESC) {
+        v->mode = WSAP_VIM_NORMAL;
+        reset_pending(v);
+        set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
+        res.consumed = true;
+        return res;
+    }
+
+    if (alt) {
+        return res;
+    }
+
+    if (ctrl) {
+        if (cp == 'r' || cp == 'R') {
+            uint32_t count = take_count(v);
+            struct editor_edit_range range;
+            for (uint32_t i = 0u; i < count; i++) {
+                if (!editor_document_redo(doc, &range)) {
+                    break;
+                }
+                set_caret(sel, clamp_off_for_mode(v, editor_document_text(doc), range.offset),
+                          false);
+            }
+            reset_pending(v);
+            res.consumed = true;
+            res.action = WSAP_VIM_ACT_REDO;
+            return res;
+        }
+        return res;
+    }
+
+    if (cp == 0u) {
+        return res;
+    }
+
+    res.consumed = true;
+
+    /* Pending character argument for r, f, F, t, T. */
+    if (v->pending_op == 'r') {
+        char enc[4];
+        size_t elen = utf8_encode(cp, enc);
+        if (elen > 0u) {
+            uint32_t line_idx = 0u;
+            struct editor_line ln;
+            if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+                editor_text_line(text, line_idx, &ln) && ln.length > 0u) {
+                uint32_t count = take_count(v);
+                uint64_t end = sel->head;
+                uint64_t line_end = ln.start + ln.length;
+                uint32_t actual = 0u;
+                while (actual < count && end < line_end) {
+                    end = utf8_next(text, end, line_end);
+                    actual++;
+                }
+                if (actual > 0u) {
+                    char rep_buf[256];
+                    size_t rep_len = 0u;
+                    for (uint32_t i = 0u; i < actual && rep_len + elen < sizeof(rep_buf); i++) {
+                        memcpy(rep_buf + rep_len, enc, elen);
+                        rep_len += elen;
+                    }
+                    editor_document_break_undo(doc);
+                    (void)editor_document_replace(doc, sel->head, end - sel->head, rep_buf,
+                                                  rep_len);
+                    set_caret(sel, clamp_off_for_mode(v, editor_document_text(doc),
+                                                      sel->head + rep_len - elen), false);
+                }
+            }
+        }
+        reset_pending(v);
+        return res;
+    }
+
+    if (v->pending_op == 'f' || v->pending_op == 'F' ||
+        v->pending_op == 't' || v->pending_op == 'T') {
+        char mode_ch = v->pending_op;
+        bool fwd = (mode_ch == 'f' || mode_ch == 't');
+        bool till = (mode_ch == 't' || mode_ch == 'T');
+        v->last_find_char = (char)(cp <= 0x7Fu ? cp : 0u);
+        v->last_find_fwd = fwd;
+        v->last_find_till = till;
+        uint32_t count = take_count(v);
+        v->pending_op = 0;
+        uint64_t dest = sel->head;
+        if (cp <= 0x7Fu && motion_find_char(text, sel->head, (char)cp, fwd, till, count, &dest)) {
+            if (v->mode == WSAP_VIM_VISUAL || v->mode == WSAP_VIM_VISUAL_LINE) {
+                set_visual_head(v, text, sel, dest, false);
+            } else {
+                set_caret(sel, dest, false);
+            }
+        }
+        return res;
+    }
+
+    if (v->pending_op == 'Z') {
+        reset_pending(v);
+        if (cp == 'Z') {
+            res.action = WSAP_VIM_ACT_WRITE_QUIT;
+        } else if (cp == 'Q') {
+            res.action = WSAP_VIM_ACT_FORCE_QUIT;
+        }
+        return res;
+    }
+
+    /* Pending text object ('i'/'a' + delimiter/word) or operator + char find ('f'/'F'/'t'/'T'). */
+    if (v->pending_textobj != 0) {
+        char tok = v->pending_textobj;
+        v->pending_textobj = 0;
+        if (tok == 'f' || tok == 'F' || tok == 't' || tok == 'T') {
+            bool fwd = (tok == 'f' || tok == 't');
+            bool till = (tok == 't' || tok == 'T');
+            v->last_find_char = (char)(cp <= 0x7Fu ? cp : 0u);
+            v->last_find_fwd = fwd;
+            v->last_find_till = till;
+            uint32_t count = take_count(v);
+            uint64_t dest = sel->head;
+            if (v->pending_op != 0 && cp <= 0x7Fu &&
+                motion_find_char(text, sel->head, (char)cp, fwd, till, count, &dest)) {
+                uint64_t start = sel->head < dest ? sel->head : dest;
+                uint64_t end = sel->head < dest ? dest : sel->head;
+                if (fwd) {
+                    end = utf8_next(text, end, total);
+                }
+                apply_operator_range(v, doc, sel, v->pending_op, start, end, false);
+            } else {
+                reset_pending(v);
+            }
+            return res;
+        }
+        bool around = (tok == 'a');
+        uint64_t s = 0u, e = 0u;
+        if (cp <= 0x7Fu && find_text_object(text, sel->head, (char)cp, around, &s, &e)) {
+            if (v->pending_op != 0) {
+                apply_operator_range(v, doc, sel, v->pending_op, s, e, false);
+            } else if (v->mode == WSAP_VIM_VISUAL || v->mode == WSAP_VIM_VISUAL_LINE) {
+                v->visual_anchor = (size_t)s;
+                sel->anchor = s;
+                sel->head = e;
+            }
+        } else {
+            reset_pending(v);
+        }
+        return res;
+    }
+
+    /* Pending 'g' sequence (gg, count gg). */
+    if (v->pending_op == 'g') {
+        if (cp == 'g') {
+            uint32_t target_line = v->pending_count > 0u ? v->pending_count : 1u;
+            uint32_t lcount = editor_text_line_count(text);
+            v->pending_count = 0u;
+            v->pending_op = 0;
+            if (lcount > 0u) {
+                uint32_t idx = target_line <= lcount ? target_line - 1u : lcount - 1u;
+                uint64_t dest = first_non_blank(text, idx);
+                apply_motion_or_op(v, doc, sel, dest, false, false, false);
+            }
+            return res;
+        }
+        reset_pending(v);
+        return res;
+    }
+
+    /* Numeric count prefix ('0' stays line-start motion when no count is pending). */
+    if ((cp >= '1' && cp <= '9') || (cp == '0' && v->pending_count > 0u)) {
+        uint32_t digit = cp - '0';
+        uint32_t next = v->pending_count * 10u + digit;
+        v->pending_count = next <= VIM_MAX_COUNT ? next : VIM_MAX_COUNT;
+        return res;
+    }
+
+    /* Doubled operator (dd, cc, yy, >>, <<) or text-object prefix after operator. */
+    if (v->pending_op != 0) {
+        char op = v->pending_op;
+        if ((uint32_t)(unsigned char)op == cp) {
+            uint32_t count = take_count(v);
+            line_op_count(v, doc, sel, op, count);
+            return res;
+        }
+        if (cp == 'i' || cp == 'a') {
+            v->pending_textobj = (char)cp;
+            return res;
+        }
+        if (cp == 'G') {
+            uint32_t lcount = editor_text_line_count(text);
+            uint32_t target = v->pending_count > 0u ? v->pending_count : lcount;
+            v->pending_count = 0u;
+            if (lcount > 0u) {
+                uint32_t idx = target <= lcount ? target - 1u : lcount - 1u;
+                uint32_t cur_line = 0u;
+                (void)editor_text_locate(text, sel->head, &cur_line, NULL);
+                uint32_t l0 = cur_line < idx ? cur_line : idx;
+                uint32_t l1 = cur_line < idx ? idx : cur_line;
+                uint64_t rs = 0u, re = 0u;
+                if (line_range_offsets(text, l0, l1, &rs, &re)) {
+                    apply_operator_range(v, doc, sel, op, rs, re, true);
+                }
+            }
+            return res;
+        }
+        if (cp == 'g') {
+            uint32_t target = v->pending_count > 0u ? v->pending_count : 1u;
+            uint32_t lcount = editor_text_line_count(text);
+            v->pending_count = 0u;
+            if (lcount > 0u) {
+                uint32_t idx = target <= lcount ? target - 1u : lcount - 1u;
+                uint32_t cur_line = 0u;
+                (void)editor_text_locate(text, sel->head, &cur_line, NULL);
+                uint32_t l0 = cur_line < idx ? cur_line : idx;
+                uint32_t l1 = cur_line < idx ? idx : cur_line;
+                uint64_t rs = 0u, re = 0u;
+                if (line_range_offsets(text, l0, l1, &rs, &re)) {
+                    apply_operator_range(v, doc, sel, op, rs, re, true);
+                }
+            }
+            return res;
+        }
+        if (cp == 'f' || cp == 'F' || cp == 't' || cp == 'T') {
+            v->pending_textobj = (char)cp;
+            return res;
+        }
+        uint32_t count = take_count(v);
+        uint64_t dest = sel->head;
+        bool inclusive = false, linewise = false, keep_col = false;
+        if (resolve_motion(v, text, sel, cp, count, op, &dest, &inclusive, &linewise, &keep_col)) {
+            apply_motion_or_op(v, doc, sel, dest, inclusive, linewise, keep_col);
+        } else {
+            reset_pending(v);
+        }
+        return res;
+    }
+
+    /* Visual-mode operators and text objects. */
+    if (v->mode == WSAP_VIM_VISUAL || v->mode == WSAP_VIM_VISUAL_LINE) {
+        bool linewise = (v->mode == WSAP_VIM_VISUAL_LINE);
+        if (cp == 'd' || cp == 'x' || cp == 'c' || cp == 'y' || cp == '>' || cp == '<') {
+            char op = (cp == 'x') ? 'd' : (char)cp;
+            uint64_t start = sel->anchor < sel->head ? sel->anchor : sel->head;
+            uint64_t end = sel->anchor < sel->head ? sel->head : sel->anchor;
+            if (!linewise && end == start && end < total) {
+                end = utf8_next(text, end, total);
+            }
+            apply_operator_range(v, doc, sel, op, start, end, linewise);
+            return res;
+        }
+        if (cp == 'i' || cp == 'a') {
+            v->pending_textobj = (char)cp;
+            return res;
+        }
+        if (cp == 'o') {
+            uint64_t tmp = sel->anchor;
+            sel->anchor = sel->head;
+            sel->head = tmp;
+            v->visual_anchor = (size_t)sel->anchor;
+            return res;
+        }
+        if (cp == 'v') {
+            if (v->mode == WSAP_VIM_VISUAL) {
+                v->mode = WSAP_VIM_NORMAL;
+                set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
+            } else {
+                v->mode = WSAP_VIM_VISUAL;
+                set_visual_head(v, text, sel, sel->head, false);
+            }
+            reset_pending(v);
+            return res;
+        }
+        if (cp == 'V') {
+            if (v->mode == WSAP_VIM_VISUAL_LINE) {
+                v->mode = WSAP_VIM_NORMAL;
+                set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
+            } else {
+                v->mode = WSAP_VIM_VISUAL_LINE;
+                set_visual_head(v, text, sel, sel->head, false);
+            }
+            reset_pending(v);
+            return res;
+        }
+    }
+
+    /* Special case for G (uses pending_count directly rather than defaulting to 1). */
+    if (cp == 'G') {
+        uint32_t lcount = editor_text_line_count(text);
+        uint32_t target = v->pending_count > 0u ? v->pending_count : lcount;
+        v->pending_count = 0u;
+        if (lcount > 0u) {
+            uint32_t idx = target <= lcount ? target - 1u : lcount - 1u;
+            uint64_t dest = first_non_blank(text, idx);
+            apply_motion_or_op(v, doc, sel, dest, false, false, false);
+        }
+        return res;
+    }
+
+    /* Plain motions in Normal and Visual modes. */
+    if (cp == 'h' || cp == 'j' || cp == 'k' || cp == 'l' ||
+        cp == 'w' || cp == 'b' || cp == 'e' ||
+        cp == '0' || cp == '^' || cp == '$' ||
+        cp == '%' || cp == '{' || cp == '}' ||
+        cp == ';' || cp == ',' || cp == 'n' || cp == 'N') {
+        uint32_t count = take_count(v);
+        uint64_t dest = sel->head;
+        bool inclusive = false, linewise = false, keep_col = false;
+        if (resolve_motion(v, text, sel, cp, count, 0, &dest, &inclusive, &linewise, &keep_col)) {
+            apply_motion_or_op(v, doc, sel, dest, inclusive, linewise, keep_col);
+        }
+        return res;
+    }
+
+    /* Normal-mode editing, operators, and mode switches. */
+    switch (cp) {
+    case 'g':
+        v->pending_op = 'g';
+        return res;
+    case 'Z':
+        v->pending_op = 'Z';
+        return res;
+    case 'f':
+    case 'F':
+    case 't':
+    case 'T':
+    case 'r':
+        v->pending_op = (char)cp;
+        return res;
+    case 'd':
+    case 'c':
+    case 'y':
+    case '>':
+    case '<':
+        v->pending_op = (char)cp;
+        return res;
+    case 'D': {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln)) {
+            apply_operator_range(v, doc, sel, 'd', sel->head, ln.start + ln.length, false);
+        }
+        return res;
+    }
+    case 'C': {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln)) {
+            apply_operator_range(v, doc, sel, 'c', sel->head, ln.start + ln.length, false);
+        }
+        return res;
+    }
+    case 'x': {
+        uint32_t count = take_count(v);
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln) && ln.length > 0u) {
+            uint64_t end = sel->head;
+            uint64_t line_end = ln.start + ln.length;
+            for (uint32_t i = 0u; i < count && end < line_end; i++) {
+                end = utf8_next(text, end, line_end);
+            }
+            apply_operator_range(v, doc, sel, 'd', sel->head, end, false);
+        }
+        return res;
+    }
+    case 'X': {
+        uint32_t count = take_count(v);
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln) && sel->head > ln.start) {
+            uint64_t start = sel->head;
+            for (uint32_t i = 0u; i < count && start > ln.start; i++) {
+                start = utf8_prev(text, start);
+            }
+            apply_operator_range(v, doc, sel, 'd', start, sel->head, false);
+        }
+        return res;
+    }
+    case 'p':
+        put_yank(v, doc, sel, true);
+        reset_pending(v);
+        return res;
+    case 'P':
+        put_yank(v, doc, sel, false);
+        reset_pending(v);
+        return res;
+    case 'u': {
+        uint32_t count = take_count(v);
+        struct editor_edit_range range;
+        for (uint32_t i = 0u; i < count; i++) {
+            if (!editor_document_undo(doc, &range)) {
+                break;
+            }
+            set_caret(sel, clamp_off_for_mode(v, editor_document_text(doc), range.offset), false);
+        }
+        reset_pending(v);
+        res.action = WSAP_VIM_ACT_UNDO;
+        return res;
+    }
+    case 'i':
+        v->mode = WSAP_VIM_INSERT;
+        reset_pending(v);
+        return res;
+    case 'a': {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln) && ln.length > 0u) {
+            set_caret(sel, utf8_next(text, sel->head, ln.start + ln.length), false);
+        }
+        v->mode = WSAP_VIM_INSERT;
+        reset_pending(v);
+        return res;
+    }
+    case 'I': {
+        uint32_t line_idx = 0u;
+        (void)editor_text_locate(text, sel->head, &line_idx, NULL);
+        set_caret(sel, first_non_blank(text, line_idx), false);
+        v->mode = WSAP_VIM_INSERT;
+        reset_pending(v);
+        return res;
+    }
+    case 'A': {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln)) {
+            set_caret(sel, ln.start + ln.length, false);
+        }
+        v->mode = WSAP_VIM_INSERT;
+        reset_pending(v);
+        return res;
+    }
+    case 'o': {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln)) {
+            editor_document_break_undo(doc);
+            uint64_t pos = ln.start + ln.length;
+            (void)editor_document_insert(doc, pos, "\n", 1u);
+            set_caret(sel, pos + 1u, false);
+        }
+        v->mode = WSAP_VIM_INSERT;
+        reset_pending(v);
+        return res;
+    }
+    case 'O': {
+        uint32_t line_idx = 0u;
+        struct editor_line ln;
+        if (editor_text_locate(text, sel->head, &line_idx, NULL) &&
+            editor_text_line(text, line_idx, &ln)) {
+            editor_document_break_undo(doc);
+            uint64_t pos = ln.start;
+            (void)editor_document_insert(doc, pos, "\n", 1u);
+            set_caret(sel, pos, false);
+        }
+        v->mode = WSAP_VIM_INSERT;
+        reset_pending(v);
+        return res;
+    }
+    case 'v':
+        v->mode = WSAP_VIM_VISUAL;
+        v->visual_anchor = (size_t)sel->head;
+        sel->anchor = sel->head;
+        reset_pending(v);
+        return res;
+    case 'V':
+        v->mode = WSAP_VIM_VISUAL_LINE;
+        v->visual_anchor = (size_t)sel->head;
+        set_visual_head(v, text, sel, sel->head, false);
+        reset_pending(v);
+        return res;
+    case ':':
+    case '/':
+    case '?':
+        start_command(v, (char)cp);
+        return res;
+    default:
+        reset_pending(v);
+        return res;
+    }
+}

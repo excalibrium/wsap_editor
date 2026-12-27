@@ -1,0 +1,110 @@
+#ifndef WSAP_UI_VIEWER_WIDGETS_H
+#define WSAP_UI_VIEWER_WIDGETS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <wui_tk/view.h>
+
+#include "ide/git.h"
+#include "ide/tasks.h"
+#include "ide/viewers.h"
+#include "ui/theme.h"
+
+/* Retained Markdown preview widget rendering parsed wsap_md_doc blocks. */
+typedef struct wsap_md_view {
+    wui_tk_widget widget;
+    wsap_md_doc doc;
+    char *source_path;
+    const wsap_theme *theme;
+    wui_tk_font_session *fonts;
+    int font_size_px;
+    int scroll_y_px;
+    int content_h_px;
+} wsap_md_view;
+
+/* Retained raster image and SVG preview widget supporting zoom and pan. */
+typedef struct wsap_img_view {
+    wui_tk_widget widget;
+    struct wsap_image image;
+    wsap_svg_info svg_info;
+    wsap_image_view view_state;
+    char *source_path;
+    bool is_svg;
+    const wsap_theme *theme;
+    wui_tk_font_session *fonts;
+    int pan_x;
+    int pan_y;
+    bool dragging;
+    wui_tk_vec2i drag_last;
+} wsap_img_view;
+
+/* Retained CSV/TSV tabular grid widget supporting cell navigation and selection. */
+typedef struct wsap_table_view {
+    wui_tk_widget widget;
+    wsap_table_doc doc;
+    char *source_path;
+    const wsap_theme *theme;
+    wui_tk_font_session *fonts;
+    int font_size_px;
+    int scroll_row;
+    int scroll_col;
+    int col_w;
+    int row_h;
+} wsap_table_view;
+
+/* Retained Jupyter notebook viewer/editor widget backed by wsap_notebook. */
+typedef struct wsap_notebook_view {
+    wui_tk_widget widget;
+    wsap_notebook nb;
+    char *source_path;
+    const wsap_theme *theme;
+    wui_tk_font_session *fonts;
+    int font_size_px;
+    int scroll_y_px;
+} wsap_notebook_view;
+
+/* Retained Git commit graph viewer rendering topology lanes and summaries. */
+typedef struct wsap_git_graph_view {
+    wui_tk_widget widget;
+    wsap_git_commit_info *commits;
+    size_t commit_count;
+    size_t selected;
+    const wsap_theme *theme;
+    wui_tk_font_session *fonts;
+    int font_size_px;
+    int scroll_row;
+} wsap_git_graph_view;
+
+void wsap_md_view_init(wsap_md_view *v, const char *path, const char *src, size_t len,
+                       const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
+void wsap_md_view_set_source(wsap_md_view *v, const char *src, size_t len);
+void wsap_md_view_scroll(wsap_md_view *v, int delta_px);
+void wsap_md_view_scroll_edge(wsap_md_view *v, bool to_bottom);
+void wsap_md_view_set_theme(wsap_md_view *v, const wsap_theme *theme);
+void wsap_md_view_destroy(wsap_md_view *v);
+
+bool wsap_img_view_init(wsap_img_view *v, const char *path, bool is_svg,
+                        const wsap_theme *theme, wui_tk_font_session *fonts);
+void wsap_img_view_set_theme(wsap_img_view *v, const wsap_theme *theme);
+void wsap_img_view_destroy(wsap_img_view *v);
+
+void wsap_table_view_init(wsap_table_view *v, const char *path, const char *src, size_t len,
+                          const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
+void wsap_table_view_set_theme(wsap_table_view *v, const wsap_theme *theme);
+void wsap_table_view_destroy(wsap_table_view *v);
+
+void wsap_notebook_view_init(wsap_notebook_view *v, const char *path,
+                             const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
+void wsap_notebook_view_set_theme(wsap_notebook_view *v, const wsap_theme *theme);
+void wsap_notebook_view_destroy(wsap_notebook_view *v);
+
+void wsap_git_graph_view_init(wsap_git_graph_view *v, const wsap_theme *theme,
+                              wui_tk_font_session *fonts, int font_size_px);
+void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
+                                     const wsap_git_commit_info *commits,
+                                     size_t count);
+void wsap_git_graph_view_set_theme(wsap_git_graph_view *v, const wsap_theme *theme);
+void wsap_git_graph_view_destroy(wsap_git_graph_view *v);
+
+#endif /* WSAP_UI_VIEWER_WIDGETS_H */

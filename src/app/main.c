@@ -1,6 +1,6 @@
-#include "app/app.h"
+#include "ui/app.h"
 
 int main(int argc, char **argv)
 {
-    return app_main(argc, argv);
+    return wsap_app_run(argc, argv);
 }

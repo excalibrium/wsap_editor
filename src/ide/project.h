@@ -1,0 +1,161 @@
+#ifndef WSAP_IDE_PROJECT_H
+#define WSAP_IDE_PROJECT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* One flattened row in the multi-root project tree for virtual list rendering. */
+typedef struct wsap_project_entry {
+    char *path;
+    char *name;
+    uint32_t depth;
+    bool is_dir;
+    bool is_expanded;
+    bool is_marked;
+    size_t root_index;
+} wsap_project_entry;
+
+/* Opaque multi-root project tree with marking, clipboard, and undo/redo state. */
+typedef struct wsap_project wsap_project;
+
+/* Creates an empty multi-root project state. Returns NULL on allocation failure. */
+wsap_project *wsap_project_create(void);
+
+/* Releases proj and all owned entries, marks, and undo history. Accepts NULL. */
+void wsap_project_destroy(wsap_project *proj);
+
+/* Adds a directory root to proj, normalizing via realpath and ignoring
+ * duplicate roots. Returns false if path is not an existing directory. */
+bool wsap_project_add_root(wsap_project *proj, const char *path);
+
+/* Removes the root at root_index and refreshes visible entries. Returns false
+ * when root_index is out of range. */
+bool wsap_project_remove_root(wsap_project *proj, size_t root_index);
+
+/* Rescans all expanded directories across all roots while preserving expanded
+ * and marked states for surviving paths. Returns false on allocation failure. */
+bool wsap_project_refresh(wsap_project *proj);
+
+/* Returns the number of configured workspace roots. */
+size_t wsap_project_root_count(const wsap_project *proj);
+
+/* Returns the normalized path of root_index, or NULL out of range. */
+const char *wsap_project_root_path(const wsap_project *proj, size_t root_index);
+
+/* Returns the number of currently visible flattened tree rows. */
+size_t wsap_project_entry_count(const wsap_project *proj);
+
+/* Returns a borrowed pointer to row index, or NULL out of range. */
+const wsap_project_entry *wsap_project_entry_get(const wsap_project *proj,
+                                                 size_t index);
+
+/* Returns the row index matching path, or -1 if path is not currently visible. */
+ptrdiff_t wsap_project_find_entry(const wsap_project *proj, const char *path);
+
+/* Expands or collapses the directory row at entry_index and rebuilds visible
+ * rows. Returns false when entry_index is out of range or not a directory. */
+bool wsap_project_set_expanded(wsap_project *proj,
+                               size_t entry_index,
+                               bool expanded);
+
+/* Toggles expansion state for the directory row at entry_index. Returns false
+ * when entry_index is out of range or not a directory. */
+bool wsap_project_toggle_expanded(wsap_project *proj, size_t entry_index);
+
+/* Recursively expands every non-.git directory across all roots. */
+bool wsap_project_expand_all(wsap_project *proj);
+
+/* Collapses every subdirectory while keeping root rows visible. */
+bool wsap_project_collapse_all(wsap_project *proj);
+
+/* Toggles the marked flag for entry_index. Returns false out of range. */
+bool wsap_project_toggle_mark(wsap_project *proj, size_t entry_index);
+
+/* Clears all marked paths across the workspace. */
+void wsap_project_clear_marks(wsap_project *proj);
+
+/* Returns the number of currently marked paths. */
+size_t wsap_project_marked_count(const wsap_project *proj);
+
+/* Writes the two marked paths to *out_first and *out_second when exactly two
+ * paths are marked. Returns false otherwise. Returned pointers are borrowed. */
+bool wsap_project_get_compare_pair(const wsap_project *proj,
+                                   const char **out_first,
+                                   const char **out_second);
+
+/* Creates an empty file at path, records an undo entry, and refreshes proj.
+ * Fails if path already exists. */
+bool wsap_project_new_file(wsap_project *proj, const char *path);
+
+/* Creates a directory at path, records an undo entry, and refreshes proj.
+ * Fails if path already exists. */
+bool wsap_project_new_dir(wsap_project *proj, const char *path);
+
+/* Renames or moves old_path to new_path, records an undo entry, and refreshes
+ * proj. Fails if new_path already exists. */
+bool wsap_project_rename(wsap_project *proj,
+                         const char *old_path,
+                         const char *new_path);
+
+/* Copies src_path to a sibling copy name, records an undo entry, and optionally
+ * writes the allocated destination path to *out_dst_path (caller must free()). */
+bool wsap_project_duplicate(wsap_project *proj,
+                            const char *src_path,
+                            char **out_dst_path);
+
+/* Permanently removes a file or recursively deletes a directory, then refreshes
+ * proj. Not undoable. */
+bool wsap_project_delete_permanent(wsap_project *proj, const char *path);
+
+/* Moves path to the XDG Trash directory ($XDG_DATA_HOME/Trash or
+ * ~/.local/share/Trash) with a matching .trashinfo metadata file, falling back
+ * to copy and delete across filesystems. */
+bool wsap_project_trash(wsap_project *proj, const char *path);
+
+/* Marks path on the project clipboard for a subsequent move on paste. */
+bool wsap_project_clipboard_cut(wsap_project *proj, const char *path);
+
+/* Marks path on the project clipboard for a subsequent copy on paste. */
+bool wsap_project_clipboard_copy(wsap_project *proj, const char *path);
+
+/* Moves or copies the clipboard path into dest_dir, recording an undo entry.
+ * Optionally writes the allocated destination path to *out_dst_path (caller
+ * must free()). Returns false if the clipboard is empty or the operation fails. */
+bool wsap_project_clipboard_paste(wsap_project *proj,
+                                  const char *dest_dir,
+                                  char **out_dst_path);
+
+/* Returns true when an undoable file operation is available. */
+bool wsap_project_can_undo(const wsap_project *proj);
+
+/* Returns true when a previously undone file operation can be reapplied. */
+bool wsap_project_can_redo(const wsap_project *proj);
+
+/* Reverts the most recent undoable create, rename, move, or copy operation. */
+bool wsap_project_undo(wsap_project *proj);
+
+/* Reapplies the most recently undone create, rename, move, or copy operation. */
+bool wsap_project_redo(wsap_project *proj);
+
+/* Recursively collects file paths under all roots while skipping .git and basic
+ * .gitignore matches unless include_ignored is true. Passing max_files == 0
+ * caps results at 100000. Release with wsap_project_free_file_list. */
+bool wsap_project_list_files(const wsap_project *proj,
+                             bool include_ignored,
+                             size_t max_files,
+                             char ***out_paths,
+                             size_t *out_count);
+
+/* Releases a file list returned by wsap_project_list_files. Accepts NULL. */
+void wsap_project_free_file_list(char **paths, size_t count);
+
+/* Launches the platform default handler for path using fork and execvp without
+ * invoking a shell. Returns false if path does not exist or exec fails. */
+bool wsap_project_open_with_system(const char *path);
+
+/* Opens the file manager at path's parent directory (or reveals path on macOS)
+ * using fork and execvp without invoking a shell. Returns false on failure. */
+bool wsap_project_reveal_in_file_manager(const char *path);
+
+#endif /* WSAP_IDE_PROJECT_H */

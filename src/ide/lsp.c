@@ -1,0 +1,2324 @@
+#define _XOPEN_SOURCE 700
+
+#include "ide/lsp.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <yyjson.h>
+
+static const char *const k_stdio_args[] = { "--stdio" };
+static const char *const k_server_args[] = { "server" };
+
+static const wsap_lsp_server_spec k_lsp_servers[] = {
+    { "c", "clangd", NULL, 0 },
+    { "cpp", "clangd", NULL, 0 },
+    { "rust", "rust-analyzer", NULL, 0 },
+    { "python", "ty", k_server_args, 1 },
+    { "python", "ruff", k_server_args, 1 },
+    { "python", "pyright-langserver", k_stdio_args, 1 },
+    { "go", "gopls", NULL, 0 },
+    { "lua", "lua-language-server", NULL, 0 },
+    { "typescript", "typescript-language-server", k_stdio_args, 1 },
+    { "javascript", "typescript-language-server", k_stdio_args, 1 },
+    { "zig", "zls", NULL, 0 },
+};
+
+typedef struct bytebuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} bytebuf;
+
+typedef struct pending_req {
+    int64_t id;
+    wsap_lsp_request_kind kind;
+    wsap_lsp_response_cb cb;
+    void *user_data;
+} pending_req;
+
+typedef struct open_doc {
+    char *uri;
+    int32_t version;
+    char *text;
+} open_doc;
+
+struct wsap_lsp_client {
+    pid_t pid;
+    int stdin_fd;
+    int stdout_fd;
+    bool alive;
+    int text_sync_kind; /* LSP TextDocumentSyncKind: 0=none, 1=full, 2=incremental. */
+    bool prepare_rename_supported;
+    char *root_path;
+    char *root_uri;
+    wsap_lsp_callbacks callbacks;
+    int64_t next_id;
+    bytebuf in_buf;
+    bytebuf out_buf;
+    size_t out_pos;
+    pending_req *pending;
+    size_t pending_count;
+    size_t pending_cap;
+    open_doc *docs;
+    size_t doc_count;
+    size_t doc_cap;
+};
+
+static char *dup_str(const char *src)
+{
+    if (!src)
+        return NULL;
+    size_t len = strlen(src);
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    memcpy(out, src, len + 1);
+    return out;
+}
+
+static char *dup_json_str(yyjson_val *v)
+{
+    return yyjson_is_str(v) ? dup_str(yyjson_get_str(v)) : NULL;
+}
+
+static bool bb_append(bytebuf *bb, const char *src, size_t len)
+{
+    if (len == 0)
+        return true;
+    if (len > SIZE_MAX - bb->len - 1)
+        return false;
+    size_t need = bb->len + len + 1;
+    if (need > bb->cap) {
+        size_t cap = bb->cap ? bb->cap : 4096;
+        while (cap < need)
+            cap = (cap > SIZE_MAX / 2) ? need : cap * 2;
+        char *next = realloc(bb->data, cap);
+        if (!next)
+            return false;
+        bb->data = next;
+        bb->cap = cap;
+    }
+    memcpy(bb->data + bb->len, src, len);
+    bb->len += len;
+    bb->data[bb->len] = '\0';
+    return true;
+}
+
+static void bb_consume(bytebuf *bb, size_t n)
+{
+    if (n >= bb->len) {
+        bb->len = 0;
+        if (bb->data)
+            bb->data[0] = '\0';
+        return;
+    }
+    memmove(bb->data, bb->data + n, bb->len - n);
+    bb->len -= n;
+    bb->data[bb->len] = '\0';
+}
+
+static bool executable_in_path(const char *cmd)
+{
+    if (!cmd || !cmd[0])
+        return false;
+    if (strchr(cmd, '/')) {
+        struct stat st;
+        return stat(cmd, &st) == 0 && !S_ISDIR(st.st_mode) && access(cmd, X_OK) == 0;
+    }
+    const char *path = getenv("PATH");
+    if (!path || !path[0])
+        return false;
+    size_t clen = strlen(cmd);
+    const char *p = path;
+    while (*p) {
+        const char *sep = strchr(p, ':');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        if (dlen > 0) {
+            char *cand = malloc(dlen + 1 + clen + 1);
+            if (!cand)
+                return false;
+            memcpy(cand, p, dlen);
+            cand[dlen] = '/';
+            memcpy(cand + dlen + 1, cmd, clen + 1);
+            struct stat st;
+            bool found = (stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
+                          access(cand, X_OK) == 0);
+            free(cand);
+            if (found)
+                return true;
+        }
+        if (!sep)
+            break;
+        p = sep + 1;
+    }
+    return false;
+}
+
+const wsap_lsp_server_spec *wsap_lsp_servers(size_t *out_count)
+{
+    if (out_count)
+        *out_count = sizeof(k_lsp_servers) / sizeof(k_lsp_servers[0]);
+    return k_lsp_servers;
+}
+
+const wsap_lsp_server_spec *wsap_lsp_find_server(const char *lang)
+{
+    if (!lang || !lang[0])
+        return NULL;
+    size_t count = sizeof(k_lsp_servers) / sizeof(k_lsp_servers[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcasecmp(k_lsp_servers[i].language, lang) == 0 &&
+            executable_in_path(k_lsp_servers[i].command)) {
+            return &k_lsp_servers[i];
+        }
+    }
+    return NULL;
+}
+
+const wsap_lsp_server_spec *wsap_lsp_find_secondary_server(
+    const char *lang, const char *primary_cmd)
+{
+    if (!lang || !lang[0])
+        return NULL;
+    size_t count = sizeof(k_lsp_servers) / sizeof(k_lsp_servers[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcasecmp(k_lsp_servers[i].language, lang) != 0)
+            continue;
+        if (primary_cmd && primary_cmd[0] &&
+            strcmp(k_lsp_servers[i].command, primary_cmd) == 0)
+            continue;
+        if (executable_in_path(k_lsp_servers[i].command))
+            return &k_lsp_servers[i];
+    }
+    return NULL;
+}
+
+char *wsap_lsp_path_to_uri(const char *path)
+{
+    if (!path || path[0] != '/')
+        return NULL;
+    bytebuf bb = { 0 };
+    if (!bb_append(&bb, "file://", 7))
+        return NULL;
+    static const char hex[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+            char ch = (char)c;
+            if (!bb_append(&bb, &ch, 1)) {
+                free(bb.data);
+                return NULL;
+            }
+        } else {
+            char enc[3] = { '%', hex[c >> 4], hex[c & 0x0f] };
+            if (!bb_append(&bb, enc, 3)) {
+                free(bb.data);
+                return NULL;
+            }
+        }
+    }
+    return bb.data;
+}
+
+static int hex_val(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+char *wsap_lsp_uri_to_path(const char *uri)
+{
+    if (!uri || strncmp(uri, "file://", 7) != 0)
+        return NULL;
+    const char *p = uri + 7;
+    if (strncmp(p, "localhost/", 10) == 0)
+        p += 9;
+    if (*p != '/')
+        return NULL;
+    size_t len = strlen(p);
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    size_t oi = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] == '%' && i + 2 < len) {
+            int hi = hex_val(p[i + 1]);
+            int lo = hex_val(p[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out[oi++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        out[oi++] = p[i];
+    }
+    out[oi] = '\0';
+    return out;
+}
+
+static bool set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static void set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0)
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static void flush_out(wsap_lsp_client *client)
+{
+    if (!client->alive || client->stdin_fd < 0 || client->out_pos >= client->out_buf.len)
+        return;
+    struct pollfd pfd = { .fd = client->stdin_fd, .events = POLLOUT };
+    if (poll(&pfd, 1, 0) <= 0)
+        return;
+    /* Stop before write if the pipe closed to avoid raising SIGPIPE. */
+    if (pfd.revents & (POLLERR | POLLHUP)) {
+        client->alive = false;
+        return;
+    }
+    while (client->out_pos < client->out_buf.len) {
+        ssize_t nw = write(client->stdin_fd,
+                           client->out_buf.data + client->out_pos,
+                           client->out_buf.len - client->out_pos);
+        if (nw > 0) {
+            client->out_pos += (size_t)nw;
+        } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else if (nw < 0 && errno == EINTR) {
+            continue;
+        } else {
+            client->alive = false;
+            break;
+        }
+    }
+    if (client->out_pos >= client->out_buf.len) {
+        client->out_buf.len = 0;
+        client->out_pos = 0;
+    }
+}
+
+static bool send_json_doc(wsap_lsp_client *client, yyjson_mut_doc *mdoc)
+{
+    if (!client || !client->alive || !mdoc)
+        return false;
+    size_t body_len = 0;
+    char *body = yyjson_mut_write(mdoc, 0, &body_len);
+    if (!body)
+        return false;
+    char header[64];
+    int hlen = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", body_len);
+    bool ok = (hlen > 0) &&
+              bb_append(&client->out_buf, header, (size_t)hlen) &&
+              bb_append(&client->out_buf, body, body_len);
+    free(body);
+    if (ok)
+        flush_out(client);
+    return ok;
+}
+
+static int64_t register_pending(wsap_lsp_client *client,
+                                wsap_lsp_request_kind kind,
+                                wsap_lsp_response_cb cb, void *user_data)
+{
+    if (client->pending_count == client->pending_cap) {
+        size_t ncap = client->pending_cap ? client->pending_cap * 2 : 16;
+        pending_req *next = realloc(client->pending, ncap * sizeof(*next));
+        if (!next)
+            return -1;
+        client->pending = next;
+        client->pending_cap = ncap;
+    }
+    int64_t id = client->next_id++;
+    client->pending[client->pending_count++] = (pending_req){
+        .id = id,
+        .kind = kind,
+        .cb = cb,
+        .user_data = user_data,
+    };
+    return id;
+}
+
+static void pop_last_pending(wsap_lsp_client *client)
+{
+    if (client->pending_count > 0)
+        client->pending_count--;
+}
+
+static int64_t send_request(wsap_lsp_client *client, const char *method,
+                            wsap_lsp_request_kind kind, yyjson_mut_doc *mdoc,
+                            yyjson_mut_val *params, wsap_lsp_response_cb cb,
+                            void *user_data)
+{
+    if (!client || !client->alive) {
+        yyjson_mut_doc_free(mdoc);
+        return -1;
+    }
+    int64_t id = register_pending(client, kind, cb, user_data);
+    if (id < 0) {
+        yyjson_mut_doc_free(mdoc);
+        return -1;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, root);
+    yyjson_mut_obj_add_str(mdoc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_int(mdoc, root, "id", id);
+    yyjson_mut_obj_add_strcpy(mdoc, root, "method", method);
+    if (params)
+        yyjson_mut_obj_add_val(mdoc, root, "params", params);
+    else
+        yyjson_mut_obj_add_null(mdoc, root, "params");
+
+    bool ok = send_json_doc(client, mdoc);
+    yyjson_mut_doc_free(mdoc);
+    if (!ok) {
+        pop_last_pending(client);
+        return -1;
+    }
+    return id;
+}
+
+static bool send_notification(wsap_lsp_client *client, const char *method,
+                              yyjson_mut_doc *mdoc, yyjson_mut_val *params)
+{
+    if (!client || !client->alive) {
+        yyjson_mut_doc_free(mdoc);
+        return false;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, root);
+    yyjson_mut_obj_add_str(mdoc, root, "jsonrpc", "2.0");
+    yyjson_mut_obj_add_strcpy(mdoc, root, "method", method);
+    if (params)
+        yyjson_mut_obj_add_val(mdoc, root, "params", params);
+    bool ok = send_json_doc(client, mdoc);
+    yyjson_mut_doc_free(mdoc);
+    return ok;
+}
+
+static void add_pos(yyjson_mut_doc *mdoc, yyjson_mut_val *obj, const char *key,
+                    wsap_lsp_position pos)
+{
+    yyjson_mut_val *pv = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_uint(mdoc, pv, "line", pos.line);
+    yyjson_mut_obj_add_uint(mdoc, pv, "character", pos.character);
+    yyjson_mut_obj_add_val(mdoc, obj, key, pv);
+}
+
+static void add_range(yyjson_mut_doc *mdoc, yyjson_mut_val *obj,
+                      const char *key, wsap_lsp_range range)
+{
+    yyjson_mut_val *rv = yyjson_mut_obj(mdoc);
+    add_pos(mdoc, rv, "start", range.start);
+    add_pos(mdoc, rv, "end", range.end);
+    yyjson_mut_obj_add_val(mdoc, obj, key, rv);
+}
+
+static void add_text_doc_id(yyjson_mut_doc *mdoc, yyjson_mut_val *obj,
+                            const char *uri)
+{
+    yyjson_mut_val *td = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_strcpy(mdoc, td, "uri", uri);
+    yyjson_mut_obj_add_val(mdoc, obj, "textDocument", td);
+}
+
+static wsap_lsp_position parse_pos(yyjson_val *v)
+{
+    wsap_lsp_position p = { 0, 0 };
+    if (yyjson_is_obj(v)) {
+        yyjson_val *line = yyjson_obj_get(v, "line");
+        yyjson_val *ch = yyjson_obj_get(v, "character");
+        if (yyjson_is_uint(line))
+            p.line = (uint32_t)yyjson_get_uint(line);
+        if (yyjson_is_uint(ch))
+            p.character = (uint32_t)yyjson_get_uint(ch);
+    }
+    return p;
+}
+
+static wsap_lsp_range parse_range(yyjson_val *v)
+{
+    wsap_lsp_range r = { { 0, 0 }, { 0, 0 } };
+    if (yyjson_is_obj(v)) {
+        r.start = parse_pos(yyjson_obj_get(v, "start"));
+        r.end = parse_pos(yyjson_obj_get(v, "end"));
+    }
+    return r;
+}
+
+static char *parse_markup_or_string(yyjson_val *v)
+{
+    if (!v)
+        return NULL;
+    if (yyjson_is_str(v))
+        return dup_str(yyjson_get_str(v));
+    if (yyjson_is_obj(v)) {
+        yyjson_val *val = yyjson_obj_get(v, "value");
+        if (yyjson_is_str(val))
+            return dup_str(yyjson_get_str(val));
+    }
+    if (yyjson_is_arr(v)) {
+        bytebuf bb = { 0 };
+        size_t i, max;
+        yyjson_val *el;
+        yyjson_arr_foreach(v, i, max, el) {
+            char *part = parse_markup_or_string(el);
+            if (!part)
+                continue;
+            if (bb.len > 0)
+                (void)bb_append(&bb, "\n\n", 2);
+            (void)bb_append(&bb, part, strlen(part));
+            free(part);
+        }
+        return bb.data;
+    }
+    return NULL;
+}
+
+static void free_text_edits(wsap_lsp_text_edit *edits, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        free(edits[i].new_text);
+    free(edits);
+}
+
+static void free_workspace_edit(wsap_lsp_workspace_edit *we)
+{
+    for (size_t i = 0; i < we->entry_count; i++) {
+        free(we->entries[i].uri);
+        free_text_edits(we->entries[i].edits, we->entries[i].edit_count);
+    }
+    free(we->entries);
+    memset(we, 0, sizeof(*we));
+}
+
+static void parse_text_edits(yyjson_val *arr, wsap_lsp_text_edit **out,
+                             size_t *out_count)
+{
+    *out = NULL;
+    *out_count = 0;
+    if (!yyjson_is_arr(arr))
+        return;
+    size_t n = yyjson_arr_size(arr);
+    if (n == 0)
+        return;
+    wsap_lsp_text_edit *edits = calloc(n, sizeof(*edits));
+    if (!edits)
+        return;
+    size_t count = 0;
+    size_t i, max;
+    yyjson_val *ev;
+    yyjson_arr_foreach(arr, i, max, ev) {
+        if (!yyjson_is_obj(ev))
+            continue;
+        edits[count].range = parse_range(yyjson_obj_get(ev, "range"));
+        edits[count].new_text = dup_json_str(yyjson_obj_get(ev, "newText"));
+        count++;
+    }
+    *out = edits;
+    *out_count = count;
+}
+
+static void parse_workspace_edit(yyjson_val *v, wsap_lsp_workspace_edit *we)
+{
+    memset(we, 0, sizeof(*we));
+    if (!yyjson_is_obj(v))
+        return;
+
+    yyjson_val *changes = yyjson_obj_get(v, "changes");
+    yyjson_val *doc_changes = yyjson_obj_get(v, "documentChanges");
+    size_t cap = (yyjson_is_obj(changes) ? yyjson_obj_size(changes) : 0) +
+                 (yyjson_is_arr(doc_changes) ? yyjson_arr_size(doc_changes) : 0);
+    if (cap == 0)
+        return;
+    we->entries = calloc(cap, sizeof(*we->entries));
+    if (!we->entries)
+        return;
+
+    if (yyjson_is_obj(changes)) {
+        yyjson_obj_iter it;
+        yyjson_obj_iter_init(changes, &it);
+        yyjson_val *k;
+        while ((k = yyjson_obj_iter_next(&it)) != NULL) {
+            yyjson_val *edits = yyjson_obj_iter_get_val(k);
+            wsap_lsp_workspace_edit_entry *e = &we->entries[we->entry_count++];
+            e->uri = dup_str(yyjson_get_str(k));
+            parse_text_edits(edits, &e->edits, &e->edit_count);
+        }
+    }
+    if (yyjson_is_arr(doc_changes)) {
+        size_t i, max;
+        yyjson_val *dc;
+        yyjson_arr_foreach(doc_changes, i, max, dc) {
+            if (!yyjson_is_obj(dc))
+                continue;
+            yyjson_val *td = yyjson_obj_get(dc, "textDocument");
+            yyjson_val *edits = yyjson_obj_get(dc, "edits");
+            if (!yyjson_is_obj(td) || !yyjson_is_arr(edits))
+                continue;
+            wsap_lsp_workspace_edit_entry *e = &we->entries[we->entry_count++];
+            e->uri = dup_json_str(yyjson_obj_get(td, "uri"));
+            parse_text_edits(edits, &e->edits, &e->edit_count);
+        }
+    }
+}
+
+static void parse_locations(yyjson_val *v, wsap_lsp_location **out,
+                            size_t *out_count)
+{
+    *out = NULL;
+    *out_count = 0;
+    if (!v || yyjson_is_null(v))
+        return;
+    size_t n = yyjson_is_arr(v) ? yyjson_arr_size(v) : (yyjson_is_obj(v) ? 1 : 0);
+    if (n == 0)
+        return;
+    wsap_lsp_location *locs = calloc(n, sizeof(*locs));
+    if (!locs)
+        return;
+    size_t count = 0;
+    if (yyjson_is_obj(v)) {
+        yyjson_val *uri = yyjson_obj_get(v, "uri");
+        if (!uri)
+            uri = yyjson_obj_get(v, "targetUri");
+        yyjson_val *rng = yyjson_obj_get(v, "range");
+        if (!rng)
+            rng = yyjson_obj_get(v, "targetSelectionRange");
+        if (!rng)
+            rng = yyjson_obj_get(v, "targetRange");
+        if (yyjson_is_str(uri)) {
+            locs[count].uri = dup_str(yyjson_get_str(uri));
+            locs[count].range = parse_range(rng);
+            count++;
+        }
+    } else if (yyjson_is_arr(v)) {
+        size_t i, max;
+        yyjson_val *el;
+        yyjson_arr_foreach(v, i, max, el) {
+            if (!yyjson_is_obj(el))
+                continue;
+            yyjson_val *uri = yyjson_obj_get(el, "uri");
+            if (!uri)
+                uri = yyjson_obj_get(el, "targetUri");
+            yyjson_val *rng = yyjson_obj_get(el, "range");
+            if (!rng)
+                rng = yyjson_obj_get(el, "targetSelectionRange");
+            if (!rng)
+                rng = yyjson_obj_get(el, "targetRange");
+            if (yyjson_is_str(uri)) {
+                locs[count].uri = dup_str(yyjson_get_str(uri));
+                locs[count].range = parse_range(rng);
+                count++;
+            }
+        }
+    }
+    *out = locs;
+    *out_count = count;
+}
+
+static void collect_symbols(yyjson_val *arr, const char *parent_name,
+                            wsap_lsp_symbol **out, size_t *count, size_t *cap)
+{
+    if (!yyjson_is_arr(arr))
+        return;
+    size_t i, max;
+    yyjson_val *sv;
+    yyjson_arr_foreach(arr, i, max, sv) {
+        if (!yyjson_is_obj(sv))
+            continue;
+        if (*count == *cap) {
+            size_t ncap = *cap ? *cap * 2 : 16;
+            wsap_lsp_symbol *next = realloc(*out, ncap * sizeof(*next));
+            if (!next)
+                return;
+            *out = next;
+            *cap = ncap;
+        }
+        wsap_lsp_symbol *sym = &(*out)[(*count)++];
+        memset(sym, 0, sizeof(*sym));
+        sym->name = dup_json_str(yyjson_obj_get(sv, "name"));
+        sym->detail = dup_json_str(yyjson_obj_get(sv, "detail"));
+        yyjson_val *cont = yyjson_obj_get(sv, "containerName");
+        sym->container_name = yyjson_is_str(cont)
+            ? dup_str(yyjson_get_str(cont))
+            : dup_str(parent_name);
+        yyjson_val *kind = yyjson_obj_get(sv, "kind");
+        if (yyjson_is_int(kind))
+            sym->kind = (int)yyjson_get_int(kind);
+
+        yyjson_val *loc = yyjson_obj_get(sv, "location");
+        if (yyjson_is_obj(loc)) {
+            sym->uri = dup_json_str(yyjson_obj_get(loc, "uri"));
+            sym->range = parse_range(yyjson_obj_get(loc, "range"));
+            sym->selection_range = sym->range;
+        } else {
+            sym->range = parse_range(yyjson_obj_get(sv, "range"));
+            yyjson_val *sr = yyjson_obj_get(sv, "selectionRange");
+            sym->selection_range = sr ? parse_range(sr) : sym->range;
+        }
+
+        yyjson_val *children = yyjson_obj_get(sv, "children");
+        if (yyjson_is_arr(children)) {
+            const char *pname = sym->name;
+            collect_symbols(children, pname, out, count, cap);
+        }
+    }
+}
+
+static void parse_call_item(yyjson_val *v, wsap_lsp_call_hierarchy_item *item)
+{
+    memset(item, 0, sizeof(*item));
+    if (!yyjson_is_obj(v))
+        return;
+    item->name = dup_json_str(yyjson_obj_get(v, "name"));
+    item->detail = dup_json_str(yyjson_obj_get(v, "detail"));
+    yyjson_val *kind = yyjson_obj_get(v, "kind");
+    if (yyjson_is_int(kind))
+        item->kind = (int)yyjson_get_int(kind);
+    item->uri = dup_json_str(yyjson_obj_get(v, "uri"));
+    item->range = parse_range(yyjson_obj_get(v, "range"));
+    item->selection_range = parse_range(yyjson_obj_get(v, "selectionRange"));
+    item->raw_json = yyjson_val_write(v, 0, NULL);
+}
+
+static void free_call_item(wsap_lsp_call_hierarchy_item *item)
+{
+    free(item->name);
+    free(item->detail);
+    free(item->uri);
+    free(item->raw_json);
+}
+
+static void free_response(wsap_lsp_response *r)
+{
+    free(r->error_message);
+    free(r->raw_result_json);
+    for (size_t i = 0; i < r->location_count; i++)
+        free(r->locations[i].uri);
+    free(r->locations);
+    for (size_t i = 0; i < r->completion_count; i++) {
+        free(r->completions[i].label);
+        free(r->completions[i].detail);
+        free(r->completions[i].insert_text);
+        free(r->completions[i].filter_text);
+        free(r->completions[i].text_edit.new_text);
+    }
+    free(r->completions);
+    free(r->hover.markdown);
+    for (size_t i = 0; i < r->signature_help.signature_count; i++) {
+        free(r->signature_help.signatures[i].label);
+        free(r->signature_help.signatures[i].documentation);
+    }
+    free(r->signature_help.signatures);
+    free(r->prepare_rename_placeholder);
+    free_workspace_edit(&r->workspace_edit);
+    for (size_t i = 0; i < r->code_action_count; i++) {
+        free(r->code_actions[i].title);
+        free(r->code_actions[i].kind);
+        free_workspace_edit(&r->code_actions[i].edit);
+    }
+    free(r->code_actions);
+    free_text_edits(r->edits, r->edit_count);
+    for (size_t i = 0; i < r->symbol_count; i++) {
+        free(r->symbols[i].name);
+        free(r->symbols[i].detail);
+        free(r->symbols[i].container_name);
+        free(r->symbols[i].uri);
+    }
+    free(r->symbols);
+    for (size_t i = 0; i < r->call_item_count; i++)
+        free_call_item(&r->call_items[i]);
+    free(r->call_items);
+    for (size_t i = 0; i < r->call_count; i++) {
+        free_call_item(&r->calls[i].item);
+        free(r->calls[i].from_ranges);
+    }
+    free(r->calls);
+    for (size_t i = 0; i < r->inlay_hint_count; i++)
+        free(r->inlay_hints[i].label);
+    free(r->inlay_hints);
+    for (size_t i = 0; i < r->folding_range_count; i++)
+        free(r->folding_ranges[i].kind);
+    free(r->folding_ranges);
+}
+
+static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
+{
+    if (!res || yyjson_is_null(res))
+        return;
+    resp->raw_result_json = yyjson_val_write(res, 0, NULL);
+
+    switch (resp->kind) {
+    case WSAP_LSP_REQ_COMPLETION: {
+        yyjson_val *items = yyjson_is_arr(res) ? res : yyjson_obj_get(res, "items");
+        if (yyjson_is_arr(items)) {
+            size_t n = yyjson_arr_size(items);
+            resp->completions = n ? calloc(n, sizeof(*resp->completions)) : NULL;
+            if (resp->completions) {
+                size_t i, max;
+                yyjson_val *iv;
+                yyjson_arr_foreach(items, i, max, iv) {
+                    if (!yyjson_is_obj(iv))
+                        continue;
+                    wsap_lsp_completion_item *c = &resp->completions[resp->completion_count++];
+                    c->label = dup_json_str(yyjson_obj_get(iv, "label"));
+                    c->detail = dup_json_str(yyjson_obj_get(iv, "detail"));
+                    c->insert_text = dup_json_str(yyjson_obj_get(iv, "insertText"));
+                    c->filter_text = dup_json_str(yyjson_obj_get(iv, "filterText"));
+                    yyjson_val *te = yyjson_obj_get(iv, "textEdit");
+                    if (yyjson_is_obj(te)) {
+                        yyjson_val *nt = yyjson_obj_get(te, "newText");
+                        yyjson_val *rng = yyjson_obj_get(te, "range");
+                        yyjson_val *ins_rng = yyjson_obj_get(te, "insert");
+                        yyjson_val *rep_rng = yyjson_obj_get(te, "replace");
+                        if (yyjson_is_str(nt) && yyjson_is_obj(rng)) {
+                            c->has_text_edit = true;
+                            c->text_edit.range = parse_range(rng);
+                            c->text_edit.new_text = dup_str(yyjson_get_str(nt));
+                        } else if (yyjson_is_str(nt) && yyjson_is_obj(ins_rng)) {
+                            c->has_text_edit = true;
+                            c->text_edit.range = parse_range(ins_rng);
+                            c->text_edit.new_text = dup_str(yyjson_get_str(nt));
+                            if (yyjson_is_obj(rep_rng)) {
+                                c->has_replace_range = true;
+                                c->replace_range = parse_range(rep_rng);
+                            }
+                        }
+                    }
+                    yyjson_val *kind = yyjson_obj_get(iv, "kind");
+                    if (yyjson_is_int(kind))
+                        c->kind = (int)yyjson_get_int(kind);
+                }
+            }
+        }
+        break;
+    }
+    case WSAP_LSP_REQ_HOVER:
+        if (yyjson_is_obj(res)) {
+            resp->hover.markdown = parse_markup_or_string(yyjson_obj_get(res, "contents"));
+            yyjson_val *rng = yyjson_obj_get(res, "range");
+            if (yyjson_is_obj(rng)) {
+                resp->hover.has_range = true;
+                resp->hover.range = parse_range(rng);
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_SIGNATURE_HELP:
+        if (yyjson_is_obj(res)) {
+            yyjson_val *as = yyjson_obj_get(res, "activeSignature");
+            yyjson_val *ap = yyjson_obj_get(res, "activeParameter");
+            if (yyjson_is_int(as))
+                resp->signature_help.active_signature = (int)yyjson_get_int(as);
+            if (yyjson_is_int(ap))
+                resp->signature_help.active_parameter = (int)yyjson_get_int(ap);
+            yyjson_val *sigs = yyjson_obj_get(res, "signatures");
+            if (yyjson_is_arr(sigs)) {
+                size_t n = yyjson_arr_size(sigs);
+                resp->signature_help.signatures = n ? calloc(n, sizeof(*resp->signature_help.signatures)) : NULL;
+                if (resp->signature_help.signatures) {
+                    size_t i, max;
+                    yyjson_val *sv;
+                    yyjson_arr_foreach(sigs, i, max, sv) {
+                        if (!yyjson_is_obj(sv))
+                            continue;
+                        wsap_lsp_signature_info *si =
+                            &resp->signature_help.signatures[resp->signature_help.signature_count++];
+                        si->label = dup_json_str(yyjson_obj_get(sv, "label"));
+                        si->documentation = parse_markup_or_string(yyjson_obj_get(sv, "documentation"));
+                    }
+                }
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_DEFINITION:
+    case WSAP_LSP_REQ_DECLARATION:
+    case WSAP_LSP_REQ_TYPE_DEFINITION:
+    case WSAP_LSP_REQ_IMPLEMENTATION:
+    case WSAP_LSP_REQ_REFERENCES:
+        parse_locations(res, &resp->locations, &resp->location_count);
+        break;
+    case WSAP_LSP_REQ_PREPARE_RENAME:
+        if (yyjson_is_obj(res)) {
+            yyjson_val *rng = yyjson_obj_get(res, "range");
+            if (yyjson_is_obj(rng)) {
+                resp->has_prepare_rename_range = true;
+                resp->prepare_rename_range = parse_range(rng);
+                resp->prepare_rename_placeholder = dup_json_str(yyjson_obj_get(res, "placeholder"));
+            } else if (yyjson_obj_get(res, "start")) {
+                resp->has_prepare_rename_range = true;
+                resp->prepare_rename_range = parse_range(res);
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_RENAME:
+        parse_workspace_edit(res, &resp->workspace_edit);
+        break;
+    case WSAP_LSP_REQ_CODE_ACTION:
+    case WSAP_LSP_REQ_ORGANIZE_IMPORTS:
+        if (yyjson_is_arr(res)) {
+            size_t n = yyjson_arr_size(res);
+            resp->code_actions = n ? calloc(n, sizeof(*resp->code_actions)) : NULL;
+            if (resp->code_actions) {
+                size_t i, max;
+                yyjson_val *av;
+                yyjson_arr_foreach(res, i, max, av) {
+                    if (!yyjson_is_obj(av))
+                        continue;
+                    wsap_lsp_code_action_info *ca = &resp->code_actions[resp->code_action_count++];
+                    ca->title = dup_json_str(yyjson_obj_get(av, "title"));
+                    ca->kind = dup_json_str(yyjson_obj_get(av, "kind"));
+                    parse_workspace_edit(yyjson_obj_get(av, "edit"), &ca->edit);
+                }
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_FORMATTING:
+    case WSAP_LSP_REQ_RANGE_FORMATTING:
+        parse_text_edits(res, &resp->edits, &resp->edit_count);
+        break;
+    case WSAP_LSP_REQ_DOCUMENT_SYMBOL:
+    case WSAP_LSP_REQ_WORKSPACE_SYMBOL: {
+        size_t cap = 0;
+        collect_symbols(res, NULL, &resp->symbols, &resp->symbol_count, &cap);
+        break;
+    }
+    case WSAP_LSP_REQ_CALL_HIERARCHY_PREPARE:
+        if (yyjson_is_arr(res)) {
+            size_t n = yyjson_arr_size(res);
+            resp->call_items = n ? calloc(n, sizeof(*resp->call_items)) : NULL;
+            if (resp->call_items) {
+                size_t i, max;
+                yyjson_val *cv;
+                yyjson_arr_foreach(res, i, max, cv) {
+                    if (yyjson_is_obj(cv))
+                        parse_call_item(cv, &resp->call_items[resp->call_item_count++]);
+                }
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_CALL_HIERARCHY_INCOMING:
+    case WSAP_LSP_REQ_CALL_HIERARCHY_OUTGOING:
+        if (yyjson_is_arr(res)) {
+            size_t n = yyjson_arr_size(res);
+            resp->calls = n ? calloc(n, sizeof(*resp->calls)) : NULL;
+            if (resp->calls) {
+                const char *edge_key =
+                    (resp->kind == WSAP_LSP_REQ_CALL_HIERARCHY_INCOMING) ? "from" : "to";
+                size_t i, max;
+                yyjson_val *cv;
+                yyjson_arr_foreach(res, i, max, cv) {
+                    if (!yyjson_is_obj(cv))
+                        continue;
+                    wsap_lsp_call_hierarchy_call *call = &resp->calls[resp->call_count++];
+                    parse_call_item(yyjson_obj_get(cv, edge_key), &call->item);
+                    yyjson_val *fr = yyjson_obj_get(cv, "fromRanges");
+                    if (yyjson_is_arr(fr)) {
+                        size_t fn = yyjson_arr_size(fr);
+                        call->from_ranges = fn ? calloc(fn, sizeof(*call->from_ranges)) : NULL;
+                        if (call->from_ranges) {
+                            size_t fi, fmax;
+                            yyjson_val *fv;
+                            yyjson_arr_foreach(fr, fi, fmax, fv) {
+                                if (yyjson_is_obj(fv))
+                                    call->from_ranges[call->from_range_count++] = parse_range(fv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_INLAY_HINT:
+        if (yyjson_is_arr(res)) {
+            size_t n = yyjson_arr_size(res);
+            resp->inlay_hints = n ? calloc(n, sizeof(*resp->inlay_hints)) : NULL;
+            if (resp->inlay_hints) {
+                size_t i, max;
+                yyjson_val *hv;
+                yyjson_arr_foreach(res, i, max, hv) {
+                    if (!yyjson_is_obj(hv))
+                        continue;
+                    wsap_lsp_inlay_hint_info *h = &resp->inlay_hints[resp->inlay_hint_count++];
+                    h->position = parse_pos(yyjson_obj_get(hv, "position"));
+                    yyjson_val *lbl = yyjson_obj_get(hv, "label");
+                    if (yyjson_is_str(lbl)) {
+                        h->label = dup_str(yyjson_get_str(lbl));
+                    } else if (yyjson_is_arr(lbl)) {
+                        bytebuf bb = { 0 };
+                        size_t li, lmax;
+                        yyjson_val *part;
+                        yyjson_arr_foreach(lbl, li, lmax, part) {
+                            yyjson_val *pv = yyjson_is_obj(part) ? yyjson_obj_get(part, "value") : NULL;
+                            if (yyjson_is_str(pv))
+                                (void)bb_append(&bb, yyjson_get_str(pv), yyjson_get_len(pv));
+                        }
+                        h->label = bb.data;
+                    }
+                    yyjson_val *kind = yyjson_obj_get(hv, "kind");
+                    if (yyjson_is_int(kind))
+                        h->kind = (int)yyjson_get_int(kind);
+                    yyjson_val *pl = yyjson_obj_get(hv, "paddingLeft");
+                    yyjson_val *pr = yyjson_obj_get(hv, "paddingRight");
+                    h->padding_left = yyjson_is_true(pl);
+                    h->padding_right = yyjson_is_true(pr);
+                }
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_FOLDING_RANGE:
+        if (yyjson_is_arr(res)) {
+            size_t n = yyjson_arr_size(res);
+            resp->folding_ranges = n ? calloc(n, sizeof(*resp->folding_ranges)) : NULL;
+            if (resp->folding_ranges) {
+                size_t i, max;
+                yyjson_val *fv;
+                yyjson_arr_foreach(res, i, max, fv) {
+                    if (!yyjson_is_obj(fv))
+                        continue;
+                    wsap_lsp_folding_range_info *fr = &resp->folding_ranges[resp->folding_range_count++];
+                    yyjson_val *sl = yyjson_obj_get(fv, "startLine");
+                    yyjson_val *el = yyjson_obj_get(fv, "endLine");
+                    if (yyjson_is_uint(sl))
+                        fr->start_line = (uint32_t)yyjson_get_uint(sl);
+                    if (yyjson_is_uint(el))
+                        fr->end_line = (uint32_t)yyjson_get_uint(el);
+                    fr->kind = dup_json_str(yyjson_obj_get(fv, "kind"));
+                }
+            }
+        }
+        break;
+    case WSAP_LSP_REQ_INITIALIZE:
+    case WSAP_LSP_REQ_SHUTDOWN:
+        break;
+    }
+}
+
+static void parse_initialize_capabilities(wsap_lsp_client *client,
+                                          yyjson_val *result)
+{
+    if (!client || !yyjson_is_obj(result))
+        return;
+    yyjson_val *caps = yyjson_obj_get(result, "capabilities");
+    if (!yyjson_is_obj(caps))
+        return;
+    yyjson_val *sync = yyjson_obj_get(caps, "textDocumentSync");
+    if (yyjson_is_int(sync)) {
+        int kind = (int)yyjson_get_int(sync);
+        if (kind >= 0 && kind <= 2)
+            client->text_sync_kind = kind;
+    } else if (yyjson_is_obj(sync)) {
+        yyjson_val *ch = yyjson_obj_get(sync, "change");
+        if (yyjson_is_int(ch)) {
+            int kind = (int)yyjson_get_int(ch);
+            if (kind >= 0 && kind <= 2)
+                client->text_sync_kind = kind;
+        }
+    }
+    if (client->text_sync_kind != 2) {
+        /* Drop snapshots retained before initialize once full/no sync is confirmed. */
+        for (size_t i = 0; i < client->doc_count; i++) {
+            free(client->docs[i].text);
+            client->docs[i].text = NULL;
+        }
+    }
+    yyjson_val *ren = yyjson_obj_get(caps, "renameProvider");
+    if (yyjson_is_obj(ren)) {
+        yyjson_val *pp = yyjson_obj_get(ren, "prepareProvider");
+        client->prepare_rename_supported = yyjson_is_bool(pp) && yyjson_get_bool(pp);
+    } else {
+        client->prepare_rename_supported = false;
+    }
+}
+
+static void dispatch_message(wsap_lsp_client *client, const char *json, size_t len)
+{
+    yyjson_doc *doc = yyjson_read(json, len, 0);
+    if (!doc)
+        return;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    if (!yyjson_is_obj(root)) {
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    yyjson_val *method_val = yyjson_obj_get(root, "method");
+    yyjson_val *id_val = yyjson_obj_get(root, "id");
+
+    /* Respond to server-initiated requests so servers do not stall. */
+    if (yyjson_is_str(method_val) && id_val && !yyjson_is_null(id_val)) {
+        const char *method = yyjson_get_str(method_val);
+        yyjson_mut_doc *reply = yyjson_mut_doc_new(NULL);
+        if (reply) {
+            yyjson_mut_val *rr = yyjson_mut_obj(reply);
+            yyjson_mut_doc_set_root(reply, rr);
+            yyjson_mut_obj_add_str(reply, rr, "jsonrpc", "2.0");
+            if (yyjson_is_int(id_val))
+                yyjson_mut_obj_add_int(reply, rr, "id", yyjson_get_sint(id_val));
+            else if (yyjson_is_str(id_val))
+                yyjson_mut_obj_add_strcpy(reply, rr, "id", yyjson_get_str(id_val));
+            else
+                yyjson_mut_obj_add_null(reply, rr, "id");
+            if (strcmp(method, "workspace/configuration") == 0) {
+                /* LSP requires an array matching params.items length; bare null
+                 * breaks deserialization in servers such as ty. */
+                yyjson_mut_val *arr = yyjson_mut_arr(reply);
+                yyjson_val *params = yyjson_obj_get(root, "params");
+                yyjson_val *items = yyjson_is_obj(params)
+                    ? yyjson_obj_get(params, "items") : NULL;
+                size_t n = yyjson_is_arr(items) ? yyjson_arr_size(items) : 0u;
+                for (size_t i = 0u; i < n; i++) {
+                    yyjson_mut_arr_add_null(reply, arr);
+                }
+                yyjson_mut_obj_add_val(reply, rr, "result", arr);
+            } else {
+                yyjson_mut_obj_add_null(reply, rr, "result");
+            }
+            (void)send_json_doc(client, reply);
+            yyjson_mut_doc_free(reply);
+        }
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    /* Server notification. */
+    if (yyjson_is_str(method_val)) {
+        const char *method = yyjson_get_str(method_val);
+        yyjson_val *params = yyjson_obj_get(root, "params");
+        if (strcmp(method, "textDocument/publishDiagnostics") == 0 &&
+            client->callbacks.on_diagnostics && yyjson_is_obj(params)) {
+            const char *uri = yyjson_get_str(yyjson_obj_get(params, "uri"));
+            yyjson_val *darr = yyjson_obj_get(params, "diagnostics");
+            size_t n = yyjson_is_arr(darr) ? yyjson_arr_size(darr) : 0;
+            wsap_lsp_diagnostic *diags = n ? calloc(n, sizeof(*diags)) : NULL;
+            size_t count = 0;
+            if (diags && yyjson_is_arr(darr)) {
+                size_t i, max;
+                yyjson_val *dv;
+                yyjson_arr_foreach(darr, i, max, dv) {
+                    if (!yyjson_is_obj(dv))
+                        continue;
+                    wsap_lsp_diagnostic *d = &diags[count++];
+                    d->range = parse_range(yyjson_obj_get(dv, "range"));
+                    yyjson_val *sev = yyjson_obj_get(dv, "severity");
+                    if (yyjson_is_int(sev))
+                        d->severity = (int)yyjson_get_int(sev);
+                    yyjson_val *code = yyjson_obj_get(dv, "code");
+                    if (yyjson_is_str(code)) {
+                        d->code = dup_str(yyjson_get_str(code));
+                    } else if (yyjson_is_int(code)) {
+                        char buf[32];
+                        snprintf(buf, sizeof(buf), "%lld", (long long)yyjson_get_sint(code));
+                        d->code = dup_str(buf);
+                    }
+                    d->source = dup_json_str(yyjson_obj_get(dv, "source"));
+                    d->message = dup_json_str(yyjson_obj_get(dv, "message"));
+                }
+            }
+            if (uri)
+                client->callbacks.on_diagnostics(uri, diags, count,
+                                                 client->callbacks.user_data);
+            for (size_t i = 0; i < count; i++) {
+                free(diags[i].code);
+                free(diags[i].source);
+                free(diags[i].message);
+            }
+            free(diags);
+        } else if ((strcmp(method, "window/logMessage") == 0 ||
+                    strcmp(method, "window/showMessage") == 0) &&
+                   client->callbacks.on_message && yyjson_is_obj(params)) {
+            yyjson_val *tv = yyjson_obj_get(params, "type");
+            const char *msg = yyjson_get_str(yyjson_obj_get(params, "message"));
+            if (msg)
+                client->callbacks.on_message(yyjson_is_int(tv) ? (int)yyjson_get_int(tv) : 3,
+                                             msg, client->callbacks.user_data);
+        }
+        yyjson_doc_free(doc);
+        return;
+    }
+
+    /* Correlated response. */
+    if (yyjson_is_int(id_val)) {
+        int64_t id = yyjson_get_sint(id_val);
+        pending_req req = { 0 };
+        bool found = false;
+        for (size_t i = 0; i < client->pending_count; i++) {
+            if (client->pending[i].id == id) {
+                req = client->pending[i];
+                client->pending[i] = client->pending[--client->pending_count];
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            wsap_lsp_response resp = { .id = id, .kind = req.kind };
+            yyjson_val *err = yyjson_obj_get(root, "error");
+            if (yyjson_is_obj(err)) {
+                resp.has_error = true;
+                yyjson_val *code = yyjson_obj_get(err, "code");
+                if (yyjson_is_int(code))
+                    resp.error_code = (int)yyjson_get_int(code);
+                resp.error_message = dup_json_str(yyjson_obj_get(err, "message"));
+            } else {
+                yyjson_val *res = yyjson_obj_get(root, "result");
+                if (req.kind == WSAP_LSP_REQ_INITIALIZE)
+                    parse_initialize_capabilities(client, res);
+                populate_response(&resp, res);
+            }
+            if (req.cb)
+                req.cb(&resp, req.user_data);
+            else if (client->callbacks.on_response)
+                client->callbacks.on_response(&resp, client->callbacks.user_data);
+            free_response(&resp);
+        }
+    }
+
+    yyjson_doc_free(doc);
+}
+
+static bool path_is_dir(const char *path)
+{
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool path_is_exec(const char *path)
+{
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && !S_ISDIR(st.st_mode) &&
+           access(path, X_OK) == 0;
+}
+
+static bool path_exists_file(const char *path)
+{
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && !S_ISDIR(st.st_mode);
+}
+
+bool wsap_python_venv_is_valid(const char *path)
+{
+    if (!path_is_dir(path))
+        return false;
+    size_t len = strlen(path);
+    char *buf = malloc(len + 32u);
+    if (!buf)
+        return false;
+    snprintf(buf, len + 32u, "%s/bin/python", path);
+    bool has_py = path_is_exec(buf);
+    if (!has_py) {
+        snprintf(buf, len + 32u, "%s/bin/python3", path);
+        has_py = path_is_exec(buf);
+    }
+    bool has_marker = false;
+    if (has_py) {
+        snprintf(buf, len + 32u, "%s/pyvenv.cfg", path);
+        has_marker = path_exists_file(buf);
+        if (!has_marker) {
+            snprintf(buf, len + 32u, "%s/bin/activate", path);
+            has_marker = path_exists_file(buf);
+        }
+        if (!has_marker) {
+            snprintf(buf, len + 32u, "%s/conda-meta", path);
+            has_marker = path_is_dir(buf);
+        }
+    }
+    free(buf);
+    return has_py && has_marker;
+}
+
+char *wsap_python_normalize_venv(const char *path)
+{
+    if (!path || !path[0])
+        return NULL;
+    char *copy = dup_str(path);
+    if (!copy)
+        return NULL;
+    size_t len = strlen(copy);
+    while (len > 1u && copy[len - 1u] == '/')
+        copy[--len] = '\0';
+
+    /* Accept an interpreter path such as .venv/bin/python or .venv/bin/python3. */
+    if (!path_is_dir(copy)) {
+        char *slash = strrchr(copy, '/');
+        if (slash && strncmp(slash + 1, "python", 6) == 0) {
+            *slash = '\0';
+            char *bin_slash = strrchr(copy, '/');
+            if (bin_slash && strcmp(bin_slash + 1, "bin") == 0) {
+                *bin_slash = '\0';
+            }
+        }
+    }
+    if (!wsap_python_venv_is_valid(copy)) {
+        free(copy);
+        return NULL;
+    }
+    char *rp = realpath(copy, NULL);
+    if (rp) {
+        free(copy);
+        return rp;
+    }
+    return copy;
+}
+
+static void push_unique_venv(char ***arr, size_t *count, size_t *cap, const char *cand)
+{
+    if (*count >= 32u)
+        return;
+    char *norm = wsap_python_normalize_venv(cand);
+    if (!norm)
+        return;
+    for (size_t i = 0u; i < *count; i++) {
+        if (strcmp((*arr)[i], norm) == 0) {
+            free(norm);
+            return;
+        }
+    }
+    if (*count == *cap) {
+        size_t ncap = *cap ? (*cap * 2u) : 8u;
+        char **next = realloc(*arr, ncap * sizeof(*next));
+        if (!next) {
+            free(norm);
+            return;
+        }
+        *arr = next;
+        *cap = ncap;
+    }
+    (*arr)[(*count)++] = norm;
+}
+
+static void probe_dir_venvs(const char *dir, char ***arr, size_t *count, size_t *cap)
+{
+    static const char *const k_names[] = { ".venv", "venv", ".env", "env" };
+    if (!dir || !dir[0])
+        return;
+    size_t dlen = strlen(dir);
+    for (size_t i = 0u; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+        size_t need = dlen + 1u + strlen(k_names[i]) + 1u;
+        char *cand = malloc(need);
+        if (!cand)
+            return;
+        snprintf(cand, need, "%s/%s",
+                 (dlen == 1u && dir[0] == '/') ? "" : dir, k_names[i]);
+        push_unique_venv(arr, count, cap, cand);
+        free(cand);
+    }
+}
+
+static void scan_venv_container(const char *dir, char ***arr, size_t *count, size_t *cap)
+{
+    if (!path_is_dir(dir) || *count >= 32u)
+        return;
+    DIR *dp = opendir(dir);
+    if (!dp)
+        return;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL && *count < 32u) {
+        if (ent->d_name[0] == '.')
+            continue;
+        size_t need = strlen(dir) + 1u + strlen(ent->d_name) + 1u;
+        char *cand = malloc(need);
+        if (!cand)
+            break;
+        snprintf(cand, need, "%s/%s", dir, ent->d_name);
+        push_unique_venv(arr, count, cap, cand);
+        free(cand);
+    }
+    closedir(dp);
+}
+
+static void strip_parent_dir(char *path)
+{
+    size_t len = strlen(path);
+    while (len > 1u && path[len - 1u] == '/')
+        path[--len] = '\0';
+    char *slash = strrchr(path, '/');
+    if (!slash) {
+        path[0] = '\0';
+    } else if (slash == path) {
+        path[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+}
+
+size_t wsap_python_list_venvs(const char *project_root, const char *file_path,
+                              char ***out_paths)
+{
+    if (!out_paths)
+        return 0u;
+    *out_paths = NULL;
+    char **arr = NULL;
+    size_t count = 0u;
+    size_t cap = 0u;
+
+    /* Walk from active file directory up to project_root (if inside). */
+    char *root_norm = (project_root && project_root[0]) ? realpath(project_root, NULL) : NULL;
+    const char *eff_root = root_norm ? root_norm : project_root;
+    if (file_path && file_path[0]) {
+        char *dir = realpath(file_path, NULL);
+        if (!dir)
+            dir = dup_str(file_path);
+        if (dir) {
+            if (!path_is_dir(dir))
+                strip_parent_dir(dir);
+            for (int depth = 0; depth < 12 && dir[0]; depth++) {
+                probe_dir_venvs(dir, &arr, &count, &cap);
+                if (eff_root && strcmp(dir, eff_root) == 0)
+                    break;
+                if (strcmp(dir, "/") == 0)
+                    break;
+                strip_parent_dir(dir);
+            }
+            free(dir);
+        }
+    }
+
+    /* Probe project_root and up to two parents for monorepo backend/ layouts. */
+    if (eff_root && eff_root[0]) {
+        char *cur = dup_str(eff_root);
+        if (cur) {
+            for (int up = 0; up < 3 && cur[0]; up++) {
+                probe_dir_venvs(cur, &arr, &count, &cap);
+                if (strcmp(cur, "/") == 0)
+                    break;
+                strip_parent_dir(cur);
+            }
+            free(cur);
+        }
+    }
+    free(root_norm);
+
+    const char *venv_env = getenv("VIRTUAL_ENV");
+    if (venv_env && venv_env[0])
+        push_unique_venv(&arr, &count, &cap, venv_env);
+    const char *conda_env = getenv("CONDA_PREFIX");
+    if (conda_env && conda_env[0])
+        push_unique_venv(&arr, &count, &cap, conda_env);
+
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        static const char *const k_dirs[] = {
+            ".virtualenvs",
+            ".local/share/virtualenvs",
+            "miniconda3/envs",
+            "anaconda3/envs",
+            "miniforge3/envs",
+        };
+        for (size_t i = 0u; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
+            size_t need = strlen(home) + 1u + strlen(k_dirs[i]) + 1u;
+            char *p = malloc(need);
+            if (!p)
+                break;
+            snprintf(p, need, "%s/%s", home, k_dirs[i]);
+            scan_venv_container(p, &arr, &count, &cap);
+            free(p);
+        }
+    }
+
+    *out_paths = arr;
+    return count;
+}
+
+void wsap_python_free_venvs(char **paths, size_t count)
+{
+    if (!paths)
+        return;
+    for (size_t i = 0u; i < count; i++)
+        free(paths[i]);
+    free(paths);
+}
+
+char *wsap_python_detect_venv(const char *project_root, const char *file_path,
+                              const char *configured_venv)
+{
+    if (configured_venv && configured_venv[0]) {
+        char *norm = wsap_python_normalize_venv(configured_venv);
+        if (norm)
+            return norm;
+    }
+    char **list = NULL;
+    size_t count = wsap_python_list_venvs(project_root, file_path, &list);
+    char *best = NULL;
+    if (count > 0u) {
+        best = dup_str(list[0]);
+    }
+    wsap_python_free_venvs(list, count);
+    return best;
+}
+
+static bool lsp_start_impl(const char *command, const char *const *args,
+                           size_t arg_count, const char *root_path,
+                           const char *python_venv,
+                           const wsap_lsp_callbacks *callbacks,
+                           wsap_lsp_client **out_client)
+{
+    if (!command || !command[0] || !out_client)
+        return false;
+    *out_client = NULL;
+
+    int in_pipe[2] = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        return false;
+    }
+    set_cloexec(in_pipe[1]);
+    set_cloexec(out_pipe[0]);
+
+    char **argv = calloc(arg_count + 2, sizeof(*argv));
+    if (!argv) {
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        return false;
+    }
+    argv[0] = (char *)command;
+    for (size_t i = 0; i < arg_count; i++)
+        argv[i + 1] = (char *)args[i];
+    argv[arg_count + 1] = NULL;
+
+    char *child_path = NULL;
+    if (python_venv && python_venv[0]) {
+        const char *orig_path = getenv("PATH");
+        size_t need = strlen(python_venv) + sizeof("/bin:") +
+                      (orig_path ? strlen(orig_path) : 0u) + 1u;
+        child_path = malloc(need);
+        if (child_path) {
+            if (orig_path && orig_path[0])
+                snprintf(child_path, need, "%s/bin:%s", python_venv, orig_path);
+            else
+                snprintf(child_path, need, "%s/bin", python_venv);
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(child_path);
+        free(argv);
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        (void)dup2(in_pipe[0], STDIN_FILENO);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_pipe[0]); close(in_pipe[1]);
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (python_venv && python_venv[0]) {
+            (void)setenv("VIRTUAL_ENV", python_venv, 1);
+            if (child_path)
+                (void)setenv("PATH", child_path, 1);
+        }
+        if (root_path && root_path[0])
+            (void)chdir(root_path);
+        execvp(command, argv);
+        _exit(127);
+    }
+
+    free(child_path);
+    free(argv);
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    (void)set_nonblock(in_pipe[1]);
+    (void)set_nonblock(out_pipe[0]);
+
+    wsap_lsp_client *client = calloc(1, sizeof(*client));
+    if (!client) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        kill(pid, SIGTERM);
+        waitpid(pid, NULL, 0);
+        return false;
+    }
+    client->pid = pid;
+    client->stdin_fd = in_pipe[1];
+    client->stdout_fd = out_pipe[0];
+    client->alive = true;
+    client->text_sync_kind = 1;
+    client->next_id = 1;
+    if (root_path && root_path[0]) {
+        client->root_path = dup_str(root_path);
+        client->root_uri = wsap_lsp_path_to_uri(root_path);
+    }
+    if (callbacks)
+        client->callbacks = *callbacks;
+    *out_client = client;
+    return true;
+}
+
+bool wsap_lsp_start(const char *command, const char *const *args,
+                    size_t arg_count, const char *root_path,
+                    const wsap_lsp_callbacks *callbacks,
+                    wsap_lsp_client **out_client)
+{
+    return lsp_start_impl(command, args, arg_count, root_path, NULL,
+                          callbacks, out_client);
+}
+
+bool wsap_lsp_start_spec_env(const wsap_lsp_server_spec *spec, const char *root_dir,
+                             const char *python_venv,
+                             const wsap_lsp_callbacks *cbs,
+                             wsap_lsp_client **out_client)
+{
+    if (!spec) {
+        if (out_client)
+            *out_client = NULL;
+        return false;
+    }
+    const char *venv = (python_venv && python_venv[0] &&
+                        strcasecmp(spec->language, "python") == 0)
+        ? python_venv : NULL;
+    return lsp_start_impl(spec->command, spec->args, spec->arg_count,
+                          root_dir, venv, cbs, out_client);
+}
+
+bool wsap_lsp_start_spec(const wsap_lsp_server_spec *spec, const char *root_dir,
+                         const wsap_lsp_callbacks *cbs,
+                         wsap_lsp_client **out_client)
+{
+    return wsap_lsp_start_spec_env(spec, root_dir, NULL, cbs, out_client);
+}
+
+bool wsap_lsp_start_lang(const char *lang, const char *root_path,
+                         const wsap_lsp_callbacks *callbacks,
+                         wsap_lsp_client **out_client)
+{
+    return wsap_lsp_start_spec(wsap_lsp_find_server(lang), root_path,
+                               callbacks, out_client);
+}
+
+void wsap_lsp_destroy(wsap_lsp_client *client)
+{
+    if (!client)
+        return;
+    if (client->alive && client->stdin_fd >= 0) {
+        yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+        if (mdoc)
+            (void)send_notification(client, "exit", mdoc, NULL);
+    }
+    if (client->stdin_fd >= 0)
+        close(client->stdin_fd);
+    if (client->stdout_fd >= 0)
+        close(client->stdout_fd);
+    if (client->pid > 0) {
+        kill(client->pid, SIGTERM);
+        int status = 0;
+        while (waitpid(client->pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    free(client->root_path);
+    free(client->root_uri);
+    free(client->in_buf.data);
+    free(client->out_buf.data);
+    free(client->pending);
+    for (size_t i = 0; i < client->doc_count; i++) {
+        free(client->docs[i].uri);
+        free(client->docs[i].text);
+    }
+    free(client->docs);
+    free(client);
+}
+
+int wsap_lsp_poll_fd(const wsap_lsp_client *client)
+{
+    return (client && client->alive) ? client->stdout_fd : -1;
+}
+
+bool wsap_lsp_is_alive(const wsap_lsp_client *client)
+{
+    return client && client->alive;
+}
+
+static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_len)
+{
+    const char *p = hdr;
+    const char *end = hdr + hdr_len;
+    while (p < end) {
+        const char *eol = memchr(p, '\n', (size_t)(end - p));
+        size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
+        if (line_len > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
+            const char *vp = p + 15;
+            while (vp < p + line_len && (*vp == ' ' || *vp == '\t'))
+                vp++;
+            char *num_end = NULL;
+            unsigned long val = strtoul(vp, &num_end, 10);
+            if (num_end != vp) {
+                *out_len = (size_t)val;
+                return true;
+            }
+        }
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    return false;
+}
+
+int wsap_lsp_poll(wsap_lsp_client *client)
+{
+    if (!client || !client->alive)
+        return -1;
+    flush_out(client);
+
+    char tmp[8192];
+    bool hit_eof = false;
+    for (;;) {
+        ssize_t nr = read(client->stdout_fd, tmp, sizeof(tmp));
+        if (nr > 0) {
+            if (!bb_append(&client->in_buf, tmp, (size_t)nr)) {
+                client->alive = false;
+                return -1;
+            }
+        } else if (nr == 0) {
+            hit_eof = true;
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            client->alive = false;
+            return -1;
+        }
+    }
+
+    int dispatched = 0;
+    while (client->in_buf.len > 0) {
+        const char *sep = strstr(client->in_buf.data, "\r\n\r\n");
+        if (!sep)
+            break;
+        size_t hdr_len = (size_t)(sep - client->in_buf.data);
+        size_t content_len = 0;
+        if (!parse_content_length(client->in_buf.data, hdr_len, &content_len)) {
+            bb_consume(&client->in_buf, hdr_len + 4);
+            continue;
+        }
+        size_t frame_len = hdr_len + 4 + content_len;
+        if (client->in_buf.len < frame_len)
+            break;
+        dispatch_message(client, client->in_buf.data + hdr_len + 4, content_len);
+        bb_consume(&client->in_buf, frame_len);
+        dispatched++;
+    }
+
+    if (hit_eof) {
+        client->alive = false;
+        return dispatched > 0 ? dispatched : -1;
+    }
+    return dispatched;
+}
+
+static open_doc *doc_find(wsap_lsp_client *client, const char *uri)
+{
+    for (size_t i = 0; i < client->doc_count; i++) {
+        if (strcmp(client->docs[i].uri, uri) == 0)
+            return &client->docs[i];
+    }
+    return NULL;
+}
+
+static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,
+                               int32_t version)
+{
+    open_doc *existing = doc_find(client, uri);
+    if (existing) {
+        existing->version = version;
+        return version;
+    }
+    if (client->doc_count == client->doc_cap) {
+        size_t ncap = client->doc_cap ? client->doc_cap * 2 : 16;
+        open_doc *next = realloc(client->docs, ncap * sizeof(*next));
+        if (!next)
+            return version;
+        client->docs = next;
+        client->doc_cap = ncap;
+    }
+    client->docs[client->doc_count].uri = dup_str(uri);
+    client->docs[client->doc_count].version = version;
+    client->docs[client->doc_count].text = NULL;
+    client->doc_count++;
+    return version;
+}
+
+static void doc_set_text(wsap_lsp_client *client, const char *uri, const char *text)
+{
+    open_doc *d = doc_find(client, uri);
+    if (!d)
+        return;
+    char *copy = text ? dup_str(text) : NULL;
+    free(d->text);
+    d->text = copy;
+}
+
+static bool is_utf8_cont_byte(unsigned char c)
+{
+    return (c & 0xC0u) == 0x80u;
+}
+
+static void advance_utf16_pos(const char *s, size_t len,
+                              uint32_t *line, uint32_t *col)
+{
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\r') {
+            if (i + 1 < len && s[i + 1] == '\n')
+                i += 2;
+            else
+                i += 1;
+            (*line)++;
+            *col = 0;
+        } else if (c == '\n') {
+            i += 1;
+            (*line)++;
+            *col = 0;
+        } else if (c < 0x80u) {
+            i += 1;
+            (*col)++;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            i += (i + 2 <= len) ? 2 : (len - i);
+            (*col)++;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            i += (i + 3 <= len) ? 3 : (len - i);
+            (*col)++;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            i += (i + 4 <= len) ? 4 : (len - i);
+            (*col) += 2;
+        } else {
+            i += 1;
+            (*col)++;
+        }
+    }
+}
+
+static int32_t doc_bump_version(wsap_lsp_client *client, const char *uri)
+{
+    open_doc *d = doc_find(client, uri);
+    if (d)
+        return ++d->version;
+    return doc_set_version(client, uri, 2);
+}
+
+static void doc_remove(wsap_lsp_client *client, const char *uri)
+{
+    for (size_t i = 0; i < client->doc_count; i++) {
+        if (strcmp(client->docs[i].uri, uri) == 0) {
+            free(client->docs[i].uri);
+            free(client->docs[i].text);
+            client->docs[i] = client->docs[--client->doc_count];
+            return;
+        }
+    }
+}
+
+int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
+                            void *user_data)
+{
+    if (!client)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_int(mdoc, params, "processId", (int64_t)getpid());
+    if (client->root_uri)
+        yyjson_mut_obj_add_strcpy(mdoc, params, "rootUri", client->root_uri);
+    else
+        yyjson_mut_obj_add_null(mdoc, params, "rootUri");
+    if (client->root_path)
+        yyjson_mut_obj_add_strcpy(mdoc, params, "rootPath", client->root_path);
+    if (client->root_uri) {
+        const char *name = "workspace";
+        if (client->root_path && client->root_path[0]) {
+            const char *slash = strrchr(client->root_path, '/');
+            name = (slash && slash[1]) ? slash + 1 : client->root_path;
+        }
+        yyjson_mut_val *wfs = yyjson_mut_arr(mdoc);
+        yyjson_mut_val *wf = yyjson_mut_obj(mdoc);
+        yyjson_mut_obj_add_strcpy(mdoc, wf, "uri", client->root_uri);
+        yyjson_mut_obj_add_strcpy(mdoc, wf, "name", name);
+        yyjson_mut_arr_add_val(wfs, wf);
+        yyjson_mut_obj_add_val(mdoc, params, "workspaceFolders", wfs);
+    }
+
+    yyjson_mut_val *caps = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *td = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *sync = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, sync, "didSave", true);
+    yyjson_mut_obj_add_val(mdoc, td, "synchronization", sync);
+    yyjson_mut_val *ds = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, ds, "hierarchicalDocumentSymbolSupport", true);
+    yyjson_mut_obj_add_val(mdoc, td, "documentSymbol", ds);
+    yyjson_mut_val *hv = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *cf = yyjson_mut_arr(mdoc);
+    yyjson_mut_arr_add_str(mdoc, cf, "markdown");
+    yyjson_mut_arr_add_str(mdoc, cf, "plaintext");
+    yyjson_mut_obj_add_val(mdoc, hv, "contentFormat", cf);
+    yyjson_mut_obj_add_val(mdoc, td, "hover", hv);
+    yyjson_mut_obj_add_val(mdoc, caps, "textDocument", td);
+    yyjson_mut_obj_add_val(mdoc, params, "capabilities", caps);
+
+    return send_request(client, "initialize", WSAP_LSP_REQ_INITIALIZE,
+                        mdoc, params, cb, user_data);
+}
+
+bool wsap_lsp_initialized(wsap_lsp_client *client)
+{
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return false;
+    return send_notification(client, "initialized", mdoc, yyjson_mut_obj(mdoc));
+}
+
+bool wsap_lsp_did_open(wsap_lsp_client *client, const char *uri,
+                       const char *language_id, const char *text)
+{
+    if (!client || !uri || !language_id || !text)
+        return false;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return false;
+    int32_t ver = doc_set_version(client, uri, 1);
+    if (client->text_sync_kind != 1)
+        doc_set_text(client, uri, text);
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *td = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_strcpy(mdoc, td, "uri", uri);
+    yyjson_mut_obj_add_strcpy(mdoc, td, "languageId", language_id);
+    yyjson_mut_obj_add_int(mdoc, td, "version", ver);
+    yyjson_mut_obj_add_strcpy(mdoc, td, "text", text);
+    yyjson_mut_obj_add_val(mdoc, params, "textDocument", td);
+    return send_notification(client, "textDocument/didOpen", mdoc, params);
+}
+
+bool wsap_lsp_did_change(wsap_lsp_client *client, const char *uri,
+                         const char *text)
+{
+    if (!client || !uri || !text)
+        return false;
+    if (client->text_sync_kind == 0)
+        return true;
+
+    open_doc *d = doc_find(client, uri);
+    const char *prev = (client->text_sync_kind == 2 && d) ? d->text : NULL;
+    size_t nlen = strlen(text);
+    bool use_incremental = false;
+    size_t pref = 0;
+    size_t suff = 0;
+    size_t plen = 0;
+    wsap_lsp_range range = { 0 };
+
+    if (prev) {
+        plen = strlen(prev);
+        if (plen == nlen && memcmp(prev, text, nlen) == 0)
+            return true;
+        while (pref < plen && pref < nlen && prev[pref] == text[pref])
+            pref++;
+        /* Never split a UTF-8 codepoint or CRLF pair at the edit boundary. */
+        while (pref > 0 &&
+               ((pref < plen && is_utf8_cont_byte((unsigned char)prev[pref])) ||
+                (pref < nlen && is_utf8_cont_byte((unsigned char)text[pref])) ||
+                (prev[pref - 1] == '\r' &&
+                 ((pref < plen && prev[pref] == '\n') ||
+                  (pref < nlen && text[pref] == '\n'))))) {
+            pref--;
+        }
+        size_t max_suff = (plen < nlen ? plen : nlen) - pref;
+        while (suff < max_suff && prev[plen - 1 - suff] == text[nlen - 1 - suff])
+            suff++;
+        while (suff > 0 &&
+               (is_utf8_cont_byte((unsigned char)prev[plen - suff]) ||
+                is_utf8_cont_byte((unsigned char)text[nlen - suff]) ||
+                (plen - suff > 0 && prev[plen - suff] == '\n' &&
+                 prev[plen - suff - 1] == '\r') ||
+                (nlen - suff > 0 && text[nlen - suff] == '\n' &&
+                 text[nlen - suff - 1] == '\r'))) {
+            suff--;
+        }
+        if (pref > 0 || suff > 0) {
+            uint32_t sl = 0, sc = 0;
+            advance_utf16_pos(prev, pref, &sl, &sc);
+            uint32_t el = sl, ec = sc;
+            advance_utf16_pos(prev + pref, plen - pref - suff, &el, &ec);
+            range.start = (wsap_lsp_position){ sl, sc };
+            range.end = (wsap_lsp_position){ el, ec };
+            use_incremental = true;
+        }
+    }
+
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return false;
+    int32_t ver = doc_bump_version(client, uri);
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *td = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_strcpy(mdoc, td, "uri", uri);
+    yyjson_mut_obj_add_int(mdoc, td, "version", ver);
+    yyjson_mut_obj_add_val(mdoc, params, "textDocument", td);
+    yyjson_mut_val *cc = yyjson_mut_arr(mdoc);
+    yyjson_mut_val *ev = yyjson_mut_obj(mdoc);
+    if (use_incremental) {
+        yyjson_mut_val *rv = yyjson_mut_obj(mdoc);
+        add_pos(mdoc, rv, "start", range.start);
+        add_pos(mdoc, rv, "end", range.end);
+        yyjson_mut_obj_add_val(mdoc, ev, "range", rv);
+        yyjson_mut_obj_add_strncpy(mdoc, ev, "text", text + pref,
+                                   nlen - pref - suff);
+    } else {
+        yyjson_mut_obj_add_strcpy(mdoc, ev, "text", text);
+    }
+    yyjson_mut_arr_add_val(cc, ev);
+    yyjson_mut_obj_add_val(mdoc, params, "contentChanges", cc);
+    bool sent = send_notification(client, "textDocument/didChange", mdoc, params);
+    if (client->text_sync_kind == 2)
+        doc_set_text(client, uri, text);
+    return sent;
+}
+
+bool wsap_lsp_did_save(wsap_lsp_client *client, const char *uri,
+                       const char *text)
+{
+    if (!client || !uri)
+        return false;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return false;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    if (text)
+        yyjson_mut_obj_add_strcpy(mdoc, params, "text", text);
+    return send_notification(client, "textDocument/didSave", mdoc, params);
+}
+
+bool wsap_lsp_did_close(wsap_lsp_client *client, const char *uri)
+{
+    if (!client || !uri)
+        return false;
+    doc_remove(client, uri);
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return false;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    return send_notification(client, "textDocument/didClose", mdoc, params);
+}
+
+static int64_t send_doc_pos_req(wsap_lsp_client *client, const char *method,
+                                wsap_lsp_request_kind kind, const char *uri,
+                                wsap_lsp_position pos, wsap_lsp_response_cb cb,
+                                void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    add_pos(mdoc, params, "position", pos);
+    return send_request(client, method, kind, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_completion(wsap_lsp_client *c, const char *u,
+                            wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/completion", WSAP_LSP_REQ_COMPLETION, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_hover(wsap_lsp_client *c, const char *u,
+                       wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/hover", WSAP_LSP_REQ_HOVER, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_signature_help(wsap_lsp_client *c, const char *u,
+                                wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/signatureHelp", WSAP_LSP_REQ_SIGNATURE_HELP, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_definition(wsap_lsp_client *c, const char *u,
+                            wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/definition", WSAP_LSP_REQ_DEFINITION, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_declaration(wsap_lsp_client *c, const char *u,
+                             wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/declaration", WSAP_LSP_REQ_DECLARATION, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_type_definition(wsap_lsp_client *c, const char *u,
+                                 wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/typeDefinition", WSAP_LSP_REQ_TYPE_DEFINITION, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_implementation(wsap_lsp_client *c, const char *u,
+                                wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/implementation", WSAP_LSP_REQ_IMPLEMENTATION, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_references(wsap_lsp_client *client, const char *uri,
+                            wsap_lsp_position pos, bool include_declaration,
+                            wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    add_pos(mdoc, params, "position", pos);
+    yyjson_mut_val *ctx = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, ctx, "includeDeclaration", include_declaration);
+    yyjson_mut_obj_add_val(mdoc, params, "context", ctx);
+    return send_request(client, "textDocument/references",
+                        WSAP_LSP_REQ_REFERENCES, mdoc, params, cb, user_data);
+}
+
+bool wsap_lsp_supports_prepare_rename(const wsap_lsp_client *client)
+{
+    return client && client->prepare_rename_supported;
+}
+
+int64_t wsap_lsp_prepare_rename(wsap_lsp_client *c, const char *u,
+                                wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/prepareRename", WSAP_LSP_REQ_PREPARE_RENAME, u, p, cb, ud);
+}
+
+int64_t wsap_lsp_rename(wsap_lsp_client *client, const char *uri,
+                        wsap_lsp_position pos, const char *new_name,
+                        wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client || !uri || !new_name)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    add_pos(mdoc, params, "position", pos);
+    yyjson_mut_obj_add_strcpy(mdoc, params, "newName", new_name);
+    return send_request(client, "textDocument/rename",
+                        WSAP_LSP_REQ_RENAME, mdoc, params, cb, user_data);
+}
+
+static int64_t send_code_action_req(wsap_lsp_client *client, const char *uri,
+                                    wsap_lsp_range range, const char *only_kind,
+                                    wsap_lsp_request_kind kind,
+                                    wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    add_range(mdoc, params, "range", range);
+    yyjson_mut_val *ctx = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, ctx, "diagnostics", yyjson_mut_arr(mdoc));
+    if (only_kind) {
+        yyjson_mut_val *only = yyjson_mut_arr(mdoc);
+        yyjson_mut_arr_add_strcpy(mdoc, only, only_kind);
+        yyjson_mut_obj_add_val(mdoc, ctx, "only", only);
+    }
+    yyjson_mut_obj_add_val(mdoc, params, "context", ctx);
+    return send_request(client, "textDocument/codeAction", kind, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_code_action(wsap_lsp_client *c, const char *u,
+                             wsap_lsp_range r, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_code_action_req(c, u, r, NULL, WSAP_LSP_REQ_CODE_ACTION, cb, ud);
+}
+
+int64_t wsap_lsp_organize_imports(wsap_lsp_client *c, const char *u,
+                                  wsap_lsp_range r, wsap_lsp_response_cb cb, void *ud)
+{
+    return send_code_action_req(c, u, r, "source.organizeImports",
+                                WSAP_LSP_REQ_ORGANIZE_IMPORTS, cb, ud);
+}
+
+int64_t wsap_lsp_formatting(wsap_lsp_client *client, const char *uri,
+                            uint32_t tab_size, bool insert_spaces,
+                            wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    yyjson_mut_val *opts = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_uint(mdoc, opts, "tabSize", tab_size ? tab_size : 4);
+    yyjson_mut_obj_add_bool(mdoc, opts, "insertSpaces", insert_spaces);
+    yyjson_mut_obj_add_val(mdoc, params, "options", opts);
+    return send_request(client, "textDocument/formatting",
+                        WSAP_LSP_REQ_FORMATTING, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_range_formatting(wsap_lsp_client *client, const char *uri,
+                                  wsap_lsp_range range, uint32_t tab_size,
+                                  bool insert_spaces, wsap_lsp_response_cb cb,
+                                  void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    add_range(mdoc, params, "range", range);
+    yyjson_mut_val *opts = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_uint(mdoc, opts, "tabSize", tab_size ? tab_size : 4);
+    yyjson_mut_obj_add_bool(mdoc, opts, "insertSpaces", insert_spaces);
+    yyjson_mut_obj_add_val(mdoc, params, "options", opts);
+    return send_request(client, "textDocument/rangeFormatting",
+                        WSAP_LSP_REQ_RANGE_FORMATTING, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_document_symbol(wsap_lsp_client *client, const char *uri,
+                                 wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    return send_request(client, "textDocument/documentSymbol",
+                        WSAP_LSP_REQ_DOCUMENT_SYMBOL, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_workspace_symbol(wsap_lsp_client *client, const char *query,
+                                  wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_strcpy(mdoc, params, "query", query ? query : "");
+    return send_request(client, "workspace/symbol",
+                        WSAP_LSP_REQ_WORKSPACE_SYMBOL, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_call_hierarchy_prepare(wsap_lsp_client *c, const char *u,
+                                        wsap_lsp_position p,
+                                        wsap_lsp_response_cb cb, void *ud)
+{
+    return send_doc_pos_req(c, "textDocument/prepareCallHierarchy",
+                            WSAP_LSP_REQ_CALL_HIERARCHY_PREPARE, u, p, cb, ud);
+}
+
+static int64_t send_call_hierarchy_edge(wsap_lsp_client *client,
+                                        const char *method,
+                                        wsap_lsp_request_kind kind,
+                                        const char *item_json,
+                                        wsap_lsp_response_cb cb,
+                                        void *user_data)
+{
+    if (!client || !item_json)
+        return -1;
+    yyjson_doc *idoc = yyjson_read(item_json, strlen(item_json), 0);
+    if (!idoc)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc) {
+        yyjson_doc_free(idoc);
+        return -1;
+    }
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *item_copy = yyjson_val_mut_copy(mdoc, yyjson_doc_get_root(idoc));
+    yyjson_doc_free(idoc);
+    yyjson_mut_obj_add_val(mdoc, params, "item", item_copy);
+    return send_request(client, method, kind, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_call_hierarchy_incoming(wsap_lsp_client *c, const char *json,
+                                         wsap_lsp_response_cb cb, void *ud)
+{
+    return send_call_hierarchy_edge(c, "callHierarchy/incomingCalls",
+                                    WSAP_LSP_REQ_CALL_HIERARCHY_INCOMING,
+                                    json, cb, ud);
+}
+
+int64_t wsap_lsp_call_hierarchy_outgoing(wsap_lsp_client *c, const char *json,
+                                         wsap_lsp_response_cb cb, void *ud)
+{
+    return send_call_hierarchy_edge(c, "callHierarchy/outgoingCalls",
+                                    WSAP_LSP_REQ_CALL_HIERARCHY_OUTGOING,
+                                    json, cb, ud);
+}
+
+int64_t wsap_lsp_inlay_hint(wsap_lsp_client *client, const char *uri,
+                            wsap_lsp_range range, wsap_lsp_response_cb cb,
+                            void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    add_range(mdoc, params, "range", range);
+    return send_request(client, "textDocument/inlayHint",
+                        WSAP_LSP_REQ_INLAY_HINT, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_folding_range(wsap_lsp_client *client, const char *uri,
+                               wsap_lsp_response_cb cb, void *user_data)
+{
+    if (!client || !uri)
+        return -1;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    add_text_doc_id(mdoc, params, uri);
+    return send_request(client, "textDocument/foldingRange",
+                        WSAP_LSP_REQ_FOLDING_RANGE, mdoc, params, cb, user_data);
+}
+
+int64_t wsap_lsp_shutdown(wsap_lsp_client *client, wsap_lsp_response_cb cb,
+                          void *user_data)
+{
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return -1;
+    return send_request(client, "shutdown", WSAP_LSP_REQ_SHUTDOWN,
+                        mdoc, NULL, cb, user_data);
+}

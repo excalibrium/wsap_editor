@@ -1,0 +1,2303 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "ide/git.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifdef WSAP_HAS_LIBGIT2
+#include <git2.h>
+#endif
+
+struct wsap_git {
+#ifdef WSAP_HAS_LIBGIT2
+    git_repository *repo;
+#endif
+    char *workdir;
+    char last_error[512];
+};
+
+/* Small growable NUL-terminated byte buffer used for patches and CLI output. */
+typedef struct strbuf {
+    char *data;
+    size_t len;
+    size_t cap;
+} strbuf;
+
+static void sb_free(strbuf *sb)
+{
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0;
+    sb->cap = 0;
+}
+
+static bool sb_reserve(strbuf *sb, size_t extra)
+{
+    if (extra > SIZE_MAX - sb->len - 1)
+        return false;
+    size_t needed = sb->len + extra + 1;
+    if (needed <= sb->cap)
+        return true;
+    size_t cap = sb->cap ? sb->cap : 256;
+    while (cap < needed) {
+        if (cap > SIZE_MAX / 2) {
+            cap = needed;
+            break;
+        }
+        cap *= 2;
+    }
+    char *next = realloc(sb->data, cap);
+    if (!next)
+        return false;
+    sb->data = next;
+    sb->cap = cap;
+    return true;
+}
+
+static bool sb_append_mem(strbuf *sb, const char *src, size_t len)
+{
+    if (!sb_reserve(sb, len))
+        return false;
+    if (len > 0)
+        memcpy(sb->data + sb->len, src, len);
+    sb->len += len;
+    sb->data[sb->len] = '\0';
+    return true;
+}
+
+#ifdef WSAP_HAS_LIBGIT2
+static bool sb_append_str(strbuf *sb, const char *src)
+{
+    return sb_append_mem(sb, src, strlen(src));
+}
+
+static bool sb_append_fmt(strbuf *sb, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return false;
+    if (!sb_reserve(sb, (size_t)n))
+        return false;
+    va_start(ap, fmt);
+    vsnprintf(sb->data + sb->len, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    sb->len += (size_t)n;
+    return true;
+}
+#endif
+
+static void set_err(wsap_git *repo, const char *msg)
+{
+    if (!repo)
+        return;
+    if (!msg) {
+        repo->last_error[0] = '\0';
+        return;
+    }
+    snprintf(repo->last_error, sizeof(repo->last_error), "%s", msg);
+}
+
+static char *dup_str(const char *src)
+{
+    if (!src)
+        return NULL;
+    size_t len = strlen(src);
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    memcpy(out, src, len + 1);
+    return out;
+}
+
+static bool set_nonblock(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0)
+        return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static void set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0)
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static bool run_git_cli_workdir(const char *workdir,
+                                const char *const *args, size_t arg_count,
+                                const char *stdin_data, size_t stdin_len,
+                                wsap_git_sync_result *out_result,
+                                char *err_out, size_t err_cap)
+{
+    if (out_result)
+        memset(out_result, 0, sizeof(*out_result));
+    if (err_out && err_cap > 0)
+        err_out[0] = '\0';
+
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    int in_pipe[2] = { -1, -1 };
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
+        return false;
+    }
+    if (stdin_data && stdin_len > 0 && pipe(in_pipe) != 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
+        return false;
+    }
+
+    set_cloexec(out_pipe[0]);
+    set_cloexec(err_pipe[0]);
+    if (in_pipe[1] >= 0)
+        set_cloexec(in_pipe[1]);
+
+    size_t extra = (workdir && workdir[0]) ? 3 : 1;
+    char **argv = calloc(arg_count + extra + 1, sizeof(*argv));
+    if (!argv) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Out of memory");
+        return false;
+    }
+    size_t k = 0;
+    argv[k++] = "git";
+    if (workdir && workdir[0]) {
+        argv[k++] = "-C";
+        argv[k++] = (char *)workdir;
+    }
+    for (size_t i = 0; i < arg_count; i++)
+        argv[k++] = (char *)args[i];
+    argv[k] = NULL;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(argv);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
+        return false;
+    }
+    if (pid == 0) {
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (in_pipe[0] >= 0) {
+            (void)dup2(in_pipe[0], STDIN_FILENO);
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        } else {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
+        }
+        /* Prevent credential helpers from blocking on a terminal prompt. */
+        (void)setenv("GIT_TERMINAL_PROMPT", "0", 1);
+        execvp("git", argv);
+        _exit(127);
+    }
+
+    free(argv);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    if (in_pipe[0] >= 0)
+        close(in_pipe[0]);
+
+    (void)set_nonblock(out_pipe[0]);
+    (void)set_nonblock(err_pipe[0]);
+    if (in_pipe[1] >= 0)
+        (void)set_nonblock(in_pipe[1]);
+
+    strbuf out_sb = { 0 };
+    strbuf err_sb = { 0 };
+    size_t in_pos = 0;
+    bool out_open = true;
+    bool err_open = true;
+    bool in_open = (in_pipe[1] >= 0);
+    char buf[4096];
+
+    while (out_open || err_open || in_open) {
+        struct pollfd pfds[3];
+        nfds_t nfds = 0;
+        int out_idx = -1, err_idx = -1, in_idx = -1;
+        if (out_open) {
+            out_idx = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN };
+        }
+        if (err_open) {
+            err_idx = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN };
+        }
+        if (in_open) {
+            in_idx = (int)nfds;
+            pfds[nfds++] = (struct pollfd){ .fd = in_pipe[1], .events = POLLOUT };
+        }
+        int pr = poll(pfds, nfds, -1);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (in_open && in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
+            ssize_t nw = write(in_pipe[1], stdin_data + in_pos, stdin_len - in_pos);
+            if (nw > 0) {
+                in_pos += (size_t)nw;
+                if (in_pos >= stdin_len) {
+                    close(in_pipe[1]);
+                    in_open = false;
+                }
+            } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                close(in_pipe[1]);
+                in_open = false;
+            }
+        }
+        if (out_open && out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                ssize_t nr = read(out_pipe[0], buf, sizeof(buf));
+                if (nr > 0) {
+                    (void)sb_append_mem(&out_sb, buf, (size_t)nr);
+                } else if (nr == 0) {
+                    close(out_pipe[0]);
+                    out_open = false;
+                    break;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else if (errno != EINTR) {
+                    close(out_pipe[0]);
+                    out_open = false;
+                    break;
+                }
+            }
+        }
+        if (err_open && err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                ssize_t nr = read(err_pipe[0], buf, sizeof(buf));
+                if (nr > 0) {
+                    (void)sb_append_mem(&err_sb, buf, (size_t)nr);
+                } else if (nr == 0) {
+                    close(err_pipe[0]);
+                    err_open = false;
+                    break;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else if (errno != EINTR) {
+                    close(err_pipe[0]);
+                    err_open = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (out_open) close(out_pipe[0]);
+    if (err_open) close(err_pipe[0]);
+    if (in_open) close(in_pipe[1]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    if (exit_code != 0 && err_out && err_cap > 0)
+        snprintf(err_out, err_cap, "%s", err_sb.data ? err_sb.data : "git command failed");
+
+    if (out_result) {
+        out_result->exit_code = exit_code;
+        out_result->stdout_text = out_sb.data ? out_sb.data : dup_str("");
+        out_result->stderr_text = err_sb.data ? err_sb.data : dup_str("");
+    } else {
+        sb_free(&out_sb);
+        sb_free(&err_sb);
+    }
+    return exit_code == 0;
+}
+
+static bool run_git_cli(wsap_git *repo, const char *const *args, size_t arg_count,
+                        const char *stdin_data, size_t stdin_len,
+                        wsap_git_sync_result *out_result)
+{
+    char err[512] = { 0 };
+    bool ok = run_git_cli_workdir(repo ? repo->workdir : NULL, args, arg_count,
+                                  stdin_data, stdin_len, out_result,
+                                  err, sizeof(err));
+    if (!ok)
+        set_err(repo, err[0] ? err : "git command failed");
+    else
+        set_err(repo, NULL);
+    return ok;
+}
+
+void wsap_git_sync_result_free(wsap_git_sync_result *result)
+{
+    if (!result)
+        return;
+    free(result->stdout_text);
+    free(result->stderr_text);
+    memset(result, 0, sizeof(*result));
+}
+
+static wsap_git_err run_sync_cmd(wsap_git *repo, const char *subcmd,
+                                 const char *opt_flag, const char *remote,
+                                 const char *branch,
+                                 wsap_git_sync_result *out_result)
+{
+    if (!repo || !repo->workdir)
+        return WSAP_GIT_ERR_INVALID;
+    const char *args[4];
+    size_t n = 0;
+    args[n++] = subcmd;
+    if (opt_flag)
+        args[n++] = opt_flag;
+    if (remote && remote[0])
+        args[n++] = remote;
+    if (branch && branch[0])
+        args[n++] = branch;
+    return run_git_cli(repo, args, n, NULL, 0, out_result)
+        ? WSAP_GIT_OK
+        : WSAP_GIT_ERR_IO;
+}
+
+wsap_git_err wsap_git_fetch(wsap_git *repo, const char *remote,
+                            wsap_git_sync_result *out_result)
+{
+    return run_sync_cmd(repo, "fetch", NULL, remote, NULL, out_result);
+}
+
+wsap_git_err wsap_git_pull(wsap_git *repo, const char *remote,
+                           const char *branch,
+                           wsap_git_sync_result *out_result)
+{
+    return run_sync_cmd(repo, "pull", NULL, remote, branch, out_result);
+}
+
+wsap_git_err wsap_git_pull_rebase(wsap_git *repo, const char *remote,
+                                  const char *branch,
+                                  wsap_git_sync_result *out_result)
+{
+    return run_sync_cmd(repo, "pull", "--rebase", remote, branch, out_result);
+}
+
+wsap_git_err wsap_git_push(wsap_git *repo, const char *remote,
+                           const char *branch,
+                           wsap_git_sync_result *out_result)
+{
+    return run_sync_cmd(repo, "push", NULL, remote, branch, out_result);
+}
+
+wsap_git_err wsap_git_force_push(wsap_git *repo, const char *remote,
+                                 const char *branch,
+                                 wsap_git_sync_result *out_result)
+{
+    return run_sync_cmd(repo, "push", "--force", remote, branch, out_result);
+}
+
+struct wsap_git_async_job {
+    pthread_t thread;
+    bool thread_started;
+    pthread_mutex_t mu;
+    bool mu_ready;
+    bool done;
+
+    wsap_git_async_op op;
+    char *workdir;
+    char *remote;
+    char *branch;
+
+    wsap_git_async_result result;
+};
+
+static void git_async_free_inputs(wsap_git_async_job *job)
+{
+    free(job->workdir);
+    free(job->remote);
+    free(job->branch);
+    job->workdir = NULL;
+    job->remote = NULL;
+    job->branch = NULL;
+}
+
+static void *git_async_worker(void *arg)
+{
+    wsap_git_async_job *job = arg;
+    const char *subcmd = "fetch";
+    const char *opt_flag = NULL;
+    switch (job->op) {
+    case WSAP_GIT_ASYNC_FETCH:       subcmd = "fetch"; break;
+    case WSAP_GIT_ASYNC_PULL:        subcmd = "pull"; break;
+    case WSAP_GIT_ASYNC_PULL_REBASE: subcmd = "pull"; opt_flag = "--rebase"; break;
+    case WSAP_GIT_ASYNC_PUSH:        subcmd = "push"; break;
+    case WSAP_GIT_ASYNC_FORCE_PUSH:  subcmd = "push"; opt_flag = "--force"; break;
+    default: break;
+    }
+    const char *args[4];
+    size_t n = 0;
+    args[n++] = subcmd;
+    if (opt_flag)
+        args[n++] = opt_flag;
+    if (job->remote && job->remote[0])
+        args[n++] = job->remote;
+    if (job->branch && job->branch[0] && job->op != WSAP_GIT_ASYNC_FETCH)
+        args[n++] = job->branch;
+
+    wsap_git_sync_result sync = { 0 };
+    char err[256] = { 0 };
+    bool ok = run_git_cli_workdir(job->workdir, args, n, NULL, 0, &sync,
+                                  err, sizeof(err));
+
+    pthread_mutex_lock(&job->mu);
+    job->result.op = job->op;
+    job->result.err = ok ? WSAP_GIT_OK : WSAP_GIT_ERR_IO;
+    job->result.sync = sync;
+    snprintf(job->result.error, sizeof(job->result.error), "%s", err);
+    job->done = true;
+    pthread_mutex_unlock(&job->mu);
+    return NULL;
+}
+
+wsap_git_async_job *wsap_git_async_start(const wsap_git *repo,
+                                         wsap_git_async_op op,
+                                         const char *remote,
+                                         const char *branch)
+{
+    if (!repo || !repo->workdir || !repo->workdir[0])
+        return NULL;
+    wsap_git_async_job *job = calloc(1u, sizeof(*job));
+    if (!job)
+        return NULL;
+    if (pthread_mutex_init(&job->mu, NULL) != 0) {
+        free(job);
+        return NULL;
+    }
+    job->mu_ready = true;
+    job->op = op;
+    job->workdir = dup_str(repo->workdir);
+    job->remote = (remote && remote[0]) ? dup_str(remote) : NULL;
+    job->branch = (branch && branch[0]) ? dup_str(branch) : NULL;
+    if (!job->workdir || (remote && remote[0] && !job->remote) ||
+        (branch && branch[0] && !job->branch)) {
+        git_async_free_inputs(job);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+        return NULL;
+    }
+    if (pthread_create(&job->thread, NULL, git_async_worker, job) != 0) {
+        git_async_free_inputs(job);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+        return NULL;
+    }
+    job->thread_started = true;
+    return job;
+}
+
+bool wsap_git_async_is_done(const wsap_git_async_job *job)
+{
+    if (!job)
+        return false;
+    wsap_git_async_job *mj = (wsap_git_async_job *)job;
+    pthread_mutex_lock(&mj->mu);
+    bool done = mj->done;
+    pthread_mutex_unlock(&mj->mu);
+    return done;
+}
+
+wsap_git_async_op wsap_git_async_get_op(const wsap_git_async_job *job)
+{
+    return job ? job->op : WSAP_GIT_ASYNC_FETCH;
+}
+
+bool wsap_git_async_finish(wsap_git_async_job *job,
+                           wsap_git_async_result *out_result)
+{
+    if (!job || !out_result)
+        return false;
+    memset(out_result, 0, sizeof(*out_result));
+    if (job->thread_started) {
+        (void)pthread_join(job->thread, NULL);
+        job->thread_started = false;
+    }
+    *out_result = job->result;
+    memset(&job->result, 0, sizeof(job->result));
+    git_async_free_inputs(job);
+    if (job->mu_ready)
+        pthread_mutex_destroy(&job->mu);
+    free(job);
+    return true;
+}
+
+void wsap_git_async_destroy(wsap_git_async_job *job)
+{
+    if (!job)
+        return;
+    if (job->thread_started) {
+        (void)pthread_join(job->thread, NULL);
+        job->thread_started = false;
+    }
+    wsap_git_sync_result_free(&job->result.sync);
+    git_async_free_inputs(job);
+    if (job->mu_ready)
+        pthread_mutex_destroy(&job->mu);
+    free(job);
+}
+
+const char *wsap_git_workdir(const wsap_git *repo)
+{
+    return repo ? repo->workdir : NULL;
+}
+
+const char *wsap_git_last_error(const wsap_git *repo)
+{
+    return repo ? repo->last_error : "";
+}
+
+void wsap_git_status_free(wsap_git_status_entry *entries, size_t count)
+{
+    if (!entries)
+        return;
+    for (size_t i = 0; i < count; i++)
+        free(entries[i].path);
+    free(entries);
+}
+
+void wsap_git_diff_free(wsap_git_diff *diff)
+{
+    if (!diff)
+        return;
+    free(diff->patch);
+    free(diff->hunks);
+    memset(diff, 0, sizeof(*diff));
+}
+
+void wsap_git_blame_free(wsap_git_blame *blame)
+{
+    if (!blame)
+        return;
+    free(blame->author);
+    free(blame->email);
+    free(blame->summary);
+    memset(blame, 0, sizeof(*blame));
+}
+
+void wsap_git_branches_free(wsap_git_branch *branches, size_t count)
+{
+    if (!branches)
+        return;
+    for (size_t i = 0; i < count; i++)
+        free(branches[i].name);
+    free(branches);
+}
+
+void wsap_git_commits_free(wsap_git_commit_info *commits, size_t count)
+{
+    if (!commits)
+        return;
+    for (size_t i = 0; i < count; i++) {
+        free(commits[i].author);
+        free(commits[i].summary);
+    }
+    free(commits);
+}
+
+void wsap_git_stashes_free(wsap_git_stash *stashes, size_t count)
+{
+    if (!stashes)
+        return;
+    for (size_t i = 0; i < count; i++)
+        free(stashes[i].message);
+    free(stashes);
+}
+
+void wsap_git_worktrees_free(wsap_git_worktree *worktrees, size_t count)
+{
+    if (!worktrees)
+        return;
+    for (size_t i = 0; i < count; i++) {
+        free(worktrees[i].name);
+        free(worktrees[i].path);
+    }
+    free(worktrees);
+}
+
+#ifdef WSAP_HAS_LIBGIT2
+
+static wsap_git_err git2_err(wsap_git *repo, int rc)
+{
+    const git_error *err = git_error_last();
+    if (err && err->message)
+        set_err(repo, err->message);
+    else
+        set_err(repo, "libgit2 operation failed");
+    if (rc == GIT_ENOTFOUND)
+        return WSAP_GIT_ERR_NOT_FOUND;
+    return WSAP_GIT_ERR_GIT;
+}
+
+static bool is_safe_relpath(const char *path)
+{
+    if (!path || path[0] == '\0' || path[0] == '/')
+        return false;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        const char *seg = p;
+        while (*p && *p != '/')
+            p++;
+        size_t len = (size_t)(p - seg);
+        if (len == 2 && seg[0] == '.' && seg[1] == '.')
+            return false;
+    }
+    return true;
+}
+
+static bool remove_tree_recursive(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0)
+        return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode))
+        return unlink(path) == 0;
+    DIR *dir = opendir(path);
+    if (!dir)
+        return false;
+    bool ok = true;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        size_t plen = strlen(path) + 1 + strlen(ent->d_name) + 1;
+        char *child = malloc(plen);
+        if (!child) {
+            ok = false;
+            break;
+        }
+        snprintf(child, plen, "%s/%s", path, ent->d_name);
+        if (!remove_tree_recursive(child))
+            ok = false;
+        free(child);
+    }
+    closedir(dir);
+    if (ok && rmdir(path) != 0)
+        ok = false;
+    return ok;
+}
+
+static char *commit_summary_dup(const git_commit *commit)
+{
+    const char *msg = git_commit_message(commit);
+    if (!msg)
+        return dup_str("");
+    const char *nl = strchr(msg, '\n');
+    size_t len = nl ? (size_t)(nl - msg) : strlen(msg);
+    while (len > 0 && msg[len - 1] == '\r')
+        len--;
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    memcpy(out, msg, len);
+    out[len] = '\0';
+    return out;
+}
+
+static bool get_head_tree(git_repository *repo, git_tree **out_tree)
+{
+    *out_tree = NULL;
+    git_object *obj = NULL;
+    int rc = git_revparse_single(&obj, repo, "HEAD^{tree}");
+    if (rc != 0)
+        return false;
+    *out_tree = (git_tree *)obj;
+    return true;
+}
+
+wsap_git_err wsap_git_init(void)
+{
+    return git_libgit2_init() >= 0 ? WSAP_GIT_OK : WSAP_GIT_ERR_GIT;
+}
+
+void wsap_git_shutdown(void)
+{
+    (void)git_libgit2_shutdown();
+}
+
+wsap_git_err wsap_git_open(const char *path, wsap_git **out_repo)
+{
+    if (!path || !out_repo)
+        return WSAP_GIT_ERR_INVALID;
+    *out_repo = NULL;
+    git_repository *native = NULL;
+    int rc = git_repository_open_ext(&native, path, 0, NULL);
+    if (rc != 0)
+        return rc == GIT_ENOTFOUND ? WSAP_GIT_ERR_NOT_FOUND : WSAP_GIT_ERR_GIT;
+
+    wsap_git *repo = calloc(1, sizeof(*repo));
+    if (!repo) {
+        git_repository_free(native);
+        return WSAP_GIT_ERR_NOMEM;
+    }
+    repo->repo = native;
+    const char *wd = git_repository_workdir(native);
+    if (wd) {
+        repo->workdir = dup_str(wd);
+        if (!repo->workdir) {
+            git_repository_free(native);
+            free(repo);
+            return WSAP_GIT_ERR_NOMEM;
+        }
+        size_t len = strlen(repo->workdir);
+        while (len > 1 && repo->workdir[len - 1] == '/')
+            repo->workdir[--len] = '\0';
+    }
+    *out_repo = repo;
+    return WSAP_GIT_OK;
+}
+
+void wsap_git_close(wsap_git *repo)
+{
+    if (!repo)
+        return;
+    git_repository_free(repo->repo);
+    free(repo->workdir);
+    free(repo);
+}
+
+wsap_git_err wsap_git_status(wsap_git *repo,
+                             wsap_git_status_entry **out_entries,
+                             size_t *out_count)
+{
+    if (!repo || !out_entries || !out_count)
+        return WSAP_GIT_ERR_INVALID;
+    *out_entries = NULL;
+    *out_count = 0;
+
+    git_status_options opts;
+    (void)git_status_options_init(&opts, GIT_STATUS_OPTIONS_VERSION);
+    opts.show = GIT_STATUS_SHOW_INDEX_AND_WORKDIR;
+    opts.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED |
+                 GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS |
+                 GIT_STATUS_OPT_RENAMES_HEAD_TO_INDEX |
+                 GIT_STATUS_OPT_RENAMES_INDEX_TO_WORKDIR;
+
+    git_status_list *list = NULL;
+    int rc = git_status_list_new(&list, repo->repo, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    size_t n = git_status_list_entrycount(list);
+    wsap_git_status_entry *entries = NULL;
+    if (n > 0) {
+        entries = calloc(n, sizeof(*entries));
+        if (!entries) {
+            git_status_list_free(list);
+            set_err(repo, "Out of memory");
+            return WSAP_GIT_ERR_NOMEM;
+        }
+    }
+
+    size_t out_n = 0;
+    for (size_t i = 0; i < n; i++) {
+        const git_status_entry *se = git_status_byindex(list, i);
+        if (!se || se->status == GIT_STATUS_CURRENT)
+            continue;
+        unsigned int st = se->status;
+        uint32_t flags = 0;
+        if (st & (GIT_STATUS_INDEX_NEW | GIT_STATUS_INDEX_MODIFIED |
+                  GIT_STATUS_INDEX_DELETED | GIT_STATUS_INDEX_RENAMED |
+                  GIT_STATUS_INDEX_TYPECHANGE)) {
+            flags |= WSAP_GIT_STATUS_STAGED;
+        }
+        if (st & (GIT_STATUS_WT_MODIFIED | GIT_STATUS_WT_DELETED |
+                  GIT_STATUS_WT_RENAMED | GIT_STATUS_WT_TYPECHANGE)) {
+            flags |= WSAP_GIT_STATUS_UNSTAGED;
+        }
+        if (st & GIT_STATUS_WT_NEW)
+            flags |= WSAP_GIT_STATUS_UNTRACKED | WSAP_GIT_STATUS_NEW;
+        if (st & GIT_STATUS_INDEX_NEW)
+            flags |= WSAP_GIT_STATUS_NEW;
+        if (st & (GIT_STATUS_INDEX_MODIFIED | GIT_STATUS_WT_MODIFIED |
+                  GIT_STATUS_INDEX_TYPECHANGE | GIT_STATUS_WT_TYPECHANGE)) {
+            flags |= WSAP_GIT_STATUS_MODIFIED;
+        }
+        if (st & (GIT_STATUS_INDEX_DELETED | GIT_STATUS_WT_DELETED))
+            flags |= WSAP_GIT_STATUS_DELETED;
+        if (st & (GIT_STATUS_INDEX_RENAMED | GIT_STATUS_WT_RENAMED))
+            flags |= WSAP_GIT_STATUS_RENAMED;
+        if (st & GIT_STATUS_CONFLICTED)
+            flags |= WSAP_GIT_STATUS_CONFLICTED;
+
+        const char *rel = NULL;
+        if (se->head_to_index && se->head_to_index->new_file.path)
+            rel = se->head_to_index->new_file.path;
+        else if (se->index_to_workdir && se->index_to_workdir->new_file.path)
+            rel = se->index_to_workdir->new_file.path;
+        else if (se->head_to_index && se->head_to_index->old_file.path)
+            rel = se->head_to_index->old_file.path;
+        else if (se->index_to_workdir && se->index_to_workdir->old_file.path)
+            rel = se->index_to_workdir->old_file.path;
+        if (!rel)
+            continue;
+
+        entries[out_n].path = dup_str(rel);
+        if (!entries[out_n].path) {
+            wsap_git_status_free(entries, out_n);
+            git_status_list_free(list);
+            set_err(repo, "Out of memory");
+            return WSAP_GIT_ERR_NOMEM;
+        }
+        entries[out_n].status_flags = flags;
+        out_n++;
+    }
+
+    git_status_list_free(list);
+    *out_entries = entries;
+    *out_count = out_n;
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+static wsap_git_err open_file_diff(wsap_git *repo, const char *path, bool staged,
+                                   git_diff **out_diff)
+{
+    *out_diff = NULL;
+    char *path_copy = dup_str(path);
+    if (!path_copy)
+        return WSAP_GIT_ERR_NOMEM;
+    char *paths[] = { path_copy };
+
+    git_diff_options opts;
+    (void)git_diff_options_init(&opts, GIT_DIFF_OPTIONS_VERSION);
+    opts.pathspec.strings = paths;
+    opts.pathspec.count = 1;
+    opts.context_lines = 3;
+    opts.flags = GIT_DIFF_DISABLE_PATHSPEC_MATCH;
+    if (!staged) {
+        opts.flags |= GIT_DIFF_INCLUDE_UNTRACKED |
+                      GIT_DIFF_SHOW_UNTRACKED_CONTENT;
+    }
+
+    git_diff *diff = NULL;
+    int rc = 0;
+    if (staged) {
+        git_tree *head_tree = NULL;
+        (void)get_head_tree(repo->repo, &head_tree);
+        git_index *index = NULL;
+        rc = git_repository_index(&index, repo->repo);
+        if (rc == 0)
+            rc = git_diff_tree_to_index(&diff, repo->repo, head_tree, index, &opts);
+        git_index_free(index);
+        git_tree_free(head_tree);
+    } else {
+        rc = git_diff_index_to_workdir(&diff, repo->repo, NULL, &opts);
+    }
+    free(path_copy);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    *out_diff = diff;
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_diff_file(wsap_git *repo, const char *path, bool staged,
+                                wsap_git_diff *out_diff)
+{
+    if (!repo || !path || !out_diff)
+        return WSAP_GIT_ERR_INVALID;
+    memset(out_diff, 0, sizeof(*out_diff));
+
+    git_diff *diff = NULL;
+    wsap_git_err derr = open_file_diff(repo, path, staged, &diff);
+    if (derr != WSAP_GIT_OK)
+        return derr;
+
+    strbuf patch_sb = { 0 };
+    wsap_git_diff_hunk *hunks = NULL;
+    size_t hunk_count = 0;
+    size_t hunk_cap = 0;
+
+    size_t delta_count = git_diff_num_deltas(diff);
+    for (size_t di = 0; di < delta_count; di++) {
+        git_patch *patch = NULL;
+        if (git_patch_from_diff(&patch, diff, di) != 0 || !patch)
+            continue;
+        git_buf buf = GIT_BUF_INIT;
+        if (git_patch_to_buf(&buf, patch) == 0 && buf.ptr)
+            (void)sb_append_mem(&patch_sb, buf.ptr, buf.size);
+        git_buf_dispose(&buf);
+
+        size_t nh = git_patch_num_hunks(patch);
+        for (size_t hi = 0; hi < nh; hi++) {
+            const git_diff_hunk *gh = NULL;
+            size_t nlines = 0;
+            if (git_patch_get_hunk(&gh, &nlines, patch, hi) != 0 || !gh)
+                continue;
+            /* Derive structured hunks from actual +/- runs so context lines are not marked dirty. */
+            bool run_active = false;
+            bool run_has_add = false;
+            bool run_has_del = false;
+            uint32_t run_start = 0;
+            uint32_t run_add_count = 0;
+            uint32_t cur_new_line = gh->new_start > 0 ? (uint32_t)gh->new_start : 0;
+
+            for (size_t li = 0; li <= nlines; li++) {
+                const git_diff_line *gl = NULL;
+                char origin = GIT_DIFF_LINE_CONTEXT;
+                if (li < nlines) {
+                    if (git_patch_get_line_in_hunk(&gl, patch, hi, li) != 0 || !gl)
+                        continue;
+                    origin = gl->origin;
+                }
+                if (origin == GIT_DIFF_LINE_ADDITION) {
+                    if (!run_active) {
+                        run_active = true;
+                        run_has_add = false;
+                        run_has_del = false;
+                        run_start = gl->new_lineno > 0 ? (uint32_t)gl->new_lineno : cur_new_line;
+                        run_add_count = 0;
+                    }
+                    run_has_add = true;
+                    run_add_count++;
+                    if (gl->new_lineno > 0)
+                        cur_new_line = (uint32_t)gl->new_lineno + 1u;
+                } else if (origin == GIT_DIFF_LINE_DELETION) {
+                    if (!run_active) {
+                        run_active = true;
+                        run_has_add = false;
+                        run_has_del = false;
+                        run_start = cur_new_line > 0 ? cur_new_line : 1u;
+                        run_add_count = 0;
+                    }
+                    run_has_del = true;
+                } else if (origin == GIT_DIFF_LINE_CONTEXT) {
+                    if (run_active) {
+                        if (hunk_count == hunk_cap) {
+                            size_t next_cap = hunk_cap ? hunk_cap * 2 : 8;
+                            wsap_git_diff_hunk *next = realloc(hunks, next_cap * sizeof(*next));
+                            if (!next) {
+                                git_patch_free(patch);
+                                git_diff_free(diff);
+                                free(hunks);
+                                sb_free(&patch_sb);
+                                return WSAP_GIT_ERR_NOMEM;
+                            }
+                            hunks = next;
+                            hunk_cap = next_cap;
+                        }
+                        wsap_git_diff_hunk *h = &hunks[hunk_count++];
+                        h->start_line = run_start;
+                        if (run_has_add && run_has_del) {
+                            h->kind = WSAP_GIT_HUNK_MODIFIED;
+                            h->line_count = run_add_count;
+                        } else if (run_has_add) {
+                            h->kind = WSAP_GIT_HUNK_ADDED;
+                            h->line_count = run_add_count;
+                        } else {
+                            h->kind = WSAP_GIT_HUNK_DELETED;
+                            h->line_count = 1u;
+                        }
+                        run_active = false;
+                    }
+                    if (li < nlines && gl && gl->new_lineno > 0)
+                        cur_new_line = (uint32_t)gl->new_lineno + 1u;
+                }
+            }
+        }
+        git_patch_free(patch);
+    }
+
+    git_diff_free(diff);
+    out_diff->patch = patch_sb.data ? patch_sb.data : dup_str("");
+    out_diff->hunks = hunks;
+    out_diff->hunk_count = hunk_count;
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_stage_file(wsap_git *repo, const char *path)
+{
+    if (!repo || !path || !repo->workdir)
+        return WSAP_GIT_ERR_INVALID;
+    git_index *index = NULL;
+    int rc = git_repository_index(&index, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    size_t full_len = strlen(repo->workdir) + 1 + strlen(path) + 1;
+    char *full = malloc(full_len);
+    if (!full) {
+        git_index_free(index);
+        return WSAP_GIT_ERR_NOMEM;
+    }
+    snprintf(full, full_len, "%s/%s", repo->workdir, path);
+    struct stat st;
+    if (lstat(full, &st) == 0)
+        rc = git_index_add_bypath(index, path);
+    else
+        rc = git_index_remove_bypath(index, path);
+    free(full);
+
+    if (rc == 0)
+        rc = git_index_write(index);
+    git_index_free(index);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_unstage_file(wsap_git *repo, const char *path)
+{
+    if (!repo || !path)
+        return WSAP_GIT_ERR_INVALID;
+
+    git_object *head = NULL;
+    int rc = git_revparse_single(&head, repo->repo, "HEAD");
+    if (rc == 0) {
+        char *path_copy = dup_str(path);
+        if (!path_copy) {
+            git_object_free(head);
+            return WSAP_GIT_ERR_NOMEM;
+        }
+        char *paths[] = { path_copy };
+        git_strarray ps = { .strings = paths, .count = 1 };
+        rc = git_reset_default(repo->repo, head, &ps);
+        free(path_copy);
+        git_object_free(head);
+        if (rc != 0)
+            return git2_err(repo, rc);
+        set_err(repo, NULL);
+        return WSAP_GIT_OK;
+    }
+
+    /* Unborn branch: remove the entry directly from the index. */
+    git_index *index = NULL;
+    rc = git_repository_index(&index, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    rc = git_index_remove_bypath(index, path);
+    if (rc == 0)
+        rc = git_index_write(index);
+    git_index_free(index);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_stage_all(wsap_git *repo)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    git_index *index = NULL;
+    int rc = git_repository_index(&index, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    char dot[] = ".";
+    char *paths[] = { dot };
+    git_strarray ps = { .strings = paths, .count = 1 };
+    rc = git_index_add_all(index, &ps, GIT_INDEX_ADD_DEFAULT, NULL, NULL);
+    if (rc == 0)
+        rc = git_index_update_all(index, &ps, NULL, NULL);
+    if (rc == 0)
+        rc = git_index_write(index);
+    git_index_free(index);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_unstage_all(wsap_git *repo)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    git_tree *head_tree = NULL;
+    git_index *index = NULL;
+    int rc = git_repository_index(&index, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    if (get_head_tree(repo->repo, &head_tree)) {
+        rc = git_index_read_tree(index, head_tree);
+        git_tree_free(head_tree);
+    } else {
+        rc = git_index_clear(index);
+    }
+    if (rc == 0)
+        rc = git_index_write(index);
+    git_index_free(index);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+static void refresh_repo_index(wsap_git *repo)
+{
+    git_index *index = NULL;
+    if (repo && repo->repo && git_repository_index(&index, repo->repo) == 0 && index) {
+        /* Force reload because external `git apply --cached` updates .git/index outside libgit2. */
+        (void)git_index_read(index, 1);
+        git_index_free(index);
+    }
+}
+
+wsap_git_err wsap_git_stage_range(wsap_git *repo, const char *path,
+                                  uint32_t start_line, uint32_t end_line)
+{
+    if (!repo || !path || start_line == 0 || end_line < start_line)
+        return WSAP_GIT_ERR_INVALID;
+
+    git_diff *diff = NULL;
+    wsap_git_err derr = open_file_diff(repo, path, false, &diff);
+    if (derr != WSAP_GIT_OK)
+        return derr;
+
+    if (git_diff_num_deltas(diff) == 0) {
+        git_diff_free(diff);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    git_patch *patch = NULL;
+    int rc = git_patch_from_diff(&patch, diff, 0);
+    if (rc != 0 || !patch) {
+        git_diff_free(diff);
+        return rc != 0 ? git2_err(repo, rc) : WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    const git_diff_delta *delta = git_patch_get_delta(patch);
+    strbuf full_patch = { 0 };
+    strbuf hunks_sb = { 0 };
+    int64_t applied_delta = 0;
+    bool any_selected = false;
+
+    size_t nh = git_patch_num_hunks(patch);
+    for (size_t hi = 0; hi < nh; hi++) {
+        const git_diff_hunk *gh = NULL;
+        size_t nlines = 0;
+        if (git_patch_get_hunk(&gh, &nlines, patch, hi) != 0 || !gh)
+            continue;
+
+        strbuf body = { 0 };
+        uint32_t out_old = 0;
+        uint32_t out_new = 0;
+        uint32_t cur_new = gh->new_start > 0 ? (uint32_t)gh->new_start : 1;
+        bool hunk_selected = false;
+        bool prev_kept = false;
+
+        for (size_t li = 0; li < nlines; li++) {
+            const git_diff_line *gl = NULL;
+            if (git_patch_get_line_in_hunk(&gl, patch, hi, li) != 0 || !gl)
+                continue;
+            char origin = gl->origin;
+            if (origin == GIT_DIFF_LINE_CONTEXT) {
+                (void)sb_append_mem(&body, " ", 1);
+                (void)sb_append_mem(&body, gl->content, gl->content_len);
+                out_old++;
+                out_new++;
+                cur_new++;
+                prev_kept = true;
+            } else if (origin == GIT_DIFF_LINE_ADDITION) {
+                uint32_t ln = gl->new_lineno > 0 ? (uint32_t)gl->new_lineno : cur_new;
+                if (ln >= start_line && ln <= end_line) {
+                    (void)sb_append_mem(&body, "+", 1);
+                    (void)sb_append_mem(&body, gl->content, gl->content_len);
+                    out_new++;
+                    hunk_selected = true;
+                    prev_kept = true;
+                } else {
+                    prev_kept = false;
+                }
+                cur_new++;
+            } else if (origin == GIT_DIFF_LINE_DELETION) {
+                if (cur_new >= start_line && cur_new <= end_line) {
+                    (void)sb_append_mem(&body, "-", 1);
+                    (void)sb_append_mem(&body, gl->content, gl->content_len);
+                    out_old++;
+                    hunk_selected = true;
+                } else {
+                    /* Unselected deletions remain as context lines in the index. */
+                    (void)sb_append_mem(&body, " ", 1);
+                    (void)sb_append_mem(&body, gl->content, gl->content_len);
+                    out_old++;
+                    out_new++;
+                }
+                prev_kept = true;
+            } else if ((origin == GIT_DIFF_LINE_CONTEXT_EOFNL ||
+                        origin == GIT_DIFF_LINE_ADD_EOFNL ||
+                        origin == GIT_DIFF_LINE_DEL_EOFNL) && prev_kept) {
+                (void)sb_append_mem(&body, gl->content, gl->content_len);
+            }
+        }
+
+        if (hunk_selected) {
+            int64_t new_start = gh->old_start + applied_delta;
+            if (out_new == 0)
+                new_start = 0;
+            else if (new_start <= 0)
+                new_start = 1;
+            (void)sb_append_fmt(&hunks_sb, "@@ -%d,%u +%lld,%u @@\n",
+                                gh->old_start, out_old,
+                                (long long)new_start, out_new);
+            (void)sb_append_mem(&hunks_sb, body.data ? body.data : "", body.len);
+            applied_delta += (int64_t)out_new - (int64_t)out_old;
+            any_selected = true;
+        }
+        sb_free(&body);
+    }
+
+    if (!any_selected) {
+        sb_free(&hunks_sb);
+        git_patch_free(patch);
+        git_diff_free(diff);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    bool is_new = (delta && (delta->status == GIT_DELTA_ADDED ||
+                             delta->status == GIT_DELTA_UNTRACKED));
+    (void)sb_append_fmt(&full_patch, "diff --git a/%s b/%s\n", path, path);
+    if (is_new) {
+        (void)sb_append_str(&full_patch, "new file mode 100644\n");
+        (void)sb_append_str(&full_patch, "--- /dev/null\n");
+    } else {
+        (void)sb_append_fmt(&full_patch, "--- a/%s\n", path);
+    }
+    (void)sb_append_fmt(&full_patch, "+++ b/%s\n", path);
+    (void)sb_append_mem(&full_patch, hunks_sb.data, hunks_sb.len);
+    sb_free(&hunks_sb);
+    git_patch_free(patch);
+    git_diff_free(diff);
+
+    git_diff *partial = NULL;
+    rc = git_diff_from_buffer(&partial, full_patch.data, full_patch.len);
+    if (rc == 0) {
+        rc = git_apply(repo->repo, partial, GIT_APPLY_LOCATION_INDEX, NULL);
+        git_diff_free(partial);
+    }
+    if (rc == 0) {
+        sb_free(&full_patch);
+        set_err(repo, NULL);
+        return WSAP_GIT_OK;
+    }
+
+    /* Fall back to git apply when libgit2 rejects a synthesized partial patch. */
+    const char *cli_args[] = { "apply", "--cached", "--unidiff-zero", "-" };
+    bool ok = run_git_cli(repo, cli_args, 4, full_patch.data, full_patch.len, NULL);
+    sb_free(&full_patch);
+    if (ok)
+        refresh_repo_index(repo);
+    return ok ? WSAP_GIT_OK : WSAP_GIT_ERR_GIT;
+}
+
+static wsap_git_err build_single_hunk_patch(wsap_git *repo, const char *path,
+                                            bool staged, size_t hunk_index,
+                                            strbuf *out_patch)
+{
+    memset(out_patch, 0, sizeof(*out_patch));
+    git_diff *diff = NULL;
+    wsap_git_err err = open_file_diff(repo, path, staged, &diff);
+    if (err != WSAP_GIT_OK)
+        return err;
+    if (git_diff_num_deltas(diff) == 0) {
+        git_diff_free(diff);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    git_patch *patch = NULL;
+    int rc = git_patch_from_diff(&patch, diff, 0);
+    if (rc != 0 || !patch) {
+        git_diff_free(diff);
+        return rc != 0 ? git2_err(repo, rc) : WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    size_t nh = git_patch_num_hunks(patch);
+    if (hunk_index >= nh) {
+        git_patch_free(patch);
+        git_diff_free(diff);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    const git_diff_hunk *gh = NULL;
+    size_t nlines = 0;
+    if (git_patch_get_hunk(&gh, &nlines, patch, hunk_index) != 0 || !gh) {
+        git_patch_free(patch);
+        git_diff_free(diff);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    const git_diff_delta *delta = git_patch_get_delta(patch);
+    bool is_new = (delta && (delta->status == GIT_DELTA_ADDED ||
+                             delta->status == GIT_DELTA_UNTRACKED));
+    bool is_deleted = (delta && delta->status == GIT_DELTA_DELETED);
+    const char *old_path = (delta && delta->old_file.path) ? delta->old_file.path : path;
+    const char *new_path = (delta && delta->new_file.path) ? delta->new_file.path : path;
+
+    (void)sb_append_fmt(out_patch, "diff --git a/%s b/%s\n", old_path, new_path);
+    if (is_new) {
+        uint32_t mode = (delta && delta->new_file.mode) ? delta->new_file.mode : 0100644u;
+        (void)sb_append_fmt(out_patch, "new file mode %06o\n", (unsigned)mode);
+        (void)sb_append_str(out_patch, "--- /dev/null\n");
+    } else {
+        if (is_deleted) {
+            uint32_t mode = (delta && delta->old_file.mode) ? delta->old_file.mode : 0100644u;
+            (void)sb_append_fmt(out_patch, "deleted file mode %06o\n", (unsigned)mode);
+        }
+        (void)sb_append_fmt(out_patch, "--- a/%s\n", old_path);
+    }
+    if (is_deleted)
+        (void)sb_append_str(out_patch, "+++ /dev/null\n");
+    else
+        (void)sb_append_fmt(out_patch, "+++ b/%s\n", new_path);
+
+    (void)sb_append_mem(out_patch, gh->header, gh->header_len);
+    if (gh->header_len == 0 || gh->header[gh->header_len - 1] != '\n')
+        (void)sb_append_mem(out_patch, "\n", 1);
+
+    for (size_t li = 0; li < nlines; li++) {
+        const git_diff_line *gl = NULL;
+        if (git_patch_get_line_in_hunk(&gl, patch, hunk_index, li) != 0 || !gl)
+            continue;
+        char origin = gl->origin;
+        if (origin == GIT_DIFF_LINE_CONTEXT ||
+            origin == GIT_DIFF_LINE_ADDITION ||
+            origin == GIT_DIFF_LINE_DELETION) {
+            (void)sb_append_mem(out_patch, &origin, 1);
+            (void)sb_append_mem(out_patch, gl->content, gl->content_len);
+        } else if (origin == GIT_DIFF_LINE_CONTEXT_EOFNL ||
+                   origin == GIT_DIFF_LINE_ADD_EOFNL ||
+                   origin == GIT_DIFF_LINE_DEL_EOFNL) {
+            (void)sb_append_mem(out_patch, gl->content, gl->content_len);
+        }
+    }
+
+    git_patch_free(patch);
+    git_diff_free(diff);
+    return out_patch->data ? WSAP_GIT_OK : WSAP_GIT_ERR_NOMEM;
+}
+
+wsap_git_err wsap_git_apply_hunk(wsap_git *repo, const char *patch,
+                                 bool cached, bool reverse)
+{
+    if (!repo || !patch || !patch[0])
+        return WSAP_GIT_ERR_INVALID;
+    const char *cli_args[4];
+    size_t n = 0;
+    cli_args[n++] = "apply";
+    if (cached)
+        cli_args[n++] = "--cached";
+    if (reverse)
+        cli_args[n++] = "--reverse";
+    cli_args[n++] = "-";
+    if (!run_git_cli(repo, cli_args, n, patch, strlen(patch), NULL))
+        return WSAP_GIT_ERR_GIT;
+    if (cached)
+        refresh_repo_index(repo);
+    return WSAP_GIT_OK;
+}
+
+static wsap_git_err apply_indexed_hunk(wsap_git *repo, const char *path,
+                                       bool staged, size_t hunk_index,
+                                       bool cached, bool reverse)
+{
+    if (!repo || !path || !path[0])
+        return WSAP_GIT_ERR_INVALID;
+    strbuf patch_sb = { 0 };
+    wsap_git_err err = build_single_hunk_patch(repo, path, staged, hunk_index, &patch_sb);
+    if (err != WSAP_GIT_OK) {
+        sb_free(&patch_sb);
+        return err;
+    }
+    err = wsap_git_apply_hunk(repo, patch_sb.data, cached, reverse);
+    sb_free(&patch_sb);
+    return err;
+}
+
+wsap_git_err wsap_git_stage_hunk(wsap_git *repo, const char *path,
+                                 size_t hunk_index)
+{
+    return apply_indexed_hunk(repo, path, false, hunk_index, true, false);
+}
+
+wsap_git_err wsap_git_unstage_hunk(wsap_git *repo, const char *path,
+                                   size_t hunk_index)
+{
+    return apply_indexed_hunk(repo, path, true, hunk_index, true, true);
+}
+
+wsap_git_err wsap_git_discard_hunk(wsap_git *repo, const char *path,
+                                   size_t hunk_index)
+{
+    return apply_indexed_hunk(repo, path, false, hunk_index, false, true);
+}
+
+wsap_git_err wsap_git_restore_file(wsap_git *repo, const char *path)
+{
+    if (!repo || !path)
+        return WSAP_GIT_ERR_INVALID;
+    char *path_copy = dup_str(path);
+    if (!path_copy)
+        return WSAP_GIT_ERR_NOMEM;
+    char *paths[] = { path_copy };
+    git_checkout_options opts;
+    (void)git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
+    opts.checkout_strategy = GIT_CHECKOUT_FORCE;
+    opts.paths.strings = paths;
+    opts.paths.count = 1;
+    int rc = git_checkout_index(repo->repo, NULL, &opts);
+    free(path_copy);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_restore_tracked(wsap_git *repo)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    git_checkout_options opts;
+    (void)git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
+    opts.checkout_strategy = GIT_CHECKOUT_FORCE;
+    int rc = git_checkout_index(repo->repo, NULL, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_trash_untracked(wsap_git *repo)
+{
+    if (!repo || !repo->workdir)
+        return WSAP_GIT_ERR_INVALID;
+    git_status_options opts;
+    (void)git_status_options_init(&opts, GIT_STATUS_OPTIONS_VERSION);
+    opts.show = GIT_STATUS_SHOW_WORKDIR_ONLY;
+    opts.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED |
+                 GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS;
+    git_status_list *list = NULL;
+    int rc = git_status_list_new(&list, repo->repo, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    size_t n = git_status_list_entrycount(list);
+    wsap_git_err err = WSAP_GIT_OK;
+    for (size_t i = 0; i < n; i++) {
+        const git_status_entry *se = git_status_byindex(list, i);
+        if (!se || !(se->status & GIT_STATUS_WT_NEW) || !se->index_to_workdir)
+            continue;
+        const char *rel = se->index_to_workdir->new_file.path;
+        if (!is_safe_relpath(rel)) {
+            err = WSAP_GIT_ERR_INVALID;
+            set_err(repo, "Refused to remove unsafe untracked path");
+            break;
+        }
+        size_t full_len = strlen(repo->workdir) + 1 + strlen(rel) + 1;
+        char *full = malloc(full_len);
+        if (!full) {
+            err = WSAP_GIT_ERR_NOMEM;
+            break;
+        }
+        snprintf(full, full_len, "%s/%s", repo->workdir, rel);
+        if (!remove_tree_recursive(full)) {
+            err = WSAP_GIT_ERR_IO;
+            set_err(repo, strerror(errno));
+        }
+        free(full);
+        if (err != WSAP_GIT_OK)
+            break;
+    }
+
+    git_status_list_free(list);
+    if (err == WSAP_GIT_OK)
+        set_err(repo, NULL);
+    return err;
+}
+
+wsap_git_err wsap_git_commit(wsap_git *repo, const char *message, bool amend,
+                             char out_hash[41])
+{
+    if (!repo || !message || message[0] == '\0')
+        return WSAP_GIT_ERR_INVALID;
+
+    git_signature *sig = NULL;
+    int rc = git_signature_default(&sig, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    git_index *index = NULL;
+    rc = git_repository_index(&index, repo->repo);
+    if (rc != 0) {
+        git_signature_free(sig);
+        return git2_err(repo, rc);
+    }
+
+    git_oid tree_oid;
+    rc = git_index_write_tree(&tree_oid, index);
+    git_index_free(index);
+    if (rc != 0) {
+        git_signature_free(sig);
+        return git2_err(repo, rc);
+    }
+
+    git_tree *tree = NULL;
+    rc = git_tree_lookup(&tree, repo->repo, &tree_oid);
+    if (rc != 0) {
+        git_signature_free(sig);
+        return git2_err(repo, rc);
+    }
+
+    git_oid commit_oid;
+    git_commit *parent = NULL;
+    git_oid head_oid;
+    bool has_head = (git_reference_name_to_id(&head_oid, repo->repo, "HEAD") == 0);
+    if (has_head)
+        rc = git_commit_lookup(&parent, repo->repo, &head_oid);
+
+    if (rc == 0) {
+        if (amend) {
+            if (!parent) {
+                git_tree_free(tree);
+                git_signature_free(sig);
+                set_err(repo, "Cannot amend without an existing HEAD commit");
+                return WSAP_GIT_ERR_NOT_FOUND;
+            }
+            rc = git_commit_amend(&commit_oid, parent, "HEAD",
+                                  NULL, sig, NULL, message, tree);
+        } else if (parent) {
+            rc = git_commit_create_v(&commit_oid, repo->repo, "HEAD",
+                                     sig, sig, NULL, message, tree, 1, parent);
+        } else {
+            rc = git_commit_create_v(&commit_oid, repo->repo, "HEAD",
+                                     sig, sig, NULL, message, tree, 0);
+        }
+    }
+
+    git_commit_free(parent);
+    git_tree_free(tree);
+    git_signature_free(sig);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    if (out_hash)
+        git_oid_tostr(out_hash, 41, &commit_oid);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_blame_file(wsap_git *repo, const char *path, size_t line,
+                                 wsap_git_blame *out_blame)
+{
+    if (!repo || !path || line == 0 || !out_blame)
+        return WSAP_GIT_ERR_INVALID;
+    memset(out_blame, 0, sizeof(*out_blame));
+
+    git_blame_options opts;
+    (void)git_blame_options_init(&opts, GIT_BLAME_OPTIONS_VERSION);
+    git_blame *blame = NULL;
+    int rc = git_blame_file(&blame, repo->repo, path, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    const git_blame_hunk *hunk = git_blame_hunk_byline(blame, line);
+    if (!hunk) {
+        git_blame_free(blame);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+
+    git_oid_tostr(out_blame->hash, sizeof(out_blame->hash), &hunk->final_commit_id);
+    git_oid_tostr(out_blame->short_hash, 8, &hunk->final_commit_id);
+    out_blame->line = line;
+    if (hunk->final_signature) {
+        out_blame->author = dup_str(hunk->final_signature->name);
+        out_blame->email = dup_str(hunk->final_signature->email);
+        out_blame->timestamp = hunk->final_signature->when.time;
+    } else {
+        out_blame->author = dup_str("");
+        out_blame->email = dup_str("");
+    }
+
+    git_commit *commit = NULL;
+    if (!git_oid_is_zero(&hunk->final_commit_id) &&
+        git_commit_lookup(&commit, repo->repo, &hunk->final_commit_id) == 0) {
+        out_blame->summary = commit_summary_dup(commit);
+        git_commit_free(commit);
+    } else {
+        out_blame->summary = dup_str("Not Committed Yet");
+    }
+
+    git_blame_free(blame);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_blame_iter(wsap_git *repo, const char *path,
+                                 wsap_git_blame_hunk_cb cb, void *ud)
+{
+    if (!repo || !path || !cb)
+        return WSAP_GIT_ERR_INVALID;
+
+    git_blame_options opts;
+    (void)git_blame_options_init(&opts, GIT_BLAME_OPTIONS_VERSION);
+    git_blame *blame = NULL;
+    int rc = git_blame_file(&blame, repo->repo, path, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    uint32_t count = git_blame_get_hunk_count(blame);
+    /* Small MRU cache avoids repeated commit lookups for scattered hunks. */
+    struct {
+        git_oid oid;
+        char *summary;
+        bool valid;
+    } cache[16];
+    memset(cache, 0, sizeof(cache));
+    size_t cache_next = 0u;
+
+    for (uint32_t i = 0u; i < count; i++) {
+        const git_blame_hunk *hunk = git_blame_get_hunk_byindex(blame, i);
+        if (!hunk || hunk->lines_in_hunk == 0u)
+            continue;
+
+        wsap_git_blame_hunk_info info = { 0 };
+        git_oid_tostr(info.short_hash, 8, &hunk->final_commit_id);
+        info.start_line = hunk->final_start_line_number;
+        info.line_count = hunk->lines_in_hunk;
+        if (hunk->final_signature) {
+            info.author = hunk->final_signature->name ? hunk->final_signature->name : "";
+            info.timestamp = hunk->final_signature->when.time;
+        } else {
+            info.author = "";
+        }
+
+        if (git_oid_is_zero(&hunk->final_commit_id)) {
+            info.summary = "Not Committed Yet";
+        } else {
+            const char *summary = NULL;
+            for (size_t c = 0u; c < 16u; c++) {
+                if (cache[c].valid && git_oid_equal(&cache[c].oid, &hunk->final_commit_id)) {
+                    summary = cache[c].summary;
+                    break;
+                }
+            }
+            if (!summary) {
+                char *loaded = NULL;
+                git_commit *commit = NULL;
+                if (git_commit_lookup(&commit, repo->repo, &hunk->final_commit_id) == 0) {
+                    loaded = commit_summary_dup(commit);
+                    git_commit_free(commit);
+                }
+                free(cache[cache_next].summary);
+                cache[cache_next].oid = hunk->final_commit_id;
+                cache[cache_next].summary = loaded;
+                cache[cache_next].valid = true;
+                summary = loaded ? loaded : "";
+                cache_next = (cache_next + 1u) % 16u;
+            }
+            info.summary = summary;
+        }
+        cb(&info, ud);
+    }
+
+    for (size_t c = 0u; c < 16u; c++) {
+        free(cache[c].summary);
+    }
+    git_blame_free(blame);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_list_branches(wsap_git *repo,
+                                    wsap_git_branch **out_branches,
+                                    size_t *out_count)
+{
+    if (!repo || !out_branches || !out_count)
+        return WSAP_GIT_ERR_INVALID;
+    *out_branches = NULL;
+    *out_count = 0;
+
+    git_branch_iterator *it = NULL;
+    int rc = git_branch_iterator_new(&it, repo->repo, GIT_BRANCH_ALL);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    wsap_git_branch *arr = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    git_reference *ref = NULL;
+    git_branch_t type;
+
+    while ((rc = git_branch_next(&ref, &type, it)) == 0) {
+        const char *name = NULL;
+        if (git_branch_name(&name, ref) == 0 && name) {
+            if (count == cap) {
+                size_t next_cap = cap ? cap * 2 : 8;
+                wsap_git_branch *next = realloc(arr, next_cap * sizeof(*next));
+                if (!next) {
+                    git_reference_free(ref);
+                    git_branch_iterator_free(it);
+                    wsap_git_branches_free(arr, count);
+                    return WSAP_GIT_ERR_NOMEM;
+                }
+                arr = next;
+                cap = next_cap;
+            }
+            arr[count].name = dup_str(name);
+            arr[count].is_remote = (type == GIT_BRANCH_REMOTE);
+            arr[count].is_head = (type == GIT_BRANCH_LOCAL) && (git_branch_is_head(ref) == 1);
+            if (!arr[count].name) {
+                git_reference_free(ref);
+                git_branch_iterator_free(it);
+                wsap_git_branches_free(arr, count);
+                return WSAP_GIT_ERR_NOMEM;
+            }
+            count++;
+        }
+        git_reference_free(ref);
+    }
+
+    git_branch_iterator_free(it);
+    if (rc != GIT_ITEROVER) {
+        wsap_git_branches_free(arr, count);
+        return git2_err(repo, rc);
+    }
+    *out_branches = arr;
+    *out_count = count;
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_current_branch(wsap_git *repo, char *out_name, size_t cap)
+{
+    if (!repo || !out_name || cap == 0)
+        return WSAP_GIT_ERR_INVALID;
+    out_name[0] = '\0';
+
+    git_reference *head = NULL;
+    int rc = git_repository_head(&head, repo->repo);
+    if (rc != 0)
+        return rc == GIT_EUNBORNBRANCH || rc == GIT_ENOTFOUND
+            ? WSAP_GIT_ERR_NOT_FOUND
+            : git2_err(repo, rc);
+
+    if (!git_reference_is_branch(head)) {
+        git_reference_free(head);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+    const char *shorthand = git_reference_shorthand(head);
+    if (!shorthand) {
+        git_reference_free(head);
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+    size_t len = strlen(shorthand);
+    if (len + 1 > cap) {
+        git_reference_free(head);
+        return WSAP_GIT_ERR_INVALID;
+    }
+    memcpy(out_name, shorthand, len + 1);
+    git_reference_free(head);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_checkout_branch(wsap_git *repo, const char *name)
+{
+    if (!repo || !name || name[0] == '\0')
+        return WSAP_GIT_ERR_INVALID;
+
+    git_reference *ref = NULL;
+    int rc = git_branch_lookup(&ref, repo->repo, name, GIT_BRANCH_LOCAL);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    git_object *target = NULL;
+    rc = git_reference_peel(&target, ref, GIT_OBJECT_TREE);
+    if (rc != 0) {
+        git_reference_free(ref);
+        return git2_err(repo, rc);
+    }
+
+    git_checkout_options opts;
+    (void)git_checkout_options_init(&opts, GIT_CHECKOUT_OPTIONS_VERSION);
+    opts.checkout_strategy = GIT_CHECKOUT_SAFE;
+    rc = git_checkout_tree(repo->repo, target, &opts);
+    git_object_free(target);
+    if (rc == 0)
+        rc = git_repository_set_head(repo->repo, git_reference_name(ref));
+    git_reference_free(ref);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_create_branch(wsap_git *repo, const char *name,
+                                    bool checkout)
+{
+    if (!repo || !name || name[0] == '\0')
+        return WSAP_GIT_ERR_INVALID;
+
+    git_oid head_oid;
+    int rc = git_reference_name_to_id(&head_oid, repo->repo, "HEAD");
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    git_commit *commit = NULL;
+    rc = git_commit_lookup(&commit, repo->repo, &head_oid);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    git_reference *branch = NULL;
+    rc = git_branch_create(&branch, repo->repo, name, commit, 0);
+    git_commit_free(commit);
+    git_reference_free(branch);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    if (checkout)
+        return wsap_git_checkout_branch(repo, name);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_delete_branch(wsap_git *repo, const char *name,
+                                    bool force)
+{
+    if (!repo || !name || name[0] == '\0')
+        return WSAP_GIT_ERR_INVALID;
+
+    git_reference *branch = NULL;
+    int rc = git_branch_lookup(&branch, repo->repo, name, GIT_BRANCH_LOCAL);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    if (git_branch_is_head(branch) == 1) {
+        git_reference_free(branch);
+        set_err(repo, "Cannot delete the currently checked-out branch");
+        return WSAP_GIT_ERR_INVALID;
+    }
+
+    if (!force) {
+        git_oid head_oid;
+        git_oid branch_oid;
+        if (git_reference_name_to_id(&head_oid, repo->repo, "HEAD") == 0 &&
+            git_reference_target(branch)) {
+            branch_oid = *git_reference_target(branch);
+            git_oid base_oid;
+            if (git_merge_base(&base_oid, repo->repo, &head_oid, &branch_oid) != 0 ||
+                !git_oid_equal(&base_oid, &branch_oid)) {
+                git_reference_free(branch);
+                set_err(repo, "Branch is not fully merged into HEAD");
+                return WSAP_GIT_ERR_GIT;
+            }
+        }
+    }
+
+    rc = git_branch_delete(branch);
+    git_reference_free(branch);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
+                                   wsap_git_commit_info **out_commits,
+                                   size_t *out_count)
+{
+    if (!repo || !out_commits || !out_count)
+        return WSAP_GIT_ERR_INVALID;
+    *out_commits = NULL;
+    *out_count = 0;
+    if (max_count == 0)
+        return WSAP_GIT_OK;
+
+    git_revwalk *walk = NULL;
+    int rc = git_revwalk_new(&walk, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);
+    rc = git_revwalk_push_head(walk);
+    if (rc != 0) {
+        git_revwalk_free(walk);
+        return git2_err(repo, rc);
+    }
+
+    wsap_git_commit_info *arr = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    git_oid oid;
+
+    while (count < max_count && (rc = git_revwalk_next(&oid, walk)) == 0) {
+        git_commit *c = NULL;
+        if (git_commit_lookup(&c, repo->repo, &oid) != 0)
+            continue;
+        if (count == cap) {
+            size_t next_cap = cap ? cap * 2 : 16;
+            if (next_cap > max_count)
+                next_cap = max_count;
+            wsap_git_commit_info *next = realloc(arr, next_cap * sizeof(*next));
+            if (!next) {
+                git_commit_free(c);
+                git_revwalk_free(walk);
+                wsap_git_commits_free(arr, count);
+                return WSAP_GIT_ERR_NOMEM;
+            }
+            arr = next;
+            cap = next_cap;
+        }
+        wsap_git_commit_info *info = &arr[count];
+        memset(info, 0, sizeof(*info));
+        git_oid_tostr(info->hash, sizeof(info->hash), &oid);
+        git_oid_tostr(info->short_hash, 8, &oid);
+        const git_signature *author = git_commit_author(c);
+        info->author = dup_str(author && author->name ? author->name : "");
+        info->summary = commit_summary_dup(c);
+        info->timestamp = git_commit_time(c);
+        unsigned int pc = git_commit_parentcount(c);
+        if (pc > 4)
+            pc = 4;
+        info->parent_count = (uint8_t)pc;
+        for (unsigned int pi = 0; pi < pc; pi++) {
+            const git_oid *poid = git_commit_parent_id(c, pi);
+            if (poid)
+                git_oid_tostr(info->parent_hashes[pi], 41, poid);
+        }
+        git_commit_free(c);
+        if (!info->author || !info->summary) {
+            git_revwalk_free(walk);
+            wsap_git_commits_free(arr, count + 1);
+            return WSAP_GIT_ERR_NOMEM;
+        }
+        count++;
+    }
+
+    git_revwalk_free(walk);
+    *out_commits = arr;
+    *out_count = count;
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+typedef struct stash_collect_ctx {
+    wsap_git_stash *items;
+    size_t count;
+    size_t cap;
+    bool oom;
+} stash_collect_ctx;
+
+static int stash_foreach_cb(size_t index, const char *message,
+                            const git_oid *stash_id, void *payload)
+{
+    stash_collect_ctx *ctx = payload;
+    if (ctx->count == ctx->cap) {
+        size_t next_cap = ctx->cap ? ctx->cap * 2 : 8;
+        wsap_git_stash *next = realloc(ctx->items, next_cap * sizeof(*next));
+        if (!next) {
+            ctx->oom = true;
+            return -1;
+        }
+        ctx->items = next;
+        ctx->cap = next_cap;
+    }
+    wsap_git_stash *s = &ctx->items[ctx->count];
+    s->index = index;
+    git_oid_tostr(s->hash, sizeof(s->hash), stash_id);
+    s->message = dup_str(message ? message : "");
+    if (!s->message) {
+        ctx->oom = true;
+        return -1;
+    }
+    ctx->count++;
+    return 0;
+}
+
+wsap_git_err wsap_git_list_stashes(wsap_git *repo,
+                                   wsap_git_stash **out_stashes,
+                                   size_t *out_count)
+{
+    if (!repo || !out_stashes || !out_count)
+        return WSAP_GIT_ERR_INVALID;
+    *out_stashes = NULL;
+    *out_count = 0;
+
+    stash_collect_ctx ctx = { 0 };
+    int rc = git_stash_foreach(repo->repo, stash_foreach_cb, &ctx);
+    if (ctx.oom) {
+        wsap_git_stashes_free(ctx.items, ctx.count);
+        return WSAP_GIT_ERR_NOMEM;
+    }
+    if (rc != 0) {
+        wsap_git_stashes_free(ctx.items, ctx.count);
+        return git2_err(repo, rc);
+    }
+    *out_stashes = ctx.items;
+    *out_count = ctx.count;
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_stash_save(wsap_git *repo, const char *message,
+                                 bool include_untracked)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    git_signature *sig = NULL;
+    int rc = git_signature_default(&sig, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    git_oid oid;
+    uint32_t flags = include_untracked ? GIT_STASH_INCLUDE_UNTRACKED : GIT_STASH_DEFAULT;
+    rc = git_stash_save(&oid, repo->repo, sig, message, flags);
+    git_signature_free(sig);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_stash_apply(wsap_git *repo, size_t index)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    git_stash_apply_options opts;
+    (void)git_stash_apply_options_init(&opts, GIT_STASH_APPLY_OPTIONS_VERSION);
+    int rc = git_stash_apply(repo->repo, index, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_stash_pop(wsap_git *repo, size_t index)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    git_stash_apply_options opts;
+    (void)git_stash_apply_options_init(&opts, GIT_STASH_APPLY_OPTIONS_VERSION);
+    int rc = git_stash_pop(repo->repo, index, &opts);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_stash_drop(wsap_git *repo, size_t index)
+{
+    if (!repo)
+        return WSAP_GIT_ERR_INVALID;
+    int rc = git_stash_drop(repo->repo, index);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_list_worktrees(wsap_git *repo,
+                                     wsap_git_worktree **out_worktrees,
+                                     size_t *out_count)
+{
+    if (!repo || !out_worktrees || !out_count)
+        return WSAP_GIT_ERR_INVALID;
+    *out_worktrees = NULL;
+    *out_count = 0;
+
+    git_strarray names = { 0 };
+    int rc = git_worktree_list(&names, repo->repo);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    wsap_git_worktree *arr = NULL;
+    if (names.count > 0) {
+        arr = calloc(names.count, sizeof(*arr));
+        if (!arr) {
+            git_strarray_dispose(&names);
+            return WSAP_GIT_ERR_NOMEM;
+        }
+    }
+
+    size_t count = 0;
+    for (size_t i = 0; i < names.count; i++) {
+        git_worktree *wt = NULL;
+        if (git_worktree_lookup(&wt, repo->repo, names.strings[i]) != 0 || !wt)
+            continue;
+        arr[count].name = dup_str(names.strings[i]);
+        const char *wt_path = git_worktree_path(wt);
+        arr[count].path = dup_str(wt_path ? wt_path : "");
+        arr[count].locked = (git_worktree_is_locked(NULL, wt) > 0);
+        git_worktree_free(wt);
+        if (!arr[count].name || !arr[count].path) {
+            git_strarray_dispose(&names);
+            wsap_git_worktrees_free(arr, count + 1);
+            return WSAP_GIT_ERR_NOMEM;
+        }
+        count++;
+    }
+
+    git_strarray_dispose(&names);
+    *out_worktrees = arr;
+    *out_count = count;
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_add_worktree(wsap_git *repo, const char *name,
+                                   const char *path, const char *branch)
+{
+    if (!repo || !name || !path)
+        return WSAP_GIT_ERR_INVALID;
+
+    git_worktree_add_options opts;
+    (void)git_worktree_add_options_init(&opts, GIT_WORKTREE_ADD_OPTIONS_VERSION);
+    git_reference *ref = NULL;
+    if (branch && branch[0]) {
+        int rc = git_branch_lookup(&ref, repo->repo, branch, GIT_BRANCH_LOCAL);
+        if (rc != 0)
+            return git2_err(repo, rc);
+        opts.ref = ref;
+    }
+
+    git_worktree *wt = NULL;
+    int rc = git_worktree_add(&wt, repo->repo, name, path, &opts);
+    git_reference_free(ref);
+    git_worktree_free(wt);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_remove_worktree(wsap_git *repo, const char *name,
+                                      bool force)
+{
+    if (!repo || !name)
+        return WSAP_GIT_ERR_INVALID;
+
+    git_worktree *wt = NULL;
+    int rc = git_worktree_lookup(&wt, repo->repo, name);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
+    if (!force && git_worktree_is_locked(NULL, wt) > 0) {
+        git_worktree_free(wt);
+        set_err(repo, "Worktree is locked");
+        return WSAP_GIT_ERR_INVALID;
+    }
+
+    git_worktree_prune_options opts;
+    (void)git_worktree_prune_options_init(&opts, GIT_WORKTREE_PRUNE_OPTIONS_VERSION);
+    opts.flags = GIT_WORKTREE_PRUNE_VALID;
+    if (force)
+        opts.flags |= GIT_WORKTREE_PRUNE_LOCKED | GIT_WORKTREE_PRUNE_WORKING_TREE;
+
+    rc = git_worktree_prune(wt, &opts);
+    git_worktree_free(wt);
+    if (rc != 0)
+        return git2_err(repo, rc);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+#else /* !WSAP_HAS_LIBGIT2 */
+
+wsap_git_err wsap_git_init(void) { return WSAP_GIT_ERR_UNSUPPORTED; }
+void wsap_git_shutdown(void) {}
+wsap_git_err wsap_git_open(const char *path, wsap_git **out_repo)
+{ (void)path; if (out_repo) *out_repo = NULL; return WSAP_GIT_ERR_UNSUPPORTED; }
+void wsap_git_close(wsap_git *repo) { free(repo); }
+wsap_git_err wsap_git_status(wsap_git *r, wsap_git_status_entry **e, size_t *c)
+{ (void)r; if (e) *e = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_diff_file(wsap_git *r, const char *p, bool s, wsap_git_diff *d)
+{ (void)r; (void)p; (void)s; if (d) memset(d, 0, sizeof(*d)); return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stage_file(wsap_git *r, const char *p)
+{ (void)r; (void)p; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_unstage_file(wsap_git *r, const char *p)
+{ (void)r; (void)p; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stage_all(wsap_git *r)
+{ (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_unstage_all(wsap_git *r)
+{ (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stage_range(wsap_git *r, const char *p, uint32_t a, uint32_t b)
+{ (void)r; (void)p; (void)a; (void)b; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_apply_hunk(wsap_git *r, const char *p, bool c, bool rev)
+{ (void)r; (void)p; (void)c; (void)rev; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stage_hunk(wsap_git *r, const char *p, size_t i)
+{ (void)r; (void)p; (void)i; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_unstage_hunk(wsap_git *r, const char *p, size_t i)
+{ (void)r; (void)p; (void)i; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_discard_hunk(wsap_git *r, const char *p, size_t i)
+{ (void)r; (void)p; (void)i; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_restore_file(wsap_git *r, const char *p)
+{ (void)r; (void)p; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_restore_tracked(wsap_git *r)
+{ (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_trash_untracked(wsap_git *r)
+{ (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_commit(wsap_git *r, const char *m, bool a, char h[41])
+{ (void)r; (void)m; (void)a; if (h) h[0] = '\0'; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_blame_file(wsap_git *r, const char *p, size_t l, wsap_git_blame *b)
+{ (void)r; (void)p; (void)l; if (b) memset(b, 0, sizeof(*b)); return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_blame_iter(wsap_git *r, const char *p, wsap_git_blame_hunk_cb cb, void *ud)
+{ (void)r; (void)p; (void)cb; (void)ud; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_list_branches(wsap_git *r, wsap_git_branch **b, size_t *c)
+{ (void)r; if (b) *b = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_current_branch(wsap_git *r, char *n, size_t c)
+{ (void)r; if (n && c) n[0] = '\0'; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_checkout_branch(wsap_git *r, const char *n)
+{ (void)r; (void)n; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_create_branch(wsap_git *r, const char *n, bool co)
+{ (void)r; (void)n; (void)co; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_delete_branch(wsap_git *r, const char *n, bool f)
+{ (void)r; (void)n; (void)f; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_list_commits(wsap_git *r, size_t m, wsap_git_commit_info **o, size_t *c)
+{ (void)r; (void)m; if (o) *o = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_list_stashes(wsap_git *r, wsap_git_stash **s, size_t *c)
+{ (void)r; if (s) *s = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stash_save(wsap_git *r, const char *m, bool u)
+{ (void)r; (void)m; (void)u; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stash_apply(wsap_git *r, size_t i)
+{ (void)r; (void)i; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stash_pop(wsap_git *r, size_t i)
+{ (void)r; (void)i; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_stash_drop(wsap_git *r, size_t i)
+{ (void)r; (void)i; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_list_worktrees(wsap_git *r, wsap_git_worktree **w, size_t *c)
+{ (void)r; if (w) *w = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_add_worktree(wsap_git *r, const char *n, const char *p, const char *b)
+{ (void)r; (void)n; (void)p; (void)b; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_remove_worktree(wsap_git *r, const char *n, bool f)
+{ (void)r; (void)n; (void)f; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_async_job *wsap_git_async_start(const wsap_git *r, wsap_git_async_op o,
+                                         const char *rem, const char *br)
+{ (void)r; (void)o; (void)rem; (void)br; return NULL; }
+bool wsap_git_async_is_done(const wsap_git_async_job *j) { (void)j; return false; }
+wsap_git_async_op wsap_git_async_get_op(const wsap_git_async_job *j)
+{ (void)j; return WSAP_GIT_ASYNC_FETCH; }
+bool wsap_git_async_finish(wsap_git_async_job *j, wsap_git_async_result *out)
+{ (void)j; if (out) memset(out, 0, sizeof(*out)); return false; }
+void wsap_git_async_destroy(wsap_git_async_job *j) { (void)j; }
+
+#endif /* WSAP_HAS_LIBGIT2 */

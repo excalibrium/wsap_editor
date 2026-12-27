@@ -1,18 +1,8 @@
-# The app shell holds the window, the close policy, and the inspector. A test
-# links this library to drive the shell logic without a window.
-app_lib = static_library(
-    'wsap-editor-app',
-    files('app.c', 'debug.c'),
-    link_with: [editor_view_lib, shell_lib],
-    include_directories: inc,
-    dependencies: framework_deps,
-)
-
-wsap_editor = executable(
+wsap_editor_exe = executable(
     'wsap_editor',
-    'main.c',
-    link_with: app_lib,
+    files('main.c'),
     include_directories: inc,
-    dependencies: framework_deps,
+    dependencies: ui_deps,
+    link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
     install: true,
 )

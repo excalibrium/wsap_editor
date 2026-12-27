@@ -1,6 +1,6 @@
 fs = import('fs')
 
-test_src = files(
+editor_test_src = files(
     'editor/annotations_test.c',
     'editor/document_test.c',
     'editor/edit_test.c',
@@ -8,48 +8,66 @@ test_src = files(
     'editor/file_test.c',
     'editor/journal_test.c',
     'editor/largefile_test.c',
+    'editor/multicursor_test.c',
     'editor/position_test.c',
+    'editor/syntax_test.c',
     'editor/text_test.c',
     'editor/undo_test.c',
+    'editor/vim_test.c',
 )
 
-foreach source : test_src
-    name = fs.stem(source)
+foreach source : editor_test_src
+    name = 'editor_' + fs.stem(source)
     test(name, executable(name, source,
                           link_with: editor_lib,
                           include_directories: inc,
-                          dependencies: framework_deps))
+                          dependencies: core_deps))
 endforeach
 
-view_test_src = files(
-    'editor_view/demo_test.c',
-    'editor_view/editor_view_test.c',
+ide_test_src = files(
+    'ide/action_coverage_test.c',
+    'ide/git_test.c',
+    'ide/icon_pack_test.c',
+    'ide/keymap_test.c',
+    'ide/project_test.c',
+    'ide/search_test.c',
+    'ide/symbol_index_test.c',
+    'ide/tasks_test.c',
+    'ide/viewers_test.c',
+    'ide/watcher_test.c',
 )
 
-foreach source : view_test_src
-    name = fs.stem(source)
+foreach source : ide_test_src
+    name = 'ide_' + fs.stem(source)
     test(name, executable(name, source,
-                          link_with: editor_view_lib,
+                          link_with: [ide_lib, editor_lib],
                           include_directories: inc,
-                          dependencies: framework_deps))
+                          dependencies: feature_deps))
 endforeach
 
-shell_test_src = files(
-    'shell/split_view_test.c',
-    'shell/status_bar_test.c',
+terminal_test = executable(
+    'terminal_test',
+    files('terminal/terminal_test.c'),
+    link_with: terminal_lib,
+    include_directories: inc,
+    dependencies: [core_deps, vtcore_dep, util_dep],
 )
+test('terminal_test', terminal_test)
 
-foreach source : shell_test_src
-    name = fs.stem(source)
-    test(name, executable(name, source,
-                          link_with: shell_lib,
-                          include_directories: inc,
-                          dependencies: framework_deps))
-endforeach
+ui_test = executable(
+    'ui_dispatch_test',
+    files('ui/dispatch_test.c'),
+    link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
+    include_directories: inc,
+    dependencies: ui_deps,
+)
+test('ui_dispatch_test', ui_test)
 
-# The app shell test links the app library. It has no window.
-app_test = executable('app_test', 'app/app_test.c',
-                      link_with: app_lib,
-                      include_directories: inc,
-                      dependencies: framework_deps)
-test('app_test', app_test)
+ui_dnd_test = executable(
+    'ui_dnd_test',
+    files('ui/dnd_test.c'),
+    link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
+    include_directories: inc,
+    dependencies: ui_deps,
+)
+test('ui_dnd_test', ui_dnd_test)

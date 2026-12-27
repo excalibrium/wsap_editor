@@ -57,4 +57,35 @@ void editor_undo_mark_saved(struct editor_undo *undo);
 void editor_undo_mark_modified(struct editor_undo *undo);
 bool editor_undo_modified(const struct editor_undo *undo);
 
+/* Metadata snapshot for one node in the branching undo history tree. */
+struct editor_undo_node_info {
+    uint32_t id;
+    int32_t parent_id;
+    uint32_t depth;
+    uint32_t child_count;
+    bool on_active_path;
+    bool is_current;
+    uint64_t timestamp_ms;
+    char label[64];
+};
+
+/* Returns the total number of nodes in the undo tree, including root node 0.
+ * Returns 0 when undo is NULL. */
+size_t editor_undo_node_count(const struct editor_undo *undo);
+
+/* Returns the ID of the active node matching the current text, or 0 when undo is NULL. */
+uint32_t editor_undo_current_node(const struct editor_undo *undo);
+
+/* Populates *out with metadata for node_id. Returns false when undo or out is NULL or
+ * node_id is out of range. */
+bool editor_undo_get_node(const struct editor_undo *undo, uint32_t node_id,
+                          struct editor_undo_node_info *out);
+
+/* Moves text and the active cursor in undo from the current node to target_id along the
+ * lowest common ancestor path, updating active-branch links along the destination leg.
+ * Writes the last changed range to *range when non-NULL. Returns false on invalid
+ * arguments, out-of-range target_id, allocation failure, or text mutation failure. */
+bool editor_undo_jump_to(struct editor_undo *undo, struct editor_text *text,
+                         uint32_t target_id, struct editor_edit_range *range);
+
 #endif

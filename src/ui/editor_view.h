@@ -1,0 +1,443 @@
+#ifndef WSAP_UI_EDITOR_VIEW_H
+#define WSAP_UI_EDITOR_VIEW_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <wui_tk/view.h>
+
+#include "editor/annotations.h"
+#include "editor/document.h"
+#include "editor/multicursor.h"
+#include "editor/syntax.h"
+#include "ide/search.h"
+#include "ui/theme.h"
+
+/* Operating mode of the inline editor popup overlay. */
+enum wsap_popup_mode {
+    WSAP_POPUP_TEXT = 0,
+    WSAP_POPUP_COMPLETIONS = 1,
+    WSAP_POPUP_CODE_ACTIONS = 2,
+};
+
+/* One selectable entry displayed in an interactive editor popup list. */
+struct wsap_popup_item {
+    char label[128];
+    char detail[128];
+    char insert_text[256];
+    char filter_text[128];
+    int32_t kind;
+    int32_t user_index;
+    bool has_edit;
+    uint32_t edit_start;
+    uint32_t edit_end;
+};
+
+/* Invoked when the user accepts an item from an interactive editor popup. */
+typedef void (*wsap_popup_accept_cb)(void *ud, enum wsap_popup_mode mode,
+                                     const struct wsap_popup_item *item,
+                                     bool replace_word);
+
+/* Invoked when typing warrants requesting completion candidates. */
+typedef void (*wsap_popup_trigger_cb)(void *ud, char trigger_char,
+                                      bool explicit_req);
+
+/* Invoked when the user clicks the gutter code-action lightbulb icon. */
+typedef void (*wsap_code_action_click_cb)(void *ud);
+
+/* One foldable line range reported by an LSP server or external analyzer. */
+struct wsap_fold_candidate {
+    uint32_t start_line; /* 0-based inclusive */
+    uint32_t end_line;   /* 0-based inclusive */
+};
+
+/* Invoked when Vim mode emits a host command such as :w, :q, :wq, :q!, or :<line>. */
+typedef void (*wsap_vim_cmd_cb)(void *ud, int action_kind, uint32_t arg,
+                                const char *text);
+
+struct wsap_vim_state;
+struct wsap_minimap_band;
+
+/* Retained wui_tk code editor viewport backed by editor_document, multi-cursor
+ * state, incremental syntax highlighting, folding, and IDE annotations. */
+typedef struct wsap_editor_view {
+    wui_tk_widget widget;
+    struct editor_document *doc;
+    struct wsap_cursors cursors;
+    struct wsap_syntax *syntax;
+    struct editor_folds *folds;
+    struct editor_diagnostics *diagnostics;
+    struct wsap_breakpoints breakpoints;
+    struct wsap_inlay_hints inlay_hints;
+    struct wsap_diff_hunks diff_hunks;
+    struct wsap_blame_info blame;
+    struct wsap_snippets snippets;
+    struct wsap_kill_ring kill_ring;
+    struct wsap_search_match *search_matches;
+    size_t search_match_count;
+    size_t search_active_index;
+    bool owns_doc;
+
+    uint64_t parsed_revision;
+    const wsap_theme *theme;
+    wui_tk_font_session *fonts;
+    int font_size_px;
+    int cell_w;
+    int line_h;
+    int gutter_w;
+    int scroll_x_px;
+    int scroll_y_lines;
+    int scroll_y_subrow;
+    uint32_t tab_size;
+    bool soft_tabs;
+    bool soft_wrap;
+    uint8_t line_numbers; /* 0=off, 1=absolute, 2=relative */
+    bool show_inlay_hints;
+    bool read_only;
+    bool cursor_blink_on;
+    uint64_t next_blink_ms;
+    bool dragging;
+    uint8_t drag_mode; /* 0=char, 1=word, 2=line */
+    uint64_t drag_anchor_start;
+    uint64_t drag_anchor_end;
+    wui_tk_vec2i drag_last_pos;
+    uint64_t drag_autoscroll_due_ms;
+    uint64_t click_at_ms;
+    int click_count;
+    wui_tk_vec2i last_click_pos;
+    char hover_tooltip[512];
+
+    /* Inline popup overlays (completion, hover, diagnostics, and rename). */
+    char popup_title[128];
+    char popup_diag[1024];
+    uint8_t popup_diag_severity;
+    char popup_body[2048];
+    char popup_combined[3200];
+    size_t popup_diag_end;
+    bool popup_visible;
+    bool popup_is_hover;
+    uint32_t popup_anchor_line;
+    uint64_t popup_anchor_off;
+    uint64_t popup_hl_start;
+    uint64_t popup_hl_end;
+    bool popup_has_anchor;
+    bool blaming_hover;
+
+    /* Cached popup geometry (widget-local) and text selection state. */
+    wui_tk_rect2i popup_rect;
+    wui_tk_rect2i popup_anchor_rect;
+    bool popup_rect_valid;
+    bool popup_has_sel;
+    wui_tk_text_select popup_sel;
+
+    /* Interactive completion and code-action popup list state. */
+    enum wsap_popup_mode popup_mode;
+    struct wsap_popup_item *popup_items;
+    size_t popup_item_count;
+    size_t *popup_filtered;
+    size_t popup_filtered_count;
+    size_t popup_selected;
+    size_t popup_scroll;
+    size_t popup_hover_idx;
+    bool popup_hover_valid;
+    uint64_t popup_filter_anchor;
+    bool popup_filter_anchor_valid;
+    wsap_popup_accept_cb popup_on_accept;
+    void *popup_accept_ud;
+    wsap_popup_trigger_cb on_completion_trigger;
+    void *completion_trigger_ud;
+
+    /* Pointer hover dwell tracking. */
+    bool hover_pending;
+    uint64_t hover_due_ms;
+    uint32_t hover_line;
+    uint32_t hover_col;
+    uint64_t hover_off;
+    uint64_t hover_word_start;
+    uint64_t hover_word_end;
+    wui_tk_vec2i hover_pos;
+    bool hover_has_sent;
+
+    /* Ctrl/Super+Click go-to-definition link target. */
+    bool ctrl_link_active;
+    uint32_t ctrl_link_line;
+    uint64_t ctrl_link_start;
+    uint64_t ctrl_link_end;
+
+    /* Inline end-of-line git blame state and interactive hover card tracking. */
+    bool inline_blame_enabled;
+    uint32_t last_blame_line;
+    bool last_blame_line_valid;
+    wui_tk_rect2i blame_inline_rect;
+    uint32_t blame_inline_line;
+    bool blame_inline_valid;
+    bool blame_hover_pending;
+    uint64_t blame_hover_due_ms;
+    uint32_t blame_hover_line;
+    bool blame_popup_active;
+    char blame_popup_hash[64];
+    wui_tk_rect2i blame_popup_link_rect;
+    wui_tk_rect2i blame_popup_hash_rect;
+    bool blame_popup_link_hover;
+
+    /* Cached overlay scrollbar metrics, geometry (widget-local), and drag state. */
+    int cached_max_line_w;
+    uint64_t cached_max_line_rev;
+    int cached_max_line_font_px;
+    uint32_t cached_max_line_tab_sz;
+    int cached_wrap_w_px;
+    uint32_t cached_wrap_total_rows;
+    bool cached_wrap_rows_valid;
+    int cached_scroll_y_max;
+    int cached_scroll_x_max;
+    bool vbar_visible;
+    bool hbar_visible;
+    bool vbar_hover;
+    bool hbar_hover;
+    bool vbar_dragging;
+    bool hbar_dragging;
+    int scrollbar_drag_offset;
+    wui_tk_rect2i vbar_track_rect;
+    wui_tk_rect2i vbar_thumb_rect;
+    wui_tk_rect2i hbar_track_rect;
+    wui_tk_rect2i hbar_thumb_rect;
+
+    /* Code-action lightbulb indicator state. */
+    bool has_code_actions;
+    wui_tk_rect2i lightbulb_rect;
+    bool lightbulb_visible;
+    bool lightbulb_hover;
+    int gutter_hover_line;
+    wsap_code_action_click_cb on_code_action_click;
+    void *code_action_ud;
+
+    /* Sticky-scroll enclosing scope header state (widget-local). */
+    uint32_t sticky_lines[3];
+    size_t sticky_count;
+    int sticky_height_px;
+    int sticky_hover_idx;
+
+    /* LSP fold range candidates merged with brace folds. */
+    struct wsap_fold_candidate *fold_candidates;
+    size_t fold_candidate_count;
+
+    /* Code minimap visibility, cached syntax bands, and drag state. */
+    bool show_minimap;
+    bool minimap_visible;
+    bool minimap_hover;
+    bool minimap_dragging;
+    wui_tk_rect2i minimap_rect;
+    uint32_t minimap_start_line;
+    uint32_t minimap_lines_shown;
+    struct wsap_minimap_band *minimap_bands;
+    size_t minimap_band_count;
+    size_t minimap_band_cap;
+    uint64_t minimap_cache_rev;
+    const wsap_theme *minimap_cache_theme;
+    uint32_t minimap_cache_start;
+    uint32_t minimap_cache_lines;
+
+    /* Optional Vim modal state and host command callback. */
+    struct wsap_vim_state *vim;
+    wsap_vim_cmd_cb on_vim_cmd;
+    void *vim_cmd_ud;
+
+    /* Interactive debugger hover tree state inside the unified hover popup. */
+    bool debug_hover_active;
+    bool debug_hover_expandable;
+    bool debug_hover_expanded;
+    int debug_hover_selected;
+    char debug_hover_expr[128];
+    char debug_hover_value[1024];
+
+    /* Callbacks routed into the workspace controller. */
+    bool (*on_key)(void *ud, struct wsap_editor_view *ev, const wui_tk_key_event *key);
+    void (*on_change)(void *ud, struct wsap_editor_view *ev);
+    void (*on_context_menu)(void *ud, struct wsap_editor_view *ev, wui_tk_vec2i pos);
+    void (*on_breakpoint_toggle)(void *ud, struct wsap_editor_view *ev, uint32_t line);
+    void (*on_hover_request)(void *ud, struct wsap_editor_view *ev,
+                             uint32_t line, uint32_t col, uint64_t off,
+                             uint64_t word_start, uint64_t word_end);
+    void (*on_goto_def)(void *ud, struct wsap_editor_view *ev,
+                        uint32_t line, uint32_t col, uint64_t off);
+    void (*on_caret_line_changed)(void *ud, struct wsap_editor_view *ev,
+                                  uint32_t line);
+    void (*on_open_commit_diff)(void *ud, struct wsap_editor_view *ev,
+                                const char *hash);
+    void *cb_ud;
+} wsap_editor_view;
+
+/* Initializes caller-owned storage for an editor view. When doc is NULL, the
+ * view allocates an empty document and owns it. Otherwise it borrows doc unless
+ * take_ownership is true. */
+bool wsap_editor_view_init(wsap_editor_view *view,
+                           struct editor_document *doc,
+                           bool take_ownership,
+                           const wsap_theme *theme,
+                           wui_tk_font_session *fonts,
+                           int font_size_px);
+
+/* Releases widget state and owned editor resources without freeing view. */
+void wsap_editor_view_destroy(wsap_editor_view *view);
+
+/* Applies theme colors and schedules a repaint. */
+void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme);
+
+/* Updates the editor font size in logical pixels and recalculates metrics. */
+void wsap_editor_view_set_font_size(wsap_editor_view *view, int font_size_px);
+
+/* Updates the syntax language from lang and reparses the document. */
+void wsap_editor_view_set_lang(wsap_editor_view *view, enum wsap_lang lang);
+
+/* Reparses syntax highlighting, folds, and outline symbols when doc revision
+ * changed (or immediately when force is true). */
+void wsap_editor_view_reparse(wsap_editor_view *view, bool force);
+
+/* Replaces active find-match highlight ranges with copies of matches. */
+void wsap_editor_view_set_matches(wsap_editor_view *view,
+                                  const struct wsap_search_match *matches,
+                                  size_t count,
+                                  size_t active_index);
+
+/* Scrolls the viewport minimally so the primary caret stays visible. */
+void wsap_editor_view_scroll_to_caret(wsap_editor_view *view);
+
+/* Returns the visible row count fitting inside the current widget bounds. */
+uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view);
+
+/* Toggles folding on line, returning true if a fold changed. */
+bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line);
+
+/* Folds all syntax regions (or only regions at depth >= min_depth). */
+void wsap_editor_view_fold_at_level(wsap_editor_view *view, uint32_t min_depth);
+
+/* Clears all active fold ranges. */
+void wsap_editor_view_unfold_all(wsap_editor_view *view);
+
+/* Copies the primary cursor selection (or all cursors joined by '\n') into a
+ * newly allocated UTF-8 string. Caller frees with free(). Returns NULL if empty. */
+char *wsap_editor_view_copy_selection(const wsap_editor_view *view);
+
+/* Cuts the selected text, returning it as a newly allocated string. */
+char *wsap_editor_view_cut_selection(wsap_editor_view *view);
+
+/* Shows or hides an inline popup anchored near the primary caret. Passing NULL
+ * for title or body stores an empty string. Clears any hover anchor and symbol
+ * highlight, and cancels pending hover requests. No-op if view is NULL. */
+void wsap_editor_view_set_popup(wsap_editor_view *view,
+                                const char *title,
+                                const char *body,
+                                bool visible);
+
+/* Shows or hides a hover popup anchored at (line, col) with a soft highlight
+ * covering [word_start, word_end). When visible is false or both title and body
+ * are empty, dismisses any active hover popup without disturbing non-hover
+ * popups. Cancels pending hover requests. No-op if view is NULL. */
+void wsap_editor_view_set_hover_popup(wsap_editor_view *view,
+                                      const char *title,
+                                      const char *body,
+                                      uint32_t line,
+                                      uint32_t col,
+                                      uint64_t word_start,
+                                      uint64_t word_end,
+                                      bool visible);
+
+/* Cancels any pending hover request and hides the popup only when it was opened
+ * by wsap_editor_view_set_hover_popup(). No-op if view is NULL. */
+void wsap_editor_view_dismiss_hover(wsap_editor_view *view);
+
+/* Displays a selectable list of completion or code-action items anchored at the
+ * primary caret. Copies items internally. Passing mode WSAP_POPUP_TEXT, NULL
+ * items, or count 0 dismisses any active interactive popup. No-op if ev is NULL. */
+void wsap_editor_view_show_items(struct wsap_editor_view *ev,
+                                 enum wsap_popup_mode mode,
+                                 const struct wsap_popup_item *items,
+                                 size_t count,
+                                 wsap_popup_accept_cb on_accept, void *ud);
+
+/* Returns true when an interactive completion or code-action popup is visible
+ * with at least one matching entry. */
+bool wsap_editor_view_popup_is_interactive(const struct wsap_editor_view *ev);
+
+/* Moves the active interactive popup selection. Passing INT_MIN selects the
+ * first item, INT_MAX selects the last item, and any other value moves
+ * relatively clamped to [0, count - 1]. No-op when no interactive popup is open. */
+void wsap_editor_view_popup_move(struct wsap_editor_view *ev, int delta);
+
+/* Accepts the selected item of the active interactive popup, dismissing the
+ * popup before invoking on_accept. Returns true if an item was accepted. */
+bool wsap_editor_view_popup_accept(struct wsap_editor_view *ev,
+                                   bool replace_word);
+
+/* Dismisses any active interactive popup and releases its temporary selection
+ * state. No-op if ev is NULL. */
+void wsap_editor_view_popup_dismiss(struct wsap_editor_view *ev);
+
+/* Registers or clears the callback invoked when typing warrants requesting
+ * completion candidates. No-op if ev is NULL. */
+void wsap_editor_view_set_completion_trigger_cb(struct wsap_editor_view *ev,
+                                                wsap_popup_trigger_cb cb,
+                                                void *ud);
+
+/* Registers or clears the callback invoked when the user clicks the gutter
+ * code-action lightbulb. No-op if ev is NULL. */
+void wsap_editor_view_set_code_action_cb(struct wsap_editor_view *ev,
+                                         wsap_code_action_click_cb cb, void *ud);
+
+/* Controls whether the caret line shows the gutter code-action lightbulb even
+ * when no diagnostic exists on that line. No-op if ev is NULL. */
+void wsap_editor_view_set_has_code_actions(struct wsap_editor_view *ev,
+                                           bool has_actions);
+
+/* Replaces LSP-supplied expandable fold range candidates with copies of cands,
+ * discarding entries where end_line <= start_line. Passing NULL or count 0
+ * clears candidates. No-op if ev is NULL. */
+void wsap_editor_view_set_fold_candidates(struct wsap_editor_view *ev,
+                                          const struct wsap_fold_candidate *cands,
+                                          size_t count);
+
+/* Shows or hides the right-edge code minimap when the viewport is wide enough.
+ * No-op if ev is NULL. */
+void wsap_editor_view_set_show_minimap(struct wsap_editor_view *ev, bool show);
+
+/* Returns true when the code minimap preference is enabled on ev. */
+bool wsap_editor_view_show_minimap(const struct wsap_editor_view *ev);
+
+/* Enables or disables Vim modal key handling on ev. No-op if ev is NULL. */
+void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled);
+
+/* Registers or clears the callback invoked for Vim ex commands (:w, :q, :wq,
+ * :q!, and :<line>). No-op if ev is NULL. */
+void wsap_editor_view_set_vim_cmd_cb(struct wsap_editor_view *ev,
+                                     wsap_vim_cmd_cb cb, void *ud);
+
+/* Returns a borrowed status string describing the active Vim mode (or an empty
+ * string when Vim mode is disabled or ev is NULL). */
+const char *wsap_editor_view_vim_status(const struct wsap_editor_view *ev);
+
+/* Inserts UTF-8 text at the active cursor(s) inside a fresh undo boundary,
+ * scrolls the primary caret into view, and notifies on_change when the document
+ * revision changes. No-op if ev is NULL, read-only, utf8 is NULL, or len is 0. */
+void wsap_editor_view_insert_text(struct wsap_editor_view *ev,
+                                  const char *utf8, size_t len);
+
+/* Displays an interactive debugger evaluation readout inside the unified sticky
+ * hover popup, anchored at the pending hover word (or the primary caret when
+ * no hover anchor is set). No-op if ev is NULL. */
+void wsap_editor_view_show_debug_hover(struct wsap_editor_view *ev,
+                                       const char *expr, const char *value,
+                                       bool expandable);
+
+/* Moves the selected row inside an active debug hover popup by delta (clamped
+ * to valid row indices). Passing INT_MIN selects the root row and INT_MAX
+ * selects the last visible row. No-op when debug hover is not visible. */
+void wsap_editor_view_debug_hover_move(struct wsap_editor_view *ev, int delta);
+
+/* Expands or collapses the root node of an active expandable debug hover popup.
+ * Collapsing resets selection to the root row. No-op when debug hover is not
+ * visible or not expandable. */
+void wsap_editor_view_debug_hover_expand(struct wsap_editor_view *ev,
+                                         bool expand);
+
+#endif /* WSAP_UI_EDITOR_VIEW_H */

@@ -1,0 +1,150 @@
+#ifndef WSAP_IDE_SETTINGS_H
+#define WSAP_IDE_SETTINGS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Bitmask flags selecting individual metrics displayed in the FPS HUD overlay. */
+enum wsap_fps_metric {
+    WSAP_FPS_METRIC_FPS            = 1u << 0,
+    WSAP_FPS_METRIC_FRAME_TIME     = 1u << 1,
+    WSAP_FPS_METRIC_CPU_TIME       = 1u << 2,
+    WSAP_FPS_METRIC_GPU_TIME       = 1u << 3,
+    WSAP_FPS_METRIC_DISPLAY_TIME   = 1u << 4,
+    WSAP_FPS_METRIC_PRESENT_TIME   = 1u << 5,
+    WSAP_FPS_METRIC_INPUT_PRESENT  = 1u << 6,
+    WSAP_FPS_METRIC_INPUT_SCREEN   = 1u << 7,
+    WSAP_FPS_METRIC_FRAME_COUNT    = 1u << 8,
+    WSAP_FPS_METRIC_SLOW_FRAMES    = 1u << 9,
+    WSAP_FPS_METRIC_PACING_JITTER  = 1u << 10,
+    WSAP_FPS_METRIC_GRAPH          = 1u << 11,
+    WSAP_FPS_METRIC_RENDERER       = 1u << 12,
+    WSAP_FPS_METRIC_SCENE_OPS      = 1u << 13,
+    WSAP_FPS_METRIC_MEMORY_RSS     = 1u << 14,
+    WSAP_FPS_METRIC_LSP_STATS      = 1u << 15,
+    WSAP_FPS_METRIC_UPTIME         = 1u << 16,
+    WSAP_FPS_METRIC_ONE_PCT_LOW    = 1u << 17,
+};
+
+#define WSAP_FPS_METRIC_DEFAULT ( \
+    WSAP_FPS_METRIC_FPS | WSAP_FPS_METRIC_FRAME_TIME | \
+    WSAP_FPS_METRIC_GRAPH | WSAP_FPS_METRIC_RENDERER)
+#define WSAP_FPS_METRIC_ALL ((1u << 18) - 1u)
+
+/* Named preset storing appearance and editing overrides selectable at runtime. */
+typedef struct wsap_settings_profile {
+    char *name;
+    char *theme_name;
+    bool dark_mode;
+    float ui_font_size;
+    float buffer_font_size;
+    bool vim_mode;
+    bool soft_wrap;
+    uint8_t line_numbers;
+} wsap_settings_profile;
+
+/* Persisted IDE configuration loaded from and saved to settings.json. */
+typedef struct wsap_settings {
+    char *theme_name;
+    bool dark_mode;
+    char *ui_font_family;
+    float ui_font_size;
+    char *buffer_font_family;
+    float buffer_font_size;
+    uint32_t tab_size;
+    bool soft_tabs;
+    bool soft_wrap;
+    /* 0 = off, 1 = absolute, 2 = relative. */
+    uint8_t line_numbers;
+    bool inlay_hints;
+    bool show_minimap;
+    bool format_on_save;
+    uint32_t autosave_ms;
+    float left_dock_width;
+    float right_dock_width;
+    float bottom_dock_height;
+    bool left_dock_open;
+    bool right_dock_open;
+    bool bottom_dock_open;
+    char *left_dock_panel;
+    char *profile_name;
+    char *python_venv;
+    char *icon_pack;
+    bool lsp_enabled;
+    bool vim_mode;
+    bool show_fps_overlay;
+    uint32_t fps_overlay_flags;
+    bool trust_all_worktrees;
+    char **recent_projects;
+    size_t recent_project_count;
+    char **trusted_paths;
+    size_t trusted_path_count;
+    wsap_settings_profile *profiles;
+    size_t profile_count;
+} wsap_settings;
+
+/* Initializes s with default configuration values. Call wsap_settings_clear to
+ * release owned memory. */
+void wsap_settings_init_defaults(wsap_settings *s);
+
+/* Releases all heap allocations owned by s and resets s to zero. Accepts NULL. */
+void wsap_settings_clear(wsap_settings *s);
+
+/* Returns a newly allocated path to $XDG_CONFIG_HOME/wsap_editor/settings.json
+ * (falling back to ~/.config/wsap_editor/settings.json). Caller must free(). */
+char *wsap_settings_config_path(void);
+
+/* Returns a newly allocated path to the user session.json file. Caller must free(). */
+char *wsap_settings_session_path(void);
+
+/* Returns a newly allocated path to the user keymap.json file. Caller must free(). */
+char *wsap_settings_keymap_path(void);
+
+/* Returns a newly allocated path to the user tasks.json file. Caller must free(). */
+char *wsap_settings_tasks_path(void);
+
+/* Parses JSONC settings from path into s, preserving existing values for any
+ * omitted field. Returns false if the file cannot be read or parsed. */
+bool wsap_settings_load_file(wsap_settings *s, const char *path);
+
+/* Serializes s to path as pretty JSON, creating parent directories and writing
+ * atomically via a temporary sibling file. Returns false on failure. */
+bool wsap_settings_save_file(const wsap_settings *s, const char *path);
+
+/* Loads settings from wsap_settings_config_path(). Returns false if unavailable. */
+bool wsap_settings_load(wsap_settings *s);
+
+/* Saves settings to wsap_settings_config_path(). Returns false on failure. */
+bool wsap_settings_save(const wsap_settings *s);
+
+/* Adjusts buffer_font_size by delta, clamped to [8.0, 48.0]. Passing 0.0
+ * resets buffer_font_size to the default 14.0. */
+void wsap_settings_zoom_buffer(wsap_settings *s, float delta);
+
+/* Adjusts ui_font_size by delta, clamped to [8.0, 36.0]. Passing 0.0 resets
+ * ui_font_size to the default 14.0. */
+void wsap_settings_zoom_ui(wsap_settings *s, float delta);
+
+/* Toggles dark_mode between light and dark themes. */
+void wsap_settings_toggle_mode(wsap_settings *s);
+
+/* Advances profile_name to the next entry in s->profiles and applies its
+ * preset fields. Returns false when s has no profiles. */
+bool wsap_settings_cycle_profile(wsap_settings *s);
+
+/* Moves path to the front of recent_projects, deduplicating and capping at 20.
+ * Returns false on invalid input or allocation failure. */
+bool wsap_settings_add_recent_project(wsap_settings *s, const char *path);
+
+/* Removes path from recent_projects if present. Returns true if removed. */
+bool wsap_settings_remove_recent_project(wsap_settings *s, const char *path);
+
+/* Adds path to trusted_paths when not already present. Returns false on error. */
+bool wsap_settings_add_trusted_path(wsap_settings *s, const char *path);
+
+/* Returns true when trust_all_worktrees is set or path matches or lies inside
+ * an entry in trusted_paths. */
+bool wsap_settings_is_path_trusted(const wsap_settings *s, const char *path);
+
+#endif /* WSAP_IDE_SETTINGS_H */

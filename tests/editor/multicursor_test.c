@@ -1,0 +1,489 @@
+#define _GNU_SOURCE
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "editor/document.h"
+#include "editor/multicursor.h"
+
+static struct editor_document *doc_with(const char *text)
+{
+    struct editor_document *doc = editor_document_create();
+    assert(doc != NULL);
+    assert(editor_document_insert(doc, 0, text, strlen(text)));
+    editor_document_break_undo(doc);
+    return doc;
+}
+
+static void assert_doc_eq(const struct editor_document *doc, const char *expected)
+{
+    size_t len = 0;
+    char *actual = editor_text_dup(editor_document_text(doc), &len);
+    assert(actual != NULL);
+    if (strcmp(actual, expected) != 0) {
+        fprintf(stderr, "doc mismatch:\n  actual:   [%s]\n  expected: [%s]\n",
+                actual, expected);
+        free(actual);
+        assert(false);
+    }
+    free(actual);
+}
+
+static void test_normalize_and_utf8(void)
+{
+    /* "aé\nb": 'a'=0, 'é'=1..2 (2 bytes), '\n'=3, 'b'=4 */
+    struct editor_document *doc = doc_with("a\xC3\xA9\nb");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* Offset 2 lands inside 'é' and must align downward to offset 1. */
+    wsap_cursors_set(&cs, 2, 999);
+    wsap_cursors_normalize(&cs, doc);
+    assert(cs.count == 1);
+    assert(cs.items[0].anchor == 1);
+    assert(cs.items[0].head == 5);
+
+    /* Overlapping ranges merge while adjacent non-empty ranges stay distinct. */
+    wsap_cursors_set(&cs, 0, 3);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){1, 4, 0, false}, doc));
+    assert(cs.count == 1);
+    assert(wsap_cursor_start(cs.items[0]) == 0);
+    assert(wsap_cursor_end(cs.items[0]) == 4);
+
+    wsap_cursors_set(&cs, 0, 1);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){1, 3, 0, false}, doc));
+    assert(cs.count == 2);
+
+    /* Duplicate empty carets merge. */
+    wsap_cursors_set(&cs, 1, 1);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){1, 1, 0, false}, doc));
+    assert(cs.count == 1);
+
+    /* Empty cursor count always stays >= 1. */
+    cs.count = 0;
+    wsap_cursors_normalize(&cs, doc);
+    assert(cs.count == 1);
+
+    /* Left/right step across multi-byte UTF-8 safely. */
+    wsap_cursors_set(&cs, 3, 3);
+    wsap_cursors_move_left(&cs, doc, false);
+    assert(cs.items[0].head == 1);
+    wsap_cursors_move_right(&cs, doc, true);
+    assert(cs.items[0].anchor == 1 && cs.items[0].head == 3);
+
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_history_undo_redo(void)
+{
+    struct editor_document *doc = doc_with("hello world");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    assert(!wsap_cursors_undo(&cs, doc));
+    assert(!wsap_cursors_redo(&cs, doc));
+
+    assert(wsap_cursors_snapshot_push(&cs));
+    wsap_cursors_set(&cs, 2, 5);
+    assert(wsap_cursors_snapshot_push(&cs));
+    wsap_cursors_set(&cs, 6, 11);
+    /* Undo from an unsaved live selection preserves it for redo. */
+    assert(wsap_cursors_undo(&cs, doc));
+    assert(cs.items[0].anchor == 2 && cs.items[0].head == 5);
+    assert(wsap_cursors_undo(&cs, doc));
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    assert(!wsap_cursors_undo(&cs, doc));
+
+    assert(wsap_cursors_redo(&cs, doc));
+    assert(cs.items[0].anchor == 2 && cs.items[0].head == 5);
+    assert(wsap_cursors_redo(&cs, doc));
+    assert(cs.items[0].anchor == 6 && cs.items[0].head == 11);
+    assert(!wsap_cursors_redo(&cs, doc));
+
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_movement_and_subwords(void)
+{
+    struct editor_document *doc =
+        doc_with("    hello\n\nhi\n    fooBarBaz\nHTTPServer_ok\n");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* Smart line start toggles between first non-blank and column 0. */
+    wsap_cursors_set(&cs, 9, 9);
+    wsap_cursors_move_line_start(&cs, doc, false);
+    assert(cs.items[0].head == 4);
+    wsap_cursors_move_line_start(&cs, doc, false);
+    assert(cs.items[0].head == 0);
+    wsap_cursors_move_line_start(&cs, doc, false);
+    assert(cs.items[0].head == 4);
+    wsap_cursors_move_line_start_hard(&cs, doc, false);
+    assert(cs.items[0].head == 0);
+    wsap_cursors_move_line_end(&cs, doc, false);
+    assert(cs.items[0].head == 9);
+
+    /* Vertical preferred column survives shorter middle line. */
+    wsap_cursors_set(&cs, 7, 7);
+    wsap_cursors_move_down(&cs, doc, false); /* "\n" line 1 */
+    assert(cs.items[0].head == 10);
+    wsap_cursors_move_down(&cs, doc, false); /* "hi" line 2 */
+    assert(cs.items[0].head == 13);
+    wsap_cursors_move_down(&cs, doc, false); /* "    fooBarBaz" line 3 */
+    assert(cs.items[0].head == 21); /* column 7 -> "    foo" */
+
+    /* Page & paragraph movement. */
+    wsap_cursors_move_doc_start(&cs, doc, false);
+    assert(cs.items[0].head == 0);
+    wsap_cursors_move_paragraph_next(&cs, doc, false);
+    assert(cs.items[0].head == 11); /* start of "hi" */
+    wsap_cursors_move_paragraph_prev(&cs, doc, false);
+    assert(cs.items[0].head == 0);
+    wsap_cursors_move_page_down(&cs, doc, 3, false);
+    assert(cs.items[0].head == 14); /* start of line 3 */
+    wsap_cursors_move_page_up(&cs, doc, 2, false);
+    assert(cs.items[0].head == 10); /* line 1 */
+
+    /* Subword navigation on camelCase and snake_case + acronym. */
+    wsap_cursors_set(&cs, 18, 18); /* "fooBarBaz" */
+    wsap_cursors_move_subword_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 21); /* "Bar" */
+    wsap_cursors_move_subword_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 24); /* "Baz" */
+    wsap_cursors_move_subword_prev_start(&cs, doc, false);
+    assert(cs.items[0].head == 21); /* "Bar" */
+    wsap_cursors_move_subword_prev_start(&cs, doc, false);
+    assert(cs.items[0].head == 18); /* "foo" */
+    wsap_cursors_move_subword_next_end(&cs, doc, false);
+    assert(cs.items[0].head == 21);
+    wsap_cursors_move_subword_next_end(&cs, doc, false);
+    assert(cs.items[0].head == 24);
+    wsap_cursors_move_subword_prev_end(&cs, doc, false);
+    assert(cs.items[0].head == 21);
+
+    /* "HTTPServer_ok" starts at offset 28. */
+    wsap_cursors_set(&cs, 28, 28);
+    wsap_cursors_move_subword_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 32); /* "Server" */
+    wsap_cursors_move_subword_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 39); /* "ok" */
+    wsap_cursors_move_subword_prev_start(&cs, doc, false);
+    assert(cs.items[0].head == 32);
+
+    wsap_cursors_move_doc_end(&cs, doc, false);
+    assert(cs.items[0].head == editor_text_length(editor_document_text(doc)));
+
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_word_and_enclosing_bracket(void)
+{
+    struct editor_document *doc = doc_with("alpha beta(\"(\") { x[0] }");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    wsap_cursors_move_word_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 6); /* "beta" */
+    wsap_cursors_move_word_next_end(&cs, doc, false);
+    assert(cs.items[0].head == 10);
+    wsap_cursors_move_word_prev_start(&cs, doc, false);
+    assert(cs.items[0].head == 6);
+    wsap_cursors_move_word_prev_end(&cs, doc, false);
+    assert(cs.items[0].head == 5);
+
+    /* Inside "{ x[0] }", enclosing bracket jumps to '{' (offset 16), then '}'. */
+    wsap_cursors_set(&cs, 18, 18);
+    wsap_cursors_move_enclosing_bracket(&cs, doc, false);
+    assert(cs.items[0].head == 16);
+    wsap_cursors_move_enclosing_bracket(&cs, doc, false);
+    assert(cs.items[0].head == 23);
+
+    /* Brackets inside strings do not confuse matching. */
+    wsap_cursors_set(&cs, 10, 10); /* '(' */
+    wsap_cursors_move_enclosing_bracket(&cs, doc, false);
+    assert(cs.items[0].head == 14); /* ')' */
+
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_multicursor_select_and_edit(void)
+{
+    struct editor_document *doc = doc_with("foo a\nFoo b\nfoo c\n");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* Case-insensitive next match selects word first, then adds matches. */
+    assert(wsap_cursors_select_next_match(&cs, doc, false));
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 3);
+    assert(wsap_cursors_select_next_match(&cs, doc, false));
+    assert(cs.count == 2);
+    assert(wsap_cursors_select_next_match(&cs, doc, false));
+    assert(cs.count == 3);
+    assert(!wsap_cursors_select_next_match(&cs, doc, false));
+
+    /* Multi-cursor replace inserts in descending order keeping sync. */
+    assert(wsap_edit_insert(&cs, doc, "barbaz", 6));
+    assert_doc_eq(doc, "barbaz a\nbarbaz b\nbarbaz c\n");
+    assert(cs.count == 3);
+    assert(cs.items[0].head == 6);
+    assert(cs.items[1].head == 15);
+    assert(cs.items[2].head == 24);
+
+    /* Collapse to primary keeps only one cursor. */
+    wsap_cursors_collapse_to_primary(&cs);
+    assert(cs.count == 1);
+
+    /* Select all matches case-sensitive, collapse right, then backspace/delete. */
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_select_all_matches(&cs, doc, true) == 3);
+    wsap_cursors_move_right(&cs, doc, false);
+    assert(wsap_edit_backspace(&cs, doc));
+    assert_doc_eq(doc, "barba a\nbarba b\nbarba c\n");
+    assert(wsap_edit_delete(&cs, doc));
+    assert_doc_eq(doc, "barbaa\nbarbab\nbarbac\n");
+
+    /* Add below & add above. */
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add_below(&cs, doc));
+    assert(wsap_cursors_add_below(&cs, doc));
+    assert(cs.count == 3);
+    assert(wsap_edit_insert(&cs, doc, "> ", 2));
+    assert_doc_eq(doc, "> barbaa\n> barbab\n> barbac\n");
+
+    wsap_cursors_set(&cs, 12, 12);
+    assert(wsap_cursors_add_above(&cs, doc));
+    assert(cs.count == 2);
+
+    wsap_cursors_select_all(&cs, doc);
+    assert(cs.count == 1 && cs.items[0].anchor == 0);
+    assert(cs.items[0].head == editor_text_length(editor_document_text(doc)));
+
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_line_edits_comments_and_kill_ring(void)
+{
+    struct editor_document *doc = doc_with("    one\n    two\nthree\n");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* Indent and outdent. */
+    wsap_cursors_set(&cs, 4, 10);
+    assert(wsap_edit_indent(&cs, doc, 2, true));
+    assert_doc_eq(doc, "      one\n      two\nthree\n");
+    assert(wsap_edit_outdent(&cs, doc, 2, true));
+    assert_doc_eq(doc, "    one\n    two\nthree\n");
+
+    /* Line comment toggle on two indented lines. */
+    assert(wsap_edit_toggle_line_comment(&cs, doc, "//"));
+    assert_doc_eq(doc, "    // one\n    // two\nthree\n");
+    assert(wsap_edit_toggle_line_comment(&cs, doc, "//"));
+    assert_doc_eq(doc, "    one\n    two\nthree\n");
+
+    /* Block comment toggle. */
+    wsap_cursors_set(&cs, 4, 7); /* "one" */
+    assert(wsap_edit_toggle_block_comment(&cs, doc, "/*", "*/"));
+    assert_doc_eq(doc, "    /* one */\n    two\nthree\n");
+    assert(wsap_edit_toggle_block_comment(&cs, doc, "/*", "*/"));
+    assert_doc_eq(doc, "    one\n    two\nthree\n");
+
+    /* Move line down/up and duplicate line. */
+    wsap_cursors_set(&cs, 4, 4);
+    assert(wsap_edit_move_line_down(&cs, doc));
+    assert_doc_eq(doc, "    two\n    one\nthree\n");
+    assert(wsap_edit_move_line_up(&cs, doc));
+    assert_doc_eq(doc, "    one\n    two\nthree\n");
+    assert(wsap_edit_duplicate_line_down(&cs, doc));
+    assert_doc_eq(doc, "    one\n    one\n    two\nthree\n");
+    assert(wsap_edit_delete_line(&cs, doc));
+    assert_doc_eq(doc, "    one\n    two\nthree\n");
+
+    /* Join lines. */
+    wsap_cursors_set(&cs, 4, 4);
+    assert(wsap_edit_join_lines(&cs, doc));
+    assert_doc_eq(doc, "    one two\nthree\n");
+
+    /* Transpose. */
+    wsap_cursors_set(&cs, 5, 5); /* between 'o' and 'n' */
+    assert(wsap_edit_transpose(&cs, doc));
+    assert_doc_eq(doc, "    noe two\nthree\n");
+
+    /* Auto-indented newline, newline_above, newline_below. */
+    wsap_cursors_set(&cs, 11, 11);
+    assert(wsap_edit_newline(&cs, doc));
+    assert_doc_eq(doc, "    noe two\n    \nthree\n");
+    assert(wsap_edit_delete_line(&cs, doc));
+    assert_doc_eq(doc, "    noe two\nthree\n");
+    wsap_cursors_set(&cs, 4, 4);
+    assert(wsap_edit_newline_below(&cs, doc));
+    assert_doc_eq(doc, "    noe two\n    \nthree\n");
+    assert(wsap_edit_delete_line(&cs, doc));
+    assert_doc_eq(doc, "    noe two\nthree\n");
+    wsap_cursors_set(&cs, 4, 4);
+    assert(wsap_edit_newline_above(&cs, doc));
+    assert_doc_eq(doc, "    \n    noe two\nthree\n");
+    assert(wsap_edit_delete_line(&cs, doc));
+    assert_doc_eq(doc, "    noe two\nthree\n");
+
+    /* Tab & backtab. */
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_tab(&cs, doc, 4, true));
+    assert_doc_eq(doc, "        noe two\nthree\n");
+    assert(wsap_edit_backtab(&cs, doc, 4, true));
+    assert_doc_eq(doc, "    noe two\nthree\n");
+
+    /* Kill ring cut & yank. */
+    struct wsap_kill_ring ring;
+    wsap_kill_ring_init(&ring);
+    wsap_cursors_set(&cs, 4, 4);
+    assert(wsap_edit_cut_to_line_end(&cs, doc, &ring));
+    assert_doc_eq(doc, "    \nthree\n");
+    size_t klen = 0;
+    const char *top = wsap_kill_ring_top(&ring, &klen);
+    assert(top != NULL && klen == 7 && memcmp(top, "noe two", 7) == 0);
+    assert(wsap_edit_yank(&cs, doc, &ring));
+    assert_doc_eq(doc, "    noe two\nthree\n");
+    wsap_kill_ring_free(&ring);
+
+    /* Rewrap comment paragraph. */
+    struct editor_document *pdoc =
+        doc_with("// alpha beta gamma delta epsilon zeta\n");
+    wsap_cursors_set(&cs, 5, 5);
+    assert(wsap_edit_rewrap(&cs, pdoc, 20));
+    assert_doc_eq(pdoc, "// alpha beta gamma\n// delta epsilon\n// zeta\n");
+    editor_document_destroy(pdoc);
+
+    /* Delete subword / word / to line start / end. */
+    struct editor_document *wdoc = doc_with("fooBarBaz qux\n");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_delete_subword_next(&cs, wdoc));
+    assert_doc_eq(wdoc, "BarBaz qux\n");
+    wsap_cursors_set(&cs, 6, 6);
+    assert(wsap_edit_delete_subword_prev(&cs, wdoc));
+    assert_doc_eq(wdoc, "Bar qux\n");
+    assert(wsap_edit_delete_word_next(&cs, wdoc));
+    assert_doc_eq(wdoc, "Bar\n");
+    wsap_cursors_set(&cs, 3, 3);
+    assert(wsap_edit_delete_word_prev(&cs, wdoc));
+    assert_doc_eq(wdoc, "\n");
+    editor_document_destroy(wdoc);
+
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_ide_stores_and_wrap(void)
+{
+    /* Breakpoints. */
+    struct wsap_breakpoints bp;
+    wsap_breakpoints_init(&bp);
+    assert(wsap_breakpoints_toggle(&bp, 20));
+    assert(wsap_breakpoints_toggle(&bp, 5));
+    assert(wsap_breakpoints_set_log(&bp, 5, "hit x"));
+    assert(wsap_breakpoints_set_enabled(&bp, 20, false));
+    assert(strcmp(wsap_breakpoints_find(&bp, 5)->log_message, "hit x") == 0);
+    assert(!wsap_breakpoints_find(&bp, 20)->enabled);
+    uint32_t line = 0;
+    assert(wsap_breakpoints_next(&bp, 5, &line) && line == 20);
+    assert(wsap_breakpoints_next(&bp, 20, &line) && line == 5);
+    assert(wsap_breakpoints_prev(&bp, 5, &line) && line == 20);
+    assert(!wsap_breakpoints_toggle(&bp, 5));
+    wsap_breakpoints_clear(&bp);
+    assert(!wsap_breakpoints_next(&bp, 0, &line));
+    wsap_breakpoints_free(&bp);
+
+    /* Inlay hints. */
+    struct wsap_inlay_hints hints;
+    wsap_inlay_hints_init(&hints);
+    assert(wsap_inlay_hints_add(&hints, 3, 12, "int", WSAP_INLAY_TYPE));
+    assert(wsap_inlay_hints_add(&hints, 3, 4, "count:", WSAP_INLAY_PARAMETER));
+    struct wsap_inlay_hint out[4];
+    assert(wsap_inlay_hints_for_line(&hints, 3, out, 4) == 2);
+    assert(out[0].byte_col == 4 && out[1].byte_col == 12);
+    wsap_inlay_hints_free(&hints);
+
+    /* Diff hunks. */
+    struct wsap_diff_hunks hunks;
+    wsap_diff_hunks_init(&hunks);
+    assert(wsap_diff_hunks_add(&hunks, 10, 3, WSAP_DIFF_MODIFIED));
+    assert(wsap_diff_hunks_add(&hunks, 2, 1, WSAP_DIFF_ADDED));
+    uint8_t dk = 0;
+    assert(wsap_diff_hunks_kind_for_line(&hunks, 11, &dk) && dk == WSAP_DIFF_MODIFIED);
+    assert(!wsap_diff_hunks_kind_for_line(&hunks, 5, &dk));
+    assert(wsap_diff_hunks_next(&hunks, 2, &line) && line == 10);
+    assert(wsap_diff_hunks_prev(&hunks, 2, &line) && line == 10);
+    wsap_diff_hunks_free(&hunks);
+
+    /* Blame cache. */
+    struct wsap_blame_info blame;
+    wsap_blame_init(&blame);
+    struct wsap_blame_line entry = {
+        .line = 7,
+        .author = "Ada",
+        .hash = "deadbeef",
+        .summary = "Fix loop",
+        .timestamp = 1700000000,
+    };
+    assert(wsap_blame_set(&blame, &entry));
+    const struct wsap_blame_line *got = wsap_blame_get(&blame, 7);
+    assert(got != NULL && strcmp(got->author, "Ada") == 0);
+    assert(wsap_blame_get(&blame, 8) == NULL);
+    wsap_blame_free(&blame);
+
+    /* Snippets. */
+    struct wsap_snippets snips;
+    struct wsap_cursors cs;
+    wsap_snippets_init(&snips);
+    assert(wsap_cursors_init(&cs));
+    struct wsap_tabstop stops[3] = {
+        {10, 12, 0},
+        {0, 3, 1},
+        {5, 8, 2},
+    };
+    assert(wsap_snippets_start(&snips, stops, 3, &cs));
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 3);
+    wsap_snippets_adjust_edit(&snips, 0, 3, 5);
+    assert(wsap_snippets_next(&snips, &cs));
+    assert(cs.items[0].anchor == 7 && cs.items[0].head == 10);
+    assert(wsap_snippets_prev(&snips, &cs));
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 5);
+    assert(wsap_snippets_next(&snips, &cs));
+    assert(wsap_snippets_next(&snips, &cs));
+    assert(cs.items[0].anchor == 12 && cs.items[0].head == 14);
+    assert(!wsap_snippets_next(&snips, &cs));
+    assert(!snips.active);
+    wsap_cursors_free(&cs);
+    wsap_snippets_free(&snips);
+
+    /* Soft-wrap helper. */
+    const char *sample = "hello world foo\xC3\xA9" "bar";
+    struct wsap_wrap_seg segs[8];
+    size_t n = wsap_wrap_line(sample, strlen(sample), 10, 4, segs, 8);
+    assert(n >= 2);
+    assert(segs[0].byte_start == 0);
+    assert(segs[n - 1].byte_start + segs[n - 1].byte_len == strlen(sample));
+    assert(wsap_wrap_line("", 0, 10, 4, segs, 8) == 1);
+    assert(wsap_wrap_line("abcdef", 6, 0, 4, segs, 8) == 1);
+}
+
+int main(void)
+{
+    test_normalize_and_utf8();
+    test_history_undo_redo();
+    test_movement_and_subwords();
+    test_word_and_enclosing_bracket();
+    test_multicursor_select_and_edit();
+    test_line_edits_comments_and_kill_ring();
+    test_ide_stores_and_wrap();
+    printf("editor multicursor tests passed\n");
+    return 0;
+}

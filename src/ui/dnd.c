@@ -1,0 +1,1207 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "ui/dnd.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <wui_tk/color.h>
+#include <wui_tk/scene.h>
+
+#define WSAP_DND_SPRING_OMEGA 34.0f
+#define WSAP_DND_SPRING_ZETA 0.88f
+#define WSAP_DND_SPRING_EPSILON 0.25f
+
+#define WSAP_DND_DUR_PICKUP_MS 140u
+#define WSAP_DND_DUR_FADE_IN_MS 120u
+#define WSAP_DND_DUR_PREVIEW_MOVE_MS 170u
+#define WSAP_DND_DUR_PREVIEW_FADE_MS 120u
+#define WSAP_DND_DUR_PILL_MOVE_MS 140u
+#define WSAP_DND_DUR_PILL_FADE_MS 100u
+#define WSAP_DND_DUR_HIDE_FADE_MS 130u
+#define WSAP_DND_DUR_DROP_SETTLE_MS 140u
+#define WSAP_DND_DUR_CANCEL_SETTLE_MS 210u
+
+#define WSAP_DND_CARD_H_PX 30
+#define WSAP_DND_CARD_RADIUS_PX 8
+#define WSAP_DND_CARD_PAD_X_PX 10
+#define WSAP_DND_CARD_ICON_PX 16
+#define WSAP_DND_CARD_ICON_GAP_PX 6
+#define WSAP_DND_CARD_BADGE_GAP_PX 8
+#define WSAP_DND_CARD_MIN_W_PX 96
+#define WSAP_DND_CARD_MAX_W_PX 360
+#define WSAP_DND_CURSOR_OFFSET_X_PX 14.0f
+#define WSAP_DND_CURSOR_OFFSET_Y_PX 12.0f
+#define WSAP_DND_VIEWPORT_PAD_PX 8.0f
+
+static float clamp_f32(float v, float lo, float hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static int32_t round_i32(float v)
+{
+    return (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+}
+
+static uint8_t scale_alpha(uint8_t base, float opacity)
+{
+    float a = (float)base * clamp_f32(opacity, 0.0f, 1.0f);
+    if (a <= 0.0f) return 0u;
+    if (a >= 255.0f) return 255u;
+    return (uint8_t)(a + 0.5f);
+}
+
+static wui_tk_color with_alpha(wui_tk_color c, uint8_t a)
+{
+    return wui_tk_rgba(c.r, c.g, c.b, a);
+}
+
+static wui_tk_color lerp_color(wui_tk_color a, wui_tk_color b, float t)
+{
+    float u = clamp_f32(t, 0.0f, 1.0f);
+    float inv = 1.0f - u;
+    return wui_tk_rgba(
+        (uint8_t)round_i32((float)a.r * inv + (float)b.r * u),
+        (uint8_t)round_i32((float)a.g * inv + (float)b.g * u),
+        (uint8_t)round_i32((float)a.b * inv + (float)b.b * u),
+        (uint8_t)round_i32((float)a.a * inv + (float)b.a * u));
+}
+
+static bool rect_equal(wui_tk_rect2i a, wui_tk_rect2i b)
+{
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+static bool is_pane_preview_target(wsap_dnd_target_kind kind)
+{
+    return kind == WSAP_DND_TARGET_PANE_CENTER ||
+           kind == WSAP_DND_TARGET_PANE_LEFT ||
+           kind == WSAP_DND_TARGET_PANE_RIGHT ||
+           kind == WSAP_DND_TARGET_PANE_TOP ||
+           kind == WSAP_DND_TARGET_PANE_BOTTOM ||
+           kind == WSAP_DND_TARGET_BOTTOM_TERM_DOCK ||
+           kind == WSAP_DND_TARGET_DOCK_HEADER;
+}
+
+static bool is_insert_line_target(wsap_dnd_target_kind kind)
+{
+    return kind == WSAP_DND_TARGET_TAB_BAR ||
+           kind == WSAP_DND_TARGET_BOTTOM_TERM_BAR ||
+           kind == WSAP_DND_TARGET_DOCK_HEADER;
+}
+
+static bool target_equal(const wsap_dnd_target *a, const wsap_dnd_target *b)
+{
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+    case WSAP_DND_TARGET_NONE:
+        return true;
+    case WSAP_DND_TARGET_TAB_BAR:
+        return a->pane_idx == b->pane_idx &&
+               a->insert_idx == b->insert_idx &&
+               a->line_x == b->line_x &&
+               a->line_y == b->line_y &&
+               a->line_h == b->line_h;
+    case WSAP_DND_TARGET_BOTTOM_TERM_BAR:
+        return a->insert_idx == b->insert_idx &&
+               a->line_x == b->line_x &&
+               a->line_y == b->line_y &&
+               a->line_h == b->line_h;
+    case WSAP_DND_TARGET_DOCK_HEADER:
+        return a->dst_dock == b->dst_dock &&
+               a->insert_idx == b->insert_idx &&
+               a->line_x == b->line_x &&
+               a->line_y == b->line_y &&
+               a->line_h == b->line_h &&
+               rect_equal(a->preview_rect, b->preview_rect);
+    case WSAP_DND_TARGET_TREE_DIR:
+        return rect_equal(a->row_rect, b->row_rect) &&
+               strcmp(a->target_path, b->target_path) == 0;
+    default:
+        return a->pane_idx == b->pane_idx &&
+               rect_equal(a->preview_rect, b->preview_rect);
+    }
+}
+
+static wui_tk_vec2f ghost_anchor_for_pointer(const wsap_dnd *dnd,
+                                             wui_tk_vec2i pos,
+                                             int32_t card_w,
+                                             int32_t card_h)
+{
+    float x = (float)pos.x + WSAP_DND_CURSOR_OFFSET_X_PX;
+    float y = (float)pos.y + WSAP_DND_CURSOR_OFFSET_Y_PX;
+    wui_tk_rect2i b = dnd->overlay.bounds;
+    if (b.width > 0 && b.height > 0) {
+        float max_x = (float)b.width - (float)card_w - WSAP_DND_VIEWPORT_PAD_PX;
+        float max_y = (float)b.height - (float)card_h - WSAP_DND_VIEWPORT_PAD_PX;
+        if (max_x < WSAP_DND_VIEWPORT_PAD_PX) max_x = WSAP_DND_VIEWPORT_PAD_PX;
+        if (max_y < WSAP_DND_VIEWPORT_PAD_PX) max_y = WSAP_DND_VIEWPORT_PAD_PX;
+        x = clamp_f32(x, WSAP_DND_VIEWPORT_PAD_PX, max_x);
+        y = clamp_f32(y, WSAP_DND_VIEWPORT_PAD_PX, max_y);
+    }
+    return wui_tk_vec2f_make(x, y);
+}
+
+static wui_tk_vec2f origin_center(wui_tk_rect2i rect, wui_tk_vec2i fallback)
+{
+    if (rect.width > 0 && rect.height > 0) {
+        return wui_tk_vec2f_make((float)rect.x + (float)rect.width * 0.5f,
+                                 (float)rect.y + (float)rect.height * 0.5f);
+    }
+    return wui_tk_vec2f_make((float)fallback.x, (float)fallback.y);
+}
+
+static void rect_anim_clear(wsap_dnd_rect_anim *ra)
+{
+    memset(ra, 0, sizeof(*ra));
+}
+
+static void rect_anim_retarget(wsap_dnd_rect_anim *ra,
+                               wui_tk_rect2i rect,
+                               float opacity,
+                               uint32_t now_ms,
+                               uint16_t move_ms,
+                               uint16_t fade_ms)
+{
+    if (opacity > 0.0f && rect.width > 0 && rect.height > 0) {
+        float cur_op = ra->opacity.initialized
+            ? wui_tk_scalar_anim_sample(&ra->opacity, now_ms)
+            : 0.0f;
+        /* Snap bounds when fading in from hidden so previews do not fly in from (0, 0). */
+        uint16_t geom_ms = (!ra->snapped || cur_op < 0.04f) ? 0u : move_ms;
+        wui_tk_scalar_anim_retarget(&ra->x, (float)rect.x, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&ra->y, (float)rect.y, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&ra->w, (float)rect.width, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&ra->h, (float)rect.height, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&ra->opacity, opacity, now_ms, fade_ms, WUI_TK_EASING_OUT_EXPO);
+        ra->snapped = true;
+    } else if (ra->snapped) {
+        wui_tk_scalar_anim_retarget(&ra->opacity, 0.0f, now_ms, fade_ms, WUI_TK_EASING_OUT_EXPO);
+    }
+}
+
+static bool rect_anim_active(const wsap_dnd_rect_anim *ra, uint32_t now_ms)
+{
+    return wui_tk_scalar_anim_is_active(&ra->x, now_ms) ||
+           wui_tk_scalar_anim_is_active(&ra->y, now_ms) ||
+           wui_tk_scalar_anim_is_active(&ra->w, now_ms) ||
+           wui_tk_scalar_anim_is_active(&ra->h, now_ms) ||
+           wui_tk_scalar_anim_is_active(&ra->opacity, now_ms);
+}
+
+static bool rect_anim_sample(const wsap_dnd_rect_anim *ra,
+                             uint32_t now_ms,
+                             wui_tk_rect2i *out_rect,
+                             float *out_opacity)
+{
+    if (!ra->snapped) return false;
+    float op = clamp_f32(wui_tk_scalar_anim_sample(&ra->opacity, now_ms), 0.0f, 1.0f);
+    if (op <= 0.005f) return false;
+    int32_t x = round_i32(wui_tk_scalar_anim_sample(&ra->x, now_ms));
+    int32_t y = round_i32(wui_tk_scalar_anim_sample(&ra->y, now_ms));
+    int32_t w = round_i32(wui_tk_scalar_anim_sample(&ra->w, now_ms));
+    int32_t h = round_i32(wui_tk_scalar_anim_sample(&ra->h, now_ms));
+    if (w <= 0 || h <= 0) return false;
+    *out_rect = wui_tk_rect2i_make(x, y, w, h);
+    *out_opacity = op;
+    return true;
+}
+
+static void line_anim_clear(wsap_dnd_line_anim *la)
+{
+    memset(la, 0, sizeof(*la));
+}
+
+static void line_anim_retarget(wsap_dnd_line_anim *la,
+                               int32_t x,
+                               int32_t y,
+                               int32_t h,
+                               float opacity,
+                               uint32_t now_ms,
+                               uint16_t move_ms,
+                               uint16_t fade_ms)
+{
+    if (opacity > 0.0f && h > 0) {
+        float cur_op = la->opacity.initialized
+            ? wui_tk_scalar_anim_sample(&la->opacity, now_ms)
+            : 0.0f;
+        uint16_t geom_ms = (!la->snapped || cur_op < 0.04f) ? 0u : move_ms;
+        wui_tk_scalar_anim_retarget(&la->x, (float)x, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&la->y, (float)y, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&la->h, (float)h, now_ms, geom_ms, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&la->opacity, opacity, now_ms, fade_ms, WUI_TK_EASING_OUT_EXPO);
+        la->snapped = true;
+    } else if (la->snapped) {
+        wui_tk_scalar_anim_retarget(&la->opacity, 0.0f, now_ms, fade_ms, WUI_TK_EASING_OUT_EXPO);
+    }
+}
+
+static bool line_anim_active(const wsap_dnd_line_anim *la, uint32_t now_ms)
+{
+    return wui_tk_scalar_anim_is_active(&la->x, now_ms) ||
+           wui_tk_scalar_anim_is_active(&la->y, now_ms) ||
+           wui_tk_scalar_anim_is_active(&la->h, now_ms) ||
+           wui_tk_scalar_anim_is_active(&la->opacity, now_ms);
+}
+
+static bool line_anim_sample(const wsap_dnd_line_anim *la,
+                             uint32_t now_ms,
+                             int32_t *out_x,
+                             int32_t *out_y,
+                             int32_t *out_h,
+                             float *out_opacity)
+{
+    if (!la->snapped) return false;
+    float op = clamp_f32(wui_tk_scalar_anim_sample(&la->opacity, now_ms), 0.0f, 1.0f);
+    if (op <= 0.005f) return false;
+    int32_t h = round_i32(wui_tk_scalar_anim_sample(&la->h, now_ms));
+    if (h <= 0) return false;
+    *out_x = round_i32(wui_tk_scalar_anim_sample(&la->x, now_ms));
+    *out_y = round_i32(wui_tk_scalar_anim_sample(&la->y, now_ms));
+    *out_h = h;
+    *out_opacity = op;
+    return true;
+}
+
+static void apply_target_anims(wsap_dnd *dnd, const wsap_dnd_target *next, uint32_t now_ms)
+{
+    if (is_pane_preview_target(next->kind) &&
+        next->preview_rect.width > 0 && next->preview_rect.height > 0) {
+        rect_anim_retarget(&dnd->preview, next->preview_rect, 1.0f, now_ms,
+                           WSAP_DND_DUR_PREVIEW_MOVE_MS, WSAP_DND_DUR_PREVIEW_FADE_MS);
+    } else {
+        rect_anim_retarget(&dnd->preview, (wui_tk_rect2i){0}, 0.0f, now_ms,
+                           WSAP_DND_DUR_PREVIEW_MOVE_MS, WSAP_DND_DUR_HIDE_FADE_MS);
+    }
+
+    if (is_insert_line_target(next->kind) && next->line_h > 0) {
+        line_anim_retarget(&dnd->insert_line, next->line_x, next->line_y, next->line_h, 1.0f,
+                           now_ms, WSAP_DND_DUR_PILL_MOVE_MS, WSAP_DND_DUR_PILL_FADE_MS);
+    } else {
+        line_anim_retarget(&dnd->insert_line, 0, 0, 0, 0.0f,
+                           now_ms, WSAP_DND_DUR_PILL_MOVE_MS, WSAP_DND_DUR_HIDE_FADE_MS);
+    }
+
+    if (next->kind == WSAP_DND_TARGET_TREE_DIR) {
+        rect_anim_retarget(&dnd->tree_row, next->row_rect, 1.0f, now_ms,
+                           WSAP_DND_DUR_PILL_MOVE_MS, WSAP_DND_DUR_PILL_FADE_MS);
+    } else {
+        rect_anim_retarget(&dnd->tree_row, (wui_tk_rect2i){0}, 0.0f, now_ms,
+                           WSAP_DND_DUR_PILL_MOVE_MS, WSAP_DND_DUR_HIDE_FADE_MS);
+    }
+
+    if (next->kind != WSAP_DND_TARGET_NONE) {
+        dnd->badge_target = *next;
+        wui_tk_scalar_anim_retarget(&dnd->badge_opacity, 1.0f, now_ms,
+                                    WSAP_DND_DUR_PREVIEW_FADE_MS, WUI_TK_EASING_OUT_EXPO);
+    } else {
+        wui_tk_scalar_anim_retarget(&dnd->badge_opacity, 0.0f, now_ms,
+                                    WSAP_DND_DUR_HIDE_FADE_MS, WUI_TK_EASING_OUT_EXPO);
+    }
+}
+
+static void fade_all_targets(wsap_dnd *dnd, uint32_t now_ms, uint16_t fade_ms)
+{
+    rect_anim_retarget(&dnd->preview, (wui_tk_rect2i){0}, 0.0f, now_ms, fade_ms, fade_ms);
+    line_anim_retarget(&dnd->insert_line, 0, 0, 0, 0.0f, now_ms, fade_ms, fade_ms);
+    rect_anim_retarget(&dnd->tree_row, (wui_tk_rect2i){0}, 0.0f, now_ms, fade_ms, fade_ms);
+    wui_tk_scalar_anim_retarget(&dnd->badge_opacity, 0.0f, now_ms, fade_ms, WUI_TK_EASING_OUT_EXPO);
+}
+
+static void evaluate_target(wsap_dnd *dnd, wui_tk_vec2i pos, uint32_t now_ms, bool force_anims)
+{
+    wsap_dnd_target next = {0};
+    if (dnd->cb.hit_test) {
+        if (!dnd->cb.hit_test(dnd->cb.ud, pos, &dnd->payload, &next)) {
+            memset(&next, 0, sizeof(next));
+        }
+    }
+    if (force_anims || !target_equal(&dnd->target, &next)) {
+        dnd->target = next;
+        apply_target_anims(dnd, &next, now_ms);
+    }
+}
+
+static void invalidate_overlay(wsap_dnd *dnd)
+{
+    if (dnd && dnd->initialized) {
+        wui_tk_widget_invalidate_flags(&dnd->overlay, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+}
+
+static void reset_to_idle(wsap_dnd *dnd)
+{
+    dnd->phase = WSAP_DND_PHASE_IDLE;
+    memset(&dnd->payload, 0, sizeof(dnd->payload));
+    memset(&dnd->target, 0, sizeof(dnd->target));
+    memset(&dnd->badge_target, 0, sizeof(dnd->badge_target));
+    dnd->last_tick_ms = 0u;
+    rect_anim_clear(&dnd->preview);
+    line_anim_clear(&dnd->insert_line);
+    rect_anim_clear(&dnd->tree_row);
+    memset(&dnd->ghost_x, 0, sizeof(dnd->ghost_x));
+    memset(&dnd->ghost_y, 0, sizeof(dnd->ghost_y));
+    memset(&dnd->ghost_scale, 0, sizeof(dnd->ghost_scale));
+    memset(&dnd->ghost_opacity, 0, sizeof(dnd->ghost_opacity));
+    memset(&dnd->badge_opacity, 0, sizeof(dnd->badge_opacity));
+    if (dnd->initialized) {
+        wui_tk_widget_set_hidden(&dnd->overlay, true);
+    }
+}
+
+static size_t utf8_codepoint_count(const char *s, size_t len)
+{
+    size_t n = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        if (((unsigned char)s[i] & 0xC0u) != 0x80u) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static float measure_text_w(wui_tk_font_session *fonts,
+                          wui_tk_font_role role,
+                          uint32_t weight,
+                          float size_px,
+                          const char *s,
+                          size_t len)
+{
+    if (!s || len == 0u || size_px <= 0.0f) return 0.0f;
+    if (fonts) {
+        wui_tk_font_text_style st = {
+            .role = role,
+            .weight = weight,
+            .size_px = size_px,
+            .device_pixel_ratio = 1.0f,
+        };
+        wui_tk_font_text_extent ext = {0};
+        if (wui_tk_font_measure_text_px(fonts, &st, wui_tk_str_from(s, len), 0.0f, &ext) == WUI_TK_OK) {
+            return ext.width_px;
+        }
+    }
+    float avg = weight >= 600u ? 0.56f : 0.53f;
+    return (float)utf8_codepoint_count(s, len) * size_px * avg;
+}
+
+static void draw_text_px(wui_tk_paint_context *paint,
+                         wui_tk_font_session *fonts,
+                         wui_tk_rect2i box,
+                         const char *s,
+                         size_t len,
+                         wui_tk_font_role role,
+                         uint32_t weight,
+                         float size_px,
+                         wui_tk_color color)
+{
+    if (!paint || !paint->scene || !s || len == 0u || color.a == 0u ||
+        box.width <= 0 || box.height <= 0 || size_px <= 0.0f) {
+        return;
+    }
+    float clamped = clamp_f32(size_px, 1.0f, WUI_TK_SCENE_TEXT_MAX_SIZE_PX);
+    if (fonts) {
+        wui_tk_scene_text_style tst = {
+            .role = role,
+            .weight = weight > 1000u ? 1000u : weight,
+            .size_px = clamped,
+            .line_height_px = (float)box.height,
+            .color = color,
+        };
+        wui_tk_scene_add_text_run_px(paint->scene, box, wui_tk_str_from(s, len), &tst);
+    } else {
+        int32_t adv = round_i32(clamped * 0.56f);
+        if (adv < 5) adv = 5;
+        int32_t ch = round_i32(clamped * 1.25f);
+        if (ch < 8) ch = 8;
+        wui_tk_grid_text_style gs = {
+            .advance = adv,
+            .cell_h = ch,
+            .flags = weight >= 600u ? (uint16_t)WUI_TK_GRID_TEXT_BOLD : (uint16_t)WUI_TK_GRID_TEXT_PLAIN,
+        };
+        wui_tk_rect2i centered = wui_tk_rect2i_make(
+            box.x, box.y + (box.height - ch) / 2, box.width, ch);
+        wui_tk_paint_text(paint, centered, gs, color, wui_tk_str_from(s, len));
+    }
+}
+
+static size_t truncate_utf8_to_width(wui_tk_font_session *fonts,
+                                     wui_tk_font_role role,
+                                     uint32_t weight,
+                                     float size_px,
+                                     const char *src,
+                                     float max_w,
+                                     char *out,
+                                     size_t out_cap)
+{
+    if (!src || !out || out_cap == 0u) return 0u;
+    size_t len = strlen(src);
+    if (len == 0u) {
+        out[0] = '\0';
+        return 0u;
+    }
+    if (len < out_cap && measure_text_w(fonts, role, weight, size_px, src, len) <= max_w) {
+        memcpy(out, src, len + 1u);
+        return len;
+    }
+    const char *ell = "...";
+    size_t ell_len = 3u;
+    if (out_cap <= ell_len + 1u) {
+        out[0] = '\0';
+        return 0u;
+    }
+    float ell_w = measure_text_w(fonts, role, weight, size_px, ell, ell_len);
+    size_t keep = len < (out_cap - ell_len - 1u) ? len : (out_cap - ell_len - 1u);
+    while (keep > 0u) {
+        while (keep > 0u && (((unsigned char)src[keep] & 0xC0u) == 0x80u)) {
+            keep--;
+        }
+        if (measure_text_w(fonts, role, weight, size_px, src, keep) + ell_w <= max_w) {
+            break;
+        }
+        if (keep > 0u) keep--;
+    }
+    if (keep > 0u) {
+        memcpy(out, src, keep);
+    }
+    memcpy(out + keep, ell, ell_len);
+    out[keep + ell_len] = '\0';
+    return keep + ell_len;
+}
+
+static void resolve_ghost_palette(const wsap_theme *theme,
+                                  bool *out_dark,
+                                  wui_tk_color *out_elevated,
+                                  wui_tk_color *out_border,
+                                  wui_tk_color *out_fg,
+                                  wui_tk_color *out_fg_muted,
+                                  wui_tk_color *out_accent)
+{
+    if (theme) {
+        *out_dark = theme->dark;
+        *out_elevated = theme->elevated;
+        *out_border = theme->border;
+        *out_fg = theme->fg;
+        *out_fg_muted = theme->fg_muted;
+        *out_accent = theme->accent;
+    } else {
+        *out_dark = true;
+        *out_elevated = wui_tk_rgb(44, 49, 60);
+        *out_border = wui_tk_rgb(62, 68, 81);
+        *out_fg = wui_tk_rgb(171, 178, 191);
+        *out_fg_muted = wui_tk_rgb(127, 132, 142);
+        *out_accent = wui_tk_rgb(97, 175, 239);
+    }
+}
+
+static void resolve_payload_icon(const wsap_dnd *dnd,
+                                 wui_tk_color fg_muted,
+                                 wui_tk_color accent,
+                                 wsap_icon_id *out_id,
+                                 wui_tk_color *out_tint)
+{
+    const wsap_dnd_payload *p = &dnd->payload;
+    if (p->icon_id > WSAP_ICON_CHEVRON_RIGHT && p->icon_id < WSAP_ICON_COUNT) {
+        *out_id = p->icon_id;
+        *out_tint = (p->kind == WSAP_DND_DIR || p->is_dir ||
+                     p->kind == WSAP_DND_DOCK_TERM ||
+                     p->kind == WSAP_DND_DOCK_PANEL)
+            ? accent
+            : fg_muted;
+        return;
+    }
+    if (p->kind == WSAP_DND_DIR || p->is_dir) {
+        *out_id = WSAP_ICON_FOLDER;
+        *out_tint = accent;
+        return;
+    }
+    if (p->kind == WSAP_DND_DOCK_TERM) {
+        *out_id = WSAP_ICON_FILE_TERMINAL;
+        *out_tint = accent;
+        return;
+    }
+    if (p->kind == WSAP_DND_DOCK_PANEL) {
+        *out_id = WSAP_ICON_FILE_GEAR;
+        *out_tint = accent;
+        return;
+    }
+    const char *name = p->path[0] ? p->path : p->label;
+    if (name[0]) {
+        wsap_icon_for_file(dnd->theme, name, out_id, out_tint);
+    } else {
+        *out_id = WSAP_ICON_FILE;
+        *out_tint = fg_muted;
+    }
+}
+
+static void paint_fallback_icon(wui_tk_scene *scene,
+                                wui_tk_rect2i box,
+                                const wsap_dnd_payload *p,
+                                wui_tk_color tint,
+                                float opacity)
+{
+    uint8_t a = scale_alpha(220u, opacity);
+    if (a == 0u) return;
+    wui_tk_color c = with_alpha(tint, a);
+    if (p->kind == WSAP_DND_DIR || p->is_dir) {
+        wui_tk_rect2i tab = wui_tk_rect2i_make(box.x + 2, box.y + 3, 6, 3);
+        wui_tk_rect2i body = wui_tk_rect2i_make(box.x + 2, box.y + 5, box.width - 4, box.height - 8);
+        wui_tk_scene_add_rounded_rect_px(scene, tab, 1, c);
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, body, 2, 1, c);
+    } else {
+        wui_tk_rect2i doc = wui_tk_rect2i_make(box.x + 3, box.y + 2, box.width - 6, box.height - 4);
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, doc, 2, 1, c);
+    }
+}
+
+static void paint_preview_rect(wui_tk_scene *scene,
+                               wui_tk_rect2i rect,
+                               wui_tk_color accent,
+                               bool dark,
+                               int32_t radius,
+                               float opacity)
+{
+    uint8_t fill_a = scale_alpha(dark ? 40u : 34u, opacity);
+    uint8_t stroke_a = scale_alpha(208u, opacity);
+    if (fill_a > 0u) {
+        wui_tk_scene_add_rounded_rect_px(scene, rect, radius, with_alpha(accent, fill_a));
+    }
+    if (stroke_a > 0u) {
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, rect, radius, 2, with_alpha(accent, stroke_a));
+    }
+}
+
+static void paint_insert_line(wui_tk_scene *scene,
+                              int32_t x,
+                              int32_t y,
+                              int32_t h,
+                              wui_tk_color accent,
+                              float opacity)
+{
+    uint8_t a = scale_alpha(255u, opacity);
+    if (a == 0u) return;
+    wui_tk_color c = with_alpha(accent, a);
+    wui_tk_rect2i bar = wui_tk_rect2i_make(x - 1, y, 2, h);
+    wui_tk_scene_add_rounded_rect_px(scene, bar, 1, c);
+    wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + 2), 3, accent, a);
+    wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + h - 2), 3, accent, a);
+}
+
+static void paint_ghost_card(const wsap_dnd *dnd,
+                             wui_tk_paint_context *paint,
+                             uint32_t now_ms,
+                             bool dark,
+                             wui_tk_color elevated,
+                             wui_tk_color border,
+                             wui_tk_color fg,
+                             wui_tk_color fg_muted,
+                             wui_tk_color accent)
+{
+    float opacity = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_opacity, now_ms), 0.0f, 1.0f);
+    if (opacity <= 0.005f) return;
+
+    float scale = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_scale, now_ms), 0.75f, 1.15f);
+    float badge_op = clamp_f32(wui_tk_scalar_anim_sample(&dnd->badge_opacity, now_ms), 0.0f, 1.0f);
+    const char *badge = (badge_op > 0.02f)
+        ? wsap_dnd_target_badge_for(&dnd->payload, &dnd->badge_target)
+        : NULL;
+
+    const float label_sz = 12.0f;
+    const float badge_sz = 11.0f;
+    const char *raw_label = dnd->payload.label[0] ? dnd->payload.label : "Item";
+
+    float badge_pill_w = 0.0f;
+    if (badge) {
+        float bw = measure_text_w(dnd->fonts, WUI_TK_FONT_BOLD, 600u, badge_sz, badge, strlen(badge));
+        badge_pill_w = ceilf(bw) + 14.0f;
+    }
+
+    float fixed_w = (float)(WSAP_DND_CARD_PAD_X_PX * 2 +
+                            WSAP_DND_CARD_ICON_PX +
+                            WSAP_DND_CARD_ICON_GAP_PX);
+    if (badge_pill_w > 0.0f) {
+        fixed_w += (float)WSAP_DND_CARD_BADGE_GAP_PX + badge_pill_w;
+    }
+    float max_label_w = (float)WSAP_DND_CARD_MAX_W_PX - fixed_w - 2.0f;
+    if (max_label_w < 32.0f) max_label_w = 32.0f;
+
+    char label_buf[sizeof(dnd->payload.label)];
+    size_t label_len = truncate_utf8_to_width(dnd->fonts, WUI_TK_FONT_REGULAR, 500u,
+                                              label_sz, raw_label, max_label_w,
+                                              label_buf, sizeof(label_buf));
+    float label_w = ceilf(measure_text_w(dnd->fonts, WUI_TK_FONT_REGULAR, 500u,
+                                         label_sz, label_buf, label_len));
+
+    int32_t base_w = round_i32(fixed_w + label_w);
+    if (base_w < WSAP_DND_CARD_MIN_W_PX) base_w = WSAP_DND_CARD_MIN_W_PX;
+    if (base_w > WSAP_DND_CARD_MAX_W_PX) base_w = WSAP_DND_CARD_MAX_W_PX;
+    int32_t base_h = WSAP_DND_CARD_H_PX;
+
+    int32_t card_w = round_i32((float)base_w * scale);
+    int32_t card_h = round_i32((float)base_h * scale);
+    float cx = dnd->ghost_x.position + (float)base_w * 0.5f;
+    float cy = dnd->ghost_y.position + (float)base_h * 0.5f;
+    wui_tk_rect2i card = wui_tk_rect2i_make(
+        round_i32(cx - (float)card_w * 0.5f),
+        round_i32(cy - (float)card_h * 0.5f),
+        card_w,
+        card_h);
+
+    /* Offset the single-layer shadow slightly opposite pointer velocity for physical depth. */
+    int32_t shadow_dx = round_i32(clamp_f32(-dnd->ghost_x.velocity * 0.004f, -3.0f, 3.0f));
+    int32_t shadow_dy = round_i32(4.0f + clamp_f32(-dnd->ghost_y.velocity * 0.003f, -2.0f, 2.0f));
+    uint8_t shadow_a = scale_alpha(dark ? 112u : 68u, opacity);
+    if (shadow_a > 0u) {
+        wui_tk_rect2i shadow_box = wui_tk_rect2i_make(
+            card.x + shadow_dx, card.y + shadow_dy, card.width, card.height);
+        wui_tk_scene_add_shadow_px(paint->scene, shadow_box, WSAP_DND_CARD_RADIUS_PX,
+                                   WSAP_DND_GHOST_SHADOW_BLUR_PX,
+                                   wui_tk_rgba(0, 0, 0, shadow_a));
+    }
+
+    wui_tk_color stroke_rgb = lerp_color(border, accent, badge_op);
+    uint8_t fill_a = scale_alpha(244u, opacity);
+    uint8_t stroke_a = scale_alpha(badge_op > 0.02f ? 225u : 190u, opacity);
+    wui_tk_scene_add_rounded_rect_px(paint->scene, card, WSAP_DND_CARD_RADIUS_PX,
+                                     with_alpha(elevated, fill_a));
+    wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, card, WSAP_DND_CARD_RADIUS_PX, 1,
+                                            with_alpha(stroke_rgb, stroke_a));
+
+    int32_t cursor_x = card.x + round_i32((float)WSAP_DND_CARD_PAD_X_PX * scale);
+    int32_t icon_sz = round_i32((float)WSAP_DND_CARD_ICON_PX * scale);
+    wui_tk_rect2i icon_box = wui_tk_rect2i_make(
+        cursor_x, card.y + (card.height - icon_sz) / 2, icon_sz, icon_sz);
+
+    wsap_icon_id icon_id = WSAP_ICON_FILE;
+    wui_tk_color icon_tint = fg_muted;
+    resolve_payload_icon(dnd, fg_muted, accent, &icon_id, &icon_tint);
+    wui_tk_image_ref ref = {0};
+    if (dnd->icon_cache &&
+        wsap_icon_cache_get(dnd->icon_cache, icon_id, icon_tint, (uint32_t)icon_sz, &ref)) {
+        wui_tk_cpu_image_options opt = {
+            .opacity = scale_alpha(255u, opacity),
+            .flags = WUI_TK_OP_FLAG_IMAGE_LINEAR,
+        };
+        wui_tk_scene_add_cpu_image_rect_px(paint->scene, icon_box, &ref, &opt);
+    } else {
+        paint_fallback_icon(paint->scene, icon_box, &dnd->payload, icon_tint, opacity);
+    }
+    cursor_x += icon_sz + round_i32((float)WSAP_DND_CARD_ICON_GAP_PX * scale);
+
+    int32_t text_w = round_i32(label_w * scale);
+    wui_tk_rect2i label_box = wui_tk_rect2i_make(
+        cursor_x, card.y, text_w + 2, card.height);
+    draw_text_px(paint, dnd->fonts, label_box, label_buf, label_len,
+                 WUI_TK_FONT_REGULAR, 500u, label_sz * scale,
+                 with_alpha(fg, scale_alpha(255u, opacity)));
+
+    if (badge && badge_op > 0.02f) {
+        int32_t pill_h = round_i32(20.0f * scale);
+        int32_t pill_w = round_i32(badge_pill_w * scale);
+        int32_t pill_x = card.x + card.width - round_i32((float)WSAP_DND_CARD_PAD_X_PX * scale) - pill_w;
+        wui_tk_rect2i pill = wui_tk_rect2i_make(
+            pill_x, card.y + (card.height - pill_h) / 2, pill_w, pill_h);
+        float eff = opacity * badge_op;
+        wui_tk_scene_add_rounded_rect_px(
+            paint->scene, pill, 6, with_alpha(accent, scale_alpha(dark ? 56u : 42u, eff)));
+        wui_tk_scene_add_rounded_rect_stroke_px(
+            paint->scene, pill, 6, 1, with_alpha(accent, scale_alpha(128u, eff)));
+        int32_t pad = round_i32(7.0f * scale);
+        wui_tk_rect2i btext_box = wui_tk_rect2i_make(
+            pill.x + pad, pill.y, pill.width - pad * 2, pill.height);
+        draw_text_px(paint, dnd->fonts, btext_box, badge, strlen(badge),
+                     WUI_TK_FONT_BOLD, 600u, badge_sz * scale,
+                     with_alpha(accent, scale_alpha(255u, eff)));
+    }
+}
+
+static wui_tk_vec2i overlay_measure(const wui_tk_widget *widget,
+                                    wui_tk_constraints constraints)
+{
+    (void)widget;
+    return constraints.max;
+}
+
+static bool overlay_hit_test(const wui_tk_widget *widget, wui_tk_vec2i pos)
+{
+    (void)widget;
+    (void)pos;
+    return false;
+}
+
+static uint64_t overlay_tick(wui_tk_widget *widget, uint64_t now_ms)
+{
+    wsap_dnd *dnd = WUI_TK_CONTAINER_OF(widget, wsap_dnd, overlay);
+    return wsap_dnd_tick(dnd, now_ms);
+}
+
+static void overlay_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+{
+    const wsap_dnd *dnd = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_dnd, overlay);
+    if (!paint || !paint->scene ||
+        dnd->phase == WSAP_DND_PHASE_IDLE ||
+        dnd->phase == WSAP_DND_PHASE_TRACKING) {
+        return;
+    }
+
+    uint32_t now_ms = (uint32_t)dnd->last_tick_ms;
+    bool dark = true;
+    wui_tk_color elevated, border, fg, fg_muted, accent;
+    resolve_ghost_palette(dnd->theme, &dark, &elevated, &border, &fg, &fg_muted, &accent);
+
+    wui_tk_rect2i preview_r = {0};
+    float preview_op = 0.0f;
+    if (rect_anim_sample(&dnd->preview, now_ms, &preview_r, &preview_op)) {
+        if (dnd->badge_target.kind == WSAP_DND_TARGET_DOCK_HEADER) {
+            uint8_t fill_a = scale_alpha(dark ? 28u : 22u, preview_op);
+            uint8_t stroke_a = scale_alpha(168u, preview_op);
+            if (fill_a > 0u) {
+                wui_tk_scene_add_rounded_rect_px(paint->scene, preview_r, 5,
+                                                 with_alpha(accent, fill_a));
+            }
+            if (stroke_a > 0u) {
+                wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, preview_r, 5, 1,
+                                                        with_alpha(accent, stroke_a));
+            }
+        } else {
+            paint_preview_rect(paint->scene, preview_r, accent, dark, 6, preview_op);
+        }
+    }
+
+    wui_tk_rect2i row_r = {0};
+    float row_op = 0.0f;
+    if (rect_anim_sample(&dnd->tree_row, now_ms, &row_r, &row_op)) {
+        paint_preview_rect(paint->scene, row_r, accent, dark, 4, row_op);
+    }
+
+    int32_t lx = 0, ly = 0, lh = 0;
+    float line_op = 0.0f;
+    if (line_anim_sample(&dnd->insert_line, now_ms, &lx, &ly, &lh, &line_op)) {
+        paint_insert_line(paint->scene, lx, ly, lh, accent, line_op);
+    }
+
+    paint_ghost_card(dnd, paint, now_ms, dark, elevated, border, fg, fg_muted, accent);
+}
+
+static const wui_tk_widget_ops WSAP_DND_OVERLAY_OPS = {
+    .name = "wsap_dnd_overlay",
+    .measure = overlay_measure,
+    .hit_test = overlay_hit_test,
+    .tick = overlay_tick,
+    .paint = overlay_paint,
+};
+
+void wsap_dnd_init(wsap_dnd *dnd, const wsap_dnd_callbacks *cb)
+{
+    if (!dnd) return;
+    memset(dnd, 0, sizeof(*dnd));
+    if (cb) {
+        dnd->cb = *cb;
+    }
+    wui_tk_widget_init(&dnd->overlay, &WSAP_DND_OVERLAY_OPS, dnd);
+    wui_tk_widget_set_pointer_transparent(&dnd->overlay, true);
+    wui_tk_widget_set_accessibility_ignored(&dnd->overlay, true);
+    wui_tk_widget_set_hidden(&dnd->overlay, true);
+    dnd->initialized = true;
+}
+
+void wsap_dnd_destroy(wsap_dnd *dnd)
+{
+    if (!dnd) return;
+    if (dnd->initialized) {
+        wui_tk_surface *attached = wui_tk_widget_surface(&dnd->overlay);
+        if (attached) {
+            wui_tk_surface_remove_overlay(attached, &dnd->overlay);
+        }
+        wui_tk_widget_destroy(&dnd->overlay);
+    }
+    memset(dnd, 0, sizeof(*dnd));
+}
+
+bool wsap_dnd_attach_surface(wsap_dnd *dnd, wui_tk_surface *surf)
+{
+    if (!dnd || !dnd->initialized || !surf) return false;
+    wui_tk_surface *prev = wui_tk_widget_surface(&dnd->overlay);
+    if (prev == surf) {
+        dnd->surface = surf;
+        return true;
+    }
+    if (prev) {
+        wui_tk_surface_remove_overlay(prev, &dnd->overlay);
+    }
+    dnd->surface = NULL;
+    if (!wui_tk_surface_add_overlay(surf, &dnd->overlay)) {
+        return false;
+    }
+    dnd->surface = surf;
+    return true;
+}
+
+void wsap_dnd_set_theme(wsap_dnd *dnd, const wsap_theme *theme, wui_tk_font_session *fonts)
+{
+    if (!dnd) return;
+    dnd->theme = theme;
+    dnd->fonts = fonts;
+    if (dnd->phase == WSAP_DND_PHASE_ACTIVE ||
+        dnd->phase == WSAP_DND_PHASE_SETTLING_DROP ||
+        dnd->phase == WSAP_DND_PHASE_SETTLING_CANCEL) {
+        invalidate_overlay(dnd);
+    }
+}
+
+void wsap_dnd_set_icon_cache(wsap_dnd *dnd, wsap_icon_cache *icon_cache)
+{
+    if (!dnd) return;
+    dnd->icon_cache = icon_cache;
+    if (dnd->phase == WSAP_DND_PHASE_ACTIVE ||
+        dnd->phase == WSAP_DND_PHASE_SETTLING_DROP ||
+        dnd->phase == WSAP_DND_PHASE_SETTLING_CANCEL) {
+        invalidate_overlay(dnd);
+    }
+}
+
+void wsap_dnd_begin_candidate(wsap_dnd *dnd,
+                              const wsap_dnd_payload *payload,
+                              wui_tk_vec2i press_pos,
+                              wui_tk_rect2i origin_rect)
+{
+    if (!dnd || !dnd->initialized || !payload || payload->kind == WSAP_DND_NONE) {
+        return;
+    }
+    reset_to_idle(dnd);
+    dnd->phase = WSAP_DND_PHASE_TRACKING;
+    dnd->payload = *payload;
+    dnd->payload.label[sizeof(dnd->payload.label) - 1u] = '\0';
+    dnd->payload.path[sizeof(dnd->payload.path) - 1u] = '\0';
+    dnd->payload.origin_rect = origin_rect;
+    dnd->press_pos = press_pos;
+    dnd->pointer_pos = press_pos;
+    dnd->origin_rect = origin_rect;
+}
+
+static void activate_drag(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
+{
+    uint32_t t = (uint32_t)time_ms;
+    dnd->phase = WSAP_DND_PHASE_ACTIVE;
+    dnd->pointer_pos = pos;
+    dnd->last_tick_ms = time_ms;
+
+    wui_tk_vec2f start = origin_center(dnd->origin_rect, dnd->press_pos);
+    wui_tk_spring_snap(&dnd->ghost_x, start.x - 64.0f);
+    wui_tk_spring_snap(&dnd->ghost_y, start.y - (float)WSAP_DND_CARD_H_PX * 0.5f);
+    wui_tk_vec2f anchor = ghost_anchor_for_pointer(dnd, pos, 180, WSAP_DND_CARD_H_PX);
+    wui_tk_spring_set_target(&dnd->ghost_x, anchor.x);
+    wui_tk_spring_set_target(&dnd->ghost_y, anchor.y);
+
+    wui_tk_scalar_anim_retarget(&dnd->ghost_scale, 1.0f, t, 0u, WUI_TK_EASING_LINEAR);
+    wui_tk_scalar_anim_retarget(&dnd->ghost_scale, 1.04f, t,
+                                WSAP_DND_DUR_PICKUP_MS, WUI_TK_EASING_OUT_BACK);
+    wui_tk_scalar_anim_retarget(&dnd->ghost_opacity, 0.0f, t, 0u, WUI_TK_EASING_LINEAR);
+    wui_tk_scalar_anim_retarget(&dnd->ghost_opacity, 1.0f, t,
+                                WSAP_DND_DUR_FADE_IN_MS, WUI_TK_EASING_OUT_EXPO);
+    wui_tk_scalar_anim_retarget(&dnd->badge_opacity, 0.0f, t, 0u, WUI_TK_EASING_LINEAR);
+
+    rect_anim_clear(&dnd->preview);
+    line_anim_clear(&dnd->insert_line);
+    rect_anim_clear(&dnd->tree_row);
+    memset(&dnd->target, 0, sizeof(dnd->target));
+    memset(&dnd->badge_target, 0, sizeof(dnd->badge_target));
+
+    evaluate_target(dnd, pos, t, true);
+    wui_tk_widget_set_hidden(&dnd->overlay, false);
+    invalidate_overlay(dnd);
+}
+
+bool wsap_dnd_pointer_move(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
+{
+    if (!dnd || !dnd->initialized) return false;
+    if (dnd->phase == WSAP_DND_PHASE_TRACKING) {
+        int64_t dx = (int64_t)pos.x - (int64_t)dnd->press_pos.x;
+        int64_t dy = (int64_t)pos.y - (int64_t)dnd->press_pos.y;
+        int64_t thresh = (int64_t)WSAP_DND_DRAG_THRESHOLD_PX;
+        if (dx * dx + dy * dy < thresh * thresh) {
+            return false;
+        }
+        activate_drag(dnd, pos, time_ms);
+        return true;
+    }
+    if (dnd->phase == WSAP_DND_PHASE_ACTIVE) {
+        dnd->pointer_pos = pos;
+        wui_tk_vec2f anchor = ghost_anchor_for_pointer(dnd, pos, 180, WSAP_DND_CARD_H_PX);
+        wui_tk_spring_set_target(&dnd->ghost_x, anchor.x);
+        wui_tk_spring_set_target(&dnd->ghost_y, anchor.y);
+        evaluate_target(dnd, pos, (uint32_t)time_ms, false);
+        invalidate_overlay(dnd);
+        return true;
+    }
+    return false;
+}
+
+static void start_settle(wsap_dnd *dnd, bool accepted, uint64_t time_ms)
+{
+    uint32_t t = (uint32_t)time_ms;
+    dnd->last_tick_ms = time_ms;
+    if (accepted) {
+        dnd->phase = WSAP_DND_PHASE_SETTLING_DROP;
+        wui_tk_scalar_anim_retarget(&dnd->ghost_scale, 0.88f, t,
+                                    WSAP_DND_DUR_DROP_SETTLE_MS, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&dnd->ghost_opacity, 0.0f, t,
+                                    WSAP_DND_DUR_DROP_SETTLE_MS, WUI_TK_EASING_OUT_EXPO);
+        fade_all_targets(dnd, t, WSAP_DND_DUR_DROP_SETTLE_MS);
+    } else {
+        dnd->phase = WSAP_DND_PHASE_SETTLING_CANCEL;
+        wui_tk_vec2f center = origin_center(dnd->origin_rect, dnd->press_pos);
+        dnd->settle_pos = wui_tk_vec2f_make(center.x - 64.0f,
+                                            center.y - (float)WSAP_DND_CARD_H_PX * 0.5f);
+        wui_tk_spring_set_target(&dnd->ghost_x, dnd->settle_pos.x);
+        wui_tk_spring_set_target(&dnd->ghost_y, dnd->settle_pos.y);
+        wui_tk_scalar_anim_retarget(&dnd->ghost_scale, 0.96f, t,
+                                    WSAP_DND_DUR_CANCEL_SETTLE_MS, WUI_TK_EASING_OUT_EXPO);
+        wui_tk_scalar_anim_retarget(&dnd->ghost_opacity, 0.0f, t,
+                                    WSAP_DND_DUR_CANCEL_SETTLE_MS, WUI_TK_EASING_OUT_EXPO);
+        fade_all_targets(dnd, t, WSAP_DND_DUR_HIDE_FADE_MS);
+    }
+    invalidate_overlay(dnd);
+}
+
+bool wsap_dnd_pointer_release(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
+{
+    if (!dnd || !dnd->initialized) return false;
+    if (dnd->phase == WSAP_DND_PHASE_TRACKING) {
+        reset_to_idle(dnd);
+        return false;
+    }
+    if (dnd->phase != WSAP_DND_PHASE_ACTIVE) {
+        return false;
+    }
+
+    evaluate_target(dnd, pos, (uint32_t)time_ms, false);
+    wsap_dnd_payload payload = dnd->payload;
+    wsap_dnd_target target = dnd->target;
+    void (*on_drop)(void *, const wsap_dnd_payload *, const wsap_dnd_target *) = dnd->cb.on_drop;
+    void (*on_cancel)(void *, const wsap_dnd_payload *) = dnd->cb.on_cancel;
+    void *ud = dnd->cb.ud;
+    bool accepted = (target.kind != WSAP_DND_TARGET_NONE);
+
+    /* Configure settle state before invoking callbacks in case a callback destroys dnd. */
+    start_settle(dnd, accepted, time_ms);
+    if (accepted) {
+        if (on_drop) on_drop(ud, &payload, &target);
+    } else if (on_cancel) {
+        on_cancel(ud, &payload);
+    }
+    return true;
+}
+
+void wsap_dnd_cancel(wsap_dnd *dnd, uint64_t time_ms)
+{
+    if (!dnd || !dnd->initialized) return;
+    if (dnd->phase == WSAP_DND_PHASE_TRACKING) {
+        reset_to_idle(dnd);
+        return;
+    }
+    if (dnd->phase != WSAP_DND_PHASE_ACTIVE) {
+        return;
+    }
+    wsap_dnd_payload payload = dnd->payload;
+    void (*on_cancel)(void *, const wsap_dnd_payload *) = dnd->cb.on_cancel;
+    void *ud = dnd->cb.ud;
+
+    start_settle(dnd, false, time_ms);
+    if (on_cancel) {
+        on_cancel(ud, &payload);
+    }
+}
+
+bool wsap_dnd_is_active(const wsap_dnd *dnd)
+{
+    return dnd && dnd->phase == WSAP_DND_PHASE_ACTIVE;
+}
+
+bool wsap_dnd_is_tracking(const wsap_dnd *dnd)
+{
+    return dnd && (dnd->phase == WSAP_DND_PHASE_TRACKING ||
+                   dnd->phase == WSAP_DND_PHASE_ACTIVE);
+}
+
+bool wsap_dnd_is_settling(const wsap_dnd *dnd)
+{
+    return dnd && (dnd->phase == WSAP_DND_PHASE_SETTLING_DROP ||
+                   dnd->phase == WSAP_DND_PHASE_SETTLING_CANCEL);
+}
+
+const wsap_dnd_payload *wsap_dnd_active_payload(const wsap_dnd *dnd)
+{
+    if (!wsap_dnd_is_tracking(dnd)) return NULL;
+    return &dnd->payload;
+}
+
+const wsap_dnd_target *wsap_dnd_active_target(const wsap_dnd *dnd)
+{
+    if (!wsap_dnd_is_active(dnd)) return NULL;
+    return &dnd->target;
+}
+
+uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms)
+{
+    if (!dnd || !dnd->initialized) return 0u;
+    if (dnd->phase == WSAP_DND_PHASE_IDLE ||
+        dnd->phase == WSAP_DND_PHASE_TRACKING) {
+        return 0u;
+    }
+
+    float dt = 0.0f;
+    if (dnd->last_tick_ms == 0u) {
+        dt = 0.016f;
+    } else if (now_ms > dnd->last_tick_ms) {
+        dt = clamp_f32((float)(now_ms - dnd->last_tick_ms) * 0.001f, 0.001f, 0.050f);
+    }
+    dnd->last_tick_ms = now_ms;
+
+    wui_tk_spring_desc spring = {
+        .omega = WSAP_DND_SPRING_OMEGA,
+        .zeta = WSAP_DND_SPRING_ZETA,
+        .settle_epsilon = WSAP_DND_SPRING_EPSILON,
+    };
+    bool spring_active = false;
+    if (dt > 0.0f) {
+        bool sx = wui_tk_spring_step(&dnd->ghost_x, &spring, dt);
+        bool sy = wui_tk_spring_step(&dnd->ghost_y, &spring, dt);
+        spring_active = sx || sy;
+    } else {
+        spring_active = !wui_tk_spring_is_settled(&dnd->ghost_x, spring.settle_epsilon) ||
+                        !wui_tk_spring_is_settled(&dnd->ghost_y, spring.settle_epsilon);
+    }
+
+    uint32_t t = (uint32_t)now_ms;
+    bool anim_active = spring_active ||
+                       wui_tk_scalar_anim_is_active(&dnd->ghost_scale, t) ||
+                       wui_tk_scalar_anim_is_active(&dnd->ghost_opacity, t) ||
+                       wui_tk_scalar_anim_is_active(&dnd->badge_opacity, t) ||
+                       rect_anim_active(&dnd->preview, t) ||
+                       line_anim_active(&dnd->insert_line, t) ||
+                       rect_anim_active(&dnd->tree_row, t);
+
+    if (dnd->phase == WSAP_DND_PHASE_ACTIVE) {
+        invalidate_overlay(dnd);
+        return anim_active ? (now_ms + 16u) : 0u;
+    }
+
+    if (!anim_active) {
+        reset_to_idle(dnd);
+        return 0u;
+    }
+
+    invalidate_overlay(dnd);
+    return now_ms + 16u;
+}
+
+wsap_dnd_target_kind wsap_dnd_compute_pane_zone(wui_tk_rect2i pane_rect,
+                                                wui_tk_vec2i pos,
+                                                wui_tk_rect2i *out_preview)
+{
+    if (out_preview) {
+        *out_preview = (wui_tk_rect2i){0};
+    }
+    if (pane_rect.width <= 0 || pane_rect.height <= 0 ||
+        !wui_tk_rect2i_contains(pane_rect, pos)) {
+        return WSAP_DND_TARGET_NONE;
+    }
+
+    float rx = ((float)(pos.x - pane_rect.x) + 0.5f) / (float)pane_rect.width;
+    float ry = ((float)(pos.y - pane_rect.y) + 0.5f) / (float)pane_rect.height;
+    float dl = rx;
+    float dr = 1.0f - rx;
+    float dt = ry;
+    float db = 1.0f - ry;
+    float dx = dl < dr ? dl : dr;
+    float dy = dt < db ? dt : db;
+
+    wsap_dnd_target_kind zone = WSAP_DND_TARGET_PANE_CENTER;
+    if (dx < 0.25f || dy < 0.25f) {
+        if (dx <= dy) {
+            zone = (dl <= dr) ? WSAP_DND_TARGET_PANE_LEFT : WSAP_DND_TARGET_PANE_RIGHT;
+        } else {
+            zone = (dt <= db) ? WSAP_DND_TARGET_PANE_TOP : WSAP_DND_TARGET_PANE_BOTTOM;
+        }
+    }
+
+    if (out_preview) {
+        int32_t hw = pane_rect.width / 2;
+        int32_t hh = pane_rect.height / 2;
+        switch (zone) {
+        case WSAP_DND_TARGET_PANE_LEFT:
+            *out_preview = wui_tk_rect2i_make(pane_rect.x, pane_rect.y, hw, pane_rect.height);
+            break;
+        case WSAP_DND_TARGET_PANE_RIGHT:
+            *out_preview = wui_tk_rect2i_make(pane_rect.x + hw, pane_rect.y,
+                                              pane_rect.width - hw, pane_rect.height);
+            break;
+        case WSAP_DND_TARGET_PANE_TOP:
+            *out_preview = wui_tk_rect2i_make(pane_rect.x, pane_rect.y, pane_rect.width, hh);
+            break;
+        case WSAP_DND_TARGET_PANE_BOTTOM:
+            *out_preview = wui_tk_rect2i_make(pane_rect.x, pane_rect.y + hh,
+                                              pane_rect.width, pane_rect.height - hh);
+            break;
+        default:
+            *out_preview = pane_rect;
+            break;
+        }
+    }
+    return zone;
+}
+
+const char *wsap_dnd_target_badge(wsap_dnd_target_kind kind)
+{
+    switch (kind) {
+    case WSAP_DND_TARGET_PANE_RIGHT:
+        return "Split Right";
+    case WSAP_DND_TARGET_PANE_LEFT:
+        return "Split Left";
+    case WSAP_DND_TARGET_PANE_TOP:
+        return "Split Top";
+    case WSAP_DND_TARGET_PANE_BOTTOM:
+        return "Split Bottom";
+    case WSAP_DND_TARGET_PANE_CENTER:
+        return "Open in Pane";
+    case WSAP_DND_TARGET_TAB_BAR:
+        return "Insert Tab";
+    case WSAP_DND_TARGET_TREE_DIR:
+        return "Move Here";
+    case WSAP_DND_TARGET_BOTTOM_TERM_BAR:
+        return "Insert Tab";
+    case WSAP_DND_TARGET_BOTTOM_TERM_DOCK:
+        return "Dock Terminal";
+    case WSAP_DND_TARGET_DOCK_HEADER:
+        return "Move to Dock";
+    default:
+        return NULL;
+    }
+}
+
+const char *wsap_dnd_target_badge_for(const wsap_dnd_payload *payload,
+                                      const wsap_dnd_target *target)
+{
+    if (!target) return NULL;
+    if (target->kind == WSAP_DND_TARGET_DOCK_HEADER) {
+        if (payload && payload->kind == WSAP_DND_DOCK_PANEL &&
+            payload->src_dock == target->dst_dock) {
+            return "Reorder Tab";
+        }
+        switch (target->dst_dock) {
+        case 0:
+            return "Move to Left Dock";
+        case 1:
+            return "Move to Right Dock";
+        case 2:
+            return "Move to Bottom Dock";
+        default:
+            return "Move to Dock";
+        }
+    }
+    return wsap_dnd_target_badge(target->kind);
+}

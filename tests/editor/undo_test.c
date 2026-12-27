@@ -213,6 +213,89 @@ static void test_redo_cleared(void)
     editor_text_destroy(text);
 }
 
+static void test_branching_undo_tree(void)
+{
+    struct editor_text *text = editor_text_create();
+    struct editor_undo *undo = editor_undo_create();
+    assert(text && undo);
+    assert(editor_undo_node_count(undo) == 1u);
+    assert(editor_undo_current_node(undo) == 0u);
+
+    /* Create root -> 1 ("a") -> 2 ("ab"). */
+    replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "a");
+    editor_undo_break(undo);
+    uint32_t node_a = editor_undo_current_node(undo);
+    replace(undo, text, EDITOR_EDIT_TYPING, 1, 0, "b");
+    uint32_t node_ab = editor_undo_current_node(undo);
+    editor_undo_mark_saved(undo);
+    expect_text(text, "ab");
+
+    /* Undo back to "a" and fork sibling branch -> 3 ("ac") -> 4 ("acd"). */
+    assert(editor_undo_undo(undo, text, NULL));
+    assert(editor_undo_current_node(undo) == node_a);
+    replace(undo, text, EDITOR_EDIT_TYPING, 1, 0, "c");
+    uint32_t node_ac = editor_undo_current_node(undo);
+    editor_undo_break(undo);
+    replace(undo, text, EDITOR_EDIT_TYPING, 2, 0, "d");
+    uint32_t node_acd = editor_undo_current_node(undo);
+    expect_text(text, "acd");
+    assert(editor_undo_node_count(undo) == 5u);
+    assert(!editor_undo_can_redo(undo));
+    assert(editor_undo_modified(undo));
+
+    /* Verify tree metadata before jumping. */
+    struct editor_undo_node_info info;
+    assert(editor_undo_get_node(undo, node_a, &info));
+    assert(info.parent_id == 0 && info.depth == 1u && info.child_count == 2u);
+    assert(info.on_active_path && !info.is_current);
+    assert(editor_undo_get_node(undo, node_ab, &info));
+    assert(info.parent_id == (int32_t)node_a && info.depth == 2u && !info.on_active_path);
+    assert(editor_undo_get_node(undo, node_acd, &info));
+    assert(info.is_current && info.on_active_path && info.timestamp_ms > 0u && info.label[0] != '\0');
+    assert(!editor_undo_get_node(undo, 99u, &info));
+    assert(!editor_undo_jump_to(undo, text, 99u, NULL));
+
+    /* Jump from branch "acd" back to saved sibling branch "ab". */
+    struct editor_edit_range range = {0};
+    assert(editor_undo_jump_to(undo, text, node_ab, &range));
+    expect_text(text, "ab");
+    assert(editor_undo_current_node(undo) == node_ab);
+    assert(!editor_undo_modified(undo));
+    assert(editor_undo_get_node(undo, node_ab, &info) && info.on_active_path && info.is_current);
+    assert(editor_undo_get_node(undo, node_ac, &info) && !info.on_active_path);
+
+    /* Normal undo/redo now follows branch "ab". */
+    assert(editor_undo_undo(undo, text, NULL));
+    expect_text(text, "a");
+    assert(editor_undo_redo(undo, text, NULL));
+    expect_text(text, "ab");
+
+    /* Jump to root 0, then back to "acd", and verify coalesced typing does not mutate branch point. */
+    assert(editor_undo_jump_to(undo, text, 0u, NULL));
+    expect_text(text, "");
+    assert(editor_undo_jump_to(undo, text, node_acd, NULL));
+    expect_text(text, "acd");
+    assert(editor_undo_jump_to(undo, text, node_a, NULL));
+    expect_text(text, "a");
+    replace(undo, text, EDITOR_EDIT_TYPING, 1, 0, "X");
+    expect_text(text, "aX");
+    assert(editor_undo_node_count(undo) == 6u);
+    assert(editor_undo_get_node(undo, node_a, &info) && info.child_count == 3u);
+    assert(editor_undo_jump_to(undo, text, node_ab, NULL));
+    expect_text(text, "ab");
+
+    /* Clear resets tree back to root node 0. */
+    editor_undo_clear(undo);
+    assert(editor_undo_node_count(undo) == 1u);
+    assert(editor_undo_current_node(undo) == 0u);
+    assert(!editor_undo_can_undo(undo) && !editor_undo_can_redo(undo));
+    assert(editor_undo_node_count(NULL) == 0u);
+    assert(editor_undo_current_node(NULL) == 0u);
+
+    editor_undo_destroy(undo);
+    editor_text_destroy(text);
+}
+
 int main(void)
 {
     test_typing_group();
@@ -222,6 +305,7 @@ int main(void)
     test_replace_and_undo();
     test_modified_state();
     test_redo_cleared();
+    test_branching_undo_tree();
     printf("PASS: editor undo tests\n");
     return 0;
 }

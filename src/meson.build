@@ -1,6 +1,7 @@
 inc = include_directories('.')
 
 subdir('editor')
-subdir('editor_view')
-subdir('shell')
+subdir('ide')
+subdir('terminal')
+subdir('ui')
 subdir('app')

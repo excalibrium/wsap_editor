@@ -8,3 +8,8 @@ compile_commands.json
 *.a
 *.so
 *.png
+subprojects/wui_tk
+subprojects/yasl
+subprojects/wsap_vtcore
+subprojects/packagecache
+subprojects/.wraplock
