@@ -137,6 +137,30 @@ static uint32_t byte_col_to_visual_col(const char *line, uint64_t len,
     return vcol;
 }
 
+static char *read_line_into(const struct editor_text *txt, uint32_t line_idx,
+                            struct editor_line *out_info,
+                            char *stack_buf, size_t stack_cap, bool *out_heap)
+{
+    *out_heap = false;
+    if (!editor_text_line(txt, line_idx, out_info)) {
+        return NULL;
+    }
+    size_t n = (size_t)out_info->length;
+    char *buf = stack_buf;
+    if (n + 1u > stack_cap) {
+        buf = malloc(n + 1u);
+        if (!buf) {
+            return NULL;
+        }
+        *out_heap = true;
+    }
+    if (n > 0u) {
+        editor_text_copy(txt, out_info->start, out_info->length, buf);
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
 static char *read_line_copy(const struct editor_text *txt, uint32_t line_idx,
                             struct editor_line *out_info)
 {
@@ -581,27 +605,199 @@ static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
     return count;
 }
 
-static uint32_t line_wrap_row_count(const wsap_editor_view *view,
-                                    const struct editor_text *txt,
-                                    uint32_t line_idx,
-                                    int wrap_w_px,
-                                    uint32_t tab_sz)
+static uint32_t count_line_wrap_rows_from_bytes(const wsap_editor_view *view,
+                                                uint32_t line_idx,
+                                                const char *bytes,
+                                                uint64_t len,
+                                                int wrap_w_px,
+                                                uint32_t tab_sz,
+                                                float space_w,
+                                                bool has_any_hints)
 {
-    if (!view->soft_wrap) {
+    if (!view->soft_wrap || wrap_w_px < 24 || !bytes || len == 0u) {
         return 1u;
     }
-    struct editor_line li;
-    char *bytes = read_line_copy(txt, line_idx, &li);
-    if (!bytes) {
-        return 1u;
+    if (!has_any_hints) {
+        bool simple_ascii = true;
+        for (uint64_t i = 0u; i < len; i++) {
+            unsigned char c = (unsigned char)bytes[i];
+            if (c >= 0x80u || c == '\t') {
+                simple_ascii = false;
+                break;
+            }
+        }
+        if (simple_ascii) {
+            float max_w = (float)wrap_w_px;
+            if ((float)(len + 1u) * space_w <= max_w) {
+                return 1u;
+            }
+            uint32_t rows = 1u;
+            uint64_t row_start = 0u;
+            float cur_x = 0.0f;
+            uint64_t last_break = 0u;
+            bool has_break = false;
+            uint64_t i = 0u;
+            while (i < len) {
+                if (i > row_start && cur_x + space_w > max_w) {
+                    uint64_t cut = (has_break && last_break > row_start) ? last_break : i;
+                    rows++;
+                    row_start = cut;
+                    i = cut;
+                    cur_x = 0.0f;
+                    has_break = false;
+                    continue;
+                }
+                cur_x += space_w;
+                if (is_wrap_break_byte((unsigned char)bytes[i])) {
+                    last_break = i + 1u;
+                    has_break = true;
+                }
+                i++;
+            }
+            return rows;
+        }
     }
     struct wrap_span stack_spans[16];
     struct wrap_span *spans = stack_spans;
-    size_t n = compute_line_wrap_spans_alloc(view, line_idx, bytes, li.length, wrap_w_px,
+    size_t n = compute_line_wrap_spans_alloc(view, line_idx, bytes, len, wrap_w_px,
                                              tab_sz, stack_spans, 16u, &spans);
     if (spans != stack_spans) free(spans);
-    free(bytes);
     return n > 0u ? (uint32_t)n : 1u;
+}
+
+static bool append_carry_bytes(char **carry, size_t *len, size_t *cap,
+                               const char *src, size_t n)
+{
+    if (n == 0u) return true;
+    size_t need = *len + n;
+    if (need > *cap) {
+        size_t ncap = *cap ? *cap * 2u : 1024u;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2u) return false;
+            ncap *= 2u;
+        }
+        char *grown = realloc(*carry, ncap);
+        if (!grown) return false;
+        *carry = grown;
+        *cap = ncap;
+    }
+    memcpy(*carry + *len, src, n);
+    *len = need;
+    return true;
+}
+
+/* Streams lines [0, scan_limit) sequentially in 16 KiB chunks via editor_text_copy()
+ * so soft-wrap row counting avoids O(N^2) per-line piece scans and heap allocations. */
+static uint32_t scan_wrap_rows_stream(const wsap_editor_view *view,
+                                      const struct editor_text *txt,
+                                      uint32_t scan_limit,
+                                      int wrap_w,
+                                      uint32_t tab_sz,
+                                      bool has_folds,
+                                      bool stop_at_target,
+                                      uint32_t target_row,
+                                      bool *out_hit,
+                                      uint32_t *out_line,
+                                      uint32_t *out_subrow,
+                                      uint32_t *out_last_line,
+                                      uint32_t *out_last_sub)
+{
+    if (out_hit) *out_hit = false;
+    if (scan_limit == 0u) {
+        return 0u;
+    }
+    float space_w = space_advance_px(view);
+    bool has_any_hints = (view->show_inlay_hints && view->inlay_hints.count > 0u);
+    uint64_t total_bytes = editor_text_length(txt);
+
+    char chunk[16384];
+    char *carry = NULL;
+    size_t carry_len = 0u;
+    size_t carry_cap = 0u;
+    uint64_t offset = 0u;
+    uint32_t line_idx = 0u;
+    uint32_t rows = 0u;
+    uint32_t last_line = 0u;
+    uint32_t last_sub = 0u;
+    bool hit = false;
+
+    while (offset < total_bytes && line_idx < scan_limit && !hit) {
+        uint64_t want = total_bytes - offset;
+        if (want > sizeof(chunk)) want = sizeof(chunk);
+        uint64_t got = editor_text_copy(txt, offset, want, chunk);
+        if (got == 0u) break;
+        offset += got;
+
+        size_t pos = 0u;
+        while (pos < (size_t)got && line_idx < scan_limit) {
+            const char *nl = memchr(chunk + pos, '\n', (size_t)got - pos);
+            if (!nl) {
+                (void)append_carry_bytes(&carry, &carry_len, &carry_cap,
+                                         chunk + pos, (size_t)got - pos);
+                break;
+            }
+            size_t seg_len = (size_t)(nl - (chunk + pos));
+            const char *line_ptr = NULL;
+            size_t line_len = 0u;
+            if (carry_len == 0u) {
+                line_ptr = chunk + pos;
+                line_len = seg_len;
+                if (line_len > 0u && line_ptr[line_len - 1u] == '\r') {
+                    line_len--;
+                }
+            } else {
+                if (append_carry_bytes(&carry, &carry_len, &carry_cap,
+                                       chunk + pos, seg_len)) {
+                    line_ptr = carry;
+                    line_len = carry_len;
+                    if (line_len > 0u && line_ptr[line_len - 1u] == '\r') {
+                        line_len--;
+                    }
+                }
+                carry_len = 0u;
+            }
+
+            if (!has_folds || !editor_folds_hidden(view->folds, line_idx)) {
+                uint32_t span_rows = count_line_wrap_rows_from_bytes(
+                    view, line_idx, line_ptr, (uint64_t)line_len,
+                    wrap_w, tab_sz, space_w, has_any_hints);
+                if (stop_at_target && target_row < rows + span_rows) {
+                    if (out_line) *out_line = line_idx;
+                    if (out_subrow) *out_subrow = target_row - rows;
+                    hit = true;
+                    break;
+                }
+                rows += span_rows;
+                last_line = line_idx;
+                last_sub = span_rows > 0u ? span_rows - 1u : 0u;
+            }
+            line_idx++;
+            pos += seg_len + 1u;
+        }
+    }
+
+    if (!hit && line_idx < scan_limit) {
+        if (!has_folds || !editor_folds_hidden(view->folds, line_idx)) {
+            uint32_t span_rows = count_line_wrap_rows_from_bytes(
+                view, line_idx, carry ? carry : "", (uint64_t)carry_len,
+                wrap_w, tab_sz, space_w, has_any_hints);
+            if (stop_at_target && target_row < rows + span_rows) {
+                if (out_line) *out_line = line_idx;
+                if (out_subrow) *out_subrow = target_row - rows;
+                hit = true;
+            } else {
+                rows += span_rows;
+                last_line = line_idx;
+                last_sub = span_rows > 0u ? span_rows - 1u : 0u;
+            }
+        }
+    }
+
+    free(carry);
+    if (out_hit) *out_hit = hit;
+    if (out_last_line) *out_last_line = last_line;
+    if (out_last_sub) *out_last_sub = last_sub;
+    return rows;
 }
 
 static uint32_t line_byte_to_wrap_subrow(const wsap_editor_view *view,
@@ -774,16 +970,20 @@ static uint32_t count_visible_lines(wsap_editor_view *view,
     if (view->cached_wrap_rows_valid && view->cached_wrap_w_px == wrap_w) {
         return view->cached_wrap_total_rows;
     }
-    uint32_t rows = 0u;
     bool has_folds = (view->folds && editor_folds_count(view->folds) > 0u);
-    for (uint32_t i = 0u; i < total_lines; i++) {
-        if (has_folds && editor_folds_hidden(view->folds, i)) {
-            continue;
-        }
-        if (i < WSAP_WRAP_SCAN_LINE_CAP) {
-            rows += line_wrap_row_count(view, txt, i, wrap_w, tab_sz);
+    uint32_t scan_limit = total_lines < WSAP_WRAP_SCAN_LINE_CAP
+        ? total_lines : WSAP_WRAP_SCAN_LINE_CAP;
+    uint32_t rows = scan_wrap_rows_stream(view, txt, scan_limit, wrap_w, tab_sz, has_folds,
+                                          false, 0u, NULL, NULL, NULL, NULL, NULL);
+    if (total_lines > scan_limit) {
+        if (!has_folds) {
+            rows += total_lines - scan_limit;
         } else {
-            rows++;
+            for (uint32_t i = scan_limit; i < total_lines; i++) {
+                if (!editor_folds_hidden(view->folds, i)) {
+                    rows++;
+                }
+            }
         }
     }
     view->cached_wrap_w_px = wrap_w;
@@ -847,12 +1047,19 @@ static uint32_t doc_pos_to_visual_row_wrap(const wsap_editor_view *view,
         return doc_line_to_visual_row(view, doc_line, total_lines);
     }
     bool has_folds = (view->folds && editor_folds_count(view->folds) > 0u);
-    uint32_t row = 0u;
-    for (uint32_t i = 0u; i < doc_line; i++) {
-        if (has_folds && editor_folds_hidden(view->folds, i)) {
-            continue;
+    uint32_t scan_limit = doc_line < WSAP_WRAP_SCAN_LINE_CAP ? doc_line : WSAP_WRAP_SCAN_LINE_CAP;
+    uint32_t row = scan_wrap_rows_stream(view, txt, scan_limit, wrap_w, tab_sz, has_folds,
+                                         false, 0u, NULL, NULL, NULL, NULL, NULL);
+    if (doc_line > scan_limit) {
+        if (!has_folds) {
+            row += doc_line - scan_limit;
+        } else {
+            for (uint32_t i = scan_limit; i < doc_line; i++) {
+                if (!editor_folds_hidden(view->folds, i)) {
+                    row++;
+                }
+            }
         }
-        row += (i < WSAP_WRAP_SCAN_LINE_CAP) ? line_wrap_row_count(view, txt, i, wrap_w, tab_sz) : 1u;
     }
     return row + subrow;
 }
@@ -877,23 +1084,29 @@ static void visual_row_to_doc_pos_wrap(const wsap_editor_view *view,
         return;
     }
     bool has_folds = (view->folds && editor_folds_count(view->folds) > 0u);
-    uint32_t row = 0u;
+    uint32_t scan_limit = total_lines < WSAP_WRAP_SCAN_LINE_CAP
+        ? total_lines : WSAP_WRAP_SCAN_LINE_CAP;
+    bool hit = false;
     uint32_t last_line = 0u;
     uint32_t last_sub = 0u;
-    for (uint32_t i = 0u; i < total_lines; i++) {
+    uint32_t row = scan_wrap_rows_stream(view, txt, scan_limit, wrap_w, tab_sz, has_folds,
+                                         true, target_row, &hit, out_line, out_subrow,
+                                         &last_line, &last_sub);
+    if (hit) {
+        return;
+    }
+    for (uint32_t i = scan_limit; i < total_lines; i++) {
         if (has_folds && editor_folds_hidden(view->folds, i)) {
             continue;
         }
-        uint32_t span_rows = (i < WSAP_WRAP_SCAN_LINE_CAP)
-            ? line_wrap_row_count(view, txt, i, wrap_w, tab_sz) : 1u;
-        if (target_row < row + span_rows) {
+        if (target_row < row + 1u) {
             *out_line = i;
-            *out_subrow = target_row - row;
+            *out_subrow = 0u;
             return;
         }
-        row += span_rows;
+        row++;
         last_line = i;
-        last_sub = span_rows > 0u ? span_rows - 1u : 0u;
+        last_sub = 0u;
     }
     *out_line = last_line;
     *out_subrow = last_sub;
@@ -4190,7 +4403,9 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
             continue;
         }
         struct editor_line li;
-        char *bytes = read_line_copy(txt, line, &li);
+        char stack_line[512];
+        bool bytes_heap = false;
+        char *bytes = read_line_into(txt, line, &li, stack_line, sizeof(stack_line), &bytes_heap);
         if (!bytes) {
             break;
         }
@@ -4679,7 +4894,7 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         }
 
         if (spans != stack_spans) free(spans);
-        free(bytes);
+        if (bytes_heap) free(bytes);
         line++;
         sub_start = 0u;
     }

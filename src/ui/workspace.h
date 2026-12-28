@@ -579,6 +579,10 @@ typedef struct wsap_ide {
     int sash_drag_start_pos;
     int sash_drag_start_size;
     struct wsap_dnd *dnd;
+    char dnd_src_path_cache[PATH_MAX];
+    char dnd_src_real_cache[PATH_MAX];
+    char dnd_dst_path_cache[PATH_MAX];
+    char dnd_dst_real_cache[PATH_MAX];
     struct wsap_panel_state *panel_state;
     struct wsap_modal_extra *modal_state;
     char vsix_status[384];
@@ -810,8 +814,8 @@ void wsap_ide_apply_minimap_setting(wsap_ide *ide);
 void wsap_ide_sync_dock_sizes(wsap_ide *ide);
 
 /* Synchronizes and advances left/right/bottom dock open/close fade animations
- * at now_ms. Returns the next tick deadline (now_ms + 16) while animating, or 0
- * when all docks are settled. */
+ * at now_ms. Returns now_ms while animating (requesting the next display
+ * refresh), or 0 when all docks are settled. */
 uint64_t wsap_ide_tick_dock_anims(wsap_ide *ide, uint64_t now_ms);
 
 /* Polls non-blocking PTY, LSP, and DAP file descriptors. Returns true if UI changed. */

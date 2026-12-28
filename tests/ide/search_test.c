@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +187,258 @@ static void test_async_search_job(const char *root_base)
     assert(wsap_search_job_generation(NULL) == 0u);
 }
 
+/* ---------- Reference original fuzzy matcher for differential tests ---------- */
+
+static bool ref_is_sep_char(unsigned char c)
+{
+    return c == '/' || c == '\\' || c == '_' || c == '-' || c == '.' || c == ' ';
+}
+
+static int ref_char_match_bonus(const char *cand, size_t ci, char qc)
+{
+    unsigned char cc = (unsigned char)cand[ci];
+    int bonus = (cand[ci] == qc) ? 3 : 0;
+    if (ci == 0u) {
+        bonus += 20;
+    } else {
+        unsigned char prev = (unsigned char)cand[ci - 1u];
+        if (prev == '/' || prev == '\\') {
+            bonus += 22;
+        } else if (ref_is_sep_char(prev)) {
+            bonus += 15;
+        } else if (islower(prev) && isupper(cc)) {
+            bonus += 15;
+        }
+    }
+    return bonus;
+}
+
+static int ref_fuzzy_score(const char *query,
+                           const char *candidate,
+                           uint32_t *positions,
+                           size_t max_pos,
+                           size_t *out_pos_count)
+{
+    if (out_pos_count) {
+        *out_pos_count = 0u;
+    }
+    if (!query || !candidate) {
+        return -1;
+    }
+    size_t qlen = strlen(query);
+    size_t clen = strlen(candidate);
+    if (qlen == 0u) {
+        return 0;
+    }
+    if (qlen > clen) {
+        return -1;
+    }
+
+    if (qlen <= 64u && clen <= 512u) {
+        const int NEG_INF = -1000000;
+        size_t cells = qlen * clen;
+        int *dp = malloc(cells * sizeof(int));
+        int *best = malloc(cells * sizeof(int));
+        int *parent = malloc(cells * sizeof(int));
+        if (!dp || !best || !parent) {
+            free(dp);
+            free(best);
+            free(parent);
+            goto greedy;
+        }
+        for (size_t i = 0u; i < qlen; i++) {
+            unsigned char ql = (unsigned char)tolower((unsigned char)query[i]);
+            for (size_t j = 0u; j < clen; j++) {
+                size_t idx = i * clen + j;
+                unsigned char cl = (unsigned char)tolower((unsigned char)candidate[j]);
+                dp[idx] = NEG_INF;
+                parent[idx] = -1;
+                if (ql == cl) {
+                    int b = ref_char_match_bonus(candidate, j, query[i]);
+                    if (i == 0u) {
+                        dp[idx] = b - (int)(j * 2u);
+                    } else if (j > 0u) {
+                        size_t prev_idx = (i - 1u) * clen + (j - 1u);
+                        int consec = dp[prev_idx] > NEG_INF ? dp[prev_idx] + 12 + b : NEG_INF;
+                        int skip = best[prev_idx] > NEG_INF ? best[prev_idx] + b : NEG_INF;
+                        if (consec >= skip) {
+                            dp[idx] = consec;
+                            parent[idx] = (int)(j - 1u);
+                        } else {
+                            int best_col = -1;
+                            int best_val = NEG_INF;
+                            for (size_t k = 0u; k < j; k++) {
+                                int v = dp[(i - 1u) * clen + k];
+                                if (v > NEG_INF) {
+                                    int pen = (int)(j - k - 1u);
+                                    if (v - pen > best_val) {
+                                        best_val = v - pen;
+                                        best_col = (int)k;
+                                    }
+                                }
+                            }
+                            if (best_col >= 0) {
+                                dp[idx] = best_val + b;
+                                parent[idx] = best_col;
+                            }
+                        }
+                    }
+                }
+                if (j == 0u) {
+                    best[idx] = dp[idx];
+                } else {
+                    int carry = best[idx - 1u] > NEG_INF ? best[idx - 1u] - 1 : NEG_INF;
+                    best[idx] = dp[idx] > carry ? dp[idx] : carry;
+                }
+            }
+        }
+        int best_score = NEG_INF;
+        int end_col = -1;
+        size_t last_row = (qlen - 1u) * clen;
+        for (size_t j = 0u; j < clen; j++) {
+            if (dp[last_row + j] > best_score) {
+                best_score = dp[last_row + j];
+                end_col = (int)j;
+            }
+        }
+        if (end_col < 0 || best_score <= NEG_INF / 2) {
+            free(dp);
+            free(best);
+            free(parent);
+            return -1;
+        }
+        uint32_t tmp_pos[64];
+        int col = end_col;
+        for (size_t i = qlen; i > 0u; i--) {
+            tmp_pos[i - 1u] = (uint32_t)col;
+            col = parent[(i - 1u) * clen + (size_t)col];
+        }
+        size_t stored = qlen < max_pos ? qlen : max_pos;
+        if (positions) {
+            for (size_t i = 0u; i < stored; i++) {
+                positions[i] = tmp_pos[i];
+            }
+        }
+        if (out_pos_count) {
+            *out_pos_count = stored;
+        }
+        free(dp);
+        free(best);
+        free(parent);
+        int final_score = best_score - (int)(clen / 4u);
+        return final_score < 0 ? 0 : final_score;
+    }
+
+greedy: {
+    size_t qi = 0u;
+    size_t stored = 0u;
+    int score = 0;
+    size_t prev = 0u;
+    bool have_prev = false;
+    for (size_t ci = 0u; ci < clen && qi < qlen; ci++) {
+        if (tolower((unsigned char)candidate[ci]) == tolower((unsigned char)query[qi])) {
+            score += ref_char_match_bonus(candidate, ci, query[qi]);
+            if (have_prev) {
+                score += (ci == prev + 1u) ? 12 : -(int)(ci - prev - 1u);
+            } else {
+                score -= (int)(ci * 2u);
+            }
+            if (positions && stored < max_pos) {
+                positions[stored] = (uint32_t)ci;
+            }
+            if (stored < max_pos) {
+                stored++;
+            }
+            prev = ci;
+            have_prev = true;
+            qi++;
+        }
+    }
+    if (qi < qlen) {
+        return -1;
+    }
+    if (out_pos_count) {
+        *out_pos_count = stored;
+    }
+    score -= (int)(clen / 4u);
+    return score < 0 ? 0 : score;
+}
+}
+
+static void assert_fuzzy_equiv(const char *query, const char *candidate, size_t max_pos)
+{
+    uint32_t ref_pos[128];
+    uint32_t got_pos[128];
+    assert(max_pos <= 128u);
+    memset(ref_pos, 0xA5, sizeof(ref_pos));
+    memset(got_pos, 0x5A, sizeof(got_pos));
+
+    size_t ref_cnt = 999u;
+    size_t got_cnt = 999u;
+    int ref_score = ref_fuzzy_score(query, candidate, ref_pos, max_pos, &ref_cnt);
+    int got_score = wsap_fuzzy_score(query, candidate, got_pos, max_pos, &got_cnt);
+
+    if (ref_score != got_score || ref_cnt != got_cnt) {
+        fprintf(stderr,
+                "fuzzy mismatch (with pos): q=\"%s\" c=\"%s\" max_pos=%zu "
+                "ref=(score=%d cnt=%zu) got=(score=%d cnt=%zu)\n",
+                query ? query : "<NULL>", candidate ? candidate : "<NULL>",
+                max_pos, ref_score, ref_cnt, got_score, got_cnt);
+        abort();
+    }
+    if (ref_score >= 0) {
+        for (size_t i = 0u; i < ref_cnt; i++) {
+            if (ref_pos[i] != got_pos[i]) {
+                fprintf(stderr,
+                        "fuzzy pos mismatch: q=\"%s\" c=\"%s\" idx=%zu ref=%u got=%u\n",
+                        query ? query : "<NULL>", candidate ? candidate : "<NULL>",
+                        i, ref_pos[i], got_pos[i]);
+                abort();
+            }
+        }
+    }
+
+    size_t got_cnt_null = 999u;
+    int got_score_null = wsap_fuzzy_score(query, candidate, NULL, max_pos, &got_cnt_null);
+    if (got_score_null != ref_score || got_cnt_null != ref_cnt) {
+        fprintf(stderr,
+                "fuzzy mismatch (NULL pos, non-NULL cnt): q=\"%s\" c=\"%s\" "
+                "ref=(score=%d cnt=%zu) got=(score=%d cnt=%zu)\n",
+                query ? query : "<NULL>", candidate ? candidate : "<NULL>",
+                ref_score, ref_cnt, got_score_null, got_cnt_null);
+        abort();
+    }
+
+    int got_score_hot = wsap_fuzzy_score(query, candidate, NULL, 0u, NULL);
+    if (got_score_hot != ref_score) {
+        fprintf(stderr,
+                "fuzzy mismatch (hot path NULL/0): q=\"%s\" c=\"%s\" ref=%d got=%d\n",
+                query ? query : "<NULL>", candidate ? candidate : "<NULL>",
+                ref_score, got_score_hot);
+        abort();
+    }
+
+    size_t got_cnt_zero = 999u;
+    int got_score_zero = wsap_fuzzy_score(query, candidate, got_pos, 0u, &got_cnt_zero);
+    if (got_score_zero != ref_score || got_cnt_zero != 0u) {
+        fprintf(stderr,
+                "fuzzy mismatch (max_pos=0): q=\"%s\" c=\"%s\" ref=%d got=%d cnt=%zu\n",
+                query ? query : "<NULL>", candidate ? candidate : "<NULL>",
+                ref_score, got_score_zero, got_cnt_zero);
+        abort();
+    }
+}
+
+static uint32_t xorshift32(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
 static void test_fuzzy_score(void)
 {
     uint32_t pos[16];
@@ -200,6 +454,460 @@ static void test_fuzzy_score(void)
     int s_bound = wsap_fuzzy_score("fb", "foo_bar", pos, 16u, &pcount);
     assert(s_bound > s_loose);
     assert(pcount == 2u && pos[0] == 0u && pos[1] == 4u);
+
+    /* Curated edge cases: NULL, empty, non-matches, separators, camelCase,
+     * exact-case bonus, repeated chars, tie-breaking, non-letter ASCII & UTF-8. */
+    assert_fuzzy_equiv(NULL, "abc", 16u);
+    assert_fuzzy_equiv("abc", NULL, 16u);
+    assert_fuzzy_equiv(NULL, NULL, 16u);
+    assert_fuzzy_equiv("", "", 16u);
+    assert_fuzzy_equiv("", "src/ide/search.c", 16u);
+    assert_fuzzy_equiv("a", "", 16u);
+    assert_fuzzy_equiv("abcd", "abc", 16u);
+    assert_fuzzy_equiv("zzz", "src/ide/keymap.c", 16u);
+    assert_fuzzy_equiv("ba", "ab", 16u);
+
+    static const char *const edge_cases[][2] = {
+        { "a", "a" },
+        { "a", "A" },
+        { "A", "a" },
+        { "a", "ba" },
+        { "a", "a/a" },
+        { "a", "xa/a" },
+        { "a", "x_a/A" },
+        { "a", "xA/a" },
+        { "a", "xxxxxxxxxxxx/a" },
+        { "a", "xxxxxxxxxxxxx/a" },
+        { "a", "xxxxxxxxxxxxxx/a" },
+        { "km", "src/ide/keymap.c" },
+        { "km", "ask_something.txt" },
+        { "KM", "src/ide/keymap.c" },
+        { "KM", "km/KM" },
+        { "fb", "fooBar" },
+        { "fb", "foo_bar" },
+        { "fb", "foo_bar/fooBar/fb" },
+        { "fB", "foo_bar/fooBar/fB" },
+        { "abc", "abc" },
+        { "abc", "a/b\\c_a-b.c a b c" },
+        { "abc", "axbxc_abc_a_b_c" },
+        { "abc", "abxaxc" },
+        { "ab", "axxxbxxxaxxx" },
+        { "ab", "a_b/a_b" },
+        { "aaa", "aaaaaa" },
+        { "aaa", "a_a_a_aaa" },
+        { "aba", "abababa" },
+        { "Ab", "ab_Ab" },
+        { "aB", "AB_aB" },
+        { "hrc", "getHTTPResponseCode" },
+        { "HRC", "getHTTPResponseCode" },
+        { "{", "[foo]" },
+        { "[", "{foo}" },
+        { "@", "`foo`" },
+        { "`", "@foo@" },
+        { "_", "__a__b__" },
+        { "\\/", "a\\b/c\\d/e" },
+        { "\xE1", "\xC1\xE1" },
+        { "\xC1", "\xE1" },
+        { "src/search.c", "src/ide/search.c" },
+        { "search.c", "src/ide/search.c" },
+        { "wsap_fuzzy_score", "src/ide/wsap_fuzzy_score_impl.c" },
+    };
+    for (size_t i = 0u; i < sizeof(edge_cases) / sizeof(edge_cases[0]); i++) {
+        assert_fuzzy_equiv(edge_cases[i][0], edge_cases[i][1], 64u);
+        assert_fuzzy_equiv(edge_cases[i][0], edge_cases[i][1], 1u);
+        assert_fuzzy_equiv(edge_cases[i][0], edge_cases[i][1], 2u);
+    }
+
+    /* Boundary tests around DP limits: clen=512 (DP) vs clen=513 (greedy),
+     * qlen=64 (DP + parent heap fallback) vs qlen=65 (greedy). */
+    char long_cand[600];
+    for (size_t i = 0u; i < 599u; i++) {
+        static const char pat[] = "src/ide/fooBar_baz-qux.c ";
+        long_cand[i] = pat[i % (sizeof(pat) - 1u)];
+    }
+    long_cand[512] = '\0';
+    assert_fuzzy_equiv("fooBar_qux.c", long_cand, 64u);
+    assert_fuzzy_equiv("a", long_cand, 64u);
+
+    /* 64-char query on 512-char candidate (63 * span > 8192 exercises heap parent). */
+    char q64[66];
+    for (size_t i = 0u; i < 64u; i++) {
+        q64[i] = long_cand[i * 7u];
+    }
+    q64[64] = '\0';
+    assert_fuzzy_equiv(q64, long_cand, 64u);
+    assert_fuzzy_equiv(q64, long_cand, 10u);
+
+    /* 65-char query triggers greedy fallback. */
+    q64[64] = long_cand[511];
+    q64[65] = '\0';
+    assert_fuzzy_equiv(q64, long_cand, 128u);
+
+    /* 513-char candidate triggers greedy fallback for both 1-char and multi-char queries. */
+    long_cand[512] = 'Z';
+    long_cand[513] = '\0';
+    assert_fuzzy_equiv("fooBar_qux.c", long_cand, 64u);
+    assert_fuzzy_equiv("f", long_cand, 64u);
+    assert_fuzzy_equiv("Z", long_cand, 64u);
+    assert_fuzzy_equiv("not_present_xyz", long_cand, 64u);
+    assert_fuzzy_equiv("", long_cand, 64u);
+
+    /* Adversarial randomized differential fuzzing against reference DP. */
+    uint32_t rng = 0x13579BDFu;
+    static const char small_alpha[] = "aAbBcC/_-. \\";
+    const size_t small_len = sizeof(small_alpha) - 1u;
+
+    char rq[70];
+    char rc[540];
+    for (int trial = 0; trial < 4000; trial++) {
+        size_t clen;
+        size_t qlen;
+        if (trial < 3000) {
+            clen = (size_t)(xorshift32(&rng) % 48u);
+            qlen = (size_t)(xorshift32(&rng) % 10u);
+        } else if (trial < 3800) {
+            clen = 40u + (size_t)(xorshift32(&rng) % 140u);
+            qlen = 1u + (size_t)(xorshift32(&rng) % 24u);
+        } else {
+            /* Exercise clen around 512 and qlen around 64 boundaries. */
+            clen = 505u + (size_t)(xorshift32(&rng) % 20u);
+            qlen = (trial & 1) ? (60u + (size_t)(xorshift32(&rng) % 8u))
+                               : (1u + (size_t)(xorshift32(&rng) % 8u));
+        }
+        bool use_wide = (trial % 7) == 0;
+        for (size_t i = 0u; i < clen; i++) {
+            if (use_wide) {
+                uint8_t b = (uint8_t)(1u + (xorshift32(&rng) % 254u));
+                rc[i] = (char)b;
+            } else {
+                rc[i] = small_alpha[xorshift32(&rng) % small_len];
+            }
+        }
+        rc[clen] = '\0';
+
+        if (clen > 0u && qlen > 0u && (trial % 4) != 0) {
+            /* Construct a guaranteed subsequence with occasional case flips so
+             * most trials hit the DP / tie-breaking paths deeply. */
+            size_t pos_idx = 0u;
+            size_t actual_q = 0u;
+            for (size_t i = 0u; i < qlen && pos_idx < clen; i++) {
+                size_t rem_q = qlen - i;
+                size_t rem_c = clen - pos_idx;
+                size_t step = rem_c > rem_q ? (xorshift32(&rng) % (rem_c - rem_q + 1u)) : 0u;
+                if (step > 8u) {
+                    step = step % 8u;
+                }
+                pos_idx += step;
+                char ch = rc[pos_idx++];
+                if ((xorshift32(&rng) & 3u) == 0u) {
+                    if (ch >= 'a' && ch <= 'z') {
+                        ch = (char)(ch - 32);
+                    } else if (ch >= 'A' && ch <= 'Z') {
+                        ch = (char)(ch + 32);
+                    }
+                }
+                rq[actual_q++] = ch;
+            }
+            rq[actual_q] = '\0';
+        } else {
+            for (size_t i = 0u; i < qlen; i++) {
+                if (use_wide) {
+                    rq[i] = (char)(1u + (xorshift32(&rng) % 254u));
+                } else {
+                    rq[i] = small_alpha[xorshift32(&rng) % small_len];
+                }
+            }
+            rq[qlen] = '\0';
+        }
+
+        size_t mp = (trial % 5 == 0) ? 3u : 70u;
+        assert_fuzzy_equiv(rq, rc, mp);
+    }
+}
+
+static void test_literal_search_edge_cases(const char *root_base)
+{
+    char err[128] = { 0 };
+    wsap_search_match *m = NULL;
+    size_t count = 0u;
+
+    /* Non-letter ASCII punctuation must NOT falsely fold (e.g. '[' vs '{'). */
+    const char *punct = "[foo] {foo} @bar `bar` _baz_ 123abc";
+    size_t plen = strlen(punct);
+    wsap_search_options opts = { .case_sensitive = false };
+
+    assert(wsap_search_buffer(punct, plen, "{foo}", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 1u && m[0].start == 6u && m[0].end == 11u);
+    free(m);
+
+    assert(wsap_search_buffer(punct, plen, "@bar", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 1u && m[0].start == 12u && m[0].end == 16u);
+    free(m);
+
+    /* Non-letter first byte + mixed-case tail (memchr path in CI search). */
+    assert(wsap_search_buffer(punct, plen, "_BAZ_", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 1u && m[0].start == 23u && m[0].end == 28u);
+    free(m);
+
+    assert(wsap_search_buffer(punct, plen, "123ABC", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 1u && m[0].start == 29u && m[0].end == 35u);
+    free(m);
+
+    /* Single-byte and 2-byte matches, overlapping non-overlapping advance, boundary. */
+    assert(wsap_search_buffer("aaaa", 4u, "aa", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 2u && m[0].start == 0u && m[0].end == 2u && m[1].start == 2u && m[1].end == 4u);
+    free(m);
+
+    opts.case_sensitive = true;
+    assert(wsap_search_buffer("abaA", 4u, "a", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 2u && m[0].start == 0u && m[1].start == 2u);
+    free(m);
+
+    opts.case_sensitive = false;
+    assert(wsap_search_buffer("abaA", 4u, "a", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 3u && m[0].start == 0u && m[1].start == 2u && m[2].start == 3u);
+    free(m);
+
+    /* Long (>256 byte) literal query case-insensitive. */
+    char long_q[300];
+    char long_text[900];
+    memset(long_text, 'x', sizeof(long_text));
+    for (size_t i = 0u; i < 280u; i++) {
+        long_q[i] = (char)('a' + (i % 26u));
+        long_text[200u + i] = (i & 1u) ? (char)('A' + (i % 26u)) : long_q[i];
+    }
+    long_q[280] = '\0';
+    long_text[899] = '\0';
+    assert(wsap_search_buffer(long_text, 899u, long_q, &opts, &m, &count, err, sizeof(err)));
+    assert(count == 1u && m[0].start == 200u && m[0].end == 480u);
+    free(m);
+
+    /* Verify multi-line incremental extract_preview line/col tracking. */
+    char ml_root[PATH_MAX];
+    char ml_file[PATH_MAX];
+    test_path_join(ml_root, sizeof(ml_root), root_base, "ml_repo");
+    test_mkdir_p(ml_root);
+    test_path_join(ml_file, sizeof(ml_file), ml_root, "lines.txt");
+    test_write_string(ml_file,
+                      "first hit here\n"
+                      "second line\n"
+                      "two hit and hit on line three\n"
+                      "\n"
+                      "   hit on line five\n");
+    wsap_project_search_hit *hits = NULL;
+    size_t hcount = 0u;
+    opts.case_sensitive = true;
+    assert(wsap_search_project(ml_root, "hit", &opts, 0u, NULL, &hits, &hcount, err, sizeof(err)));
+    assert(hcount == 4u);
+    assert(hits[0].line == 1u && hits[0].col == 7u);
+    assert(hits[1].line == 3u && hits[1].col == 5u);
+    assert(hits[2].line == 3u && hits[2].col == 13u);
+    assert(hits[3].line == 5u && hits[3].col == 4u);
+    wsap_search_project_hits_free(hits, hcount);
+}
+
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void benchmark_fuzzy_16k(void)
+{
+    enum { N_PATHS = 16384 };
+    static const char *const roots[] = {
+        "src/ide", "src/editor", "src/ui", "src/terminal",
+        "subprojects/wui_tk/src/render", "subprojects/wui_tk/src/ui",
+        "subprojects/wsap_vtcore/src", "tests/ide", "tests/editor", "tests/ui",
+        "assets/keymaps", "include/wsap"
+    };
+    static const char *const stems[] = {
+        "keymap", "search", "document", "multicursor", "syntax", "annotations",
+        "symbol_index", "project", "watcher", "viewers", "snippets", "tasks",
+        "pipeline_cache", "CommandPalette", "FileExplorer", "StatusBar",
+        "buffer_view", "text_layout", "glyph_atlas", "undo_tree", "lsp_client",
+        "dap_session", "git_blame", "icon_pack", "terminal_grid", "scroll_area"
+    };
+    static const char *const exts[] = { ".c", ".h", ".m", "_test.c", ".json", ".lua" };
+
+    char (*paths)[96] = malloc((size_t)N_PATHS * sizeof(*paths));
+    assert(paths != NULL);
+    uint32_t rng = 0xCAFEBABEu;
+    for (int i = 0; i < N_PATHS; i++) {
+        const char *r = roots[xorshift32(&rng) % (sizeof(roots) / sizeof(roots[0]))];
+        const char *s1 = stems[xorshift32(&rng) % (sizeof(stems) / sizeof(stems[0]))];
+        const char *s2 = stems[xorshift32(&rng) % (sizeof(stems) / sizeof(stems[0]))];
+        const char *e = exts[xorshift32(&rng) % (sizeof(exts) / sizeof(exts[0]))];
+        if ((i & 3) == 0) {
+            snprintf(paths[i], sizeof(paths[i]), "%s/%s_%d%s", r, s1, i % 97, e);
+        } else {
+            snprintf(paths[i], sizeof(paths[i]), "%s/%s/%s_%d%s", r, s1, s2, i % 97, e);
+        }
+    }
+
+    static const char *const queries[] = {
+        "keymap",
+        "km",
+        "wui_tk/render",
+        "search.c",
+        "CmdPal",
+        "nonexistent_xyz"
+    };
+    const size_t nq = sizeof(queries) / sizeof(queries[0]);
+
+    volatile int64_t sink = 0;
+    for (size_t qi = 0u; qi < nq; qi++) {
+        const char *q = queries[qi];
+
+        /* Warmup */
+        int64_t acc = 0;
+        size_t matches = 0u;
+        for (int i = 0; i < N_PATHS; i++) {
+            int sc = wsap_fuzzy_score(q, paths[i], NULL, 0u, NULL);
+            if (sc >= 0) {
+                matches++;
+                acc += sc;
+            }
+        }
+
+        /* Optimized (positions == NULL hot path), 5 iterations */
+        const int iters = 5;
+        uint64_t t0 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            for (int i = 0; i < N_PATHS; i++) {
+                acc += wsap_fuzzy_score(q, paths[i], NULL, 0u, NULL);
+            }
+        }
+        uint64_t opt_ns = (now_ns() - t0) / (uint64_t)iters;
+
+        /* Optimized (positions != NULL highlight path), 5 iterations */
+        uint32_t pos[64];
+        size_t pcnt = 0u;
+        t0 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            for (int i = 0; i < N_PATHS; i++) {
+                acc += wsap_fuzzy_score(q, paths[i], pos, 64u, &pcnt);
+            }
+        }
+        uint64_t opt_pos_ns = (now_ns() - t0) / (uint64_t)iters;
+
+        /* Reference original DP (1 iteration) */
+        int64_t ref_acc = 0;
+        t0 = now_ns();
+        for (int i = 0; i < N_PATHS; i++) {
+            ref_acc += ref_fuzzy_score(q, paths[i], NULL, 0u, NULL);
+        }
+        uint64_t ref_ns = now_ns() - t0;
+        sink += acc + ref_acc;
+
+        printf("bench[16384 paths] q=\"%-15s\" hits=%5zu | "
+               "opt(no-pos): %6.3f ms (%5.1f ns/call) | "
+               "opt(pos): %6.3f ms (%5.1f ns/call) | "
+               "ref: %6.3f ms (%6.1f ns/call) | speedup: %.1fx\n",
+               q, matches,
+               (double)opt_ns / 1e6, (double)opt_ns / (double)N_PATHS,
+               (double)opt_pos_ns / 1e6, (double)opt_pos_ns / (double)N_PATHS,
+               (double)ref_ns / 1e6, (double)ref_ns / (double)N_PATHS,
+               (double)ref_ns / (double)(opt_ns ? opt_ns : 1u));
+    }
+
+    /* Also benchmark a 100%-match query ("e") and a quick-reject query ("zzz")
+     * plus 1 MiB literal buffer search (case-sensitive & case-insensitive). */
+    static const char *const extra_q[] = { "e", "zzz" };
+    for (size_t qi = 0u; qi < 2u; qi++) {
+        const char *q = extra_q[qi];
+        int64_t acc = 0;
+        size_t matches = 0u;
+        for (int i = 0; i < N_PATHS; i++) {
+            int sc = wsap_fuzzy_score(q, paths[i], NULL, 0u, NULL);
+            if (sc >= 0) {
+                matches++;
+                acc += sc;
+            }
+        }
+        const int iters = 5;
+        uint64_t t0 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            for (int i = 0; i < N_PATHS; i++) {
+                acc += wsap_fuzzy_score(q, paths[i], NULL, 0u, NULL);
+            }
+        }
+        uint64_t opt_ns = (now_ns() - t0) / (uint64_t)iters;
+
+        uint32_t pos[64];
+        size_t pcnt = 0u;
+        t0 = now_ns();
+        for (int it = 0; it < iters; it++) {
+            for (int i = 0; i < N_PATHS; i++) {
+                acc += wsap_fuzzy_score(q, paths[i], pos, 64u, &pcnt);
+            }
+        }
+        uint64_t opt_pos_ns = (now_ns() - t0) / (uint64_t)iters;
+
+        int64_t ref_acc = 0;
+        t0 = now_ns();
+        for (int i = 0; i < N_PATHS; i++) {
+            ref_acc += ref_fuzzy_score(q, paths[i], NULL, 0u, NULL);
+        }
+        uint64_t ref_ns = now_ns() - t0;
+        sink += acc + ref_acc;
+
+        printf("bench[16384 paths] q=\"%-15s\" hits=%5zu | "
+               "opt(no-pos): %6.3f ms (%5.1f ns/call) | "
+               "opt(pos): %6.3f ms (%5.1f ns/call) | "
+               "ref: %6.3f ms (%6.1f ns/call) | speedup: %.1fx\n",
+               q, matches,
+               (double)opt_ns / 1e6, (double)opt_ns / (double)N_PATHS,
+               (double)opt_pos_ns / 1e6, (double)opt_pos_ns / (double)N_PATHS,
+               (double)ref_ns / 1e6, (double)ref_ns / (double)N_PATHS,
+               (double)ref_ns / (double)(opt_ns ? opt_ns : 1u));
+    }
+
+    /* 1 MiB literal buffer search benchmark & verification. */
+    const size_t buf_sz = 1024u * 1024u;
+    char *big = malloc(buf_sz + 1u);
+    assert(big != NULL);
+    static const char line_pat[] =
+        "static int wsap_editor_process_token(const char *buf, size_t len) { return 0; }\n";
+    const size_t lplen = sizeof(line_pat) - 1u;
+    for (size_t off = 0u; off < buf_sz; off += lplen) {
+        size_t chunk = (buf_sz - off < lplen) ? (buf_sz - off) : lplen;
+        memcpy(big + off, line_pat, chunk);
+    }
+    big[buf_sz] = '\0';
+    memcpy(big + 250000u, "UniqueNeedleToken", 17u);
+    memcpy(big + 750000u, "uniqueneedletoken", 17u);
+
+    char err[128] = { 0 };
+    wsap_search_match *lm = NULL;
+    size_t lcnt = 0u;
+    wsap_search_options cs_opts = { .case_sensitive = true };
+    uint64_t t0 = now_ns();
+    for (int it = 0; it < 20; it++) {
+        assert(wsap_search_buffer(big, buf_sz, "UniqueNeedleToken", &cs_opts, &lm, &lcnt, err, sizeof(err)));
+        assert(lcnt == 1u && lm[0].start == 250000u);
+        free(lm);
+    }
+    uint64_t cs_ns = (now_ns() - t0) / 20u;
+
+    wsap_search_options ci_opts = { .case_sensitive = false };
+    t0 = now_ns();
+    for (int it = 0; it < 20; it++) {
+        assert(wsap_search_buffer(big, buf_sz, "UniqueNeedleToken", &ci_opts, &lm, &lcnt, err, sizeof(err)));
+        assert(lcnt == 2u && lm[0].start == 250000u && lm[1].start == 750000u);
+        free(lm);
+    }
+    uint64_t ci_ns = (now_ns() - t0) / 20u;
+
+    printf("bench[1 MiB literal] case-sensitive: %.3f ms (%.1f GB/s) | "
+           "case-insensitive: %.3f ms (%.1f GB/s)\n",
+           (double)cs_ns / 1e6, ((double)buf_sz / (double)(cs_ns ? cs_ns : 1u)),
+           (double)ci_ns / 1e6, ((double)buf_sz / (double)(ci_ns ? ci_ns : 1u)));
+
+    free(big);
+    (void)sink;
+    free(paths);
 }
 
 int main(void)
@@ -212,6 +920,8 @@ int main(void)
     test_project_search(root);
     test_async_search_job(root);
     test_fuzzy_score();
+    test_literal_search_edge_cases(root);
+    benchmark_fuzzy_16k();
     test_temp_dir_remove(root);
     printf("search_test: PASS\n");
     return 0;

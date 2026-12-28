@@ -2,7 +2,6 @@
 
 #include "ide/search.h"
 
-#include <ctype.h>
 #include <dirent.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -46,9 +45,52 @@ static char *dup_str(const char *s)
     return s ? dup_str_n(s, strlen(s)) : NULL;
 }
 
-static bool is_word_byte(unsigned char c)
+static const uint8_t ASCII_LOWER[256] = {
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F,
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+    0x40, 'a',  'b',  'c',  'd',  'e',  'f',  'g',  'h',  'i',  'j',  'k',  'l',  'm',  'n',  'o',
+    'p',  'q',  'r',  's',  't',  'u',  'v',  'w',  'x',  'y',  'z',  0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
+    0x60, 'a',  'b',  'c',  'd',  'e',  'f',  'g',  'h',  'i',  'j',  'k',  'l',  'm',  'n',  'o',
+    'p',  'q',  'r',  's',  't',  'u',  'v',  'w',  'x',  'y',  'z',  0x7B, 0x7C, 0x7D, 0x7E, 0x7F,
+    0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
+    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
+    0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF,
+    0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF,
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xCB, 0xCC, 0xCD, 0xCE, 0xCF,
+    0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF,
+    0xE0, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF,
+    0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
+};
+
+static const uint8_t IS_WORD_BYTE[256] = {
+    ['0'] = 1u, ['1'] = 1u, ['2'] = 1u, ['3'] = 1u, ['4'] = 1u,
+    ['5'] = 1u, ['6'] = 1u, ['7'] = 1u, ['8'] = 1u, ['9'] = 1u,
+    ['A'] = 1u, ['B'] = 1u, ['C'] = 1u, ['D'] = 1u, ['E'] = 1u, ['F'] = 1u,
+    ['G'] = 1u, ['H'] = 1u, ['I'] = 1u, ['J'] = 1u, ['K'] = 1u, ['L'] = 1u,
+    ['M'] = 1u, ['N'] = 1u, ['O'] = 1u, ['P'] = 1u, ['Q'] = 1u, ['R'] = 1u,
+    ['S'] = 1u, ['T'] = 1u, ['U'] = 1u, ['V'] = 1u, ['W'] = 1u, ['X'] = 1u,
+    ['Y'] = 1u, ['Z'] = 1u, ['_'] = 1u,
+    ['a'] = 1u, ['b'] = 1u, ['c'] = 1u, ['d'] = 1u, ['e'] = 1u, ['f'] = 1u,
+    ['g'] = 1u, ['h'] = 1u, ['i'] = 1u, ['j'] = 1u, ['k'] = 1u, ['l'] = 1u,
+    ['m'] = 1u, ['n'] = 1u, ['o'] = 1u, ['p'] = 1u, ['q'] = 1u, ['r'] = 1u,
+    ['s'] = 1u, ['t'] = 1u, ['u'] = 1u, ['v'] = 1u, ['w'] = 1u, ['x'] = 1u,
+    ['y'] = 1u, ['z'] = 1u,
+};
+
+static const uint8_t PREV_SEP_BONUS[256] = {
+    ['/'] = 22u,
+    ['\\'] = 22u,
+    ['_'] = 15u,
+    ['-'] = 15u,
+    ['.'] = 15u,
+    [' '] = 15u,
+};
+
+static inline bool is_word_byte(unsigned char c)
 {
-    return isalnum(c) || c == '_';
+    return IS_WORD_BYTE[c] != 0u;
 }
 
 static bool check_whole_word(const char *text, size_t text_len, size_t start, size_t end)
@@ -62,13 +104,21 @@ static bool check_whole_word(const char *text, size_t text_len, size_t start, si
     return true;
 }
 
-static bool bytes_equal_opt(const char *a, const char *b, size_t len, bool case_sensitive)
+static inline bool bytes_equal_ci_mid(const uint8_t *a,
+                                      const uint8_t *qlo,
+                                      const char *query,
+                                      size_t qlen)
 {
-    if (case_sensitive) {
-        return memcmp(a, b, len) == 0;
+    if (qlen <= 256u) {
+        for (size_t i = 1u; i + 1u < qlen; i++) {
+            if (ASCII_LOWER[a[i]] != qlo[i]) {
+                return false;
+            }
+        }
+        return true;
     }
-    for (size_t i = 0u; i < len; i++) {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+    for (size_t i = 1u; i + 1u < qlen; i++) {
+        if (ASCII_LOWER[a[i]] != ASCII_LOWER[(uint8_t)query[i]]) {
             return false;
         }
     }
@@ -103,7 +153,7 @@ static bool search_literal(const char *text,
                            size_t *out_count)
 {
     size_t qlen = strlen(query);
-    if (qlen == 0u || qlen > text_len || from_offset > text_len) {
+    if (qlen == 0u || from_offset > text_len || qlen > text_len - from_offset) {
         *out_matches = NULL;
         *out_count = 0u;
         return true;
@@ -111,10 +161,22 @@ static bool search_literal(const char *text,
     wsap_search_match *matches = NULL;
     size_t count = 0u;
     size_t cap = 0u;
+    size_t limit = text_len - qlen;
     size_t pos = from_offset;
-    while (pos + qlen <= text_len) {
-        if (bytes_equal_opt(text + pos, query, qlen, opts->case_sensitive)) {
-            if (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen)) {
+
+    if (opts->case_sensitive) {
+        unsigned char first = (unsigned char)query[0];
+        unsigned char last = (unsigned char)query[qlen - 1u];
+        while (pos <= limit) {
+            const char *hit = memchr(text + pos, first, (limit - pos) + 1u);
+            if (!hit) {
+                break;
+            }
+            pos = (size_t)(hit - text);
+            bool eq = (qlen == 1u) ||
+                      ((unsigned char)text[pos + qlen - 1u] == last &&
+                       (qlen == 2u || memcmp(text + pos + 1u, query + 1u, qlen - 2u) == 0));
+            if (eq && (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen))) {
                 if (!push_match(&matches, &count, &cap, (uint64_t)pos,
                                 (uint64_t)(pos + qlen))) {
                     free(matches);
@@ -126,9 +188,83 @@ static bool search_literal(const char *text,
                 pos += qlen;
                 continue;
             }
+            pos++;
         }
-        pos++;
+    } else {
+        uint8_t first_lo = ASCII_LOWER[(uint8_t)query[0]];
+        uint8_t first_hi = ((unsigned)(first_lo - 'a') < 26u)
+                           ? (uint8_t)(first_lo - 32u)
+                           : first_lo;
+        uint8_t last_lo = ASCII_LOWER[(uint8_t)query[qlen - 1u]];
+        uint8_t qlo[256];
+        if (qlen > 2u && qlen <= sizeof(qlo)) {
+            for (size_t i = 1u; i + 1u < qlen; i++) {
+                qlo[i] = ASCII_LOWER[(uint8_t)query[i]];
+            }
+        }
+        const uint8_t *utext = (const uint8_t *)text;
+        if (first_lo == first_hi) {
+            while (pos <= limit) {
+                const char *hit = memchr(text + pos, first_lo, (limit - pos) + 1u);
+                if (!hit) {
+                    break;
+                }
+                pos = (size_t)(hit - text);
+                bool eq = (qlen == 1u) ||
+                          (ASCII_LOWER[utext[pos + qlen - 1u]] == last_lo &&
+                           (qlen == 2u || bytes_equal_ci_mid(utext + pos, qlo, query, qlen)));
+                if (eq && (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen))) {
+                    if (!push_match(&matches, &count, &cap, (uint64_t)pos,
+                                    (uint64_t)(pos + qlen))) {
+                        free(matches);
+                        return false;
+                    }
+                    if (first_only) {
+                        break;
+                    }
+                    pos += qlen;
+                    continue;
+                }
+                pos++;
+            }
+        } else {
+            uint64_t lo_mask = (uint64_t)first_lo * 0x0101010101010101ULL;
+            while (pos <= limit) {
+                while (pos + 8u <= limit + 1u) {
+                    uint64_t word;
+                    memcpy(&word, utext + pos, sizeof(word));
+                    uint64_t v = (word | 0x2020202020202020ULL) ^ lo_mask;
+                    if (((v - 0x0101010101010101ULL) & ~v & 0x8080808080808080ULL) != 0u) {
+                        break;
+                    }
+                    pos += 8u;
+                }
+                while (pos <= limit && (utext[pos] | 0x20u) != first_lo) {
+                    pos++;
+                }
+                if (pos > limit) {
+                    break;
+                }
+                bool eq = (qlen == 1u) ||
+                          (ASCII_LOWER[utext[pos + qlen - 1u]] == last_lo &&
+                           (qlen == 2u || bytes_equal_ci_mid(utext + pos, qlo, query, qlen)));
+                if (eq && (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen))) {
+                    if (!push_match(&matches, &count, &cap, (uint64_t)pos,
+                                    (uint64_t)(pos + qlen))) {
+                        free(matches);
+                        return false;
+                    }
+                    if (first_only) {
+                        break;
+                    }
+                    pos += qlen;
+                    continue;
+                }
+                pos++;
+            }
+        }
     }
+
     *out_matches = matches;
     *out_count = count;
     return true;
@@ -871,17 +1007,35 @@ typedef struct project_search_ctx {
     size_t cap;
 } project_search_ctx;
 
+typedef struct line_cursor {
+    size_t offset;
+    uint32_t line;
+    size_t line_start;
+} line_cursor;
+
 static char *extract_preview(const char *data, size_t len, size_t offset,
+                             line_cursor *cursor,
                              uint32_t *out_line, uint32_t *out_col)
 {
-    uint32_t line = 1u;
-    size_t line_start = 0u;
-    for (size_t i = 0u; i < offset; i++) {
-        if (data[i] == '\n') {
-            line++;
-            line_start = i + 1u;
-        }
+    if (offset < cursor->offset) {
+        cursor->offset = 0u;
+        cursor->line = 1u;
+        cursor->line_start = 0u;
     }
+    size_t p = cursor->offset;
+    while (p < offset) {
+        const char *nl = memchr(data + p, '\n', offset - p);
+        if (!nl) {
+            break;
+        }
+        cursor->line++;
+        p = (size_t)(nl - data) + 1u;
+        cursor->line_start = p;
+    }
+    cursor->offset = offset;
+
+    uint32_t line = cursor->line;
+    size_t line_start = cursor->line_start;
     size_t line_end = offset;
     while (line_end < len && data[line_end] != '\n' && data[line_end] != '\r') {
         line_end++;
@@ -947,6 +1101,7 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
     }
 
     if (ok) {
+        line_cursor lcur = { .offset = 0u, .line = 1u, .line_start = 0u };
         for (size_t i = 0u; i < mc && ctx->count < ctx->max_hits; i++) {
             if (ctx->cancel && *ctx->cancel) {
                 break;
@@ -962,7 +1117,8 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
             }
             uint32_t line = 1u;
             uint32_t col = 1u;
-            char *preview = extract_preview(buf, got, (size_t)matches[i].start, &line, &col);
+            char *preview = extract_preview(buf, got, (size_t)matches[i].start, &lcur,
+                                            &line, &col);
             char *pdup = dup_str(path);
             if (!preview || !pdup) {
                 free(preview);
@@ -1367,28 +1523,414 @@ void wsap_search_job_destroy(wsap_search_job *job)
 
 /* ---------- Fuzzy matcher ---------- */
 
-static bool is_sep_char(unsigned char c)
-{
-    return c == '/' || c == '\\' || c == '_' || c == '-' || c == '.' || c == ' ';
-}
+#define WSAP_FUZZY_MAX_Q 64u
+#define WSAP_FUZZY_MAX_C 512u
+#define WSAP_FUZZY_NEG_INF (-1000000)
 
-static int char_match_bonus(const char *cand, size_t ci, char qc)
+static inline int char_match_bonus_fast(const char *cand, size_t ci, char qc)
 {
-    unsigned char cc = (unsigned char)cand[ci];
+    uint8_t cc = (uint8_t)cand[ci];
     int bonus = (cand[ci] == qc) ? 3 : 0;
     if (ci == 0u) {
         bonus += 20;
     } else {
-        unsigned char prev = (unsigned char)cand[ci - 1u];
-        if (prev == '/' || prev == '\\') {
-            bonus += 22;
-        } else if (is_sep_char(prev)) {
-            bonus += 15;
-        } else if (islower(prev) && isupper(cc)) {
+        uint8_t prev = (uint8_t)cand[ci - 1u];
+        uint8_t pb = PREV_SEP_BONUS[prev];
+        if (pb != 0u) {
+            bonus += (int)pb;
+        } else if ((unsigned)(prev - 'a') < 26u && (unsigned)(cc - 'A') < 26u) {
             bonus += 15;
         }
     }
     return bonus;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int fuzzy_dp_with_positions(const char *query,
+                                   size_t qlen,
+                                   const uint8_t *qlo,
+                                   const uint8_t *qmask,
+                                   const char *candidate,
+                                   size_t clen,
+                                   const uint16_t *min_col,
+                                   const uint16_t *max_col,
+                                   const uint8_t *pos_bonus,
+                                   int *dp,
+                                   uint32_t *positions,
+                                   size_t max_pos,
+                                   size_t *out_pos_count)
+{
+    const uint8_t *cand_u8 = (const uint8_t *)candidate;
+    size_t start = min_col[0];
+    size_t end = max_col[qlen - 1u];
+    size_t span = end - start + 1u;
+    size_t parent_cells = (qlen - 1u) * span;
+
+    int16_t parent_stack[8192];
+    int16_t *parent = parent_stack;
+    int16_t *parent_heap = NULL;
+    if (parent_cells > (sizeof(parent_stack) / sizeof(parent_stack[0]))) {
+        parent_heap = malloc(parent_cells * sizeof(*parent_heap));
+        if (!parent_heap) {
+            return -2;
+        }
+        parent = parent_heap;
+    }
+
+    size_t prev_min = min_col[0];
+    size_t prev_max = max_col[0];
+
+    for (size_t i = 1u; i < qlen; i++) {
+        uint8_t ql = qlo[i];
+        uint8_t qm = qmask[i];
+        uint8_t qc = (uint8_t)query[i];
+        size_t row_min = min_col[i];
+        size_t row_max = max_col[i];
+        int16_t *parent_row = parent + (i - 1u) * span;
+
+        int run_best;
+        int run_best_col;
+        size_t end_warm = row_min - 1u;
+        if (end_warm > prev_min) {
+            size_t limit = end_warm <= prev_max + 1u ? end_warm : prev_max + 1u;
+            run_best = dp[prev_min];
+            run_best_col = (int)prev_min;
+            for (size_t m = prev_min + 1u; m < limit; m++) {
+                run_best--;
+                int d = dp[m];
+                if (d > run_best) {
+                    run_best = d;
+                    run_best_col = (int)m;
+                }
+            }
+            if (end_warm > limit) {
+                run_best -= (int)(end_warm - limit);
+            }
+        } else {
+            run_best = WSAP_FUZZY_NEG_INF;
+            run_best_col = -1;
+        }
+
+        int prev_d = dp[row_min - 1u];
+        for (size_t j = row_min; j <= row_max; j++) {
+            int next_prev_d = dp[j];
+            run_best--;
+            if (prev_d > run_best) {
+                run_best = prev_d;
+                run_best_col = (int)(j - 1u);
+            }
+            uint8_t cc = cand_u8[j];
+            int cur_dp = WSAP_FUZZY_NEG_INF;
+            if ((cc | qm) == ql) {
+                int b = (int)pos_bonus[j] + (cc == qc ? 3 : 0);
+                int c = prev_d + 12;
+                if (c >= run_best) {
+                    cur_dp = c + b;
+                    parent_row[j - start] = (int16_t)(j - 1u);
+                } else {
+                    cur_dp = run_best + b;
+                    parent_row[j - start] = (int16_t)run_best_col;
+                }
+            }
+            dp[j] = cur_dp;
+            prev_d = next_prev_d;
+        }
+        prev_min = row_min;
+        prev_max = row_max;
+    }
+
+    int best_score = WSAP_FUZZY_NEG_INF;
+    int end_col = -1;
+    for (size_t j = prev_min; j <= prev_max; j++) {
+        if (dp[j] > best_score) {
+            best_score = dp[j];
+            end_col = (int)j;
+        }
+    }
+
+    int col = end_col;
+    for (size_t i = qlen; i > 0u; i--) {
+        if (i - 1u < max_pos) {
+            positions[i - 1u] = (uint32_t)col;
+        }
+        if (i > 1u) {
+            col = (int)parent[(i - 2u) * span + ((size_t)col - start)];
+        }
+    }
+    free(parent_heap);
+
+    if (out_pos_count) {
+        *out_pos_count = qlen < max_pos ? qlen : max_pos;
+    }
+    int final_score = best_score - (int)(clen / 4u);
+    return final_score < 0 ? 0 : final_score;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int fuzzy_score_matched(const char *query,
+                               size_t qlen,
+                               const char *candidate,
+                               size_t first_match,
+                               size_t matched_end,
+                               uint32_t *positions,
+                               size_t max_pos,
+                               size_t *out_pos_count)
+{
+    const uint8_t *cand_u8 = (const uint8_t *)candidate;
+    if (qlen > WSAP_FUZZY_MAX_Q || matched_end > WSAP_FUZZY_MAX_C) {
+        goto greedy;
+    }
+    size_t clen = matched_end + strlen(candidate + matched_end);
+    if (clen > WSAP_FUZZY_MAX_C) {
+        goto greedy;
+    }
+
+    uint8_t q0_lo = ASCII_LOWER[(uint8_t)query[0]];
+    uint8_t q0_mask = ((unsigned)(q0_lo - 'a') < 26u) ? 0x20u : 0x00u;
+
+    /* Fast exact path for single-character queries (no DP needed). */
+    if (qlen == 1u) {
+        size_t j0 = first_match;
+        char q0_raw = query[0];
+        int best_score = char_match_bonus_fast(candidate, j0, q0_raw) - (int)(j0 * 2u);
+        size_t end_col = j0;
+        /* Max possible char_match_bonus for j > 0 is 22 + 3 = 25. */
+        for (size_t j = j0 + 1u; j < clen && 25 - (int)(j * 2u) > best_score; j++) {
+            if ((cand_u8[j] | q0_mask) == q0_lo) {
+                int s = char_match_bonus_fast(candidate, j, q0_raw) - (int)(j * 2u);
+                if (s > best_score) {
+                    best_score = s;
+                    end_col = j;
+                }
+            }
+        }
+        if (positions && max_pos > 0u) {
+            positions[0] = (uint32_t)end_col;
+        }
+        if (out_pos_count) {
+            *out_pos_count = max_pos > 0u ? 1u : 0u;
+        }
+        int final_score = best_score - (int)(clen / 4u);
+        return final_score < 0 ? 0 : final_score;
+    }
+
+    /* Populate query tables and earliest match columns [min_col]. */
+    uint8_t qlo[WSAP_FUZZY_MAX_Q];
+    uint8_t qmask[WSAP_FUZZY_MAX_Q];
+    uint16_t min_col[WSAP_FUZZY_MAX_Q];
+    qlo[0] = q0_lo;
+    qmask[0] = q0_mask;
+    min_col[0] = (uint16_t)first_match;
+
+    size_t fci = first_match + 1u;
+    for (size_t qi = 1u; qi + 1u < qlen; qi++) {
+        uint8_t lo = ASCII_LOWER[(uint8_t)query[qi]];
+        uint8_t m = ((unsigned)(lo - 'a') < 26u) ? 0x20u : 0x00u;
+        qlo[qi] = lo;
+        qmask[qi] = m;
+        while ((cand_u8[fci] | m) != lo) {
+            fci++;
+        }
+        min_col[qi] = (uint16_t)fci;
+        fci++;
+    }
+    uint8_t qlast = ASCII_LOWER[(uint8_t)query[qlen - 1u]];
+    qlo[qlen - 1u] = qlast;
+    qmask[qlen - 1u] = ((unsigned)(qlast - 'a') < 26u) ? 0x20u : 0x00u;
+    min_col[qlen - 1u] = (uint16_t)(matched_end - 1u);
+
+    /* Backward pass finds the latest viable match column for each query char,
+     * tightening the DP band to [min_col[i] .. max_col[i]]. */
+    uint16_t max_col[WSAP_FUZZY_MAX_Q];
+    size_t ci = clen;
+    for (size_t qi = qlen; qi > 0u; qi--) {
+        uint8_t target = qlo[qi - 1u];
+        uint8_t mask = qmask[qi - 1u];
+        do {
+            ci--;
+        } while ((cand_u8[ci] | mask) != target);
+        max_col[qi - 1u] = (uint16_t)ci;
+    }
+
+    size_t start = first_match;
+    size_t end = max_col[qlen - 1u];
+
+    /* Precompute position bonuses once for [start .. end]. */
+    uint8_t pos_bonus[WSAP_FUZZY_MAX_C];
+    size_t pb_i = start;
+    if (pb_i == 0u) {
+        pos_bonus[0] = 20u;
+        pb_i = 1u;
+    }
+    for (; pb_i <= end; pb_i++) {
+        uint8_t cc = cand_u8[pb_i];
+        uint8_t prev = cand_u8[pb_i - 1u];
+        pos_bonus[pb_i] = (uint8_t)(PREV_SEP_BONUS[prev] +
+                                    ((((unsigned)(cc - 'A') < 26u) &
+                                      ((unsigned)(prev - 'a') < 26u)) ? 15u : 0u));
+    }
+
+    /* Row 0 initialization into a single stack-allocated DP row. */
+    int dp[WSAP_FUZZY_MAX_C];
+    size_t row0_max = max_col[0];
+    uint8_t q0_raw = (uint8_t)query[0];
+    for (size_t j = start; j <= row0_max; j++) {
+        uint8_t cc = cand_u8[j];
+        if ((cc | q0_mask) == q0_lo) {
+            dp[j] = (int)pos_bonus[j] + (cc == q0_raw ? 3 : 0) - (int)(j * 2u);
+        } else {
+            dp[j] = WSAP_FUZZY_NEG_INF;
+        }
+    }
+    for (size_t j = row0_max + 1u; j <= end; j++) {
+        dp[j] = WSAP_FUZZY_NEG_INF;
+    }
+
+    if (positions && max_pos > 0u) {
+        int res = fuzzy_dp_with_positions(query, qlen, qlo, qmask, candidate, clen,
+                                          min_col, max_col, pos_bonus, dp,
+                                          positions, max_pos, out_pos_count);
+        if (res != -2) {
+            return res;
+        }
+        goto greedy;
+    }
+
+    /* Hot path (positions == NULL): single-row O(q * n) DP with zero heap
+     * allocations and no parent matrix. */
+    size_t prev_min = start;
+    size_t prev_max = row0_max;
+    for (size_t i = 1u; i < qlen; i++) {
+        uint8_t ql = qlo[i];
+        uint8_t qm = qmask[i];
+        uint8_t qc = (uint8_t)query[i];
+        size_t row_min = min_col[i];
+        size_t row_max = max_col[i];
+
+        int run_best;
+        size_t end_warm = row_min - 1u;
+        if (end_warm > prev_min) {
+            size_t limit = end_warm <= prev_max + 1u ? end_warm : prev_max + 1u;
+            run_best = dp[prev_min];
+            for (size_t m = prev_min + 1u; m < limit; m++) {
+                run_best--;
+                int d = dp[m];
+                if (d > run_best) {
+                    run_best = d;
+                }
+            }
+            if (end_warm > limit) {
+                run_best -= (int)(end_warm - limit);
+            }
+        } else {
+            run_best = WSAP_FUZZY_NEG_INF;
+        }
+
+        int prev_d = dp[row_min - 1u];
+        for (size_t j = row_min; j <= row_max; j++) {
+            int next_prev_d = dp[j];
+            run_best--;
+            if (prev_d > run_best) {
+                run_best = prev_d;
+            }
+            uint8_t cc = cand_u8[j];
+            int cur_dp = WSAP_FUZZY_NEG_INF;
+            if ((cc | qm) == ql) {
+                int b = (int)pos_bonus[j] + (cc == qc ? 3 : 0);
+                int c = prev_d + 12;
+                cur_dp = (c >= run_best ? c : run_best) + b;
+            }
+            dp[j] = cur_dp;
+            prev_d = next_prev_d;
+        }
+        prev_min = row_min;
+        prev_max = row_max;
+    }
+
+    int best_score = WSAP_FUZZY_NEG_INF;
+    for (size_t j = prev_min; j <= prev_max; j++) {
+        if (dp[j] > best_score) {
+            best_score = dp[j];
+        }
+    }
+    if (out_pos_count) {
+        *out_pos_count = qlen < max_pos ? qlen : max_pos;
+    }
+    int final_score = best_score - (int)(clen / 4u);
+    return final_score < 0 ? 0 : final_score;
+
+greedy: {
+    size_t qi = 0u;
+    size_t stored = 0u;
+    int score = 0;
+    size_t prev = 0u;
+    bool have_prev = false;
+    uint8_t target = ASCII_LOWER[(uint8_t)query[0]];
+    uint8_t mask = ((unsigned)(target - 'a') < 26u) ? 0x20u : 0x00u;
+    size_t gci = first_match;
+    for (; candidate[gci] != '\0'; gci++) {
+        uint8_t cc = (uint8_t)candidate[gci];
+        if ((cc | mask) == target) {
+            score += char_match_bonus_fast(candidate, gci, query[qi]);
+            if (have_prev) {
+                score += (gci == prev + 1u) ? 12 : -(int)(gci - prev - 1u);
+            } else {
+                score -= (int)(gci * 2u);
+            }
+            if (positions && stored < max_pos) {
+                positions[stored] = (uint32_t)gci;
+            }
+            if (stored < max_pos) {
+                stored++;
+            }
+            prev = gci;
+            have_prev = true;
+            qi++;
+            if (query[qi] == '\0') {
+                gci++;
+                break;
+            }
+            target = ASCII_LOWER[(uint8_t)query[qi]];
+            mask = ((unsigned)(target - 'a') < 26u) ? 0x20u : 0x00u;
+        }
+    }
+    if (query[qi] != '\0') {
+        return -1;
+    }
+    size_t clen_full = gci + strlen(candidate + gci);
+    if (out_pos_count) {
+        *out_pos_count = stored;
+    }
+    score -= (int)(clen_full / 4u);
+    return score < 0 ? 0 : score;
+}
+}
+
+static inline const uint8_t *scan_char_ci(const uint8_t *cp, uint8_t target, uint8_t mask)
+{
+    for (;;) {
+        uint8_t c0 = cp[0];
+        if (c0 == '\0' || (c0 | mask) == target) {
+            return c0 ? cp + 1 : NULL;
+        }
+        uint8_t c1 = cp[1];
+        if (c1 == '\0' || (c1 | mask) == target) {
+            return c1 ? cp + 2 : NULL;
+        }
+        uint8_t c2 = cp[2];
+        if (c2 == '\0' || (c2 | mask) == target) {
+            return c2 ? cp + 3 : NULL;
+        }
+        uint8_t c3 = cp[3];
+        if (c3 == '\0' || (c3 | mask) == target) {
+            return c3 ? cp + 4 : NULL;
+        }
+        cp += 4;
+    }
 }
 
 int wsap_fuzzy_score(const char *query,
@@ -1403,143 +1945,35 @@ int wsap_fuzzy_score(const char *query,
     if (!query || !candidate) {
         return -1;
     }
-    size_t qlen = strlen(query);
-    size_t clen = strlen(candidate);
-    if (qlen == 0u) {
+    uint8_t qc = (uint8_t)query[0];
+    if (qc == '\0') {
         return 0;
     }
-    if (qlen > clen) {
+
+    /* Zero-stack, register-only ASCII case-folded subsequence pre-check.
+     * Rejects non-matches in nanoseconds without touching any DP state or
+     * allocating stack buffers. */
+    const uint8_t *cand_u8 = (const uint8_t *)candidate;
+    uint8_t target = ASCII_LOWER[qc];
+    uint8_t mask = ((unsigned)(target - 'a') < 26u) ? 0x20u : 0x00u;
+    const uint8_t *cp = scan_char_ci(cand_u8, target, mask);
+    if (!cp) {
         return -1;
     }
+    size_t first_match = (size_t)(cp - cand_u8) - 1u;
 
-    if (qlen <= 64u && clen <= 512u) {
-        const int NEG_INF = -1000000;
-        size_t cells = qlen * clen;
-        int *dp = malloc(cells * sizeof(int));
-        int *best = malloc(cells * sizeof(int));
-        int *parent = malloc(cells * sizeof(int));
-        if (!dp || !best || !parent) {
-            free(dp);
-            free(best);
-            free(parent);
-            goto greedy;
-        }
-        for (size_t i = 0u; i < qlen; i++) {
-            unsigned char ql = (unsigned char)tolower((unsigned char)query[i]);
-            for (size_t j = 0u; j < clen; j++) {
-                size_t idx = i * clen + j;
-                unsigned char cl = (unsigned char)tolower((unsigned char)candidate[j]);
-                dp[idx] = NEG_INF;
-                parent[idx] = -1;
-                if (ql == cl) {
-                    int b = char_match_bonus(candidate, j, query[i]);
-                    if (i == 0u) {
-                        dp[idx] = b - (int)(j * 2u);
-                    } else if (j > 0u) {
-                        size_t prev_idx = (i - 1u) * clen + (j - 1u);
-                        int consec = dp[prev_idx] > NEG_INF ? dp[prev_idx] + 12 + b : NEG_INF;
-                        int skip = best[prev_idx] > NEG_INF ? best[prev_idx] + b : NEG_INF;
-                        if (consec >= skip) {
-                            dp[idx] = consec;
-                            parent[idx] = (int)(j - 1u);
-                        } else {
-                            /* Track the exact prior column yielding best[prev_idx]. */
-                            int best_col = -1;
-                            int best_val = NEG_INF;
-                            for (size_t k = 0u; k < j; k++) {
-                                int v = dp[(i - 1u) * clen + k];
-                                if (v > NEG_INF) {
-                                    int pen = (int)(j - k - 1u);
-                                    if (v - pen > best_val) {
-                                        best_val = v - pen;
-                                        best_col = (int)k;
-                                    }
-                                }
-                            }
-                            if (best_col >= 0) {
-                                dp[idx] = best_val + b;
-                                parent[idx] = best_col;
-                            }
-                        }
-                    }
-                }
-                if (j == 0u) {
-                    best[idx] = dp[idx];
-                } else {
-                    int carry = best[idx - 1u] > NEG_INF ? best[idx - 1u] - 1 : NEG_INF;
-                    best[idx] = dp[idx] > carry ? dp[idx] : carry;
-                }
-            }
-        }
-        int best_score = NEG_INF;
-        int end_col = -1;
-        size_t last_row = (qlen - 1u) * clen;
-        for (size_t j = 0u; j < clen; j++) {
-            if (dp[last_row + j] > best_score) {
-                best_score = dp[last_row + j];
-                end_col = (int)j;
-            }
-        }
-        if (end_col < 0 || best_score <= NEG_INF / 2) {
-            free(dp);
-            free(best);
-            free(parent);
+    const uint8_t *qp = (const uint8_t *)query + 1;
+    while ((qc = *qp) != '\0') {
+        target = ASCII_LOWER[qc];
+        mask = ((unsigned)(target - 'a') < 26u) ? 0x20u : 0x00u;
+        cp = scan_char_ci(cp, target, mask);
+        if (!cp) {
             return -1;
         }
-        uint32_t tmp_pos[64];
-        int col = end_col;
-        for (size_t i = qlen; i > 0u; i--) {
-            tmp_pos[i - 1u] = (uint32_t)col;
-            col = parent[(i - 1u) * clen + (size_t)col];
-        }
-        size_t stored = qlen < max_pos ? qlen : max_pos;
-        if (positions) {
-            for (size_t i = 0u; i < stored; i++) {
-                positions[i] = tmp_pos[i];
-            }
-        }
-        if (out_pos_count) {
-            *out_pos_count = stored;
-        }
-        free(dp);
-        free(best);
-        free(parent);
-        int final_score = best_score - (int)(clen / 4u);
-        return final_score < 0 ? 0 : final_score;
+        qp++;
     }
 
-greedy: {
-    size_t qi = 0u;
-    size_t stored = 0u;
-    int score = 0;
-    size_t prev = 0u;
-    bool have_prev = false;
-    for (size_t ci = 0u; ci < clen && qi < qlen; ci++) {
-        if (tolower((unsigned char)candidate[ci]) == tolower((unsigned char)query[qi])) {
-            score += char_match_bonus(candidate, ci, query[qi]);
-            if (have_prev) {
-                score += (ci == prev + 1u) ? 12 : -(int)(ci - prev - 1u);
-            } else {
-                score -= (int)(ci * 2u);
-            }
-            if (positions && stored < max_pos) {
-                positions[stored] = (uint32_t)ci;
-            }
-            if (stored < max_pos) {
-                stored++;
-            }
-            prev = ci;
-            have_prev = true;
-            qi++;
-        }
-    }
-    if (qi < qlen) {
-        return -1;
-    }
-    if (out_pos_count) {
-        *out_pos_count = stored;
-    }
-    score -= (int)(clen / 4u);
-    return score < 0 ? 0 : score;
-}
+    return fuzzy_score_matched(query, (size_t)(qp - (const uint8_t *)query),
+                               candidate, first_match, (size_t)(cp - cand_u8),
+                               positions, max_pos, out_pos_count);
 }

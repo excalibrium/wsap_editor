@@ -31,6 +31,17 @@ typedef struct wsap_symbol_snapshot {
     uint64_t seq;
 } wsap_symbol_snapshot;
 
+/* Diagnostic counters describing cache residency and the last completed query. */
+typedef struct wsap_symbol_index_stats {
+    size_t cached_files;
+    size_t parsed_files;
+    size_t cached_symbols;
+    uint64_t total_file_parses;
+    uint64_t last_query_parsed_files;
+    uint64_t last_query_ns;
+    bool last_query_narrowed;
+} wsap_symbol_index_stats;
+
 /* Opaque asynchronous, lazy, cancelable project symbol searcher. */
 typedef struct wsap_symbol_index wsap_symbol_index;
 
@@ -42,15 +53,24 @@ wsap_symbol_index *wsap_symbol_index_create(void);
  * Safe to call with NULL. */
 void wsap_symbol_index_destroy(wsap_symbol_index *idx);
 
-/* Replaces the project root directories scanned by future queries, clears the
- * cached file list, and cancels any active scan. Safe to call from the UI thread. */
+/* Replaces the project root directories scanned by future queries and cancels
+ * any active scan. When roots are unchanged in content and order, the warm
+ * parsed symbol cache is preserved and marked for incremental stat refresh.
+ * Safe to call from the UI thread. */
 void wsap_symbol_index_set_roots(wsap_symbol_index *idx,
                                  const char *const *roots,
                                  size_t root_count);
 
-/* Drops the cached walked file list so the next query re-scans disk for newly
- * created or removed files. Non-blocking. */
+/* Marks the cached file list for incremental refresh on the next query without
+ * discarding parsed symbols for unchanged files. Non-blocking. */
 void wsap_symbol_index_invalidate_files(wsap_symbol_index *idx);
+
+/* Marks a single file path as dirty so the next query re-stats and re-parses
+ * only that file without re-walking the workspace when the path is already
+ * cached (falling back to an incremental refresh for newly created/deleted
+ * paths or large bursts). Non-blocking. */
+void wsap_symbol_index_invalidate_path(wsap_symbol_index *idx,
+                                       const char *path);
 
 /* Submits a new query asynchronously, canceling any in-flight scan immediately.
  * An empty query collects at most WSAP_SYMBOL_INDEX_PREVIEW_LIMIT symbols and
@@ -69,6 +89,11 @@ void wsap_symbol_index_cancel(wsap_symbol_index *idx);
 bool wsap_symbol_index_poll(wsap_symbol_index *idx,
                             uint64_t *last_seq,
                             wsap_symbol_snapshot *out);
+
+/* Copies diagnostic counters for the cache and most recently completed query
+ * into *out. Safe to call from any thread. */
+void wsap_symbol_index_get_stats(wsap_symbol_index *idx,
+                                 wsap_symbol_index_stats *out);
 
 /* Releases all allocations owned by snap and zeros snap. Safe to call with NULL. */
 void wsap_symbol_snapshot_free(wsap_symbol_snapshot *snap);

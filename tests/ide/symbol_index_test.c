@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,11 +13,18 @@
 #include "ide/symbol_index.h"
 #include "../test_support.h"
 
+static uint64_t now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 static void wait_done(wsap_symbol_index *idx, uint64_t *seq, wsap_symbol_snapshot *out)
 {
-    struct timespec nap = { .tv_sec = 0, .tv_nsec = 5 * 1000 * 1000 };
+    struct timespec nap = { .tv_sec = 0, .tv_nsec = 200 * 1000 };
     bool have = false;
-    for (int i = 0; i < 2000; i++) {
+    for (int i = 0; i < 50000; i++) {
         wsap_symbol_snapshot tmp = { 0 };
         if (wsap_symbol_index_poll(idx, seq, &tmp)) {
             if (have) wsap_symbol_snapshot_free(out);
@@ -28,6 +36,52 @@ static void wait_done(wsap_symbol_index *idx, uint64_t *seq, wsap_symbol_snapsho
     }
     fprintf(stderr, "symbol_index_test: timed out waiting for worker\n");
     abort();
+}
+
+static double query_timed_ms(wsap_symbol_index *idx, uint64_t *seq,
+                             const char *q, const char *exclude_path,
+                             wsap_symbol_snapshot *out)
+{
+    uint64_t t0 = now_ns();
+    (void)wsap_symbol_index_query(idx, q, exclude_path);
+    wait_done(idx, seq, out);
+    uint64_t t1 = now_ns();
+    return (double)(t1 - t0) / 1e6;
+}
+
+static int compare_hit_desc(const wsap_symbol_hit *a, const wsap_symbol_hit *b)
+{
+    if (a->score != b->score) return (a->score > b->score) ? -1 : 1;
+    size_t la = strlen(a->name);
+    size_t lb = strlen(b->name);
+    if (la != lb) return (la < lb) ? -1 : 1;
+    int pc = strcmp(a->rel_path, b->rel_path);
+    if (pc != 0) return pc;
+    if (a->line != b->line) return (a->line < b->line) ? -1 : 1;
+    return (a->col < b->col) ? -1 : (a->col > b->col ? 1 : 0);
+}
+
+static void assert_snapshot_sorted(const wsap_symbol_snapshot *snap)
+{
+    for (size_t i = 1u; i < snap->count; i++) {
+        assert(compare_hit_desc(&snap->hits[i - 1u], &snap->hits[i]) <= 0);
+    }
+}
+
+static void assert_snapshots_equal(const wsap_symbol_snapshot *a,
+                                   const wsap_symbol_snapshot *b)
+{
+    assert(a->count == b->count);
+    assert(a->total_matched == b->total_matched);
+    for (size_t i = 0u; i < a->count; i++) {
+        assert(strcmp(a->hits[i].name, b->hits[i].name) == 0);
+        assert(strcmp(a->hits[i].path, b->hits[i].path) == 0);
+        assert(strcmp(a->hits[i].rel_path, b->hits[i].rel_path) == 0);
+        assert(a->hits[i].kind == b->hits[i].kind);
+        assert(a->hits[i].line == b->hits[i].line);
+        assert(a->hits[i].col == b->hits[i].col);
+        assert(a->hits[i].score == b->hits[i].score);
+    }
 }
 
 int main(void)
@@ -82,35 +136,45 @@ int main(void)
 
     uint64_t seq = 0u;
     wsap_symbol_snapshot snap = { 0 };
+    wsap_symbol_index_stats st = { 0 };
 
-    /* Empty query returns lazily with at most preview limit symbols. */
-    (void)wsap_symbol_index_query(idx, "", NULL);
-    wait_done(idx, &seq, &snap);
+    /* 1. Empty query returns lazily with at most preview limit symbols. */
+    double empty_cold_ms = query_timed_ms(idx, &seq, "", NULL, &snap);
     assert(snap.count == WSAP_SYMBOL_INDEX_PREVIEW_LIMIT);
     assert(snap.partial);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files <= 2u);
     wsap_symbol_snapshot_free(&snap);
 
-    /* Query for a symbol placed past symbol #42,000 must still find it. */
-    (void)wsap_symbol_index_query(idx, "LateTargetViewSet", NULL);
-    wait_done(idx, &seq, &snap);
+    /* 2. Cold full query for a symbol placed past symbol #42,000 must find it and warm cache. */
+    double cold_ms = query_timed_ms(idx, &seq, "LateTargetViewSet", NULL, &snap);
     assert(snap.count == 1u);
     assert(strcmp(snap.hits[0].name, "LateTargetViewSet") == 0);
     assert(strcmp(snap.hits[0].rel_path, "app_399/views.py") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    uint64_t cold_worker_ns = st.last_query_ns;
+    assert(st.cached_files >= 400u);
+    assert(st.cached_symbols == 42005u);
+    uint64_t parses_after_cold = st.total_file_parses;
     wsap_symbol_snapshot_free(&snap);
 
-    /* Repeated exact symbol names are all retained; noise and gitignored files skipped. */
-    (void)wsap_symbol_index_query(idx, "SocialViewSet", NULL);
-    wait_done(idx, &seq, &snap);
+    /* 3. Repeated exact symbol names are all retained; noise and gitignored files skipped. */
+    double warm_social_ms = query_timed_ms(idx, &seq, "SocialViewSet", NULL, &snap);
     assert(snap.count == 4u);
     assert(snap.total_matched == 4u);
+    assert_snapshot_sorted(&snap);
     for (size_t i = 0u; i < snap.count; i++) {
         assert(strcmp(snap.hits[i].name, "SocialViewSet") == 0);
         assert(strstr(snap.hits[i].rel_path, "noise") == NULL);
         assert(strstr(snap.hits[i].rel_path, "ignored") == NULL);
     }
+    wsap_symbol_index_get_stats(idx, &st);
+    uint64_t warm_social_worker_ns = st.last_query_ns;
+    assert(st.last_query_parsed_files == 0u);
+    assert(st.total_file_parses == parses_after_cold);
     wsap_symbol_snapshot_free(&snap);
 
-    /* Rapid cancel / re-query stress check. */
+    /* 4. Rapid cancel / re-query stress check. */
     for (int i = 0; i < 20; i++) {
         (void)wsap_symbol_index_query(idx, "fn_", NULL);
         wsap_symbol_index_cancel(idx);
@@ -120,14 +184,293 @@ int main(void)
     assert(snap.count == 4u);
     wsap_symbol_snapshot_free(&snap);
 
-    /* Broad query returns top WSAP_SYMBOL_INDEX_DEFAULT_MAX_HITS while counting all matches. */
-    (void)wsap_symbol_index_query(idx, "fn_", NULL);
-    wait_done(idx, &seq, &snap);
+    /* 5. Broad query returns top WSAP_SYMBOL_INDEX_DEFAULT_MAX_HITS while counting all matches. */
+    double warm_broad_ms = query_timed_ms(idx, &seq, "fn_", NULL, &snap);
     assert(snap.count == WSAP_SYMBOL_INDEX_DEFAULT_MAX_HITS);
     assert(snap.total_matched == 42000u);
+    assert_snapshot_sorted(&snap);
+    wsap_symbol_index_get_stats(idx, &st);
+    uint64_t warm_broad_worker_ns = st.last_query_ns;
+    assert(st.last_query_parsed_files == 0u);
     wsap_symbol_snapshot_free(&snap);
 
+    /* 6. Warm empty-query preview returns immediately from cache without parsing. */
+    double empty_warm_ms = query_timed_ms(idx, &seq, "", NULL, &snap);
+    assert(snap.count == WSAP_SYMBOL_INDEX_PREVIEW_LIMIT);
+    assert(snap.partial);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* 7. Calling set_roots() with identical roots (including trailing '/') preserves warm cache. */
+    char root_slash[PATH_MAX + 4];
+    snprintf(root_slash, sizeof(root_slash), "%s/", root);
+    const char *same_roots[1] = { root_slash };
+    wsap_symbol_index_set_roots(idx, same_roots, 1u);
+    double reopen_ms = query_timed_ms(idx, &seq, "LateTargetViewSet", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "LateTargetViewSet") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    uint64_t reopen_worker_ns = st.last_query_ns;
+    assert(st.last_query_parsed_files == 0u);
+    assert(st.total_file_parses == parses_after_cold);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* 8. Incremental query narrowing: "Soc" -> "Social" -> "SocialV" -> backspace "Social" -> "Late". */
+    wsap_symbol_snapshot snap_soc = { 0 };
+    wsap_symbol_snapshot snap_social_narrow = { 0 };
+    wsap_symbol_snapshot snap_socialv = { 0 };
+    wsap_symbol_snapshot snap_social_back = { 0 };
+    wsap_symbol_snapshot snap_late = { 0 };
+
+    (void)query_timed_ms(idx, &seq, "Soc", NULL, &snap_soc);
+    assert(snap_soc.count == 4u);
+    assert(snap_soc.total_matched == 4u);
+    assert_snapshot_sorted(&snap_soc);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(!st.last_query_narrowed);
+    assert(st.last_query_parsed_files == 0u);
+
+    double narrow_ms = query_timed_ms(idx, &seq, "Social", NULL, &snap_social_narrow);
+    assert(snap_social_narrow.count == 4u);
+    assert(snap_social_narrow.total_matched == 4u);
+    assert_snapshot_sorted(&snap_social_narrow);
+    wsap_symbol_index_get_stats(idx, &st);
+    uint64_t narrow_worker_ns = st.last_query_ns;
+    assert(st.last_query_narrowed);
+    assert(st.last_query_parsed_files == 0u);
+
+    (void)query_timed_ms(idx, &seq, "SocialV", NULL, &snap_socialv);
+    assert(snap_socialv.count == 4u);
+    assert(snap_socialv.total_matched == 4u);
+    assert_snapshot_sorted(&snap_socialv);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_narrowed);
+
+    /* Backspace "SocialV" -> "Social" must fall back to full in-memory scan and match identically. */
+    (void)query_timed_ms(idx, &seq, "Social", NULL, &snap_social_back);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(!st.last_query_narrowed);
+    assert(st.last_query_parsed_files == 0u);
+    assert_snapshots_equal(&snap_social_narrow, &snap_social_back);
+
+    /* Unrelated query "Late" must fall back and find LateTargetViewSet accurately. */
+    (void)query_timed_ms(idx, &seq, "Late", NULL, &snap_late);
+    assert(snap_late.count == 1u);
+    assert(snap_late.total_matched == 1u);
+    assert(strcmp(snap_late.hits[0].name, "LateTargetViewSet") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(!st.last_query_narrowed);
+    assert(st.last_query_parsed_files == 0u);
+
+    wsap_symbol_snapshot_free(&snap_soc);
+    wsap_symbol_snapshot_free(&snap_social_narrow);
+    wsap_symbol_snapshot_free(&snap_socialv);
+    wsap_symbol_snapshot_free(&snap_social_back);
+    wsap_symbol_snapshot_free(&snap_late);
+
+    /* 9. Narrowing on broad query: "fn_" -> "fn_00" -> "fn_001" -> backspace "fn_00". */
+    wsap_symbol_snapshot fn_all = { 0 };
+    wsap_symbol_snapshot fn_00_narrow = { 0 };
+    wsap_symbol_snapshot fn_001_narrow = { 0 };
+    wsap_symbol_snapshot fn_00_full = { 0 };
+
+    (void)query_timed_ms(idx, &seq, "fn_", NULL, &fn_all);
+    assert(fn_all.total_matched == 42000u);
+    (void)query_timed_ms(idx, &seq, "fn_00", NULL, &fn_00_narrow);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_narrowed);
+    (void)query_timed_ms(idx, &seq, "fn_001", NULL, &fn_001_narrow);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_narrowed);
+    (void)query_timed_ms(idx, &seq, "fn_00", NULL, &fn_00_full);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(!st.last_query_narrowed);
+    assert_snapshots_equal(&fn_00_narrow, &fn_00_full);
+
+    wsap_symbol_snapshot_free(&fn_all);
+    wsap_symbol_snapshot_free(&fn_00_narrow);
+    wsap_symbol_snapshot_free(&fn_001_narrow);
+    wsap_symbol_snapshot_free(&fn_00_full);
+
+    /* 10. exclude_path filtering and switching. */
+    char excl_path[PATH_MAX + 64];
+    snprintf(excl_path, sizeof(excl_path), "%s/app_000/views.py", root);
+    (void)query_timed_ms(idx, &seq, "SocialViewSet", excl_path, &snap);
+    assert(snap.count == 3u);
+    assert(snap.total_matched == 3u);
+    for (size_t i = 0u; i < snap.count; i++) {
+        assert(strcmp(snap.hits[i].path, excl_path) != 0);
+    }
+    wsap_symbol_snapshot_free(&snap);
+
+    (void)query_timed_ms(idx, &seq, "SocialViewSet", NULL, &snap);
+    assert(snap.count == 4u);
+    assert(snap.total_matched == 4u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* 11. Incremental file modification, creation, and deletion with invalidate_files(). */
+    char mod_path[PATH_MAX + 64];
+    char add_path[PATH_MAX + 64];
+    char del_path[PATH_MAX + 64];
+    snprintf(mod_path, sizeof(mod_path), "%s/app_120/views.py", root);
+    snprintf(add_path, sizeof(add_path), "%s/app_000/brand_new.py", root);
+    snprintf(del_path, sizeof(del_path), "%s/app_250/views.py", root);
+
+    /* Modify app_120/views.py: replace SocialViewSet with UpdatedSocialHandler. */
+    test_write_string(mod_path, "class UpdatedSocialHandler:\n    pass\ndef helper_mod():\n    pass\n");
+    /* Create a new file with FreshCreatedSymbol. */
+    test_write_string(add_path, "class FreshCreatedSymbol:\n    pass\n");
+    /* Delete app_250/views.py (which previously held one of the SocialViewSet definitions). */
+    assert(unlink(del_path) == 0);
+
+    wsap_symbol_index_invalidate_files(idx);
+
+    /* Next query must re-parse ONLY the 2 changed/new files (mod_path & add_path). */
+    (void)query_timed_ms(idx, &seq, "SocialViewSet", NULL, &snap);
+    assert(snap.count == 2u);
+    assert(snap.total_matched == 2u);
+    for (size_t i = 0u; i < snap.count; i++) {
+        assert(strcmp(snap.hits[i].rel_path, "app_000/views.py") == 0 ||
+               strcmp(snap.hits[i].rel_path, "app_399/views.py") == 0);
+    }
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 2u);
+    assert(st.total_file_parses == parses_after_cold + 2u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Verify modified file's new symbol is present with zero additional parses. */
+    (void)query_timed_ms(idx, &seq, "UpdatedSocialHandler", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "UpdatedSocialHandler") == 0);
+    assert(strcmp(snap.hits[0].rel_path, "app_120/views.py") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Verify newly created file's symbol is present with zero additional parses. */
+    (void)query_timed_ms(idx, &seq, "FreshCreatedSymbol", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "FreshCreatedSymbol") == 0);
+    assert(strcmp(snap.hits[0].rel_path, "app_000/brand_new.py") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Verify deleted file's functions (fn_250_000) are pruned. */
+    (void)query_timed_ms(idx, &seq, "fn_250_000", NULL, &snap);
+    assert(snap.count == 0u);
+    assert(snap.total_matched == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Same-size content modification with bumped mtime must still re-parse ONLY that 1 file. */
+    struct stat prev_st;
+    assert(stat(add_path, &prev_st) == 0);
+    test_write_string(add_path, "class FreshEditedSymbol:\n    pass\n");
+    struct timespec bumped[2];
+    bumped[0].tv_sec = prev_st.st_mtime + 2;
+    bumped[0].tv_nsec = 123456789;
+    bumped[1] = bumped[0];
+    assert(utimensat(AT_FDCWD, add_path, bumped, 0) == 0);
+    wsap_symbol_index_invalidate_files(idx);
+
+    (void)query_timed_ms(idx, &seq, "FreshEditedSymbol", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "FreshEditedSymbol") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 1u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Targeted single-path invalidation updates 1 file without walking directories. */
+    test_write_string(add_path, "class SinglePathSavedSymbol:\n    pass\n");
+    wsap_symbol_index_invalidate_path(idx, add_path);
+    double single_path_ms = query_timed_ms(idx, &seq, "SinglePathSavedSymbol", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "SinglePathSavedSymbol") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    uint64_t single_path_worker_ns = st.last_query_ns;
+    assert(st.last_query_parsed_files == 1u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Old symbol from that file must no longer match. */
+    (void)query_timed_ms(idx, &seq, "FreshEditedSymbol", NULL, &snap);
+    assert(snap.count == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Single-path invalidation on a newly created file promotes cleanly to incremental walk. */
+    char add_path2[PATH_MAX + 64];
+    snprintf(add_path2, sizeof(add_path2), "%s/app_000/brand_new_2.py", root);
+    test_write_string(add_path2, "class SinglePathNewFileSym:\n    pass\n");
+    wsap_symbol_index_invalidate_path(idx, add_path2);
+    (void)query_timed_ms(idx, &seq, "SinglePathNewFileSym", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "SinglePathNewFileSym") == 0);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 1u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Single-path invalidation on a deleted file prunes it cleanly. */
+    assert(unlink(add_path2) == 0);
+    wsap_symbol_index_invalidate_path(idx, add_path2);
+    (void)query_timed_ms(idx, &seq, "SinglePathNewFileSym", NULL, &snap);
+    assert(snap.count == 0u);
+    wsap_symbol_index_get_stats(idx, &st);
+    assert(st.last_query_parsed_files == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* 12. Switching to a completely different root replaces the cache cleanly. */
+    char root2[PATH_MAX];
+    test_temp_dir_create(root2, sizeof(root2), "symbol-index-r2");
+    snprintf(p, sizeof(p), "%s/small.py", root2);
+    test_write_string(p, "def alpha_only():\n    pass\ndef beta_only():\n    pass\n");
+    const char *roots2[1] = { root2 };
+    wsap_symbol_index_set_roots(idx, roots2, 1u);
+
+    /* Empty query on small repo (< preview limit) completes with partial == false. */
+    (void)query_timed_ms(idx, &seq, "", NULL, &snap);
+    assert(snap.count == 2u);
+    assert(!snap.partial);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Old root's symbols must not leak into new root. */
+    (void)query_timed_ms(idx, &seq, "LateTargetViewSet", NULL, &snap);
+    assert(snap.count == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    (void)query_timed_ms(idx, &seq, "alpha_only", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "alpha_only") == 0);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Clearing roots produces empty results cleanly. */
+    wsap_symbol_index_set_roots(idx, NULL, 0u);
+    (void)query_timed_ms(idx, &seq, "alpha_only", NULL, &snap);
+    assert(snap.count == 0u);
+    assert(snap.total_matched == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* Warm queries must be dramatically faster than cold indexing. */
+    assert(warm_social_worker_ns * 10u < cold_worker_ns);
+    assert(narrow_worker_ns * 10u < cold_worker_ns);
+
+    printf("symbol_index_test benchmark (400 files, 42,005 symbols):\n");
+    printf("  empty preview (cold):            wall=%.2f ms\n", empty_cold_ms);
+    printf("  cold full index + query:         wall=%.2f ms  worker=%.2f ms\n",
+           cold_ms, (double)cold_worker_ns / 1e6);
+    printf("  warm query (SocialViewSet):      wall=%.2f ms  worker=%.3f ms\n",
+           warm_social_ms, (double)warm_social_worker_ns / 1e6);
+    printf("  warm query (fn_, 42k matches):   wall=%.2f ms  worker=%.2f ms\n",
+           warm_broad_ms, (double)warm_broad_worker_ns / 1e6);
+    printf("  warm empty preview:              wall=%.2f ms\n", empty_warm_ms);
+    printf("  modal reopen (same set_roots):   wall=%.2f ms  worker=%.2f ms\n",
+           reopen_ms, (double)reopen_worker_ns / 1e6);
+    printf("  warm narrowed (Soc -> Social):   wall=%.2f ms  worker=%.3f ms\n",
+           narrow_ms, (double)narrow_worker_ns / 1e6);
+    printf("  single-path save invalidation:   wall=%.2f ms  worker=%.3f ms\n",
+           single_path_ms, (double)single_path_worker_ns / 1e6);
+
     wsap_symbol_index_destroy(idx);
+    test_temp_dir_remove(root2);
     test_temp_dir_remove(root);
     return 0;
 }

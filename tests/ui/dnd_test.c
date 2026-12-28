@@ -254,8 +254,8 @@ static void test_target_switch_scene_and_settle(void)
         .preview_rect = wui_tk_rect2i_make(640, 60, 400, 600),
     };
     assert(wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(980, 240), t));
-    assert(wui_tk_surface_tick(&surf, t) == false);
-    assert(wui_tk_surface_next_deadline(&surf) == t + 16u);
+    assert(wui_tk_surface_tick(&surf, t) == true);
+    assert(wui_tk_surface_next_deadline(&surf) == t);
 
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);

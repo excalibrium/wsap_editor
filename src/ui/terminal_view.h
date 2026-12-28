@@ -10,6 +10,8 @@
 #include "ui/mono.h"
 #include "ui/theme.h"
 
+struct wsap_term_render_cache;
+
 /* Invoked when the user Ctrl+Clicks a detected file:line[:col] reference. */
 typedef void (*wsap_term_open_file_cb)(void *ud, const char *path,
                                        uint32_t line, uint32_t col);
@@ -80,6 +82,11 @@ typedef struct wsap_terminal_view {
     /* Side-by-side split pane active/inactive decoration state. */
     bool has_split_state;
     bool is_active_pane;
+    /* Retained per-row display cache and hit/miss/rotation telemetry. */
+    struct wsap_term_render_cache *render_cache;
+    uint64_t render_cache_hits;
+    uint64_t render_cache_misses;
+    uint64_t render_cache_rotations;
 } wsap_terminal_view;
 
 /* Initializes caller-owned storage for a terminal view bound to term. The view

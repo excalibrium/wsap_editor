@@ -116,4 +116,8 @@ void wsap_modals_reopen_last_picker(wsap_ide *ide);
 /* Polls asynchronous modal results (Project Symbols) and refreshes if updated. */
 bool wsap_modals_poll_async(wsap_ide *ide);
 
+/* Invalidates the cached File Finder (Cmd+P) file list so the next open
+ * re-walks project roots. Safe to call with NULL. */
+void wsap_modals_invalidate_file_cache(wsap_ide *ide);
+
 #endif /* WSAP_UI_MODALS_H */

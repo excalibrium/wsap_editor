@@ -346,6 +346,320 @@ static void test_pty_env_cwd_and_destroy(void)
     assert(wsap_term_snapshot(NULL) == NULL);
 }
 
+static struct wsap_term *make_offline_term(int cols, int rows, int scrollback)
+{
+    struct wsap_term *t = calloc(1, sizeof(*t));
+    assert(t != NULL);
+    t->pty.master_fd = -1;
+    t->pty.pid = -1;
+    t->cols = cols;
+    t->rows = rows;
+    struct wsap_vtcore_options opt = {0};
+    opt.size.x = cols;
+    opt.size.y = rows;
+    opt.scrollback = scrollback;
+    opt.name = "wsap_editor_test";
+    t->core = wsap_vtcore_new(&opt);
+    assert(t->core != NULL);
+    t->snapshot = wsap_vtcore_snapshot_new();
+    assert(t->snapshot != NULL);
+    assert(wsap_vtcore_snapshot_update(t->snapshot, t->core));
+    return t;
+}
+
+static void feed_str(struct wsap_term *t, const char *s)
+{
+    assert(wsap_vtcore_feed(t->core, s, strlen(s), WSAP_VTCORE_FEED_ONLCR));
+    t->snapshot_dirty = true;
+}
+
+static double now_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void test_search_scrollback_features(void)
+{
+    /* 1. Soft-wrapped multi-row matches, history + live boundary, and scroll offset preservation. */
+    struct wsap_term *t = make_offline_term(10, 5, 10000);
+    /* Feed 6 short lines, then a 25-char line wrapping across 3 rows (row 6,7,8),
+     * then 3 lines so that wrapped line lives in history, plus an open wrapped line
+     * spanning the history->live boundary! */
+    feed_str(t, "alpha0\nalpha1\nalpha2\nalpha3\nalpha4\nalpha5\n");
+    feed_str(t, "0123456789abcdefghijKLMNO\n");
+    /* Push into history with 1 line, then write a 22-char wrapped line straddling
+     * history and live screen (at 5 live rows, writing 4 more lines pushes top row of
+     * the wrapped line into history while its continuation stays on live row 0). */
+    feed_str(t, "01234567BRIDGE_END\n");
+    feed_str(t, "liveA\nliveB\nliveC\nliveD");
+
+    /* Scroll into history and verify search NEVER mutates scroll offset. */
+    wsap_term_scroll_lines(t, 4);
+    int saved_off = wsap_term_scroll_offset(t);
+    assert(saved_off == 4);
+
+    struct wsap_term_match m[64];
+    bool trunc = false;
+    size_t n = wsap_term_search_scrollback(t, "89abc", true, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+    assert(wsap_term_scroll_offset(t) == saved_off);
+    assert(m[0].start_col == 8);
+    assert(m[0].end_col == 3);
+    assert(m[0].end_hist_row == m[0].hist_row - 1);
+
+    /* Match spanning across history -> live screen boundary ("67BRIDGE"). */
+    n = wsap_term_search_scrollback(t, "67BRIDGE", true, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+    assert(wsap_term_scroll_offset(t) == saved_off);
+    /* In 10 cols: "01234567BR" on top row (in history, hist_row == 5),
+     * "IDGE_END" on live row 0 (hist_row == 4). */
+    assert(m[0].hist_row == 5);
+    assert(m[0].start_col == 6);
+    assert(m[0].end_hist_row == 4);
+    assert(m[0].end_col == 4);
+
+    /* Case-sensitive vs case-insensitive. */
+    n = wsap_term_search_scrollback(t, "klmno", true, m, 64, &trunc);
+    assert(n == 0);
+    n = wsap_term_search_scrollback(t, "klmno", false, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 0 && m[0].end_col == 5 &&
+           m[0].hist_row == m[0].end_hist_row);
+
+    /* Live bottom row match (hist_row == 0). */
+    n = wsap_term_search_scrollback(t, "liveD", true, m, 64, &trunc);
+    assert(n == 1 && m[0].hist_row == 0 && m[0].end_hist_row == 0 &&
+           m[0].start_col == 0 && m[0].end_col == 5);
+
+    wsap_term_destroy(t);
+
+    /* 2. UTF-8 & CJK wide chars, including wrap pad at col (cols - 1). */
+    t = make_offline_term(6, 4, 10000);
+    /* Row 0 (6 cols): "a中b" -> a=col 0, 中=cols 1..3, b=col 3 */
+    feed_str(t, "a\xe4\xb8\xad" "b\n");
+    /* Row 1..2 (6 cols): "abcde中f" -> a..e cols 0..5, col 5 = WRAP_PAD,
+     * 中 wraps to next row cols 0..2, f = col 2..3! */
+    feed_str(t, "abcde\xe4\xb8\xad" "f\n");
+    /* Combining accent: "e\xCC\x81x" -> e+acute is 1 cell col 0..1, x is col 1..2. */
+    feed_str(t, "e\xcc\x81" "x\n");
+    /* Push rows above into history so both history and live paths get exercised. */
+    feed_str(t, "pad1\npad2\npad3\npad4\n");
+    /* Also put a wide-wrap line on the live screen. */
+    feed_str(t, "vwxyz\xe6\x97\xa5" "z");
+
+    n = wsap_term_search_scrollback(t, "\xe4\xb8\xad", true, m, 64, &trunc);
+    assert(n == 2 && !trunc);
+    /* First hit: "a中b" -> col 1..3 on one row. */
+    assert(m[0].hist_row == m[0].end_hist_row);
+    assert(m[0].start_col == 1 && m[0].end_col == 3);
+    /* Second hit: "abcde中f" -> 中 wrapped to col 0..2 on its row! */
+    assert(m[1].hist_row == m[1].end_hist_row);
+    assert(m[1].start_col == 0 && m[1].end_col == 2);
+
+    /* Cross-wrap-pad match "e中f": 'e' at col 4 of row, WRAP_PAD skipped,
+     * '中' at col 0..2 of next row, 'f' at col 2..3 of next row. */
+    n = wsap_term_search_scrollback(t, "e\xe4\xb8\xad" "f", true, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+    assert(m[0].start_col == 4);
+    assert(m[0].end_hist_row == m[0].hist_row - 1);
+    assert(m[0].end_col == 3);
+
+    /* Combining mark width: 'x' after "e\xCC\x81" is at col 1..2. */
+    n = wsap_term_search_scrollback(t, "e\xcc\x81" "x", true, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 0 && m[0].end_col == 2);
+
+    /* Live screen wide-wrap match "z日z": 'z' at col 4, '日' at next row 0..2, 'z' at 2..3. */
+    n = wsap_term_search_scrollback(t, "z\xe6\x97\xa5" "z", true, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 4 && m[0].end_hist_row == m[0].hist_row - 1 &&
+           m[0].end_col == 3);
+
+    wsap_term_destroy(t);
+
+    /* 2b. Tabs expand to spaces at 8-column stops in both history and live screen. */
+    t = make_offline_term(40, 4, 100);
+    feed_str(t, "ab\tHIST_TAB\n");
+    feed_str(t, "p1\np2\np3\np4\n");
+    feed_str(t, "x\tLIVE_TAB");
+    n = wsap_term_search_scrollback(t, "HIST_TAB", true, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 8 && m[0].end_col == 16 &&
+           m[0].hist_row == m[0].end_hist_row);
+    n = wsap_term_search_scrollback(t, "LIVE_TAB", true, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 8 && m[0].end_col == 16 &&
+           m[0].hist_row == 0 && m[0].end_hist_row == 0);
+    wsap_term_destroy(t);
+
+    /* 3. Query extension, overlapping prefix ("baaab": "aa" -> "aab"), backspace,
+     *    truncation safety, incremental append, eviction, resize/rewrap, and clear. */
+    t = make_offline_term(40, 6, 50);
+    feed_str(t, "baaab\n");
+    feed_str(t, "hello_world\nhello_there\nHELLO_AGAIN\n");
+    for (int i = 0; i < 20; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "item_%03d_marker\n", i);
+        feed_str(t, buf);
+    }
+
+    /* Overlapping prefix narrowing test: "aa" matches at col 1, extending to "aab"
+     * must still find col 2! */
+    n = wsap_term_search_scrollback(t, "aa", false, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 1 && m[0].end_col == 3);
+    n = wsap_term_search_scrollback(t, "aab", false, m, 64, &trunc);
+    assert(n == 1 && m[0].start_col == 2 && m[0].end_col == 5);
+
+    /* Extension -> 0 hits -> further extension -> backspace back to hits. */
+    n = wsap_term_search_scrollback(t, "hello", false, m, 64, &trunc);
+    assert(n == 3 && !trunc);
+    n = wsap_term_search_scrollback(t, "hello_", false, m, 64, &trunc);
+    assert(n == 3 && !trunc);
+    n = wsap_term_search_scrollback(t, "hello_w", false, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+    n = wsap_term_search_scrollback(t, "hello_wx", false, m, 64, &trunc);
+    assert(n == 0 && !trunc);
+    n = wsap_term_search_scrollback(t, "hello_wxy", false, m, 64, &trunc);
+    assert(n == 0 && !trunc);
+    /* Backspace back to "hello_" restores all 3 hits. */
+    n = wsap_term_search_scrollback(t, "hello_", false, m, 64, &trunc);
+    assert(n == 3 && !trunc);
+    /* Repeat exact query hits exact-repeat fast path. */
+    n = wsap_term_search_scrollback(t, "hello_", false, m, 64, &trunc);
+    assert(n == 3 && !trunc);
+
+    /* Truncated prior query MUST NOT cause missed matches on extension. */
+    struct wsap_term_match small[2];
+    n = wsap_term_search_scrollback(t, "item_", false, small, 2, &trunc);
+    assert(n == 2 && trunc);
+    n = wsap_term_search_scrollback(t, "item_019", false, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+
+    /* Incremental append without eviction. */
+    feed_str(t, "item_099_new\n");
+    n = wsap_term_search_scrollback(t, "item_099_new", false, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+
+    /* Eviction: scrollback limit is 50; feed 80 more lines so "baaab" and "hello_*" evict. */
+    for (int i = 0; i < 80; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "evict_row_%03d\n", i);
+        feed_str(t, buf);
+    }
+    n = wsap_term_search_scrollback(t, "hello_world", false, m, 64, &trunc);
+    assert(n == 0);
+    n = wsap_term_search_scrollback(t, "evict_row_079", false, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+
+    /* Resize / rewrap changes cols and invalidates/rebuilds cleanly. */
+    assert(wsap_term_resize(t, 10, 6, 8, 16));
+    n = wsap_term_search_scrollback(t, "evict_row_079", true, m, 64, &trunc);
+    assert(n == 1 && !trunc);
+    assert(m[0].start_col == 0 && m[0].end_col == 3 &&
+           m[0].end_hist_row == m[0].hist_row - 1);
+
+    /* Alternate screen switch hides scrollback, leaving alternate screen restores it. */
+    feed_str(t, "\033[?1049hALT_ONLY_LINE");
+    n = wsap_term_search_scrollback(t, "evict_row_079", true, m, 64, &trunc);
+    assert(n == 0);
+    n = wsap_term_search_scrollback(t, "ALT_ONLY_LINE", true, m, 64, &trunc);
+    assert(n == 1);
+    feed_str(t, "\033[?1049l");
+    n = wsap_term_search_scrollback(t, "evict_row_079", true, m, 64, &trunc);
+    assert(n == 1);
+
+    /* Clear resets everything. */
+    wsap_term_clear(t);
+    n = wsap_term_search_scrollback(t, "evict_row_079", true, m, 64, &trunc);
+    assert(n == 0);
+
+    wsap_term_destroy(t);
+}
+
+static void test_search_scrollback_10k_and_benchmark(void)
+{
+    /* 12,000 lines with scrollback cap 15,000 tests 10,000-row search cap + truncation. */
+    struct wsap_term *t = make_offline_term(100, 24, 15000);
+    char chunk[16384];
+    size_t used = 0;
+    for (int i = 0; i < 12000; i++) {
+        int n;
+        if (i % 200 == 42) {
+            n = snprintf(chunk + used, sizeof(chunk) - used,
+                         "[2026-12-28 09:00:%02d] ERROR_TOKEN_42 line=%05d payload=some_diagnostic_data\n",
+                         i % 60, i);
+        } else {
+            n = snprintf(chunk + used, sizeof(chunk) - used,
+                         "[2026-12-28 09:00:%02d] INFO  worker=%d line=%05d status=ok processing_request\n",
+                         i % 60, i % 16, i);
+        }
+        assert(n > 0);
+        used += (size_t)n;
+        if (used + 160 >= sizeof(chunk)) {
+            assert(wsap_vtcore_feed(t->core, chunk, used, WSAP_VTCORE_FEED_ONLCR));
+            used = 0;
+        }
+    }
+    if (used > 0)
+        assert(wsap_vtcore_feed(t->core, chunk, used, WSAP_VTCORE_FEED_ONLCR));
+    t->snapshot_dirty = true;
+
+    /* Scroll halfway up and verify search preserves scroll_offset exactly. */
+    wsap_term_scroll_lines(t, 500);
+    int orig_off = wsap_term_scroll_offset(t);
+    assert(orig_off == 500);
+
+    struct wsap_term_match *matches = malloc(4096 * sizeof(*matches));
+    assert(matches != NULL);
+    bool truncated = false;
+
+    double t0 = now_sec();
+    size_t c_cold = wsap_term_search_scrollback(t, "err", false, matches, 4096, &truncated);
+    double cold_ms = (now_sec() - t0) * 1000.0;
+    assert(wsap_term_scroll_offset(t) == orig_off);
+    assert(truncated); /* > 10,000 history rows triggers row truncation flag */
+    assert(c_cold > 0);
+    /* Verify descending hist_row ordering and cap <= 10000 + 24 - 1. */
+    for (size_t i = 0; i < c_cold; i++) {
+        assert(matches[i].hist_row <= 10000 + 24 - 1);
+        assert(matches[i].end_hist_row <= matches[i].hist_row);
+        if (i > 0)
+            assert(matches[i].hist_row <= matches[i - 1].hist_row);
+    }
+
+    /* Warm full scan (new unrelated query on cached 10k lines, zero vtcore calls). */
+    double t1 = now_sec();
+    size_t c_warm = wsap_term_search_scrollback(t, "diagnostic", false, matches, 4096, &truncated);
+    double warm_ms = (now_sec() - t1) * 1000.0;
+    assert(c_warm == c_cold);
+
+    /* Incremental keystroke narrowing: "err" -> "erro" -> "error" -> "error_token_42". */
+    (void)wsap_term_search_scrollback(t, "err", false, matches, 4096, &truncated);
+    const char *steps[] = { "erro", "error", "error_", "error_token", "error_token_42" };
+    double t2 = now_sec();
+    size_t last_c = 0;
+    for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+        last_c = wsap_term_search_scrollback(t, steps[s], false, matches, 4096, &truncated);
+    }
+    double narrow_ms = (now_sec() - t2) * 1000.0;
+    assert(last_c == c_cold);
+    assert(wsap_term_scroll_offset(t) == orig_off);
+
+    /* Incremental append of 10 new lines + search. */
+    for (int i = 0; i < 10; i++)
+        feed_str(t, "NEW_INCREMENTAL_MATCH_ROW\n");
+    int off_after_append = wsap_term_scroll_offset(t);
+    double t3 = now_sec();
+    size_t c_inc = wsap_term_search_scrollback(t, "NEW_INCREMENTAL_MATCH_ROW", true,
+                                               matches, 4096, &truncated);
+    double inc_ms = (now_sec() - t3) * 1000.0;
+    assert(c_inc == 10);
+    assert(wsap_term_scroll_offset(t) == off_after_append);
+
+    printf("scrollback_search_10k bench: cold=%.3f ms, warm=%.3f ms, 5x_narrow=%.3f ms (%.3f ms/key), inc_10_lines=%.3f ms (matches=%zu)\n",
+           cold_ms, warm_ms, narrow_ms, narrow_ms / 5.0, inc_ms, c_cold);
+
+    free(matches);
+    wsap_term_destroy(t);
+}
+
 int main(void)
 {
     test_spawn_and_capture();
@@ -353,6 +667,8 @@ int main(void)
     test_send_keystroke_and_key();
     test_scroll_clear_resize_vi_theme();
     test_pty_env_cwd_and_destroy();
+    test_search_scrollback_features();
+    test_search_scrollback_10k_and_benchmark();
     puts("terminal_test: PASS");
     return 0;
 }

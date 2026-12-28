@@ -3,11 +3,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 
 #include "ui/terminal_view.h"
+
+static double now_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static void capture_reply(void *ud, const char *bytes, size_t len)
 {
@@ -89,6 +97,362 @@ static void check_scale(wsap_terminal_view *view, wui_tk_surface *surface,
     wsap_term_clear_selection(view->term);
 }
 
+static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
+{
+    struct wsap_vtcore_options opt = {
+        .size = { 80, 20 },
+        .scrollback = 5000,
+    };
+    struct wsap_term *term = calloc(1, sizeof(*term));
+    assert(term != NULL);
+    term->core = wsap_vtcore_new(&opt);
+    term->snapshot = wsap_vtcore_snapshot_new();
+    term->pty.master_fd = -1;
+    term->pty.pid = -1;
+    term->cols = 80;
+    term->rows = 20;
+    assert(term->core && term->snapshot);
+
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+
+    wsap_terminal_view view;
+    wsap_terminal_view_init(&view, term, NULL, fonts, 14);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(900, 420));
+    wui_tk_surface_prepare(&surface);
+
+    /* Ensure grid dimensions match layout. */
+    int cols = term->cols;
+    int rows = term->rows;
+    assert(cols >= 80 && rows >= 10);
+
+    /* 1. Merged background spans: an 80-col solid-bg run must emit 1 bg rect, not 80! */
+    const char clear_seq[] = "\033[2J\033[3J\033[H\033[6 q"; /* steady bar cursor */
+    assert(wsap_vtcore_feed(term->core, clear_seq, sizeof(clear_seq) - 1, WSAP_VTCORE_FEED_ONLCR));
+    char solid_line[512];
+    int pos = snprintf(solid_line, sizeof(solid_line), "\033[2;1H\033[48;2;12;34;56m");
+    for (int i = 0; i < 80; i++)
+        solid_line[pos++] = (char)('a' + (i % 26));
+    pos += snprintf(solid_line + pos, sizeof(solid_line) - (size_t)pos, "\033[0m");
+    /* Row 3: two distinct 40-col bg runs -> must emit 2 bg rects. */
+    pos += snprintf(solid_line + pos, sizeof(solid_line) - (size_t)pos, "\033[3;1H\033[48;2;77;88;99m");
+    for (int i = 0; i < 40; i++)
+        solid_line[pos++] = 'X';
+    pos += snprintf(solid_line + pos, sizeof(solid_line) - (size_t)pos, "\033[48;2;99;88;77m");
+    for (int i = 0; i < 40; i++)
+        solid_line[pos++] = 'Y';
+    pos += snprintf(solid_line + pos, sizeof(solid_line) - (size_t)pos, "\033[0m");
+    /* Row 4: wide CJK chars with solid bg + single/double/curly underline + strike -> 1 merged bg rect! */
+    pos += snprintf(solid_line + pos, sizeof(solid_line) - (size_t)pos,
+                    "\033[4;1H\033[48;2;22;44;66m\033[4;9m\xe4\xb8\xad\xe6\x96\x87\xe6\x97\xa5\xe6\x9c\xac\033[4:3mAB\033[4:2mCD\033[0m");
+    assert(wsap_vtcore_feed(term->core, solid_line, (size_t)pos, WSAP_VTCORE_FEED_ONLCR));
+    term->snapshot_dirty = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_color bg_solid = wui_tk_rgb(12, 34, 56);
+    wui_tk_color bg_left = wui_tk_rgb(77, 88, 99);
+    wui_tk_color bg_right = wui_tk_rgb(99, 88, 77);
+    wui_tk_color bg_cjk = wui_tk_rgb(22, 44, 66);
+    int solid_rects = 0, left_rects = 0, right_rects = 0, cjk_rects = 0;
+    int expected_row1_y = view.pad_y + 1 * view.cell_h;
+    int expected_row2_y = view.pad_y + 2 * view.cell_h;
+    int expected_row3_y = view.pad_y + 3 * view.cell_h;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_RECT)
+            continue;
+        if (op->bounds_px.y == expected_row1_y && wui_tk_color_eq(op->color0, bg_solid)) {
+            solid_rects++;
+            assert(op->bounds_px.height == view.cell_h);
+            assert(op->bounds_px.width >= 79 * view.cell_w);
+        }
+        if (op->bounds_px.y == expected_row2_y && wui_tk_color_eq(op->color0, bg_left))
+            left_rects++;
+        if (op->bounds_px.y == expected_row2_y && wui_tk_color_eq(op->color0, bg_right))
+            right_rects++;
+        if (op->bounds_px.y == expected_row3_y && wui_tk_color_eq(op->color0, bg_cjk))
+            cjk_rects++;
+    }
+    assert(solid_rects == 1);
+    assert(left_rects == 1);
+    assert(right_rects == 1);
+    assert(cjk_rects == 1);
+    wui_tk_scene_destroy(&scene);
+
+    /* 2. Per-row cache hits on identical repaint, and single-row miss on 1-row edit. */
+    uint64_t hits_before = view.render_cache_hits;
+    uint64_t misses_before = view.render_cache_misses;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)rows);
+    wui_tk_scene_destroy(&scene);
+
+    /* Move cursor from row 2 to row 4 (1-based row 5) and write -> vtcore bumps old & new
+     * cursor row versions (2 misses), all other rows hit cache. */
+    const char edit_row[] = "\033[5;1HSINGLE_ROW_UPDATE";
+    assert(wsap_vtcore_feed(term->core, edit_row, sizeof(edit_row) - 1, 0));
+    term->snapshot_dirty = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    hits_before = view.render_cache_hits;
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before + 2u);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)(rows - 2));
+    wui_tk_scene_destroy(&scene);
+
+    /* Append on the SAME cursor row -> strictly 1 miss and (rows - 1) cache hits! */
+    const char same_row[] = "_MORE";
+    assert(wsap_vtcore_feed(term->core, same_row, sizeof(same_row) - 1, 0));
+    term->snapshot_dirty = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    hits_before = view.render_cache_hits;
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before + 1u);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)(rows - 1));
+    wui_tk_scene_destroy(&scene);
+
+    /* Selecting 1 row invalidates ONLY that row in the cache, and clearing invalidates ONLY that row. */
+    wsap_term_set_selection(term, 2, 1, 10, 1);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    hits_before = view.render_cache_hits;
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before + 1u);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)(rows - 1));
+    wui_tk_scene_destroy(&scene);
+    wsap_term_clear_selection(term);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    hits_before = view.render_cache_hits;
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before + 1u);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)(rows - 1));
+    wui_tk_scene_destroy(&scene);
+
+    /* Palette LUT update: switching theme updates palette_version and re-renders cleanly. */
+    wsap_terminal_view_set_theme(&view, wsap_theme_at(1));
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before + (uint64_t)rows);
+    wui_tk_scene_destroy(&scene);
+    wsap_terminal_view_set_theme(&view, wsap_theme_at(0));
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+
+    /* 3. Scroll rotation: both output scrolling up and viewport scrolling up into history. */
+    char fill_buf[64];
+    for (int i = 0; i < 60; i++) {
+        int n = snprintf(fill_buf, sizeof(fill_buf), "SCROLL_LINE_%03d\n", i);
+        assert(wsap_vtcore_feed(term->core, fill_buf, (size_t)n, WSAP_VTCORE_FEED_ONLCR));
+    }
+    term->snapshot_dirty = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+
+    /* Append 2 new lines (content scrolls UP by 2 rows) -> rotation + mostly cache hits! */
+    const char two_lines[] = "SCROLL_LINE_060\nSCROLL_LINE_061\n";
+    assert(wsap_vtcore_feed(term->core, two_lines, sizeof(two_lines) - 1, WSAP_VTCORE_FEED_ONLCR));
+    term->snapshot_dirty = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    uint64_t rot_before = view.render_cache_rotations;
+    hits_before = view.render_cache_hits;
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_rotations == rot_before + 1u);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)(rows - 3));
+    assert(view.render_cache_misses <= misses_before + 3u);
+    wui_tk_scene_destroy(&scene);
+
+    /* Scroll viewport UP into scrollback by 3 rows -> downward content shift rotation! */
+    wsap_term_scroll_lines(term, 3);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    rot_before = view.render_cache_rotations;
+    hits_before = view.render_cache_hits;
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_rotations == rot_before + 1u);
+    assert(view.render_cache_hits >= hits_before + (uint64_t)(rows - 3));
+    assert(view.render_cache_misses == misses_before + 3u);
+    wui_tk_scene_destroy(&scene);
+
+    /* Return to live bottom. */
+    wsap_term_scroll_to_bottom(term);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+
+    /* 4. term_tick() unnecessary blink invalidation checks. */
+    /* Steady cursor (\033[6 q is active) -> tick returns 0 and does NOT schedule a frame! */
+    view.search_anim_active = false;
+    view.search_open = false;
+    view.search_closing = false;
+    (void)wui_tk_surface_take_frame_request(&surface);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    assert(!wui_tk_surface_tick(&surface, 1000));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    assert(!wui_tk_surface_tick(&surface, 5000));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    /* Switch to blinking cursor (\033[1 q) -> tick returns 530ms deadline and toggles! */
+    const char blink_on[] = "\033[1 q";
+    assert(wsap_vtcore_feed(term->core, blink_on, sizeof(blink_on) - 1, 0));
+    term->snapshot_dirty = true;
+    (void)wsap_term_snapshot(term);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    assert(!wui_tk_surface_tick(&surface, 10000));
+    assert(wui_tk_surface_next_deadline(&surface) == 10530u);
+    assert(view.cursor_blink_on);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    assert(!wui_tk_surface_tick(&surface, 10530));
+    assert(!view.cursor_blink_on);
+    assert(wui_tk_surface_next_deadline(&surface) == 11060u);
+    assert(wui_tk_surface_frame_pending(&surface));
+    /* Clear pending frame. */
+    (void)wui_tk_surface_take_frame_request(&surface);
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    (void)wui_tk_surface_take_frame_request(&surface);
+
+    /* Hidden cursor (\033[?25l) -> tick returns 0 without invalidating. */
+    const char hide_cur[] = "\033[?25l";
+    assert(wsap_vtcore_feed(term->core, hide_cur, sizeof(hide_cur) - 1, 0));
+    term->snapshot_dirty = true;
+    (void)wsap_term_snapshot(term);
+    assert(!wui_tk_surface_tick(&surface, 12000));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    /* Show blinking cursor again, then scroll into history -> tick returns 0! */
+    const char show_cur[] = "\033[?25h";
+    assert(wsap_vtcore_feed(term->core, show_cur, sizeof(show_cur) - 1, 0));
+    wsap_term_scroll_lines(term, 5);
+    (void)wsap_term_snapshot(term);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    assert(!wui_tk_surface_tick(&surface, 13000));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    /* Scroll back to bottom, enter vi mode -> tick returns 0! */
+    wsap_term_scroll_to_bottom(term);
+    wsap_term_toggle_vi_mode(term);
+    (void)wsap_term_snapshot(term);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    assert(!wui_tk_surface_tick(&surface, 14000));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    wsap_term_toggle_vi_mode(term);
+
+    /* Exited terminal -> tick returns 0! */
+    term->exited = true;
+    (void)wui_tk_surface_take_frame_request(&surface);
+    assert(!wui_tk_surface_tick(&surface, 15000));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    term->exited = false;
+
+    /* 5. Binary-searched search match highlights (4,096 matches + multi-row soft-wrap straddling viewport). */
+    wsap_term_scroll_to_bottom(term);
+    view.search_matches = malloc(4096u * sizeof(*view.search_matches));
+    assert(view.search_matches != NULL);
+    view.search_match_cap = 4096u;
+    view.search_match_count = 4096u;
+    /* Populate 4096 matches in descending hist_row order:
+     * indices 0..4093 at hist_rows 4500..407 (offscreen when scroll_offset == 0),
+     * index 4094 is a multi-row soft-wrapped match spanning hist_row = rows + 2 down to rows - 2
+     * (straddling the top of the viewport!),
+     * index 4095 is a single-row match at hist_row = 2 (inside live viewport). */
+    for (size_t i = 0; i < 4094u; i++) {
+        int hr = 4500 - (int)i;
+        view.search_matches[i] = (struct wsap_term_match){
+            .hist_row = hr, .start_col = 2, .end_col = 8, .end_hist_row = hr,
+        };
+    }
+    view.search_matches[4094] = (struct wsap_term_match){
+        .hist_row = rows + 2, .start_col = 5, .end_col = 6, .end_hist_row = rows - 2,
+    };
+    view.search_matches[4095] = (struct wsap_term_match){
+        .hist_row = 2, .start_col = 1, .end_col = 5, .end_hist_row = 2,
+    };
+    view.search_current = 4095u;
+    view.search_open = false;
+
+    const wsap_theme *th = view.theme ? view.theme : wsap_theme_at(0);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    int match_rects = 0;
+    int active_rects = 0;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_RECT)
+            continue;
+        if (wui_tk_color_eq(op->color0, th->find_match))
+            match_rects++;
+        else if (wui_tk_color_eq(op->color0, th->find_active))
+            active_rects++;
+    }
+    /* Match 4094 spans rows+2 down to rows-2 -> only hist_rows (rows-1) and (rows-2) are visible (2 rects!).
+     * Match 4095 at hist_row=2 is active -> 1 active rect! All 4094 older matches skipped! */
+    assert(match_rects == 2);
+    assert(active_rects == 1);
+    wui_tk_scene_destroy(&scene);
+
+    /* 6. Microbenchmark: 100 repaints with cache hit vs 1-line scroll. */
+    double t0 = now_sec();
+    for (int it = 0; it < 100; it++) {
+        wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        memset(&scene, 0, sizeof(scene));
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        wui_tk_scene_destroy(&scene);
+    }
+    double hit_ms = (now_sec() - t0) * 1000.0;
+
+    double t1 = now_sec();
+    for (int it = 0; it < 100; it++) {
+        const char line[] = "BENCH_SCROLL_OUTPUT_LINE_WITH_CONTENT_0123456789\n";
+        assert(wsap_vtcore_feed(term->core, line, sizeof(line) - 1, WSAP_VTCORE_FEED_ONLCR));
+        term->snapshot_dirty = true;
+        wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        memset(&scene, 0, sizeof(scene));
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        wui_tk_scene_destroy(&scene);
+    }
+    double scroll_ms = (now_sec() - t1) * 1000.0;
+    printf("terminal_view bench: 100x_cached_paint=%.3f ms (%.3f ms/frame), 100x_scroll_paint=%.3f ms (%.3f ms/frame), hits=%llu, misses=%llu, rotations=%llu\n",
+           hit_ms, hit_ms / 100.0, scroll_ms, scroll_ms / 100.0,
+           (unsigned long long)view.render_cache_hits,
+           (unsigned long long)view.render_cache_misses,
+           (unsigned long long)view.render_cache_rotations);
+
+    wui_tk_surface_destroy(&surface);
+    wsap_terminal_view_destroy(&view);
+    wsap_term_destroy(term);
+}
+
 int main(void)
 {
     char reply[64];
@@ -115,8 +479,11 @@ int main(void)
     check_scale(&view, &surface, 2.0f, 16, reply);
     wui_tk_surface_destroy(&surface);
     wsap_terminal_view_destroy(&view);
-    wui_tk_font_done_session(fonts);
     wsap_vtcore_snapshot_free(term.snapshot);
     wsap_vtcore_free(term.core);
+
+    test_render_cache_spans_tick_and_search(fonts);
+    wui_tk_font_done_session(fonts);
+    puts("ui_terminal_scale_test: PASS");
     return 0;
 }

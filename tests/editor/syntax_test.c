@@ -35,15 +35,21 @@ static int tok_kind_at(const struct wsap_tok *toks, size_t count,
     return -1;
 }
 
-static bool has_symbol(const struct wsap_symbol *syms, size_t count,
-                       const char *name)
+static const struct wsap_symbol *find_symbol(const struct wsap_symbol *syms,
+                                             size_t count, const char *name)
 {
     for (size_t i = 0; i < count; i++) {
         if (strcmp(syms[i].name, name) == 0) {
-            return true;
+            return &syms[i];
         }
     }
-    return false;
+    return NULL;
+}
+
+static bool has_symbol(const struct wsap_symbol *syms, size_t count,
+                       const char *name)
+{
+    return find_symbol(syms, count, name) != NULL;
 }
 
 static void test_lang_detect_and_meta(void)
@@ -313,11 +319,412 @@ static void test_fallback_languages_and_other_ts(void)
     wsap_syntax_destroy(syn);
 }
 
+static void test_lua_nested_symbols_and_blocks(void)
+{
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_LUA);
+    assert(syn != NULL);
+
+    /* Basic nested functions matching panels_test outline expand/collapse. */
+    const char *basic =
+        "local function outer()\n"
+        "  local function inner()\n"
+        "    return 1\n"
+        "  end\n"
+        "  return inner()\n"
+        "end\n";
+    assert(wsap_syntax_parse(syn, basic, strlen(basic)));
+    struct wsap_symbol syms[32];
+    size_t ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 2);
+    assert(strcmp(syms[0].name, "outer") == 0);
+    assert(syms[0].depth == 0);
+    assert(syms[0].start_line == 0 && syms[0].end_line == 5);
+    assert(strcmp(syms[1].name, "inner") == 0);
+    assert(syms[1].depth == 1);
+    assert(syms[1].start_line == 1 && syms[1].end_line == 3);
+
+    /* Complex Lua blocks: if/elseif/else, for..do, while..do, repeat..until,
+     * standalone do..end, anonymous functions, methods, single-line functions,
+     * and sibling top-level functions returning to depth 0. */
+    const char *complex_lua =
+        "local function outer()\n"
+        "  if cond then\n"
+        "    for i = 1, 10 do\n"
+        "      local function in_loop()\n"
+        "        return i\n"
+        "      end\n"
+        "    end\n"
+        "  elseif other then\n"
+        "    while running do\n"
+        "      repeat\n"
+        "        do\n"
+        "          local f = function(a) return a + 1 end\n"
+        "          local cb = function()\n"
+        "            local function inside_anon()\n"
+        "              return f(1)\n"
+        "            end\n"
+        "            return inside_anon()\n"
+        "          end\n"
+        "        end\n"
+        "      until done\n"
+        "    end\n"
+        "  else\n"
+        "    local function in_else()\n"
+        "      return 2\n"
+        "    end\n"
+        "  end\n"
+        "  local function one_line() return 3 end\n"
+        "  local function deep_parent()\n"
+        "    local function deep_child()\n"
+        "      return 4\n"
+        "    end\n"
+        "    return deep_child()\n"
+        "  end\n"
+        "  return deep_parent()\n"
+        "end\n"
+        "\n"
+        "function M:method_top()\n"
+        "  return 5\n"
+        "end\n"
+        "\n"
+        "local function sibling_top()\n"
+        "  return 6\n"
+        "end\n";
+    assert(wsap_syntax_parse(syn, complex_lua, strlen(complex_lua)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 9);
+    const struct wsap_symbol *s_outer = find_symbol(syms, ns, "outer");
+    const struct wsap_symbol *s_in_loop = find_symbol(syms, ns, "in_loop");
+    const struct wsap_symbol *s_inside_anon = find_symbol(syms, ns, "inside_anon");
+    const struct wsap_symbol *s_in_else = find_symbol(syms, ns, "in_else");
+    const struct wsap_symbol *s_one_line = find_symbol(syms, ns, "one_line");
+    const struct wsap_symbol *s_dp = find_symbol(syms, ns, "deep_parent");
+    const struct wsap_symbol *s_dc = find_symbol(syms, ns, "deep_child");
+    const struct wsap_symbol *s_method = find_symbol(syms, ns, "M:method_top");
+    const struct wsap_symbol *s_sib = find_symbol(syms, ns, "sibling_top");
+    assert(s_outer && s_outer->depth == 0);
+    assert(s_in_loop && s_in_loop->depth == 1);
+    assert(s_inside_anon && s_inside_anon->depth == 1);
+    assert(s_in_else && s_in_else->depth == 1);
+    assert(s_one_line && s_one_line->depth == 1);
+    assert(s_dp && s_dp->depth == 1);
+    assert(s_dc && s_dc->depth == 2);
+    assert(s_method && s_method->depth == 0 &&
+           s_method->kind == WSAP_SYM_METHOD);
+    assert(s_sib && s_sib->depth == 0);
+
+    /* Top-level if block must not attach a following function to an earlier one. */
+    const char *cond_top =
+        "local function first()\n"
+        "  return 1\n"
+        "end\n"
+        "if cond then\n"
+        "  local function second()\n"
+        "    return 2\n"
+        "  end\n"
+        "end\n";
+    assert(wsap_syntax_parse(syn, cond_top, strlen(cond_top)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 2);
+    assert(strcmp(syms[0].name, "first") == 0 && syms[0].depth == 0);
+    assert(strcmp(syms[1].name, "second") == 0 && syms[1].depth == 0);
+
+    wsap_syntax_destroy(syn);
+}
+
+static void test_lua_comments_and_strings_do_not_corrupt_depth(void)
+{
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_LUA);
+    assert(syn != NULL);
+
+    const char *src =
+        "local function real_outer()\n"
+        "  -- local function fake_line_cmt() end end\n"
+        "  local a = \"local function fake_dq() end \\\"end\\\"\"\n"
+        "  local b = 'function fake_sq() end \\'end\\''\n"
+        "  local c = [[ inline end ]] --[[ inline function fake_inline() end ]]\n"
+        "  local d = [[\n"
+        "    local function fake_long_str()\n"
+        "      end\n"
+        "    end\n"
+        "  ]]\n"
+        "  --[[\n"
+        "    local function fake_long_cmt()\n"
+        "      end\n"
+        "    end\n"
+        "  ]]\n"
+        "  local e = [=[\n"
+        "    ]]\n"
+        "    local function fake_eq_str()\n"
+        "      end\n"
+        "    end\n"
+        "  ]=]\n"
+        "  --[=[\n"
+        "    ]]\n"
+        "    function fake_eq_cmt()\n"
+        "    end\n"
+        "  ]=] local function after_long_cmt()\n"
+        "    return a .. b .. c .. d .. e\n"
+        "  end\n"
+        "  return after_long_cmt()\n"
+        "end\n"
+        "local function real_sibling()\n"
+        "  return 0\n"
+        "end\n";
+
+    assert(wsap_syntax_parse(syn, src, strlen(src)));
+    struct wsap_symbol syms[32];
+    size_t ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 3);
+    assert(strcmp(syms[0].name, "real_outer") == 0 && syms[0].depth == 0);
+    assert(strcmp(syms[1].name, "after_long_cmt") == 0 && syms[1].depth == 1);
+    assert(strcmp(syms[2].name, "real_sibling") == 0 && syms[2].depth == 0);
+    assert(!has_symbol(syms, ns, "fake_line_cmt"));
+    assert(!has_symbol(syms, ns, "fake_dq"));
+    assert(!has_symbol(syms, ns, "fake_sq"));
+    assert(!has_symbol(syms, ns, "fake_inline"));
+    assert(!has_symbol(syms, ns, "fake_long_str"));
+    assert(!has_symbol(syms, ns, "fake_long_cmt"));
+    assert(!has_symbol(syms, ns, "fake_eq_str"));
+    assert(!has_symbol(syms, ns, "fake_eq_cmt"));
+
+    struct wsap_syntax_fold folds[32];
+    size_t nf = wsap_syntax_folds(syn, folds, 32);
+    assert(nf >= 2);
+
+    wsap_syntax_destroy(syn);
+}
+
+static void test_nested_symbols_python_and_brace_languages(void)
+{
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_PYTHON);
+    assert(syn != NULL);
+    struct wsap_symbol syms[32];
+    size_t ns = 0;
+
+    /* Python: 2-space indent, nested methods/functions, multi-line header,
+     * if-block not inflating depth, and tab-indented class. */
+    const char *py =
+        "class Outer:\n"
+        "  def method(self):  # trailing comment\n"
+        "    if True:\n"
+        "      def inner():\n"
+        "        return 1\n"
+        "    return inner()\n"
+        "  async def second_method(\n"
+        "    self,\n"
+        "    x: int,\n"
+        "  ):\n"
+        "    def deep():\n"
+        "      return x\n"
+        "    return deep()\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "  def cond_top():\n"
+        "    pass\n"
+        "\n"
+        "class Tabbed:\n"
+        "\tdef tab_method(self):\n"
+        "\t\treturn 0\n";
+    assert(wsap_syntax_parse(syn, py, strlen(py)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 8);
+    assert(strcmp(syms[0].name, "Outer") == 0 && syms[0].depth == 0 &&
+           syms[0].kind == WSAP_SYM_CLASS);
+    assert(strcmp(syms[1].name, "method") == 0 && syms[1].depth == 1 &&
+           syms[1].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[2].name, "inner") == 0 && syms[2].depth == 2 &&
+           syms[2].kind == WSAP_SYM_FUNCTION);
+    assert(strcmp(syms[3].name, "second_method") == 0 && syms[3].depth == 1 &&
+           syms[3].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[4].name, "deep") == 0 && syms[4].depth == 2);
+    assert(strcmp(syms[5].name, "cond_top") == 0 && syms[5].depth == 0);
+    assert(strcmp(syms[6].name, "Tabbed") == 0 && syms[6].depth == 0 &&
+           syms[6].kind == WSAP_SYM_CLASS);
+    assert(strcmp(syms[7].name, "tab_method") == 0 && syms[7].depth == 1 &&
+           syms[7].kind == WSAP_SYM_METHOD);
+
+    /* TypeScript: class methods, nested function inside if, backtick braces. */
+    wsap_syntax_set_lang(syn, WSAP_LANG_TS);
+    const char *ts =
+        "export class Service {\n"
+        "  constructor() {\n"
+        "  }\n"
+        "  async run(x: number): Promise<number> {\n"
+        "    const tpl = `{ fake } /* { */`;\n"
+        "    if (x > 0) {\n"
+        "      function helper() {\n"
+        "        return 1;\n"
+        "      }\n"
+        "      return helper();\n"
+        "    }\n"
+        "    return 0;\n"
+        "  }\n"
+        "}\n"
+        "export function main() {\n"
+        "  return new Service();\n"
+        "}\n";
+    assert(wsap_syntax_parse(syn, ts, strlen(ts)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 5);
+    assert(strcmp(syms[0].name, "Service") == 0 && syms[0].depth == 0 &&
+           syms[0].kind == WSAP_SYM_CLASS);
+    assert(strcmp(syms[1].name, "constructor") == 0 && syms[1].depth == 1 &&
+           syms[1].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[2].name, "run") == 0 && syms[2].depth == 1 &&
+           syms[2].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[3].name, "helper") == 0 && syms[3].depth == 2 &&
+           syms[3].kind == WSAP_SYM_FUNCTION);
+    assert(strcmp(syms[4].name, "main") == 0 && syms[4].depth == 0 &&
+           syms[4].kind == WSAP_SYM_FUNCTION);
+
+    /* Rust: lifetimes, char literals with '{', block comments with '{',
+     * nested mod/struct/trait/fn. */
+    wsap_syntax_set_lang(syn, WSAP_LANG_RUST);
+    const char *rs =
+        "pub mod outer {\n"
+        "    pub struct S {\n"
+        "        x: i32,\n"
+        "    }\n"
+        "    pub trait T {\n"
+        "        fn req(&self);\n"
+        "        fn def(&self) {\n"
+        "        }\n"
+        "    }\n"
+        "    pub fn run<'a>(s: &'a str) {\n"
+        "        /* { */ let c = '{';\n"
+        "        if true {\n"
+        "            fn inner() {\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "pub fn top() {\n"
+        "}\n";
+    assert(wsap_syntax_parse(syn, rs, strlen(rs)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 8);
+    assert(strcmp(syms[0].name, "outer") == 0 && syms[0].depth == 0);
+    assert(strcmp(syms[1].name, "S") == 0 && syms[1].depth == 1);
+    assert(strcmp(syms[2].name, "T") == 0 && syms[2].depth == 1);
+    assert(strcmp(syms[3].name, "req") == 0 && syms[3].depth == 2);
+    assert(strcmp(syms[4].name, "def") == 0 && syms[4].depth == 2);
+    assert(strcmp(syms[5].name, "run") == 0 && syms[5].depth == 1);
+    assert(strcmp(syms[6].name, "inner") == 0 && syms[6].depth == 2);
+    assert(strcmp(syms[7].name, "top") == 0 && syms[7].depth == 0);
+
+    /* C++: namespace -> class -> constructor/method + namespace function. */
+    wsap_syntax_set_lang(syn, WSAP_LANG_CPP);
+    const char *cpp =
+        "namespace app {\n"
+        "class Widget {\n"
+        "public:\n"
+        "    Widget() {\n"
+        "    }\n"
+        "    void draw() const {\n"
+        "        if (true) {\n"
+        "        }\n"
+        "    }\n"
+        "};\n"
+        "void init() {\n"
+        "}\n"
+        "}\n"
+        "int main() {\n"
+        "    return 0;\n"
+        "}\n";
+    assert(wsap_syntax_parse(syn, cpp, strlen(cpp)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 6);
+    assert(strcmp(syms[0].name, "app") == 0 && syms[0].depth == 0);
+    assert(strcmp(syms[1].name, "Widget") == 0 && syms[1].depth == 1);
+    assert(strcmp(syms[2].name, "Widget") == 0 && syms[2].depth == 2 &&
+           syms[2].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[3].name, "draw") == 0 && syms[3].depth == 2 &&
+           syms[3].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[4].name, "init") == 0 && syms[4].depth == 1 &&
+           syms[4].kind == WSAP_SYM_FUNCTION);
+    assert(strcmp(syms[5].name, "main") == 0 && syms[5].depth == 0);
+
+    /* C: struct pointer return type and local struct vars must not emit bogus
+     * struct symbols; nested struct definition inside function gets depth 1. */
+    wsap_syntax_set_lang(syn, WSAP_LANG_C);
+    const char *c_src =
+        "struct Pair {\n"
+        "    int a;\n"
+        "};\n"
+        "struct Pair *make_pair(int x)\n"
+        "{\n"
+        "    struct Local {\n"
+        "        int v;\n"
+        "    };\n"
+        "    struct Pair tmp;\n"
+        "    (void)tmp;\n"
+        "    return 0;\n"
+        "}\n";
+    assert(wsap_syntax_parse(syn, c_src, strlen(c_src)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 3);
+    assert(strcmp(syms[0].name, "Pair") == 0 && syms[0].depth == 0 &&
+           syms[0].kind == WSAP_SYM_STRUCT);
+    assert(strcmp(syms[1].name, "make_pair") == 0 && syms[1].depth == 0 &&
+           syms[1].kind == WSAP_SYM_FUNCTION);
+    assert(strcmp(syms[2].name, "Local") == 0 && syms[2].depth == 1 &&
+           syms[2].kind == WSAP_SYM_STRUCT);
+
+    /* Go: struct type, receiver method, raw backtick brace string, and main. */
+    wsap_syntax_set_lang(syn, WSAP_LANG_GO);
+    const char *go =
+        "type Server struct {\n"
+        "    port int\n"
+        "}\n"
+        "func (s *Server) Start() {\n"
+        "    raw := `{\\`\n"
+        "    _ = raw\n"
+        "}\n"
+        "func main() {\n"
+        "}\n";
+    assert(wsap_syntax_parse(syn, go, strlen(go)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 3);
+    assert(strcmp(syms[0].name, "Server") == 0 && syms[0].depth == 0 &&
+           syms[0].kind == WSAP_SYM_STRUCT);
+    assert(strcmp(syms[1].name, "Start") == 0 && syms[1].depth == 0 &&
+           syms[1].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[2].name, "main") == 0 && syms[2].depth == 0 &&
+           syms[2].kind == WSAP_SYM_FUNCTION);
+
+    /* Zig: struct with nested method and top-level main. */
+    wsap_syntax_set_lang(syn, WSAP_LANG_ZIG);
+    const char *zig =
+        "pub const Point = struct {\n"
+        "    x: i32,\n"
+        "    pub fn init(x: i32) Point {\n"
+        "        return .{ .x = x };\n"
+        "    }\n"
+        "};\n"
+        "pub fn main() void {\n"
+        "}\n";
+    assert(wsap_syntax_parse(syn, zig, strlen(zig)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 3);
+    assert(strcmp(syms[0].name, "Point") == 0 && syms[0].depth == 0 &&
+           syms[0].kind == WSAP_SYM_STRUCT);
+    assert(strcmp(syms[1].name, "init") == 0 && syms[1].depth == 1 &&
+           syms[1].kind == WSAP_SYM_METHOD);
+    assert(strcmp(syms[2].name, "main") == 0 && syms[2].depth == 0 &&
+           syms[2].kind == WSAP_SYM_FUNCTION);
+
+    wsap_syntax_destroy(syn);
+}
+
 int main(void)
 {
     test_lang_detect_and_meta();
     test_c_parse_folds_symbols_and_ast();
     test_fallback_languages_and_other_ts();
+    test_lua_nested_symbols_and_blocks();
+    test_lua_comments_and_strings_do_not_corrupt_depth();
+    test_nested_symbols_python_and_brace_languages();
     printf("editor syntax tests passed\n");
     return 0;
 }

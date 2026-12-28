@@ -582,14 +582,22 @@ static void paint_ghost_card(const wsap_dnd *dnd,
         ? wsap_dnd_target_badge_for(&dnd->payload, &dnd->badge_target)
         : NULL;
 
+    /* Keep text and rasterized icon lookups fixed at the lifted scale (1.04x)
+     * rather than tracking every transient zoom value so pickup/drop/cancel
+     * animations never churn CoreText fonts, glyph atlas pages, or AppKit SVG
+     * rasterizations on every frame. The icon quad scales linearly on the GPU,
+     * and the card frame/padding animate smoothly around crisp text. */
+    const float lifted_zoom = 1.04f;
     wui_tk_font_text_style label_font = wui_tk_widget_text_font(&dnd->overlay, (wui_tk_text_spec){
-        .role = WUI_TK_FONT_REGULAR, .weight = 500u, .size = 12.0f * zoom,
+        .role = WUI_TK_FONT_REGULAR, .weight = 500u, .size = 12.0f * lifted_zoom,
     });
     wui_tk_font_text_style badge_font = wui_tk_widget_text_font(&dnd->overlay, (wui_tk_text_spec){
-        .role = WUI_TK_FONT_BOLD, .weight = 600u, .size = 11.0f * zoom,
+        .role = WUI_TK_FONT_BOLD, .weight = 600u, .size = 11.0f * lifted_zoom,
     });
     int32_t pad_x = wui_tk_snap_px(card_scale, WSAP_DND_CARD_PAD_X_PX);
     int32_t icon_sz = wui_tk_snap_px(card_scale, WSAP_DND_CARD_ICON_PX);
+    uint32_t raster_icon_sz =
+        (uint32_t)wui_tk_max_i32(1, wui_tk_snap_px(dpr * lifted_zoom, WSAP_DND_CARD_ICON_PX));
     int32_t icon_gap = wui_tk_snap_px(card_scale, WSAP_DND_CARD_ICON_GAP_PX);
     int32_t fixed_w = pad_x * 2 + icon_sz + icon_gap;
     int32_t badge_pad = wui_tk_snap_px(card_scale, 7);
@@ -649,7 +657,7 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     resolve_payload_icon(dnd, fg_muted, accent, &icon_id, &icon_tint);
     wui_tk_image_ref ref = {0};
     if (dnd->icon_cache &&
-        wsap_icon_cache_get(dnd->icon_cache, icon_id, icon_tint, (uint32_t)icon_sz, &ref)) {
+        wsap_icon_cache_get(dnd->icon_cache, icon_id, icon_tint, raster_icon_sz, &ref)) {
         wui_tk_cpu_image_options opt = {
             .opacity = scale_alpha(255u, opacity),
             .flags = WUI_TK_OP_FLAG_IMAGE_LINEAR,
@@ -1034,6 +1042,8 @@ uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms)
         .zeta = WSAP_DND_SPRING_ZETA,
         .settle_epsilon = WSAP_DND_SPRING_EPSILON * wui_tk_widget_scale(&dnd->overlay),
     };
+    float prev_gx = dnd->ghost_x.position;
+    float prev_gy = dnd->ghost_y.position;
     bool spring_active = false;
     if (dt > 0.0f) {
         bool sx = wui_tk_spring_step(&dnd->ghost_x, &spring, dt);
@@ -1054,8 +1064,10 @@ uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms)
                        rect_anim_active(&dnd->tree_row, t);
 
     if (dnd->phase == WSAP_DND_PHASE_ACTIVE) {
-        invalidate_overlay(dnd);
-        return anim_active ? (now_ms + 16u) : 0u;
+        if (anim_active || prev_gx != dnd->ghost_x.position || prev_gy != dnd->ghost_y.position) {
+            invalidate_overlay(dnd);
+        }
+        return anim_active ? now_ms : 0u;
     }
 
     if (!anim_active) {
@@ -1064,7 +1076,7 @@ uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms)
     }
 
     invalidate_overlay(dnd);
-    return now_ms + 16u;
+    return now_ms;
 }
 
 wsap_dnd_target_kind wsap_dnd_compute_pane_zone(wui_tk_rect2i pane_rect,

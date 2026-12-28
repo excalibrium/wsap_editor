@@ -5,11 +5,13 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <yyjson.h>
 
 #include <wui_tk/color.h>
@@ -36,12 +38,39 @@
 #include "ui/panels.h"
 #include "ui/theme.h"
 
-#define WSAP_MODAL_MAX_VISIBLE_ROWS 100u
 #define WSAP_MODAL_MAX_FILES 16384u
 #define WSAP_MODAL_MAX_OUTLINE_SYMBOLS 32768u
+#define WSAP_FILE_CACHE_TTL_MS 5000u
+#define WSAP_PICKER_HL_CACHE_SIZE 64u
 
 static void picker_clear(wsap_ide *ide);
+static void picker_mark_items_changed(wsap_ide *ide);
 static void cancel_symbol_scan_if_active(wsap_ide *ide);
+static void file_cache_invalidate(wsap_ide *ide);
+
+typedef struct wsap_picker_mask {
+    uint64_t label;
+    uint64_t detail;
+} wsap_picker_mask;
+
+typedef struct wsap_picker_hl_slot {
+    const char *label_ptr;
+    uint64_t query_gen;
+    uint32_t match_pos[64];
+    uint8_t match_count;
+    bool valid;
+} wsap_picker_hl_slot;
+
+typedef struct wsap_picker_list {
+    wui_tk_widget widget;
+    wsap_ide *ide;
+    float scroll_y;
+    float last_measured_h;
+    ptrdiff_t hovered;
+    bool ensure_selected_visible;
+    uint32_t hl_replace_toggle;
+    wsap_picker_hl_slot hl_cache[WSAP_PICKER_HL_CACHE_SIZE];
+} wsap_picker_list;
 
 typedef enum wsap_km_form_mode {
     WSAP_KM_MODE_NONE = 0,
@@ -52,6 +81,7 @@ typedef enum wsap_km_form_mode {
 typedef struct wsap_modal_extra {
     wsap_ide *ide;
 
+    /* Per-modal-session mode state (cleared on close/open). */
     bool confirm_active;
     bool confirm_is_dirty;
     char confirm_title[128];
@@ -61,21 +91,12 @@ typedef struct wsap_modal_extra {
     void *dirty_ud;
     void (*action_cb)(void *ud);
     void *action_ud;
-    wui_tk_widget *confirm_primary_btn;
-    wui_tk_widget *confirm_discard_btn;
-    wui_tk_widget *confirm_cancel_btn;
 
     wsap_km_form_mode km_mode;
     size_t km_edit_index;
     char km_keys_draft[128];
     char km_action_draft[128];
     char km_context_draft[256];
-    wui_tk_input *km_keys_in;
-    wui_tk_input *km_action_in;
-    wui_tk_input *km_context_in;
-    wui_tk_label *km_conflict_lbl;
-    wui_tk_widget *km_cancel_btn;
-    wui_tk_widget *km_save_btn;
 
     bool text_prompt_active;
     char text_prompt_placeholder[128];
@@ -93,14 +114,54 @@ typedef struct wsap_modal_extra {
     wsap_snippet_list snippet_items;
 
     bool extensions_active;
+
+    char lsp_args_payload[64];
+
+    /* Retained widget handles inside ide->modal_list (cleared only when modal_list is cleared). */
+    wui_tk_widget *confirm_primary_btn;
+    wui_tk_widget *confirm_discard_btn;
+    wui_tk_widget *confirm_cancel_btn;
+    wui_tk_input *km_keys_in;
+    wui_tk_input *km_action_in;
+    wui_tk_input *km_context_in;
+    wui_tk_label *km_conflict_lbl;
+    wui_tk_widget *km_cancel_btn;
+    wui_tk_widget *km_save_btn;
     wui_tk_widget *ext_switch_btn;
     wui_tk_widget *ext_snippets_btn;
     wui_tk_widget *ext_install_vsix_btn;
     wui_tk_widget *ext_close_btn;
 
-    char lsp_args_payload[64];
-    wui_tk_input *lsp_args_input;
+    bool picker_ui_mounted;
+    wsap_modal_kind picker_ui_kind;
+    wui_tk_label *picker_title_lbl;
     wui_tk_label *lsp_focus_hint;
+    wui_tk_widget *lsp_args_row;
+    wui_tk_input *lsp_args_input;
+    wui_tk_widget *np_tabs_row;
+    wui_tk_button *np_tab_btns[4];
+    wsap_picker_list *picker_list;
+
+    /* Persistent incremental scoring & bitmask state (survives across refreshes). */
+    uint64_t items_gen;
+    uint64_t scored_items_gen;
+    uint64_t query_gen;
+    char scored_query[256];
+    size_t matched_count;
+    bool items_order_dirty;
+    wsap_picker_mask *item_masks;
+    size_t item_masks_count;
+    size_t item_masks_cap;
+    wsap_picker_entry *tracked_items_ptr;
+    size_t tracked_items_count;
+
+    /* Persistent File Finder (Cmd+P) walked file list cache. */
+    char **cached_files;
+    size_t cached_file_count;
+    uint64_t cached_root_sig;
+    bool cached_include_ignored;
+    uint64_t cached_time_ms;
+    bool cached_files_valid;
 } wsap_modal_extra;
 
 static wsap_modal_extra *modal_extra_get(const wsap_ide *ide)
@@ -134,8 +195,15 @@ static void modal_extra_clear_widgets(wsap_modal_extra *ex)
     ex->ext_snippets_btn = NULL;
     ex->ext_install_vsix_btn = NULL;
     ex->ext_close_btn = NULL;
-    ex->lsp_args_input = NULL;
+    ex->picker_ui_mounted = false;
+    ex->picker_ui_kind = WSAP_MODAL_NONE;
+    ex->picker_title_lbl = NULL;
     ex->lsp_focus_hint = NULL;
+    ex->lsp_args_row = NULL;
+    ex->lsp_args_input = NULL;
+    ex->np_tabs_row = NULL;
+    for (size_t i = 0u; i < 4u; i++) ex->np_tab_btns[i] = NULL;
+    ex->picker_list = NULL;
 }
 
 static void modal_extra_reset_state(wsap_modal_extra *ex)
@@ -143,9 +211,55 @@ static void modal_extra_reset_state(wsap_modal_extra *ex)
     if (!ex) return;
     wsap_ide *ide = ex->ide;
     wsap_snippet_list_free(&ex->snippet_items);
-    *ex = (wsap_modal_extra){ .ide = ide };
-    ide->lsp_args_focused = false;
-    ide->lsp_args_query[0] = '\0';
+    ex->confirm_active = false;
+    ex->confirm_is_dirty = false;
+    ex->confirm_title[0] = '\0';
+    ex->confirm_msg[0] = '\0';
+    ex->confirm_label[0] = '\0';
+    ex->dirty_cb = NULL;
+    ex->dirty_ud = NULL;
+    ex->action_cb = NULL;
+    ex->action_ud = NULL;
+    ex->km_mode = WSAP_KM_MODE_NONE;
+    ex->km_edit_index = 0u;
+    ex->km_keys_draft[0] = '\0';
+    ex->km_action_draft[0] = '\0';
+    ex->km_context_draft[0] = '\0';
+    ex->text_prompt_active = false;
+    ex->text_prompt_placeholder[0] = '\0';
+    ex->text_prompt_cb = NULL;
+    ex->text_prompt_ud = NULL;
+    ex->char_palette_active = false;
+    ex->force_char_target_term = false;
+    ex->char_target_focus = WSAP_FOCUS_EDITOR;
+    ex->char_target_ev = NULL;
+    ex->char_target_tv = NULL;
+    ex->snippet_picker_active = false;
+    ex->snippet_target_ev = NULL;
+    ex->extensions_active = false;
+    ex->lsp_args_payload[0] = '\0';
+    if (ide) {
+        ide->lsp_args_focused = false;
+        ide->lsp_args_query[0] = '\0';
+    }
+}
+
+static void modal_extra_destroy(wsap_modal_extra *ex)
+{
+    if (!ex) return;
+    modal_extra_reset_state(ex);
+    modal_extra_clear_widgets(ex);
+    free(ex->item_masks);
+    ex->item_masks = NULL;
+    ex->item_masks_count = 0u;
+    ex->item_masks_cap = 0u;
+    if (ex->cached_files) {
+        wsap_project_free_file_list(ex->cached_files, ex->cached_file_count);
+        ex->cached_files = NULL;
+        ex->cached_file_count = 0u;
+    }
+    ex->cached_files_valid = false;
+    free(ex);
 }
 
 static void set_modal_input_hidden(wsap_ide *ide, bool hidden)
@@ -1024,6 +1138,225 @@ static bool modal_uses_fuzzy_filter(const wsap_ide *ide)
     return modal_is_picker(ide->modal_kind);
 }
 
+static bool modal_uses_picker_view(const wsap_ide *ide)
+{
+    if (!ide || ide->modal_kind == WSAP_MODAL_NONE) return false;
+    const wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex && (ex->confirm_active || ex->km_mode != WSAP_KM_MODE_NONE ||
+               ex->extensions_active || ex->text_prompt_active)) {
+        return false;
+    }
+    if (ex && (ex->char_palette_active || ex->snippet_picker_active)) {
+        return true;
+    }
+    return modal_is_picker(ide->modal_kind);
+}
+
+static uint64_t ascii_mask_for_str(const char *s)
+{
+    if (!s) return 0u;
+    static uint64_t lut[256];
+    static bool lut_inited = false;
+    if (!lut_inited) {
+        for (unsigned c = 0u; c < 256u; c++) {
+            unsigned lc = (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+            if (lc >= 'a' && lc <= 'z') {
+                lut[c] = 1ULL << (lc - 'a');
+            } else if (lc >= '0' && lc <= '9') {
+                lut[c] = 1ULL << (26u + (lc - '0'));
+            } else if (lc == '/') {
+                lut[c] = 1ULL << 36u;
+            } else if (lc == '.') {
+                lut[c] = 1ULL << 37u;
+            } else if (lc == '_') {
+                lut[c] = 1ULL << 38u;
+            } else if (lc == '-') {
+                lut[c] = 1ULL << 39u;
+            } else if (lc == ':') {
+                lut[c] = 1ULL << 40u;
+            } else if (lc == ' ') {
+                lut[c] = 1ULL << 41u;
+            } else if (lc < 0x80u) {
+                lut[c] = 1ULL << (42u + (lc % 21u));
+            } else {
+                lut[c] = 1ULL << 63u;
+            }
+        }
+        lut_inited = true;
+    }
+    uint64_t m = 0u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        m |= lut[*p];
+    }
+    return m;
+}
+
+static inline bool is_subseq_ci(const char *query, const char *cand)
+{
+    if (!query || !cand) return false;
+    const unsigned char *q = (const unsigned char *)query;
+    const unsigned char *c = (const unsigned char *)cand;
+    while (*q) {
+        unsigned char qc = *q;
+        if (qc >= 'A' && qc <= 'Z') qc = (unsigned char)(qc + ('a' - 'A'));
+        while (*c) {
+            unsigned char cc = *c++;
+            if (cc >= 'A' && cc <= 'Z') cc = (unsigned char)(cc + ('a' - 'A'));
+            if (cc == qc) goto matched_char;
+        }
+        return false;
+    matched_char:
+        q++;
+    }
+    return true;
+}
+
+static void picker_mark_items_changed(wsap_ide *ide)
+{
+    if (!ide) return;
+    wsap_modal_extra *ex = modal_extra_ensure(ide);
+    if (!ex) return;
+    ex->items_gen++;
+    if (ex->items_gen == 0u) ex->items_gen = 1u;
+    ex->query_gen++;
+    if (ex->query_gen == 0u) ex->query_gen = 1u;
+    ex->scored_items_gen = 0u;
+    ex->scored_query[0] = '\0';
+    ex->items_order_dirty = false;
+    ex->tracked_items_ptr = ide->picker_items;
+    ex->tracked_items_count = ide->picker_count;
+    ex->matched_count = ide->picker_count;
+
+    size_t n = ide->picker_count;
+    if (n == 0u) {
+        ex->item_masks_count = 0u;
+        return;
+    }
+    if (n > ex->item_masks_cap) {
+        size_t ncap = ex->item_masks_cap ? ex->item_masks_cap : 64u;
+        while (ncap < n) {
+            if (ncap > SIZE_MAX / 2u) {
+                ncap = n;
+                break;
+            }
+            ncap *= 2u;
+        }
+        wsap_picker_mask *grown = realloc(ex->item_masks, ncap * sizeof(*grown));
+        if (!grown) {
+            ex->item_masks_count = 0u;
+            return;
+        }
+        ex->item_masks = grown;
+        ex->item_masks_cap = ncap;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        const wsap_picker_entry *e = &ide->picker_items[i];
+        ex->item_masks[i].label = ascii_mask_for_str(e->label);
+        ex->item_masks[i].detail = ascii_mask_for_str(e->detail);
+    }
+    ex->item_masks_count = n;
+}
+
+static uint64_t modal_monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint64_t fnv1a_u64(uint64_t h, uint64_t v)
+{
+    for (int i = 0; i < 8; i++) {
+        h ^= (v >> (i * 8)) & 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_str(uint64_t h, const char *s)
+{
+    if (!s) return fnv1a_u64(h, 0u);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xFFu;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static uint64_t fnv1a_stat_dir(uint64_t h, const char *path)
+{
+    struct stat st;
+    if (!path || stat(path, &st) != 0) {
+        return fnv1a_u64(h, 0xBAD0ULL);
+    }
+#if defined(__APPLE__)
+#  if !defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE)
+    uint64_t mtime_ns = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL +
+                        (uint64_t)st.st_mtimespec.tv_nsec;
+    uint64_t ctime_ns = (uint64_t)st.st_ctimespec.tv_sec * 1000000000ULL +
+                        (uint64_t)st.st_ctimespec.tv_nsec;
+#  else
+    uint64_t mtime_ns = (uint64_t)st.st_mtime * 1000000000ULL +
+                        (uint64_t)st.st_mtimensec;
+    uint64_t ctime_ns = (uint64_t)st.st_ctime * 1000000000ULL +
+                        (uint64_t)st.st_ctimensec;
+#  endif
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+    uint64_t mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL +
+                        (uint64_t)st.st_mtim.tv_nsec;
+    uint64_t ctime_ns = (uint64_t)st.st_ctim.tv_sec * 1000000000ULL +
+                        (uint64_t)st.st_ctim.tv_nsec;
+#else
+    uint64_t mtime_ns = (uint64_t)st.st_mtime * 1000000000ULL;
+    uint64_t ctime_ns = (uint64_t)st.st_ctime * 1000000000ULL;
+#endif
+    h = fnv1a_u64(h, (uint64_t)st.st_ino);
+    h = fnv1a_u64(h, (uint64_t)st.st_nlink);
+    h = fnv1a_u64(h, (uint64_t)st.st_size);
+    h = fnv1a_u64(h, mtime_ns);
+    h = fnv1a_u64(h, ctime_ns);
+    return h;
+}
+
+static uint64_t file_cache_compute_sig(const wsap_project *proj)
+{
+    uint64_t h = 14695981039346656037ULL;
+    if (!proj) return h;
+    size_t rc = wsap_project_root_count(proj);
+    size_t ec = wsap_project_entry_count(proj);
+    h = fnv1a_u64(h, (uint64_t)rc);
+    h = fnv1a_u64(h, (uint64_t)ec);
+    for (size_t i = 0u; i < rc; i++) {
+        const char *rp = wsap_project_root_path(proj, i);
+        h = fnv1a_str(h, rp);
+        h = fnv1a_stat_dir(h, rp);
+    }
+    /* Also stat expanded project subdirectories (capped) to catch changes immediately. */
+    size_t stat_dirs = 0u;
+    for (size_t i = 0u; i < ec && stat_dirs < 64u; i++) {
+        const wsap_project_entry *ent = wsap_project_entry_get(proj, i);
+        if (ent && ent->is_dir && ent->is_expanded && ent->depth > 0u && ent->path) {
+            h = fnv1a_stat_dir(h, ent->path);
+            stat_dirs++;
+        }
+    }
+    return h;
+}
+
+static void file_cache_invalidate(wsap_ide *ide)
+{
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (!ex) return;
+    ex->cached_files_valid = false;
+}
+
+void wsap_modals_invalidate_file_cache(wsap_ide *ide)
+{
+    file_cache_invalidate(ide);
+}
+
 static void picker_clear(wsap_ide *ide)
 {
     if (!ide) return;
@@ -1036,6 +1369,20 @@ static void picker_clear(wsap_ide *ide)
     ide->picker_items = NULL;
     ide->picker_count = 0u;
     ide->picker_selected = 0u;
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex) {
+        ex->items_gen++;
+        if (ex->items_gen == 0u) ex->items_gen = 1u;
+        ex->query_gen++;
+        if (ex->query_gen == 0u) ex->query_gen = 1u;
+        ex->scored_items_gen = 0u;
+        ex->scored_query[0] = '\0';
+        ex->items_order_dirty = false;
+        ex->item_masks_count = 0u;
+        ex->tracked_items_ptr = NULL;
+        ex->tracked_items_count = 0u;
+        ex->matched_count = 0u;
+    }
 }
 
 static bool picker_push(wsap_picker_entry **items, size_t *count, size_t *cap,
@@ -1239,6 +1586,17 @@ static size_t modal_visible_count(const wsap_ide *ide)
     if (!modal_uses_fuzzy_filter(ide) || !ide->modal_query[0]) {
         return ide->picker_count;
     }
+    if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS) {
+        return ide->picker_count;
+    }
+    const wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex &&
+        ex->tracked_items_ptr == ide->picker_items &&
+        ex->tracked_items_count == ide->picker_count &&
+        ex->scored_items_gen == ex->items_gen &&
+        strcmp(ex->scored_query, ide->modal_query) == 0) {
+        return ex->matched_count;
+    }
     size_t n = 0u;
     for (size_t i = 0u; i < ide->picker_count; i++) {
         if (ide->picker_items[i].score >= 0) n++;
@@ -1259,29 +1617,244 @@ static int picker_entry_cmp(const void *a, const void *b)
     return 0;
 }
 
+static inline bool picker_entry_less(const wsap_picker_entry *a, const wsap_picker_entry *b)
+{
+    if (a->score != b->score) return a->score > b->score;
+    return a->index < b->index;
+}
+
+static inline void picker_swap(wsap_picker_entry *items, wsap_picker_mask *masks,
+                               size_t a, size_t b)
+{
+    if (a == b) return;
+    wsap_picker_entry te = items[a];
+    items[a] = items[b];
+    items[b] = te;
+    if (masks) {
+        wsap_picker_mask tm = masks[a];
+        masks[a] = masks[b];
+        masks[b] = tm;
+    }
+}
+
+static void picker_insertion_sort(wsap_picker_entry *items, wsap_picker_mask *masks,
+                                  size_t lo, size_t hi)
+{
+    for (size_t i = lo + 1u; i < hi; i++) {
+        wsap_picker_entry key = items[i];
+        wsap_picker_mask km = masks ? masks[i] : (wsap_picker_mask){ 0u, 0u };
+        size_t j = i;
+        while (j > lo && picker_entry_less(&key, &items[j - 1u])) {
+            items[j] = items[j - 1u];
+            if (masks) masks[j] = masks[j - 1u];
+            j--;
+        }
+        items[j] = key;
+        if (masks) masks[j] = km;
+    }
+}
+
+static void picker_sift_down(wsap_picker_entry *items, wsap_picker_mask *masks,
+                             size_t base, size_t root, size_t len)
+{
+    for (;;) {
+        size_t left = root * 2u + 1u;
+        if (left >= len) break;
+        size_t largest = root;
+        if (picker_entry_less(&items[base + largest], &items[base + left])) {
+            largest = left;
+        }
+        size_t right = left + 1u;
+        if (right < len && picker_entry_less(&items[base + largest], &items[base + right])) {
+            largest = right;
+        }
+        if (largest == root) break;
+        picker_swap(items, masks, base + root, base + largest);
+        root = largest;
+    }
+}
+
+static void picker_heapsort(wsap_picker_entry *items, wsap_picker_mask *masks,
+                            size_t lo, size_t hi)
+{
+    size_t len = hi - lo;
+    if (len < 2u) return;
+    for (size_t i = len / 2u; i > 0u; i--) {
+        picker_sift_down(items, masks, lo, i - 1u, len);
+    }
+    for (size_t end = len - 1u; end > 0u; end--) {
+        picker_swap(items, masks, lo, lo + end);
+        picker_sift_down(items, masks, lo, 0u, end);
+    }
+}
+
+static void picker_introsort_rec(wsap_picker_entry *items, wsap_picker_mask *masks,
+                                 size_t lo, size_t hi, int depth_limit)
+{
+    while (hi - lo > 16u) {
+        if (depth_limit <= 0) {
+            picker_heapsort(items, masks, lo, hi);
+            return;
+        }
+        depth_limit--;
+        size_t mid = lo + (hi - lo) / 2u;
+        size_t last = hi - 1u;
+        if (picker_entry_less(&items[mid], &items[lo])) picker_swap(items, masks, lo, mid);
+        if (picker_entry_less(&items[last], &items[lo])) picker_swap(items, masks, lo, last);
+        if (picker_entry_less(&items[last], &items[mid])) picker_swap(items, masks, mid, last);
+        wsap_picker_entry pivot = items[mid];
+        size_t i = lo;
+        size_t j = last;
+        for (;;) {
+            while (picker_entry_less(&items[i], &pivot)) i++;
+            while (picker_entry_less(&pivot, &items[j])) j--;
+            if (i >= j) break;
+            picker_swap(items, masks, i, j);
+            i++;
+            j--;
+        }
+        size_t split = j + 1u;
+        if (split - lo < hi - split) {
+            picker_introsort_rec(items, masks, lo, split, depth_limit);
+            lo = split;
+        } else {
+            picker_introsort_rec(items, masks, split, hi, depth_limit);
+            hi = split;
+        }
+    }
+    picker_insertion_sort(items, masks, lo, hi);
+}
+
+static void picker_sort_paired(wsap_picker_entry *items, wsap_picker_mask *masks, size_t n)
+{
+    if (!items || n < 2u) return;
+    int depth_limit = 0;
+    for (size_t k = n; k > 1u; k >>= 1u) depth_limit += 2;
+    picker_introsort_rec(items, masks, 0u, n, depth_limit);
+}
+
+static bool query_is_ci_extension(const char *prev, const char *next)
+{
+    if (!prev || !prev[0] || !next) return false;
+    size_t plen = strlen(prev);
+    return strncasecmp(next, prev, plen) == 0;
+}
+
 static void score_and_sort_items(wsap_ide *ide)
 {
-    if (!ide || ide->picker_count == 0u) return;
+    if (!ide) return;
+    wsap_modal_extra *ex = modal_extra_ensure(ide);
+    if (!ex) return;
+
+    if (ide->picker_count == 0u) {
+        ex->matched_count = 0u;
+        ex->scored_items_gen = ex->items_gen;
+        snprintf(ex->scored_query, sizeof(ex->scored_query), "%s", ide->modal_query);
+        return;
+    }
+
+    if (ex->tracked_items_ptr != ide->picker_items ||
+        ex->tracked_items_count != ide->picker_count) {
+        picker_mark_items_changed(ide);
+    }
+
     /* Project Symbols are pre-scored and sorted by the background symbol worker. */
     if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS) {
-        return;
-    }
-    if (!modal_uses_fuzzy_filter(ide) || !ide->modal_query[0]) {
-        for (size_t i = 0u; i < ide->picker_count; i++) {
-            ide->picker_items[i].score = 0;
+        if (ex->scored_items_gen != ex->items_gen ||
+            strcmp(ex->scored_query, ide->modal_query) != 0) {
+            ex->query_gen++;
+            if (ex->query_gen == 0u) ex->query_gen = 1u;
+            ex->scored_items_gen = ex->items_gen;
+            snprintf(ex->scored_query, sizeof(ex->scored_query), "%s", ide->modal_query);
         }
-        qsort(ide->picker_items, ide->picker_count, sizeof(*ide->picker_items), picker_entry_cmp);
+        ex->matched_count = ide->picker_count;
         return;
     }
-    for (size_t i = 0u; i < ide->picker_count; i++) {
-        wsap_picker_entry *e = &ide->picker_items[i];
-        int s1 = wsap_fuzzy_score(ide->modal_query, e->label ? e->label : "", NULL, 0u, NULL);
-        int s2 = (e->detail && e->detail[0])
-            ? wsap_fuzzy_score(ide->modal_query, e->detail, NULL, 0u, NULL)
-            : -1;
-        e->score = (s1 >= s2) ? s1 : s2;
+
+    if (!modal_uses_fuzzy_filter(ide) || !ide->modal_query[0]) {
+        if (ex->scored_items_gen == ex->items_gen &&
+            ex->scored_query[0] == '\0' && !ex->items_order_dirty) {
+            return;
+        }
+        size_t n = ide->picker_count;
+        bool sorted = true;
+        for (size_t i = 0u; i < n; i++) {
+            ide->picker_items[i].score = 0;
+            if (i > 0u && ide->picker_items[i - 1u].index > ide->picker_items[i].index) {
+                sorted = false;
+            }
+        }
+        wsap_picker_mask *masks = (ex->item_masks_count == n) ? ex->item_masks : NULL;
+        if (!sorted) {
+            picker_sort_paired(ide->picker_items, masks, n);
+        }
+        ex->matched_count = n;
+        ex->scored_items_gen = ex->items_gen;
+        ex->scored_query[0] = '\0';
+        ex->items_order_dirty = false;
+        ex->query_gen++;
+        if (ex->query_gen == 0u) ex->query_gen = 1u;
+        return;
     }
-    qsort(ide->picker_items, ide->picker_count, sizeof(*ide->picker_items), picker_entry_cmp);
+
+    if (ex->scored_items_gen == ex->items_gen &&
+        strcmp(ex->scored_query, ide->modal_query) == 0) {
+        return;
+    }
+
+    size_t n = ide->picker_count;
+    size_t scan_n = n;
+    if (ex->scored_items_gen == ex->items_gen &&
+        query_is_ci_extension(ex->scored_query, ide->modal_query) &&
+        ex->matched_count <= n) {
+        scan_n = ex->matched_count;
+    }
+
+    wsap_picker_mask *masks = (ex->item_masks_count == n) ? ex->item_masks : NULL;
+    uint64_t q_mask = ascii_mask_for_str(ide->modal_query);
+    const char *query = ide->modal_query;
+    size_t matched = 0u;
+
+    for (size_t i = 0u; i < scan_n; i++) {
+        wsap_picker_entry *e = &ide->picker_items[i];
+        int best = -1;
+        bool may_match_label = true;
+        bool may_match_detail = (e->detail && e->detail[0]);
+        if (masks) {
+            wsap_picker_mask m = masks[i];
+            if ((q_mask & ~(m.label | m.detail)) != 0u) {
+                e->score = -1;
+                continue;
+            }
+            may_match_label = ((q_mask & ~m.label) == 0u);
+            may_match_detail = may_match_detail && ((q_mask & ~m.detail) == 0u);
+        }
+        if (may_match_label && e->label && e->label[0] && is_subseq_ci(query, e->label)) {
+            best = wsap_fuzzy_score(query, e->label, NULL, 0u, NULL);
+        }
+        if (may_match_detail && is_subseq_ci(query, e->detail)) {
+            int s2 = wsap_fuzzy_score(query, e->detail, NULL, 0u, NULL);
+            if (s2 > best) best = s2;
+        }
+        e->score = best;
+        if (best >= 0) {
+            if (i != matched) {
+                picker_swap(ide->picker_items, masks, matched, i);
+            }
+            matched++;
+        }
+    }
+
+    if (matched > 1u) {
+        picker_sort_paired(ide->picker_items, masks, matched);
+    }
+
+    ex->matched_count = matched;
+    ex->scored_items_gen = ex->items_gen;
+    snprintf(ex->scored_query, sizeof(ex->scored_query), "%s", ide->modal_query);
+    ex->items_order_dirty = true;
+    ex->query_gen++;
+    if (ex->query_gen == 0u) ex->query_gen = 1u;
 }
 
 static const wsap_lsp_cmd_item *lsp_cmd_for_payload(const char *payload)
@@ -1360,6 +1933,35 @@ static void lsp_selector_focus_active_field(wsap_ide *ide)
     }
 }
 
+static void lsp_selector_sync_chrome(wsap_ide *ide)
+{
+    if (!ide || ide->modal_kind != WSAP_MODAL_LSP_COMMANDS) return;
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (!ex) return;
+    lsp_selector_update_focus_hint(ide);
+    const wsap_lsp_cmd_item *cmd = lsp_selected_cmd(ide);
+    bool takes_args = (cmd && cmd->takes_args);
+    if (ex->lsp_args_row) {
+        wui_tk_widget_set_hidden(ex->lsp_args_row, !takes_args);
+    }
+    if (ex->lsp_args_input && takes_args) {
+        wui_tk_input_set_placeholder(
+            ex->lsp_args_input,
+            cmd->args_placeholder ? cmd->args_placeholder : "Arguments...");
+        const char *cur = wui_tk_input_text(ex->lsp_args_input);
+        if (!cur || strcmp(cur, ide->lsp_args_query) != 0) {
+            wui_tk_input_set_text(ex->lsp_args_input, ide->lsp_args_query);
+        }
+        if (ide->lsp_args_focused) {
+            wui_tk_widget_focus(wui_tk_input_widget(ex->lsp_args_input));
+        }
+    } else if (!takes_args && ide->modal_input &&
+               ex->lsp_args_input &&
+               wui_tk_widget_has_focus(wui_tk_input_widget(ex->lsp_args_input))) {
+        wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
+    }
+}
+
 bool wsap_modals_toggle_lsp_arguments_focus(wsap_ide *ide)
 {
     if (!ide || ide->modal_kind != WSAP_MODAL_LSP_COMMANDS) return false;
@@ -1367,13 +1969,13 @@ bool wsap_modals_toggle_lsp_arguments_focus(wsap_ide *ide)
     if (!cmd || !cmd->takes_args) {
         if (ide->lsp_args_focused) {
             ide->lsp_args_focused = false;
-            lsp_selector_update_focus_hint(ide);
+            lsp_selector_sync_chrome(ide);
             lsp_selector_focus_active_field(ide);
         }
         return false;
     }
     ide->lsp_args_focused = !ide->lsp_args_focused;
-    wsap_modals_refresh(ide);
+    lsp_selector_sync_chrome(ide);
     lsp_selector_focus_active_field(ide);
     return true;
 }
@@ -1679,6 +2281,7 @@ static void dispatch_project_symbol_query(wsap_ide *ide)
     ide->picker_items = items;
     ide->picker_count = count;
     ide->picker_selected = 0u;
+    picker_mark_items_changed(ide);
     ide->sym_total_matched = active_matched;
     ide->sym_partial = false;
 
@@ -1736,6 +2339,7 @@ bool wsap_modals_poll_async(wsap_ide *ide)
     ide->picker_items = items;
     ide->picker_count = count;
     ide->picker_selected = (count > 0u && prev_sel < count) ? prev_sel : 0u;
+    picker_mark_items_changed(ide);
     ide->sym_total_matched = active_matched + snap.total_matched;
     ide->sym_scanning = snap.scanning;
     ide->sym_partial = snap.partial;
@@ -1798,17 +2402,57 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
     case WSAP_MODAL_FILE_FINDER: {
         snprintf(ide->modal_title, sizeof(ide->modal_title), "File Finder");
         if (ide->project && wsap_project_root_count(ide->project) > 0u) {
-            char **paths = NULL;
-            size_t nfiles = 0u;
-            if (wsap_project_list_files(ide->project, ide->search_opts.include_ignored,
-                                        WSAP_MODAL_MAX_FILES, &paths, &nfiles)) {
-                for (size_t i = 0u; i < nfiles; i++) {
-                    picker_push(&items, &count, &cap,
-                                basename_of(paths[i]),
-                                relative_to_root(ide, paths[i]),
-                                paths[i], (int)i);
+            wsap_modal_extra *ex = modal_extra_ensure(ide);
+            uint64_t sig = file_cache_compute_sig(ide->project);
+            uint64_t now_ms = modal_monotonic_ms();
+            bool inc_ign = ide->search_opts.include_ignored;
+            bool cache_hit = ex && ex->cached_files_valid &&
+                             ex->cached_include_ignored == inc_ign &&
+                             ex->cached_root_sig == sig &&
+                             now_ms >= ex->cached_time_ms &&
+                             (now_ms - ex->cached_time_ms) < WSAP_FILE_CACHE_TTL_MS;
+            if (!cache_hit) {
+                char **paths = NULL;
+                size_t nfiles = 0u;
+                if (wsap_project_list_files(ide->project, inc_ign,
+                                            WSAP_MODAL_MAX_FILES, &paths, &nfiles)) {
+                    if (ex) {
+                        if (ex->cached_files) {
+                            wsap_project_free_file_list(ex->cached_files, ex->cached_file_count);
+                        }
+                        ex->cached_files = paths;
+                        ex->cached_file_count = nfiles;
+                        ex->cached_root_sig = sig;
+                        ex->cached_include_ignored = inc_ign;
+                        ex->cached_time_ms = now_ms;
+                        ex->cached_files_valid = true;
+                        cache_hit = true;
+                    } else {
+                        if (nfiles > 0u) {
+                            items = malloc(nfiles * sizeof(*items));
+                            if (items) cap = nfiles;
+                        }
+                        for (size_t i = 0u; i < nfiles; i++) {
+                            picker_push(&items, &count, &cap,
+                                        basename_of(paths[i]),
+                                        relative_to_root(ide, paths[i]),
+                                        paths[i], (int)i);
+                        }
+                        wsap_project_free_file_list(paths, nfiles);
+                    }
                 }
-                wsap_project_free_file_list(paths, nfiles);
+            }
+            if (cache_hit && ex && ex->cached_file_count > 0u) {
+                size_t nfiles = ex->cached_file_count;
+                items = malloc(nfiles * sizeof(*items));
+                if (items) cap = nfiles;
+                for (size_t i = 0u; i < nfiles; i++) {
+                    const char *p = ex->cached_files[i];
+                    picker_push(&items, &count, &cap,
+                                basename_of(p),
+                                relative_to_root(ide, p),
+                                p, (int)i);
+                }
             }
         } else if (ide->active_pane) {
             for (size_t i = 0u; i < ide->active_pane->tab_count; i++) {
@@ -2213,6 +2857,7 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
     ide->picker_items = items;
     ide->picker_count = count;
     ide->picker_selected = 0u;
+    picker_mark_items_changed(ide);
 }
 
 static void new_process_tab_click(wui_tk_button *btn, void *ud)
@@ -2222,7 +2867,12 @@ static void new_process_tab_click(wui_tk_button *btn, void *ud)
     int tab = (int)(intptr_t)wui_tk_button_widget(btn)->userdata;
     ide->new_process_tab = tab;
     ide->modal_query[0] = '\0';
-    if (ide->modal_input) wui_tk_input_set_text(ide->modal_input, "");
+    if (ide->modal_input) {
+        char ph[128];
+        modal_placeholder_for(ide, ph, sizeof(ph));
+        wui_tk_input_set_placeholder(ide->modal_input, ph);
+        wui_tk_input_set_text(ide->modal_input, "");
+    }
     populate_picker(ide, WSAP_MODAL_NEW_PROCESS);
     wsap_modals_refresh(ide);
 }
@@ -2736,6 +3386,7 @@ void wsap_modals_open_references(wsap_ide *ide,
     ide->picker_items = items;
     ide->picker_count = pcount;
     ide->picker_selected = 0u;
+    picker_mark_items_changed(ide);
     /* Do not update last_picker_kind: reopening an empty References modal is meaningless. */
     activate_modal_input(ide);
 }
@@ -2945,6 +3596,7 @@ void wsap_modals_open_char_palette(wsap_ide *ide)
     ide->picker_items = items;
     ide->picker_count = pcount;
     ide->picker_selected = 0u;
+    picker_mark_items_changed(ide);
     activate_modal_input(ide);
 }
 
@@ -3026,6 +3678,7 @@ void wsap_modals_open_snippets(wsap_ide *ide)
     ide->picker_items = items;
     ide->picker_count = count;
     ide->picker_selected = 0u;
+    picker_mark_items_changed(ide);
     activate_modal_input(ide);
 }
 
@@ -3342,7 +3995,7 @@ static uint64_t overlay_host_tick(wui_tk_widget *widget, uint64_t now_ms)
         apply_subtree_opacity(h->child, p);
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
     }
-    return active ? (now_ms + 16u) : 0u;
+    return active ? now_ms : 0u;
 }
 
 static bool modal_backdrop_event(wui_tk_widget *widget, const wui_tk_ui_event *event)
@@ -3557,8 +4210,7 @@ void wsap_modals_destroy_overlays(wsap_ide *ide)
     ide->toast_host = NULL;
     ide->toast_overlay = NULL;
     ide->toast_label = NULL;
-    modal_extra_reset_state(ide->modal_state);
-    free(ide->modal_state);
+    modal_extra_destroy(ide->modal_state);
     ide->modal_state = NULL;
 }
 
@@ -3595,6 +4247,7 @@ void wsap_modals_close(wsap_ide *ide)
         overlay_host_start_close(ide, WSAP_OVERLAY_ROLE_MODAL,
                                  ide->modal_backdrop, ide->modal_overlay);
     } else {
+        if (ex) modal_extra_clear_widgets(ex);
         set_modal_input_hidden(ide, false);
         if (ide->modal_input) wui_tk_input_set_text(ide->modal_input, "");
         wsap_ui_clear_children(ide->modal_list);
@@ -3607,6 +4260,8 @@ void wsap_modals_close(wsap_ide *ide)
     if (save_as_prompt) wsap_ide_cancel_save_as(ide);
 }
 
+static void picker_list_scroll_to_selected(wsap_picker_list *pl);
+
 void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
 {
     if (!ide) return;
@@ -3615,6 +4270,7 @@ void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
         ide->picker_selected = 0u;
         return;
     }
+    size_t prev = ide->picker_selected;
     if (edge < 0) {
         ide->picker_selected = 0u;
     } else if (edge > 0) {
@@ -3626,7 +4282,20 @@ void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
         if (next < 0) next += count;
         ide->picker_selected = (size_t)next;
     }
-    wsap_modals_refresh(ide);
+    if (ide->modal_kind == WSAP_MODAL_LSP_COMMANDS) {
+        lsp_selector_sync_selection(ide);
+        lsp_selector_sync_chrome(ide);
+    }
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex && ex->picker_list) {
+        ex->picker_list->ensure_selected_visible = true;
+        picker_list_scroll_to_selected(ex->picker_list);
+        if (ide->picker_selected != prev || delta != 0 || edge != 0) {
+            wui_tk_widget_invalidate_flags(&ex->picker_list->widget,
+                                           WUI_TK_WIDGET_INVALIDATE_PAINT);
+            if (ide->window) wui_tk_yasl_window_redraw(ide->window);
+        }
+    }
 }
 
 static bool confirm_go_to_line(wsap_ide *ide)
@@ -3729,6 +4398,7 @@ static bool confirm_prompt(wsap_ide *ide)
         char full[1024];
         if (!resolve_path(ide, val, NULL, full, sizeof(full))) return false;
         if (wsap_project_new_file(ide->project, full)) {
+            file_cache_invalidate(ide);
             wsap_panels_rebuild_left(ide);
             wsap_ide_open_file(ide, full, 0u, 0u);
             wsap_ide_show_toast(ide, "Created file", NULL);
@@ -3743,6 +4413,7 @@ static bool confirm_prompt(wsap_ide *ide)
         char full[1024];
         if (!resolve_path(ide, val, NULL, full, sizeof(full))) return false;
         if (wsap_project_new_dir(ide->project, full)) {
+            file_cache_invalidate(ide);
             wsap_panels_rebuild_left(ide);
             wsap_ide_show_toast(ide, "Created directory", NULL);
             return true;
@@ -3769,6 +4440,7 @@ static bool confirm_prompt(wsap_ide *ide)
             return false;
         }
         if (wsap_project_rename(ide->project, old_path, new_path)) {
+            file_cache_invalidate(ide);
             if (ide->active_pane) {
                 for (size_t i = 0u; i < ide->active_pane->tab_count; i++) {
                     wsap_tab *t = ide->active_pane->tabs[i];
@@ -3879,12 +4551,14 @@ static bool confirm_prompt(wsap_ide *ide)
             return wsap_ide_open_file(ide, val, 0u, 0u) != NULL;
         }
         wsap_ide_open_folder(ide, val);
+        file_cache_invalidate(ide);
         return true;
     }
 
     case WSAP_PROMPT_BRANCH_CREATE: {
         if (!ide->git || !val[0]) return false;
         if (wsap_git_create_branch(ide->git, val, true) == WSAP_GIT_OK) {
+            file_cache_invalidate(ide);
             wsap_ide_refresh_git_for_active(ide);
             wsap_ide_update_statusbar(ide);
             wsap_panels_rebuild_left(ide);
@@ -4377,12 +5051,14 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_RECENT_PROJECTS:
     case WSAP_MODAL_WORKTREES:
         wsap_ide_open_folder(ide, payload);
+        file_cache_invalidate(ide);
         ok = true;
         break;
 
     case WSAP_MODAL_BRANCHES: {
         if (ide->git && payload[0]) {
             if (wsap_git_checkout_branch(ide->git, payload) == WSAP_GIT_OK) {
+                file_cache_invalidate(ide);
                 wsap_ide_refresh_git_for_active(ide);
                 wsap_ide_update_statusbar(ide);
                 wsap_panels_rebuild_left(ide);
@@ -4405,6 +5081,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
                 ? wsap_git_stash_pop(ide->git, idx)
                 : wsap_git_stash_apply(ide->git, idx);
             if (err == WSAP_GIT_OK) {
+                file_cache_invalidate(ide);
                 wsap_ide_refresh_git_for_active(ide);
                 wsap_panels_rebuild_left(ide);
                 wsap_ide_show_toast(ide, secondary ? "Popped stash" : "Applied stash", NULL);
@@ -4619,41 +5296,6 @@ void wsap_modals_remove_selected(wsap_ide *ide)
     }
 }
 
-typedef struct picker_row_cb_ctx {
-    wsap_ide *ide;
-    size_t idx;
-} picker_row_cb_ctx;
-
-static void picker_row_free(wui_tk_widget *w, void *ud)
-{
-    (void)w;
-    free(ud);
-}
-
-static bool picker_row_evt(wui_tk_widget *w, const wui_tk_ui_event *ev, void *ud)
-{
-    (void)w;
-    picker_row_cb_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev || ev->kind != WUI_TK_EVENT_POINTER) return false;
-    const wui_tk_pointer_event *p = &ev->data.pointer;
-    if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-        ctx->ide->picker_selected = ctx->idx;
-        wsap_modals_confirm(ctx->ide, (p->mods & WUI_TK_UI_MOD_SHIFT) != 0u);
-        return true;
-    }
-    return false;
-}
-
-typedef struct wsap_hl_label {
-    wui_tk_widget widget;
-    char *text;
-    uint32_t match_pos[64];
-    size_t match_count;
-    const wsap_theme *theme;
-    float font_size;
-    bool active;
-} wsap_hl_label;
-
 static size_t hl_utf8_char_len(const char *s, size_t pos, size_t len)
 {
     if (pos >= len) return 0u;
@@ -4672,26 +5314,28 @@ static size_t hl_utf8_char_len(const char *s, size_t pos, size_t len)
     return step;
 }
 
-static bool hl_pos_matches(const wsap_hl_label *hl, size_t start, size_t end, size_t *mi)
+static bool hl_pos_matches(const uint32_t *match_pos, size_t match_count,
+                           size_t start, size_t end, size_t *mi)
 {
-    while (*mi < hl->match_count && hl->match_pos[*mi] < start) {
+    while (*mi < match_count && match_pos[*mi] < start) {
         (*mi)++;
     }
-    return *mi < hl->match_count && hl->match_pos[*mi] >= start && hl->match_pos[*mi] < end;
+    return *mi < match_count && match_pos[*mi] >= start && match_pos[*mi] < end;
 }
 
-static bool hl_next_run(const wsap_hl_label *hl, size_t len,
+static bool hl_next_run(const char *text, size_t len,
+                        const uint32_t *match_pos, size_t match_count,
                         size_t *pos, size_t *mi,
                         size_t *out_start, size_t *out_end, bool *out_matched)
 {
     if (*pos >= len) return false;
     size_t start = *pos;
-    size_t c_len = hl_utf8_char_len(hl->text, *pos, len);
-    bool matched = hl_pos_matches(hl, *pos, *pos + c_len, mi);
+    size_t c_len = hl_utf8_char_len(text, *pos, len);
+    bool matched = hl_pos_matches(match_pos, match_count, *pos, *pos + c_len, mi);
     *pos += c_len;
     while (*pos < len) {
-        size_t next_len = hl_utf8_char_len(hl->text, *pos, len);
-        bool next_matched = hl_pos_matches(hl, *pos, *pos + next_len, mi);
+        size_t next_len = hl_utf8_char_len(text, *pos, len);
+        bool next_matched = hl_pos_matches(match_pos, match_count, *pos, *pos + next_len, mi);
         if (next_matched != matched) break;
         *pos += next_len;
     }
@@ -4701,121 +5345,668 @@ static bool hl_next_run(const wsap_hl_label *hl, size_t len,
     return true;
 }
 
-static wui_tk_text_spec hl_text_spec(const wsap_hl_label *hl, bool matched)
+static float picker_font_size(const wsap_ide *ide)
 {
-    return (wui_tk_text_spec){
-        .family = "sans-serif",
-        .role = matched ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-        .weight = matched ? 700u : 400u,
-        .size = hl->font_size,
-    };
+    if (ide && ide->settings.ui_font_size >= 9.0f && ide->settings.ui_font_size <= 36.0f) {
+        return ide->settings.ui_font_size;
+    }
+    return 13.0f;
 }
 
-static wui_tk_vec2f hl_label_measure(const wui_tk_widget *widget,
-                                     wui_tk_constraintsf constraints)
+static float picker_row_height(const wsap_ide *ide)
 {
-    (void)constraints;
-    const wsap_hl_label *hl = WUI_TK_CONTAINER_OF(widget, const wsap_hl_label, widget);
-    wui_tk_vec2f pad = wui_tk_insets2f_extent(wui_tk_custom_padding(widget));
-    float total_w = 0.0f;
-    float line_h = hl->font_size * 1.35f;
-    if (line_h < hl->font_size + 4.0f) line_h = hl->font_size + 4.0f;
-    if (hl->text && hl->text[0]) {
-        size_t len = strlen(hl->text);
-        size_t pos = 0u;
-        size_t mi = 0u;
-        size_t rs = 0u;
-        size_t re = 0u;
-        bool matched = false;
-        while (hl_next_run(hl, len, &pos, &mi, &rs, &re, &matched)) {
-            wui_tk_str text = wui_tk_str_from(hl->text + rs, re - rs);
-            wui_tk_vec2f size = wui_tk_widget_measure_text(widget, hl_text_spec(hl, matched), text);
-            total_w += size.x;
-            if (size.y * 1.25f > line_h) line_h = size.y * 1.25f;
+    float fs = picker_font_size(ide);
+    float h = ceilf(fs * 1.35f) + 6.0f;
+    return h < 26.0f ? 26.0f : h;
+}
+
+static float picker_preferred_height(const wsap_ide *ide)
+{
+    float row_h = picker_row_height(ide);
+    size_t visible = modal_visible_count(ide);
+    float h = (visible > 0u) ? ((float)visible * row_h) : row_h;
+    float max_h = row_h * 14.0f;
+    return h > max_h ? max_h : h;
+}
+
+static void picker_list_clamp_scroll_h(wsap_picker_list *pl, float vp_h)
+{
+    if (!pl || !pl->ide) return;
+    size_t visible = modal_visible_count(pl->ide);
+    float row_h = picker_row_height(pl->ide);
+    float content_h = (float)visible * row_h;
+    float max_scroll = (content_h > vp_h && vp_h > 0.0f) ? (content_h - vp_h) : 0.0f;
+    if (pl->scroll_y < 0.0f) pl->scroll_y = 0.0f;
+    if (pl->scroll_y > max_scroll) pl->scroll_y = max_scroll;
+}
+
+static void picker_list_scroll_to_selected_h(wsap_picker_list *pl, float vp_h)
+{
+    if (!pl || !pl->ide) return;
+    size_t visible = modal_visible_count(pl->ide);
+    if (visible == 0u) {
+        pl->scroll_y = 0.0f;
+        return;
+    }
+    float row_h = picker_row_height(pl->ide);
+    if (vp_h <= 0.0f) {
+        vp_h = picker_preferred_height(pl->ide);
+    }
+    float sel_top = (float)pl->ide->picker_selected * row_h;
+    float sel_bot = sel_top + row_h;
+    if (sel_top < pl->scroll_y) {
+        pl->scroll_y = sel_top;
+    } else if (sel_bot > pl->scroll_y + vp_h) {
+        pl->scroll_y = sel_bot - vp_h;
+    }
+    picker_list_clamp_scroll_h(pl, vp_h);
+}
+
+static void picker_list_scroll_to_selected(wsap_picker_list *pl)
+{
+    if (!pl) return;
+    float vp_h = wui_tk_custom_bounds(&pl->widget).height;
+    picker_list_scroll_to_selected_h(pl, vp_h);
+    if (vp_h > 0.0f) {
+        pl->ensure_selected_visible = false;
+    }
+}
+
+static ptrdiff_t picker_list_row_at(const wsap_picker_list *pl, wui_tk_vec2f pos)
+{
+    if (!pl || !pl->ide || pl->ide->modal_kind == WSAP_MODAL_NONE) return -1;
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(&pl->widget);
+    if (pos.x < 0.0f || pos.x >= bounds.width || pos.y < 0.0f || pos.y >= bounds.height) {
+        return -1;
+    }
+    size_t visible = modal_visible_count(pl->ide);
+    if (visible == 0u) return -1;
+    float row_h = picker_row_height(pl->ide);
+    float content_h = (float)visible * row_h;
+    float max_scroll = (content_h > bounds.height && bounds.height > 0.0f)
+        ? (content_h - bounds.height) : 0.0f;
+    float sy = pl->scroll_y;
+    if (sy < 0.0f) sy = 0.0f;
+    if (sy > max_scroll) sy = max_scroll;
+
+    float doc_y = pos.y + sy;
+    if (doc_y < 0.0f) return -1;
+    size_t idx = (size_t)floorf(doc_y / row_h);
+    float next_ry = (float)(idx + 1u) * row_h - sy;
+    if (wui_tk_widget_px(&pl->widget, pos.y) >= wui_tk_widget_px(&pl->widget, next_ry)) {
+        idx++;
+    }
+    return idx < visible ? (ptrdiff_t)idx : -1;
+}
+
+static const wsap_picker_hl_slot *picker_list_get_hl(wsap_picker_list *pl,
+                                                     const char *label,
+                                                     const char *query,
+                                                     uint64_t query_gen)
+{
+    if (!pl || !label || !label[0] || !query || !query[0]) return NULL;
+    size_t h = (size_t)(((uintptr_t)label >> 4) ^ ((uintptr_t)label >> 12));
+    size_t set = (h & 31u) * 2u; /* 32 sets x 2 ways = 64 slots */
+    for (size_t w = 0u; w < 2u; w++) {
+        wsap_picker_hl_slot *s = &pl->hl_cache[set + w];
+        if (s->valid && s->label_ptr == label && s->query_gen == query_gen) {
+            return s;
         }
     }
-    return wui_tk_vec2f_make(total_w + pad.x, line_h + pad.y);
+    size_t victim = set;
+    if (pl->hl_cache[set].valid && pl->hl_cache[set].query_gen == query_gen) {
+        victim = set + 1u;
+        if (pl->hl_cache[victim].valid && pl->hl_cache[victim].query_gen == query_gen) {
+            victim = set + (pl->hl_replace_toggle++ & 1u);
+        }
+    }
+    wsap_picker_hl_slot *dst = &pl->hl_cache[victim];
+    size_t pos_count = 0u;
+    int score = is_subseq_ci(query, label)
+        ? wsap_fuzzy_score(query, label, dst->match_pos, 64u, &pos_count)
+        : -1;
+    dst->label_ptr = label;
+    dst->query_gen = query_gen;
+    dst->match_count = (score >= 0 && pos_count > 0u)
+        ? (uint8_t)(pos_count > 64u ? 64u : pos_count)
+        : 0u;
+    dst->valid = true;
+    return dst;
 }
 
-static void hl_label_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+static bool picker_resolve_file_icon(const wsap_ide *ide,
+                                     const char *name_or_path,
+                                     uint32_t icon_px,
+                                     wui_tk_image_ref *out_ref)
 {
-    const wsap_hl_label *hl = WUI_TK_CONTAINER_OF(widget, const wsap_hl_label, widget);
-    wui_tk_rect2f run = wui_tk_rect2f_apply_insets(canvas->bounds, wui_tk_custom_padding(widget));
-    if (!hl->text || !hl->text[0] || wui_tk_rect2f_is_empty(run) ||
-        !wui_tk_canvas_push_clip(canvas, run)) {
+    if (!ide || !ide->icon_cache || !out_ref) return false;
+    const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
+    if (ide->icon_pack && name_or_path && name_or_path[0]) {
+        const char *svg = wsap_icon_pack_resolve_file(ide->icon_pack, name_or_path);
+        if (svg && wsap_icon_cache_get_path(ide->icon_cache, svg, th->fg_muted,
+                                            icon_px, out_ref)) {
+            return true;
+        }
+    }
+    wsap_icon_id icon_id = WSAP_ICON_FILE;
+    wui_tk_color icon_col = th->fg_muted;
+    wsap_icon_for_file(th, name_or_path, &icon_id, &icon_col);
+    return wsap_icon_cache_get(ide->icon_cache, icon_id, icon_col, icon_px, out_ref);
+}
+
+static bool picker_resolve_row_icon(const wsap_ide *ide,
+                                    const wsap_picker_entry *e,
+                                    uint32_t icon_px,
+                                    wui_tk_image_ref *out_ref)
+{
+    if (!ide || !ide->icon_cache || !e || !out_ref) return false;
+    const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
+    if (ide->modal_kind == WSAP_MODAL_FILE_FINDER) {
+        const char *ipath = (e->payload && e->payload[0]) ? e->payload : e->label;
+        return picker_resolve_file_icon(ide, ipath, icon_px, out_ref);
+    }
+    if (ide->modal_kind == WSAP_MODAL_REFERENCES) {
+        char ref_path[PATH_MAX];
+        uint32_t ref_ln = 0u;
+        uint32_t ref_col = 0u;
+        if (parse_location_payload(e->payload, ref_path, sizeof(ref_path), &ref_ln, &ref_col)) {
+            return picker_resolve_file_icon(ide, ref_path, icon_px, out_ref);
+        }
+        return false;
+    }
+    if (ide->modal_kind == WSAP_MODAL_TAB_SWITCHER &&
+        ide->active_pane && e->index >= 0 &&
+        (size_t)e->index < ide->active_pane->tab_count) {
+        const wsap_tab *t = ide->active_pane->tabs[e->index];
+        if (!t) return false;
+        if (t->kind == WSAP_ITEM_TERMINAL) {
+            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_FILE_TERMINAL,
+                                       th->git_added, icon_px, out_ref);
+        }
+        if (t->kind == WSAP_ITEM_SETTINGS || t->kind == WSAP_ITEM_KEYMAP) {
+            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_FILE_CONFIG,
+                                       th->fg_muted, icon_px, out_ref);
+        }
+        if (t->kind == WSAP_ITEM_DIAGNOSTICS) {
+            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_DIAGNOSTICS,
+                                       th->warning, icon_px, out_ref);
+        }
+        if (t->kind == WSAP_ITEM_GIT_GRAPH) {
+            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_FILE_GIT,
+                                       th->tok[5], icon_px, out_ref);
+        }
+        return picker_resolve_file_icon(ide, t->path ? t->path : t->title, icon_px, out_ref);
+    }
+    return false;
+}
+
+static wui_tk_vec2f picker_list_measure(const wui_tk_widget *widget,
+                                        wui_tk_constraintsf limits)
+{
+    const wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, const wsap_picker_list, widget);
+    const wsap_ide *ide = pl->ide;
+    float pref_w = 680.0f;
+    if (isfinite(limits.max.x) && limits.max.x < pref_w) {
+        pref_w = limits.max.x;
+    }
+    if (pref_w < limits.min.x) pref_w = limits.min.x;
+
+    float pref_h = picker_preferred_height(ide);
+    ((wsap_picker_list *)pl)->last_measured_h = pref_h;
+    if (isfinite(limits.max.y) && limits.max.y < pref_h) {
+        pref_h = limits.max.y;
+    }
+    if (pref_h < limits.min.y) pref_h = limits.min.y;
+    return wui_tk_vec2f_make(pref_w, pref_h);
+}
+
+static void picker_list_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
+{
+    wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, wsap_picker_list, widget);
+    if (pl->ensure_selected_visible && bounds.height > 0.0f) {
+        picker_list_scroll_to_selected_h(pl, bounds.height);
+        pl->ensure_selected_visible = false;
+    } else {
+        picker_list_clamp_scroll_h(pl, bounds.height);
+    }
+}
+
+static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    const wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, const wsap_picker_list, widget);
+    const wsap_ide *ide = pl->ide;
+    if (!ide) return;
+    wui_tk_rect2f bounds = canvas->bounds;
+    if (bounds.width <= 0.0f || bounds.height <= 0.0f) return;
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    if (opacity <= 0.0f) return;
+
+    if (!wui_tk_canvas_push_clip(canvas, bounds)) return;
+    if (ide->modal_kind == WSAP_MODAL_NONE) {
+        wui_tk_canvas_pop_clip(canvas);
         return;
     }
 
-    const wsap_theme *th = hl->theme ? hl->theme : wsap_theme_at(0);
-    float opacity = wui_tk_css_effective_opacity(&widget->style);
-    size_t len = strlen(hl->text);
-    size_t pos = 0u;
-    size_t mi = 0u;
-    size_t rs = 0u;
-    size_t re = 0u;
-    bool matched = false;
-    float right = run.x + run.width;
+    const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
+    float font_size = picker_font_size(ide);
+    float row_h = picker_row_height(ide);
+    size_t visible = modal_visible_count(ide);
 
-    while (run.x < right && hl_next_run(hl, len, &pos, &mi, &rs, &re, &matched)) {
-        wui_tk_str text = wui_tk_str_from(hl->text + rs, re - rs);
-        wui_tk_text_spec spec = hl_text_spec(hl, matched);
-        float width = wui_tk_widget_measure_text(widget, spec, text).x;
-        run.width = width + 8.0f;
-        wui_tk_color color = wui_tk_color_opacity(matched ? th->accent : th->fg, opacity);
-        wui_tk_canvas_text(canvas, run, text, color, spec);
-        run.x += width;
+    if (visible == 0u) {
+        const char *msg = (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_scanning)
+            ? "Searching project symbols..."
+            : "No matching items";
+        wui_tk_text_spec empty_spec = {
+            .family = "sans-serif",
+            .role = WUI_TK_FONT_REGULAR,
+            .weight = 400u,
+            .size = font_size,
+        };
+        wui_tk_rect2f er = { 12.0f, 3.0f, fmaxf(0.0f, bounds.width - 24.0f), row_h - 6.0f };
+        wui_tk_canvas_text(canvas, er, wui_tk_str_from(msg, strlen(msg)),
+                           wui_tk_color_opacity(th->fg_muted, opacity), empty_spec);
+        wui_tk_canvas_pop_clip(canvas);
+        return;
+    }
+
+    float content_h = (float)visible * row_h;
+    float max_scroll = content_h > bounds.height ? (content_h - bounds.height) : 0.0f;
+    float sy = pl->scroll_y;
+    if (sy < 0.0f) sy = 0.0f;
+    if (sy > max_scroll) sy = max_scroll;
+
+    size_t first_row = (size_t)floorf(sy / row_h);
+    if (first_row > visible) first_row = visible;
+    size_t vis_rows = (size_t)ceilf(bounds.height / row_h) + 1u;
+    size_t end_row = first_row + vis_rows;
+    if (end_row > visible) end_row = visible;
+
+    bool scrollable = content_h > bounds.height + 0.5f;
+    float right_pad = scrollable ? 18.0f : 10.0f;
+    float right_edge = bounds.width - right_pad;
+
+    bool has_icons = ide->icon_cache != NULL &&
+                     (ide->modal_kind == WSAP_MODAL_FILE_FINDER ||
+                      ide->modal_kind == WSAP_MODAL_TAB_SWITCHER ||
+                      ide->modal_kind == WSAP_MODAL_REFERENCES);
+    float scale = wui_tk_widget_scale(widget);
+    uint32_t icon_px = (uint32_t)wui_tk_max_i32(1, wui_tk_min_i32(wui_tk_snap_px(scale, 16.0f), 4096));
+    uint8_t img_alpha = (uint8_t)round_px(opacity * 255.0f);
+
+    const wsap_modal_extra *ex = modal_extra_get(ide);
+    uint64_t query_gen = ex ? ex->query_gen : 0u;
+    bool do_hl = modal_uses_fuzzy_filter(ide) && ide->modal_query[0] != '\0';
+
+    wui_tk_text_spec reg_spec = {
+        .family = "sans-serif",
+        .role = WUI_TK_FONT_REGULAR,
+        .weight = 400u,
+        .size = font_size,
+    };
+    wui_tk_text_spec bold_spec = {
+        .family = "sans-serif",
+        .role = WUI_TK_FONT_BOLD,
+        .weight = 700u,
+        .size = font_size,
+    };
+    wui_tk_color col_fg = wui_tk_color_opacity(th->fg, opacity);
+    wui_tk_color col_muted = wui_tk_color_opacity(th->fg_muted, opacity);
+    wui_tk_color col_accent = wui_tk_color_opacity(th->accent, opacity);
+    wui_tk_color col_active = wui_tk_color_opacity(th->active, opacity);
+    wui_tk_color col_hover = wui_tk_color_opacity(th->hover, opacity);
+
+    for (size_t i = first_row; i < end_row; i++) {
+        const wsap_picker_entry *e = &ide->picker_items[i];
+        float ry = (float)i * row_h - sy;
+        bool is_sel = (i == ide->picker_selected);
+        bool is_hov = (!is_sel && pl->hovered >= 0 && (size_t)pl->hovered == i);
+
+        if (is_sel) {
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, ry, bounds.width, row_h }, col_active);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, ry, 2.0f, row_h }, col_accent);
+        } else if (is_hov) {
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, ry, bounds.width, row_h }, col_hover);
+        }
+
+        float x = 12.0f;
+        if (has_icons) {
+            wui_tk_image_ref img_ref;
+            if (picker_resolve_row_icon(ide, e, icon_px, &img_ref)) {
+                wui_tk_rect2f ir = { x, ry + (row_h - 16.0f) * 0.5f, 16.0f, 16.0f };
+                wui_tk_canvas_image(canvas, ir, &img_ref, img_alpha);
+            }
+            x += 16.0f + 10.0f;
+        }
+
+        /* Snap label start X to an exact device pixel so fractional DPI scales
+         * never introduce 1px drift between consecutive fuzzy-highlight runs. */
+        float label_x = (float)wui_tk_snap_px(scale, x) / scale;
+        float text_y = ry + 3.0f;
+        float text_h = row_h - 6.0f;
+        float avail = right_edge - label_x;
+        float label_max_w = avail;
+
+        if (e->detail && e->detail[0] && avail > 60.0f) {
+            size_t dlen = strlen(e->detail);
+            wui_tk_str dstr = wui_tk_str_from(e->detail, dlen);
+            float det_w = wui_tk_widget_measure_text(widget, reg_spec, dstr).x;
+            float max_det = avail * 0.55f;
+            float det_box_w = det_w < max_det ? det_w : max_det;
+            float det_x = right_edge - det_box_w;
+            label_max_w = det_x - label_x - 10.0f;
+            if (label_max_w < 0.0f) label_max_w = 0.0f;
+
+            bool clip_det = det_w > det_box_w + 0.5f;
+            if (!clip_det || wui_tk_canvas_push_clip(
+                    canvas, (wui_tk_rect2f){ det_x, ry, det_box_w, row_h })) {
+                wui_tk_canvas_text(canvas,
+                                   (wui_tk_rect2f){ det_x, text_y, det_box_w + 8.0f, text_h },
+                                   dstr, col_muted, reg_spec);
+                if (clip_det) wui_tk_canvas_pop_clip(canvas);
+            }
+        }
+
+        if (e->label && e->label[0] && label_max_w > 1.0f) {
+            if (wui_tk_canvas_push_clip(
+                    canvas, (wui_tk_rect2f){ label_x, ry, label_max_w, row_h })) {
+                size_t llen = strlen(e->label);
+                const wsap_picker_hl_slot *hl = do_hl
+                    ? picker_list_get_hl((wsap_picker_list *)pl, e->label,
+                                         ide->modal_query, query_gen)
+                    : NULL;
+                if (hl && hl->match_count > 0u) {
+                    size_t pos = 0u;
+                    size_t mi = 0u;
+                    size_t rs = 0u;
+                    size_t re = 0u;
+                    bool matched = false;
+                    float cur_x = label_x;
+                    float limit_x = label_x + label_max_w;
+                    while (cur_x < limit_x &&
+                           hl_next_run(e->label, llen, hl->match_pos, hl->match_count,
+                                       &pos, &mi, &rs, &re, &matched)) {
+                        wui_tk_str rstr = wui_tk_str_from(e->label + rs, re - rs);
+                        wui_tk_text_spec rspec = matched ? bold_spec : reg_spec;
+                        float rw = wui_tk_widget_measure_text(widget, rspec, rstr).x;
+                        wui_tk_canvas_text(canvas,
+                                           (wui_tk_rect2f){ cur_x, text_y, rw + 8.0f, text_h },
+                                           rstr, matched ? col_accent : col_fg, rspec);
+                        cur_x += rw;
+                    }
+                } else {
+                    wui_tk_canvas_text(canvas,
+                                       (wui_tk_rect2f){ label_x, text_y, label_max_w + 8.0f, text_h },
+                                       wui_tk_str_from(e->label, llen), col_fg, reg_spec);
+                }
+                wui_tk_canvas_pop_clip(canvas);
+            }
+        }
+    }
+
+    if (scrollable) {
+        float track_pad = 4.0f;
+        float track_h = bounds.height - track_pad * 2.0f;
+        if (track_h >= 16.0f) {
+            float thumb_h = track_h * (bounds.height / content_h);
+            if (thumb_h < 24.0f) thumb_h = 24.0f;
+            if (thumb_h > track_h) thumb_h = track_h;
+            float travel = track_h - thumb_h;
+            float frac = max_scroll > 0.0f ? fminf(fmaxf(sy / max_scroll, 0.0f), 1.0f) : 0.0f;
+            float thumb_y = track_pad + frac * travel;
+            wui_tk_rect2f thumb = { bounds.width - 9.0f, thumb_y, 6.0f, thumb_h };
+            wui_tk_canvas_rounded_rect(
+                canvas, thumb, 3.0f,
+                wui_tk_color_opacity(wui_tk_color_scale_alpha(th->fg_muted, 0.35f), opacity));
+        }
     }
 
     wui_tk_canvas_pop_clip(canvas);
 }
 
-static void hl_label_destroy(wui_tk_widget *widget)
+static bool picker_list_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
-    wsap_hl_label *hl = WUI_TK_CONTAINER_OF(widget, wsap_hl_label, widget);
-    free(hl->text);
-    hl->text = NULL;
+    wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, wsap_picker_list, widget);
+    wsap_ide *ide = pl->ide;
+    const wui_tk_ui_event *ev = event ? event->raw : NULL;
+    if (!ide || !ev || ide->modal_kind == WSAP_MODAL_NONE) return false;
+    if (ev->kind != WUI_TK_EVENT_POINTER) return false;
+
+    const wui_tk_pointer_event *p = &ev->data.pointer;
+    if (p->kind == WUI_TK_POINTER_SCROLL) {
+        size_t visible = modal_visible_count(ide);
+        wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+        float row_h = picker_row_height(ide);
+        float content_h = (float)visible * row_h;
+        float max_scroll = (content_h > bounds.height && bounds.height > 0.0f)
+            ? (content_h - bounds.height) : 0.0f;
+        float dy = 0.0f;
+        if (event->scroll_is_distance) {
+            dy = -event->scroll.y;
+        } else if (p->scroll_lines != 0) {
+            dy = (float)(-p->scroll_lines) * row_h;
+        } else if (event->scroll.y != 0.0f) {
+            dy = -event->scroll.y * (row_h * 3.0f);
+        } else if (p->button == WUI_TK_POINTER_WHEEL_UP) {
+            dy = -(row_h * 3.0f);
+        } else if (p->button == WUI_TK_POINTER_WHEEL_DOWN) {
+            dy = (row_h * 3.0f);
+        }
+        if (dy != 0.0f && max_scroll > 0.0f) {
+            float next = pl->scroll_y + dy;
+            if (next < 0.0f) next = 0.0f;
+            if (next > max_scroll) next = max_scroll;
+            pl->ensure_selected_visible = false;
+            if (next != pl->scroll_y) {
+                pl->scroll_y = next;
+                pl->hovered = picker_list_row_at(pl, event->pos);
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+        }
+        return true;
+    }
+
+    if (p->kind == WUI_TK_POINTER_MOTION) {
+        ptrdiff_t row = picker_list_row_at(pl, event->pos);
+        if (row != pl->hovered) {
+            pl->hovered = row;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        return true;
+    }
+
+    if (p->kind == WUI_TK_POINTER_LEAVE) {
+        if (pl->hovered != -1) {
+            pl->hovered = -1;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        return false;
+    }
+
+    if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+        ptrdiff_t row = picker_list_row_at(pl, event->pos);
+        if (row >= 0) {
+            ide->picker_selected = (size_t)row;
+            wsap_modals_confirm(ide, (p->mods & WUI_TK_UI_MOD_SHIFT) != 0u);
+            return true;
+        }
+    }
+    return false;
 }
 
-static const wui_tk_widget_ops WSAP_HL_LABEL_OPS = {
-    .name = "wsap_hl_label",
-    .measure = hl_label_measure,
-    .paint = hl_label_paint,
-    .destroy = hl_label_destroy,
+static wui_tk_cursor picker_list_cursor(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    const wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, const wsap_picker_list, widget);
+    return picker_list_row_at(pl, pos) >= 0 ? WUI_TK_CURSOR_HAND : WUI_TK_CURSOR_AUTO;
+}
+
+static void picker_list_destroy(wui_tk_widget *widget)
+{
+    wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, wsap_picker_list, widget);
+    wsap_modal_extra *ex = modal_extra_get(pl->ide);
+    if (ex && ex->picker_list == pl) {
+        ex->picker_list = NULL;
+    }
+}
+
+static const wui_tk_widget_ops WSAP_PICKER_LIST_OPS = {
+    .name = "wsap_picker_list",
+    .measure = picker_list_measure,
+    .layout = picker_list_layout,
+    .paint = picker_list_paint,
+    .event = picker_list_event,
+    .cursor = picker_list_cursor,
+    .destroy = picker_list_destroy,
 };
 
-static wsap_hl_label *wsap_hl_label_new(wui_tk_widget *parent,
-                                        const char *text,
-                                        const uint32_t *match_pos,
-                                        size_t match_count,
-                                        const wsap_theme *theme,
-                                        int font_size_px,
-                                        bool active)
+static wsap_picker_list *wsap_picker_list_new(wui_tk_widget *parent, wsap_ide *ide)
 {
-    if (!parent || !text) return NULL;
-    wsap_hl_label *hl = calloc(1u, sizeof(*hl));
-    if (!hl) return NULL;
-    hl->text = strdup(text);
-    if (!hl->text) {
-        free(hl);
+    if (!parent || !ide) return NULL;
+    wsap_picker_list *pl = calloc(1u, sizeof(*pl));
+    if (!pl) return NULL;
+    pl->ide = ide;
+    pl->hovered = -1;
+    pl->ensure_selected_visible = true;
+    wui_tk_widget_init(&pl->widget, &WSAP_PICKER_LIST_OPS, pl);
+    pl->widget.impl.owns_storage = true;
+    wui_tk_widget_set_class(&pl->widget, "ide-pane-col");
+    if (!wui_tk_widget_add_child(parent, &pl->widget)) {
+        wui_tk_widget_destroy(&pl->widget);
         return NULL;
     }
-    if (match_count > 64u) match_count = 64u;
-    if (match_pos && match_count > 0u) {
-        memcpy(hl->match_pos, match_pos, match_count * sizeof(*match_pos));
-        hl->match_count = match_count;
-    }
-    hl->theme = theme ? theme : wsap_theme_at(0);
-    hl->font_size = (font_size_px >= 9 && font_size_px <= 36) ? (float)font_size_px : 13.0f;
-    hl->active = active;
+    return pl;
+}
 
-    wui_tk_widget_init(&hl->widget, &WSAP_HL_LABEL_OPS, hl);
-    /* Let wui_tk_widget_destroy() retire and free hl after reading widget->impl. */
-    hl->widget.impl.owns_storage = true;
-    if (!wui_tk_widget_add_child(parent, &hl->widget)) {
-        wui_tk_widget_destroy(&hl->widget);
-        return NULL;
+static void modal_format_header(const wsap_ide *ide, size_t visible, char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    if (!ide || !ide->modal_title[0]) {
+        out[0] = '\0';
+        return;
     }
-    return hl;
+    if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS) {
+        if (ide->sym_scanning) {
+            if (visible > 0u) {
+                snprintf(out, cap, "%s  (%zu · searching...)", ide->modal_title, visible);
+            } else {
+                snprintf(out, cap, "%s  (searching...)", ide->modal_title);
+            }
+        } else if (!ide->modal_query[0] && ide->sym_partial) {
+            snprintf(out, cap, "%s  (%zu+ — type to search all files)",
+                     ide->modal_title, visible);
+        } else if (ide->sym_total_matched > visible) {
+            snprintf(out, cap, "%s  (%zu matches, showing top %zu)",
+                     ide->modal_title, ide->sym_total_matched, visible);
+        } else {
+            snprintf(out, cap, "%s  (%zu)", ide->modal_title, visible);
+        }
+    } else if (modal_uses_fuzzy_filter(ide) && ide->picker_count > 0u) {
+        snprintf(out, cap, "%s  (%zu)", ide->modal_title, visible);
+    } else {
+        snprintf(out, cap, "%s", ide->modal_title);
+    }
+}
+
+static void np_tabs_sync_chrome(wsap_ide *ide)
+{
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (!ex || ide->modal_kind != WSAP_MODAL_NEW_PROCESS) return;
+    for (int i = 0; i < 4; i++) {
+        if (ex->np_tab_btns[i]) {
+            wui_tk_widget_set_class(
+                wui_tk_button_widget(ex->np_tab_btns[i]),
+                i == ide->new_process_tab ? "ide-dock-tab active" : "ide-dock-tab");
+        }
+    }
+}
+
+static void ensure_picker_ui(wsap_ide *ide)
+{
+    wsap_modal_extra *ex = modal_extra_ensure(ide);
+    if (!ex || !ide->modal_list) return;
+    if (ex->picker_ui_mounted &&
+        ex->picker_ui_kind == ide->modal_kind &&
+        ex->picker_list != NULL &&
+        ide->modal_list->first_child != NULL) {
+        return;
+    }
+
+    modal_extra_clear_widgets(ex);
+    wsap_ui_clear_children(ide->modal_list);
+    wui_tk_widget_set_class(ide->modal_list, "ide-pane-col");
+    wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
+
+    ex->picker_title_lbl = wui_tk_label_new(ide->modal_list, "");
+    if (ex->picker_title_lbl) {
+        wui_tk_widget_set_class(wui_tk_label_widget(ex->picker_title_lbl), "ide-section-title");
+    }
+
+    if (ide->modal_kind == WSAP_MODAL_LSP_COMMANDS) {
+        wui_tk_label *hint = wui_tk_label_new(ide->modal_list, "");
+        if (hint) {
+            wui_tk_widget_set_class(wui_tk_label_widget(hint), "ide-row-muted");
+            ex->lsp_focus_hint = hint;
+        }
+        wui_tk_widget *args_row = wui_tk_row_new(ide->modal_list);
+        if (args_row) {
+            wui_tk_widget_set_class(args_row, "ide-picker-row");
+            wui_tk_label *args_lbl = wui_tk_label_new(args_row, "Arguments");
+            if (args_lbl) {
+                wui_tk_widget_set_class(wui_tk_label_widget(args_lbl), "ide-picker-detail");
+            }
+            wui_tk_input *args_in = wui_tk_input_new(args_row, ide->lsp_args_query);
+            if (args_in) {
+                wui_tk_input_set_placeholder(args_in, "Arguments...");
+                wui_tk_input_on_change(args_in, lsp_args_changed, ide);
+                wui_tk_input_on_submit(args_in, lsp_args_submitted, ide);
+                wui_tk_widget_set_key_capture(wui_tk_input_widget(args_in),
+                                              lsp_args_key_capture, ide);
+                ex->lsp_args_input = args_in;
+            }
+            ex->lsp_args_row = args_row;
+        }
+    }
+
+    if (ide->modal_kind == WSAP_MODAL_NEW_PROCESS) {
+        static const char *const TAB_NAMES[4] = { "Launch", "Attach", "Debug", "Task" };
+        wui_tk_widget *tabs = wui_tk_row_new(ide->modal_list);
+        if (tabs) {
+            wui_tk_widget_set_class(tabs, "ide-dock-header");
+            ex->np_tabs_row = tabs;
+            for (int i = 0; i < 4; i++) {
+                wui_tk_button *tb = wui_tk_button_new(tabs, TAB_NAMES[i]);
+                if (tb) {
+                    wui_tk_widget_set_class(
+                        wui_tk_button_widget(tb),
+                        i == ide->new_process_tab ? "ide-dock-tab active" : "ide-dock-tab");
+                    wui_tk_button_widget(tb)->userdata = (void *)(intptr_t)i;
+                    wui_tk_button_on_click(tb, new_process_tab_click, ide);
+                    ex->np_tab_btns[i] = tb;
+                }
+            }
+        }
+    }
+
+    ex->picker_list = wsap_picker_list_new(ide->modal_list, ide);
+    ex->picker_ui_mounted = (ex->picker_list != NULL);
+    ex->picker_ui_kind = ide->modal_kind;
+}
+
+static void modal_show_overlay(wsap_ide *ide)
+{
+    if (!ide || !ide->modal_overlay) return;
+    if (ide->modal_backdrop) {
+        if (ide->modal_open_visual && !ide->modal_closing &&
+            ide->modal_progress >= 1.0f &&
+            !ide->modal_backdrop->impl.hidden &&
+            !ide->modal_overlay->impl.hidden) {
+            if (ide->window) wui_tk_yasl_window_redraw(ide->window);
+            return;
+        }
+        overlay_host_start_open(ide, WSAP_OVERLAY_ROLE_MODAL,
+                                ide->modal_backdrop, ide->modal_overlay);
+    } else {
+        wui_tk_widget_set_hidden(ide->modal_overlay, false);
+    }
 }
 
 void wsap_modals_refresh(wsap_ide *ide)
@@ -4843,8 +6034,47 @@ void wsap_modals_refresh(wsap_ide *ide)
     if (!ide->modal_overlay || !ide->modal_list) return;
 
     wsap_modal_extra *ex = modal_extra_get(ide);
+
+    if (modal_uses_picker_view(ide)) {
+        set_modal_input_hidden(ide, false);
+        ensure_picker_ui(ide);
+        ex = modal_extra_get(ide);
+        if (ex && ex->picker_title_lbl) {
+            if (ide->modal_title[0]) {
+                char hdr[256];
+                modal_format_header(ide, visible, hdr, sizeof(hdr));
+                wui_tk_widget_set_hidden(wui_tk_label_widget(ex->picker_title_lbl), false);
+                const char *cur = wui_tk_label_text(ex->picker_title_lbl);
+                if (!cur || strcmp(cur, hdr) != 0) {
+                    wui_tk_label_set_text(ex->picker_title_lbl, hdr);
+                }
+            } else {
+                wui_tk_widget_set_hidden(wui_tk_label_widget(ex->picker_title_lbl), true);
+            }
+        }
+        if (ide->modal_kind == WSAP_MODAL_LSP_COMMANDS) {
+            lsp_selector_sync_chrome(ide);
+        } else if (ide->modal_kind == WSAP_MODAL_NEW_PROCESS) {
+            np_tabs_sync_chrome(ide);
+        }
+        if (ex && ex->picker_list) {
+            wsap_picker_list *pl = ex->picker_list;
+            pl->hovered = -1;
+            pl->ensure_selected_visible = true;
+            picker_list_scroll_to_selected(pl);
+            float want_h = picker_preferred_height(ide);
+            uint8_t flags = (want_h != pl->last_measured_h)
+                ? (WUI_TK_WIDGET_INVALIDATE_MEASURE | WUI_TK_WIDGET_INVALIDATE_PAINT)
+                : WUI_TK_WIDGET_INVALIDATE_PAINT;
+            wui_tk_widget_invalidate_flags(&pl->widget, flags);
+        }
+        modal_show_overlay(ide);
+        return;
+    }
+
     if (ex) modal_extra_clear_widgets(ex);
     wsap_ui_clear_children(ide->modal_list);
+    wui_tk_widget_set_class(ide->modal_list, "ide-scroll-list");
 
     if (ex && ex->confirm_active) {
         set_modal_input_hidden(ide, true);
@@ -4889,12 +6119,7 @@ void wsap_modals_refresh(wsap_ide *ide)
                 ex->confirm_primary_btn = ow;
             }
         }
-        if (ide->modal_backdrop && ide->modal_overlay) {
-            overlay_host_start_open(ide, WSAP_OVERLAY_ROLE_MODAL,
-                                    ide->modal_backdrop, ide->modal_overlay);
-        } else {
-            wui_tk_widget_set_hidden(ide->modal_overlay, false);
-        }
+        modal_show_overlay(ide);
         return;
     }
 
@@ -4965,12 +6190,7 @@ void wsap_modals_refresh(wsap_ide *ide)
                 ex->km_save_btn = sw;
             }
         }
-        if (ide->modal_backdrop && ide->modal_overlay) {
-            overlay_host_start_open(ide, WSAP_OVERLAY_ROLE_MODAL,
-                                    ide->modal_backdrop, ide->modal_overlay);
-        } else {
-            wui_tk_widget_set_hidden(ide->modal_overlay, false);
-        }
+        modal_show_overlay(ide);
         return;
     }
 
@@ -5117,90 +6337,15 @@ void wsap_modals_refresh(wsap_ide *ide)
                 ex->ext_close_btn = cw;
             }
         }
-        if (ide->modal_backdrop && ide->modal_overlay) {
-            overlay_host_start_open(ide, WSAP_OVERLAY_ROLE_MODAL,
-                                    ide->modal_backdrop, ide->modal_overlay);
-        } else {
-            wui_tk_widget_set_hidden(ide->modal_overlay, false);
-        }
+        modal_show_overlay(ide);
         return;
     }
 
     set_modal_input_hidden(ide, false);
 
     if (ide->modal_title[0]) {
-        char hdr[256];
-        if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS) {
-            if (ide->sym_scanning) {
-                if (visible > 0u) {
-                    snprintf(hdr, sizeof(hdr), "%s  (%zu · searching...)", ide->modal_title, visible);
-                } else {
-                    snprintf(hdr, sizeof(hdr), "%s  (searching...)", ide->modal_title);
-                }
-            } else if (!ide->modal_query[0] && ide->sym_partial) {
-                snprintf(hdr, sizeof(hdr), "%s  (%zu+ — type to search all files)",
-                         ide->modal_title, visible);
-            } else if (ide->sym_total_matched > visible) {
-                snprintf(hdr, sizeof(hdr), "%s  (%zu matches, showing top %zu)",
-                         ide->modal_title, ide->sym_total_matched, visible);
-            } else {
-                snprintf(hdr, sizeof(hdr), "%s  (%zu)", ide->modal_title, visible);
-            }
-        } else if (modal_uses_fuzzy_filter(ide) && ide->picker_count > 0u) {
-            snprintf(hdr, sizeof(hdr), "%s  (%zu)", ide->modal_title, visible);
-        } else {
-            snprintf(hdr, sizeof(hdr), "%s", ide->modal_title);
-        }
-        wui_tk_label *title = wui_tk_label_new(ide->modal_list, hdr);
-        wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-section-title");
-    }
-
-    if (ide->modal_kind == WSAP_MODAL_LSP_COMMANDS) {
-        wsap_modal_extra *lex = modal_extra_get(ide);
-        const wsap_lsp_cmd_item *cmd = lsp_selected_cmd(ide);
-        wui_tk_label *hint = wui_tk_label_new(ide->modal_list, "");
-        if (hint) {
-            wui_tk_widget_set_class(wui_tk_label_widget(hint), "ide-row-muted");
-            if (lex) lex->lsp_focus_hint = hint;
-            lsp_selector_update_focus_hint(ide);
-        }
-        if (cmd && cmd->takes_args) {
-            wui_tk_widget *args_row = wui_tk_row_new(ide->modal_list);
-            if (args_row) {
-                wui_tk_widget_set_class(args_row, "ide-picker-row");
-                wui_tk_label *args_lbl = wui_tk_label_new(args_row, "Arguments");
-                if (args_lbl) {
-                    wui_tk_widget_set_class(wui_tk_label_widget(args_lbl), "ide-picker-detail");
-                }
-                wui_tk_input *args_in = wui_tk_input_new(args_row, ide->lsp_args_query);
-                if (args_in) {
-                    wui_tk_input_set_placeholder(
-                        args_in,
-                        cmd->args_placeholder ? cmd->args_placeholder : "Arguments...");
-                    wui_tk_input_on_change(args_in, lsp_args_changed, ide);
-                    wui_tk_input_on_submit(args_in, lsp_args_submitted, ide);
-                    wui_tk_widget_set_key_capture(wui_tk_input_widget(args_in),
-                                                  lsp_args_key_capture, ide);
-                    if (lex) lex->lsp_args_input = args_in;
-                    if (ide->lsp_args_focused) {
-                        wui_tk_widget_focus(wui_tk_input_widget(args_in));
-                    }
-                }
-            }
-        }
-    }
-
-    if (ide->modal_kind == WSAP_MODAL_NEW_PROCESS) {
-        static const char *const TAB_NAMES[4] = { "Launch", "Attach", "Debug", "Task" };
-        wui_tk_widget *tabs = wui_tk_row_new(ide->modal_list);
-        wui_tk_widget_set_class(tabs, "ide-dock-header");
-        for (int i = 0; i < 4; i++) {
-            wui_tk_button *tb = wui_tk_button_new(tabs, TAB_NAMES[i]);
-            wui_tk_widget_set_class(wui_tk_button_widget(tb),
-                                    i == ide->new_process_tab ? "ide-dock-tab active" : "ide-dock-tab");
-            wui_tk_button_widget(tb)->userdata = (void *)(intptr_t)i;
-            wui_tk_button_on_click(tb, new_process_tab_click, ide);
-        }
+        wui_tk_label *title = wui_tk_label_new(ide->modal_list, ide->modal_title);
+        if (title) wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-section-title");
     }
 
     if (ide->modal_kind == WSAP_MODAL_KEYSTROKE) {
@@ -5212,130 +6357,23 @@ void wsap_modals_refresh(wsap_ide *ide)
             snprintf(info, sizeof(info), "Press any key combination (Esc to cancel)");
         }
         wui_tk_label *hint = wui_tk_label_new(ide->modal_list, info);
-        wui_tk_widget_set_class(wui_tk_label_widget(hint), "ide-row-muted");
-        wui_tk_widget_set_hidden(ide->modal_overlay, false);
+        if (hint) wui_tk_widget_set_class(wui_tk_label_widget(hint), "ide-row-muted");
+        modal_show_overlay(ide);
         return;
     }
 
     if (ide->modal_kind == WSAP_MODAL_PROMPT || ide->modal_kind == WSAP_MODAL_GO_TO_LINE) {
-        if (!ex || (!ex->char_palette_active && !ex->snippet_picker_active)) {
-            wui_tk_label *hint = wui_tk_label_new(
-                ide->modal_list,
-                ide->modal_kind == WSAP_MODAL_GO_TO_LINE
-                    ? "Enter line or line:column, then press Enter (Esc to cancel)"
-                    : "Press Enter to confirm or Esc to cancel");
-            wui_tk_widget_set_class(wui_tk_label_widget(hint), "ide-row-muted");
-            if (ide->modal_backdrop && ide->modal_overlay) {
-                overlay_host_start_open(ide, WSAP_OVERLAY_ROLE_MODAL,
-                                        ide->modal_backdrop, ide->modal_overlay);
-            } else {
-                wui_tk_widget_set_hidden(ide->modal_overlay, false);
-            }
-            return;
-        }
-    }
-
-    if (visible == 0u) {
-        const char *msg = (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_scanning)
-            ? "Searching project symbols..."
-            : "No matching items";
-        wui_tk_label *empty = wui_tk_label_new(ide->modal_list, msg);
-        wui_tk_widget_set_class(wui_tk_label_widget(empty), "ide-row-muted");
-        wui_tk_widget_set_hidden(ide->modal_overlay, false);
+        wui_tk_label *hint = wui_tk_label_new(
+            ide->modal_list,
+            ide->modal_kind == WSAP_MODAL_GO_TO_LINE
+                ? "Enter line or line:column, then press Enter (Esc to cancel)"
+                : "Press Enter to confirm or Esc to cancel");
+        if (hint) wui_tk_widget_set_class(wui_tk_label_widget(hint), "ide-row-muted");
+        modal_show_overlay(ide);
         return;
     }
 
-    size_t limit = visible < WSAP_MODAL_MAX_VISIBLE_ROWS ? visible : WSAP_MODAL_MAX_VISIBLE_ROWS;
-    size_t start = 0u;
-    if (ide->picker_selected >= limit) {
-        start = ide->picker_selected - limit + 1u;
-    }
-    size_t end = start + limit;
-    if (end > visible) end = visible;
-
-    for (size_t i = start; i < end; i++) {
-        const wsap_picker_entry *e = &ide->picker_items[i];
-        wui_tk_widget *row = wui_tk_row_new(ide->modal_list);
-        if (!row) continue;
-        wui_tk_widget_set_class(row, i == ide->picker_selected ? "ide-picker-row active" : "ide-picker-row");
-        picker_row_cb_ctx *ctx = malloc(sizeof(*ctx));
-        if (ctx) {
-            ctx->ide = ide;
-            ctx->idx = i;
-            wui_tk_widget_set_event_handler(row, picker_row_evt, ctx);
-            wui_tk_widget_set_destroy_observer(row, picker_row_free, ctx);
-        }
-        if (ide->modal_kind == WSAP_MODAL_FILE_FINDER ||
-            ide->modal_kind == WSAP_MODAL_TAB_SWITCHER ||
-            ide->modal_kind == WSAP_MODAL_REFERENCES) {
-            if (ide->modal_kind == WSAP_MODAL_FILE_FINDER) {
-                const char *ipath = (e->payload && e->payload[0]) ? e->payload : e->label;
-                wsap_icon_add_file(ide->icon_cache, ide->theme, row, ipath, 14u, "ide-row-icon");
-            } else if (ide->modal_kind == WSAP_MODAL_REFERENCES) {
-                char ref_path[PATH_MAX];
-                uint32_t ref_ln = 0u;
-                uint32_t ref_col = 0u;
-                if (parse_location_payload(e->payload, ref_path, sizeof(ref_path),
-                                           &ref_ln, &ref_col)) {
-                    wsap_icon_add_file(ide->icon_cache, ide->theme, row, ref_path, 14u, "ide-row-icon");
-                }
-            } else if (ide->active_pane && e->index >= 0 &&
-                       (size_t)e->index < ide->active_pane->tab_count) {
-                const wsap_tab *t = ide->active_pane->tabs[e->index];
-                if (t->kind == WSAP_ITEM_TERMINAL) {
-                    wsap_icon_add_widget(ide->icon_cache, row, WSAP_ICON_FILE_TERMINAL,
-                                         ide->theme ? ide->theme->git_added : wui_tk_rgb(152, 195, 121),
-                                         14u, "ide-row-icon");
-                } else if (t->kind == WSAP_ITEM_SETTINGS || t->kind == WSAP_ITEM_KEYMAP) {
-                    wsap_icon_add_widget(ide->icon_cache, row, WSAP_ICON_FILE_CONFIG,
-                                         ide->theme ? ide->theme->fg_muted : wui_tk_rgb(140, 148, 160),
-                                         14u, "ide-row-icon");
-                } else if (t->kind == WSAP_ITEM_DIAGNOSTICS) {
-                    wsap_icon_add_widget(ide->icon_cache, row, WSAP_ICON_DIAGNOSTICS,
-                                         ide->theme ? ide->theme->warning : wui_tk_rgb(229, 192, 123),
-                                         14u, "ide-row-icon");
-                } else if (t->kind == WSAP_ITEM_GIT_GRAPH) {
-                    wsap_icon_add_widget(ide->icon_cache, row, WSAP_ICON_FILE_GIT,
-                                         ide->theme ? ide->theme->tok[5] : wui_tk_rgb(209, 154, 102),
-                                         14u, "ide-row-icon");
-                } else {
-                    wsap_icon_add_file(ide->icon_cache, ide->theme, row,
-                                       t->path ? t->path : t->title, 14u, "ide-row-icon");
-                }
-            }
-        }
-        bool made_hl = false;
-        if (modal_uses_fuzzy_filter(ide) && ide->modal_query[0] &&
-            e->label && e->label[0] && ide->fonts) {
-            uint32_t pos[64];
-            size_t pos_count = 0u;
-            int score = wsap_fuzzy_score(ide->modal_query, e->label, pos, 64u, &pos_count);
-            if (score >= 0 && pos_count > 0u) {
-                wsap_hl_label *hl = wsap_hl_label_new(
-                    row, e->label, pos, pos_count, ide->theme,
-                    (int)ide->settings.ui_font_size, i == ide->picker_selected);
-                if (hl) {
-                    wui_tk_widget_set_class(&hl->widget, "ide-picker-label");
-                    made_hl = true;
-                }
-            }
-        }
-        if (!made_hl) {
-            wui_tk_label *lbl = wui_tk_label_new(row, e->label ? e->label : "");
-            if (lbl) wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-picker-label");
-        }
-        if (e->detail && e->detail[0]) {
-            wui_tk_label *det = wui_tk_label_new(row, e->detail);
-            if (det) wui_tk_widget_set_class(wui_tk_label_widget(det), "ide-picker-detail");
-        }
-    }
-
-    if (ide->modal_backdrop && ide->modal_overlay) {
-        overlay_host_start_open(ide, WSAP_OVERLAY_ROLE_MODAL,
-                                ide->modal_backdrop, ide->modal_overlay);
-    } else {
-        wui_tk_widget_set_hidden(ide->modal_overlay, false);
-    }
+    modal_show_overlay(ide);
 }
 
 void wsap_modals_refresh_which_key(wsap_ide *ide)

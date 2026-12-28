@@ -33,6 +33,7 @@ struct wsap_syntax {
     size_t line_cap;
     uint8_t *line_states;
     size_t state_cap;
+    bool line_states_valid;
     struct wsap_syntax_fold *folds;
     size_t fold_count;
     size_t fold_cap;
@@ -444,26 +445,38 @@ bool wsap_lang_comment_block(enum wsap_lang lang, const char **open,
 static bool word_in_list(const char *word, size_t len, const char *const *list,
                          bool case_insensitive)
 {
-    for (size_t i = 0; list[i] != NULL; i++) {
-        const char *k = list[i];
-        size_t kl = strlen(k);
-        if (kl != len) {
-            continue;
-        }
-        if (!case_insensitive) {
-            if (memcmp(word, k, len) == 0) {
+    if (len == 0) {
+        return false;
+    }
+    if (!case_insensitive) {
+        char c0 = word[0];
+        for (size_t i = 0; list[i] != NULL; i++) {
+            const char *k = list[i];
+            if (k[0] != c0) {
+                continue;
+            }
+            size_t j = 1;
+            while (j < len && k[j] == word[j]) {
+                j++;
+            }
+            if (j == len && k[j] == '\0') {
                 return true;
             }
-        } else {
-            bool eq = true;
-            for (size_t j = 0; j < len; j++) {
-                if (tolower((unsigned char)word[j]) !=
-                    tolower((unsigned char)k[j])) {
-                    eq = false;
-                    break;
-                }
+        }
+    } else {
+        int c0 = tolower((unsigned char)word[0]);
+        for (size_t i = 0; list[i] != NULL; i++) {
+            const char *k = list[i];
+            if (tolower((unsigned char)k[0]) != c0) {
+                continue;
             }
-            if (eq) {
+            size_t j = 1;
+            while (j < len && k[j] != '\0' &&
+                   tolower((unsigned char)k[j]) ==
+                       tolower((unsigned char)word[j])) {
+                j++;
+            }
+            if (j == len && k[j] == '\0') {
                 return true;
             }
         }
@@ -769,6 +782,121 @@ static bool lang_has_hash_comment(enum wsap_lang lang)
            lang == WSAP_LANG_MAKEFILE;
 }
 
+static bool lang_has_multiline_state(enum wsap_lang lang)
+{
+    return lang_has_c_comments(lang) || lang == WSAP_LANG_PYTHON ||
+           lang == WSAP_LANG_HTML || lang == WSAP_LANG_LUA;
+}
+
+static bool is_punct_char(char c)
+{
+    switch (c) {
+    case '(': case ')': case '[': case ']': case '{': case '}':
+    case ';': case ',': case '.':
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_op_char(char c)
+{
+    switch (c) {
+    case '+': case '-': case '*': case '/': case '%': case '=':
+    case '<': case '>': case '!': case '&': case '|': case '^':
+    case '~': case '?': case ':':
+        return true;
+    default:
+        return false;
+    }
+}
+
+static uint32_t match_lua_long_open(const char *line, uint32_t len,
+                                    uint32_t pos, uint8_t *out_eq)
+{
+    if (pos + 1 >= len || line[pos] != '[') {
+        return 0;
+    }
+    uint32_t j = pos + 1;
+    uint32_t eq = 0;
+    while (j < len && line[j] == '=' && eq < 15) {
+        j++;
+        eq++;
+    }
+    if (j < len && line[j] == '[') {
+        if (out_eq) {
+            *out_eq = (uint8_t)eq;
+        }
+        return (j - pos) + 1;
+    }
+    return 0;
+}
+
+static bool scan_lua_long_close(const char *line, uint32_t len,
+                                uint32_t *io_pos, uint8_t eq_count)
+{
+    uint32_t i = *io_pos;
+    uint32_t need = (uint32_t)eq_count + 2u;
+    while (i + need <= len) {
+        if (line[i] == ']') {
+            uint32_t j = i + 1;
+            uint32_t eq = 0;
+            while (eq < eq_count && line[j] == '=') {
+                j++;
+                eq++;
+            }
+            if (eq == eq_count && line[j] == ']') {
+                *io_pos = j + 1;
+                return true;
+            }
+        }
+        i++;
+    }
+    *io_pos = len;
+    return false;
+}
+
+static uint32_t scan_rust_apostrophe(const char *line, uint32_t len,
+                                     uint32_t start, bool *is_char)
+{
+    uint32_t i = start + 1;
+    if (i < len && line[i] == '\\') {
+        uint32_t j = i + 2;
+        if (j < len && line[j] == '\'') {
+            if (is_char) *is_char = true;
+            return j + 1;
+        }
+        uint32_t limit = (start + 14 < len) ? start + 14 : len;
+        while (j < limit && line[j] != '\'' && line[j] != '\n') {
+            j++;
+        }
+        if (j < limit && line[j] == '\'') {
+            if (is_char) *is_char = true;
+            return j + 1;
+        }
+    }
+    if (i + 1 < len && line[i] != '\'' && line[i + 1] == '\'') {
+        if (is_char) *is_char = true;
+        return i + 2;
+    }
+    if (i < len && (unsigned char)line[i] >= 0x80u) {
+        uint32_t j = i + 1;
+        while (j < len && j < i + 4 &&
+               ((unsigned char)line[j] & 0xC0u) == 0x80u) {
+            j++;
+        }
+        if (j < len && line[j] == '\'') {
+            if (is_char) *is_char = true;
+            return j + 1;
+        }
+    }
+    while (i < len && is_ident_cont(line[i])) {
+        i++;
+    }
+    if (is_char) *is_char = false;
+    return i;
+}
+
 static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
                              uint32_t len, uint8_t entry_state,
                              struct wsap_tok *out, size_t max_out,
@@ -929,8 +1057,9 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
             }
             emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_STRING);
         } else if (mode == LEX_BACKTICK) {
+            bool bt_esc = (lang != WSAP_LANG_GO);
             while (i < len) {
-                if (line[i] == '\\' && i + 1 < len) {
+                if (bt_esc && line[i] == '\\' && i + 1 < len) {
                     i += 2;
                 } else if (line[i] == '`') {
                     i++;
@@ -955,13 +1084,9 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
         } else if (mode == LEX_LUA_LONG_CMT || mode == LEX_LUA_LONG_STR) {
             uint8_t k = (mode == LEX_LUA_LONG_CMT) ? WSAP_TOK_COMMENT
                                                    : WSAP_TOK_STRING;
-            while (i < len) {
-                if (i + 1 < len && line[i] == ']' && line[i + 1] == ']') {
-                    i += 2;
-                    mode = LEX_NORMAL;
-                    break;
-                }
-                i++;
+            if (scan_lua_long_close(line, len, &i, depth)) {
+                mode = LEX_NORMAL;
+                depth = 0;
             }
             emit_tok(out, max_out, &count, s, i - s, k);
         }
@@ -1063,16 +1188,13 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
         }
         if (lang == WSAP_LANG_LUA && c == '-' && n1 == '-') {
             uint32_t s = i;
-            if (i + 3 < len && line[i + 2] == '[' && line[i + 3] == '[') {
-                i += 4;
-                mode = LEX_LUA_LONG_CMT;
-                while (i < len) {
-                    if (i + 1 < len && line[i] == ']' && line[i + 1] == ']') {
-                        i += 2;
-                        mode = LEX_NORMAL;
-                        break;
-                    }
-                    i++;
+            uint8_t eq = 0;
+            uint32_t open_len = match_lua_long_open(line, len, i + 2, &eq);
+            if (open_len > 0) {
+                i += 2 + open_len;
+                if (!scan_lua_long_close(line, len, &i, eq)) {
+                    mode = LEX_LUA_LONG_CMT;
+                    depth = eq;
                 }
                 emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_COMMENT);
                 line_first_nb = false;
@@ -1145,30 +1267,30 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
         }
 
         /* Lua long strings. */
-        if (lang == WSAP_LANG_LUA && c == '[' && n1 == '[') {
-            uint32_t s = i;
-            i += 2;
-            mode = LEX_LUA_LONG_STR;
-            while (i < len) {
-                if (i + 1 < len && line[i] == ']' && line[i + 1] == ']') {
-                    i += 2;
-                    mode = LEX_NORMAL;
-                    break;
+        if (lang == WSAP_LANG_LUA && c == '[') {
+            uint8_t eq = 0;
+            uint32_t open_len = match_lua_long_open(line, len, i, &eq);
+            if (open_len > 0) {
+                uint32_t s = i;
+                i += open_len;
+                if (!scan_lua_long_close(line, len, &i, eq)) {
+                    mode = LEX_LUA_LONG_STR;
+                    depth = eq;
                 }
-                i++;
+                emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_STRING);
+                line_first_nb = false;
+                continue;
             }
-            emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_STRING);
-            line_first_nb = false;
-            continue;
         }
 
         /* Backtick template strings for JS/TS/Go. */
         if (c == '`' && (lang == WSAP_LANG_JS || lang == WSAP_LANG_TS ||
                          lang == WSAP_LANG_GO)) {
             uint32_t s = i++;
+            bool bt_esc = (lang != WSAP_LANG_GO);
             mode = LEX_BACKTICK;
             while (i < len) {
-                if (line[i] == '\\' && i + 1 < len) {
+                if (bt_esc && line[i] == '\\' && i + 1 < len) {
                     i += 2;
                 } else if (line[i] == '`') {
                     i++;
@@ -1222,21 +1344,11 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
             continue;
         }
         if (lang == WSAP_LANG_RUST && c == '\'') {
-            uint32_t s = i++;
-            if (i < len && line[i] == '\\' && i + 2 < len && line[i + 2] == '\'') {
-                i += 3;
-                emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_STRING);
-                line_first_nb = false;
-                continue;
-            }
-            if (i + 1 < len && line[i + 1] == '\'') {
-                i += 2;
-                emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_STRING);
-                line_first_nb = false;
-                continue;
-            }
-            while (i < len && is_ident_cont(line[i])) i++;
-            emit_tok(out, max_out, &count, s, i - s, WSAP_TOK_TYPE);
+            uint32_t s = i;
+            bool is_char = false;
+            i = scan_rust_apostrophe(line, len, s, &is_char);
+            emit_tok(out, max_out, &count, s, i - s,
+                     is_char ? WSAP_TOK_STRING : WSAP_TOK_TYPE);
             line_first_nb = false;
             continue;
         }
@@ -1334,9 +1446,9 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
         }
 
         /* Operators and punctuation. */
-        if (strchr("()[]{};,.", c) != NULL) {
+        if (is_punct_char(c)) {
             emit_tok(out, max_out, &count, i, 1, WSAP_TOK_PUNCTUATION);
-        } else if (strchr("+-*/%=<>!&|^~?:", c) != NULL) {
+        } else if (is_op_char(c)) {
             emit_tok(out, max_out, &count, i, 1, WSAP_TOK_OPERATOR);
         }
         i++;
@@ -1346,6 +1458,262 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
     if (out_count) {
         *out_count = count;
     }
+    return make_state(mode, depth);
+}
+
+/* Fast state-only line scanner for wsap_syntax_parse(): computes the multi-line
+ * lexer exit state without tokenizing identifiers, keywords, or operators. */
+static uint8_t lex_line_state_only(enum wsap_lang lang, const char *line,
+                                   uint32_t len, uint8_t entry_state)
+{
+    uint32_t i = 0;
+    enum lex_mode mode = state_mode(entry_state);
+    uint8_t depth = state_depth(entry_state);
+
+    if (mode != LEX_NORMAL) {
+        if (mode == LEX_BLOCK_CMT) {
+            bool nested = (lang == WSAP_LANG_RUST);
+            if (!nested) {
+                while (i < len) {
+                    const char *star = memchr(line + i, '*', len - i);
+                    if (!star) {
+                        i = len;
+                        break;
+                    }
+                    i = (uint32_t)(star - line) + 1;
+                    if (i < len && line[i] == '/') {
+                        i++;
+                        mode = LEX_NORMAL;
+                        depth = 0;
+                        break;
+                    }
+                }
+            } else {
+                while (i < len) {
+                    if (i + 1 < len && line[i] == '/' && line[i + 1] == '*') {
+                        depth++;
+                        i += 2;
+                    } else if (i + 1 < len && line[i] == '*' &&
+                               line[i + 1] == '/') {
+                        i += 2;
+                        if (depth <= 1) {
+                            mode = LEX_NORMAL;
+                            depth = 0;
+                            break;
+                        }
+                        depth--;
+                    } else {
+                        i++;
+                    }
+                }
+            }
+        } else if (mode == LEX_TRIPLE_DQ || mode == LEX_TRIPLE_SQ) {
+            char q = (mode == LEX_TRIPLE_DQ) ? '"' : '\'';
+            while (i < len) {
+                if (line[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                } else if (i + 2 < len && line[i] == q && line[i + 1] == q &&
+                           line[i + 2] == q) {
+                    i += 3;
+                    mode = LEX_NORMAL;
+                    break;
+                } else {
+                    i++;
+                }
+            }
+        } else if (mode == LEX_BACKTICK) {
+            bool bt_esc = (lang != WSAP_LANG_GO);
+            while (i < len) {
+                if (bt_esc && line[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                } else if (line[i] == '`') {
+                    i++;
+                    mode = LEX_NORMAL;
+                    break;
+                } else {
+                    i++;
+                }
+            }
+        } else if (mode == LEX_HTML_CMT) {
+            while (i < len) {
+                if (i + 2 < len && line[i] == '-' && line[i + 1] == '-' &&
+                    line[i + 2] == '>') {
+                    i += 3;
+                    mode = LEX_NORMAL;
+                    break;
+                }
+                i++;
+            }
+        } else if (mode == LEX_LUA_LONG_CMT || mode == LEX_LUA_LONG_STR) {
+            if (scan_lua_long_close(line, len, &i, depth)) {
+                mode = LEX_NORMAL;
+                depth = 0;
+            }
+        }
+    }
+
+    bool has_c_cmt = lang_has_c_comments(lang);
+    bool has_sl = lang_has_slash_slash(lang);
+    bool has_bt = (lang == WSAP_LANG_JS || lang == WSAP_LANG_TS ||
+                   lang == WSAP_LANG_GO);
+    bool bt_esc = (lang != WSAP_LANG_GO);
+
+    while (i < len) {
+        char c = line[i];
+        if (c == '/') {
+            if (i + 1 < len) {
+                if (has_sl && line[i + 1] == '/') {
+                    break;
+                }
+                if (has_c_cmt && line[i + 1] == '*') {
+                    i += 2;
+                    depth = 1;
+                    bool nested = (lang == WSAP_LANG_RUST);
+                    mode = LEX_BLOCK_CMT;
+                    if (!nested) {
+                        while (i < len) {
+                            const char *star = memchr(line + i, '*', len - i);
+                            if (!star) {
+                                i = len;
+                                break;
+                            }
+                            i = (uint32_t)(star - line) + 1;
+                            if (i < len && line[i] == '/') {
+                                i++;
+                                mode = LEX_NORMAL;
+                                depth = 0;
+                                break;
+                            }
+                        }
+                    } else {
+                        while (i < len) {
+                            if (i + 1 < len && line[i] == '/' &&
+                                line[i + 1] == '*') {
+                                depth++;
+                                i += 2;
+                            } else if (i + 1 < len && line[i] == '*' &&
+                                       line[i + 1] == '/') {
+                                i += 2;
+                                if (depth <= 1) {
+                                    mode = LEX_NORMAL;
+                                    depth = 0;
+                                    break;
+                                }
+                                depth--;
+                            } else {
+                                i++;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            i++;
+            continue;
+        }
+        if (c == '#' && lang == WSAP_LANG_PYTHON) {
+            break;
+        }
+        if (c == '-' && i + 1 < len && line[i + 1] == '-') {
+            if (lang == WSAP_LANG_LUA) {
+                uint8_t eq = 0;
+                uint32_t open_len = match_lua_long_open(line, len, i + 2, &eq);
+                if (open_len > 0) {
+                    i += 2 + open_len;
+                    if (!scan_lua_long_close(line, len, &i, eq)) {
+                        mode = LEX_LUA_LONG_CMT;
+                        depth = eq;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (lang == WSAP_LANG_SQL) {
+                break;
+            }
+        }
+        if (c == '<' && lang == WSAP_LANG_HTML && i + 3 < len &&
+            line[i + 1] == '!' && line[i + 2] == '-' && line[i + 3] == '-') {
+            i += 4;
+            mode = LEX_HTML_CMT;
+            while (i < len) {
+                if (i + 2 < len && line[i] == '-' && line[i + 1] == '-' &&
+                    line[i + 2] == '>') {
+                    i += 3;
+                    mode = LEX_NORMAL;
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == '[' && lang == WSAP_LANG_LUA) {
+            uint8_t eq = 0;
+            uint32_t open_len = match_lua_long_open(line, len, i, &eq);
+            if (open_len > 0) {
+                i += open_len;
+                if (!scan_lua_long_close(line, len, &i, eq)) {
+                    mode = LEX_LUA_LONG_STR;
+                    depth = eq;
+                }
+                continue;
+            }
+        }
+        if (c == '`' && has_bt) {
+            i++;
+            mode = LEX_BACKTICK;
+            while (i < len) {
+                if (bt_esc && line[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                } else if (line[i] == '`') {
+                    i++;
+                    mode = LEX_NORMAL;
+                    break;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            if (lang == WSAP_LANG_PYTHON && i + 2 < len &&
+                line[i + 1] == c && line[i + 2] == c) {
+                i += 3;
+                mode = (c == '"') ? LEX_TRIPLE_DQ : LEX_TRIPLE_SQ;
+                while (i < len) {
+                    if (line[i] == '\\' && i + 1 < len) {
+                        i += 2;
+                    } else if (i + 2 < len && line[i] == c &&
+                               line[i + 1] == c && line[i + 2] == c) {
+                        i += 3;
+                        mode = LEX_NORMAL;
+                        break;
+                    } else {
+                        i++;
+                    }
+                }
+                continue;
+            }
+            if (c == '\'' && lang == WSAP_LANG_RUST) {
+                i = scan_rust_apostrophe(line, len, i, NULL);
+                continue;
+            }
+            i++;
+            while (i < len) {
+                if (line[i] == '\\' && i + 1 < len) {
+                    i += 2;
+                } else if (line[i] == c) {
+                    i++;
+                    break;
+                } else {
+                    i++;
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+
     return make_state(mode, depth);
 }
 
@@ -1359,14 +1727,20 @@ static bool rebuild_line_index(struct wsap_syntax *syn)
         return false;
     }
     syn->line_starts[syn->line_count++] = 0;
-    for (size_t i = 0; i < syn->len; i++) {
-        if (syn->buf[i] == '\n') {
-            if (!grow_buf((void **)&syn->line_starts, &syn->line_cap,
-                          syn->line_count + 1, sizeof(*syn->line_starts))) {
-                return false;
-            }
-            syn->line_starts[syn->line_count++] = (uint32_t)(i + 1);
+    size_t i = 0;
+    while (i < syn->len) {
+        const char *nl = memchr(syn->buf + i, '\n', syn->len - i);
+        if (!nl) {
+            break;
         }
+        size_t pos = (size_t)(nl - syn->buf);
+        if (syn->line_count == syn->line_cap &&
+            !grow_buf((void **)&syn->line_starts, &syn->line_cap,
+                      syn->line_count + 1, sizeof(*syn->line_starts))) {
+            return false;
+        }
+        syn->line_starts[syn->line_count++] = (uint32_t)(pos + 1);
+        i = pos + 1;
     }
     return true;
 }
@@ -1407,26 +1781,1290 @@ static uint32_t byte_to_line(const struct wsap_syntax *syn, uint32_t offset)
 
 struct brace_entry {
     uint32_t line;
-    uint32_t depth;
+    uint32_t fold_depth;
+    size_t sym_idx;
+    uint8_t sym_kind;
+};
+
+static bool next_nonblank_starts_with_brace(const struct wsap_syntax *syn,
+                                            size_t li)
+{
+    for (size_t k = li + 1; k < syn->line_count && k <= li + 4; k++) {
+        uint32_t kl = line_length_no_eol(syn, k);
+        const char *kp = syn->buf + syn->line_starts[k];
+        uint32_t j = 0;
+        while (j < kl && (kp[j] == ' ' || kp[j] == '\t')) {
+            j++;
+        }
+        if (j == kl) {
+            continue;
+        }
+        return kp[j] == '{';
+    }
+    return false;
+}
+
+static bool skip_kw_ws(const char *s, uint32_t len, uint32_t *io_pos,
+                       const char *kw, size_t kw_len)
+{
+    uint32_t p = *io_pos;
+    if (len - p <= kw_len || memcmp(s + p, kw, kw_len) != 0) {
+        return false;
+    }
+    char after = s[p + kw_len];
+    if (after != ' ' && after != '\t') {
+        return false;
+    }
+    p += (uint32_t)kw_len;
+    while (p < len && (s[p] == ' ' || s[p] == '\t')) {
+        p++;
+    }
+    *io_pos = p;
+    return true;
+}
+
+static bool skip_rust_pub(const char *s, uint32_t len, uint32_t *io_pos)
+{
+    uint32_t p = *io_pos;
+    if (len - p < 4 || memcmp(s + p, "pub", 3) != 0) {
+        return false;
+    }
+    if (s[p + 3] == ' ' || s[p + 3] == '\t') {
+        p += 3;
+    } else if (s[p + 3] == '(') {
+        uint32_t j = p + 4;
+        while (j < len && s[j] != ')') {
+            j++;
+        }
+        if (j >= len) {
+            return false;
+        }
+        p = j + 1;
+        if (p >= len || (s[p] != ' ' && s[p] != '\t')) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    while (p < len && (s[p] == ' ' || s[p] == '\t')) {
+        p++;
+    }
+    *io_pos = p;
+    return true;
+}
+
+static bool skip_extern_abi(const char *s, uint32_t len, uint32_t *io_pos)
+{
+    uint32_t p = *io_pos;
+    if (!skip_kw_ws(s, len, &p, "extern", 6)) {
+        return false;
+    }
+    if (p < len && s[p] == '"') {
+        p++;
+        while (p < len && s[p] != '"') {
+            if (s[p] == '\\' && p + 1 < len) {
+                p += 2;
+            } else {
+                p++;
+            }
+        }
+        if (p < len) {
+            p++;
+        }
+        while (p < len && (s[p] == ' ' || s[p] == '\t')) {
+            p++;
+        }
+    }
+    *io_pos = p;
+    return true;
+}
+
+static uint32_t measure_indent(const char *line, uint32_t ll,
+                               uint32_t *out_byte_pos)
+{
+    uint32_t col = 0;
+    uint32_t p = 0;
+    while (p < ll) {
+        if (line[p] == ' ') {
+            col++;
+            p++;
+        } else if (line[p] == '\t') {
+            col = (col + 4u) & ~3u;
+            p++;
+        } else {
+            break;
+        }
+    }
+    if (out_byte_pos) {
+        *out_byte_pos = p;
+    }
+    return col;
+}
+
+/* --- Lua fallback folds & symbols --- */
+
+enum lua_blk_kind {
+    LUA_BLK_FUNC = 0,
+    LUA_BLK_IF,
+    LUA_BLK_LOOP_HDR,
+    LUA_BLK_DO,
+    LUA_BLK_REPEAT,
+    LUA_BLK_TABLE,
+};
+
+struct lua_blk {
+    uint32_t start_line;
+    uint32_t fold_depth;
+    size_t sym_idx;
+    uint8_t kind;
+};
+
+static void lua_pop_block(struct wsap_syntax *syn, struct lua_blk *stack,
+                          size_t *lsp, uint32_t *sym_depth, size_t target_idx,
+                          uint32_t end_line)
+{
+    while (*lsp > target_idx) {
+        (*lsp)--;
+        struct lua_blk *b = &stack[*lsp];
+        if (b->sym_idx != SIZE_MAX) {
+            if (*sym_depth > 0) {
+                (*sym_depth)--;
+            }
+            if (b->sym_idx < syn->sym_count &&
+                syn->symbols[b->sym_idx].end_line < end_line) {
+                syn->symbols[b->sym_idx].end_line = end_line;
+            }
+        }
+        if (*lsp == target_idx) {
+            push_fold(syn, b->start_line, end_line, b->fold_depth,
+                      WSAP_FOLD_BLOCK);
+        }
+    }
+}
+
+static void extract_lua_folds_and_symbols(struct wsap_syntax *syn)
+{
+    struct lua_blk stack[256];
+    size_t lsp = 0;
+    uint32_t sym_depth = 0;
+    bool in_cmt = false;
+    uint32_t cmt_start = 0;
+
+    for (size_t li = 0; li < syn->line_count; li++) {
+        uint32_t ll = line_length_no_eol(syn, li);
+        const char *line = syn->buf + syn->line_starts[li];
+        uint8_t entry = syn->line_states[li];
+        enum lex_mode mode = state_mode(entry);
+        uint8_t depth = state_depth(entry);
+
+        bool starts_in_cmt = (mode == LEX_LUA_LONG_CMT);
+        if (starts_in_cmt && !in_cmt) {
+            in_cmt = true;
+            cmt_start = (li > 0) ? (uint32_t)(li - 1) : 0;
+        } else if (!starts_in_cmt && in_cmt) {
+            push_fold(syn, cmt_start, (uint32_t)(li - 1), (uint32_t)lsp,
+                      WSAP_FOLD_COMMENT);
+            in_cmt = false;
+        }
+
+        uint32_t i = 0;
+        if (mode == LEX_LUA_LONG_CMT || mode == LEX_LUA_LONG_STR) {
+            if (!scan_lua_long_close(line, ll, &i, depth)) {
+                continue;
+            }
+            mode = LEX_NORMAL;
+            depth = 0;
+        }
+
+        bool just_saw_local = false;
+        uint32_t local_col = 0;
+        char prev_ch = 0;
+
+        while (i < ll) {
+            char c = line[i];
+            if (c == ' ' || c == '\t' || c == '\r') {
+                i++;
+                continue;
+            }
+            /* Line or long comments. */
+            if (c == '-' && i + 1 < ll && line[i + 1] == '-') {
+                uint8_t eq = 0;
+                uint32_t open_len = match_lua_long_open(line, ll, i + 2, &eq);
+                if (open_len > 0) {
+                    i += 2 + open_len;
+                    if (!scan_lua_long_close(line, ll, &i, eq)) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            /* Long strings. */
+            if (c == '[') {
+                uint8_t eq = 0;
+                uint32_t open_len = match_lua_long_open(line, ll, i, &eq);
+                if (open_len > 0) {
+                    just_saw_local = false;
+                    prev_ch = 0;
+                    i += open_len;
+                    if (!scan_lua_long_close(line, ll, &i, eq)) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            /* Short strings. */
+            if (c == '"' || c == '\'') {
+                just_saw_local = false;
+                prev_ch = 0;
+                char q = c;
+                i++;
+                while (i < ll) {
+                    if (line[i] == '\\' && i + 1 < ll) {
+                        i += 2;
+                    } else if (line[i] == q) {
+                        i++;
+                        break;
+                    } else {
+                        i++;
+                    }
+                }
+                continue;
+            }
+            /* Table constructors. */
+            if (c == '{') {
+                just_saw_local = false;
+                prev_ch = c;
+                if (lsp < 256) {
+                    stack[lsp] = (struct lua_blk){
+                        .start_line = (uint32_t)li,
+                        .fold_depth = (uint32_t)lsp,
+                        .sym_idx = SIZE_MAX,
+                        .kind = LUA_BLK_TABLE,
+                    };
+                    lsp++;
+                }
+                i++;
+                continue;
+            }
+            if (c == '}') {
+                just_saw_local = false;
+                prev_ch = c;
+                if (lsp > 0 && stack[lsp - 1].kind == LUA_BLK_TABLE) {
+                    lua_pop_block(syn, stack, &lsp, &sym_depth, lsp - 1,
+                                  (uint32_t)li);
+                }
+                i++;
+                continue;
+            }
+            /* Identifiers and keywords. */
+            if (is_ident_start(c)) {
+                uint32_t ws = i++;
+                while (i < ll && is_ident_cont(line[i])) {
+                    i++;
+                }
+                uint32_t wl = i - ws;
+                const char *w = line + ws;
+                bool member_access = (prev_ch == '.' || prev_ch == ':');
+                prev_ch = 0;
+
+                if (member_access) {
+                    just_saw_local = false;
+                    continue;
+                }
+
+                if (wl == 5 && memcmp(w, "local", 5) == 0) {
+                    just_saw_local = true;
+                    local_col = ws;
+                    continue;
+                }
+
+                bool was_local = just_saw_local;
+                just_saw_local = false;
+
+                if (wl == 8 && memcmp(w, "function", 8) == 0) {
+                    uint32_t start_col = was_local ? local_col : ws;
+                    uint32_t look = i;
+                    while (look < ll &&
+                           (line[look] == ' ' || line[look] == '\t')) {
+                        look++;
+                    }
+                    size_t sym_idx = SIZE_MAX;
+                    if (look < ll && is_ident_start(line[look])) {
+                        uint32_t ns = look;
+                        look++;
+                        while (look < ll &&
+                               (is_ident_cont(line[look]) ||
+                                line[look] == '.' || line[look] == ':')) {
+                            look++;
+                        }
+                        while (look > ns &&
+                               (line[look - 1] == '.' ||
+                                line[look - 1] == ':')) {
+                            look--;
+                        }
+                        size_t nl = look - ns;
+                        if (nl > 0) {
+                            bool is_method =
+                                (memchr(line + ns, ':', nl) != NULL);
+                            size_t idx = syn->sym_count;
+                            push_symbol(syn, line + ns, nl,
+                                        is_method ? WSAP_SYM_METHOD
+                                                  : WSAP_SYM_FUNCTION,
+                                        (uint32_t)li, (uint32_t)li, start_col,
+                                        sym_depth);
+                            if (syn->sym_count > idx) {
+                                sym_idx = idx;
+                            }
+                        }
+                        i = look;
+                    }
+                    if (lsp < 256) {
+                        stack[lsp] = (struct lua_blk){
+                            .start_line = (uint32_t)li,
+                            .fold_depth = (uint32_t)lsp,
+                            .sym_idx = sym_idx,
+                            .kind = LUA_BLK_FUNC,
+                        };
+                        lsp++;
+                        if (sym_idx != SIZE_MAX) {
+                            sym_depth++;
+                        }
+                    }
+                } else if (wl == 2 && memcmp(w, "if", 2) == 0) {
+                    if (lsp < 256) {
+                        stack[lsp] = (struct lua_blk){
+                            .start_line = (uint32_t)li,
+                            .fold_depth = (uint32_t)lsp,
+                            .sym_idx = SIZE_MAX,
+                            .kind = LUA_BLK_IF,
+                        };
+                        lsp++;
+                    }
+                } else if ((wl == 3 && memcmp(w, "for", 3) == 0) ||
+                           (wl == 5 && memcmp(w, "while", 5) == 0)) {
+                    if (lsp < 256) {
+                        stack[lsp] = (struct lua_blk){
+                            .start_line = (uint32_t)li,
+                            .fold_depth = (uint32_t)lsp,
+                            .sym_idx = SIZE_MAX,
+                            .kind = LUA_BLK_LOOP_HDR,
+                        };
+                        lsp++;
+                    }
+                } else if (wl == 2 && memcmp(w, "do", 2) == 0) {
+                    if (lsp > 0 && stack[lsp - 1].kind == LUA_BLK_LOOP_HDR) {
+                        stack[lsp - 1].kind = LUA_BLK_DO;
+                    } else if (lsp < 256) {
+                        stack[lsp] = (struct lua_blk){
+                            .start_line = (uint32_t)li,
+                            .fold_depth = (uint32_t)lsp,
+                            .sym_idx = SIZE_MAX,
+                            .kind = LUA_BLK_DO,
+                        };
+                        lsp++;
+                    }
+                } else if (wl == 6 && memcmp(w, "repeat", 6) == 0) {
+                    if (lsp < 256) {
+                        stack[lsp] = (struct lua_blk){
+                            .start_line = (uint32_t)li,
+                            .fold_depth = (uint32_t)lsp,
+                            .sym_idx = SIZE_MAX,
+                            .kind = LUA_BLK_REPEAT,
+                        };
+                        lsp++;
+                    }
+                } else if (wl == 5 && memcmp(w, "until", 5) == 0) {
+                    for (size_t k = lsp; k > 0; k--) {
+                        uint8_t bk = stack[k - 1].kind;
+                        if (bk == LUA_BLK_REPEAT) {
+                            lua_pop_block(syn, stack, &lsp, &sym_depth, k - 1,
+                                          (uint32_t)li);
+                            break;
+                        }
+                        if (bk == LUA_BLK_FUNC) {
+                            break;
+                        }
+                    }
+                } else if (wl == 3 && memcmp(w, "end", 3) == 0) {
+                    for (size_t k = lsp; k > 0; k--) {
+                        uint8_t bk = stack[k - 1].kind;
+                        if (bk != LUA_BLK_TABLE && bk != LUA_BLK_REPEAT) {
+                            lua_pop_block(syn, stack, &lsp, &sym_depth, k - 1,
+                                          (uint32_t)li);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            just_saw_local = false;
+            prev_ch = c;
+            i++;
+        }
+    }
+
+    if (in_cmt && syn->line_count > 0) {
+        push_fold(syn, cmt_start, (uint32_t)(syn->line_count - 1),
+                  (uint32_t)lsp, WSAP_FOLD_COMMENT);
+    }
+}
+
+/* --- Python / YAML O(N) indentation-based folds & symbols --- */
+
+struct py_sym_frame {
+    uint32_t indent;
+    size_t sym_idx;
+    uint8_t kind;
+};
+
+struct indent_fold_frame {
+    uint32_t start_line;
+    uint32_t indent;
+    uint32_t fold_depth;
     size_t sym_idx;
 };
 
-static void extract_lexer_folds_and_symbols(struct wsap_syntax *syn)
+static char scan_python_line_structure(const char *line, uint32_t ll,
+                                       uint32_t start_pos,
+                                       uint32_t *io_paren_depth)
+{
+    char last_sig = 0;
+    uint32_t i = start_pos;
+    while (i < ll) {
+        char c = line[i];
+        if (c == ' ' || c == '\t' || c == '\r') {
+            i++;
+            continue;
+        }
+        if (c == '#') {
+            break;
+        }
+        if (c == '"' || c == '\'') {
+            if (i + 2 < ll && line[i + 1] == c && line[i + 2] == c) {
+                i += 3;
+                while (i < ll) {
+                    if (line[i] == '\\' && i + 1 < ll) {
+                        i += 2;
+                    } else if (i + 2 < ll && line[i] == c &&
+                               line[i + 1] == c && line[i + 2] == c) {
+                        i += 3;
+                        break;
+                    } else {
+                        i++;
+                    }
+                }
+                last_sig = c;
+                continue;
+            }
+            char q = c;
+            i++;
+            while (i < ll) {
+                if (line[i] == '\\' && i + 1 < ll) {
+                    i += 2;
+                } else if (line[i] == q) {
+                    i++;
+                    break;
+                } else {
+                    i++;
+                }
+            }
+            last_sig = q;
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') {
+            (*io_paren_depth)++;
+        } else if ((c == ')' || c == ']' || c == '}') && *io_paren_depth > 0) {
+            (*io_paren_depth)--;
+        }
+        last_sig = c;
+        i++;
+    }
+    return last_sig;
+}
+
+static bool yaml_line_ends_colon(const char *line, uint32_t ll, uint32_t p)
+{
+    char last_sig = 0;
+    char quote = 0;
+    for (uint32_t i = p; i < ll; i++) {
+        char c = line[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < ll) {
+                i++;
+            } else if (c == quote) {
+                quote = 0;
+                last_sig = c;
+            }
+            continue;
+        }
+        if (c == '#' && (i == p || line[i - 1] == ' ' || line[i - 1] == '\t')) {
+            break;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            last_sig = c;
+            continue;
+        }
+        if (c != ' ' && c != '\t' && c != '\r') {
+            last_sig = c;
+        }
+    }
+    return last_sig == ':';
+}
+
+static void extract_indent_folds_and_symbols(struct wsap_syntax *syn)
+{
+    struct py_sym_frame sym_stack[128];
+    size_t ssp = 0;
+    struct indent_fold_frame fold_stack[128];
+    size_t fsp = 0;
+    bool is_python = (syn->lang == WSAP_LANG_PYTHON);
+    uint32_t last_content_line = 0;
+    uint32_t paren_depth = 0;
+    uint32_t paren_open_line = 0;
+    uint32_t paren_open_indent = 0;
+    size_t paren_open_sym_idx = SIZE_MAX;
+
+    for (size_t li = 0; li < syn->line_count; li++) {
+        uint32_t ll = line_length_no_eol(syn, li);
+        const char *line = syn->buf + syn->line_starts[li];
+        uint8_t entry = syn->line_states[li];
+        enum lex_mode mode = state_mode(entry);
+
+        if (mode != LEX_NORMAL) {
+            last_content_line = (uint32_t)li;
+            if (is_python &&
+                (mode == LEX_TRIPLE_DQ || mode == LEX_TRIPLE_SQ)) {
+                char q = (mode == LEX_TRIPLE_DQ) ? '"' : '\'';
+                uint32_t i = 0;
+                bool closed = false;
+                while (i < ll) {
+                    if (line[i] == '\\' && i + 1 < ll) {
+                        i += 2;
+                    } else if (i + 2 < ll && line[i] == q &&
+                               line[i + 1] == q && line[i + 2] == q) {
+                        i += 3;
+                        closed = true;
+                        break;
+                    } else {
+                        i++;
+                    }
+                }
+                if (closed) {
+                    (void)scan_python_line_structure(line, ll, i, &paren_depth);
+                }
+            }
+            continue;
+        }
+
+        uint32_t p = 0;
+        uint32_t ind = measure_indent(line, ll, &p);
+        if (p == ll) {
+            continue;
+        }
+        if (line[p] == '#') {
+            if ((fsp > 0 && ind > fold_stack[fsp - 1].indent) ||
+                (ssp > 0 && ind > sym_stack[ssp - 1].indent)) {
+                last_content_line = (uint32_t)li;
+            }
+            continue;
+        }
+
+        uint32_t entry_paren = paren_depth;
+        size_t line_sym_idx = SIZE_MAX;
+
+        if (entry_paren == 0) {
+            while (fsp > 0 && fold_stack[fsp - 1].indent >= ind) {
+                fsp--;
+                struct indent_fold_frame *f = &fold_stack[fsp];
+                if (last_content_line > f->start_line) {
+                    push_fold(syn, f->start_line, last_content_line,
+                              f->fold_depth, WSAP_FOLD_BLOCK);
+                    if (f->sym_idx != SIZE_MAX && f->sym_idx < syn->sym_count &&
+                        syn->symbols[f->sym_idx].end_line < last_content_line) {
+                        syn->symbols[f->sym_idx].end_line = last_content_line;
+                    }
+                }
+            }
+            while (ssp > 0 && sym_stack[ssp - 1].indent >= ind) {
+                ssp--;
+                size_t si = sym_stack[ssp].sym_idx;
+                if (si < syn->sym_count &&
+                    syn->symbols[si].end_line < last_content_line) {
+                    syn->symbols[si].end_line = last_content_line;
+                }
+            }
+
+            if (is_python) {
+                uint32_t q = p;
+                (void)skip_kw_ws(line, ll, &q, "async", 5);
+                uint8_t sk = WSAP_SYM_FUNCTION;
+                bool is_decl = false;
+                if (skip_kw_ws(line, ll, &q, "def", 3)) {
+                    is_decl = true;
+                    sk = (ssp > 0 && sym_stack[ssp - 1].kind == WSAP_SYM_CLASS)
+                             ? WSAP_SYM_METHOD
+                             : WSAP_SYM_FUNCTION;
+                } else if (skip_kw_ws(line, ll, &q, "class", 5)) {
+                    is_decl = true;
+                    sk = WSAP_SYM_CLASS;
+                }
+                if (is_decl && q < ll && is_ident_start(line[q])) {
+                    uint32_t ns = q++;
+                    while (q < ll && is_ident_cont(line[q])) {
+                        q++;
+                    }
+                    size_t idx = syn->sym_count;
+                    push_symbol(syn, line + ns, q - ns, sk, (uint32_t)li,
+                                (uint32_t)li, p, (uint32_t)ssp);
+                    if (syn->sym_count > idx) {
+                        line_sym_idx = idx;
+                        if (ssp < 128) {
+                            sym_stack[ssp++] = (struct py_sym_frame){
+                                .indent = ind,
+                                .sym_idx = idx,
+                                .kind = sk,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        bool opens_fold = false;
+        uint32_t fold_start = (uint32_t)li;
+        uint32_t fold_ind = ind;
+        size_t fold_sym = line_sym_idx;
+
+        if (is_python) {
+            char last_sig =
+                scan_python_line_structure(line, ll, p, &paren_depth);
+            if (entry_paren == 0 && paren_depth > 0) {
+                paren_open_line = (uint32_t)li;
+                paren_open_indent = ind;
+                paren_open_sym_idx = line_sym_idx;
+            } else if (entry_paren > 0 && paren_depth == 0) {
+                if (last_sig == ':') {
+                    opens_fold = true;
+                    fold_start = paren_open_line;
+                    fold_ind = paren_open_indent;
+                    fold_sym = paren_open_sym_idx;
+                }
+                paren_open_sym_idx = SIZE_MAX;
+            } else if (entry_paren == 0 && paren_depth == 0 &&
+                       last_sig == ':') {
+                opens_fold = true;
+            }
+        } else {
+            opens_fold = yaml_line_ends_colon(line, ll, p);
+        }
+
+        if (opens_fold && fsp < 128) {
+            fold_stack[fsp] = (struct indent_fold_frame){
+                .start_line = fold_start,
+                .indent = fold_ind,
+                .fold_depth = (uint32_t)fsp,
+                .sym_idx = fold_sym,
+            };
+            fsp++;
+        }
+
+        last_content_line = (uint32_t)li;
+    }
+
+    while (fsp > 0) {
+        fsp--;
+        struct indent_fold_frame *f = &fold_stack[fsp];
+        if (last_content_line > f->start_line) {
+            push_fold(syn, f->start_line, last_content_line, f->fold_depth,
+                      WSAP_FOLD_BLOCK);
+            if (f->sym_idx != SIZE_MAX && f->sym_idx < syn->sym_count &&
+                syn->symbols[f->sym_idx].end_line < last_content_line) {
+                syn->symbols[f->sym_idx].end_line = last_content_line;
+            }
+        }
+    }
+    while (ssp > 0) {
+        ssp--;
+        size_t si = sym_stack[ssp].sym_idx;
+        if (si < syn->sym_count &&
+            syn->symbols[si].end_line < last_content_line) {
+            syn->symbols[si].end_line = last_content_line;
+        }
+    }
+}
+
+/* --- Brace-delimited & line-oriented fallback folds & symbols --- */
+
+static uint32_t find_c_code_len(const char *s, uint32_t len)
+{
+    char quote = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (quote) {
+            if (c == '\\' && i + 1 < len) {
+                i++;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '/') {
+            return i;
+        }
+        if (c == '/' && i + 1 < len && s[i + 1] == '*') {
+            return i;
+        }
+    }
+    return len;
+}
+
+static bool extract_brace_line_symbol(struct wsap_syntax *syn, size_t li,
+                                      const char *line, uint32_t ll, uint32_t p,
+                                      size_t sp,
+                                      const struct brace_entry *stack,
+                                      uint32_t sym_depth, size_t *out_sym_idx,
+                                      uint8_t *out_sym_kind,
+                                      bool *out_expects_brace)
+{
+    const char *rest = line + p;
+    uint32_t rlen = ll - p;
+    if (rlen == 0) {
+        return false;
+    }
+
+    enum wsap_lang lang = syn->lang;
+    bool in_class_body =
+        (sp > 0 && stack[sp - 1].sym_idx != SIZE_MAX &&
+         (stack[sp - 1].sym_kind == WSAP_SYM_CLASS ||
+          stack[sp - 1].sym_kind == WSAP_SYM_STRUCT));
+    bool in_container_body =
+        (sp > 0 && stack[sp - 1].sym_idx != SIZE_MAX &&
+         (stack[sp - 1].sym_kind == WSAP_SYM_CLASS ||
+          stack[sp - 1].sym_kind == WSAP_SYM_STRUCT ||
+          stack[sp - 1].sym_kind == WSAP_SYM_INTERFACE ||
+          stack[sp - 1].sym_kind == WSAP_SYM_MODULE));
+
+    if (!is_ident_start(rest[0]) &&
+        !(lang == WSAP_LANG_CPP && in_class_body && rest[0] == '~')) {
+        return false;
+    }
+
+    const char *name = NULL;
+    size_t name_len = 0;
+    uint8_t kind = WSAP_SYM_FUNCTION;
+    bool expects_brace = true;
+
+    if (lang == WSAP_LANG_RUST) {
+        uint32_t q = 0;
+        for (int guard = 0; guard < 8; guard++) {
+            uint32_t before = q;
+            (void)skip_rust_pub(rest, rlen, &q);
+            (void)skip_kw_ws(rest, rlen, &q, "default", 7);
+            (void)skip_kw_ws(rest, rlen, &q, "async", 5);
+            (void)skip_kw_ws(rest, rlen, &q, "unsafe", 6);
+            (void)skip_kw_ws(rest, rlen, &q, "const", 5);
+            (void)skip_extern_abi(rest, rlen, &q);
+            if (q == before) {
+                break;
+            }
+        }
+        bool matched = false;
+        if (skip_kw_ws(rest, rlen, &q, "fn", 2)) {
+            kind = (sp > 0 && stack[sp - 1].sym_idx != SIZE_MAX &&
+                    stack[sp - 1].sym_kind == WSAP_SYM_INTERFACE)
+                       ? WSAP_SYM_METHOD
+                       : WSAP_SYM_FUNCTION;
+            matched = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "struct", 6)) {
+            kind = WSAP_SYM_STRUCT;
+            matched = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "enum", 4)) {
+            kind = WSAP_SYM_ENUM;
+            matched = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "trait", 5)) {
+            kind = WSAP_SYM_INTERFACE;
+            matched = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "mod", 3)) {
+            kind = WSAP_SYM_MODULE;
+            matched = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "type", 4)) {
+            kind = WSAP_SYM_TYPE;
+            expects_brace = false;
+            matched = true;
+        }
+        if (matched && q < rlen && is_ident_start(rest[q])) {
+            uint32_t ns = q++;
+            while (q < rlen && is_ident_cont(rest[q])) {
+                q++;
+            }
+            name = rest + ns;
+            name_len = q - ns;
+        }
+    } else if (lang == WSAP_LANG_GO) {
+        uint32_t q = 0;
+        if (skip_kw_ws(rest, rlen, &q, "func", 4)) {
+            if (q < rlen && rest[q] == '(') {
+                int pdepth = 1;
+                q++;
+                while (q < rlen && pdepth > 0) {
+                    if (rest[q] == '(') pdepth++;
+                    else if (rest[q] == ')') pdepth--;
+                    q++;
+                }
+                while (q < rlen && (rest[q] == ' ' || rest[q] == '\t')) {
+                    q++;
+                }
+                kind = WSAP_SYM_METHOD;
+            } else {
+                kind = WSAP_SYM_FUNCTION;
+            }
+            if (q < rlen && is_ident_start(rest[q])) {
+                uint32_t ns = q++;
+                while (q < rlen && is_ident_cont(rest[q])) {
+                    q++;
+                }
+                name = rest + ns;
+                name_len = q - ns;
+            }
+        } else if (skip_kw_ws(rest, rlen, &q, "type", 4)) {
+            if (q < rlen && is_ident_start(rest[q])) {
+                uint32_t ns = q++;
+                while (q < rlen && is_ident_cont(rest[q])) {
+                    q++;
+                }
+                name = rest + ns;
+                name_len = q - ns;
+                while (q < rlen && (rest[q] == ' ' || rest[q] == '\t')) {
+                    q++;
+                }
+                if (q < rlen && rest[q] == '[') {
+                    int bdepth = 1;
+                    q++;
+                    while (q < rlen && bdepth > 0) {
+                        if (rest[q] == '[') bdepth++;
+                        else if (rest[q] == ']') bdepth--;
+                        q++;
+                    }
+                    while (q < rlen && (rest[q] == ' ' || rest[q] == '\t')) {
+                        q++;
+                    }
+                }
+                if (rlen - q >= 6 && memcmp(rest + q, "struct", 6) == 0 &&
+                    (q + 6 == rlen || !is_ident_cont(rest[q + 6]))) {
+                    kind = WSAP_SYM_STRUCT;
+                    expects_brace = true;
+                } else if (rlen - q >= 9 &&
+                           memcmp(rest + q, "interface", 9) == 0 &&
+                           (q + 9 == rlen || !is_ident_cont(rest[q + 9]))) {
+                    kind = WSAP_SYM_INTERFACE;
+                    expects_brace = true;
+                } else {
+                    kind = WSAP_SYM_TYPE;
+                    expects_brace = false;
+                }
+            }
+        }
+    } else if (lang == WSAP_LANG_ZIG) {
+        uint32_t q = 0;
+        for (int guard = 0; guard < 6; guard++) {
+            uint32_t before = q;
+            (void)skip_kw_ws(rest, rlen, &q, "pub", 3);
+            (void)skip_kw_ws(rest, rlen, &q, "export", 6);
+            (void)skip_extern_abi(rest, rlen, &q);
+            (void)skip_kw_ws(rest, rlen, &q, "inline", 6);
+            (void)skip_kw_ws(rest, rlen, &q, "noinline", 8);
+            if (q == before) {
+                break;
+            }
+        }
+        if (skip_kw_ws(rest, rlen, &q, "fn", 2)) {
+            if (q < rlen && is_ident_start(rest[q])) {
+                uint32_t ns = q++;
+                while (q < rlen && is_ident_cont(rest[q])) {
+                    q++;
+                }
+                name = rest + ns;
+                name_len = q - ns;
+                kind = (sp > 0 && stack[sp - 1].sym_idx != SIZE_MAX &&
+                        (stack[sp - 1].sym_kind == WSAP_SYM_STRUCT ||
+                         stack[sp - 1].sym_kind == WSAP_SYM_ENUM))
+                           ? WSAP_SYM_METHOD
+                           : WSAP_SYM_FUNCTION;
+            }
+        } else if (skip_kw_ws(rest, rlen, &q, "const", 5)) {
+            if (q < rlen && is_ident_start(rest[q])) {
+                uint32_t ns = q++;
+                while (q < rlen && is_ident_cont(rest[q])) {
+                    q++;
+                }
+                uint32_t nl = q - ns;
+                while (q < rlen && (rest[q] == ' ' || rest[q] == '\t')) {
+                    q++;
+                }
+                if (q < rlen && rest[q] == '=') {
+                    q++;
+                    while (q < rlen && (rest[q] == ' ' || rest[q] == '\t')) {
+                        q++;
+                    }
+                    (void)skip_kw_ws(rest, rlen, &q, "packed", 6);
+                    (void)skip_kw_ws(rest, rlen, &q, "extern", 6);
+                    if (rlen - q >= 6 && memcmp(rest + q, "struct", 6) == 0 &&
+                        (q + 6 == rlen || !is_ident_cont(rest[q + 6]))) {
+                        name = rest + ns;
+                        name_len = nl;
+                        kind = WSAP_SYM_STRUCT;
+                    } else if (rlen - q >= 4 &&
+                               memcmp(rest + q, "enum", 4) == 0 &&
+                               (q + 4 == rlen || !is_ident_cont(rest[q + 4]))) {
+                        name = rest + ns;
+                        name_len = nl;
+                        kind = WSAP_SYM_ENUM;
+                    } else if (rlen - q >= 5 &&
+                               memcmp(rest + q, "union", 5) == 0 &&
+                               (q + 5 == rlen || !is_ident_cont(rest[q + 5]))) {
+                        name = rest + ns;
+                        name_len = nl;
+                        kind = WSAP_SYM_STRUCT;
+                    }
+                }
+            }
+        }
+    } else if (lang == WSAP_LANG_JS || lang == WSAP_LANG_TS) {
+        uint32_t q = 0;
+        for (int guard = 0; guard < 6; guard++) {
+            uint32_t before = q;
+            (void)skip_kw_ws(rest, rlen, &q, "export", 6);
+            (void)skip_kw_ws(rest, rlen, &q, "default", 7);
+            (void)skip_kw_ws(rest, rlen, &q, "declare", 7);
+            (void)skip_kw_ws(rest, rlen, &q, "abstract", 8);
+            (void)skip_kw_ws(rest, rlen, &q, "async", 5);
+            if (q == before) {
+                break;
+            }
+        }
+        bool matched = false;
+        if (rlen - q >= 9 && memcmp(rest + q, "function", 8) == 0 &&
+            (rest[q + 8] == ' ' || rest[q + 8] == '\t' || rest[q + 8] == '*')) {
+            q += 8;
+            while (q < rlen &&
+                   (rest[q] == ' ' || rest[q] == '\t' || rest[q] == '*')) {
+                q++;
+            }
+            kind = WSAP_SYM_FUNCTION;
+            matched = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "class", 5)) {
+            kind = WSAP_SYM_CLASS;
+            matched = true;
+        } else if (lang == WSAP_LANG_TS &&
+                   skip_kw_ws(rest, rlen, &q, "interface", 9)) {
+            kind = WSAP_SYM_INTERFACE;
+            matched = true;
+        } else if (lang == WSAP_LANG_TS &&
+                   skip_kw_ws(rest, rlen, &q, "enum", 4)) {
+            kind = WSAP_SYM_ENUM;
+            matched = true;
+        } else if (lang == WSAP_LANG_TS &&
+                   skip_kw_ws(rest, rlen, &q, "type", 4)) {
+            kind = WSAP_SYM_TYPE;
+            expects_brace = false;
+            matched = true;
+        } else if (lang == WSAP_LANG_TS &&
+                   (skip_kw_ws(rest, rlen, &q, "namespace", 9) ||
+                    skip_kw_ws(rest, rlen, &q, "module", 6))) {
+            kind = WSAP_SYM_MODULE;
+            matched = true;
+        }
+        if (matched && q < rlen && is_ident_start(rest[q])) {
+            uint32_t ns = q++;
+            while (q < rlen && is_ident_cont(rest[q])) {
+                q++;
+            }
+            name = rest + ns;
+            name_len = q - ns;
+        } else if (!matched && in_class_body) {
+            /* Class method heuristic inside JS/TS class bodies. */
+            uint32_t mq = 0;
+            for (int guard = 0; guard < 8; guard++) {
+                uint32_t before = mq;
+                (void)skip_kw_ws(rest, rlen, &mq, "public", 6);
+                (void)skip_kw_ws(rest, rlen, &mq, "private", 7);
+                (void)skip_kw_ws(rest, rlen, &mq, "protected", 9);
+                (void)skip_kw_ws(rest, rlen, &mq, "static", 6);
+                (void)skip_kw_ws(rest, rlen, &mq, "readonly", 8);
+                (void)skip_kw_ws(rest, rlen, &mq, "override", 8);
+                (void)skip_kw_ws(rest, rlen, &mq, "abstract", 8);
+                (void)skip_kw_ws(rest, rlen, &mq, "async", 5);
+                (void)skip_kw_ws(rest, rlen, &mq, "get", 3);
+                (void)skip_kw_ws(rest, rlen, &mq, "set", 3);
+                if (mq == before) {
+                    break;
+                }
+            }
+            if (mq < rlen && rest[mq] == '*') {
+                mq++;
+                while (mq < rlen && (rest[mq] == ' ' || rest[mq] == '\t')) {
+                    mq++;
+                }
+            }
+            if (mq < rlen && is_ident_start(rest[mq])) {
+                uint32_t ns = mq++;
+                while (mq < rlen && is_ident_cont(rest[mq])) {
+                    mq++;
+                }
+                size_t nl = mq - ns;
+                if (!word_in_list(rest + ns, nl, KW_JS, false) &&
+                    !(lang == WSAP_LANG_TS &&
+                      word_in_list(rest + ns, nl, KW_TS, false))) {
+                    uint32_t look = mq;
+                    while (look < rlen &&
+                           (rest[look] == ' ' || rest[look] == '\t')) {
+                        look++;
+                    }
+                    if (look < rlen && rest[look] == '<') {
+                        int ad = 1;
+                        look++;
+                        while (look < rlen && ad > 0) {
+                            if (rest[look] == '<') ad++;
+                            else if (rest[look] == '>') ad--;
+                            look++;
+                        }
+                        while (look < rlen &&
+                               (rest[look] == ' ' || rest[look] == '\t')) {
+                            look++;
+                        }
+                    }
+                    if (look < rlen && rest[look] == '(') {
+                        uint32_t clen = find_c_code_len(rest, rlen);
+                        const char *lb =
+                            (look < clen)
+                                ? memchr(rest + look, '{', clen - look)
+                                : NULL;
+                        const char *sc =
+                            (look < clen)
+                                ? memchr(rest + look, ';', clen - look)
+                                : NULL;
+                        bool has_body = (lb != NULL && (!sc || lb < sc)) ||
+                                        (!sc &&
+                                         next_nonblank_starts_with_brace(syn,
+                                                                         li));
+                        if (has_body) {
+                            name = rest + ns;
+                            name_len = nl;
+                            kind = WSAP_SYM_METHOD;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (lang == WSAP_LANG_C || lang == WSAP_LANG_CPP) {
+        uint32_t q = 0;
+        (void)skip_kw_ws(rest, rlen, &q, "typedef", 7);
+        bool matched_type = false;
+        uint8_t tk = WSAP_SYM_STRUCT;
+        if (lang == WSAP_LANG_CPP &&
+            skip_kw_ws(rest, rlen, &q, "namespace", 9)) {
+            tk = WSAP_SYM_MODULE;
+            matched_type = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "struct", 6) ||
+                   skip_kw_ws(rest, rlen, &q, "union", 5)) {
+            tk = WSAP_SYM_STRUCT;
+            matched_type = true;
+        } else if (skip_kw_ws(rest, rlen, &q, "enum", 4)) {
+            if (lang == WSAP_LANG_CPP) {
+                if (!skip_kw_ws(rest, rlen, &q, "class", 5)) {
+                    (void)skip_kw_ws(rest, rlen, &q, "struct", 6);
+                }
+            }
+            tk = WSAP_SYM_ENUM;
+            matched_type = true;
+        } else if (lang == WSAP_LANG_CPP &&
+                   skip_kw_ws(rest, rlen, &q, "class", 5)) {
+            tk = WSAP_SYM_CLASS;
+            matched_type = true;
+        }
+
+        if (matched_type && q < rlen && is_ident_start(rest[q])) {
+            uint32_t ns = q++;
+            while (q < rlen &&
+                   (is_ident_cont(rest[q]) ||
+                    (lang == WSAP_LANG_CPP && rest[q] == ':'))) {
+                q++;
+            }
+            while (q > ns && rest[q - 1] == ':') {
+                q--;
+            }
+            size_t nl = q - ns;
+            uint32_t clen = find_c_code_len(rest, rlen);
+            uint32_t after = q;
+            while (after < clen &&
+                   (rest[after] == ' ' || rest[after] == '\t')) {
+                after++;
+            }
+            if (lang == WSAP_LANG_CPP && clen - after >= 5 &&
+                memcmp(rest + after, "final", 5) == 0 &&
+                (after + 5 == clen || !is_ident_cont(rest[after + 5]))) {
+                after += 5;
+                while (after < clen &&
+                       (rest[after] == ' ' || rest[after] == '\t')) {
+                    after++;
+                }
+            }
+            bool is_def = false;
+            if (after < clen && rest[after] == '{') {
+                is_def = true;
+            } else if (lang == WSAP_LANG_CPP && tk != WSAP_SYM_MODULE &&
+                       after < clen && rest[after] == ':') {
+                const char *sc = memchr(rest + after, ';', clen - after);
+                const char *lb = memchr(rest + after, '{', clen - after);
+                if ((lb && (!sc || lb < sc)) ||
+                    (!sc && next_nonblank_starts_with_brace(syn, li))) {
+                    is_def = true;
+                }
+            } else if (after == clen &&
+                       next_nonblank_starts_with_brace(syn, li)) {
+                is_def = true;
+            }
+            if (is_def && nl > 0) {
+                name = rest + ns;
+                name_len = nl;
+                kind = tk;
+            }
+        }
+
+        if (!name && (sp == 0 || (lang == WSAP_LANG_CPP && in_container_body))) {
+            uint32_t clen = find_c_code_len(rest, rlen);
+            const char *lp = memchr(rest, '(', clen);
+            if (lp && lp > rest) {
+                const char *lb = memchr(lp, '{', (size_t)(rest + clen - lp));
+                const char *sc =
+                    memchr(rest, ';', lb ? (size_t)(lb - rest) : clen);
+                const char *eq = memchr(rest, '=', (size_t)(lp - rest));
+                bool has_body = false;
+                if (lb && !sc) {
+                    has_body = true;
+                } else if (!sc && !lb &&
+                           next_nonblank_starts_with_brace(syn, li)) {
+                    const char *rp =
+                        memchr(lp, ')', (size_t)(rest + clen - lp));
+                    if (rp) {
+                        has_body = true;
+                    }
+                }
+                if (has_body && !eq) {
+                    const char *ne = lp;
+                    while (ne > rest && isspace((unsigned char)ne[-1])) {
+                        ne--;
+                    }
+                    const char *ns = ne;
+                    while (ns > rest &&
+                           (is_ident_cont(ns[-1]) || ns[-1] == ':' ||
+                            (lang == WSAP_LANG_CPP && ns[-1] == '~'))) {
+                        ns--;
+                    }
+                    size_t nl = (size_t)(ne - ns);
+                    bool ok_pos =
+                        (ns > rest) ||
+                        (lang == WSAP_LANG_CPP && in_class_body) ||
+                        (sp == 0 && !is_all_caps_ident(ns, nl));
+                    if (nl > 0 && ok_pos &&
+                        !word_in_list(ns, nl, KW_C, false) &&
+                        !word_in_list(ns, nl, KW_CPP, false)) {
+                        name = ns;
+                        name_len = nl;
+                        kind = (lang == WSAP_LANG_CPP && in_class_body)
+                                   ? WSAP_SYM_METHOD
+                                   : WSAP_SYM_FUNCTION;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!name || name_len == 0) {
+        return false;
+    }
+
+    size_t idx = syn->sym_count;
+    push_symbol(syn, name, name_len, kind, (uint32_t)li, (uint32_t)li, p,
+                sym_depth);
+    if (syn->sym_count > idx) {
+        *out_sym_idx = idx;
+        *out_sym_kind = kind;
+        *out_expects_brace = expects_brace;
+        return true;
+    }
+    return false;
+}
+
+static bool lang_uses_brace_folding(enum wsap_lang lang)
+{
+    switch (lang) {
+    case WSAP_LANG_C:
+    case WSAP_LANG_CPP:
+    case WSAP_LANG_RUST:
+    case WSAP_LANG_JS:
+    case WSAP_LANG_TS:
+    case WSAP_LANG_GO:
+    case WSAP_LANG_ZIG:
+    case WSAP_LANG_JSON:
+    case WSAP_LANG_CSS:
+    case WSAP_LANG_SHELL:
+    case WSAP_LANG_SQL:
+    case WSAP_LANG_PLAIN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool lang_has_brace_symbols(enum wsap_lang lang)
+{
+    return lang == WSAP_LANG_C || lang == WSAP_LANG_CPP ||
+           lang == WSAP_LANG_RUST || lang == WSAP_LANG_GO ||
+           lang == WSAP_LANG_ZIG || lang == WSAP_LANG_JS ||
+           lang == WSAP_LANG_TS;
+}
+
+static void extract_brace_folds_and_symbols(struct wsap_syntax *syn)
 {
     struct brace_entry stack[128];
     size_t sp = 0;
+    uint32_t sym_depth = 0;
+    size_t pending_sym_idx = SIZE_MAX;
+    uint8_t pending_sym_kind = WSAP_SYM_FUNCTION;
+    uint32_t pending_sym_line = 0;
     bool in_cmt = false;
     uint32_t cmt_start = 0;
+    bool in_md_fence = false;
+
+    bool do_braces = lang_uses_brace_folding(syn->lang);
+    bool do_brace_syms = lang_has_brace_symbols(syn->lang);
+    bool has_c_cmt = lang_has_c_comments(syn->lang);
+    bool has_sl = lang_has_slash_slash(syn->lang);
+    bool has_hash = lang_has_hash_comment(syn->lang);
+    bool has_bt = (syn->lang == WSAP_LANG_JS || syn->lang == WSAP_LANG_TS ||
+                   syn->lang == WSAP_LANG_GO);
+    bool bt_esc = (syn->lang != WSAP_LANG_GO);
+    bool nested_cmt = (syn->lang == WSAP_LANG_RUST);
 
     for (size_t li = 0; li < syn->line_count; li++) {
         uint32_t ls = syn->line_starts[li];
         uint32_t ll = line_length_no_eol(syn, li);
         const char *line = syn->buf + ls;
 
-        uint8_t entry = (li < syn->line_count) ? syn->line_states[li] : LEX_NORMAL;
-        bool starts_in_cmt = (state_mode(entry) == LEX_BLOCK_CMT ||
-                              state_mode(entry) == LEX_HTML_CMT ||
-                              state_mode(entry) == LEX_LUA_LONG_CMT);
+        uint8_t entry = syn->line_states[li];
+        enum lex_mode mode = state_mode(entry);
+        uint8_t cdepth = state_depth(entry);
+
+        bool starts_in_cmt =
+            (mode == LEX_BLOCK_CMT || mode == LEX_HTML_CMT);
         if (starts_in_cmt && !in_cmt) {
             in_cmt = true;
             cmt_start = (li > 0) ? (uint32_t)(li - 1) : 0;
@@ -1436,265 +3074,266 @@ static void extract_lexer_folds_and_symbols(struct wsap_syntax *syn)
             in_cmt = false;
         }
 
-        if (state_mode(entry) == LEX_NORMAL) {
+        if (mode == LEX_NORMAL) {
             uint32_t p = 0;
-            while (p < ll && (line[p] == ' ' || line[p] == '\t')) p++;
-
-            /* Extract common symbol declarations. */
-            if (syn->lang == WSAP_LANG_MARKDOWN && p < ll && line[p] == '#') {
-                uint32_t lvl = 0;
-                while (p + lvl < ll && line[p + lvl] == '#') lvl++;
-                if (p + lvl < ll && line[p + lvl] == ' ') {
-                    push_symbol(syn, line + p + lvl + 1, ll - (p + lvl + 1),
-                                WSAP_SYM_HEADING, (uint32_t)li, (uint32_t)li, p,
-                                lvl > 0 ? lvl - 1 : 0);
-                }
-            } else if (syn->lang == WSAP_LANG_TOML && p < ll &&
-                       line[p] == '[') {
-                uint32_t end = p + 1;
-                while (end < ll && line[end] != ']') end++;
-                if (end > p + 1) {
-                    push_symbol(syn, line + p + 1, end - (p + 1),
-                                WSAP_SYM_SECTION, (uint32_t)li, (uint32_t)li, p,
-                                0);
-                }
-            } else if (syn->lang == WSAP_LANG_PYTHON) {
-                const char *kw = NULL;
-                uint8_t sk = WSAP_SYM_FUNCTION;
-                uint32_t q = p;
-                if (ll - q >= 6 && strncmp(line + q, "async ", 6) == 0) q += 6;
-                if (ll - q >= 4 && strncmp(line + q, "def ", 4) == 0) {
-                    kw = line + q + 4;
-                    sk = p > 0 ? WSAP_SYM_METHOD : WSAP_SYM_FUNCTION;
-                } else if (ll - q >= 6 && strncmp(line + q, "class ", 6) == 0) {
-                    kw = line + q + 6;
-                    sk = WSAP_SYM_CLASS;
-                }
-                if (kw) {
-                    size_t nl = 0;
-                    const char *end = line + ll;
-                    while (kw + nl < end && is_ident_cont(kw[nl])) nl++;
-                    push_symbol(syn, kw, nl, sk, (uint32_t)li, (uint32_t)li, p,
-                                p / 4);
-                }
-            } else if (syn->lang == WSAP_LANG_RUST || syn->lang == WSAP_LANG_GO ||
-                       syn->lang == WSAP_LANG_ZIG || syn->lang == WSAP_LANG_JS ||
-                       syn->lang == WSAP_LANG_TS || syn->lang == WSAP_LANG_LUA ||
-                       syn->lang == WSAP_LANG_CPP || syn->lang == WSAP_LANG_C) {
-                const char *rest = line + p;
-                uint32_t rlen = ll - p;
-                const char *prefixes[] = {
-                    "pub fn ", "fn ", "export function ", "function ", "local function ",
-                    "func ", "pub struct ", "struct ", "pub enum ", "enum ",
-                    "export class ", "class ", "export interface ", "interface ",
-                    "pub trait ", "trait ", "pub mod ", "mod ", "type ", NULL
-                };
-                uint8_t kinds[] = {
-                    WSAP_SYM_FUNCTION, WSAP_SYM_FUNCTION, WSAP_SYM_FUNCTION,
-                    WSAP_SYM_FUNCTION, WSAP_SYM_FUNCTION, WSAP_SYM_FUNCTION,
-                    WSAP_SYM_STRUCT, WSAP_SYM_STRUCT, WSAP_SYM_ENUM,
-                    WSAP_SYM_ENUM, WSAP_SYM_CLASS, WSAP_SYM_CLASS,
-                    WSAP_SYM_INTERFACE, WSAP_SYM_INTERFACE, WSAP_SYM_INTERFACE,
-                    WSAP_SYM_INTERFACE, WSAP_SYM_MODULE, WSAP_SYM_MODULE,
-                    WSAP_SYM_TYPE
-                };
-                bool matched_prefix = false;
-                for (size_t k = 0; prefixes[k] != NULL; k++) {
-                    size_t pl = strlen(prefixes[k]);
-                    if (rlen > pl && strncmp(rest, prefixes[k], pl) == 0) {
-                        const char *ns = rest + pl;
-                        size_t nl = 0;
-                        while (pl + nl < rlen &&
-                               (is_ident_cont(ns[nl]) || ns[nl] == '.' ||
-                                ns[nl] == ':')) {
-                            nl++;
-                        }
-                        if (nl > 0) {
-                            push_symbol(syn, ns, nl, kinds[k], (uint32_t)li,
-                                        (uint32_t)li, p, (uint32_t)sp);
-                            matched_prefix = true;
-                        }
-                        break;
-                    }
-                }
-                if (!matched_prefix &&
-                    (syn->lang == WSAP_LANG_C || syn->lang == WSAP_LANG_CPP) &&
-                    sp == 0) {
-                    /* Heuristic for top-level C/C++ function definitions. */
-                    const char *lp = memchr(rest, '(', rlen);
-                    const char *lb = memchr(rest, '{', rlen);
-                    if (lp && lb && lp > rest && lb > lp &&
-                        memchr(rest, ';', (size_t)(lb - rest)) == NULL) {
-                        const char *ne = lp;
-                        while (ne > rest && isspace((unsigned char)ne[-1])) {
-                            ne--;
-                        }
-                        const char *ns = ne;
-                        while (ns > rest &&
-                               (is_ident_cont(ns[-1]) || ns[-1] == ':')) {
-                            ns--;
-                        }
-                        size_t nl = (size_t)(ne - ns);
-                        if (nl > 0 && ns > rest &&
-                            !word_in_list(ns, nl, KW_C, false) &&
-                            !word_in_list(ns, nl, KW_CPP, false)) {
-                            push_symbol(syn, ns, nl, WSAP_SYM_FUNCTION,
-                                        (uint32_t)li, (uint32_t)li, p, 0);
-                        }
-                    }
-                }
-            } else if (syn->lang == WSAP_LANG_MAKEFILE && p == 0 && ll > 0 &&
-                       is_ident_start(line[0])) {
-                uint32_t e = 0;
-                while (e < ll && (is_ident_cont(line[e]) || line[e] == '-' ||
-                                  line[e] == '.')) {
-                    e++;
-                }
-                if (e < ll && line[e] == ':' &&
-                    (e + 1 >= ll || line[e + 1] != '=')) {
-                    push_symbol(syn, line, e, WSAP_SYM_FUNCTION, (uint32_t)li,
-                                (uint32_t)li, 0, 0);
-                }
-            } else if (syn->lang == WSAP_LANG_DIFF &&
-                       strncmp(line, "@@", 2) == 0) {
-                push_symbol(syn, line, ll, WSAP_SYM_SECTION, (uint32_t)li,
-                            (uint32_t)li, 0, 0);
+            while (p < ll && (line[p] == ' ' || line[p] == '\t')) {
+                p++;
             }
 
-            /* Track brace pairs for folding (ignoring strings/comments). */
-            char quote = 0;
-            for (uint32_t j = 0; j < ll; j++) {
-                char c = line[j];
-                char n1 = (j + 1 < ll) ? line[j + 1] : '\0';
-                if (quote) {
-                    if (c == '\\' && j + 1 < ll) j++;
-                    else if (c == quote) quote = 0;
-                    continue;
-                }
-                if (lang_has_slash_slash(syn->lang) && c == '/' && n1 == '/') {
-                    break;
-                }
-                if (lang_has_hash_comment(syn->lang) && c == '#') {
-                    break;
-                }
-                if (c == '"' || c == '\'') {
-                    quote = c;
-                    continue;
-                }
-                if (c == '{') {
-                    if (sp < 128) {
-                        size_t sym_idx = SIZE_MAX;
-                        if (syn->sym_count > 0 &&
-                            syn->symbols[syn->sym_count - 1].start_line ==
-                                (uint32_t)li) {
-                            sym_idx = syn->sym_count - 1;
-                        }
-                        stack[sp].line = (uint32_t)li;
-                        stack[sp].depth = (uint32_t)sp;
-                        stack[sp].sym_idx = sym_idx;
-                        sp++;
+            if (pending_sym_idx != SIZE_MAX && (uint32_t)li > pending_sym_line &&
+                p < ll && line[p] != '{') {
+                pending_sym_idx = SIZE_MAX;
+            }
+
+            if (syn->lang == WSAP_LANG_MARKDOWN) {
+                if (p + 2 < ll && line[p] == '`' && line[p + 1] == '`' &&
+                    line[p + 2] == '`') {
+                    in_md_fence = !in_md_fence;
+                } else if (!in_md_fence && p < ll && line[p] == '#') {
+                    uint32_t lvl = 0;
+                    while (p + lvl < ll && line[p + lvl] == '#') lvl++;
+                    if (p + lvl < ll && line[p + lvl] == ' ') {
+                        push_symbol(syn, line + p + lvl + 1,
+                                    ll - (p + lvl + 1), WSAP_SYM_HEADING,
+                                    (uint32_t)li, (uint32_t)li, p,
+                                    lvl > 0 ? lvl - 1 : 0);
                     }
-                } else if (c == '}' && sp > 0) {
-                    sp--;
-                    push_fold(syn, stack[sp].line, (uint32_t)li,
-                              stack[sp].depth, WSAP_FOLD_BLOCK);
-                    if (stack[sp].sym_idx != SIZE_MAX &&
-                        stack[sp].sym_idx < syn->sym_count &&
+                }
+                continue;
+            } else if (syn->lang == WSAP_LANG_TOML) {
+                if (p < ll && line[p] == '[') {
+                    uint32_t s = p + 1;
+                    if (s < ll && line[s] == '[') s++;
+                    uint32_t end = s;
+                    while (end < ll && line[end] != ']') end++;
+                    if (end > s) {
+                        push_symbol(syn, line + s, end - s, WSAP_SYM_SECTION,
+                                    (uint32_t)li, (uint32_t)li, p, 0);
+                    }
+                }
+                continue;
+            } else if (syn->lang == WSAP_LANG_MAKEFILE) {
+                if (p == 0 && ll > 0 && is_ident_start(line[0])) {
+                    uint32_t e = 0;
+                    while (e < ll && (is_ident_cont(line[e]) ||
+                                      line[e] == '-' || line[e] == '.')) {
+                        e++;
+                    }
+                    if (e < ll && line[e] == ':' &&
+                        (e + 1 >= ll || line[e + 1] != '=')) {
+                        push_symbol(syn, line, e, WSAP_SYM_FUNCTION,
+                                    (uint32_t)li, (uint32_t)li, 0, 0);
+                    }
+                }
+                continue;
+            } else if (syn->lang == WSAP_LANG_DIFF) {
+                if (ll >= 2 && line[0] == '@' && line[1] == '@') {
+                    push_symbol(syn, line, ll, WSAP_SYM_SECTION, (uint32_t)li,
+                                (uint32_t)li, 0, 0);
+                }
+                continue;
+            } else if (do_brace_syms && p < ll) {
+                size_t new_sym_idx = SIZE_MAX;
+                uint8_t new_sym_kind = WSAP_SYM_FUNCTION;
+                bool expects_brace = false;
+                if (extract_brace_line_symbol(syn, li, line, ll, p, sp, stack,
+                                              sym_depth, &new_sym_idx,
+                                              &new_sym_kind, &expects_brace)) {
+                    if (expects_brace) {
+                        pending_sym_idx = new_sym_idx;
+                        pending_sym_kind = new_sym_kind;
+                        pending_sym_line = (uint32_t)li;
+                    } else {
+                        pending_sym_idx = SIZE_MAX;
+                    }
+                }
+            }
+        }
+
+        if (!do_braces) {
+            continue;
+        }
+
+        /* Track brace pairs for folding and symbol nesting (ignoring
+         * strings, backticks, lifetimes, and line/block comments). */
+        uint32_t j = 0;
+        if (mode == LEX_BLOCK_CMT) {
+            while (j < ll) {
+                if (nested_cmt && j + 1 < ll && line[j] == '/' &&
+                    line[j + 1] == '*') {
+                    cdepth++;
+                    j += 2;
+                } else if (j + 1 < ll && line[j] == '*' && line[j + 1] == '/') {
+                    j += 2;
+                    if (cdepth <= 1) {
+                        mode = LEX_NORMAL;
+                        cdepth = 0;
+                        break;
+                    }
+                    cdepth--;
+                } else {
+                    j++;
+                }
+            }
+            if (mode != LEX_NORMAL) {
+                continue;
+            }
+        } else if (mode == LEX_BACKTICK) {
+            while (j < ll) {
+                if (bt_esc && line[j] == '\\' && j + 1 < ll) {
+                    j += 2;
+                } else if (line[j] == '`') {
+                    j++;
+                    mode = LEX_NORMAL;
+                    break;
+                } else {
+                    j++;
+                }
+            }
+            if (mode != LEX_NORMAL) {
+                continue;
+            }
+        } else if (mode != LEX_NORMAL) {
+            continue;
+        }
+
+        while (j < ll) {
+            char c = line[j];
+            if (c == '/') {
+                if (j + 1 < ll && has_sl && line[j + 1] == '/') {
+                    break;
+                }
+                if (j + 1 < ll && has_c_cmt && line[j + 1] == '*') {
+                    j += 2;
+                    uint8_t d = 1;
+                    while (j < ll) {
+                        if (nested_cmt && j + 1 < ll && line[j] == '/' &&
+                            line[j + 1] == '*') {
+                            d++;
+                            j += 2;
+                        } else if (j + 1 < ll && line[j] == '*' &&
+                                   line[j + 1] == '/') {
+                            j += 2;
+                            if (d <= 1) {
+                                d = 0;
+                                break;
+                            }
+                            d--;
+                        } else {
+                            j++;
+                        }
+                    }
+                    if (d > 0) {
+                        break;
+                    }
+                    continue;
+                }
+                j++;
+                continue;
+            }
+            if (has_hash && c == '#') {
+                break;
+            }
+            if (syn->lang == WSAP_LANG_SQL && c == '-' && j + 1 < ll &&
+                line[j + 1] == '-') {
+                break;
+            }
+            if (c == '`' && has_bt) {
+                j++;
+                while (j < ll) {
+                    if (bt_esc && line[j] == '\\' && j + 1 < ll) {
+                        j += 2;
+                    } else if (line[j] == '`') {
+                        j++;
+                        break;
+                    } else {
+                        j++;
+                    }
+                }
+                continue;
+            }
+            if (c == '\'' && syn->lang == WSAP_LANG_RUST) {
+                j = scan_rust_apostrophe(line, ll, j, NULL);
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                char q = c;
+                j++;
+                while (j < ll) {
+                    if (line[j] == '\\' && j + 1 < ll) {
+                        j += 2;
+                    } else if (line[j] == q) {
+                        j++;
+                        break;
+                    } else {
+                        j++;
+                    }
+                }
+                continue;
+            }
+            if (c == ';') {
+                if (pending_sym_idx != SIZE_MAX) {
+                    pending_sym_idx = SIZE_MAX;
+                }
+                j++;
+                continue;
+            }
+            if (c == '{') {
+                size_t attached = SIZE_MAX;
+                uint8_t attached_kind = WSAP_SYM_FUNCTION;
+                if (pending_sym_idx != SIZE_MAX) {
+                    attached = pending_sym_idx;
+                    attached_kind = pending_sym_kind;
+                    pending_sym_idx = SIZE_MAX;
+                }
+                if (sp < 128) {
+                    stack[sp].line = (uint32_t)li;
+                    stack[sp].fold_depth = (uint32_t)sp;
+                    stack[sp].sym_idx = attached;
+                    stack[sp].sym_kind = attached_kind;
+                    sp++;
+                    if (attached != SIZE_MAX) {
+                        sym_depth++;
+                    }
+                }
+                j++;
+                continue;
+            }
+            if (c == '}' && sp > 0) {
+                sp--;
+                push_fold(syn, stack[sp].line, (uint32_t)li,
+                          stack[sp].fold_depth, WSAP_FOLD_BLOCK);
+                if (stack[sp].sym_idx != SIZE_MAX) {
+                    if (sym_depth > 0) {
+                        sym_depth--;
+                    }
+                    if (stack[sp].sym_idx < syn->sym_count &&
                         syn->symbols[stack[sp].sym_idx].end_line <
                             (uint32_t)li) {
                         syn->symbols[stack[sp].sym_idx].end_line = (uint32_t)li;
                     }
                 }
-            }
-        }
-    }
-
-    /* Simple indentation-based folding for Python and YAML. */
-    if (syn->lang == WSAP_LANG_PYTHON || syn->lang == WSAP_LANG_YAML) {
-        for (size_t li = 0; li < syn->line_count; li++) {
-            uint32_t ls = syn->line_starts[li];
-            uint32_t ll = line_length_no_eol(syn, li);
-            const char *line = syn->buf + ls;
-            uint32_t ind = 0;
-            while (ind < ll && (line[ind] == ' ' || line[ind] == '\t')) ind++;
-            if (ind == ll || line[ind] == '#') {
+                j++;
                 continue;
             }
-            if (ll > 0 && line[ll - 1] == ':') {
-                uint32_t end = (uint32_t)li;
-                for (size_t k = li + 1; k < syn->line_count; k++) {
-                    uint32_t kl = line_length_no_eol(syn, k);
-                    const char *klp = syn->buf + syn->line_starts[k];
-                    uint32_t kind = 0;
-                    while (kind < kl && (klp[kind] == ' ' || klp[kind] == '\t')) {
-                        kind++;
-                    }
-                    if (kind == kl) {
-                        continue;
-                    }
-                    if (kind > ind) {
-                        end = (uint32_t)k;
-                    } else {
-                        break;
-                    }
-                }
-                if (end > li) {
-                    push_fold(syn, (uint32_t)li, end, ind / 4, WSAP_FOLD_BLOCK);
-                    for (size_t si = 0; si < syn->sym_count; si++) {
-                        if (syn->symbols[si].start_line == (uint32_t)li &&
-                            syn->symbols[si].end_line < end) {
-                            syn->symbols[si].end_line = end;
-                        }
-                    }
-                }
-            }
+            j++;
         }
     }
 
-    /* Keyword block folding for Lua when tree-sitter is unavailable. */
+    if (in_cmt && syn->line_count > 0) {
+        push_fold(syn, cmt_start, (uint32_t)(syn->line_count - 1),
+                  (uint32_t)sp, WSAP_FOLD_COMMENT);
+    }
+}
+
+static void extract_lexer_folds_and_symbols(struct wsap_syntax *syn)
+{
     if (syn->lang == WSAP_LANG_LUA) {
-        size_t lsp = 0;
-        for (size_t li = 0; li < syn->line_count; li++) {
-            uint32_t ll = line_length_no_eol(syn, li);
-            const char *line = syn->buf + syn->line_starts[li];
-            uint32_t p = 0;
-            while (p < ll && (line[p] == ' ' || line[p] == '\t')) p++;
-            const char *rest = line + p;
-            uint32_t rlen = ll - p;
-            bool opens = (rlen >= 9 && strncmp(rest, "function ", 9) == 0) ||
-                         (rlen >= 15 && strncmp(rest, "local function ", 15) == 0) ||
-                         (rlen >= 3 && strncmp(rest, "if ", 3) == 0) ||
-                         (rlen >= 4 && strncmp(rest, "for ", 4) == 0) ||
-                         (rlen >= 6 && strncmp(rest, "while ", 6) == 0) ||
-                         (rlen >= 2 && strncmp(rest, "do", 2) == 0 &&
-                          (rlen == 2 || isspace((unsigned char)rest[2]))) ||
-                         (rlen >= 6 && strncmp(rest, "repeat", 6) == 0 &&
-                          (rlen == 6 || isspace((unsigned char)rest[6])));
-            bool closes = (rlen >= 3 && strncmp(rest, "end", 3) == 0 &&
-                           (rlen == 3 || !is_ident_cont(rest[3]))) ||
-                          (rlen >= 5 && strncmp(rest, "until", 5) == 0 &&
-                           (rlen == 5 || !is_ident_cont(rest[5])));
-            if (opens && !closes && lsp < 128) {
-                size_t sym_idx = SIZE_MAX;
-                if (syn->sym_count > 0 &&
-                    syn->symbols[syn->sym_count - 1].start_line == (uint32_t)li) {
-                    sym_idx = syn->sym_count - 1;
-                }
-                stack[lsp].line = (uint32_t)li;
-                stack[lsp].depth = (uint32_t)lsp;
-                stack[lsp].sym_idx = sym_idx;
-                lsp++;
-            } else if (closes && !opens && lsp > 0) {
-                lsp--;
-                push_fold(syn, stack[lsp].line, (uint32_t)li, stack[lsp].depth,
-                          WSAP_FOLD_BLOCK);
-                if (stack[lsp].sym_idx != SIZE_MAX &&
-                    stack[lsp].sym_idx < syn->sym_count &&
-                    syn->symbols[stack[lsp].sym_idx].end_line < (uint32_t)li) {
-                    syn->symbols[stack[lsp].sym_idx].end_line = (uint32_t)li;
-                }
-            }
-        }
+        extract_lua_folds_and_symbols(syn);
+    } else if (syn->lang == WSAP_LANG_PYTHON || syn->lang == WSAP_LANG_YAML) {
+        extract_indent_folds_and_symbols(syn);
+    } else {
+        extract_brace_folds_and_symbols(syn);
     }
 }
 
@@ -2163,7 +3802,8 @@ struct wsap_syntax *wsap_syntax_create(enum wsap_lang lang)
     if (!syn) {
         return NULL;
     }
-    syn->lang = (lang >= 0 && lang < WSAP_LANG_COUNT) ? lang : WSAP_LANG_PLAIN;
+    syn->lang =
+        ((int)lang >= 0 && lang < WSAP_LANG_COUNT) ? lang : WSAP_LANG_PLAIN;
 #ifdef WSAP_HAS_TREE_SITTER
     const TSLanguage *tsl = ts_language_for(syn->lang);
     if (tsl) {
@@ -2202,9 +3842,11 @@ void wsap_syntax_set_lang(struct wsap_syntax *syn, enum wsap_lang lang)
     if (!syn) {
         return;
     }
-    syn->lang = (lang >= 0 && lang < WSAP_LANG_COUNT) ? lang : WSAP_LANG_PLAIN;
+    syn->lang =
+        ((int)lang >= 0 && lang < WSAP_LANG_COUNT) ? lang : WSAP_LANG_PLAIN;
     syn->fold_count = 0;
     syn->sym_count = 0;
+    syn->line_states_valid = false;
 #ifdef WSAP_HAS_TREE_SITTER
     if (syn->tree) {
         ts_tree_delete(syn->tree);
@@ -2251,17 +3893,7 @@ bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len)
     if (!rebuild_line_index(syn)) {
         return false;
     }
-    if (!grow_buf((void **)&syn->line_states, &syn->state_cap, syn->line_count,
-                  sizeof(*syn->line_states))) {
-        return false;
-    }
-    uint8_t state = LEX_NORMAL;
-    for (size_t li = 0; li < syn->line_count; li++) {
-        syn->line_states[li] = state;
-        uint32_t ll = line_length_no_eol(syn, li);
-        state = lex_line_impl(syn->lang, syn->buf + syn->line_starts[li], ll,
-                              state, NULL, 0, NULL);
-    }
+    syn->line_states_valid = false;
 
 #ifdef WSAP_HAS_TREE_SITTER
     if (syn->using_ts && syn->parser && syn->len <= UINT32_MAX) {
@@ -2280,6 +3912,23 @@ bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len)
         }
     }
 #endif
+
+    if (!grow_buf((void **)&syn->line_states, &syn->state_cap, syn->line_count,
+                  sizeof(*syn->line_states))) {
+        return false;
+    }
+    if (!lang_has_multiline_state(syn->lang)) {
+        memset(syn->line_states, LEX_NORMAL, syn->line_count);
+    } else {
+        uint8_t state = LEX_NORMAL;
+        for (size_t li = 0; li < syn->line_count; li++) {
+            syn->line_states[li] = state;
+            uint32_t ll = line_length_no_eol(syn, li);
+            state = lex_line_state_only(
+                syn->lang, syn->buf + syn->line_starts[li], ll, state);
+        }
+    }
+    syn->line_states_valid = true;
     extract_lexer_folds_and_symbols(syn);
     return true;
 }
@@ -2343,9 +3992,11 @@ size_t wsap_syntax_tokens_for_line(const struct wsap_syntax *syn,
     if (!utf8_line) {
         return 0;
     }
-    uint8_t entry = (line_idx < syn->line_count && syn->line_states)
-                        ? syn->line_states[line_idx]
-                        : LEX_NORMAL;
+    uint8_t entry =
+        (syn->line_states_valid && line_idx < syn->line_count &&
+         syn->line_states)
+            ? syn->line_states[line_idx]
+            : LEX_NORMAL;
     size_t count = 0;
     lex_line_impl(syn->lang, utf8_line, line_len, entry, out_toks, max_toks,
                   &count);

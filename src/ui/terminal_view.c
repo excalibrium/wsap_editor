@@ -220,15 +220,662 @@ static uint16_t map_ui_key_to_vtcore(uint8_t key)
     }
 }
 
-static wui_tk_color resolve_vt_color(const struct wsap_vtcore_view *v,
-                                     wsap_vtcore_color c,
-                                     wui_tk_color fallback)
+struct term_bg_span {
+    int32_t x0;
+    int32_t x1;
+    wui_tk_color color;
+};
+
+struct term_text_run {
+    int32_t x0;
+    int32_t x1;
+    uint32_t text_off;
+    uint32_t text_len;
+    wui_tk_color fg;
+    uint8_t style_idx; /* bit 0 = bold, bit 1 = italic */
+};
+
+enum term_decor_kind {
+    TERM_DECOR_UNDERLINE_SINGLE = 1,
+    TERM_DECOR_UNDERLINE_DOUBLE = 2,
+    TERM_DECOR_UNDERLINE_CURLY  = 3,
+    TERM_DECOR_STRIKE           = 4,
+};
+
+struct term_decor_span {
+    int32_t x0;
+    int32_t x1;
+    wui_tk_color color;
+    uint8_t kind;
+};
+
+struct term_row_cache {
+    uint64_t row_key;
+    int32_t sel_begin;
+    int32_t sel_end;
+    bool valid;
+
+    struct term_bg_span *bgs;
+    uint32_t bg_count;
+    uint32_t bg_cap;
+
+    struct term_text_run *texts;
+    uint32_t text_count;
+    uint32_t text_cap;
+
+    struct term_decor_span *decors;
+    uint32_t decor_count;
+    uint32_t decor_cap;
+
+    char *utf8;
+    uint32_t utf8_len;
+    uint32_t utf8_cap;
+};
+
+struct wsap_term_render_cache {
+    wui_tk_color palette_lut[WSAP_VTCORE_PALETTE_SIZE];
+    uint8_t palette_set[WSAP_VTCORE_PALETTE_SIZE];
+    wui_tk_color default_bg;
+    wui_tk_color default_fg;
+    bool palette_valid;
+    uint64_t palette_version;
+    const wsap_theme *palette_theme;
+    wui_tk_color palette_panel;
+    wui_tk_color palette_fg;
+
+    bool valid;
+    const struct wsap_term *term;
+    const wsap_theme *theme;
+    wui_tk_color theme_panel;
+    wui_tk_color theme_fg;
+    wui_tk_color theme_selection;
+    int font_size_px;
+    float mono_scale;
+    uint64_t mono_font_epoch;
+    float mono_advance;
+    int cell_w;
+    int cell_h;
+    int pad_x;
+    int cols;
+    int rows;
+    uint64_t row_palette_version;
+    bool reverse_video;
+
+    uint64_t last_snap_version;
+    int last_scroll_offset;
+
+    struct term_row_cache *row_entries;
+    int row_cap;
+};
+
+static void term_render_cache_free(struct wsap_term_render_cache *rc)
 {
-    uint32_t argb = wsap_vtcore_view_color(v, c);
-    if (argb == 0u) {
+    if (!rc) {
+        return;
+    }
+    for (int i = 0; i < rc->row_cap; i++) {
+        free(rc->row_entries[i].bgs);
+        free(rc->row_entries[i].texts);
+        free(rc->row_entries[i].decors);
+        free(rc->row_entries[i].utf8);
+    }
+    free(rc->row_entries);
+    free(rc);
+}
+
+static void term_render_cache_sync_palette(struct wsap_term_render_cache *rc,
+                                           const struct wsap_vtcore_view *v,
+                                           const wsap_theme *th)
+{
+    if (rc->palette_valid &&
+        rc->palette_version == v->palette_version &&
+        rc->palette_theme == th &&
+        wui_tk_color_eq(rc->palette_panel, th->panel) &&
+        wui_tk_color_eq(rc->palette_fg, th->fg)) {
+        return;
+    }
+    if (v->palette) {
+        for (int i = 0; i < WSAP_VTCORE_PALETTE_SIZE; i++) {
+            uint32_t argb = v->palette[i];
+            if (argb != 0u) {
+                rc->palette_lut[i] = wui_tk_color_from_argb32(argb);
+                rc->palette_set[i] = 1u;
+            } else {
+                rc->palette_lut[i] = (wui_tk_color){ 0 };
+                rc->palette_set[i] = 0u;
+            }
+        }
+    } else {
+        memset(rc->palette_set, 0, sizeof(rc->palette_set));
+    }
+    rc->default_bg = rc->palette_set[WSAP_VTCORE_PALETTE_BG]
+        ? rc->palette_lut[WSAP_VTCORE_PALETTE_BG] : th->panel;
+    rc->default_fg = rc->palette_set[WSAP_VTCORE_PALETTE_FG]
+        ? rc->palette_lut[WSAP_VTCORE_PALETTE_FG] : th->fg;
+    rc->palette_valid = true;
+    rc->palette_version = v->palette_version;
+    rc->palette_theme = th;
+    rc->palette_panel = th->panel;
+    rc->palette_fg = th->fg;
+}
+
+static inline wui_tk_color resolve_vt_color_cached(const struct wsap_term_render_cache *rc,
+                                                   wsap_vtcore_color c,
+                                                   wui_tk_color fallback)
+{
+    if (wsap_vtcore_color_is_slot(c)) {
+        uint32_t idx = c & WSAP_VTCORE_COLOR_SLOT_INDEX;
+        if (idx < WSAP_VTCORE_PALETTE_SIZE && rc->palette_set[idx]) {
+            return rc->palette_lut[idx];
+        }
         return fallback;
     }
-    return wui_tk_color_from_argb32(argb);
+    if (c == 0u) {
+        return fallback;
+    }
+    return wui_tk_color_from_argb32(c);
+}
+
+static void term_row_cache_reverse(struct term_row_cache *arr, int lo, int hi)
+{
+    while (lo + 1 < hi) {
+        struct term_row_cache tmp = arr[lo];
+        arr[lo] = arr[hi - 1];
+        arr[hi - 1] = tmp;
+        lo++;
+        hi--;
+    }
+}
+
+static void term_row_cache_rotate(struct term_row_cache *arr, int rows, int shift)
+{
+    if (shift == 0 || rows <= 0) {
+        return;
+    }
+    if (shift >= rows || shift <= -rows) {
+        for (int i = 0; i < rows; i++) {
+            arr[i].valid = false;
+        }
+        return;
+    }
+    if (shift > 0) {
+        /* Content shifted up by shift rows: old[shift..rows-1] -> new[0..rows-shift-1]. */
+        term_row_cache_reverse(arr, 0, shift);
+        term_row_cache_reverse(arr, shift, rows);
+        term_row_cache_reverse(arr, 0, rows);
+        for (int i = rows - shift; i < rows; i++) {
+            arr[i].valid = false;
+        }
+    } else {
+        /* Content shifted down by d rows: old[0..rows-d-1] -> new[d..rows-1]. */
+        int d = -shift;
+        term_row_cache_reverse(arr, 0, rows - d);
+        term_row_cache_reverse(arr, rows - d, rows);
+        term_row_cache_reverse(arr, 0, rows);
+        for (int i = 0; i < d; i++) {
+            arr[i].valid = false;
+        }
+    }
+}
+
+static bool row_push_bg(struct term_row_cache *e, int32_t x0, int32_t x1, wui_tk_color color)
+{
+    if (e->bg_count > 0u) {
+        struct term_bg_span *prev = &e->bgs[e->bg_count - 1u];
+        if (prev->x1 == x0 && wui_tk_color_eq(prev->color, color)) {
+            prev->x1 = x1;
+            return true;
+        }
+    }
+    if (e->bg_count == e->bg_cap) {
+        uint32_t next = e->bg_cap ? e->bg_cap * 2u : 8u;
+        struct term_bg_span *grown = realloc(e->bgs, (size_t)next * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        e->bgs = grown;
+        e->bg_cap = next;
+    }
+    e->bgs[e->bg_count++] = (struct term_bg_span){ .x0 = x0, .x1 = x1, .color = color };
+    return true;
+}
+
+static bool row_push_text_run(struct term_row_cache *e, struct term_text_run run)
+{
+    if (e->text_count == e->text_cap) {
+        uint32_t next = e->text_cap ? e->text_cap * 2u : 8u;
+        struct term_text_run *grown = realloc(e->texts, (size_t)next * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        e->texts = grown;
+        e->text_cap = next;
+    }
+    e->texts[e->text_count++] = run;
+    return true;
+}
+
+static bool row_push_decor(struct term_row_cache *e, int32_t x0, int32_t x1,
+                           wui_tk_color color, uint8_t kind, int32_t *open_idx)
+{
+    if (*open_idx >= 0 && (uint32_t)*open_idx < e->decor_count) {
+        struct term_decor_span *prev = &e->decors[*open_idx];
+        if (prev->kind == kind && prev->x1 == x0 && wui_tk_color_eq(prev->color, color)) {
+            prev->x1 = x1;
+            return true;
+        }
+    }
+    if (e->decor_count == e->decor_cap) {
+        uint32_t next = e->decor_cap ? e->decor_cap * 2u : 8u;
+        struct term_decor_span *grown = realloc(e->decors, (size_t)next * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        e->decors = grown;
+        e->decor_cap = next;
+    }
+    *open_idx = (int32_t)e->decor_count;
+    e->decors[e->decor_count++] = (struct term_decor_span){
+        .x0 = x0, .x1 = x1, .color = color, .kind = kind,
+    };
+    return true;
+}
+
+static bool row_append_utf8(struct term_row_cache *e, const char *bytes, size_t len)
+{
+    if (len == 0u) {
+        return true;
+    }
+    if (len > UINT32_MAX - e->utf8_len) {
+        return false;
+    }
+    uint32_t need = e->utf8_len + (uint32_t)len;
+    if (need > e->utf8_cap) {
+        uint32_t next = e->utf8_cap ? e->utf8_cap : 128u;
+        while (next < need) {
+            next = (next > UINT32_MAX / 2u) ? need : next * 2u;
+        }
+        char *grown = realloc(e->utf8, (size_t)next);
+        if (!grown) {
+            return false;
+        }
+        e->utf8 = grown;
+        e->utf8_cap = next;
+    }
+    memcpy(e->utf8 + e->utf8_len, bytes, len);
+    e->utf8_len = need;
+    return true;
+}
+
+static bool term_row_cache_build(const wsap_terminal_view *view,
+                                 const struct wsap_term_render_cache *rc,
+                                 const struct wsap_vtcore_snapshot *snap,
+                                 const struct wsap_vtcore_view *v,
+                                 const wsap_theme *th, int y,
+                                 uint64_t row_key, int32_t sel_begin, int32_t sel_end,
+                                 struct term_row_cache *e)
+{
+    e->bg_count = 0u;
+    e->text_count = 0u;
+    e->decor_count = 0u;
+    e->utf8_len = 0u;
+    e->valid = false;
+
+    const struct wsap_vtcore_cell *row = wsap_vtcore_snapshot_row(snap, y);
+    if (!row) {
+        e->row_key = row_key;
+        e->sel_begin = sel_begin;
+        e->sel_end = sel_end;
+        e->valid = (row_key != 0u);
+        return true;
+    }
+
+    const wsap_vtcore_color *ul_colors = wsap_vtcore_snapshot_row_underline_colors(snap, y);
+    wui_tk_color default_bg = rc->default_bg;
+    wui_tk_color default_fg = rc->default_fg;
+    bool rev = v->reverse_video;
+    int cols = v->size.x;
+
+    bool run_open = false;
+    int32_t run_x0 = 0;
+    int32_t run_x1 = 0;
+    uint32_t run_utf8_start = 0u;
+    uint32_t run_utf8_end = 0u;
+    wui_tk_color run_fg = { 0 };
+    uint8_t run_style = 0u;
+    int run_trailing_spaces = 0;
+
+    int32_t open_ul_idx = -1;
+    int32_t open_strike_idx = -1;
+
+    for (int x = 0; x < cols; ) {
+        const struct wsap_vtcore_cell *cell = &row[x];
+        if (cell->width == 0 || (cell->attrs & WSAP_VTCORE_ATTR_WRAP_PAD) != 0u) {
+            if (run_open) {
+                if (run_utf8_end > run_utf8_start) {
+                    e->utf8_len = run_utf8_end;
+                    if (!row_push_text_run(e, (struct term_text_run){
+                            .x0 = run_x0, .x1 = run_x1,
+                            .text_off = run_utf8_start,
+                            .text_len = run_utf8_end - run_utf8_start,
+                            .fg = run_fg, .style_idx = run_style })) {
+                        return false;
+                    }
+                } else {
+                    e->utf8_len = run_utf8_start;
+                }
+                run_open = false;
+                run_trailing_spaces = 0;
+            }
+            open_ul_idx = -1;
+            open_strike_idx = -1;
+            x++;
+            continue;
+        }
+
+        int adv = cell->width > 1 ? cell->width : 1;
+        int32_t x0 = col_to_x(view, x);
+        int32_t x1 = col_to_x(view, x + adv);
+
+        wui_tk_color fg = resolve_vt_color_cached(rc, cell->fg, default_fg);
+        wui_tk_color bg = resolve_vt_color_cached(rc, cell->bg, default_bg);
+        if (rev) {
+            wui_tk_color tmp = fg;
+            fg = bg;
+            bg = tmp;
+        }
+        if (sel_end > sel_begin && x >= sel_begin && x < sel_end) {
+            bg = th->selection;
+        }
+        if (cell->attrs & WSAP_VTCORE_ATTR_FAINT) {
+            fg = wui_tk_color_scale_alpha(fg, 0.65f);
+        }
+
+        if (!wui_tk_color_eq(bg, default_bg)) {
+            if (!row_push_bg(e, x0, x1, bg)) {
+                return false;
+            }
+        }
+
+        if (cell->attrs & WSAP_VTCORE_ATTR_CONCEAL) {
+            if (run_open) {
+                if (run_utf8_end > run_utf8_start) {
+                    e->utf8_len = run_utf8_end;
+                    if (!row_push_text_run(e, (struct term_text_run){
+                            .x0 = run_x0, .x1 = run_x1,
+                            .text_off = run_utf8_start,
+                            .text_len = run_utf8_end - run_utf8_start,
+                            .fg = run_fg, .style_idx = run_style })) {
+                        return false;
+                    }
+                } else {
+                    e->utf8_len = run_utf8_start;
+                }
+                run_open = false;
+                run_trailing_spaces = 0;
+            }
+            open_ul_idx = -1;
+            open_strike_idx = -1;
+            x += adv;
+            continue;
+        }
+
+        uint8_t style_idx = (uint8_t)(((cell->attrs & WSAP_VTCORE_ATTR_BOLD) ? 1u : 0u) |
+                                      ((cell->attrs & WSAP_VTCORE_ATTR_ITALIC) ? 2u : 0u));
+        bool is_blank = (cell->text == 0u || cell->text == ' ');
+
+        if (run_open) {
+            bool can_continue = (adv == 1) &&
+                                wui_tk_color_eq(fg, run_fg) &&
+                                style_idx == run_style &&
+                                (!is_blank || run_trailing_spaces < 8) &&
+                                (e->utf8_len - run_utf8_start) < 960u;
+            if (!can_continue) {
+                if (run_utf8_end > run_utf8_start) {
+                    e->utf8_len = run_utf8_end;
+                    if (!row_push_text_run(e, (struct term_text_run){
+                            .x0 = run_x0, .x1 = run_x1,
+                            .text_off = run_utf8_start,
+                            .text_len = run_utf8_end - run_utf8_start,
+                            .fg = run_fg, .style_idx = run_style })) {
+                        return false;
+                    }
+                } else {
+                    e->utf8_len = run_utf8_start;
+                }
+                run_open = false;
+                run_trailing_spaces = 0;
+            }
+        }
+
+        if (!is_blank) {
+            if (!run_open) {
+                run_open = true;
+                run_x0 = x0;
+                run_utf8_start = e->utf8_len;
+                run_utf8_end = run_utf8_start;
+                run_fg = fg;
+                run_style = style_idx;
+                run_trailing_spaces = 0;
+            }
+            char u8[84];
+            size_t n = cell_to_utf8(snap, cell, u8, sizeof(u8));
+            if (!row_append_utf8(e, u8, n)) {
+                return false;
+            }
+            run_x1 = x1;
+            run_utf8_end = e->utf8_len;
+            run_trailing_spaces = 0;
+            if (adv > 1) {
+                if (!row_push_text_run(e, (struct term_text_run){
+                        .x0 = run_x0, .x1 = run_x1,
+                        .text_off = run_utf8_start,
+                        .text_len = run_utf8_end - run_utf8_start,
+                        .fg = run_fg, .style_idx = run_style })) {
+                    return false;
+                }
+                run_open = false;
+            }
+        } else if (run_open) {
+            char sp = ' ';
+            if (!row_append_utf8(e, &sp, 1u)) {
+                return false;
+            }
+            run_trailing_spaces++;
+        }
+
+        enum wsap_vtcore_underline ul = wsap_vtcore_attr_underline(cell->attrs);
+        if (ul != WSAP_VTCORE_UNDERLINE_NONE) {
+            uint8_t dkind = (ul == WSAP_VTCORE_UNDERLINE_CURLY)
+                ? TERM_DECOR_UNDERLINE_CURLY
+                : (ul == WSAP_VTCORE_UNDERLINE_DOUBLE
+                    ? TERM_DECOR_UNDERLINE_DOUBLE
+                    : TERM_DECOR_UNDERLINE_SINGLE);
+            wui_tk_color ulc = fg;
+            if (ul_colors && ul_colors[x] != WSAP_VTCORE_COLOR_NONE) {
+                ulc = resolve_vt_color_cached(rc, ul_colors[x], fg);
+            }
+            if (!row_push_decor(e, x0, x1, ulc, dkind, &open_ul_idx)) {
+                return false;
+            }
+        } else {
+            open_ul_idx = -1;
+        }
+
+        if ((cell->attrs & WSAP_VTCORE_ATTR_STRIKE) != 0u) {
+            if (!row_push_decor(e, x0, x1, fg, TERM_DECOR_STRIKE, &open_strike_idx)) {
+                return false;
+            }
+        } else {
+            open_strike_idx = -1;
+        }
+
+        x += adv;
+    }
+
+    if (run_open) {
+        if (run_utf8_end > run_utf8_start) {
+            e->utf8_len = run_utf8_end;
+            if (!row_push_text_run(e, (struct term_text_run){
+                    .x0 = run_x0, .x1 = run_x1,
+                    .text_off = run_utf8_start,
+                    .text_len = run_utf8_end - run_utf8_start,
+                    .fg = run_fg, .style_idx = run_style })) {
+                return false;
+            }
+        } else {
+            e->utf8_len = run_utf8_start;
+        }
+    }
+
+    e->row_key = row_key;
+    e->sel_begin = sel_begin;
+    e->sel_end = sel_end;
+    e->valid = (row_key != 0u);
+    return true;
+}
+
+static void term_row_cache_replay(const wsap_terminal_view *view,
+                                  wui_tk_paint_context *paint,
+                                  const struct term_row_cache *e,
+                                  int py, int cw, int ch,
+                                  float scale, int stroke, int thick,
+                                  const wui_tk_font_text_style mono_fonts[4])
+{
+    for (uint32_t i = 0u; i < e->bg_count; i++) {
+        const struct term_bg_span *bg = &e->bgs[i];
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ bg->x0, py, bg->x1 - bg->x0, ch }, bg->color);
+    }
+    for (uint32_t i = 0u; i < e->text_count; i++) {
+        const struct term_text_run *tr = &e->texts[i];
+        wui_tk_rect2i rect = { tr->x0, py, tr->x1 - tr->x0, ch };
+        wsap_mono_paint(paint, rect,
+                        wui_tk_str_from(e->utf8 + tr->text_off, tr->text_len),
+                        tr->fg, view->fonts, mono_fonts[tr->style_idx & 3u], cw);
+    }
+    for (uint32_t i = 0u; i < e->decor_count; i++) {
+        const struct term_decor_span *d = &e->decors[i];
+        int32_t w = d->x1 - d->x0;
+        if (d->kind == TERM_DECOR_UNDERLINE_CURLY) {
+            wui_tk_rect2i ur = { d->x0, py + ch - thick, w, thick };
+            wui_tk_scene_add_wavy_underline_px(paint->scene, ur, thick,
+                                               wui_tk_px(scale, 6), stroke, d->color);
+        } else if (d->kind == TERM_DECOR_STRIKE) {
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ d->x0, py + ch / 2, w, stroke }, d->color);
+        } else {
+            int uy = py + ch - thick;
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ d->x0, uy, w, stroke }, d->color);
+            if (d->kind == TERM_DECOR_UNDERLINE_DOUBLE) {
+                wui_tk_paint_rect(paint, (wui_tk_rect2i){ d->x0, uy - thick, w, stroke }, d->color);
+            }
+        }
+    }
+}
+
+static bool term_render_cache_prepare(wsap_terminal_view *view,
+                                      const struct wsap_vtcore_snapshot *snap,
+                                      const struct wsap_vtcore_view *v,
+                                      const wsap_theme *th)
+{
+    if (!view->render_cache) {
+        view->render_cache = calloc(1u, sizeof(*view->render_cache));
+        if (!view->render_cache) {
+            return false;
+        }
+    }
+    struct wsap_term_render_cache *rc = view->render_cache;
+    term_render_cache_sync_palette(rc, v, th);
+
+    int rows = v->size.y;
+    if (rows > rc->row_cap) {
+        struct term_row_cache *grown =
+            realloc(rc->row_entries, (size_t)rows * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        memset(grown + rc->row_cap, 0, (size_t)(rows - rc->row_cap) * sizeof(*grown));
+        rc->row_entries = grown;
+        rc->row_cap = rows;
+    }
+
+    bool global_match = rc->valid &&
+                        rc->term == view->term &&
+                        rc->theme == th &&
+                        wui_tk_color_eq(rc->theme_panel, th->panel) &&
+                        wui_tk_color_eq(rc->theme_fg, th->fg) &&
+                        wui_tk_color_eq(rc->theme_selection, th->selection) &&
+                        rc->font_size_px == view->font_size_px &&
+                        rc->mono_scale == view->mono.scale &&
+                        rc->mono_font_epoch == view->mono.font_epoch &&
+                        rc->mono_advance == view->mono.advance &&
+                        rc->cell_w == view->cell_w &&
+                        rc->cell_h == view->cell_h &&
+                        rc->pad_x == view->pad_x &&
+                        rc->cols == v->size.x &&
+                        rc->rows == rows &&
+                        rc->row_palette_version == v->palette_version &&
+                        rc->reverse_video == v->reverse_video;
+
+    if (!global_match) {
+        for (int y = 0; y < rows; y++) {
+            rc->row_entries[y].valid = false;
+        }
+        rc->valid = true;
+        rc->term = view->term;
+        rc->theme = th;
+        rc->theme_panel = th->panel;
+        rc->theme_fg = th->fg;
+        rc->theme_selection = th->selection;
+        rc->font_size_px = view->font_size_px;
+        rc->mono_scale = view->mono.scale;
+        rc->mono_font_epoch = view->mono.font_epoch;
+        rc->mono_advance = view->mono.advance;
+        rc->cell_w = view->cell_w;
+        rc->cell_h = view->cell_h;
+        rc->pad_x = view->pad_x;
+        rc->cols = v->size.x;
+        rc->rows = rows;
+        rc->row_palette_version = v->palette_version;
+        rc->reverse_video = v->reverse_video;
+        rc->last_snap_version = v->version;
+        rc->last_scroll_offset = v->scroll_offset;
+    } else if (v->version != rc->last_snap_version) {
+        int shift = v->scrolled;
+        if (shift == 0 && v->scroll_offset != rc->last_scroll_offset) {
+            int diff = rc->last_scroll_offset - v->scroll_offset;
+            if (diff > 0 && diff < rows) {
+                for (int y = 0; y + diff < rows; y++) {
+                    if (rc->row_entries[y + diff].valid &&
+                        rc->row_entries[y + diff].row_key != 0u) {
+                        if (rc->row_entries[y + diff].row_key ==
+                            wsap_vtcore_snapshot_row_key(snap, y)) {
+                            shift = diff;
+                        }
+                        break;
+                    }
+                }
+            } else if (diff < 0 && -diff < rows) {
+                int d = -diff;
+                for (int y = 0; y + d < rows; y++) {
+                    if (rc->row_entries[y].valid &&
+                        rc->row_entries[y].row_key != 0u) {
+                        if (rc->row_entries[y].row_key ==
+                            wsap_vtcore_snapshot_row_key(snap, y + d)) {
+                            shift = -d;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (shift != 0) {
+            term_row_cache_rotate(rc->row_entries, rows, shift);
+            view->render_cache_rotations++;
+        }
+        rc->last_snap_version = v->version;
+        rc->last_scroll_offset = v->scroll_offset;
+    }
+    return true;
 }
 
 static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest)
@@ -449,158 +1096,72 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 
     wui_tk_paint_push_clip(paint, bounds);
 
-    wui_tk_color default_bg = resolve_vt_color(v, WSAP_VTCORE_COLOR_BG, th->panel);
-    wui_tk_color default_fg = resolve_vt_color(v, WSAP_VTCORE_COLOR_FG, th->fg);
-    wui_tk_color cursor_color = resolve_vt_color(v, wsap_vtcore_color_index(258), th->caret);
-    (void)cursor_color;
-
     int max_rows = (bounds.height - pad_y) / ch + 1;
     if (max_rows > v->size.y) {
         max_rows = v->size.y;
     }
 
-    char run_buf[1024];
-    for (int y = 0; y < max_rows; y++) {
-        const struct wsap_vtcore_cell *row = wsap_vtcore_snapshot_row(snap, y);
-        if (!row) {
-            continue;
-        }
-        struct wsap_vtcore_span sel = wsap_vtcore_snapshot_row_selection(snap, y);
-        const wsap_vtcore_color *ul_colors = wsap_vtcore_snapshot_row_underline_colors(snap, y);
-        int py = pad_y + y * ch;
+    wui_tk_font_text_style mono_fonts[4] = {
+        wsap_mono_font(&view->widget, view->font_size_px, false, false),
+        wsap_mono_font(&view->widget, view->font_size_px, true, false),
+        wsap_mono_font(&view->widget, view->font_size_px, false, true),
+        wsap_mono_font(&view->widget, view->font_size_px, true, true),
+    };
 
-        int x = 0;
-        while (x < v->size.x) {
-            const struct wsap_vtcore_cell *cell = &row[x];
-            if (cell->width == 0 || (cell->attrs & WSAP_VTCORE_ATTR_WRAP_PAD) != 0u) {
-                x++;
-                continue;
-            }
-            wui_tk_color fg = resolve_vt_color(v, cell->fg, default_fg);
-            wui_tk_color bg = resolve_vt_color(v, cell->bg, default_bg);
-            bool in_sel = (sel.end > sel.begin && x >= sel.begin && x < sel.end);
-            if (v->reverse_video) {
-                wui_tk_color tmp = fg;
-                fg = bg;
-                bg = tmp;
-            }
-            if (in_sel) {
-                bg = th->selection;
-            }
-            if (cell->attrs & WSAP_VTCORE_ATTR_FAINT) {
-                fg = wui_tk_color_scale_alpha(fg, 0.65f);
-            }
-            if (!wui_tk_color_eq(bg, default_bg)) {
-                int w_cells = cell->width > 1 ? cell->width : 1;
-                int x0 = col_to_x(view, x);
-                int x1 = col_to_x(view, x + w_cells);
-                wui_tk_rect2i bgr = { x0, py, x1 - x0, ch };
-                wui_tk_paint_rect(paint, bgr, bg);
-            }
-
-            /* Batch contiguous ASCII/UTF-8 cells sharing the same fg/attrs/ul. */
-            if (cell->attrs & WSAP_VTCORE_ATTR_CONCEAL) {
-                x += (cell->width > 1) ? cell->width : 1;
-                continue;
-            }
-            uint16_t mask = (uint16_t)(WSAP_VTCORE_ATTR_BOLD | WSAP_VTCORE_ATTR_ITALIC |
-                                       WSAP_VTCORE_ATTR_UNDERLINE_MASK | WSAP_VTCORE_ATTR_STRIKE |
-                                       WSAP_VTCORE_ATTR_FAINT | WSAP_VTCORE_ATTR_CONCEAL);
-            uint16_t style_bits = (uint16_t)(cell->attrs & mask);
-            int run_start = x;
-            int run_cols = 0;
-            size_t run_len = 0u;
-            bool has_text = false;
-
-            while (x < v->size.x && run_len + 16u < sizeof(run_buf)) {
-                const struct wsap_vtcore_cell *c = &row[x];
-                if (c->width == 0 || (c->attrs & WSAP_VTCORE_ATTR_WRAP_PAD) != 0u) {
-                    x++;
-                    break;
-                }
-                wui_tk_color cfg = resolve_vt_color(v, c->fg, default_fg);
-                wui_tk_color cbg = resolve_vt_color(v, c->bg, default_bg);
-                bool c_sel = (sel.end > sel.begin && x >= sel.begin && x < sel.end);
-                if (v->reverse_video) {
-                    wui_tk_color tmp = cfg;
-                    cfg = cbg;
-                    cbg = tmp;
-                }
-                if (c_sel) {
-                    cbg = th->selection;
-                }
-                if (c->attrs & WSAP_VTCORE_ATTR_FAINT) {
-                    cfg = wui_tk_color_scale_alpha(cfg, 0.65f);
-                }
-                if (c_sel != in_sel || !wui_tk_color_eq(cfg, fg) ||
-                    (uint16_t)(c->attrs & mask) != style_bits) {
-                    break;
-                }
-                if (x > run_start && !wui_tk_color_eq(cbg, default_bg)) {
-                    int w_cells = c->width > 1 ? c->width : 1;
-                    int x0 = col_to_x(view, x);
-                    int x1 = col_to_x(view, x + w_cells);
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0, py, x1 - x0, ch }, cbg);
-                }
-                if (c->text != 0u && c->text != ' ') {
-                    has_text = true;
-                }
-                run_len += cell_to_utf8(snap, c, run_buf + run_len, sizeof(run_buf) - run_len);
-                int adv = c->width > 1 ? c->width : 1;
-                run_cols += adv;
-                x += adv;
-                if (adv > 1) {
-                    break;
+    if (term_render_cache_prepare(view, snap, v, th)) {
+        struct wsap_term_render_cache *rc = view->render_cache;
+        for (int y = 0; y < max_rows; y++) {
+            uint64_t key = wsap_vtcore_snapshot_row_key(snap, y);
+            struct wsap_vtcore_span sel = wsap_vtcore_snapshot_row_selection(snap, y);
+            int32_t sel_begin = (sel.end > sel.begin) ? sel.begin : 0;
+            int32_t sel_end = (sel.end > sel.begin) ? sel.end : 0;
+            struct term_row_cache *entry = &rc->row_entries[y];
+            if (entry->valid && key != 0u &&
+                entry->row_key == key &&
+                entry->sel_begin == sel_begin &&
+                entry->sel_end == sel_end) {
+                view->render_cache_hits++;
+            } else {
+                view->render_cache_misses++;
+                if (!term_row_cache_build(view, rc, snap, v, th, y,
+                                          key, sel_begin, sel_end, entry)) {
+                    continue;
                 }
             }
-
-            if (has_text && run_len > 0u) {
-                int rx0 = col_to_x(view, run_start);
-                int rx1 = col_to_x(view, run_start + run_cols);
-                wui_tk_rect2i tr = { rx0, py, rx1 - rx0, ch };
-                bool bold = (style_bits & WSAP_VTCORE_ATTR_BOLD) != 0;
-                bool italic = (style_bits & WSAP_VTCORE_ATTR_ITALIC) != 0;
-                wsap_mono_paint(paint, tr, wui_tk_str_from(run_buf, run_len), fg, view->fonts,
-                                wsap_mono_font(&view->widget, view->font_size_px, bold, italic), cw);
-            }
-
-            enum wsap_vtcore_underline ul = wsap_vtcore_attr_underline(style_bits);
-            if (ul != WSAP_VTCORE_UNDERLINE_NONE && run_cols > 0) {
-                wui_tk_color ulc = fg;
-                if (ul_colors && ul_colors[run_start] != WSAP_VTCORE_COLOR_NONE) {
-                    ulc = resolve_vt_color(v, ul_colors[run_start], fg);
-                }
-                int ux0 = col_to_x(view, run_start);
-                int ux1 = col_to_x(view, run_start + run_cols);
-                wui_tk_rect2i ur = { ux0, py + ch - thick, ux1 - ux0, thick };
-                if (ul == WSAP_VTCORE_UNDERLINE_CURLY) {
-                    wui_tk_scene_add_wavy_underline_px(paint->scene, ur, thick, wui_tk_px(scale, 6), stroke, ulc);
-                } else {
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ ur.x, ur.y, ur.width, stroke }, ulc);
-                    if (ul == WSAP_VTCORE_UNDERLINE_DOUBLE) {
-                        wui_tk_paint_rect(paint, (wui_tk_rect2i){ ur.x, ur.y - thick, ur.width, stroke }, ulc);
-                    }
-                }
-            }
-            if ((style_bits & WSAP_VTCORE_ATTR_STRIKE) != 0u && run_cols > 0) {
-                int sx0 = col_to_x(view, run_start);
-                int sx1 = col_to_x(view, run_start + run_cols);
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ sx0, py + ch / 2, sx1 - sx0, stroke }, fg);
-            }
+            term_row_cache_replay(view, paint, entry, pad_y + y * ch,
+                                  cw, ch, scale, stroke, thick, mono_fonts);
         }
     }
 
-    /* Highlight visible search matches, spanning multiple rows for soft-wrapped hits. */
-    if (view->search_match_count > 0u && view->search_matches) {
-        for (size_t mi = 0u; mi < view->search_match_count; mi++) {
+    /* Highlight visible search matches using binary search over descending hist_row. */
+    if (view->search_match_count > 0u && view->search_matches && max_rows > 0) {
+        int max_hr = v->scroll_offset + (v->size.y - 1);
+        int min_hr = max_hr - (max_rows - 1);
+
+        size_t lo = 0u;
+        size_t hi = view->search_match_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2u;
+            const struct wsap_term_match *m = &view->search_matches[mid];
+            int end_hr = (m->end_hist_row <= m->hist_row) ? m->end_hist_row : m->hist_row;
+            if (end_hr > max_hr) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+
+        for (size_t mi = lo; mi < view->search_match_count; mi++) {
             const struct wsap_term_match *m = &view->search_matches[mi];
+            if (m->hist_row < min_hr) {
+                break;
+            }
             bool active = (mi == view->search_current);
             int end_hr = (m->end_hist_row <= m->hist_row) ? m->end_hist_row : m->hist_row;
-            for (int hr = m->hist_row; hr >= end_hr; hr--) {
-                int vy = v->scroll_offset + (v->size.y - 1) - hr;
-                if (vy < 0 || vy >= max_rows) {
-                    continue;
-                }
+            int hr_start = m->hist_row < max_hr ? m->hist_row : max_hr;
+            int hr_stop = end_hr > min_hr ? end_hr : min_hr;
+            for (int hr = hr_start; hr >= hr_stop; hr--) {
+                int vy = max_hr - hr;
                 int sc = (hr == m->hist_row) ? m->start_col : 0;
                 int ec = (hr == end_hr) ? m->end_col : v->size.x;
                 if (ec <= sc) {
@@ -1541,7 +2102,7 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
             float e = ease_out_expo(t);
             float next_a = view->search_closing ? (1.0f - e) : e;
             view->search_anim = (!view->search_closing && next_a < 0.2f) ? 0.2f : next_a;
-            next = now_ms + 16u;
+            next = now_ms;
         }
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
@@ -1560,8 +2121,16 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
             }
         }
     }
-    if (!view->term->exited) {
-        if (view->next_blink_ms == 0u || now_ms >= view->next_blink_ms) {
+    const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(view->term);
+    const struct wsap_vtcore_view *v = snap ? wsap_vtcore_snapshot_view(snap) : NULL;
+    bool cursor_blinking = !view->term->exited && !view->term->vi_mode &&
+                           v && v->scroll_offset == 0 &&
+                           v->cursor.visible && v->cursor.blink;
+    if (cursor_blinking) {
+        if (view->next_blink_ms == 0u) {
+            view->cursor_blink_on = true;
+            view->next_blink_ms = now_ms + 530u;
+        } else if (now_ms >= view->next_blink_ms) {
             view->cursor_blink_on = !view->cursor_blink_on;
             view->next_blink_ms = now_ms + 530u;
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -1569,6 +2138,9 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
         if (next == 0u || view->next_blink_ms < next) {
             next = view->next_blink_ms;
         }
+    } else {
+        view->cursor_blink_on = true;
+        view->next_blink_ms = 0u;
     }
     return next;
 }
@@ -1636,6 +2208,8 @@ void wsap_terminal_view_destroy(wsap_terminal_view *view)
     if (!view) {
         return;
     }
+    term_render_cache_free(view->render_cache);
+    view->render_cache = NULL;
     free(view->search_matches);
     view->search_matches = NULL;
     view->search_match_count = 0u;

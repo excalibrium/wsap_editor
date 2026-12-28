@@ -74,6 +74,7 @@ ui_test_src = files(
     'ui/dnd_test.c',
     'ui/editor_scale_test.c',
     'ui/lsp_commands_test.c',
+    'ui/modals_test.c',
     'ui/panels_test.c',
     'ui/save_test.c',
     'ui/snippet_test.c',

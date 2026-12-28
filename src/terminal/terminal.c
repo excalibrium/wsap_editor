@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wsap_vtcore/unicode/grapheme.h>
+#include <wsap_vtcore/unicode/width.h>
+
+static void term_search_cache_free(struct wsap_term_search_cache *cache);
 
 #define WSAP_TERM_DEFAULT_COLS 80
 #define WSAP_TERM_DEFAULT_ROWS 24
@@ -441,6 +445,7 @@ void wsap_term_destroy(struct wsap_term *t)
     wsap_vtcore_free(t->core);
     wsap_vtcore_snapshot_free(t->snapshot);
     wsap_vtcore_snapshot_free(t->search_snap);
+    term_search_cache_free(t->search_cache);
     free(t->write_buf);
     free(t->title);
     free(t->last_command);
@@ -652,7 +657,7 @@ void wsap_term_clear(struct wsap_term *t)
         return;
     wsap_term_clear_selection(t);
     wsap_vtcore_scroll_to(t->core, 0);
-    static const char seq[] = "\033[3J\033[2J\033[H";
+    static const char seq[] = "\033[2J\033[3J\033[H";
     (void)wsap_vtcore_feed(t->core, seq, sizeof(seq) - 1, 0);
     t->vi_row = 0;
     t->vi_col = 0;
@@ -1153,154 +1158,956 @@ static size_t encode_utf8_term(uint32_t cp, char out[4])
     return 4u;
 }
 
-static bool match_bytes(const char *hay, size_t hay_len, const char *needle,
-                        size_t needle_len, bool case_sensitive)
+static const uint8_t ASCII_LOWER_LUT[256] = {
+    0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,
+    0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F,
+    0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2A,0x2B,0x2C,0x2D,0x2E,0x2F,
+    0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3A,0x3B,0x3C,0x3D,0x3E,0x3F,
+    0x40, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
+     'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',0x5B,0x5C,0x5D,0x5E,0x5F,
+    0x60, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o',
+     'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',0x7B,0x7C,0x7D,0x7E,0x7F,
+    0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8A,0x8B,0x8C,0x8D,0x8E,0x8F,
+    0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9A,0x9B,0x9C,0x9D,0x9E,0x9F,
+    0xA0,0xA1,0xA2,0xA3,0xA4,0xA5,0xA6,0xA7,0xA8,0xA9,0xAA,0xAB,0xAC,0xAD,0xAE,0xAF,
+    0xB0,0xB1,0xB2,0xB3,0xB4,0xB5,0xB6,0xB7,0xB8,0xB9,0xBA,0xBB,0xBC,0xBD,0xBE,0xBF,
+    0xC0,0xC1,0xC2,0xC3,0xC4,0xC5,0xC6,0xC7,0xC8,0xC9,0xCA,0xCB,0xCC,0xCD,0xCE,0xCF,
+    0xD0,0xD1,0xD2,0xD3,0xD4,0xD5,0xD6,0xD7,0xD8,0xD9,0xDA,0xDB,0xDC,0xDD,0xDE,0xDF,
+    0xE0,0xE1,0xE2,0xE3,0xE4,0xE5,0xE6,0xE7,0xE8,0xE9,0xEA,0xEB,0xEC,0xED,0xEE,0xEF,
+    0xF0,0xF1,0xF2,0xF3,0xF4,0xF5,0xF6,0xF7,0xF8,0xF9,0xFA,0xFB,0xFC,0xFD,0xFE,0xFF,
+};
+
+#define WSAP_TERM_SEARCH_HISTORY_CAP 10000
+#define WSAP_TERM_SEARCH_CACHE_MAX_ROWS 65536
+
+struct term_search_line {
+    size_t text_off;    /* monotonic byte offset; actual = text_off - text_origin */
+    uint32_t text_len;  /* byte length excluding trailing '\n' */
+    uint32_t row_start; /* monotonic 0-based history row; actual = row_start - row_origin */
+    uint32_t row_count; /* terminal rows spanned by this logical line */
+    uint8_t is_ascii;   /* 1 if all bytes in line are < 0x80 */
+};
+
+struct term_live_line {
+    size_t text_off;
+    uint32_t text_len;
+    int start_hist_row; /* hist_row of top physical row of this logical line */
+    uint8_t is_ascii;
+};
+
+struct term_prev_match_line {
+    uint32_t line_idx;
+    uint32_t first_off;
+    uint32_t last_off;
+};
+
+struct wsap_term_search_cache {
+    struct term_search_line *hist_lines;
+    size_t hist_line_first;
+    size_t hist_line_count;
+    size_t hist_line_cap;
+    size_t row_origin;
+
+    char *hist_text;
+    size_t hist_text_head;
+    size_t hist_text_len;
+    size_t hist_text_cap;
+    size_t text_origin;
+
+    bool hist_valid;
+    bool hist_open_line;
+    uint64_t hist_gen;
+    uint64_t hist_epoch;
+    uint64_t hist_first_line;
+    int hist_rows;
+    int hist_base_row;
+    int cols;
+
+    bool *wrap_scratch;
+    size_t wrap_scratch_cap;
+
+    struct term_live_line *live_lines;
+    size_t live_line_count;
+    size_t live_line_cap;
+    char *live_text;
+    size_t live_text_len;
+    size_t live_text_cap;
+    bool live_valid;
+    uint64_t live_version;
+    uint64_t live_hist_gen;
+    bool live_had_open_line;
+    int live_cols;
+    int live_rows;
+
+    char *prev_query;
+    size_t prev_query_len;
+    size_t prev_query_cap;
+    bool prev_valid;
+    bool prev_case_sensitive;
+    bool prev_matches_truncated;
+    uint64_t prev_hist_gen;
+    int prev_hist_rows;
+    uint64_t prev_live_version;
+    int prev_cols;
+    int prev_rows;
+
+    struct term_prev_match_line *prev_lines;
+    size_t prev_line_count;
+    size_t prev_line_cap;
+
+    struct term_prev_match_line *next_lines;
+    size_t next_line_cap;
+
+    struct wsap_term_match *prev_matches;
+    size_t prev_match_count;
+    size_t prev_match_cap;
+    size_t prev_max_out;
+};
+
+static void term_search_cache_free(struct wsap_term_search_cache *c)
 {
-    if (needle_len > hay_len)
+    if (!c)
+        return;
+    free(c->hist_lines);
+    free(c->hist_text);
+    free(c->wrap_scratch);
+    free(c->live_lines);
+    free(c->live_text);
+    free(c->prev_query);
+    free(c->prev_lines);
+    free(c->next_lines);
+    free(c->prev_matches);
+    free(c);
+}
+
+static bool is_ascii_span(const char *s, size_t len)
+{
+    size_t i = 0u;
+    uint64_t acc = 0u;
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t w;
+        memcpy(&w, s + i, 8u);
+        acc |= w;
+    }
+    if (acc & UINT64_C(0x8080808080808080))
         return false;
-    if (case_sensitive)
-        return memcmp(hay, needle, needle_len) == 0;
-    for (size_t i = 0u; i < needle_len; i++) {
-        if (tolower((unsigned char)hay[i]) != tolower((unsigned char)needle[i]))
+    for (; i < len; i++) {
+        if ((unsigned char)s[i] >= 0x80u)
             return false;
     }
     return true;
 }
 
-struct term_logical_line {
-    char *text;
-    int *hist_of_byte;
-    int *col_of_byte;
-    int *end_col_of_byte;
-    size_t len;
-    size_t cap;
-};
-
-static bool logical_line_reserve(struct term_logical_line *ln, size_t extra)
+static bool hist_text_reserve(struct wsap_term_search_cache *c, size_t extra)
 {
-    const size_t max_line_bytes = 65536u;
-    if (ln->len >= max_line_bytes)
-        return false;
-    if (extra > max_line_bytes - ln->len)
-        return false;
-    size_t need = ln->len + extra;
-    if (need <= ln->cap)
-        return true;
-    size_t next = ln->cap ? ln->cap : 512u;
-    while (next < need) {
-        next = (next > max_line_bytes / 2u) ? max_line_bytes : next * 2u;
+    if (c->hist_text_head > 0u &&
+        (c->hist_text_head >= c->hist_text_cap / 2u ||
+         extra > c->hist_text_cap - c->hist_text_len)) {
+        size_t live = c->hist_text_len - c->hist_text_head;
+        if (live > 0u)
+            memmove(c->hist_text, c->hist_text + c->hist_text_head, live);
+        c->text_origin += c->hist_text_head;
+        c->hist_text_len = live;
+        c->hist_text_head = 0u;
     }
-    char *nt = realloc(ln->text, next);
-    if (!nt)
+    if (extra > SIZE_MAX - c->hist_text_len)
         return false;
-    ln->text = nt;
-    int *nh = realloc(ln->hist_of_byte, next * sizeof(*nh));
-    if (!nh)
+    size_t need = c->hist_text_len + extra;
+    if (need <= c->hist_text_cap)
+        return true;
+    size_t next = c->hist_text_cap ? c->hist_text_cap : 4096u;
+    while (next < need) {
+        if (next > SIZE_MAX / 2u) {
+            next = need;
+            break;
+        }
+        next *= 2u;
+    }
+    char *grown = realloc(c->hist_text, next);
+    if (!grown)
         return false;
-    ln->hist_of_byte = nh;
-    int *nc = realloc(ln->col_of_byte, next * sizeof(*nc));
-    if (!nc)
-        return false;
-    ln->col_of_byte = nc;
-    int *ne = realloc(ln->end_col_of_byte, next * sizeof(*ne));
-    if (!ne)
-        return false;
-    ln->end_col_of_byte = ne;
-    ln->cap = next;
+    c->hist_text = grown;
+    c->hist_text_cap = next;
     return true;
 }
 
-static void logical_line_free(struct term_logical_line *ln)
+static bool hist_lines_push(struct wsap_term_search_cache *c,
+                            struct term_search_line ln)
 {
-    free(ln->text);
-    free(ln->hist_of_byte);
-    free(ln->col_of_byte);
-    free(ln->end_col_of_byte);
-    memset(ln, 0, sizeof(*ln));
+    if (c->hist_line_count == c->hist_line_cap) {
+        if (c->hist_line_first > 0u &&
+            c->hist_line_first >= c->hist_line_cap / 4u) {
+            size_t active = c->hist_line_count - c->hist_line_first;
+            if (active > 0u) {
+                memmove(c->hist_lines, c->hist_lines + c->hist_line_first,
+                        active * sizeof(*c->hist_lines));
+            }
+            c->hist_line_count = active;
+            c->hist_line_first = 0u;
+        } else {
+            size_t next = c->hist_line_cap ? c->hist_line_cap * 2u : 256u;
+            if (next > SIZE_MAX / sizeof(*c->hist_lines))
+                return false;
+            struct term_search_line *grown =
+                realloc(c->hist_lines, next * sizeof(*c->hist_lines));
+            if (!grown)
+                return false;
+            c->hist_lines = grown;
+            c->hist_line_cap = next;
+        }
+    }
+    c->hist_lines[c->hist_line_count++] = ln;
+    return true;
 }
 
-static bool logical_line_append_row(struct term_logical_line *ln,
-                                    const struct wsap_vtcore_snapshot *snap,
-                                    int y, int cols, int hist_row)
+static bool hist_parse_and_append(struct wsap_term_search_cache *c,
+                                  const char *text, size_t text_len,
+                                  const bool *wrapped, int first_row,
+                                  int row_count)
+{
+    if (row_count <= 0) {
+        c->hist_open_line = false;
+        return true;
+    }
+    if (!hist_text_reserve(c, text_len))
+        return false;
+    size_t base_off = c->text_origin + c->hist_text_len;
+    if (text_len > 0u) {
+        memcpy(c->hist_text + c->hist_text_len, text, text_len);
+        c->hist_text_len += text_len;
+    }
+    size_t pos = 0u;
+    int r = 0;
+    while (r < row_count) {
+        int line_rows = 1;
+        while (r + line_rows < row_count && wrapped[r + line_rows - 1])
+            line_rows++;
+        const char *nl = (pos < text_len)
+            ? memchr(text + pos, '\n', text_len - pos)
+            : NULL;
+        size_t line_bytes = nl ? (size_t)(nl - (text + pos)) : (text_len - pos);
+        size_t next_pos = nl ? (size_t)(nl - text) + 1u : text_len;
+        struct term_search_line ln = {
+            .text_off = base_off + pos,
+            .text_len = (uint32_t)(line_bytes > UINT32_MAX ? UINT32_MAX : line_bytes),
+            .row_start = (uint32_t)((size_t)(first_row + r) + c->row_origin),
+            .row_count = (uint32_t)line_rows,
+            .is_ascii = (uint8_t)(is_ascii_span(text + pos, line_bytes) ? 1u : 0u),
+        };
+        if (!hist_lines_push(c, ln))
+            return false;
+        pos = next_pos;
+        r += line_rows;
+    }
+    c->hist_open_line = wrapped[row_count - 1];
+    return true;
+}
+
+static void hist_cache_reset(struct wsap_term_search_cache *c)
+{
+    c->hist_line_first = 0u;
+    c->hist_line_count = 0u;
+    c->row_origin = 0u;
+    c->hist_text_head = 0u;
+    c->hist_text_len = 0u;
+    c->text_origin = 0u;
+    c->hist_open_line = false;
+    c->hist_base_row = 0;
+    c->hist_rows = 0;
+}
+
+static bool hist_cache_fetch_range(struct wsap_term_search_cache *c,
+                                   struct wsap_vtcore *core,
+                                   int first_row, int row_count,
+                                   int rel_first_row)
+{
+    if (row_count <= 0)
+        return true;
+    if ((size_t)row_count > c->wrap_scratch_cap) {
+        size_t next = c->wrap_scratch_cap ? c->wrap_scratch_cap : 256u;
+        while (next < (size_t)row_count)
+            next *= 2u;
+        bool *grown = realloc(c->wrap_scratch, next * sizeof(*grown));
+        if (!grown)
+            return false;
+        c->wrap_scratch = grown;
+        c->wrap_scratch_cap = next;
+    }
+    char *text = wsap_vtcore_history_text_range(core, first_row, row_count,
+                                                c->wrap_scratch);
+    if (!text)
+        return false;
+    size_t len = strlen(text);
+    bool ok = hist_parse_and_append(c, text, len, c->wrap_scratch,
+                                    rel_first_row, row_count);
+    wsap_vtcore_text_free(text);
+    return ok;
+}
+
+/* Synchronizes the cached history logical lines with core while caller holds
+ * wsap_vtcore_lock(core). Never modifies viewport scroll offset. */
+static bool search_cache_sync_history(struct wsap_term_search_cache *c,
+                                      struct wsap_vtcore *core, int cols)
+{
+    int hist_rows = wsap_vtcore_history_rows(core);
+    if (hist_rows < 0)
+        hist_rows = 0;
+    uint64_t gen = wsap_vtcore_history_generation(core);
+    if (c->hist_valid && c->hist_gen == gen && c->hist_rows == hist_rows &&
+        c->cols == cols) {
+        return true;
+    }
+
+    uint64_t epoch = wsap_vtcore_history_epoch(core);
+    uint64_t first_line = hist_rows > 0 ? wsap_vtcore_history_first_line(core) : 0u;
+
+    if (hist_rows == 0) {
+        hist_cache_reset(c);
+        c->hist_valid = true;
+        c->hist_gen = gen;
+        c->hist_epoch = epoch;
+        c->hist_first_line = 0u;
+        c->hist_rows = 0;
+        c->cols = cols;
+        return true;
+    }
+
+    if (hist_rows > WSAP_TERM_SEARCH_CACHE_MAX_ROWS) {
+        hist_cache_reset(c);
+        int base = hist_rows - WSAP_TERM_SEARCH_HISTORY_CAP;
+        c->hist_base_row = base;
+        bool ok = hist_cache_fetch_range(c, core, base,
+                                         WSAP_TERM_SEARCH_HISTORY_CAP, 0);
+        c->hist_valid = ok;
+        if (ok) {
+            c->hist_gen = gen;
+            c->hist_epoch = epoch;
+            c->hist_first_line = first_line;
+            c->hist_rows = hist_rows;
+            c->cols = cols;
+        }
+        return ok;
+    }
+
+    bool rebuild = !c->hist_valid || c->hist_base_row != 0 ||
+                   c->hist_epoch != epoch || c->cols != cols;
+    size_t active = c->hist_line_count - c->hist_line_first;
+    if (!rebuild && active > 0u && first_line != c->hist_first_line) {
+        if (first_line < c->hist_first_line) {
+            rebuild = true;
+        } else {
+            uint64_t gone = first_line - c->hist_first_line;
+            if (gone >= active) {
+                rebuild = true;
+            } else {
+                c->hist_line_first += (size_t)gone;
+                const struct term_search_line *first =
+                    &c->hist_lines[c->hist_line_first];
+                size_t dropped_rows = (size_t)first->row_start - c->row_origin;
+                c->row_origin = first->row_start;
+                if ((size_t)c->hist_rows < dropped_rows) {
+                    rebuild = true;
+                } else {
+                    c->hist_rows -= (int)dropped_rows;
+                    c->hist_text_head = first->text_off - c->text_origin;
+                    c->hist_first_line = first_line;
+                }
+            }
+        }
+    }
+    if (!rebuild && hist_rows < c->hist_rows)
+        rebuild = true;
+
+    bool ok;
+    if (rebuild) {
+        hist_cache_reset(c);
+        ok = hist_cache_fetch_range(c, core, 0, hist_rows, 0);
+    } else {
+        int fetch_from = c->hist_rows;
+        if (c->hist_open_line && c->hist_line_count > c->hist_line_first) {
+            struct term_search_line last = c->hist_lines[c->hist_line_count - 1u];
+            fetch_from = (int)((size_t)last.row_start - c->row_origin);
+            c->hist_text_len = last.text_off - c->text_origin;
+            c->hist_line_count--;
+            c->hist_open_line = false;
+            if (c->hist_line_count == c->hist_line_first) {
+                c->hist_line_first = 0u;
+                c->hist_line_count = 0u;
+                c->row_origin = 0u;
+                c->hist_text_head = 0u;
+                c->hist_text_len = 0u;
+                c->text_origin = 0u;
+            }
+        }
+        if (fetch_from < hist_rows) {
+            ok = hist_cache_fetch_range(c, core, fetch_from,
+                                        hist_rows - fetch_from, fetch_from);
+        } else {
+            ok = true;
+        }
+    }
+
+    c->hist_valid = ok;
+    if (ok) {
+        c->hist_gen = gen;
+        c->hist_epoch = epoch;
+        c->hist_first_line = first_line;
+        c->hist_rows = hist_rows;
+        c->cols = cols;
+    }
+    return ok;
+}
+
+static bool live_text_append(struct wsap_term_search_cache *c,
+                             const char *data, size_t len)
+{
+    if (!len)
+        return true;
+    if (len > SIZE_MAX - c->live_text_len)
+        return false;
+    size_t need = c->live_text_len + len;
+    if (need > c->live_text_cap) {
+        size_t next = c->live_text_cap ? c->live_text_cap : 1024u;
+        while (next < need) {
+            if (next > SIZE_MAX / 2u) {
+                next = need;
+                break;
+            }
+            next *= 2u;
+        }
+        char *grown = realloc(c->live_text, next);
+        if (!grown)
+            return false;
+        c->live_text = grown;
+        c->live_text_cap = next;
+    }
+    memcpy(c->live_text + c->live_text_len, data, len);
+    c->live_text_len += len;
+    return true;
+}
+
+static bool live_lines_push(struct wsap_term_search_cache *c,
+                            struct term_live_line ln)
+{
+    if (c->live_line_count == c->live_line_cap) {
+        size_t next = c->live_line_cap ? c->live_line_cap * 2u : 64u;
+        struct term_live_line *grown =
+            realloc(c->live_lines, next * sizeof(*c->live_lines));
+        if (!grown)
+            return false;
+        c->live_lines = grown;
+        c->live_line_cap = next;
+    }
+    c->live_lines[c->live_line_count++] = ln;
+    return true;
+}
+
+static bool live_append_snapshot_row(struct wsap_term_search_cache *c,
+                                     const struct wsap_vtcore_snapshot *snap,
+                                     int y, int cols)
 {
     const struct wsap_vtcore_cell *cells = wsap_vtcore_snapshot_row(snap, y);
     if (!cells || cols <= 0)
-        return false;
-    for (int x = 0; x < cols; x++) {
-        const struct wsap_vtcore_cell *c = &cells[x];
-        /* Skip both wrap pads (width 1, WRAP_PAD attr) and trailing halves of
-         * wide characters (width 0) so joined logical lines match seamlessly. */
-        if (c->width == 0 || (c->attrs & WSAP_VTCORE_ATTR_WRAP_PAD) != 0u)
+        return true;
+    int text_cols = cols;
+    if (wsap_vtcore_snapshot_row_size(snap, y) != WSAP_VTCORE_LINE_SINGLE) {
+        text_cols = cols > 1 ? cols / 2 : 1;
+        if (text_cols > 0 && cells[text_cols - 1].width == 2)
+            text_cols--;
+    }
+    char stack_buf[512];
+    size_t chunk = 0u;
+    for (int x = 0; x < text_cols; x++) {
+        const struct wsap_vtcore_cell *cell = &cells[x];
+        if (cell->width == 0 || (cell->attrs & WSAP_VTCORE_ATTR_WRAP_PAD) != 0u)
             continue;
-        int cell_end = x + (c->width > 1 ? c->width : 1);
-        char utf8[16];
-        size_t n = 0u;
-        if (c->text == 0u) {
-            utf8[0] = ' ';
-            n = 1u;
-        } else if (c->text & WSAP_VTCORE_TEXT_CLUSTER) {
-            int cc = 0;
-            const uint32_t *cps = wsap_vtcore_snapshot_cluster_direct(snap, c->text, &cc);
-            for (int i = 0; cps && i < cc && n + 4u <= sizeof(utf8); i++) {
-                n += encode_utf8_term(cps[i], utf8 + n);
+        if (cell->text == 0u) {
+            if (chunk == sizeof(stack_buf)) {
+                if (!live_text_append(c, stack_buf, chunk))
+                    return false;
+                chunk = 0u;
             }
-            if (n == 0u) {
-                utf8[0] = ' ';
-                n = 1u;
+            stack_buf[chunk++] = ' ';
+        } else if (!(cell->text & WSAP_VTCORE_TEXT_CLUSTER) && cell->text < 0x80u) {
+            if (chunk == sizeof(stack_buf)) {
+                if (!live_text_append(c, stack_buf, chunk))
+                    return false;
+                chunk = 0u;
             }
+            stack_buf[chunk++] = (char)cell->text;
         } else {
-            n = encode_utf8_term(c->text, utf8);
+            if (chunk > 0u) {
+                if (!live_text_append(c, stack_buf, chunk))
+                    return false;
+                chunk = 0u;
+            }
+            char utf8[WSAP_VTCORE_GRAPHEME_MAX_LEN * 4];
+            size_t n = 0u;
+            if (cell->text & WSAP_VTCORE_TEXT_CLUSTER) {
+                int cc = 0;
+                const uint32_t *cps =
+                    wsap_vtcore_snapshot_cluster_direct(snap, cell->text, &cc);
+                for (int i = 0; cps && i < cc && n + 4u <= sizeof(utf8); i++)
+                    n += encode_utf8_term(cps[i], utf8 + n);
+            } else {
+                n = encode_utf8_term(cell->text, utf8);
+            }
             if (n == 0u) {
                 utf8[0] = ' ';
                 n = 1u;
             }
+            if (!live_text_append(c, utf8, n))
+                return false;
         }
-        if (!logical_line_reserve(ln, n))
+    }
+    if (chunk > 0u && !live_text_append(c, stack_buf, chunk))
+        return false;
+    return true;
+}
+
+static bool search_cache_sync_live(struct wsap_term_search_cache *c,
+                                   const struct wsap_vtcore_snapshot *snap,
+                                   uint64_t live_ver, int cols, int rows)
+{
+    bool has_open = c->hist_open_line && c->hist_line_count > c->hist_line_first;
+    if (c->live_valid && c->live_version == live_ver &&
+        c->live_cols == cols && c->live_rows == rows &&
+        c->live_had_open_line == has_open &&
+        (!has_open || c->live_hist_gen == c->hist_gen)) {
+        return true;
+    }
+
+    c->live_line_count = 0u;
+    c->live_text_len = 0u;
+
+    int y = 0;
+    while (y < rows) {
+        size_t line_off = c->live_text_len;
+        int start_hr;
+        if (y == 0 && has_open) {
+            const struct term_search_line *open_ln =
+                &c->hist_lines[c->hist_line_count - 1u];
+            const char *open_ptr = c->hist_text + (open_ln->text_off - c->text_origin);
+            if (!live_text_append(c, open_ptr, open_ln->text_len)) {
+                c->live_valid = false;
+                return false;
+            }
+            start_hr = (int)(open_ln->row_count - 1u) + rows;
+        } else {
+            start_hr = (rows - 1) - y;
+        }
+
+        for (;;) {
+            if (!live_append_snapshot_row(c, snap, y, cols)) {
+                c->live_valid = false;
+                return false;
+            }
+            bool wrapped = (y + 1 < rows) && wsap_vtcore_snapshot_row_wrapped(snap, y);
+            y++;
+            if (!wrapped)
+                break;
+        }
+
+        /* Strip trailing blanks at the end of a logical line to match
+         * wsap_vtcore_history_text_range(). */
+        while (c->live_text_len > line_off &&
+               (unsigned char)c->live_text[c->live_text_len - 1u] <= ' ') {
+            c->live_text_len--;
+        }
+        size_t line_len = c->live_text_len - line_off;
+        struct term_live_line ln = {
+            .text_off = line_off,
+            .text_len = (uint32_t)(line_len > UINT32_MAX ? UINT32_MAX : line_len),
+            .start_hist_row = start_hr,
+            .is_ascii = (uint8_t)(is_ascii_span(c->live_text + line_off, line_len) ? 1u : 0u),
+        };
+        if (!live_lines_push(c, ln)) {
+            c->live_valid = false;
             return false;
-        for (size_t k = 0u; k < n; k++) {
-            ln->text[ln->len + k] = utf8[k];
-            ln->hist_of_byte[ln->len + k] = hist_row;
-            ln->col_of_byte[ln->len + k] = x;
-            ln->end_col_of_byte[ln->len + k] = cell_end;
         }
-        ln->len += n;
+    }
+
+    c->live_valid = true;
+    c->live_version = live_ver;
+    c->live_hist_gen = c->hist_gen;
+    c->live_had_open_line = has_open;
+    c->live_cols = cols;
+    c->live_rows = rows;
+    return true;
+}
+
+static size_t next_cluster_cell(const char *s, size_t len, size_t pos,
+                                int cols, int *out_width)
+{
+    unsigned char b0 = (unsigned char)s[pos];
+    if (b0 < 0x80u) {
+        if (pos + 1u >= len || (unsigned char)s[pos + 1u] < 0x80u) {
+            *out_width = 1;
+            return pos + 1u;
+        }
+    }
+
+    uint32_t cp0 = 0u;
+    int n0 = decode_utf8_scalar(s + pos, len - pos, &cp0);
+    if (n0 <= 0) {
+        *out_width = 1;
+        return pos + 1u;
+    }
+
+    size_t cur = pos + (size_t)n0;
+    int n_cps = 1;
+    bool ri_pair = wsap_vtcore_grapheme_regional_indicator(cp0);
+    bool base_ep = wsap_vtcore_unicode_extended_pictographic(cp0);
+    int pres = 0; /* 0 = unset, 1 = emoji, -1 = text */
+    bool emoji_seq = false;
+
+    while (cur < len && n_cps < WSAP_VTCORE_GRAPHEME_MAX_LEN) {
+        unsigned char nb = (unsigned char)s[cur];
+        if (nb < 0x80u)
+            break;
+        uint32_t ncp = 0u;
+        int nn = decode_utf8_scalar(s + cur, len - cur, &ncp);
+        if (nn <= 0)
+            break;
+        if (ncp == 0x200Du) { /* ZWJ */
+            cur += (size_t)nn;
+            n_cps++;
+            if (base_ep)
+                emoji_seq = true;
+            if (cur < len && n_cps < WSAP_VTCORE_GRAPHEME_MAX_LEN &&
+                (unsigned char)s[cur] >= 0x80u) {
+                uint32_t after = 0u;
+                int na = decode_utf8_scalar(s + cur, len - cur, &after);
+                if (na > 0 && wsap_vtcore_unicode_extended_pictographic(after)) {
+                    cur += (size_t)na;
+                    n_cps++;
+                }
+            }
+            continue;
+        }
+        if (ncp == 0xFE0Fu) {
+            if (pres == 0)
+                pres = 1;
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        if (ncp == 0xFE0Eu) {
+            if (pres == 0)
+                pres = -1;
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        if (ncp == 0x20E3u) {
+            emoji_seq = true;
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        if (wsap_vtcore_grapheme_emoji_modifier(ncp) && base_ep) {
+            emoji_seq = true;
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        if (ri_pair && wsap_vtcore_grapheme_regional_indicator(ncp)) {
+            emoji_seq = true;
+            ri_pair = false;
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        if (ncp >= 0xE0020u && ncp <= 0xE007Fu && base_ep) {
+            emoji_seq = true;
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        int nw = wsap_vtcore_unicode_width(ncp);
+        if (nw == 0 || wsap_vtcore_unicode_spacing_mark(ncp)) {
+            cur += (size_t)nn;
+            n_cps++;
+            continue;
+        }
+        break;
+    }
+
+    int base_w = wsap_vtcore_unicode_width(cp0);
+    bool is_emoji = (pres == 1) || (pres == 0 && emoji_seq);
+    bool is_text = (pres == -1);
+    int w = (!is_text && (base_w == 2 || is_emoji)) ? 2 : 1;
+    if (w == 2 && cols <= 1)
+        w = 1;
+    *out_width = w;
+    return cur;
+}
+
+struct utf8_col_cursor {
+    const char *text;
+    size_t len;
+    int cols;
+    size_t b0;
+    size_t b1;
+    int row_off;
+    int col;
+    int end_col;
+    bool has_cur;
+};
+
+static void utf8_cursor_advance_to_byte(struct utf8_col_cursor *cur, size_t target_byte)
+{
+    while (!cur->has_cur || cur->b1 <= target_byte) {
+        size_t pos = cur->has_cur ? cur->b1 : 0u;
+        if (pos >= cur->len)
+            break;
+        int next_row = cur->has_cur ? cur->row_off : 0;
+        int next_col = cur->has_cur ? cur->end_col : 0;
+        int w = 1;
+        size_t nb1 = next_cluster_cell(cur->text, cur->len, pos, cur->cols, &w);
+        if (next_col >= cur->cols || (w == 2 && next_col + 2 > cur->cols)) {
+            next_row++;
+            next_col = 0;
+        }
+        cur->b0 = pos;
+        cur->b1 = nb1;
+        cur->row_off = next_row;
+        cur->col = next_col;
+        cur->end_col = next_col + w;
+        cur->has_cur = true;
+    }
+}
+
+static size_t utf8_cursor_skip_rows(struct utf8_col_cursor *cur, int skip_rows)
+{
+    while (cur->b1 < cur->len || !cur->has_cur) {
+        size_t pos = cur->has_cur ? cur->b1 : 0u;
+        if (pos >= cur->len)
+            return cur->len;
+        int next_row = cur->has_cur ? cur->row_off : 0;
+        int next_col = cur->has_cur ? cur->end_col : 0;
+        int w = 1;
+        size_t nb1 = next_cluster_cell(cur->text, cur->len, pos, cur->cols, &w);
+        if (next_col >= cur->cols || (w == 2 && next_col + 2 > cur->cols)) {
+            next_row++;
+            next_col = 0;
+        }
+        cur->b0 = pos;
+        cur->b1 = nb1;
+        cur->row_off = next_row;
+        cur->col = next_col;
+        cur->end_col = next_col + w;
+        cur->has_cur = true;
+        if (cur->row_off >= skip_rows)
+            return cur->b0;
+    }
+    return cur->len;
+}
+
+static inline const char *find_first_byte_ci(const char *p, const char *end,
+                                             unsigned char lo0, bool is_alpha)
+{
+    if (p >= end)
+        return NULL;
+    if (!is_alpha)
+        return memchr(p, (int)lo0, (size_t)(end - p));
+    uint64_t splat = (uint64_t)lo0 * UINT64_C(0x0101010101010101);
+    while ((size_t)(end - p) >= 8u) {
+        uint64_t w;
+        memcpy(&w, p, 8u);
+        uint64_t x = (w | UINT64_C(0x2020202020202020)) ^ splat;
+        uint64_t hits = (x - UINT64_C(0x0101010101010101)) & ~x &
+                        UINT64_C(0x8080808080808080);
+        if (hits) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            return p + (__builtin_clzll(hits) >> 3);
+#else
+            return p + (__builtin_ctzll(hits) >> 3);
+#endif
+        }
+        p += 8u;
+    }
+    while (p < end) {
+        if ((((unsigned char)*p) | 0x20u) == lo0)
+            return p;
+        p++;
+    }
+    return NULL;
+}
+
+static inline bool match_tail_ci(const char *p, const char *q_lower, size_t qlen)
+{
+    if (ASCII_LOWER_LUT[(unsigned char)p[qlen - 1u]] != (unsigned char)q_lower[qlen - 1u])
+        return false;
+    for (size_t k = 1u; k + 1u < qlen; k++) {
+        if (ASCII_LOWER_LUT[(unsigned char)p[k]] != (unsigned char)q_lower[k])
+            return false;
     }
     return true;
 }
 
-static size_t flush_logical_line(struct term_logical_line *ln,
-                                 const char *query, size_t qlen,
-                                 bool case_sensitive,
-                                 struct wsap_term_match *out, size_t max_out,
-                                 size_t count, bool *truncated)
+struct search_scan_ctx {
+    const char *query;
+    const char *q_lower;
+    size_t qlen;
+    unsigned char first_byte;
+    bool first_is_alpha;
+    bool case_sensitive;
+    int cols;
+    int max_hist_row;
+    struct wsap_term_match *out;
+    size_t max_out;
+    size_t count;
+    bool matches_truncated;
+
+    struct term_prev_match_line *rec_lines;
+    size_t rec_count;
+    size_t rec_cap;
+    bool rec_oom;
+};
+
+static bool record_match_line(struct search_scan_ctx *ctx, uint32_t line_idx,
+                              uint32_t first_off, uint32_t last_off)
 {
-    for (size_t i = 0u; i + qlen <= ln->len;) {
-        if (match_bytes(ln->text + i, ln->len - i, query, qlen, case_sensitive)) {
-            if (count >= max_out) {
-                if (truncated)
-                    *truncated = true;
-                break;
-            }
-            size_t last = i + qlen - 1u;
-            int sh = ln->hist_of_byte[i];
-            int eh = ln->hist_of_byte[last];
-            int sc = ln->col_of_byte[i];
-            int ec = ln->end_col_of_byte[last];
+    if (ctx->rec_oom)
+        return false;
+    if (ctx->rec_count == ctx->rec_cap) {
+        size_t next = ctx->rec_cap ? ctx->rec_cap * 2u : 128u;
+        struct term_prev_match_line *grown =
+            realloc(ctx->rec_lines, next * sizeof(*ctx->rec_lines));
+        if (!grown) {
+            ctx->rec_oom = true;
+            return false;
+        }
+        ctx->rec_lines = grown;
+        ctx->rec_cap = next;
+    }
+    ctx->rec_lines[ctx->rec_count++] = (struct term_prev_match_line){
+        .line_idx = line_idx,
+        .first_off = first_off,
+        .last_off = last_off,
+    };
+    return true;
+}
+
+static void scan_one_line(struct search_scan_ctx *ctx, uint32_t line_idx,
+                          const char *text, size_t len, int top_hr,
+                          bool is_ascii, size_t range_begin, size_t range_max_start)
+{
+    size_t qlen = ctx->qlen;
+    if (len < qlen)
+        return;
+
+    struct utf8_col_cursor ucur = {
+        .text = text,
+        .len = len,
+        .cols = ctx->cols,
+    };
+
+    size_t min_start = range_begin;
+    if (top_hr > ctx->max_hist_row) {
+        int skip_rows = top_hr - ctx->max_hist_row;
+        size_t cutoff = is_ascii
+            ? (size_t)skip_rows * (size_t)ctx->cols
+            : utf8_cursor_skip_rows(&ucur, skip_rows);
+        if (cutoff > min_start)
+            min_start = cutoff;
+    }
+    size_t max_start = len - qlen;
+    if (range_max_start < max_start)
+        max_start = range_max_start;
+    if (min_start > max_start)
+        return;
+
+    const char *p = text + min_start;
+    const char *scan_end = text + max_start + 1u;
+    bool line_matched = false;
+    uint32_t first_off = 0u;
+    uint32_t last_off = 0u;
+
+    while (p < scan_end) {
+        const char *hit = ctx->case_sensitive
+            ? memchr(p, (int)ctx->first_byte, (size_t)(scan_end - p))
+            : find_first_byte_ci(p, scan_end, ctx->first_byte, ctx->first_is_alpha);
+        if (!hit)
+            break;
+        bool ok;
+        if (qlen == 1u) {
+            ok = true;
+        } else if (ctx->case_sensitive) {
+            ok = (hit[qlen - 1u] == ctx->query[qlen - 1u]) &&
+                 (qlen == 2u || memcmp(hit + 1u, ctx->query + 1u, qlen - 2u) == 0);
+        } else {
+            ok = match_tail_ci(hit, ctx->q_lower, qlen);
+        }
+        if (!ok) {
+            p = hit + 1u;
+            continue;
+        }
+
+        if (ctx->count >= ctx->max_out) {
+            ctx->matches_truncated = true;
+            break;
+        }
+
+        size_t off = (size_t)(hit - text);
+        size_t last_byte = off + qlen - 1u;
+        int sh, sc, eh, ec;
+        if (is_ascii) {
+            int srow = (int)(off / (size_t)ctx->cols);
+            int erow = (int)(last_byte / (size_t)ctx->cols);
+            sh = top_hr - srow;
+            eh = top_hr - erow;
+            sc = (int)(off - (size_t)srow * (size_t)ctx->cols);
+            ec = (int)(last_byte - (size_t)erow * (size_t)ctx->cols) + 1;
+        } else {
+            utf8_cursor_advance_to_byte(&ucur, off);
+            sh = top_hr - ucur.row_off;
+            sc = ucur.col;
+            utf8_cursor_advance_to_byte(&ucur, last_byte);
+            eh = top_hr - ucur.row_off;
+            ec = ucur.end_col;
             if (eh == sh && ec <= sc)
                 ec = sc + 1;
-            out[count++] = (struct wsap_term_match){
-                .hist_row = sh,
-                .start_col = sc,
-                .end_col = ec,
-                .end_hist_row = eh,
-            };
-            i += qlen;
-        } else {
-            i++;
         }
+
+        ctx->out[ctx->count++] = (struct wsap_term_match){
+            .hist_row = sh,
+            .start_col = sc,
+            .end_col = ec,
+            .end_hist_row = eh,
+        };
+        if (!line_matched) {
+            line_matched = true;
+            first_off = (uint32_t)off;
+        }
+        last_off = (uint32_t)off;
+        p = hit + qlen;
     }
-    ln->len = 0u;
-    return count;
+
+    if (line_matched && !ctx->matches_truncated)
+        (void)record_match_line(ctx, line_idx, first_off, last_off);
+}
+
+static size_t hist_find_first_searchable(const struct wsap_term_search_cache *c,
+                                         size_t searchable_count,
+                                         int min_abs_row)
+{
+    if (min_abs_row <= c->hist_base_row || searchable_count == 0u)
+        return 0u;
+    size_t lo = 0u;
+    size_t hi = searchable_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        const struct term_search_line *ln = &c->hist_lines[c->hist_line_first + mid];
+        int end_row = (int)((size_t)ln->row_start - c->row_origin) +
+                      c->hist_base_row + (int)ln->row_count;
+        if (end_row <= min_abs_row)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return lo;
 }
 
 size_t wsap_term_search_scrollback(struct wsap_term *t, const char *query,
@@ -1319,61 +2126,219 @@ size_t wsap_term_search_scrollback(struct wsap_term *t, const char *query,
         if (!t->search_snap)
             return 0u;
     }
+    if (!t->search_cache) {
+        t->search_cache = calloc(1, sizeof(*t->search_cache));
+        if (!t->search_cache)
+            return 0u;
+    }
+    struct wsap_term_search_cache *c = t->search_cache;
+
+    /* Capture live screen + sync history atomically without moving viewport scroll. */
+    wsap_vtcore_lock(t->core);
+    bool snap_ok = wsap_vtcore_snapshot_update_live(t->search_snap, t->core);
+    const struct wsap_vtcore_view *live_view =
+        snap_ok ? wsap_vtcore_snapshot_view(t->search_snap) : NULL;
+    int cols = (live_view && live_view->size.x > 0) ? live_view->size.x : t->cols;
+    int rows = (live_view && live_view->size.y > 0) ? live_view->size.y : t->rows;
+    bool hist_ok = snap_ok && search_cache_sync_history(c, t->core, cols);
+    wsap_vtcore_unlock(t->core);
+
+    if (!snap_ok || !live_view || !hist_ok)
+        return 0u;
+
+    uint64_t live_ver = live_view->version;
+    if (!search_cache_sync_live(c, t->search_snap, live_ver, cols, rows))
+        return 0u;
+
+    bool rows_truncated = (c->hist_rows > WSAP_TERM_SEARCH_HISTORY_CAP);
+    int max_history = rows_truncated ? WSAP_TERM_SEARCH_HISTORY_CAP : c->hist_rows;
+    int max_hist_row = max_history + rows - 1;
+    int min_abs_row = c->hist_rows - max_history;
+
     size_t qlen = strlen(query);
-    struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(t->core);
-    int orig_offset = sb.offset;
-    int max_history = sb.total;
-    const int history_cap = 10000;
-    if (max_history > history_cap) {
-        max_history = history_cap;
-        if (out_truncated)
-            *out_truncated = true;
+    char q_lower_stack[256];
+    char *q_lower = q_lower_stack;
+    if (!case_sensitive) {
+        if (qlen > sizeof(q_lower_stack)) {
+            q_lower = malloc(qlen);
+            if (!q_lower)
+                return 0u;
+        }
+        for (size_t i = 0u; i < qlen; i++)
+            q_lower[i] = (char)ASCII_LOWER_LUT[(unsigned char)query[i]];
+    }
+    const char *q_norm = case_sensitive ? query : q_lower;
+
+    bool same_state = c->prev_valid &&
+                      c->prev_case_sensitive == case_sensitive &&
+                      c->prev_hist_gen == c->hist_gen &&
+                      c->prev_hist_rows == c->hist_rows &&
+                      c->prev_live_version == live_ver &&
+                      c->prev_cols == cols &&
+                      c->prev_rows == rows;
+
+    /* Instant replay when the exact same query repeats on unchanged terminal state. */
+    if (same_state && qlen == c->prev_query_len &&
+        memcmp(q_norm, c->prev_query, qlen) == 0 &&
+        (!c->prev_matches_truncated || max_out <= c->prev_max_out)) {
+        size_t copy_n = c->prev_match_count < max_out ? c->prev_match_count : max_out;
+        if (copy_n > 0u)
+            memcpy(out, c->prev_matches, copy_n * sizeof(*out));
+        if (out_truncated) {
+            *out_truncated = rows_truncated || c->prev_matches_truncated ||
+                             (c->prev_match_count > max_out);
+        }
+        if (q_lower != q_lower_stack)
+            free(q_lower);
+        return copy_n;
     }
 
-    struct term_logical_line logical = { 0 };
-    size_t count = 0u;
-    int total_rows = max_history + t->rows;
-    /* Page downward from oldest to newest so matches stay ordered top-to-bottom
-     * and soft-wrapped rows accumulate seamlessly across snapshot pages. */
-    for (int top_hist = total_rows - 1; top_hist >= 0; top_hist -= t->rows) {
-        int page_off = top_hist - (t->rows - 1);
-        if (page_off < 0)
-            page_off = 0;
-        if (page_off > max_history)
-            page_off = max_history;
-        wsap_vtcore_scroll_to(t->core, page_off);
-        if (!wsap_vtcore_snapshot_update(t->search_snap, t->core))
-            break;
-        int y_start = page_off + (t->rows - 1) - top_hist;
-        if (y_start < 0)
-            y_start = 0;
-        for (int y = y_start; y < t->rows; y++) {
-            int hist_row = page_off + (t->rows - 1 - y);
-            if (hist_row < 0 || hist_row > total_rows - 1)
+    /* Prefix query extension on unchanged state with complete prior results:
+     * scan only lines (and byte windows) that matched prev_query. */
+    bool narrow = same_state && !c->prev_matches_truncated &&
+                  c->prev_query_len > 0u && qlen > c->prev_query_len &&
+                  memcmp(q_norm, c->prev_query, c->prev_query_len) == 0;
+
+    unsigned char first_byte = (unsigned char)q_norm[0];
+    bool first_is_alpha = !case_sensitive &&
+                          first_byte >= 'a' && first_byte <= 'z';
+
+    struct search_scan_ctx ctx = {
+        .query = query,
+        .q_lower = q_lower,
+        .qlen = qlen,
+        .first_byte = first_byte,
+        .first_is_alpha = first_is_alpha,
+        .case_sensitive = case_sensitive,
+        .cols = cols,
+        .max_hist_row = max_hist_row,
+        .out = out,
+        .max_out = max_out,
+        .rec_lines = c->next_lines,
+        .rec_count = 0u,
+        .rec_cap = c->next_line_cap,
+    };
+
+    size_t active_hist = c->hist_line_count - c->hist_line_first;
+    size_t hist_search_count = active_hist - ((c->hist_open_line && active_hist > 0u) ? 1u : 0u);
+    size_t total_lines = hist_search_count + c->live_line_count;
+
+    if (narrow) {
+        for (size_t pi = 0u; pi < c->prev_line_count; pi++) {
+            const struct term_prev_match_line *pm = &c->prev_lines[pi];
+            uint32_t lidx = pm->line_idx;
+            if ((size_t)lidx >= total_lines)
                 continue;
-            bool fits = logical_line_append_row(&logical, t->search_snap, y, t->cols, hist_row);
-            bool wrapped = fits && hist_row > 0 &&
-                           wsap_vtcore_snapshot_row_wrapped(t->search_snap, y);
-            if (!wrapped) {
-                count = flush_logical_line(&logical, query, qlen, case_sensitive,
-                                           out, max_out, count, out_truncated);
-                if (count >= max_out)
-                    goto done;
+            const char *ltext;
+            size_t llen;
+            int top_hr;
+            bool is_ascii;
+            if ((size_t)lidx < hist_search_count) {
+                const struct term_search_line *ln =
+                    &c->hist_lines[c->hist_line_first + lidx];
+                ltext = c->hist_text + (ln->text_off - c->text_origin);
+                llen = ln->text_len;
+                int abs_row = (int)((size_t)ln->row_start - c->row_origin) + c->hist_base_row;
+                top_hr = (c->hist_rows - 1 - abs_row) + rows;
+                is_ascii = ln->is_ascii != 0u;
+            } else {
+                const struct term_live_line *ln = &c->live_lines[(size_t)lidx - hist_search_count];
+                ltext = c->live_text + ln->text_off;
+                llen = ln->text_len;
+                top_hr = ln->start_hist_row;
+                is_ascii = ln->is_ascii != 0u;
+            }
+            size_t max_start = (size_t)pm->last_off + c->prev_query_len - 1u;
+            scan_one_line(&ctx, lidx, ltext, llen, top_hr, is_ascii,
+                          pm->first_off, max_start);
+            if (ctx.matches_truncated)
+                break;
+        }
+    } else {
+        size_t start_hi = hist_find_first_searchable(c, hist_search_count, min_abs_row);
+        for (size_t hi = start_hi; hi < hist_search_count; hi++) {
+            const struct term_search_line *ln = &c->hist_lines[c->hist_line_first + hi];
+            if (ln->text_len < qlen)
+                continue;
+            const char *ltext = c->hist_text + (ln->text_off - c->text_origin);
+            int abs_row = (int)((size_t)ln->row_start - c->row_origin) + c->hist_base_row;
+            int top_hr = (c->hist_rows - 1 - abs_row) + rows;
+            scan_one_line(&ctx, (uint32_t)hi, ltext, ln->text_len, top_hr,
+                          ln->is_ascii != 0u, 0u, SIZE_MAX);
+            if (ctx.matches_truncated)
+                break;
+        }
+        if (!ctx.matches_truncated) {
+            for (size_t li = 0u; li < c->live_line_count; li++) {
+                const struct term_live_line *ln = &c->live_lines[li];
+                if (ln->text_len < qlen)
+                    continue;
+                scan_one_line(&ctx, (uint32_t)(hist_search_count + li),
+                              c->live_text + ln->text_off, ln->text_len,
+                              ln->start_hist_row, ln->is_ascii != 0u, 0u, SIZE_MAX);
+                if (ctx.matches_truncated)
+                    break;
             }
         }
-        if (page_off == 0)
-            break;
-    }
-    if (logical.len > 0u && count < max_out) {
-        count = flush_logical_line(&logical, query, qlen, case_sensitive,
-                                   out, max_out, count, out_truncated);
     }
 
-done:
-    logical_line_free(&logical);
-    wsap_vtcore_scroll_to(t->core, orig_offset);
-    sync_scroll_offset(t);
-    return count;
+    /* Update previous query cache (swap next_lines <-> prev_lines). */
+    c->next_lines = c->prev_lines;
+    c->next_line_cap = c->prev_line_cap;
+    c->prev_lines = ctx.rec_lines;
+    c->prev_line_count = ctx.rec_count;
+    c->prev_line_cap = ctx.rec_cap;
+
+    bool prev_saved = !ctx.rec_oom;
+    if (qlen > c->prev_query_cap) {
+        size_t next = c->prev_query_cap ? c->prev_query_cap : 64u;
+        while (next < qlen)
+            next *= 2u;
+        char *grown = realloc(c->prev_query, next);
+        if (grown) {
+            c->prev_query = grown;
+            c->prev_query_cap = next;
+        } else {
+            prev_saved = false;
+        }
+    }
+    if (prev_saved && ctx.count > c->prev_match_cap) {
+        size_t next = c->prev_match_cap ? c->prev_match_cap : 256u;
+        while (next < ctx.count)
+            next *= 2u;
+        struct wsap_term_match *grown =
+            realloc(c->prev_matches, next * sizeof(*grown));
+        if (grown) {
+            c->prev_matches = grown;
+            c->prev_match_cap = next;
+        } else {
+            prev_saved = false;
+        }
+    }
+    if (prev_saved) {
+        memcpy(c->prev_query, q_norm, qlen);
+        c->prev_query_len = qlen;
+        if (ctx.count > 0u)
+            memcpy(c->prev_matches, out, ctx.count * sizeof(*out));
+        c->prev_match_count = ctx.count;
+        c->prev_max_out = max_out;
+        c->prev_case_sensitive = case_sensitive;
+        c->prev_matches_truncated = ctx.matches_truncated;
+        c->prev_hist_gen = c->hist_gen;
+        c->prev_hist_rows = c->hist_rows;
+        c->prev_live_version = live_ver;
+        c->prev_cols = cols;
+        c->prev_rows = rows;
+        c->prev_valid = true;
+    } else {
+        c->prev_valid = false;
+    }
+
+    if (out_truncated)
+        *out_truncated = rows_truncated || ctx.matches_truncated;
+    if (q_lower != q_lower_stack)
+        free(q_lower);
+    return ctx.count;
 }
 
 void wsap_term_set_theme(struct wsap_term *t,

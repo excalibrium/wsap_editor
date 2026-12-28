@@ -827,7 +827,7 @@ uint64_t wsap_ide_tick_dock_anims(wsap_ide *ide, uint64_t now_ms)
         }
     }
     ide->dock_anim_inited = true;
-    return any_active ? now_ms + 16u : 0u;
+    return any_active ? now_ms : 0u;
 }
 
 typedef struct dock_anim_widget {
@@ -2750,6 +2750,11 @@ static bool save_tab_write_now(wsap_ide *ide, wsap_tab *tab, bool notify_user)
     }
     bool ok = editor_document_save(tab->editor->doc);
     if (ok) {
+        if (ide->sym_index) {
+            char norm[PATH_MAX];
+            wsap_symbol_index_invalidate_path(ide->sym_index,
+                                              realpath(path, norm) ? norm : path);
+        }
         lsp_send_did_save_for_tab(ide, tab, path);
         wsap_ide_refresh_git_for_active(ide);
         if (notify_user) {
@@ -3041,6 +3046,12 @@ bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path)
         editor_text_copy(editor_document_text(target->editor->doc), fl.start, n, first);
     }
     wsap_editor_view_set_lang(target->editor, wsap_lang_detect(path, first));
+    wsap_modals_invalidate_file_cache(ide);
+    if (ide->sym_index) {
+        char norm[PATH_MAX];
+        wsap_symbol_index_invalidate_path(ide->sym_index,
+                                          realpath(path, norm) ? norm : path);
+    }
     lsp_send_did_save_for_tab(ide, target, path);
     wsap_ide_refresh_git_for_active(ide);
     wsap_ide_rebuild_panes(ide);
@@ -4523,6 +4534,7 @@ void wsap_ide_open_folder(wsap_ide *ide, const char *path)
         (void)wsap_watcher_add_root(ide->watcher, path);
     }
     sync_sym_index_roots(ide);
+    wsap_modals_invalidate_file_cache(ide);
     wsap_settings_add_recent_project(&ide->settings, path);
     if (ide->git) {
         wsap_git_close(ide->git);
@@ -4713,6 +4725,7 @@ static void close_folder_immediate(wsap_ide *ide, size_t root_index)
     ide->project_hits = NULL;
     ide->project_hit_count = 0u;
     sync_sym_index_roots(ide);
+    wsap_modals_invalidate_file_cache(ide);
 
     size_t rem = wsap_project_root_count(ide->project);
     if (rem == 0u) {
@@ -4768,6 +4781,7 @@ static void close_all_folders_immediate(wsap_ide *ide)
     ide->project_hits = NULL;
     ide->project_hit_count = 0u;
     sync_sym_index_roots(ide);
+    wsap_modals_invalidate_file_cache(ide);
     if (ide->git) {
         wsap_git_close(ide->git);
         ide->git = NULL;
@@ -5308,6 +5322,7 @@ static bool poll_watcher(wsap_ide *ide, wsap_pane **panes, size_t pcount, uint64
 {
     if (!ide || !ide->watcher) return false;
     bool changed = false;
+    bool structural_watch_change = false;
     struct wsap_watch_event evs[64];
     size_t n = wsap_watcher_poll(ide->watcher, evs, 64u);
     for (size_t i = 0u; i < n; i++) {
@@ -5316,6 +5331,10 @@ static bool poll_watcher(wsap_ide *ide, wsap_pane **panes, size_t pcount, uint64
             ide->watch_refresh_pending = true;
             ide->watch_refresh_git = true;
             ide->watch_refresh_due_ms = now_ms > 0u ? now_ms + 250u : 0u;
+            structural_watch_change = true;
+        } else if (!structural_watch_change &&
+                   (ev->kind & WSAP_WATCH_MODIFIED) != 0u && ide->sym_index) {
+            wsap_symbol_index_invalidate_path(ide->sym_index, ev->path);
         }
         if ((ev->kind & (WSAP_WATCH_MODIFIED | WSAP_WATCH_CREATED | WSAP_WATCH_MOVED)) == 0u) {
             continue;
@@ -5374,6 +5393,12 @@ static bool poll_watcher(wsap_ide *ide, wsap_pane **panes, size_t pcount, uint64
                     }
                 }
             }
+        }
+    }
+    if (structural_watch_change) {
+        wsap_modals_invalidate_file_cache(ide);
+        if (ide->sym_index) {
+            wsap_symbol_index_invalidate_files(ide->sym_index);
         }
     }
     if (ide->watch_refresh_pending && (now_ms == 0u || now_ms >= ide->watch_refresh_due_ms)) {
@@ -6358,8 +6383,13 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
         (payload->kind == WSAP_DND_FILE || payload->kind == WSAP_DND_DIR) &&
         payload->path[0] && ide->dock_left_list && ide->project &&
         rect_contains_pt(wui_tk_widget_bounds(ide->dock_left_list), pos)) {
-        char src_real[PATH_MAX];
-        const char *src_cmp = realpath(payload->path, src_real) ? src_real : payload->path;
+        if (strcmp(ide->dnd_src_path_cache, payload->path) != 0) {
+            snprintf(ide->dnd_src_path_cache, sizeof(ide->dnd_src_path_cache), "%s", payload->path);
+            if (!realpath(payload->path, ide->dnd_src_real_cache)) {
+                snprintf(ide->dnd_src_real_cache, sizeof(ide->dnd_src_real_cache), "%s", payload->path);
+            }
+        }
+        const char *src_cmp = ide->dnd_src_real_cache;
         size_t row_i = 0u;
         for (wui_tk_widget *ch = ide->dock_left_list->first_child;
              ch; ch = ch->next_sibling, row_i++) {
@@ -6368,8 +6398,13 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
             wui_tk_rect2i rb = wui_tk_widget_bounds(ch);
             if (!rect_contains_pt(rb, pos)) continue;
             if (!e->is_dir || !e->path || !e->path[0]) return false;
-            char dst_real[PATH_MAX];
-            const char *dst_cmp = realpath(e->path, dst_real) ? dst_real : e->path;
+            if (strcmp(ide->dnd_dst_path_cache, e->path) != 0) {
+                snprintf(ide->dnd_dst_path_cache, sizeof(ide->dnd_dst_path_cache), "%s", e->path);
+                if (!realpath(e->path, ide->dnd_dst_real_cache)) {
+                    snprintf(ide->dnd_dst_real_cache, sizeof(ide->dnd_dst_real_cache), "%s", e->path);
+                }
+            }
+            const char *dst_cmp = ide->dnd_dst_real_cache;
             if (payload->kind == WSAP_DND_DIR && path_is_same_or_descendant(src_cmp, dst_cmp)) {
                 return false;
             }
@@ -6571,6 +6606,10 @@ static void move_project_path(wsap_ide *ide, const char *src_path, const char *d
     if (!wsap_project_rename(ide->project, src_path, new_path)) {
         wsap_ide_show_toast(ide, "Move failed", NULL);
         return;
+    }
+    wsap_modals_invalidate_file_cache(ide);
+    if (ide->sym_index) {
+        wsap_symbol_index_invalidate_files(ide->sym_index);
     }
     update_open_tabs_after_move(ide, src_path, new_path, src_is_dir);
     int files_dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);

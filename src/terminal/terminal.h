@@ -11,6 +11,8 @@
 extern "C" {
 #endif
 
+struct wsap_term_search_cache;
+
 /* Integrated terminal instance combining a POSIX PTY, wsap_vtcore state, a
  * snapshot cache, outbound byte buffering, selection coordinates, and vi-mode
  * navigation state. */
@@ -45,6 +47,7 @@ struct wsap_term {
     int vi_visual;       /* 0 = off, 1 = char, 2 = line. */
     bool vi_pending_g;
     struct wsap_vtcore_snapshot *search_snap;
+    struct wsap_term_search_cache *search_cache;
 };
 
 /* Scrollback search match anchored by row indices measured upward from the

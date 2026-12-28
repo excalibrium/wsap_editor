@@ -4,7 +4,9 @@
 
 #include <ctype.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,12 +26,17 @@
 #include "ui/dnd.h"
 #include "ui/modals.h"
 
-#define WSAP_MAX_SEARCH_HITS   5000u
-#define WSAP_MAX_SEARCH_GROUPS 512u
-#define WSAP_OUTLINE_MAX       256u
-#define WSAP_SETTINGS_NAV_COUNT 5u
-#define WSAP_MAX_KEYMAP_ROWS   256u
-#define WSAP_MAX_COMMITS       64u
+#define WSAP_MAX_SEARCH_HITS        5000u
+#define WSAP_MAX_SEARCH_GROUPS      2048u
+#define WSAP_OUTLINE_MAX            256u
+#define WSAP_SETTINGS_NAV_COUNT     5u
+#define WSAP_MAX_KEYMAP_ROWS        256u
+#define WSAP_MAX_COMMITS            64u
+#define WSAP_MAX_DIAG_CARDS         256u
+#define WSAP_MAX_DIAG_TAB_CARDS     512u
+#define WSAP_MAX_GIT_SECTION_ROWS   256u
+#define WSAP_MAX_GIT_HUNKS          64u
+#define WSAP_MAX_DEBUG_ROWS         256u
 
 /* --- Generic widget and navigation helpers --- */
 
@@ -377,6 +384,7 @@ typedef struct panel_extra_state {
     /* Git panel async remote job, collapsible sections, inline hunks, and pending discard payload. */
     wsap_git_async_job *git_job;
     bool git_sec_collapsed[3];
+    size_t git_sec_display_limit[3];
     char git_expanded_rel[PATH_MAX];
     bool git_expanded_staged;
     bool git_expanded_valid;
@@ -385,6 +393,13 @@ typedef struct panel_extra_state {
     bool pending_discard_untracked;
     bool pending_discard_is_hunk;
     size_t pending_discard_hunk_idx;
+
+    /* Diagnostics panel progressive display limit. */
+    size_t diag_display_limit;
+    char diag_limit_path[PATH_MAX];
+
+    /* Debug Console virtual log follow-tail state. */
+    bool console_follow_bottom;
 
     /* Outline LSP documentSymbol cache and nested collapse state. */
     outline_sym_entry outline_lsp_syms[WSAP_OUTLINE_MAX];
@@ -500,6 +515,11 @@ bool wsap_panels_init(wsap_ide *ide)
     state->extra.ide = ide;
     state->extra.search_groups_expanded = true;
     state->extra.search_last_expand_flag = ide->project_search_expand_all;
+    state->extra.console_follow_bottom = true;
+    state->extra.diag_display_limit = WSAP_MAX_DIAG_CARDS;
+    for (int i = 0; i < 3; i++) {
+        state->extra.git_sec_display_limit[i] = WSAP_MAX_GIT_SECTION_ROWS;
+    }
     ide->panel_state = state;
     return true;
 }
@@ -1050,7 +1070,7 @@ static uint64_t dock_ind_tick(wui_tk_widget *widget, uint64_t now_ms)
     }
 
     if (glide_active || fade_active || ind->anim_pending) {
-        return now_ms + 16u;
+        return now_ms;
     }
     return 0u;
 }
@@ -1556,30 +1576,398 @@ static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *e
     return true;
 }
 
-static uint32_t lookup_git_flags(const wsap_git_status_entry *entries, size_t count,
-                                 const char *workdir, const char *abs_path, bool is_dir)
+static uint64_t fnv1a_bytes(const char *s, size_t len)
 {
-    if (!entries || count == 0u || !workdir || !abs_path) return 0u;
-    size_t wlen = strlen(workdir);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static const wsap_theme *panel_theme(const wsap_ide *ide)
+{
+    return (ide && ide->theme) ? ide->theme : wsap_theme_at(0u);
+}
+
+static float panel_ui_font_size(const wsap_ide *ide)
+{
+    if (ide && ide->settings.ui_font_size >= 9.0f && ide->settings.ui_font_size <= 36.0f) {
+        return ide->settings.ui_font_size;
+    }
+    return 13.0f;
+}
+
+static float panel_row_height(const wsap_ide *ide)
+{
+    float fs = panel_ui_font_size(ide);
+    float h = ceilf(fs * 1.45f) + 5.0f;
+    return h < 24.0f ? 24.0f : h;
+}
+
+static float panel_measure_text(const wui_tk_widget *widget, const char *s, size_t len,
+                                wui_tk_font_role role, uint32_t weight, float size)
+{
+    if (!widget || !s || len == 0u) {
+        return 0.0f;
+    }
+    wui_tk_text_spec spec = { .role = role, .weight = weight, .size = size };
+    return wui_tk_widget_measure_text(widget, spec, wui_tk_str_from(s, len)).x;
+}
+
+static void panel_draw_text(wui_tk_canvas *canvas, wui_tk_rect2f box,
+                            const char *s, size_t len, wui_tk_font_role role,
+                            uint32_t weight, float size, wui_tk_color color)
+{
+    if (!canvas || !s || len == 0u || box.width <= 0.0f || box.height <= 0.0f) {
+        return;
+    }
+    wui_tk_text_spec spec = { .role = role, .weight = weight, .size = size };
+    (void)wui_tk_canvas_text(canvas, box, wui_tk_str_from(s, len), color, spec);
+}
+
+static void panel_draw_icon(wui_tk_canvas *canvas, const wui_tk_widget *widget,
+                            const wsap_ide *ide, wsap_icon_id fallback_id,
+                            wui_tk_color fallback_col, const char *file_path_for_pack,
+                            wui_tk_rect2f rect)
+{
+    if (!canvas || !widget || !ide || !ide->icon_cache ||
+        rect.width <= 0.0f || rect.height <= 0.0f) {
+        return;
+    }
+    float scale = wui_tk_widget_scale(widget);
+    wui_tk_rect2i dst = wui_tk_rect_to_px(scale, rect);
+    int32_t px = dst.width < dst.height ? dst.width : dst.height;
+    if (px < 1) px = 1;
+    if (px > 4096) px = 4096;
+    uint32_t px_sz = (uint32_t)px;
+
+    wui_tk_image_ref img = { 0 };
+    bool ok = false;
+    if (file_path_for_pack && file_path_for_pack[0] && ide->icon_pack) {
+        const char *svg = wsap_icon_pack_resolve_file(ide->icon_pack, file_path_for_pack);
+        if (svg && svg[0]) {
+            const wsap_theme *th = panel_theme(ide);
+            wui_tk_color tint = th ? th->fg : wui_tk_rgb(200, 206, 214);
+            ok = wsap_icon_cache_get_path(ide->icon_cache, svg, tint, px_sz, &img);
+        }
+    }
+    if (!ok) {
+        ok = wsap_icon_cache_get(ide->icon_cache, fallback_id, fallback_col, px_sz, &img);
+    }
+    if (ok) {
+        (void)wui_tk_canvas_image(canvas, rect, &img, 255u);
+    }
+}
+
+static void panel_draw_centered_empty(wui_tk_canvas *canvas, const wui_tk_widget *widget,
+                                      wui_tk_rect2f bounds, float fs,
+                                      const char *msg, wui_tk_color color)
+{
+    if (!canvas || !widget || !msg || !msg[0] ||
+        bounds.width <= 0.0f || bounds.height <= 0.0f) {
+        return;
+    }
+    size_t len = strlen(msg);
+    float tw = panel_measure_text(widget, msg, len, WUI_TK_FONT_REGULAR, 400u, fs);
+    float lh = ceilf(fs * 1.4f);
+    float x = bounds.x + (bounds.width - tw) * 0.5f;
+    float y = bounds.y + (bounds.height - lh) * 0.5f;
+    if (x < bounds.x + 12.0f) x = bounds.x + 12.0f;
+    if (y < bounds.y + 8.0f) y = bounds.y + 8.0f;
+    panel_draw_text(canvas,
+                    (wui_tk_rect2f){ x, y, fmaxf(0.0f, bounds.width - (x - bounds.x) - 8.0f), lh },
+                    msg, len, WUI_TK_FONT_REGULAR, 400u, fs, color);
+}
+
+static size_t sanitize_single_line(const char *src, char *dst, size_t cap)
+{
+    if (!dst || cap == 0u) {
+        return 0u;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return 0u;
+    }
+    size_t out = 0u;
+    for (const char *p = src; *p && *p != '\n' && *p != '\r' && out + 1u < cap; p++) {
+        if (*p == '\t') {
+            for (int s = 0; s < 4 && out + 1u < cap; s++) {
+                dst[out++] = ' ';
+            }
+        } else {
+            dst[out++] = *p;
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static bool panel_virtual_wheel_fallback(wui_tk_widget *widget,
+                                         const wui_tk_custom_event *event,
+                                         float row_h)
+{
+    /* When mounted in a surface, let wui_tk_scroll_wheel handle smooth wheel/trackpad
+     * scrolling and emit WUI_TK_ACTION_SCROLL. Only handle direct widget dispatch here. */
+    if (!widget || widget->impl.surface || !event || !event->raw ||
+        event->raw->kind != WUI_TK_EVENT_POINTER ||
+        event->raw->data.pointer.kind != WUI_TK_POINTER_SCROLL) {
+        return false;
+    }
+    const wui_tk_pointer_event *p = &event->raw->data.pointer;
+    float delta_logical = 0.0f;
+    if (event->scroll_is_distance) {
+        delta_logical = -event->scroll.y;
+    } else if (p->scroll_lines != 0) {
+        delta_logical = (float)(-p->scroll_lines) * row_h * 3.0f;
+    } else if (event->scroll.y != 0.0f) {
+        delta_logical = -event->scroll.y * row_h * 3.0f;
+    } else if (p->button == WUI_TK_POINTER_WHEEL_UP) {
+        delta_logical = -row_h * 3.0f;
+    } else if (p->button == WUI_TK_POINTER_WHEEL_DOWN) {
+        delta_logical = row_h * 3.0f;
+    }
+    if (delta_logical == 0.0f) {
+        return false;
+    }
+    int32_t cur_y = wui_tk_widget_scroll_offset(widget).y;
+    int32_t step_px = wui_tk_widget_px(widget, delta_logical);
+    int64_t next_y = (int64_t)cur_y + (int64_t)step_px;
+    if (next_y < 0) next_y = 0;
+    if (next_y > INT32_MAX) next_y = INT32_MAX;
+    (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, (int32_t)next_y });
+    return true;
+}
+
+/* Single lightweight widget replacing up to 10 indent-guide + chevron-spacer widgets per tree row. */
+typedef struct tree_indent_widget {
+    wui_tk_widget widget;
+    const wsap_ide *ide;
+    uint8_t guides;
+    bool chev_spacer;
+} tree_indent_widget;
+
+static wui_tk_vec2f tree_indent_measure(const wui_tk_widget *widget, wui_tk_constraintsf c)
+{
+    (void)c;
+    const tree_indent_widget *ti = WUI_TK_CONTAINER_OF(widget, tree_indent_widget, widget);
+    float w = (float)((unsigned)ti->guides + (ti->chev_spacer ? 1u : 0u)) * 14.0f;
+    return (wui_tk_vec2f){ w, 24.0f };
+}
+
+static void tree_indent_style_changed(wui_tk_widget *widget)
+{
+    if (!widget) {
+        return;
+    }
+    widget->style.flex_shrink = 0.0f;
+    widget->style.has_flags |= WUI_TK_CSS_HAS_FLEX_SHRINK;
+}
+
+static void tree_indent_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    const tree_indent_widget *ti = WUI_TK_CONTAINER_OF(widget, tree_indent_widget, widget);
+    if (!canvas || ti->guides == 0u || canvas->bounds.height <= 0.0f) {
+        return;
+    }
+    const wsap_theme *th = panel_theme(ti->ide);
+    wui_tk_color col = th ? th->border : wui_tk_rgb(60, 66, 78);
+    col.a = (th && !th->dark) ? 0x88u : 0x66u;
+    for (uint8_t g = 0u; g < ti->guides; g++) {
+        wui_tk_rect2f line = { (float)g * 14.0f, 0.0f, 1.0f, canvas->bounds.height };
+        (void)wui_tk_canvas_rect(canvas, line, col);
+    }
+}
+
+static const wui_tk_widget_ops WSAP_TREE_INDENT_OPS = {
+    .name = "wsap_tree_indent",
+    .measure = tree_indent_measure,
+    .style_changed = tree_indent_style_changed,
+    .paint = tree_indent_paint,
+};
+
+static void add_tree_indent(const wsap_ide *ide, wui_tk_widget *row,
+                            uint32_t guides, bool chev_spacer)
+{
+    if (!row || (guides == 0u && !chev_spacer)) {
+        return;
+    }
+    tree_indent_widget *ti = calloc(1u, sizeof(*ti));
+    if (!ti) {
+        return;
+    }
+    ti->ide = ide;
+    ti->guides = (uint8_t)(guides <= 10u ? guides : 10u);
+    ti->chev_spacer = chev_spacer;
+    wui_tk_widget_init(&ti->widget, &WSAP_TREE_INDENT_OPS, ti);
+    ti->widget.impl.owns_storage = true;
+    wui_tk_widget_set_pointer_transparent(&ti->widget, true);
+    ti->widget.style.flex_shrink = 0.0f;
+    ti->widget.style.has_flags |= WUI_TK_CSS_HAS_FLEX_SHRINK;
+    if (!wui_tk_widget_add_child(row, &ti->widget)) {
+        wui_tk_widget_destroy(&ti->widget);
+    }
+}
+
+/* O(G * depth + N) hash map indexing git status flags by relative path and ancestor directories. */
+typedef struct git_flag_slot {
+    const char *key;
+    size_t len;
+    uint64_t hash;
+    uint32_t exact_flags;
+    uint32_t child_flags;
+    bool used;
+    bool has_exact;
+} git_flag_slot;
+
+typedef struct git_flag_map {
+    git_flag_slot *slots;
+    size_t cap;
+    size_t count;
+} git_flag_map;
+
+static void git_flag_map_free(git_flag_map *map)
+{
+    if (!map) {
+        return;
+    }
+    free(map->slots);
+    map->slots = NULL;
+    map->cap = 0u;
+    map->count = 0u;
+}
+
+static bool git_flag_map_reserve(git_flag_map *map, size_t min_cap)
+{
+    size_t ncap = map->cap ? map->cap : 64u;
+    while (ncap < min_cap) {
+        if (ncap > SIZE_MAX / 2u) {
+            return false;
+        }
+        ncap *= 2u;
+    }
+    git_flag_slot *ns = calloc(ncap, sizeof(*ns));
+    if (!ns) {
+        return false;
+    }
+    size_t mask = ncap - 1u;
+    for (size_t i = 0u; i < map->cap; i++) {
+        if (!map->slots[i].used) {
+            continue;
+        }
+        size_t pos = (size_t)map->slots[i].hash & mask;
+        while (ns[pos].used) {
+            pos = (pos + 1u) & mask;
+        }
+        ns[pos] = map->slots[i];
+    }
+    free(map->slots);
+    map->slots = ns;
+    map->cap = ncap;
+    return true;
+}
+
+static void git_flag_map_insert(git_flag_map *map, const char *key, size_t len,
+                                uint32_t flags, bool is_exact)
+{
+    if (!map || !key || len == 0u) {
+        return;
+    }
+    if ((map->count + 1u) * 2u > map->cap) {
+        if (!git_flag_map_reserve(map, map->cap ? map->cap * 2u : 64u)) {
+            return;
+        }
+    }
+    uint64_t h = fnv1a_bytes(key, len);
+    size_t mask = map->cap - 1u;
+    size_t pos = (size_t)h & mask;
+    while (map->slots[pos].used) {
+        git_flag_slot *s = &map->slots[pos];
+        if (s->hash == h && s->len == len && memcmp(s->key, key, len) == 0) {
+            if (is_exact) {
+                if (!s->has_exact) {
+                    s->exact_flags = flags;
+                    s->has_exact = true;
+                }
+            } else {
+                s->child_flags |= flags;
+            }
+            return;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    git_flag_slot *dst = &map->slots[pos];
+    dst->key = key;
+    dst->len = len;
+    dst->hash = h;
+    dst->used = true;
+    dst->has_exact = is_exact;
+    dst->exact_flags = is_exact ? flags : 0u;
+    dst->child_flags = is_exact ? 0u : flags;
+    map->count++;
+}
+
+static void git_flag_map_build(git_flag_map *map,
+                               const wsap_git_status_entry *entries, size_t count)
+{
+    memset(map, 0, sizeof(*map));
+    if (!entries || count == 0u) {
+        return;
+    }
+    size_t init_cap = 64u;
+    while (init_cap < count * 4u && init_cap < (1u << 20)) {
+        init_cap *= 2u;
+    }
+    if (!git_flag_map_reserve(map, init_cap)) {
+        return;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        const char *gp = entries[i].path;
+        if (!gp || !gp[0]) {
+            continue;
+        }
+        uint32_t fl = entries[i].status_flags;
+        size_t plen = strlen(gp);
+        git_flag_map_insert(map, gp, plen, fl, true);
+        for (size_t k = 1u; k < plen; k++) {
+            if (gp[k] == '/') {
+                git_flag_map_insert(map, gp, k, fl, false);
+            }
+        }
+    }
+}
+
+static uint32_t git_flag_map_lookup(const git_flag_map *map,
+                                    const char *workdir, size_t wlen,
+                                    const char *abs_path, bool is_dir)
+{
+    if (!map || !map->slots || map->cap == 0u || !workdir || !abs_path) {
+        return 0u;
+    }
     const char *rel = abs_path;
-    if (strncmp(abs_path, workdir, wlen) == 0) {
+    if (wlen > 0u && strncmp(abs_path, workdir, wlen) == 0) {
         rel = abs_path + wlen;
         while (*rel == '/') rel++;
     }
-    if (!rel[0]) return 0u;
-    size_t rlen = strlen(rel);
-    uint32_t flags = 0u;
-    for (size_t i = 0u; i < count; i++) {
-        const char *gp = entries[i].path;
-        if (!gp) continue;
-        if (strcmp(gp, rel) == 0) {
-            return entries[i].status_flags;
-        }
-        if (is_dir && strncmp(gp, rel, rlen) == 0 && gp[rlen] == '/') {
-            flags |= entries[i].status_flags;
-        }
+    if (!rel[0]) {
+        return 0u;
     }
-    return flags;
+    size_t rlen = strlen(rel);
+    uint64_t h = fnv1a_bytes(rel, rlen);
+    size_t mask = map->cap - 1u;
+    size_t pos = (size_t)h & mask;
+    while (map->slots[pos].used) {
+        const git_flag_slot *s = &map->slots[pos];
+        if (s->hash == h && s->len == rlen && memcmp(s->key, rel, rlen) == 0) {
+            if (s->has_exact) {
+                return s->exact_flags;
+            }
+            return is_dir ? s->child_flags : 0u;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return 0u;
 }
 
 static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
@@ -1640,9 +2028,15 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
     wsap_git_status_entry *git_entries = NULL;
     size_t git_count = 0u;
     const char *wd = NULL;
+    size_t wd_len = 0u;
+    git_flag_map git_map = { 0 };
     if (ide->git) {
         wd = wsap_git_workdir(ide->git);
+        wd_len = wd ? strlen(wd) : 0u;
         (void)wsap_git_status(ide->git, &git_entries, &git_count);
+        if (git_count > 0u) {
+            git_flag_map_build(&git_map, git_entries, git_count);
+        }
     }
 
     for (size_t i = 0u; i < count; i++) {
@@ -1663,12 +2057,9 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         }
 
         uint32_t guides = e->depth <= 10u ? e->depth : 10u;
-        for (uint32_t g = 0u; g < guides; g++) {
-            wui_tk_widget *gw = wui_tk_row_new(row);
-            if (gw) wui_tk_widget_set_class(gw, "ide-tree-guide");
-        }
+        add_tree_indent(ide, row, guides, !e->is_dir);
 
-        uint32_t gflags = lookup_git_flags(git_entries, git_count, wd, e->path, e->is_dir);
+        uint32_t gflags = git_flag_map_lookup(&git_map, wd, wd_len, e->path, e->is_dir);
         const char *lbl_cls = e->is_dir ? "ide-tree-dir" : "ide-tree-label";
         const char *badge_txt = NULL;
         const char *badge_cls = "ide-tree-badge";
@@ -1713,8 +2104,6 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
                                  e->name, e->is_expanded, dir_tint,
                                  14u, "ide-tree-icon-slot");
         } else {
-            wui_tk_widget *chev_sp = wui_tk_row_new(row);
-            if (chev_sp) wui_tk_widget_set_class(chev_sp, "ide-tree-chev");
             wsap_icon_add_file(ide->icon_cache, ide->theme, row, e->name,
                                14u, "ide-tree-icon-slot");
         }
@@ -1734,6 +2123,7 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
             if (bg) wui_tk_widget_set_class(wui_tk_label_widget(bg), badge_cls);
         }
     }
+    git_flag_map_free(&git_map);
     if (git_entries) {
         wsap_git_status_free(git_entries, git_count);
     }
@@ -1853,31 +2243,69 @@ static size_t collect_unique_search_files(const wsap_ide *ide,
                                           size_t *out_counts,
                                           size_t cap)
 {
+    if (!ide || !out_paths || cap == 0u || ide->project_hit_count == 0u) {
+        return 0u;
+    }
+    enum { HASH_CAP = 4096u, HASH_MASK = HASH_CAP - 1u };
+    uint32_t buckets[HASH_CAP];
+    memset(buckets, 0, sizeof(buckets)); /* 0 = empty, else group_idx + 1 */
+
     size_t gcount = 0u;
+    const char *last_path = NULL;
+    size_t last_group = SIZE_MAX;
+    bool last_matched = false;
+
     for (size_t i = 0u; i < ide->project_hit_count; i++) {
         const char *p = ide->project_hits[i].path;
-        if (!search_hit_matches_globs(ide, ps, p)) {
+        if (!p || !p[0]) {
             continue;
         }
-        size_t found = gcount;
-        for (size_t g = 0u; g < gcount; g++) {
+        /* Fast path: consecutive hits from the same file skip glob matching and hashing. */
+        if (last_path && (p == last_path || strcmp(p, last_path) == 0)) {
+            if (last_matched && last_group < gcount && out_counts) {
+                out_counts[last_group]++;
+            }
+            continue;
+        }
+        last_path = p;
+        size_t plen = strlen(p);
+        uint64_t h = fnv1a_bytes(p, plen);
+        size_t slot = (size_t)h & HASH_MASK;
+        size_t found = SIZE_MAX;
+        while (buckets[slot] != 0u) {
+            size_t g = (size_t)(buckets[slot] - 1u);
             if (strcmp(out_paths[g], p) == 0) {
                 found = g;
                 break;
             }
+            slot = (slot + 1u) & HASH_MASK;
         }
-        if (found == gcount) {
-            if (gcount >= cap) {
-                continue;
-            }
-            out_paths[gcount] = p;
+        if (found != SIZE_MAX) {
+            last_matched = true;
+            last_group = found;
             if (out_counts) {
-                out_counts[gcount] = 1u;
+                out_counts[found]++;
             }
-            gcount++;
-        } else if (out_counts) {
-            out_counts[found]++;
+            continue;
         }
+        if (!search_hit_matches_globs(ide, ps, p)) {
+            last_matched = false;
+            last_group = SIZE_MAX;
+            continue;
+        }
+        if (gcount >= cap || gcount >= HASH_CAP / 2u) {
+            last_matched = false;
+            last_group = SIZE_MAX;
+            continue;
+        }
+        out_paths[gcount] = p;
+        if (out_counts) {
+            out_counts[gcount] = 1u;
+        }
+        buckets[slot] = (uint32_t)(gcount + 1u);
+        last_matched = true;
+        last_group = gcount;
+        gcount++;
     }
     return gcount;
 }
@@ -2219,90 +2647,584 @@ static wui_tk_button *add_search_opt_btn(wui_tk_widget *parent, const char *labe
     return b;
 }
 
-typedef struct search_group_ctx {
+/* Virtualized custom-painted search results list (O(N) grouping, O(visible) paint). */
+
+typedef struct search_group_entry {
+    uint32_t first_hit_idx; /* index into ide->project_hits for canonical file path */
+    uint32_t first_ord;     /* start offset into ordered_hits */
+    uint32_t hit_count;
+} search_group_entry;
+
+typedef struct search_vis_row {
+    uint32_t group_idx;
+    uint32_t hit_idx; /* UINT32_MAX => group header row */
+} search_vis_row;
+
+typedef struct search_results_view {
+    wui_tk_widget widget;
     wsap_ide *ide;
-    size_t group_idx;
-    char *path;
+    const wsap_project_search_hit *hits_ptr;
+    size_t hits_count;
+    search_group_entry *groups;
+    size_t group_count;
+    uint32_t *ordered_hits;
+    size_t total_hits;
+    search_vis_row *rows;
+    size_t row_count;
+    size_t row_cap;
+    size_t hovered_row;
+    size_t pressed_row;
     bool pressed;
     bool started_dnd;
-} search_group_ctx;
+    char tooltip_buf[512];
+} search_results_view;
 
-static void search_group_ctx_free(wui_tk_widget *widget, void *ud)
+static bool search_view_hits_valid(const search_results_view *v)
 {
-    (void)widget;
-    search_group_ctx *ctx = ud;
-    if (!ctx) {
+    return v && v->ide && v->ide->project_hits == v->hits_ptr &&
+           v->ide->project_hit_count == v->hits_count;
+}
+
+static void search_view_rebuild_rows(search_results_view *v)
+{
+    if (!v || !v->ide) {
         return;
     }
-    free(ctx->path);
-    free(ctx);
-}
-
-static bool search_group_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
-{
-    search_group_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev) {
-        return false;
-    }
-    wsap_ide *ide = ctx->ide;
-    size_t gidx = ctx->group_idx;
-    if (ev->kind == WUI_TK_EVENT_POINTER) {
-        const wui_tk_pointer_event *p = &ev->data.pointer;
-        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-            ctx->pressed = true;
-            ctx->started_dnd = begin_file_dnd_candidate(
-                ide, widget, ctx->path, basename_of(ctx->path), false, false, p->pos);
-            wui_tk_widget_capture_pointer(widget);
-            return true;
+    panel_extra_state *ps = panel_extra_for(v->ide);
+    size_t needed = v->group_count;
+    for (size_t g = 0u; g < v->group_count; g++) {
+        bool collapsed = (ps && g < WSAP_MAX_SEARCH_GROUPS &&
+                          ps->search_group_collapsed[g] != 0u);
+        if (!collapsed) {
+            needed += v->groups[g].hit_count;
         }
     }
-    bool clicked = false;
-    if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
-        return false;
+    if (needed > v->row_cap) {
+        search_vis_row *grown = realloc(v->rows, needed * sizeof(*grown));
+        if (!grown) {
+            v->row_count = 0u;
+            return;
+        }
+        v->rows = grown;
+        v->row_cap = needed;
     }
-    if (clicked && gidx < WSAP_MAX_SEARCH_GROUPS) {
-        panel_extra_state *ps = panel_extra_for(ide);
-        if (ps) {
-            ps->search_group_collapsed[gidx] = ps->search_group_collapsed[gidx] ? 0u : 1u;
-            rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+    size_t n = 0u;
+    for (size_t g = 0u; g < v->group_count; g++) {
+        v->rows[n++] = (search_vis_row){ (uint32_t)g, UINT32_MAX };
+        bool collapsed = (ps && g < WSAP_MAX_SEARCH_GROUPS &&
+                          ps->search_group_collapsed[g] != 0u);
+        if (!collapsed) {
+            uint32_t base = v->groups[g].first_ord;
+            uint32_t cnt = v->groups[g].hit_count;
+            for (uint32_t k = 0u; k < cnt; k++) {
+                v->rows[n++] = (search_vis_row){ (uint32_t)g, v->ordered_hits[base + k] };
+            }
         }
     }
-    return true;
+    v->row_count = n;
+    if (v->hovered_row >= v->row_count) {
+        v->hovered_row = SIZE_MAX;
+    }
+    if (v->pressed_row >= v->row_count) {
+        v->pressed_row = SIZE_MAX;
+    }
 }
 
-static bool search_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
+static size_t search_view_row_at(const wui_tk_widget *widget, const search_results_view *v,
+                                 wui_tk_vec2f pos)
 {
-    project_row_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev) {
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    if (pos.x < 0.0f || pos.y < 0.0f || pos.x >= bounds.width || pos.y >= bounds.height) {
+        return SIZE_MAX;
+    }
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    float rh = panel_row_height(v->ide);
+    float cy = pos.y + scroll.y - pad.top;
+    if (cy < 0.0f || rh <= 0.0f) {
+        return SIZE_MAX;
+    }
+    size_t idx = (size_t)floorf(cy / rh);
+    return idx < v->row_count ? idx : SIZE_MAX;
+}
+
+static wui_tk_vec2f search_view_measure(const wui_tk_widget *widget, wui_tk_constraintsf c)
+{
+    (void)widget;
+    (void)c;
+    return (wui_tk_vec2f){ 0.0f, 0.0f };
+}
+
+static wui_tk_vec2f search_view_content_size(const wui_tk_widget *widget)
+{
+    const search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
+    if (!search_view_hits_valid(v) || v->row_count == 0u) {
+        return (wui_tk_vec2f){ 0.0f, 0.0f };
+    }
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    float rh = panel_row_height(v->ide);
+    return (wui_tk_vec2f){ 0.0f, pad.top + pad.bottom + (float)v->row_count * rh };
+}
+
+static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    const search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
+    if (!canvas || !search_view_hits_valid(v)) {
+        return;
+    }
+    wui_tk_rect2f bounds = canvas->bounds;
+    if (bounds.width <= 0.0f || bounds.height <= 0.0f) {
+        return;
+    }
+    if (!wui_tk_canvas_push_clip(canvas, bounds)) {
+        return;
+    }
+
+    const wsap_ide *ide = v->ide;
+    const panel_extra_state *ps = ide->panel_state ? &ide->panel_state->extra : NULL;
+    const wsap_theme *th = panel_theme(ide);
+    float fs = panel_ui_font_size(ide);
+    float rh = panel_row_height(ide);
+    float text_h = ceilf(fs * 1.3f);
+    float text_off_y = (rh - text_h) * 0.5f;
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    wui_tk_color chev_col = th ? th->fg_muted : wui_tk_rgb(130, 136, 148);
+    wui_tk_color fg_col = th ? th->fg : wui_tk_rgb(220, 224, 232);
+    wui_tk_color muted_col = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
+    wui_tk_color guide_col = th ? th->border : wui_tk_rgb(60, 66, 78);
+    guide_col.a = (th && !th->dark) ? 0x88u : 0x66u;
+
+    float vis_top = scroll.y - pad.top;
+    size_t first = vis_top > 0.0f ? (size_t)floorf(vis_top / rh) : 0u;
+    float vis_bot = scroll.y + bounds.height - pad.top;
+    size_t last = vis_bot > 0.0f ? (size_t)ceilf(vis_bot / rh) : 0u;
+    if (last > v->row_count) {
+        last = v->row_count;
+    }
+
+    for (size_t i = first; i < last; i++) {
+        float y = pad.top + (float)i * rh - scroll.y;
+        bool is_pressed = (v->pressed && i == v->pressed_row);
+        bool is_hover = (i == v->hovered_row);
+        if (is_pressed && th) {
+            (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
+                                     th->active);
+        } else if (is_hover && th) {
+            (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
+                                     th->hover);
+        }
+
+        const search_vis_row r = v->rows[i];
+        if (r.hit_idx == UINT32_MAX) {
+            const search_group_entry *ge = &v->groups[r.group_idx];
+            const char *gpath = ide->project_hits[ge->first_hit_idx].path;
+            if (!gpath) {
+                continue;
+            }
+            bool collapsed = (ps && r.group_idx < WSAP_MAX_SEARCH_GROUPS &&
+                              ps->search_group_collapsed[r.group_idx] != 0u);
+            float x = 8.0f;
+            panel_draw_icon(canvas, widget, ide,
+                            collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
+                            chev_col, NULL,
+                            (wui_tk_rect2f){ x + 1.0f, y + (rh - 12.0f) * 0.5f, 12.0f, 12.0f });
+            x += 16.0f;
+
+            wsap_icon_id fid = WSAP_ICON_FILE;
+            wui_tk_color fcol = muted_col;
+            wsap_icon_for_file(th, gpath, &fid, &fcol);
+            panel_draw_icon(canvas, widget, ide, fid, fcol, gpath,
+                            (wui_tk_rect2f){ x, y + (rh - 16.0f) * 0.5f, 16.0f, 16.0f });
+            x += 20.0f;
+
+            char cnt_buf[24];
+            int cn = snprintf(cnt_buf, sizeof(cnt_buf), "%u", ge->hit_count);
+            size_t clen = cn > 0 ? (size_t)cn : 0u;
+            float cnt_w = panel_measure_text(widget, cnt_buf, clen,
+                                             WUI_TK_FONT_REGULAR, 400u, fs);
+            float right_pad = 12.0f;
+            float cnt_x = bounds.width - right_pad - cnt_w;
+            if (cnt_x > x + 8.0f && clen > 0u) {
+                panel_draw_text(canvas,
+                                (wui_tk_rect2f){ cnt_x, y + text_off_y, cnt_w + 4.0f, text_h },
+                                cnt_buf, clen, WUI_TK_FONT_REGULAR, 400u, fs, muted_col);
+            }
+            float name_max_w = cnt_x - x - 8.0f;
+            if (name_max_w > 4.0f) {
+                const char *base = basename_of(gpath);
+                size_t blen = strlen(base);
+                wui_tk_rect2f clip_r = { x, y, name_max_w, rh };
+                if (wui_tk_canvas_push_clip(canvas, clip_r)) {
+                    panel_draw_text(canvas,
+                                    (wui_tk_rect2f){ x, y + text_off_y, name_max_w, text_h },
+                                    base, blen, WUI_TK_FONT_REGULAR, 500u, fs, fg_col);
+                    const char *rel = rel_path_from_roots(ide, gpath);
+                    if (rel && rel != base && strlen(rel) > blen + 1u) {
+                        float bw = panel_measure_text(widget, base, blen,
+                                                      WUI_TK_FONT_REGULAR, 500u, fs);
+                        float dir_x = x + bw + 6.0f;
+                        float dir_w = (x + name_max_w) - dir_x;
+                        if (dir_w > 24.0f) {
+                            size_t dlen = strlen(rel) - blen;
+                            if (dlen > 0u && rel[dlen - 1u] == '/') {
+                                dlen--;
+                            }
+                            if (dlen > 0u) {
+                                panel_draw_text(
+                                    canvas,
+                                    (wui_tk_rect2f){ dir_x, y + text_off_y, dir_w, text_h },
+                                    rel, dlen, WUI_TK_FONT_REGULAR, 400u,
+                                    fmaxf(9.0f, fs - 1.0f), muted_col);
+                            }
+                        }
+                    }
+                    (void)wui_tk_canvas_pop_clip(canvas);
+                }
+            }
+        } else {
+            const wsap_project_search_hit *h = &ide->project_hits[r.hit_idx];
+            (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 14.0f, y, 1.0f, rh }, guide_col);
+
+            float x = 26.0f;
+            float max_w = bounds.width - x - 12.0f;
+            if (max_w > 4.0f) {
+                char loc_buf[32];
+                int ln = snprintf(loc_buf, sizeof(loc_buf), "%u:%u  ", h->line, h->col);
+                size_t llen = ln > 0 ? (size_t)ln : 0u;
+                float loc_w = panel_measure_text(widget, loc_buf, llen,
+                                                 WUI_TK_FONT_MONO, 400u, fmaxf(9.0f, fs - 1.0f));
+                wui_tk_rect2f clip_r = { x, y, max_w, rh };
+                if (wui_tk_canvas_push_clip(canvas, clip_r)) {
+                    if (llen > 0u) {
+                        panel_draw_text(canvas,
+                                        (wui_tk_rect2f){ x, y + text_off_y, loc_w + 4.0f, text_h },
+                                        loc_buf, llen, WUI_TK_FONT_MONO, 400u,
+                                        fmaxf(9.0f, fs - 1.0f), muted_col);
+                    }
+                    float prev_x = x + loc_w;
+                    float prev_w = (x + max_w) - prev_x;
+                    if (prev_w > 4.0f && h->preview && h->preview[0]) {
+                        const char *p = h->preview;
+                        while (*p == ' ' || *p == '\t') {
+                            p++;
+                        }
+                        char line_buf[256];
+                        size_t plen = sanitize_single_line(p, line_buf, sizeof(line_buf));
+                        if (plen > 0u) {
+                            panel_draw_text(
+                                canvas,
+                                (wui_tk_rect2f){ prev_x, y + text_off_y, prev_w, text_h },
+                                line_buf, plen, WUI_TK_FONT_REGULAR, 400u, fs, fg_col);
+                        }
+                    }
+                    (void)wui_tk_canvas_pop_clip(canvas);
+                }
+            }
+        }
+    }
+
+    (void)wui_tk_canvas_pop_clip(canvas);
+}
+
+static bool search_view_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
+{
+    search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
+    if (!event || !event->raw || !search_view_hits_valid(v)) {
         return false;
     }
-    wsap_ide *ide = ctx->ide;
-    size_t idx = ctx->idx;
+    wsap_ide *ide = v->ide;
+    const wui_tk_ui_event *ev = event->raw;
+
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->kind == WUI_TK_POINTER_SCROLL) {
+            return panel_virtual_wheel_fallback(widget, event, panel_row_height(ide));
+        }
+        if (p->kind == WUI_TK_POINTER_MOTION) {
+            size_t next = search_view_row_at(widget, v, event->pos);
+            if (next != v->hovered_row) {
+                v->hovered_row = next;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
+        if (p->kind == WUI_TK_POINTER_LEAVE) {
+            if (v->hovered_row != SIZE_MAX) {
+                v->hovered_row = SIZE_MAX;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-            if (idx >= ide->project_hit_count) {
+            size_t ridx = search_view_row_at(widget, v, event->pos);
+            if (ridx == SIZE_MAX) {
                 return false;
             }
-            const wsap_project_search_hit *h = &ide->project_hits[idx];
-            ctx->pressed = true;
-            ctx->started_dnd = begin_file_dnd_candidate(
-                ide, widget, h->path, basename_of(h->path), false, false, p->pos);
+            const search_vis_row r = v->rows[ridx];
+            const char *path = (r.hit_idx == UINT32_MAX)
+                ? ide->project_hits[v->groups[r.group_idx].first_hit_idx].path
+                : ide->project_hits[r.hit_idx].path;
+            v->pressed = true;
+            v->pressed_row = ridx;
+            v->started_dnd = begin_file_dnd_candidate(
+                ide, widget, path, basename_of(path), false, false, p->pos);
             wui_tk_widget_capture_pointer(widget);
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
         }
     }
+
     bool clicked = false;
-    if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
+    if (!finish_dnd_candidate_event(ide, widget, ev, &v->pressed, &v->started_dnd, &clicked)) {
+        if (ev->kind == WUI_TK_EVENT_CAPTURE_LOST && v->pressed_row != SIZE_MAX) {
+            v->pressed_row = SIZE_MAX;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
         return false;
     }
-    if (clicked && idx < ide->project_hit_count) {
-        const wsap_project_search_hit *h = &ide->project_hits[idx];
-        if (h->path) {
-            wsap_ide_open_file(ide, h->path, h->line, h->col);
+    size_t ridx = v->pressed_row;
+    v->pressed_row = SIZE_MAX;
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+
+    if (clicked && ridx < v->row_count && search_view_hits_valid(v) &&
+        search_view_row_at(widget, v, event->pos) == ridx) {
+        const search_vis_row r = v->rows[ridx];
+        if (r.hit_idx == UINT32_MAX) {
+            panel_extra_state *ps = panel_extra_for(ide);
+            if (ps && r.group_idx < WSAP_MAX_SEARCH_GROUPS) {
+                ps->search_group_collapsed[r.group_idx] =
+                    ps->search_group_collapsed[r.group_idx] ? 0u : 1u;
+                search_view_rebuild_rows(v);
+                wui_tk_widget_invalidate_flags(
+                    widget,
+                    WUI_TK_WIDGET_INVALIDATE_LAYOUT | WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+        } else {
+            const wsap_project_search_hit *h = &ide->project_hits[r.hit_idx];
+            if (h->path) {
+                wsap_ide_open_file(ide, h->path, h->line, h->col);
+            }
         }
     }
     return true;
+}
+
+static wui_tk_cursor search_view_cursor(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    const search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
+    if (!search_view_hits_valid(v)) {
+        return WUI_TK_CURSOR_AUTO;
+    }
+    return search_view_row_at(widget, v, pos) != SIZE_MAX
+        ? WUI_TK_CURSOR_HAND : WUI_TK_CURSOR_AUTO;
+}
+
+static const char *search_view_tooltip(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    search_results_view *v = (search_results_view *)WUI_TK_CONTAINER_OF(
+        widget, search_results_view, widget);
+    if (!search_view_hits_valid(v)) {
+        return NULL;
+    }
+    size_t ridx = search_view_row_at(widget, v, pos);
+    if (ridx == SIZE_MAX) {
+        return NULL;
+    }
+    const search_vis_row r = v->rows[ridx];
+    if (r.hit_idx == UINT32_MAX) {
+        const char *p = v->ide->project_hits[v->groups[r.group_idx].first_hit_idx].path;
+        if (!p || !p[0]) {
+            return NULL;
+        }
+        snprintf(v->tooltip_buf, sizeof(v->tooltip_buf), "%s",
+                 rel_path_from_roots(v->ide, p));
+        return v->tooltip_buf;
+    }
+    const wsap_project_search_hit *h = &v->ide->project_hits[r.hit_idx];
+    if (!h->path || !h->path[0]) {
+        return NULL;
+    }
+    snprintf(v->tooltip_buf, sizeof(v->tooltip_buf), "%s:%u:%u",
+             rel_path_from_roots(v->ide, h->path), h->line, h->col);
+    return v->tooltip_buf;
+}
+
+static void search_view_destroy(wui_tk_widget *widget)
+{
+    search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
+    free(v->groups);
+    free(v->ordered_hits);
+    free(v->rows);
+    v->groups = NULL;
+    v->ordered_hits = NULL;
+    v->rows = NULL;
+}
+
+static const wui_tk_widget_ops WSAP_SEARCH_RESULTS_OPS = {
+    .name = "wsap_search_results_view",
+    .measure = search_view_measure,
+    .content_size = search_view_content_size,
+    .event = search_view_event,
+    .paint = search_view_paint,
+    .cursor = search_view_cursor,
+    .tooltip = search_view_tooltip,
+    .destroy = search_view_destroy,
+};
+
+static search_results_view *create_search_results_view(wsap_ide *ide,
+                                                       const panel_extra_state *ps,
+                                                       size_t *out_group_count,
+                                                       size_t *out_visible_hits)
+{
+    if (out_group_count) *out_group_count = 0u;
+    if (out_visible_hits) *out_visible_hits = 0u;
+    if (!ide || !ide->project_hits || ide->project_hit_count == 0u) {
+        return NULL;
+    }
+    size_t hcount = ide->project_hit_count;
+    uint32_t *hit_group = malloc(hcount * sizeof(*hit_group));
+    if (!hit_group) {
+        return NULL;
+    }
+
+    enum { HASH_CAP = 4096u, HASH_MASK = HASH_CAP - 1u };
+    uint32_t buckets[HASH_CAP];
+    memset(buckets, 0, sizeof(buckets));
+
+    size_t gcap = 64u;
+    search_group_entry *groups = calloc(gcap, sizeof(*groups));
+    if (!groups) {
+        free(hit_group);
+        return NULL;
+    }
+    size_t gcount = 0u;
+    size_t total_vis = 0u;
+    const char *last_path = NULL;
+    uint32_t last_group = UINT32_MAX;
+    bool last_matched = false;
+
+    /* Pass 1: O(N) grouping with per-file glob filtering and last-path fast path. */
+    for (size_t i = 0u; i < hcount; i++) {
+        const char *p = ide->project_hits[i].path;
+        if (!p || !p[0]) {
+            hit_group[i] = UINT32_MAX;
+            continue;
+        }
+        if (last_path && (p == last_path || strcmp(p, last_path) == 0)) {
+            if (last_matched && last_group < gcount) {
+                hit_group[i] = last_group;
+                groups[last_group].hit_count++;
+                total_vis++;
+            } else {
+                hit_group[i] = UINT32_MAX;
+            }
+            continue;
+        }
+        last_path = p;
+        size_t plen = strlen(p);
+        uint64_t h = fnv1a_bytes(p, plen);
+        size_t slot = (size_t)h & HASH_MASK;
+        uint32_t found = UINT32_MAX;
+        while (buckets[slot] != 0u) {
+            uint32_t g = buckets[slot] - 1u;
+            const char *gp = ide->project_hits[groups[g].first_hit_idx].path;
+            if (gp && strcmp(gp, p) == 0) {
+                found = g;
+                break;
+            }
+            slot = (slot + 1u) & HASH_MASK;
+        }
+        if (found != UINT32_MAX) {
+            last_matched = true;
+            last_group = found;
+            hit_group[i] = found;
+            groups[found].hit_count++;
+            total_vis++;
+            continue;
+        }
+        if (!search_hit_matches_globs(ide, ps, p) ||
+            gcount >= WSAP_MAX_SEARCH_GROUPS || gcount >= HASH_CAP / 2u) {
+            last_matched = false;
+            last_group = UINT32_MAX;
+            hit_group[i] = UINT32_MAX;
+            continue;
+        }
+        if (gcount == gcap) {
+            size_t ncap = gcap * 2u;
+            if (ncap > WSAP_MAX_SEARCH_GROUPS) ncap = WSAP_MAX_SEARCH_GROUPS;
+            search_group_entry *grown = realloc(groups, ncap * sizeof(*grown));
+            if (!grown) {
+                last_matched = false;
+                last_group = UINT32_MAX;
+                hit_group[i] = UINT32_MAX;
+                continue;
+            }
+            groups = grown;
+            gcap = ncap;
+        }
+        uint32_t gidx = (uint32_t)gcount++;
+        groups[gidx] = (search_group_entry){
+            .first_hit_idx = (uint32_t)i,
+            .first_ord = 0u,
+            .hit_count = 1u,
+        };
+        buckets[slot] = gidx + 1u;
+        last_matched = true;
+        last_group = gidx;
+        hit_group[i] = gidx;
+        total_vis++;
+    }
+
+    if (out_group_count) *out_group_count = gcount;
+    if (out_visible_hits) *out_visible_hits = total_vis;
+    if (total_vis == 0u || gcount == 0u) {
+        free(groups);
+        free(hit_group);
+        return NULL;
+    }
+
+    /* Pass 2: O(N) counting-sort scatter of hit indices into contiguous per-group spans. */
+    uint32_t *ordered = malloc(total_vis * sizeof(*ordered));
+    uint32_t *cursors = malloc(gcount * sizeof(*cursors));
+    search_results_view *v = calloc(1u, sizeof(*v));
+    if (!ordered || !cursors || !v) {
+        free(ordered);
+        free(cursors);
+        free(v);
+        free(groups);
+        free(hit_group);
+        return NULL;
+    }
+    uint32_t off = 0u;
+    for (size_t g = 0u; g < gcount; g++) {
+        groups[g].first_ord = off;
+        cursors[g] = off;
+        off += groups[g].hit_count;
+    }
+    for (size_t i = 0u; i < hcount; i++) {
+        uint32_t g = hit_group[i];
+        if (g < gcount) {
+            ordered[cursors[g]++] = (uint32_t)i;
+        }
+    }
+    free(cursors);
+    free(hit_group);
+
+    v->ide = ide;
+    v->hits_ptr = ide->project_hits;
+    v->hits_count = hcount;
+    v->groups = groups;
+    v->group_count = gcount;
+    v->ordered_hits = ordered;
+    v->total_hits = total_vis;
+    v->hovered_row = SIZE_MAX;
+    v->pressed_row = SIZE_MAX;
+    wui_tk_widget_init(&v->widget, &WSAP_SEARCH_RESULTS_OPS, v);
+    v->widget.impl.owns_storage = true;
+    wui_tk_widget_set_class(&v->widget, "ide-scroll-list");
+    search_view_rebuild_rows(v);
+    return v;
 }
 
 static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
@@ -2384,11 +3306,10 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_input_on_submit(ein, search_glob_submit_cb, ide);
     }
 
-    wui_tk_widget *list = wui_tk_column_new(parent);
-    wui_tk_widget_set_class(list, "ide-scroll-list");
-    assign_left_list(ide, list, WSAP_PANEL_SEARCH);
-
     if (ps->search_running) {
+        wui_tk_widget *list = wui_tk_column_new(parent);
+        wui_tk_widget_set_class(list, "ide-scroll-list");
+        assign_left_list(ide, list, WSAP_PANEL_SEARCH);
         wake_panel_async_ticker(ide, ps);
         add_empty_state(list, ps->search_cancelling
             ? "Cancelling search..." : "Searching across project roots...");
@@ -2396,23 +3317,27 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
     }
 
     if (ide->project_hit_count == 0u) {
+        wui_tk_widget *list = wui_tk_column_new(parent);
+        wui_tk_widget_set_class(list, "ide-scroll-list");
+        assign_left_list(ide, list, WSAP_PANEL_SEARCH);
         add_empty_state(list, ps->search_cancelled
             ? "Search cancelled"
             : (ide->project_search_query[0] ? "No matches found" : "Enter a search query"));
         return;
     }
 
-    const char *group_paths[WSAP_MAX_SEARCH_GROUPS];
-    size_t group_counts[WSAP_MAX_SEARCH_GROUPS];
-    size_t group_count = collect_unique_search_files(ide, ps, group_paths, group_counts,
-                                                     WSAP_MAX_SEARCH_GROUPS);
-    ps->search_group_count = group_count;
-
+    size_t group_count = 0u;
     size_t visible_hits = 0u;
-    for (size_t g = 0u; g < group_count; g++) {
-        visible_hits += group_counts[g];
-    }
-    if (visible_hits == 0u) {
+    search_results_view *view = create_search_results_view(
+        ide, ps, &group_count, &visible_hits);
+    ps->search_group_count = group_count;
+    if (!view || visible_hits == 0u) {
+        if (view) {
+            wui_tk_widget_destroy(&view->widget);
+        }
+        wui_tk_widget *list = wui_tk_column_new(parent);
+        wui_tk_widget_set_class(list, "ide-scroll-list");
+        assign_left_list(ide, list, WSAP_PANEL_SEARCH);
         add_empty_state(list, "No matches match active filters");
         return;
     }
@@ -2422,74 +3347,13 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
              visible_hits, visible_hits == 1u ? "" : "s",
              group_count, group_count == 1u ? "" : "s",
              ps->search_truncated ? " (truncated)" : "");
-    add_section_title(list, summary);
+    add_section_title(parent, summary);
 
-    wui_tk_color chev_col = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(130, 136, 148);
-    for (size_t g = 0u; g < group_count; g++) {
-        const char *gpath = group_paths[g];
-        bool collapsed = (ps->search_group_collapsed[g] != 0u);
-
-        wui_tk_widget *grow = wui_tk_row_new(list);
-        if (!grow) {
-            continue;
-        }
-        wui_tk_widget_set_class(grow, "ide-tree-row");
-        search_group_ctx *gctx = calloc(1u, sizeof(*gctx));
-        if (gctx) {
-            gctx->ide = ide;
-            gctx->group_idx = g;
-            gctx->path = strdup(gpath);
-            wui_tk_widget_set_event_handler(grow, search_group_event_cb, gctx);
-            wui_tk_widget_set_destroy_observer(grow, search_group_ctx_free, gctx);
-        }
-        wsap_icon_add_widget(ide->icon_cache, grow,
-                             collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
-                             chev_col, 12u, "ide-tree-chev");
-        wsap_icon_add_file(ide->icon_cache, ide->theme, grow, gpath, 14u, "ide-row-icon");
-        wui_tk_label *glbl = wui_tk_label_new(grow, basename_of(gpath));
-        if (glbl) {
-            wui_tk_widget_set_class(wui_tk_label_widget(glbl), "ide-tree-dir");
-        }
-        char cnt_buf[24];
-        snprintf(cnt_buf, sizeof(cnt_buf), "%zu", group_counts[g]);
-        wui_tk_label *clbl = wui_tk_label_new(grow, cnt_buf);
-        if (clbl) {
-            wui_tk_widget_set_class(wui_tk_label_widget(clbl), "ide-tree-badge");
-        }
-
-        if (collapsed) {
-            continue;
-        }
-        for (size_t i = 0u; i < ide->project_hit_count; i++) {
-            const wsap_project_search_hit *h = &ide->project_hits[i];
-            if (!h->path || strcmp(h->path, gpath) != 0) {
-                continue;
-            }
-            wui_tk_widget *hrow = wui_tk_row_new(list);
-            if (!hrow) {
-                continue;
-            }
-            wui_tk_widget_set_class(hrow, "ide-row");
-            project_row_ctx *ctx = calloc(1u, sizeof(*ctx));
-            if (ctx) {
-                ctx->ide = ide;
-                ctx->idx = i;
-                wui_tk_widget_set_event_handler(hrow, search_row_event_cb, ctx);
-                wui_tk_widget_set_destroy_observer(hrow, project_row_ctx_free, ctx);
-            }
-            wui_tk_widget *indent = wui_tk_row_new(hrow);
-            if (indent) {
-                wui_tk_widget_set_class(indent, "ide-tree-guide");
-            }
-            char label[320];
-            snprintf(label, sizeof(label), "%u:%u  %.180s",
-                     h->line, h->col, h->preview ? h->preview : "");
-            wui_tk_label *lbl = wui_tk_label_new(hrow, label);
-            if (lbl) {
-                wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-tree-label");
-            }
-        }
+    if (!wui_tk_widget_add_child(parent, &view->widget)) {
+        wui_tk_widget_destroy(&view->widget);
+        return;
     }
+    assign_left_list(ide, &view->widget, WSAP_PANEL_SEARCH);
 }
 
 /* Git panel callbacks */
@@ -2994,10 +3858,16 @@ static void add_git_hunk_preview(wsap_ide *ide, wui_tk_widget *list,
 
     const char *p = diff.patch;
     size_t hidx = 0u;
+    size_t omitted_hunks = 0u;
     while (*p) {
         const char *hdr_end = strchr(p, '\n');
         size_t hdr_len = hdr_end ? (size_t)(hdr_end - p) : strlen(p);
         if (hdr_len >= 3u && p[0] == '@' && p[1] == '@' && p[2] == ' ') {
+            if (hidx >= WSAP_MAX_GIT_HUNKS) {
+                omitted_hunks++;
+                p = hdr_end ? hdr_end + 1 : p + hdr_len;
+                continue;
+            }
             size_t clean_len = hdr_len;
             if (clean_len > 0u && p[clean_len - 1u] == '\r') {
                 clean_len--;
@@ -3089,6 +3959,15 @@ static void add_git_hunk_preview(wsap_ide *ide, wui_tk_widget *list,
         p = hdr_end ? hdr_end + 1 : p + hdr_len;
     }
 
+    if (omitted_hunks > 0u) {
+        char hbuf[96];
+        snprintf(hbuf, sizeof(hbuf), "... %zu more hunk%s (click file to view full diff)",
+                 omitted_hunks, omitted_hunks == 1u ? "" : "s");
+        wui_tk_label *hl = wui_tk_label_new(list, hbuf);
+        if (hl) {
+            wui_tk_widget_set_class(wui_tk_label_widget(hl), "ide-row ide-row-muted");
+        }
+    }
     if (hidx == 0u) {
         wui_tk_label *el = wui_tk_label_new(list, "No inline hunks");
         if (el) {
@@ -3096,6 +3975,23 @@ static void add_git_hunk_preview(wsap_ide *ide, wui_tk_widget *list,
         }
     }
     wsap_git_diff_free(&diff);
+}
+
+static void git_sec_show_more_cb(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    if (!ide || !btn) {
+        return;
+    }
+    int sec = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps || sec < 0 || sec >= 3) {
+        return;
+    }
+    if (ps->git_sec_display_limit[sec] < SIZE_MAX - WSAP_MAX_GIT_SECTION_ROWS) {
+        ps->git_sec_display_limit[sec] += WSAP_MAX_GIT_SECTION_ROWS;
+    }
+    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
 }
 
 static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
@@ -3310,6 +4206,12 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
             if (collapsed) {
                 continue;
             }
+            size_t sec_limit = ps->git_sec_display_limit[sec];
+            if (sec_limit == 0u) {
+                sec_limit = WSAP_MAX_GIT_SECTION_ROWS;
+            }
+            size_t shown_in_sec = 0u;
+            size_t hidden_in_sec = 0u;
             for (size_t i = 0u; i < count; i++) {
                 uint32_t fl = entries[i].status_flags;
                 bool match = false;
@@ -3323,9 +4225,20 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
                             (fl & (WSAP_GIT_STATUS_STAGED | WSAP_GIT_STATUS_UNTRACKED)) == 0u;
                 }
                 if (match) {
-                    add_git_status_row(ide, list, wd, &entries[i], i,
-                                       sec == 0, sec == 2);
+                    if (shown_in_sec < sec_limit || i == ide->git_selected) {
+                        add_git_status_row(ide, list, wd, &entries[i], i,
+                                           sec == 0, sec == 2);
+                        shown_in_sec++;
+                    } else {
+                        hidden_in_sec++;
+                    }
                 }
+            }
+            if (hidden_in_sec > 0u) {
+                char mbuf[80];
+                snprintf(mbuf, sizeof(mbuf), "Show More (%zu remaining)", hidden_in_sec);
+                add_btn(list, mbuf, "ide-row ide-row-muted",
+                        git_sec_show_more_cb, ide, (uintptr_t)sec);
             }
         }
         wsap_git_status_free(entries, count);
@@ -4174,6 +5087,20 @@ static void call_hier_refresh_cb(wui_tk_button *btn, void *ud)
     request_call_hierarchy(ide);
 }
 
+static void diag_show_more_cb(wui_tk_button *btn, void *ud)
+{
+    (void)btn;
+    wsap_ide *ide = ud;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) {
+        return;
+    }
+    if (ps->diag_display_limit < SIZE_MAX - WSAP_MAX_DIAG_CARDS) {
+        ps->diag_display_limit += WSAP_MAX_DIAG_CARDS;
+    }
+    rebuild_panel_dock(ide, WSAP_PANEL_DIAGNOSTICS);
+}
+
 static void build_panel_diagnostics(wsap_ide *ide, wui_tk_widget *parent)
 {
     wui_tk_widget *list = wui_tk_column_new(parent);
@@ -4185,8 +5112,22 @@ static void build_panel_diagnostics(wsap_ide *ide, wui_tk_widget *parent)
         add_empty_state(list, "No diagnostics");
         return;
     }
+    panel_extra_state *ps = panel_extra_for(ide);
+    const char *cur_path = (ev && ev->doc) ? editor_document_path(ev->doc) : NULL;
+    size_t limit = WSAP_MAX_DIAG_CARDS;
+    if (ps) {
+        const char *cmp = cur_path ? cur_path : "";
+        if (strcmp(ps->diag_limit_path, cmp) != 0) {
+            copy_str(ps->diag_limit_path, sizeof(ps->diag_limit_path), cmp);
+            ps->diag_display_limit = WSAP_MAX_DIAG_CARDS;
+        }
+        if (ps->diag_display_limit > 0u) {
+            limit = ps->diag_display_limit;
+        }
+    }
+    size_t show_count = count < limit ? count : limit;
     const struct editor_text *text = editor_document_text(ev->doc);
-    for (size_t i = 0u; i < count; i++) {
+    for (size_t i = 0u; i < show_count; i++) {
         struct editor_diagnostic d = { 0 };
         if (!editor_diagnostics_get(ev->diagnostics, i, &d)) {
             continue;
@@ -4233,6 +5174,11 @@ static void build_panel_diagnostics(wsap_ide *ide, wui_tk_widget *parent)
             wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-diag-msg");
             wui_tk_label_set_wrap(ml, WUI_TK_LABEL_WRAP_WORD);
         }
+    }
+    if (count > show_count) {
+        char mbuf[96];
+        snprintf(mbuf, sizeof(mbuf), "Show More (%zu of %zu shown)", show_count, count);
+        add_btn(list, mbuf, "ide-row ide-row-muted", diag_show_more_cb, ide, 0u);
     }
 }
 
@@ -4576,20 +5522,340 @@ static void build_bottom_term_tabs(wsap_ide *ide, wui_tk_widget *parent)
                 "New Terminal", new_dock_term_cb, ide, 0u);
 }
 
-static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
+/* Virtualized custom-painted Problems list (single string pool, O(visible) paint). */
+
+typedef struct problem_row_item {
+    uint32_t path_off;         /* offset in pool, UINT32_MAX when none */
+    uint32_t display_path_off; /* offset in pool */
+    uint32_t msg_off;          /* offset in pool */
+    uint32_t line;
+    uint32_t col;
+    uint8_t severity;
+} problem_row_item;
+
+typedef struct problems_list_view {
+    wui_tk_widget widget;
+    wsap_ide *ide;
+    problem_row_item *items;
+    size_t count;
+    char *pool;
+    size_t pool_len;
+    size_t pool_cap;
+    size_t hovered_row;
+    size_t pressed_row;
+    bool pressed;
+    bool started_dnd;
+    char tooltip_buf[512];
+} problems_list_view;
+
+static uint32_t problems_pool_push(problems_list_view *v, const char *s)
 {
-    wui_tk_widget *list = wui_tk_column_new(parent);
-    if (!list) {
+    if (!v || !s) {
+        return UINT32_MAX;
+    }
+    size_t slen = strlen(s);
+    size_t need = v->pool_len + slen + 1u;
+    if (need > UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    if (need > v->pool_cap) {
+        size_t ncap = v->pool_cap ? v->pool_cap * 2u : 1024u;
+        while (ncap < need) {
+            if (ncap > SIZE_MAX / 2u) {
+                return UINT32_MAX;
+            }
+            ncap *= 2u;
+        }
+        char *grown = realloc(v->pool, ncap);
+        if (!grown) {
+            return UINT32_MAX;
+        }
+        v->pool = grown;
+        v->pool_cap = ncap;
+    }
+    uint32_t off = (uint32_t)v->pool_len;
+    memcpy(v->pool + v->pool_len, s, slen + 1u);
+    v->pool_len += slen + 1u;
+    return off;
+}
+
+static size_t problems_view_row_at(const wui_tk_widget *widget, const problems_list_view *v,
+                                   wui_tk_vec2f pos)
+{
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    if (pos.x < 0.0f || pos.y < 0.0f || pos.x >= bounds.width || pos.y >= bounds.height) {
+        return SIZE_MAX;
+    }
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    float rh = panel_row_height(v->ide);
+    float cy = pos.y + scroll.y - pad.top;
+    if (cy < 0.0f || rh <= 0.0f) {
+        return SIZE_MAX;
+    }
+    size_t idx = (size_t)floorf(cy / rh);
+    return idx < v->count ? idx : SIZE_MAX;
+}
+
+static wui_tk_vec2f problems_view_measure(const wui_tk_widget *widget, wui_tk_constraintsf c)
+{
+    (void)widget;
+    (void)c;
+    return (wui_tk_vec2f){ 0.0f, 0.0f };
+}
+
+static wui_tk_vec2f problems_view_content_size(const wui_tk_widget *widget)
+{
+    const problems_list_view *v = WUI_TK_CONTAINER_OF(widget, problems_list_view, widget);
+    if (!v || v->count == 0u) {
+        return (wui_tk_vec2f){ 0.0f, 0.0f };
+    }
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    float rh = panel_row_height(v->ide);
+    return (wui_tk_vec2f){ 0.0f, pad.top + pad.bottom + (float)v->count * rh };
+}
+
+static void problems_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    const problems_list_view *v = WUI_TK_CONTAINER_OF(widget, problems_list_view, widget);
+    if (!canvas || !v || !v->ide) {
         return;
     }
-    wui_tk_widget_set_class(list, "ide-scroll-list");
+    wui_tk_rect2f bounds = canvas->bounds;
+    if (bounds.width <= 0.0f || bounds.height <= 0.0f) {
+        return;
+    }
+    if (!wui_tk_canvas_push_clip(canvas, bounds)) {
+        return;
+    }
 
+    const wsap_ide *ide = v->ide;
+    const wsap_theme *th = panel_theme(ide);
+    float fs = panel_ui_font_size(ide);
+    float rh = panel_row_height(ide);
+    float text_h = ceilf(fs * 1.3f);
+    float text_off_y = (rh - text_h) * 0.5f;
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    wui_tk_color fg_col = th ? th->fg : wui_tk_rgb(220, 224, 232);
+    wui_tk_color muted_col = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
+
+    float vis_top = scroll.y - pad.top;
+    size_t first = vis_top > 0.0f ? (size_t)floorf(vis_top / rh) : 0u;
+    float vis_bot = scroll.y + bounds.height - pad.top;
+    size_t last = vis_bot > 0.0f ? (size_t)ceilf(vis_bot / rh) : 0u;
+    if (last > v->count) {
+        last = v->count;
+    }
+
+    for (size_t i = first; i < last; i++) {
+        float y = pad.top + (float)i * rh - scroll.y;
+        bool is_pressed = (v->pressed && i == v->pressed_row);
+        bool is_hover = (i == v->hovered_row);
+        if (is_pressed && th) {
+            (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
+                                     th->active);
+        } else if (is_hover && th) {
+            (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
+                                     th->hover);
+        }
+
+        const problem_row_item *it = &v->items[i];
+        const char *fpath = (it->path_off != UINT32_MAX && v->pool) ? v->pool + it->path_off : NULL;
+        const char *dpath = (it->display_path_off != UINT32_MAX && v->pool)
+            ? v->pool + it->display_path_off : "Untitled";
+        const char *msg = (it->msg_off != UINT32_MAX && v->pool) ? v->pool + it->msg_off : "";
+
+        float x = 10.0f;
+        const char *icon_name = (fpath && fpath[0]) ? fpath : dpath;
+        wsap_icon_id fid = WSAP_ICON_FILE;
+        wui_tk_color fcol = muted_col;
+        wsap_icon_for_file(th, icon_name, &fid, &fcol);
+        panel_draw_icon(canvas, widget, ide, fid, fcol, icon_name,
+                        (wui_tk_rect2f){ x, y + (rh - 16.0f) * 0.5f, 16.0f, 16.0f });
+        x += 22.0f;
+
+        const char *sev_txt = diag_sev_label((enum editor_severity)it->severity);
+        wui_tk_color sev_col = muted_col;
+        if (th) {
+            sev_col = it->severity == EDITOR_SEVERITY_ERROR ? th->error
+                    : it->severity == EDITOR_SEVERITY_WARNING ? th->git_modified
+                    : it->severity == EDITOR_SEVERITY_INFO ? th->accent
+                    : th->hint;
+        }
+        size_t slen = strlen(sev_txt);
+        float sev_w = panel_measure_text(widget, sev_txt, slen,
+                                         WUI_TK_FONT_BOLD, 600u, fmaxf(9.0f, fs - 1.0f));
+        panel_draw_text(canvas, (wui_tk_rect2f){ x, y + text_off_y, sev_w + 4.0f, text_h },
+                        sev_txt, slen, WUI_TK_FONT_BOLD, 600u, fmaxf(9.0f, fs - 1.0f), sev_col);
+        x += sev_w + 8.0f;
+
+        float avail_w = bounds.width - x - 12.0f;
+        if (avail_w > 4.0f && wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ x, y, avail_w, rh })) {
+            char loc[320];
+            int ln = snprintf(loc, sizeof(loc), "%s:%u:%u", dpath, it->line, it->col);
+            size_t llen = ln > 0 ? (size_t)ln : 0u;
+            float loc_w = panel_measure_text(widget, loc, llen, WUI_TK_FONT_REGULAR, 400u, fs);
+            if (llen > 0u) {
+                panel_draw_text(canvas, (wui_tk_rect2f){ x, y + text_off_y, loc_w + 4.0f, text_h },
+                                loc, llen, WUI_TK_FONT_REGULAR, 400u, fs, muted_col);
+            }
+            float msg_x = x + loc_w + 10.0f;
+            float msg_w = (x + avail_w) - msg_x;
+            if (msg_w > 4.0f && msg[0]) {
+                char line_buf[320];
+                size_t mlen = sanitize_single_line(msg, line_buf, sizeof(line_buf));
+                if (mlen > 0u) {
+                    panel_draw_text(canvas, (wui_tk_rect2f){ msg_x, y + text_off_y, msg_w, text_h },
+                                    line_buf, mlen, WUI_TK_FONT_REGULAR, 400u, fs, fg_col);
+                }
+            }
+            (void)wui_tk_canvas_pop_clip(canvas);
+        }
+    }
+
+    (void)wui_tk_canvas_pop_clip(canvas);
+}
+
+static bool problems_view_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
+{
+    problems_list_view *v = WUI_TK_CONTAINER_OF(widget, problems_list_view, widget);
+    if (!event || !event->raw || !v || !v->ide) {
+        return false;
+    }
+    wsap_ide *ide = v->ide;
+    const wui_tk_ui_event *ev = event->raw;
+
+    if (ev->kind == WUI_TK_EVENT_POINTER) {
+        const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->kind == WUI_TK_POINTER_SCROLL) {
+            return panel_virtual_wheel_fallback(widget, event, panel_row_height(ide));
+        }
+        if (p->kind == WUI_TK_POINTER_MOTION) {
+            size_t next = problems_view_row_at(widget, v, event->pos);
+            if (next != v->hovered_row) {
+                v->hovered_row = next;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
+        if (p->kind == WUI_TK_POINTER_LEAVE) {
+            if (v->hovered_row != SIZE_MAX) {
+                v->hovered_row = SIZE_MAX;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
+        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+            size_t ridx = problems_view_row_at(widget, v, event->pos);
+            if (ridx == SIZE_MAX) {
+                return false;
+            }
+            const problem_row_item *it = &v->items[ridx];
+            const char *fpath = (it->path_off != UINT32_MAX && v->pool) ? v->pool + it->path_off : NULL;
+            v->pressed = true;
+            v->pressed_row = ridx;
+            v->started_dnd = (fpath && fpath[0]) && begin_file_dnd_candidate(
+                ide, widget, fpath, basename_of(fpath), false, false, p->pos);
+            wui_tk_widget_capture_pointer(widget);
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            return true;
+        }
+    }
+
+    bool clicked = false;
+    if (!finish_dnd_candidate_event(ide, widget, ev, &v->pressed, &v->started_dnd, &clicked)) {
+        if (ev->kind == WUI_TK_EVENT_CAPTURE_LOST && v->pressed_row != SIZE_MAX) {
+            v->pressed_row = SIZE_MAX;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        return false;
+    }
+    size_t ridx = v->pressed_row;
+    v->pressed_row = SIZE_MAX;
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+
+    if (clicked && ridx < v->count && problems_view_row_at(widget, v, event->pos) == ridx) {
+        const problem_row_item *it = &v->items[ridx];
+        const char *fpath = (it->path_off != UINT32_MAX && v->pool) ? v->pool + it->path_off : NULL;
+        if (fpath && fpath[0]) {
+            wsap_ide_open_file(ide, fpath, it->line, it->col);
+        }
+    }
+    return true;
+}
+
+static wui_tk_cursor problems_view_cursor(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    const problems_list_view *v = WUI_TK_CONTAINER_OF(widget, problems_list_view, widget);
+    return problems_view_row_at(widget, v, pos) != SIZE_MAX
+        ? WUI_TK_CURSOR_HAND : WUI_TK_CURSOR_AUTO;
+}
+
+static const char *problems_view_tooltip(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    problems_list_view *v = (problems_list_view *)WUI_TK_CONTAINER_OF(
+        widget, problems_list_view, widget);
+    size_t ridx = problems_view_row_at(widget, v, pos);
+    if (ridx == SIZE_MAX) {
+        return NULL;
+    }
+    const problem_row_item *it = &v->items[ridx];
+    const char *dpath = (it->display_path_off != UINT32_MAX && v->pool)
+        ? v->pool + it->display_path_off : "Untitled";
+    const char *msg = (it->msg_off != UINT32_MAX && v->pool) ? v->pool + it->msg_off : "";
+    snprintf(v->tooltip_buf, sizeof(v->tooltip_buf), "%s:%u:%u — %.320s",
+             dpath, it->line, it->col, msg);
+    return v->tooltip_buf;
+}
+
+static void problems_view_destroy(wui_tk_widget *widget)
+{
+    problems_list_view *v = WUI_TK_CONTAINER_OF(widget, problems_list_view, widget);
+    free(v->items);
+    free(v->pool);
+    v->items = NULL;
+    v->pool = NULL;
+}
+
+static const wui_tk_widget_ops WSAP_PROBLEMS_LIST_OPS = {
+    .name = "wsap_problems_list_view",
+    .measure = problems_view_measure,
+    .content_size = problems_view_content_size,
+    .event = problems_view_event,
+    .paint = problems_view_paint,
+    .cursor = problems_view_cursor,
+    .tooltip = problems_view_tooltip,
+    .destroy = problems_view_destroy,
+};
+
+static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
+{
     size_t err_n = 0u, wrn_n = 0u, other_n = 0u;
     count_all_diagnostics(ide, &err_n, &wrn_n, &other_n);
-    if (err_n + wrn_n + other_n == 0u) {
+    size_t total = err_n + wrn_n + other_n;
+    if (total == 0u) {
+        wui_tk_widget *list = wui_tk_column_new(parent);
+        if (!list) {
+            return;
+        }
+        wui_tk_widget_set_class(list, "ide-scroll-list");
         add_empty_state(list, "No problems detected in open files");
         return;
     }
+
+    problems_list_view *v = calloc(1u, sizeof(*v));
+    if (!v) {
+        return;
+    }
+    v->items = malloc(total * sizeof(*v->items));
+    if (!v->items) {
+        free(v);
+        return;
+    }
+    v->ide = ide;
+    v->hovered_row = SIZE_MAX;
+    v->pressed_row = SIZE_MAX;
 
     const char *proj_root = (ide->project && wsap_project_root_count(ide->project) > 0u)
         ? wsap_project_root_path(ide->project, 0u) : NULL;
@@ -4598,10 +5864,10 @@ static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
     wsap_pane_node *stack[64];
     size_t sp = 0u;
     if (ide->pane_root) stack[sp++] = ide->pane_root;
-    while (sp > 0u) {
+    while (sp > 0u && v->count < total) {
         wsap_pane_node *n = stack[--sp];
         if (n->pane) {
-            for (size_t ti = 0u; ti < n->pane->tab_count; ti++) {
+            for (size_t ti = 0u; ti < n->pane->tab_count && v->count < total; ti++) {
                 wsap_tab *t = n->pane->tabs[ti];
                 if (!t || !t->editor || !t->editor->doc || !t->editor->diagnostics) continue;
                 size_t dc = editor_diagnostics_count(t->editor->diagnostics);
@@ -4614,49 +5880,34 @@ static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
                     while (*rel == '/') rel++;
                     if (rel[0]) display_path = rel;
                 }
-                for (size_t i = 0u; i < dc; i++) {
+                uint32_t fpath_off = (fpath && fpath[0]) ? problems_pool_push(v, fpath) : UINT32_MAX;
+                uint32_t dpath_off = problems_pool_push(v, display_path);
+                for (size_t i = 0u; i < dc && v->count < total; i++) {
                     struct editor_diagnostic d = { 0 };
                     if (!editor_diagnostics_get(t->editor->diagnostics, i, &d)) continue;
                     uint32_t line = 0u;
                     uint64_t col = 0u;
                     editor_text_locate(text, d.range.start, &line, &col);
-
-                    const char *sev_cls = d.severity == EDITOR_SEVERITY_ERROR ? "ide-diag-sev-err"
-                                        : d.severity == EDITOR_SEVERITY_WARNING ? "ide-diag-sev-wrn"
-                                        : "ide-diag-sev-info";
-                    wui_tk_widget *row = wui_tk_row_new(list);
-                    if (!row) continue;
-                    wui_tk_widget_set_class(row, "ide-row");
-                    if (fpath && fpath[0]) {
-                        diag_jump_ctx *ctx = calloc(1u, sizeof(*ctx));
-                        if (ctx) {
-                            ctx->ide = ide;
-                            ctx->path = strdup(fpath);
-                            ctx->line = line + 1u;
-                            ctx->col = (uint32_t)(col + 1u);
-                            wui_tk_widget_set_event_handler(row, diag_jump_event_cb, ctx);
-                            wui_tk_widget_set_destroy_observer(row, diag_jump_free, ctx);
-                        }
-                    }
-
-                    wsap_icon_add_file(ide->icon_cache, ide->theme, row,
-                                       fpath ? fpath : display_path, 14u, "ide-row-icon");
-                    wui_tk_label *sl = wui_tk_label_new(row, diag_sev_label(d.severity));
-                    if (sl) wui_tk_widget_set_class(wui_tk_label_widget(sl), sev_cls);
-
-                    char loc[320];
-                    snprintf(loc, sizeof(loc), "%s:%u:%llu",
-                             display_path, line + 1u, (unsigned long long)(col + 1u));
-                    wui_tk_label *ll = wui_tk_label_new(row, loc);
-                    if (ll) wui_tk_widget_set_class(wui_tk_label_widget(ll), "ide-prob-loc");
-
-                    wui_tk_label *ml = wui_tk_label_new(row, d.message ? d.message : "");
-                    if (ml) wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-diag-msg");
+                    v->items[v->count++] = (problem_row_item){
+                        .path_off = fpath_off,
+                        .display_path_off = dpath_off,
+                        .msg_off = problems_pool_push(v, d.message ? d.message : ""),
+                        .line = line + 1u,
+                        .col = (uint32_t)(col + 1u),
+                        .severity = (uint8_t)d.severity,
+                    };
                 }
             }
         }
         if (n->first && sp < 64u) stack[sp++] = n->first;
         if (n->second && sp < 64u) stack[sp++] = n->second;
+    }
+
+    wui_tk_widget_init(&v->widget, &WSAP_PROBLEMS_LIST_OPS, v);
+    v->widget.impl.owns_storage = true;
+    wui_tk_widget_set_class(&v->widget, "ide-scroll-list");
+    if (!wui_tk_widget_add_child(parent, &v->widget)) {
+        wui_tk_widget_destroy(&v->widget);
     }
 }
 
@@ -4893,6 +6144,10 @@ static void console_eval(wsap_ide *ide)
     int64_t frame_id = fc > 0u ? frames[0].id : -1;
     wsap_dap_evaluate(ide->dap, expr, frame_id);
     wui_tk_input_set_text(ide->dock_watch_input, "");
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (ps) {
+        ps->console_follow_bottom = true;
+    }
     rebuild_panel_dock(ide, WSAP_PANEL_CONSOLE);
 }
 
@@ -4970,23 +6225,37 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     const wsap_dap_thread *threads = wsap_dap_threads(ide->dap, &n);
     if (n > 0u) {
         add_section_title(list, "Threads");
-        for (size_t i = 0u; i < n; i++) {
+        size_t show = n < WSAP_MAX_DEBUG_ROWS ? n : WSAP_MAX_DEBUG_ROWS;
+        for (size_t i = 0u; i < show; i++) {
             char text[160];
             snprintf(text, sizeof(text), "#%lld  %.120s",
                      (long long)threads[i].id, threads[i].name ? threads[i].name : "thread");
             add_btn(list, text, "ide-row", debug_thread_cb, ide, (uintptr_t)i);
+        }
+        if (n > show) {
+            char mbuf[64];
+            snprintf(mbuf, sizeof(mbuf), "... %zu more threads", n - show);
+            wui_tk_label *ml = wui_tk_label_new(list, mbuf);
+            if (ml) wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-row ide-row-muted");
         }
     }
 
     const wsap_dap_frame *frames = wsap_dap_frames(ide->dap, &n);
     if (n > 0u) {
         add_section_title(list, "Stack Frames");
-        for (size_t i = 0u; i < n; i++) {
+        size_t show = n < WSAP_MAX_DEBUG_ROWS ? n : WSAP_MAX_DEBUG_ROWS;
+        for (size_t i = 0u; i < show; i++) {
             char text[240];
             snprintf(text, sizeof(text), "%.100s  %.80s:%u",
                      frames[i].name ? frames[i].name : "frame",
                      basename_of(frames[i].source_path), frames[i].line);
             add_btn(list, text, "ide-row", debug_frame_cb, ide, (uintptr_t)i);
+        }
+        if (n > show) {
+            char mbuf[64];
+            snprintf(mbuf, sizeof(mbuf), "... %zu more frames", n - show);
+            wui_tk_label *ml = wui_tk_label_new(list, mbuf);
+            if (ml) wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-row ide-row-muted");
         }
     }
 
@@ -5023,7 +6292,14 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
             }
         }
         if (!vars_collapsed) {
+            size_t shown = 0u;
+            size_t hidden = 0u;
             for (size_t i = 0u; i < n; i++) {
+                if (shown >= WSAP_MAX_DEBUG_ROWS && i != ide->var_selected) {
+                    hidden++;
+                    continue;
+                }
+                shown++;
                 wui_tk_widget *vrow = wui_tk_row_new(list);
                 if (!vrow) {
                     continue;
@@ -5059,6 +6335,12 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
                     wui_tk_widget_set_class(wui_tk_label_widget(vl), "ide-tree-label");
                 }
             }
+            if (hidden > 0u) {
+                char mbuf[64];
+                snprintf(mbuf, sizeof(mbuf), "... %zu more variables", hidden);
+                wui_tk_label *ml = wui_tk_label_new(list, mbuf);
+                if (ml) wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-row ide-row-muted");
+            }
         }
     }
 
@@ -5082,33 +6364,331 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     }
 }
 
-static void build_bottom_console(wsap_ide *ide, wui_tk_widget *parent)
-{
-    wui_tk_widget *list = wui_tk_column_new(parent);
-    wui_tk_widget_set_class(list, "ide-scroll-list");
+/* Virtualized custom-painted DAP Debug Console log view (O(1) build, O(visible) paint). */
 
-    size_t count = ide->dap ? wsap_dap_console_count(ide->dap) : 0u;
-    if (count == 0u) {
-        add_empty_state(list, "No console output yet");
-    } else {
-        for (size_t i = 0u; i < count; i++) {
+typedef struct console_log_view {
+    wui_tk_widget widget;
+    wsap_ide *ide;
+    size_t hovered_row;
+    size_t last_count;
+    const char *last_tail;
+    bool last_exited;
+    bool pending_scroll_bottom;
+    char tooltip_buf[512];
+} console_log_view;
+
+static float console_row_height(const wsap_ide *ide)
+{
+    float fs = panel_ui_font_size(ide);
+    float h = ceilf(fs * 1.45f) + 4.0f;
+    return h < 20.0f ? 20.0f : h;
+}
+
+static size_t console_total_rows(const wsap_ide *ide, size_t *out_count,
+                                 const char **out_tail, bool *out_exited)
+{
+    size_t count = (ide && ide->dap) ? wsap_dap_console_count(ide->dap) : 0u;
+    const char *tail = (count > 0u && ide && ide->dap)
+        ? wsap_dap_console_get(ide->dap, count - 1u) : NULL;
+    bool exited = (ide && ide->dap && wsap_dap_get_state(ide->dap) == WSAP_DAP_EXITED);
+    if (out_count) *out_count = count;
+    if (out_tail) *out_tail = tail;
+    if (out_exited) *out_exited = exited;
+    return count + (exited ? 1u : 0u);
+}
+
+static void console_log_prepare(wui_tk_widget *widget)
+{
+    console_log_view *v = WUI_TK_CONTAINER_OF(widget, console_log_view, widget);
+    if (!v || !v->ide) {
+        return;
+    }
+    size_t count = 0u;
+    const char *tail = NULL;
+    bool exited = false;
+    (void)console_total_rows(v->ide, &count, &tail, &exited);
+
+    bool changed = (count != v->last_count || tail != v->last_tail || exited != v->last_exited);
+    if (changed) {
+        v->last_count = count;
+        v->last_tail = tail;
+        v->last_exited = exited;
+        wui_tk_widget_invalidate_flags(
+            widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT | WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+    panel_extra_state *ps = panel_extra_for(v->ide);
+    if (ps && ps->console_follow_bottom && (changed || v->pending_scroll_bottom)) {
+        v->pending_scroll_bottom = false;
+        (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, INT32_MAX });
+    }
+}
+
+static wui_tk_vec2f console_log_measure(const wui_tk_widget *widget, wui_tk_constraintsf c)
+{
+    (void)widget;
+    (void)c;
+    return (wui_tk_vec2f){ 0.0f, 0.0f };
+}
+
+static wui_tk_vec2f console_log_content_size(const wui_tk_widget *widget)
+{
+    const console_log_view *v = WUI_TK_CONTAINER_OF(widget, console_log_view, widget);
+    size_t total = console_total_rows(v ? v->ide : NULL, NULL, NULL, NULL);
+    if (total == 0u) {
+        return (wui_tk_vec2f){ 0.0f, 0.0f };
+    }
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    float rh = console_row_height(v->ide);
+    return (wui_tk_vec2f){ 0.0f, pad.top + pad.bottom + (float)total * rh };
+}
+
+static void console_log_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
+{
+    const console_log_view *v = WUI_TK_CONTAINER_OF(widget, console_log_view, widget);
+    if (!canvas || !v || !v->ide) {
+        return;
+    }
+    wui_tk_rect2f bounds = canvas->bounds;
+    if (bounds.width <= 0.0f || bounds.height <= 0.0f) {
+        return;
+    }
+    if (!wui_tk_canvas_push_clip(canvas, bounds)) {
+        return;
+    }
+
+    const wsap_ide *ide = v->ide;
+    const wsap_theme *th = panel_theme(ide);
+    float fs = panel_ui_font_size(ide);
+    float rh = console_row_height(ide);
+    wui_tk_color fg_col = th ? th->fg : wui_tk_rgb(220, 224, 232);
+    wui_tk_color muted_col = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
+
+    size_t count = 0u;
+    bool exited = false;
+    size_t total = console_total_rows(ide, &count, NULL, &exited);
+    if (total == 0u) {
+        panel_draw_centered_empty(canvas, widget, bounds, fs,
+                                  "No console output yet", muted_col);
+        (void)wui_tk_canvas_pop_clip(canvas);
+        return;
+    }
+
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    float text_h = ceilf(fs * 1.3f);
+    float text_off_y = (rh - text_h) * 0.5f;
+    float text_x = 12.0f;
+    float text_w = fmaxf(0.0f, bounds.width - 24.0f);
+
+    float vis_top = scroll.y - pad.top;
+    size_t first = vis_top > 0.0f ? (size_t)floorf(vis_top / rh) : 0u;
+    float vis_bot = scroll.y + bounds.height - pad.top;
+    size_t last = vis_bot > 0.0f ? (size_t)ceilf(vis_bot / rh) : 0u;
+    if (last > total) {
+        last = total;
+    }
+
+    for (size_t i = first; i < last; i++) {
+        float y = pad.top + (float)i * rh - scroll.y;
+        if (i == v->hovered_row && th) {
+            (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
+                                     th->hover);
+        }
+        if (text_w <= 0.0f) {
+            continue;
+        }
+        if (i < count) {
             const char *line = wsap_dap_console_get(ide->dap, i);
-            if (!line) {
+            if (!line || !line[0]) {
                 continue;
             }
-            wui_tk_label *lbl = wui_tk_label_new(list, line);
-            if (lbl) {
-                wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-row");
+            char clean[512];
+            size_t clen = sanitize_single_line(line, clean, sizeof(clean));
+            if (clen > 0u) {
+                panel_draw_text(canvas,
+                                (wui_tk_rect2f){ text_x, y + text_off_y, text_w, text_h },
+                                clean, clen, WUI_TK_FONT_MONO, 400u, fs, fg_col);
+            }
+        } else if (exited) {
+            char exit_msg[96];
+            int en = snprintf(exit_msg, sizeof(exit_msg), "Process exited with code %d",
+                              wsap_dap_exit_code(ide->dap));
+            if (en > 0) {
+                panel_draw_text(canvas,
+                                (wui_tk_rect2f){ text_x, y + text_off_y, text_w, text_h },
+                                exit_msg, (size_t)en, WUI_TK_FONT_MONO, 400u, fs, muted_col);
             }
         }
     }
-    if (ide->dap && wsap_dap_get_state(ide->dap) == WSAP_DAP_EXITED) {
-        char exit_msg[96];
-        snprintf(exit_msg, sizeof(exit_msg), "Process exited with code %d",
-                 wsap_dap_exit_code(ide->dap));
-        wui_tk_label *elbl = wui_tk_label_new(list, exit_msg);
-        if (elbl) {
-            wui_tk_widget_set_class(wui_tk_label_widget(elbl), "ide-row ide-row-muted");
+
+    (void)wui_tk_canvas_pop_clip(canvas);
+}
+
+static void console_update_follow_state(const wui_tk_widget *widget, wsap_ide *ide,
+                                        int32_t scroll_y_px)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps || !widget) {
+        return;
+    }
+    wui_tk_vec2f content = console_log_content_size(widget);
+    int32_t content_h_px = wui_tk_widget_px(widget, content.y);
+    int32_t view_h_px = wui_tk_widget_bounds(widget).height;
+    int32_t max_y_px = content_h_px - view_h_px;
+    int32_t tol_px = wui_tk_widget_px(widget, console_row_height(ide));
+    ps->console_follow_bottom = (max_y_px <= 0 || scroll_y_px >= max_y_px - tol_px);
+}
+
+static bool console_log_action_cb(wui_tk_widget *source, const wui_tk_action *action, void *ud)
+{
+    wsap_ide *ide = ud;
+    if (source && ide && action && action->kind == WUI_TK_ACTION_SCROLL) {
+        console_update_follow_state(source, ide, action->pos.y);
+    }
+    return false;
+}
+
+static bool console_log_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
+{
+    console_log_view *v = WUI_TK_CONTAINER_OF(widget, console_log_view, widget);
+    if (!event || !event->raw || !v || !v->ide) {
+        return false;
+    }
+    wsap_ide *ide = v->ide;
+    const wui_tk_ui_event *ev = event->raw;
+
+    if (ev->kind == WUI_TK_EVENT_POINTER) {
+        const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->kind == WUI_TK_POINTER_SCROLL) {
+            if (panel_virtual_wheel_fallback(widget, event, console_row_height(ide))) {
+                console_update_follow_state(widget, ide, wui_tk_widget_scroll_offset(widget).y);
+                return true;
+            }
+            return false;
+        }
+        if (p->kind == WUI_TK_POINTER_MOTION) {
+            wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+            size_t total = console_total_rows(ide, NULL, NULL, NULL);
+            size_t next = SIZE_MAX;
+            if (total > 0u && event->pos.x >= 0.0f && event->pos.y >= 0.0f &&
+                event->pos.x < bounds.width && event->pos.y < bounds.height) {
+                wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+                wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+                float cy = event->pos.y + scroll.y - pad.top;
+                float rh = console_row_height(ide);
+                if (cy >= 0.0f && rh > 0.0f) {
+                    size_t idx = (size_t)floorf(cy / rh);
+                    if (idx < total) {
+                        next = idx;
+                    }
+                }
+            }
+            if (next != v->hovered_row) {
+                v->hovered_row = next;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
+        if (p->kind == WUI_TK_POINTER_LEAVE) {
+            if (v->hovered_row != SIZE_MAX) {
+                v->hovered_row = SIZE_MAX;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
+        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+            wui_tk_widget_focus(widget);
+            return true;
+        }
+    }
+
+    if (ev->kind == WUI_TK_EVENT_KEY && ev->data.key.pressed) {
+        panel_extra_state *ps = panel_extra_for(ide);
+        if (ev->data.key.key == WUI_TK_UI_KEY_HOME) {
+            if (ps) ps->console_follow_bottom = false;
+            (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, 0 });
+            return true;
+        }
+        if (ev->data.key.key == WUI_TK_UI_KEY_END) {
+            if (ps) ps->console_follow_bottom = true;
+            (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, INT32_MAX });
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *console_log_tooltip(const wui_tk_widget *widget, wui_tk_vec2f pos)
+{
+    console_log_view *v = (console_log_view *)WUI_TK_CONTAINER_OF(
+        widget, console_log_view, widget);
+    if (!v || !v->ide) {
+        return NULL;
+    }
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    if (pos.x < 0.0f || pos.y < 0.0f || pos.x >= bounds.width || pos.y >= bounds.height) {
+        return NULL;
+    }
+    size_t count = 0u;
+    bool exited = false;
+    size_t total = console_total_rows(v->ide, &count, NULL, &exited);
+    if (total == 0u) {
+        return NULL;
+    }
+    wui_tk_insets2f pad = wui_tk_custom_padding(widget);
+    wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    float cy = pos.y + scroll.y - pad.top;
+    float rh = console_row_height(v->ide);
+    if (cy < 0.0f || rh <= 0.0f) {
+        return NULL;
+    }
+    size_t idx = (size_t)floorf(cy / rh);
+    if (idx < count) {
+        const char *line = wsap_dap_console_get(v->ide->dap, idx);
+        if (!line || !line[0]) {
+            return NULL;
+        }
+        size_t len = sanitize_single_line(line, v->tooltip_buf, sizeof(v->tooltip_buf));
+        return len > 0u ? v->tooltip_buf : NULL;
+    }
+    if (idx == count && exited) {
+        snprintf(v->tooltip_buf, sizeof(v->tooltip_buf),
+                 "Process exited with code %d", wsap_dap_exit_code(v->ide->dap));
+        return v->tooltip_buf;
+    }
+    return NULL;
+}
+
+static const wui_tk_widget_ops WSAP_CONSOLE_LOG_VIEW_OPS = {
+    .name = "wsap_console_log_view",
+    .prepare = console_log_prepare,
+    .measure = console_log_measure,
+    .content_size = console_log_content_size,
+    .event = console_log_event,
+    .paint = console_log_paint,
+    .tooltip = console_log_tooltip,
+};
+
+static void build_bottom_console(wsap_ide *ide, wui_tk_widget *parent)
+{
+    console_log_view *v = calloc(1u, sizeof(*v));
+    if (v) {
+        v->ide = ide;
+        v->hovered_row = SIZE_MAX;
+        (void)console_total_rows(ide, &v->last_count, &v->last_tail, &v->last_exited);
+        panel_extra_state *ps = panel_extra_for(ide);
+        v->pending_scroll_bottom = (ps == NULL || ps->console_follow_bottom);
+
+        wui_tk_widget_init(&v->widget, &WSAP_CONSOLE_LOG_VIEW_OPS, v);
+        v->widget.impl.owns_storage = true;
+        wui_tk_widget_set_focusable(&v->widget, true);
+        wui_tk_widget_set_class(&v->widget, "ide-scroll-list");
+        wui_tk_widget_set_action_handler(&v->widget, console_log_action_cb, ide);
+        if (v->pending_scroll_bottom) {
+            (void)wui_tk_widget_set_scroll_offset(&v->widget, (wui_tk_vec2i){ 0, INT32_MAX });
+        }
+        if (!wui_tk_widget_add_child(parent, &v->widget)) {
+            wui_tk_widget_destroy(&v->widget);
         }
     }
 
@@ -5403,11 +6983,14 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
     if (content) {
         wui_tk_widget_set_class(content, "ide-pane-content");
         build_dock_panel_content(ide, content, active_panel);
+        panel_extra_state *ps = panel_extra_for(ide);
+        bool keep_console_tail = (active_panel == WSAP_PANEL_CONSOLE &&
+                                  ps && ps->console_follow_bottom);
         int sy = ((size_t)active_panel < WSAP_PANEL_COUNT) ? slot->scroll_y[active_panel] : 0;
         if (sy <= 0 && (size_t)active_panel < 5u) {
             sy = ide->left_scroll_y[active_panel];
         }
-        if (sy > 0) {
+        if (sy > 0 && !keep_console_tail) {
             wui_tk_widget *new_list = find_scroll_list_in(content);
             if (new_list) {
                 (void)wui_tk_widget_set_scroll_offset(new_list, (wui_tk_vec2i){ 0, sy });
@@ -6475,14 +8058,16 @@ wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide)
     const char *proj_root = (ide->project && wsap_project_root_count(ide->project) > 0u)
         ? wsap_project_root_path(ide->project, 0u) : NULL;
     size_t pr_len = proj_root ? strlen(proj_root) : 0u;
+    size_t total_all = err_total + wrn_total + other_total;
+    size_t emitted = 0u;
 
     wsap_pane_node *stack[64];
     size_t sp = 0u;
     if (ide->pane_root) stack[sp++] = ide->pane_root;
-    while (sp > 0u) {
+    while (sp > 0u && emitted < WSAP_MAX_DIAG_TAB_CARDS) {
         wsap_pane_node *n = stack[--sp];
         if (n->pane) {
-            for (size_t ti = 0u; ti < n->pane->tab_count; ti++) {
+            for (size_t ti = 0u; ti < n->pane->tab_count && emitted < WSAP_MAX_DIAG_TAB_CARDS; ti++) {
                 wsap_tab *t = n->pane->tabs[ti];
                 if (!t || !t->editor || !t->editor->doc || !t->editor->diagnostics) continue;
                 size_t dc = editor_diagnostics_count(t->editor->diagnostics);
@@ -6495,9 +8080,10 @@ wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide)
                     while (*rel == '/') rel++;
                     if (rel[0]) display_path = rel;
                 }
-                for (size_t i = 0u; i < dc; i++) {
+                for (size_t i = 0u; i < dc && emitted < WSAP_MAX_DIAG_TAB_CARDS; i++) {
                     struct editor_diagnostic d = { 0 };
                     if (!editor_diagnostics_get(t->editor->diagnostics, i, &d)) continue;
+                    emitted++;
                     uint32_t line = 0u;
                     uint64_t col = 0u;
                     editor_text_locate(text, d.range.start, &line, &col);
@@ -6567,6 +8153,13 @@ wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide)
         }
         if (n->first && sp < 64u) stack[sp++] = n->first;
         if (n->second && sp < 64u) stack[sp++] = n->second;
+    }
+    if (total_all > emitted) {
+        char trunc_msg[96];
+        snprintf(trunc_msg, sizeof(trunc_msg),
+                 "Showing first %zu of %zu diagnostics", emitted, total_all);
+        wui_tk_label *tl = wui_tk_label_new(list, trunc_msg);
+        if (tl) wui_tk_widget_set_class(wui_tk_label_widget(tl), "ide-row ide-row-muted");
     }
     return root;
 }

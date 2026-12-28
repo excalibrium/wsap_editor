@@ -226,8 +226,8 @@ const wsap_dnd_payload *wsap_dnd_active_payload(const wsap_dnd *dnd);
 const wsap_dnd_target *wsap_dnd_active_target(const wsap_dnd *dnd);
 
 /* Advances drag spring and transition animations to now_ms and hides the overlay once
- * settling finishes. Returns the next tick deadline (now_ms + 16) while active or
- * settling, or 0 when idle. */
+ * settling finishes. Returns now_ms while animations remain active (requesting the next
+ * display refresh), or 0 when settled or idle. */
 uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms);
 
 /* Computes the drop zone inside pane_rect containing pos using 25% edge split strips
