@@ -7153,6 +7153,9 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             view->click_at_ms = ev->time_ms;
             view->last_click_pos = p->pos;
+            /* Focus updates the status bar before this click places the caret.
+             * Report the new column even when the line stays the same. */
+            view->last_blame_line_valid = false;
             view->cursor_blink_on = true;
             view->hover_pending = false;
             view->hover_has_sent = false;

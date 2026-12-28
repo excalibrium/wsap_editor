@@ -23,11 +23,22 @@ static const char SAMPLE_SOURCE[] =
     "    return add(1, 2);\n"
     "}\n";
 
-static void press_key(wsap_editor_view *view, wui_tk_ui_key key, uint32_t text, uint32_t mods)
+#ifdef __APPLE__
+static const uint32_t ACCEL = WUI_TK_UI_MOD_SUPER;
+#else
+static const uint32_t ACCEL = WUI_TK_UI_MOD_CTRL;
+#endif
+
+static wui_tk_ui_event make_key_press(wui_tk_ui_key key, uint32_t text, uint32_t mods)
 {
-    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
+    return wui_tk_ui_event_key((wui_tk_key_event){
         .key = key, .text = text, .mods = mods, .pressed = true,
     }, 0);
+}
+
+static void press_key(wsap_editor_view *view, wui_tk_ui_key key, uint32_t text, uint32_t mods)
+{
+    wui_tk_ui_event event = make_key_press(key, text, mods);
     assert(wui_tk_widget_event(&view->widget, &event));
 }
 
@@ -51,16 +62,96 @@ static void test_default_shortcuts(const char *root)
     press_key(view, WUI_TK_UI_KEY_UP, 0, 0);
     assert(wsap_cursors_primary_const(&view->cursors)->head == 0);
 
-#ifdef __APPLE__
-    const uint32_t accel = WUI_TK_UI_MOD_SUPER;
-#else
-    const uint32_t accel = WUI_TK_UI_MOD_CTRL;
-#endif
     bool open = ide.settings.bottom_dock_open;
-    press_key(view, WUI_TK_UI_KEY_CHAR, 'j', accel);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'j', ACCEL);
     assert(ide.settings.bottom_dock_open == !open);
-    press_key(view, WUI_TK_UI_KEY_CHAR, 'p', accel);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'p', ACCEL);
     assert(ide.modal_kind == WSAP_MODAL_FILE_FINDER);
+    wsap_ide_destroy(&ide);
+}
+
+static void check_editor(const wsap_editor_view *view, const char *expected, uint64_t caret)
+{
+    char *text = editor_text_dup(editor_document_text(view->doc), NULL);
+    assert(text && strcmp(text, expected) == 0);
+    free(text);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&view->cursors);
+    assert(cursor && cursor->head == caret && cursor->anchor == caret);
+}
+
+static void test_tab_focus(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "left.txt");
+    test_write_string(path, "abc");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+
+    /* Closing a background tab must not move focus to the next document. */
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_tab *middle = wsap_ide_open_file(&ide, path, 1u, 1u);
+    assert(middle && middle->editor);
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_ide_activate_tab(&ide, ide.active_pane, 1u);
+    wsap_ide_close_tab(&ide, ide.active_pane, 0u, false);
+    assert(wsap_ide_active_tab(&ide) == middle);
+    wsap_editor_view *left = middle->editor;
+    assert(wui_tk_widget_has_focus(&left->widget));
+
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_editor_view *right = wsap_ide_active_editor(&ide);
+    assert(right && left != right);
+    wui_tk_surface_tick(&surface, 500);
+    assert(wui_tk_widget_has_focus(&right->widget));
+    wui_tk_ui_event event = wui_tk_ui_event_text("xyz", 3, 0);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+
+    /* Click past the end of the first line, not on the tab header. */
+    wui_tk_rect2i bounds = wui_tk_widget_bounds(&left->widget);
+    wui_tk_pointer_event click = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = { bounds.x + bounds.width / 2, bounds.y + left->line_h / 2 },
+    };
+    event = wui_tk_ui_event_pointer(click, 1000);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+    click.kind = WUI_TK_POINTER_RELEASE;
+    event = wui_tk_ui_event_pointer(click, 1001);
+    wui_tk_surface_dispatch(&surface, &event);
+    assert(wui_tk_widget_has_focus(&left->widget));
+    assert(wsap_ide_active_editor(&ide) == left);
+    assert(strcmp(wui_tk_label_text(ide.title_label), "left.txt") == 0);
+    assert(strcmp(wui_tk_label_text(ide.status_pos_lbl), "Ln 1, Col 4") == 0);
+
+    event = wui_tk_ui_event_text("q", 1, 1002);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+    check_editor(left, "abcq", 4);
+    event = make_key_press(WUI_TK_UI_KEY_LEFT, 0, 0);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+    check_editor(left, "abcq", 3);
+    event = make_key_press(WUI_TK_UI_KEY_BACKSPACE, 0, 0);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+    check_editor(left, "abq", 2);
+    check_editor(right, "xyz", 3);
+
+    /* Modified shortcuts run at the root before the editor sees the key. */
+    wui_tk_widget_focus(&right->widget);
+    event = make_key_press(WUI_TK_UI_KEY_CHAR, 'a', ACCEL);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+    event = wui_tk_ui_event_text("r", 1, 1005);
+    assert(wui_tk_surface_dispatch(&surface, &event));
+    check_editor(right, "r", 1);
+    check_editor(left, "abq", 2);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
     wsap_ide_destroy(&ide);
 }
 
@@ -89,11 +180,7 @@ static void test_close_during_dispatch(void)
 
     tab = wsap_ide_open_new_file(&ide);
     assert(tab);
-#ifdef __APPLE__
-    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', WUI_TK_UI_MOD_SUPER);
-#else
-    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', WUI_TK_UI_MOD_CTRL);
-#endif
+    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', ACCEL);
     assert(wsap_ide_active_tab(&ide) == keep);
     wsap_ide_destroy(&ide);
 }
@@ -235,6 +322,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "dispatch");
     test_env_isolate(root);
     test_default_shortcuts(root);
+    test_tab_focus(root);
     test_close_during_dispatch();
     test_all_actions_exhaustive(root);
     test_targeted_behavior(root);

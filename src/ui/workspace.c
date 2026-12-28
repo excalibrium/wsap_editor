@@ -189,6 +189,25 @@ static bool pane_add_tab(wsap_pane *p, wsap_tab *tab)
     return p->tab_count > prev;
 }
 
+static wsap_tab *pane_remove_tab_ptr(wsap_pane *p, size_t idx)
+{
+    if (!p || idx >= p->tab_count) return NULL;
+    wsap_tab *tab = p->tabs[idx];
+    if (idx + 1u < p->tab_count) {
+        memmove(&p->tabs[idx], &p->tabs[idx + 1u],
+                (p->tab_count - idx - 1u) * sizeof(*p->tabs));
+    }
+    p->tab_count--;
+    if (p->tab_count == 0u) {
+        p->active_index = 0u;
+    } else if (p->active_index >= p->tab_count) {
+        p->active_index = p->tab_count - 1u;
+    } else if (idx < p->active_index) {
+        p->active_index--;
+    }
+    return tab;
+}
+
 static void detach_tab_widget(wsap_tab *tab)
 {
     if (!tab) return;
@@ -573,12 +592,15 @@ void wsap_ide_destroy(wsap_ide *ide)
     wsap_git_shutdown();
 }
 
+static wsap_tab *pane_active_tab(const wsap_pane *pane)
+{
+    if (!pane || pane->tab_count == 0u) return NULL;
+    return pane->tabs[pane->active_index < pane->tab_count ? pane->active_index : 0u];
+}
+
 wsap_tab *wsap_ide_active_tab(const wsap_ide *ide)
 {
-    if (!ide || !ide->active_pane || ide->active_pane->tab_count == 0u) return NULL;
-    size_t idx = ide->active_pane->active_index;
-    if (idx >= ide->active_pane->tab_count) idx = 0u;
-    return ide->active_pane->tabs[idx];
+    return ide ? pane_active_tab(ide->active_pane) : NULL;
 }
 
 wsap_editor_view *wsap_ide_active_editor(const wsap_ide *ide)
@@ -3114,13 +3136,7 @@ static void close_tab_immediate(wsap_ide *ide, wsap_pane *pane, size_t index, bo
         }
     }
     detach_tab_widget(t);
-    tab_destroy(t);
-    memmove(&pane->tabs[index], &pane->tabs[index + 1u],
-            (pane->tab_count - index - 1u) * sizeof(pane->tabs[0]));
-    pane->tab_count--;
-    if (pane->active_index >= pane->tab_count && pane->tab_count > 0u) {
-        pane->active_index = pane->tab_count - 1u;
-    }
+    tab_destroy(pane_remove_tab_ptr(pane, index));
     wsap_ide_rebuild_panes(ide);
     int files_dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);
     if (files_dock >= 0) rebuild_dock_slot(ide, files_dock);
@@ -6148,25 +6164,6 @@ static bool path_join_name(const char *dir, const char *name, char *out, size_t 
     return n > 0 && (size_t)n < cap;
 }
 
-static wsap_tab *pane_remove_tab_ptr(wsap_pane *p, size_t idx)
-{
-    if (!p || idx >= p->tab_count) return NULL;
-    wsap_tab *tab = p->tabs[idx];
-    if (idx + 1u < p->tab_count) {
-        memmove(&p->tabs[idx], &p->tabs[idx + 1u],
-                (p->tab_count - idx - 1u) * sizeof(*p->tabs));
-    }
-    p->tab_count--;
-    if (p->tab_count == 0u) {
-        p->active_index = 0u;
-    } else if (p->active_index >= p->tab_count) {
-        p->active_index = p->tab_count - 1u;
-    } else if (idx < p->active_index) {
-        p->active_index--;
-    }
-    return tab;
-}
-
 static wsap_pane *first_leaf_pane(wsap_pane_node *node)
 {
     if (!node) return NULL;
@@ -7272,9 +7269,7 @@ typedef struct pane_search_ctx {
 
 static wsap_editor_view *pane_active_editor(const wsap_pane *pane)
 {
-    if (!pane || pane->tab_count == 0u) return NULL;
-    size_t idx = pane->active_index < pane->tab_count ? pane->active_index : 0u;
-    wsap_tab *t = pane->tabs[idx];
+    wsap_tab *t = pane_active_tab(pane);
     return (t && (t->kind == WSAP_ITEM_EDITOR || t->kind == WSAP_ITEM_DIFF)) ? t->editor : NULL;
 }
 
@@ -7710,6 +7705,35 @@ static void build_pane_search_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget 
     sync_search_opt_classes(ide, pane);
 }
 
+static wsap_pane *pane_for_content(const wsap_pane_node *node, const wui_tk_widget *widget)
+{
+    if (!node) return NULL;
+    if (node->pane) {
+        return tab_widget(pane_active_tab(node->pane)) == widget ? node->pane : NULL;
+    }
+    wsap_pane *pane = pane_for_content(node->first, widget);
+    return pane ? pane : pane_for_content(node->second, widget);
+}
+
+static bool pane_content_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *event, void *ud)
+{
+    if (event->kind != WUI_TK_EVENT_FOCUS_IN) return false;
+    wsap_ide *ide = ud;
+    wsap_pane *pane = pane_for_content(ide->pane_root, widget);
+    if (!pane) return false;
+
+    /* Text goes directly to the widget, but root shortcuts use the active pane.
+     * Sync them on focus without rebuilding the tree under the pointer. */
+    ide->focus_part = pane_active_tab(pane)->term_view ? WSAP_FOCUS_TERMINAL : WSAP_FOCUS_EDITOR;
+    if (ide->active_pane != pane) {
+        ide->active_pane = pane;
+        wsap_ide_update_title(ide);
+        wsap_ide_update_statusbar(ide);
+        wsap_ide_mark_session_dirty(ide);
+    }
+    return false;
+}
+
 static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
                                       size_t *pane_counter)
 {
@@ -7828,11 +7852,14 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
     wui_tk_widget_set_class(host, "ide-pane-content");
     p->content_host = host;
 
-    if (p->tab_count > 0u) {
-        size_t idx = p->active_index < p->tab_count ? p->active_index : 0u;
-        wui_tk_widget *w = tab_widget(p->tabs[idx]);
+    wsap_tab *tab = pane_active_tab(p);
+    if (tab) {
+        wui_tk_widget *w = tab_widget(tab);
         if (w) {
             if (w->parent) wui_tk_widget_remove_child(w->parent, w);
+            if (tab->editor || tab->term_view) {
+                wui_tk_widget_set_event_handler(w, pane_content_event_cb, ide);
+            }
             wui_tk_widget_add_child(host, w);
         }
     } else {
