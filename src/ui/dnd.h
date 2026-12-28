@@ -125,6 +125,35 @@ typedef struct wsap_dnd_line_anim {
     bool snapped;
 } wsap_dnd_line_anim;
 
+/* Cached ghost card layout measurements avoiding per-frame font shaping during drag. */
+typedef struct wsap_dnd_ghost_cache {
+    wui_tk_font_session *fonts;
+    uint64_t font_epoch;
+    float dpr;
+
+    const char *badge_ptr;
+    char badge_text[64];
+    size_t badge_len;
+    float badge_w;
+    bool badge_valid;
+
+    char raw_label[128];
+    size_t raw_label_len;
+    float full_label_w;
+    bool full_label_valid;
+
+    char trunc_label[128];
+    size_t trunc_len;
+    int32_t trunc_w;
+    int32_t trunc_max_w;
+    bool trunc_valid;
+
+    const wsap_theme *icon_theme;
+    wsap_icon_id icon_id;
+    wui_tk_color icon_tint;
+    bool icon_valid;
+} wsap_dnd_ghost_cache;
+
 /* Retained overlay widget and animation state for in-window drag and drop. */
 typedef struct wsap_dnd {
     wui_tk_widget overlay;
@@ -154,6 +183,7 @@ typedef struct wsap_dnd {
     wsap_dnd_rect_anim preview;
     wsap_dnd_line_anim insert_line;
     wsap_dnd_rect_anim tree_row;
+    wsap_dnd_ghost_cache ghost_cache;
     bool initialized;
 } wsap_dnd;
 

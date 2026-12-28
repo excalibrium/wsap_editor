@@ -1213,10 +1213,14 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
             nlines++;
         }
         if ((flags & WSAP_FPS_METRIC_RENDERER) != 0u) {
+            bool vsync_on = (ide->host && ide->host->config)
+                ? !ide->host->config->tearing
+                : ide->settings.vsync;
             snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                     "%s  %dx%d  %.1fx",
+                     "%s  %dx%d  %.1fx  %s",
                      ide->dev_renderer_gpu ? "gpu" : "cpu",
-                     ide->fps_viewport_w, ide->fps_viewport_h, (double)dpr);
+                     ide->fps_viewport_w, ide->fps_viewport_h, (double)dpr,
+                     vsync_on ? "vsync" : "uncapped");
             lines[nlines].col = muted;
             lines[nlines].weight = 400u;
             nlines++;
@@ -1345,7 +1349,8 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
         ide->fps_reset_ns = now_ns;
     }
     ide->fps_total_frames++;
-    if (ide->fps_last_frame_ms > 0u && now_ms > ide->fps_last_frame_ms) {
+    if (ide->fps_display_ms <= 0.0f &&
+        ide->fps_last_frame_ms > 0u && now_ms > ide->fps_last_frame_ms) {
         uint64_t dms = now_ms - ide->fps_last_frame_ms;
         if (dms > 0u && dms < 2000u) {
             ide->fps_display_ms = (float)dms;

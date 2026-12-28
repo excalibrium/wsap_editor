@@ -139,6 +139,43 @@ static bool app_wants_cpu(void)
     return false;
 }
 
+static bool parse_bool_env(const char *val, bool *out)
+{
+    if (!val || !val[0]) return false;
+    if (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0 ||
+        strcasecmp(val, "on") == 0 || strcasecmp(val, "yes") == 0) {
+        *out = true;
+        return true;
+    }
+    if (strcmp(val, "0") == 0 || strcasecmp(val, "false") == 0 ||
+        strcasecmp(val, "off") == 0 || strcasecmp(val, "no") == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static bool app_resolve_vsync(bool setting_vsync, int cli_vsync)
+{
+    bool vsync = setting_vsync;
+    const char *present = getenv("WUI_TK_PRESENT");
+    if (present && present[0]) {
+        if (strcasecmp(present, "sync") == 0) {
+            vsync = true;
+        } else if (strcasecmp(present, "immediate") == 0) {
+            vsync = false;
+        }
+    }
+    bool env_vsync = vsync;
+    if (parse_bool_env(getenv("WSAP_VSYNC"), &env_vsync)) {
+        vsync = env_vsync;
+    }
+    if (cli_vsync >= 0) {
+        vsync = (cli_vsync != 0);
+    }
+    return vsync;
+}
+
 static void *app_acquire_device(void *ud)
 {
     wsap_app_ctx *ctx = ud;
@@ -226,6 +263,15 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         if (obs_ref > 0u) {
             ctx->ide.fps_display_ms = (float)obs_ref / 1000000.0f;
         }
+#ifdef WUI_TK_HAS_GPU_DURATION_NS
+        if (ctx->renderer) {
+            uint64_t gpu_ns = wui_tk_gpu_last_gpu_duration_ns(wui_tk_renderer_gpu(ctx->renderer));
+            if (gpu_ns > 0u) {
+                ctx->ide.fps_gpu_ms = (float)gpu_ns / 1000000.0f;
+                ctx->ide.fps_gpu_valid = true;
+            }
+        }
+#endif
     }
     uint64_t t_start_ns = track_fps ? wui_tk_time_now_ns() : 0u;
     if (track_fps && ctx->ide.fps_input_await_screen && !ctx->ide.fps_input_await_present &&
@@ -273,7 +319,6 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         ctx->ide.fps_viewport_w = sz.x;
         ctx->ide.fps_viewport_h = sz.y;
     }
-    wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
     wui_tk_damage dmg = { 0 };
     bool presented;
     if (use_gpu) {
@@ -310,6 +355,9 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             }
             wui_tk_damage_add_all(&dmg);
         }
+    }
+    if (main_surf && (presented || ctx->ide.debug_stats_reset)) {
+        wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
     }
     uint64_t t_pres0 = track_fps ? wui_tk_time_now_ns() : 0u;
     wui_tk_yasl_window_present(w, frame, &dmg, presented);
@@ -414,10 +462,15 @@ int wsap_app_run(int argc, char **argv)
     const char *files[64];
     int file_count = 0;
     const char *decoration = NULL;
+    int cli_vsync = -1;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--ssd") || !strcmp(argv[i], "--csd")) {
             decoration = argv[i];
+        } else if (strcmp(argv[i], "--vsync") == 0) {
+            cli_vsync = 1;
+        } else if (strcmp(argv[i], "--no-vsync") == 0) {
+            cli_vsync = 0;
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
@@ -488,6 +541,9 @@ int wsap_app_run(int argc, char **argv)
 
     wsap_ide_build_ui(&ctx.ide);
 
+    bool vsync = app_resolve_vsync(ctx.ide.settings.vsync, cli_vsync);
+    ctx.host_cfg.tearing = !vsync;
+
     bool client = decoration ? !strcmp(decoration, "--csd") : !ctx.ide.settings.server_side_decorations;
     wui_tk_yasl_window *w = wui_tk_yasl_window_open(&ctx.host, &(wui_tk_yasl_open_spec){
         .title = "wsap_editor",
@@ -512,8 +568,9 @@ int wsap_app_run(int argc, char **argv)
     }
     ctx.ide.dev_renderer_gpu = wui_tk_yasl_window_has_gpu(w);
     if (getenv("WSAP_DEBUG_GPU")) {
-        fprintf(stderr, "wsap_editor: renderer=%s\n",
-                wui_tk_yasl_window_has_gpu(w) ? "gpu" : "cpu");
+        fprintf(stderr, "wsap_editor: renderer=%s present=%s\n",
+                wui_tk_yasl_window_has_gpu(w) ? "gpu" : "cpu",
+                ctx.host_cfg.tearing ? "immediate" : "sync");
     }
     ctx.ide.window = w;
 

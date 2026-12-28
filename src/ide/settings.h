@@ -76,6 +76,7 @@ typedef struct wsap_settings {
     bool vim_mode;
     bool show_fps_overlay;
     uint32_t fps_overlay_flags;
+    bool vsync;
     bool trust_all_worktrees;
     char **recent_projects;
     size_t recent_project_count;

@@ -169,6 +169,7 @@ void wsap_settings_init_defaults(wsap_settings *s)
     s->vim_mode = false;
     s->show_fps_overlay = false;
     s->fps_overlay_flags = WSAP_FPS_METRIC_DEFAULT;
+    s->vsync = false;
     s->trust_all_worktrees = false;
 }
 
@@ -404,6 +405,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_bool_field(root, "vim_mode", &s->vim_mode);
     load_bool_field(root, "show_fps_overlay", &s->show_fps_overlay);
     load_u32_field(root, "fps_overlay_flags", &s->fps_overlay_flags, 0u, WSAP_FPS_METRIC_ALL);
+    load_bool_field(root, "vsync", &s->vsync);
     load_bool_field(root, "trust_all_worktrees", &s->trust_all_worktrees);
     load_string_array(root, "recent_projects", &s->recent_projects, &s->recent_project_count);
     load_string_array(root, "trusted_paths", &s->trusted_paths, &s->trusted_path_count);
@@ -461,6 +463,7 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     yyjson_mut_obj_add_bool(mdoc, root, "vim_mode", s->vim_mode);
     yyjson_mut_obj_add_bool(mdoc, root, "show_fps_overlay", s->show_fps_overlay);
     yyjson_mut_obj_add_uint(mdoc, root, "fps_overlay_flags", s->fps_overlay_flags);
+    yyjson_mut_obj_add_bool(mdoc, root, "vsync", s->vsync);
     yyjson_mut_obj_add_bool(mdoc, root, "trust_all_worktrees", s->trust_all_worktrees);
 
     yyjson_mut_val *recent = yyjson_mut_arr(mdoc);

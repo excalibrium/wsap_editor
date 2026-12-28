@@ -455,6 +455,144 @@ static void test_dock_panel_header_dnd(void)
     wui_tk_widget_destroy(root);
 }
 
+static bool is_valid_utf8(const char *s, size_t n)
+{
+    size_t i = 0u;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80u) {
+            i += 1u;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1u >= n || ((unsigned char)s[i + 1u] & 0xC0u) != 0x80u) return false;
+            i += 2u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2u >= n ||
+                ((unsigned char)s[i + 1u] & 0xC0u) != 0x80u ||
+                ((unsigned char)s[i + 2u] & 0xC0u) != 0x80u) return false;
+            i += 3u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3u >= n ||
+                ((unsigned char)s[i + 1u] & 0xC0u) != 0x80u ||
+                ((unsigned char)s[i + 2u] & 0xC0u) != 0x80u ||
+                ((unsigned char)s[i + 3u] & 0xC0u) != 0x80u) return false;
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_ghost_cache_and_utf8_truncation(void)
+{
+    test_ctx ctx = {
+        .next_hit = true,
+        .next_target = {
+            .kind = WSAP_DND_TARGET_PANE_RIGHT,
+            .pane_idx = 0u,
+            .preview_rect = wui_tk_rect2i_make(640, 40, 600, 700),
+        },
+    };
+    wsap_dnd_callbacks cb = { .ud = &ctx, .hit_test = test_hit_cb };
+    wsap_dnd dnd;
+    wsap_dnd_init(&dnd, &cb);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 2.0f);
+
+    wui_tk_surface surf;
+    wui_tk_surface_init(&surf, NULL, NULL);
+    wui_tk_surface_set_fonts(&surf, fonts);
+    wui_tk_widget *root = wui_tk_row_new(NULL);
+    assert(wui_tk_surface_set_root(&surf, root));
+    assert(wsap_dnd_attach_surface(&dnd, &surf));
+    wsap_dnd_set_theme(&dnd, wsap_theme_at(0), fonts);
+    wui_tk_surface_set_scale(&surf, (wui_tk_css_scale_ctx){ .dpi_scale = 2.0f });
+    wui_tk_surface_resize(&surf, wui_tk_vec2i_make(1280, 800));
+
+    /* Long multibyte UTF-8 label forces binary-search truncation on UTF-8 codepoint boundaries. */
+    wsap_dnd_payload p = {
+        .kind = WSAP_DND_FILE,
+        .label = "alpha_\xce\xb2\xce\xb3\xce\xb4\xce\xb5\xce\xb6\xce\xb7\xce\xb8\xce\xb9_very_long_filename_truncation_cache_test.c",
+        .path = "/work/alpha_long.c",
+    };
+    wsap_dnd_begin_candidate(&dnd, &p, wui_tk_vec2i_make(200, 200),
+                             wui_tk_rect2i_make(140, 180, 120, 24));
+    assert(wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(240, 220), 100u));
+    wui_tk_surface_tick(&surf, 400u);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(dnd.ghost_cache.full_label_valid);
+    assert(dnd.ghost_cache.badge_valid);
+    assert(dnd.ghost_cache.trunc_valid);
+    assert(dnd.ghost_cache.trunc_len > 3u);
+    assert(strcmp(dnd.ghost_cache.trunc_label + dnd.ghost_cache.trunc_len - 3u, "...") == 0);
+    assert(is_valid_utf8(dnd.ghost_cache.trunc_label, dnd.ghost_cache.trunc_len));
+    assert(strcmp(dnd.ghost_cache.badge_text, "Split Right") == 0);
+    float cached_badge_w = dnd.ghost_cache.badge_w;
+    float cached_full_w = dnd.ghost_cache.full_label_w;
+    assert(cached_badge_w > 0.0f && cached_full_w > 0.0f);
+
+    /* Steady move preserves cached metrics identically. */
+    char saved_trunc[sizeof(dnd.ghost_cache.trunc_label)];
+    memcpy(saved_trunc, dnd.ghost_cache.trunc_label, sizeof(saved_trunc));
+    assert(wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(260, 230), 416u));
+    wui_tk_surface_tick(&surf, 416u);
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(dnd.ghost_cache.full_label_valid && dnd.ghost_cache.trunc_valid);
+    assert(dnd.ghost_cache.badge_w == cached_badge_w);
+    assert(dnd.ghost_cache.full_label_w == cached_full_w);
+    assert(strcmp(dnd.ghost_cache.trunc_label, saved_trunc) == 0);
+
+    /* Target badge change updates cached badge and emitted TEXT_RUN. */
+    ctx.next_target = (wsap_dnd_target){
+        .kind = WSAP_DND_TARGET_TAB_BAR,
+        .line_x = 400, .line_y = 40, .line_h = 30,
+    };
+    assert(wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(280, 240), 432u));
+    wui_tk_surface_tick(&surf, 432u);
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(strcmp(dnd.ghost_cache.badge_text, "Insert Tab") == 0);
+    bool found_new_badge = false;
+    for (uint32_t i = 0u; i < scene.op_count; i++) {
+        if (scene.ops[i].kind == WUI_TK_OP_TEXT_RUN &&
+            wui_tk_str_eq(wui_tk_scene_op_text(&scene, &scene.ops[i]), WUI_TK_LIT("Insert Tab"))) {
+            found_new_badge = true;
+        }
+    }
+    assert(found_new_badge);
+
+    /* Theme switch invalidates icon cache while preserving font metrics; font switch clears metrics. */
+    wsap_dnd_set_theme(&dnd, wsap_theme_at(1), fonts);
+    assert(!dnd.ghost_cache.icon_valid);
+    assert(dnd.ghost_cache.full_label_valid);
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(dnd.ghost_cache.icon_valid && dnd.ghost_cache.icon_theme == wsap_theme_at(1));
+
+    wsap_dnd_set_theme(&dnd, wsap_theme_at(1), NULL);
+    assert(!dnd.ghost_cache.full_label_valid);
+    assert(!dnd.ghost_cache.badge_valid);
+    assert(!dnd.ghost_cache.trunc_valid);
+    wsap_dnd_set_theme(&dnd, wsap_theme_at(1), fonts);
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(dnd.ghost_cache.full_label_valid && dnd.ghost_cache.badge_valid);
+
+    /* DPR change recomputes measurements for the new scale. */
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_set_scale(&surf, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f });
+    wui_tk_widget_invalidate_flags(&dnd.overlay, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(dnd.ghost_cache.full_label_valid && dnd.ghost_cache.dpr == 1.0f);
+    assert(dnd.ghost_cache.full_label_w < cached_full_w);
+
+    wui_tk_scene_destroy(&scene);
+    wsap_dnd_destroy(&dnd);
+    assert(wui_tk_surface_finish(&surf));
+    wui_tk_widget_destroy(root);
+    wui_tk_font_done_session(fonts);
+}
+
 int main(void)
 {
     test_pane_zones();
@@ -463,6 +601,7 @@ int main(void)
     test_target_switch_scene_and_settle();
     test_release_on_no_target_cancels();
     test_dock_panel_header_dnd();
+    test_ghost_cache_and_utf8_truncation();
     printf("ui_dnd_test: PASS\n");
     return 0;
 }

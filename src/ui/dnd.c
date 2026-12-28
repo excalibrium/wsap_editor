@@ -352,6 +352,7 @@ static void reset_to_idle(wsap_dnd *dnd)
     memset(&dnd->ghost_scale, 0, sizeof(dnd->ghost_scale));
     memset(&dnd->ghost_opacity, 0, sizeof(dnd->ghost_opacity));
     memset(&dnd->badge_opacity, 0, sizeof(dnd->badge_opacity));
+    memset(&dnd->ghost_cache, 0, sizeof(dnd->ghost_cache));
     if (dnd->initialized) {
         wui_tk_widget_set_hidden(&dnd->overlay, true);
     }
@@ -391,22 +392,35 @@ static void draw_text_px(wui_tk_paint_context *paint, wui_tk_font_session *fonts
     wui_tk_paint_font_px(paint, box, text, color, fonts ? font : NULL, grid);
 }
 
+static size_t utf8_floor_boundary(const char *src, size_t idx)
+{
+    while (idx > 0u && (((unsigned char)src[idx] & 0xC0u) == 0x80u)) {
+        idx--;
+    }
+    return idx;
+}
+
 static size_t truncate_utf8_to_width(wui_tk_font_session *fonts,
                                      const wui_tk_font_text_style *font,
                                      const char *src,
+                                     size_t src_len,
+                                     float full_w,
                                      float max_w,
                                      char *out,
-                                     size_t out_cap)
+                                     size_t out_cap,
+                                     float *out_w)
 {
+    if (out_w) *out_w = 0.0f;
     if (!src || !out || out_cap == 0u) return 0u;
-    size_t len = strlen(src);
-    if (len == 0u) {
+    if (src_len == 0u) {
         out[0] = '\0';
         return 0u;
     }
-    if (len < out_cap && measure_text_w(fonts, font, src, len) <= max_w) {
-        memcpy(out, src, len + 1u);
-        return len;
+    if (src_len < out_cap && full_w <= max_w) {
+        memcpy(out, src, src_len);
+        out[src_len] = '\0';
+        if (out_w) *out_w = full_w;
+        return src_len;
     }
     const char *ell = "...";
     size_t ell_len = 3u;
@@ -415,22 +429,48 @@ static size_t truncate_utf8_to_width(wui_tk_font_session *fonts,
         return 0u;
     }
     float ell_w = measure_text_w(fonts, font, ell, ell_len);
-    size_t keep = len < (out_cap - ell_len - 1u) ? len : (out_cap - ell_len - 1u);
-    while (keep > 0u) {
-        while (keep > 0u && (((unsigned char)src[keep] & 0xC0u) == 0x80u)) {
-            keep--;
+    size_t max_keep = src_len < (out_cap - ell_len - 1u) ? src_len : (out_cap - ell_len - 1u);
+    max_keep = utf8_floor_boundary(src, max_keep);
+
+    /* Binary-search the longest UTF-8 prefix that fits alongside "...". */
+    size_t lo = 0u;
+    size_t hi = max_keep;
+    size_t best = 0u;
+    if (ell_w <= max_w && max_keep > 0u) {
+        while (lo <= hi) {
+            size_t mid_raw = lo + (hi - lo) / 2u;
+            size_t mid = utf8_floor_boundary(src, mid_raw);
+            if (mid < lo) {
+                mid = mid_raw;
+                while (mid < hi && (((unsigned char)src[mid] & 0xC0u) == 0x80u)) {
+                    mid++;
+                }
+            }
+            float w = mid > 0u ? measure_text_w(fonts, font, src, mid) : 0.0f;
+            if (w + ell_w <= max_w) {
+                best = mid;
+                size_t next = mid + 1u;
+                while (next <= hi && (((unsigned char)src[next] & 0xC0u) == 0x80u)) {
+                    next++;
+                }
+                if (next > hi) break;
+                lo = next;
+            } else {
+                if (mid == 0u || mid <= lo) break;
+                hi = mid - 1u;
+            }
         }
-        if (measure_text_w(fonts, font, src, keep) + ell_w <= max_w) {
-            break;
-        }
-        if (keep > 0u) keep--;
     }
-    if (keep > 0u) {
-        memcpy(out, src, keep);
+    if (best > 0u) {
+        memcpy(out, src, best);
     }
-    memcpy(out + keep, ell, ell_len);
-    out[keep + ell_len] = '\0';
-    return keep + ell_len;
+    memcpy(out + best, ell, ell_len);
+    out[best + ell_len] = '\0';
+    size_t total_len = best + ell_len;
+    if (out_w) {
+        *out_w = measure_text_w(fonts, font, out, total_len);
+    }
+    return total_len;
 }
 
 static void resolve_ghost_palette(const wsap_theme *theme,
@@ -561,7 +601,7 @@ static void paint_insert_line(wui_tk_scene *scene,
     wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + h - width), radius, accent, a);
 }
 
-static void paint_ghost_card(const wsap_dnd *dnd,
+static void paint_ghost_card(wsap_dnd *dnd,
                              wui_tk_paint_context *paint,
                              uint32_t now_ms,
                              bool dark,
@@ -594,6 +634,21 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     wui_tk_font_text_style badge_font = wui_tk_widget_text_font(&dnd->overlay, (wui_tk_text_spec){
         .role = WUI_TK_FONT_BOLD, .weight = 600u, .size = 11.0f * lifted_zoom,
     });
+
+    wsap_dnd_ghost_cache *gc = &dnd->ghost_cache;
+    uint64_t font_epoch = 0u;
+    if (dnd->fonts) {
+        wui_tk_font_get_epoch(dnd->fonts, &font_epoch);
+    }
+    if (gc->fonts != dnd->fonts || gc->font_epoch != font_epoch || gc->dpr != dpr) {
+        gc->fonts = dnd->fonts;
+        gc->font_epoch = font_epoch;
+        gc->dpr = dpr;
+        gc->badge_valid = false;
+        gc->full_label_valid = false;
+        gc->trunc_valid = false;
+    }
+
     int32_t pad_x = wui_tk_snap_px(card_scale, WSAP_DND_CARD_PAD_X_PX);
     int32_t icon_sz = wui_tk_snap_px(card_scale, WSAP_DND_CARD_ICON_PX);
     uint32_t raster_icon_sz =
@@ -602,9 +657,22 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     int32_t fixed_w = pad_x * 2 + icon_sz + icon_gap;
     int32_t badge_pad = wui_tk_snap_px(card_scale, 7);
     int32_t pill_w = 0;
+    size_t badge_len = 0u;
     if (badge) {
-        float bw = measure_text_w(dnd->fonts, &badge_font, badge, strlen(badge));
-        pill_w = (int32_t)ceilf(bw) + badge_pad * 2;
+        if (!gc->badge_valid ||
+            (gc->badge_ptr != badge && strcmp(gc->badge_text, badge) != 0)) {
+            size_t blen = strlen(badge);
+            float bw = measure_text_w(dnd->fonts, &badge_font, badge, blen);
+            gc->badge_ptr = badge;
+            size_t copy_n = blen < sizeof(gc->badge_text) - 1u ? blen : sizeof(gc->badge_text) - 1u;
+            if (copy_n > 0u) memcpy(gc->badge_text, badge, copy_n);
+            gc->badge_text[copy_n] = '\0';
+            gc->badge_len = blen;
+            gc->badge_w = bw;
+            gc->badge_valid = true;
+        }
+        badge_len = gc->badge_len;
+        pill_w = (int32_t)ceilf(gc->badge_w) + badge_pad * 2;
         fixed_w += wui_tk_snap_px(card_scale, WSAP_DND_CARD_BADGE_GAP_PX) + pill_w;
     }
 
@@ -612,10 +680,35 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     int32_t overhang = wui_tk_snap_px(card_scale, 2);
     int32_t max_label_w = wui_tk_max_i32(wui_tk_snap_px(card_scale, 32), max_w - fixed_w - overhang);
     const char *raw_label = dnd->payload.label[0] ? dnd->payload.label : "Item";
-    char label_buf[sizeof(dnd->payload.label)];
-    size_t label_len = truncate_utf8_to_width(dnd->fonts, &label_font, raw_label, (float)max_label_w,
-                                              label_buf, sizeof(label_buf));
-    int32_t label_w = (int32_t)ceilf(measure_text_w(dnd->fonts, &label_font, label_buf, label_len));
+    if (!gc->full_label_valid || strcmp(gc->raw_label, raw_label) != 0) {
+        size_t rlen = strlen(raw_label);
+        size_t copy_n = rlen < sizeof(gc->raw_label) - 1u ? rlen : sizeof(gc->raw_label) - 1u;
+        if (copy_n > 0u) memcpy(gc->raw_label, raw_label, copy_n);
+        gc->raw_label[copy_n] = '\0';
+        gc->raw_label_len = copy_n;
+        gc->full_label_w = measure_text_w(dnd->fonts, &label_font, gc->raw_label, gc->raw_label_len);
+        gc->full_label_valid = true;
+        gc->trunc_valid = false;
+    }
+
+    const char *label_ptr = gc->raw_label;
+    size_t label_len = gc->raw_label_len;
+    int32_t label_w = (int32_t)ceilf(gc->full_label_w);
+    if (gc->full_label_w > (float)max_label_w) {
+        if (!gc->trunc_valid || gc->trunc_max_w != max_label_w) {
+            float tw = 0.0f;
+            gc->trunc_len = truncate_utf8_to_width(
+                dnd->fonts, &label_font, gc->raw_label, gc->raw_label_len,
+                gc->full_label_w, (float)max_label_w,
+                gc->trunc_label, sizeof(gc->trunc_label), &tw);
+            gc->trunc_w = (int32_t)ceilf(tw);
+            gc->trunc_max_w = max_label_w;
+            gc->trunc_valid = true;
+        }
+        label_ptr = gc->trunc_label;
+        label_len = gc->trunc_len;
+        label_w = gc->trunc_w;
+    }
     int32_t card_w = wui_tk_clamp_i32(fixed_w + label_w,
                                       wui_tk_snap_px(card_scale, WSAP_DND_CARD_MIN_W_PX), max_w);
     int32_t card_h = wui_tk_snap_px(card_scale, WSAP_DND_CARD_H_PX);
@@ -652,9 +745,13 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     wui_tk_rect2i icon_box = wui_tk_rect2i_make(
         cursor_x, card.y + (card.height - icon_sz) / 2, icon_sz, icon_sz);
 
-    wsap_icon_id icon_id = WSAP_ICON_FILE;
-    wui_tk_color icon_tint = fg_muted;
-    resolve_payload_icon(dnd, fg_muted, accent, &icon_id, &icon_tint);
+    if (!gc->icon_valid || gc->icon_theme != dnd->theme) {
+        resolve_payload_icon(dnd, fg_muted, accent, &gc->icon_id, &gc->icon_tint);
+        gc->icon_theme = dnd->theme;
+        gc->icon_valid = true;
+    }
+    wsap_icon_id icon_id = gc->icon_id;
+    wui_tk_color icon_tint = gc->icon_tint;
     wui_tk_image_ref ref = {0};
     if (dnd->icon_cache &&
         wsap_icon_cache_get(dnd->icon_cache, icon_id, icon_tint, raster_icon_sz, &ref)) {
@@ -670,7 +767,7 @@ static void paint_ghost_card(const wsap_dnd *dnd,
 
     wui_tk_rect2i label_box = wui_tk_rect2i_make(
         cursor_x, card.y, label_w + overhang, card.height);
-    draw_text_px(paint, dnd->fonts, label_box, wui_tk_str_from(label_buf, label_len), &label_font,
+    draw_text_px(paint, dnd->fonts, label_box, wui_tk_str_from(label_ptr, label_len), &label_font,
                  with_alpha(fg, scale_alpha(255u, opacity)));
 
     if (badge) {
@@ -686,7 +783,7 @@ static void paint_ghost_card(const wsap_dnd *dnd,
             paint->scene, pill, pill_radius, stroke, with_alpha(accent, scale_alpha(128u, eff)));
         wui_tk_rect2i btext_box = wui_tk_rect2i_make(
             pill.x + badge_pad, pill.y, pill.width - badge_pad * 2, pill.height);
-        draw_text_px(paint, dnd->fonts, btext_box, wui_tk_str_from(badge, strlen(badge)), &badge_font,
+        draw_text_px(paint, dnd->fonts, btext_box, wui_tk_str_from(badge, badge_len), &badge_font,
                      with_alpha(accent, scale_alpha(255u, eff)));
     }
 }
@@ -713,7 +810,7 @@ static uint64_t overlay_tick(wui_tk_widget *widget, uint64_t now_ms)
 
 static void overlay_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 {
-    const wsap_dnd *dnd = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_dnd, overlay);
+    wsap_dnd *dnd = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_dnd, overlay);
     if (!paint || !paint->scene ||
         dnd->phase == WSAP_DND_PHASE_IDLE ||
         dnd->phase == WSAP_DND_PHASE_TRACKING) {
@@ -821,6 +918,14 @@ bool wsap_dnd_attach_surface(wsap_dnd *dnd, wui_tk_surface *surf)
 void wsap_dnd_set_theme(wsap_dnd *dnd, const wsap_theme *theme, wui_tk_font_session *fonts)
 {
     if (!dnd) return;
+    if (dnd->theme != theme) {
+        dnd->ghost_cache.icon_valid = false;
+    }
+    if (dnd->fonts != fonts) {
+        dnd->ghost_cache.badge_valid = false;
+        dnd->ghost_cache.full_label_valid = false;
+        dnd->ghost_cache.trunc_valid = false;
+    }
     dnd->theme = theme;
     dnd->fonts = fonts;
     if (dnd->phase == WSAP_DND_PHASE_ACTIVE ||

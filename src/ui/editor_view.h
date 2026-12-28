@@ -66,7 +66,7 @@ typedef void (*wsap_vim_cmd_cb)(void *ud, int action_kind, uint32_t arg,
                                 const char *text);
 
 struct wsap_vim_state;
-struct wsap_minimap_band;
+struct wsap_editor_paint_cache;
 
 /* Retained wui_tk code editor viewport backed by editor_document, multi-cursor
  * state, incremental syntax highlighting, folding, and IDE annotations. */
@@ -86,13 +86,25 @@ typedef struct wsap_editor_view {
     struct wsap_search_match *search_matches;
     size_t search_match_count;
     size_t search_active_index;
+    bool search_matches_sorted;
+    uint64_t search_max_match_len;
     bool owns_doc;
 
     uint64_t parsed_revision;
+    bool reparse_deferred;
+    uint64_t reparse_due_ms;
+    uint64_t search_gen;
+    uint64_t doc_hl_gen;
+    uint64_t fold_cand_gen;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
     int font_size_px; /* Logical pixels, independent of the display scale. */
     wsap_mono_metrics mono;
+    /* Cached monospace advance metrics for O(1) printable-ASCII measurement. */
+    float space_w_px;
+    float mono_ascii_adv_px[4];
+    bool mono_ascii_uniform[4];
+    bool mono_all_styles_uniform;
     /* Shared device pixel metrics for layout, painting, and hit testing. */
     int cell_w;
     int line_h;
@@ -251,8 +263,9 @@ typedef struct wsap_editor_view {
     /* LSP fold range candidates merged with brace folds. */
     struct wsap_fold_candidate *fold_candidates;
     size_t fold_candidate_count;
+    uint64_t folds_gen;
 
-    /* Code minimap visibility, cached syntax bands, and drag state. */
+    /* Code minimap visibility, cached premultiplied ARGB32 bitmap, and drag state. */
     bool show_minimap;
     bool minimap_visible;
     bool minimap_hover;
@@ -260,13 +273,31 @@ typedef struct wsap_editor_view {
     wui_tk_rect2i minimap_rect;
     uint32_t minimap_start_line;
     uint32_t minimap_lines_shown;
-    struct wsap_minimap_band *minimap_bands;
-    size_t minimap_band_count;
-    size_t minimap_band_cap;
+    uint32_t *minimap_pixels;
+    size_t minimap_pixel_cap;
+    int minimap_tex_w;
+    int minimap_tex_h;
+    uint64_t minimap_tex_gen;
     uint64_t minimap_cache_rev;
     const wsap_theme *minimap_cache_theme;
     uint32_t minimap_cache_start;
     uint32_t minimap_cache_lines;
+    int minimap_cache_pitch;
+    int minimap_cache_band_h;
+    float minimap_cache_scale;
+    uint32_t minimap_cache_tab_sz;
+
+    /* Cached leading whitespace space-dot strip bitmap (premultiplied ARGB32). */
+    uint32_t *ws_dot_pixels;
+    int ws_dot_tex_w;
+    int ws_dot_tex_h;
+    int ws_dot_max_cols;
+    float ws_dot_space_w;
+    uint32_t ws_dot_argb;
+    uint64_t ws_dot_tex_gen;
+
+    /* Lazily allocated per-view paint caches and reusable deferred draw batches. */
+    struct wsap_editor_paint_cache *paint_cache;
 
     /* Optional Vim modal state and host command callback. */
     struct wsap_vim_state *vim;
