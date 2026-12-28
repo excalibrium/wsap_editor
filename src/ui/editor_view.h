@@ -52,6 +52,14 @@ struct wsap_fold_candidate {
     uint32_t end_line;   /* 0-based inclusive */
 };
 
+/* One byte-offset document highlight range. kind follows LSP
+ * DocumentHighlightKind: 1 text, 2 read, 3 write. */
+struct wsap_doc_highlight {
+    uint64_t start;
+    uint64_t end;
+    uint8_t kind;
+};
+
 /* Invoked when Vim mode emits a host command such as :w, :q, :wq, :q!, or :<line>. */
 typedef void (*wsap_vim_cmd_cb)(void *ud, int action_kind, uint32_t arg,
                                 const char *text);
@@ -147,6 +155,20 @@ typedef struct wsap_editor_view {
     void *popup_accept_ud;
     wsap_popup_trigger_cb on_completion_trigger;
     void *completion_trigger_ud;
+
+    /* Semantic document highlights and latest request tracking. */
+    struct wsap_doc_highlight *doc_highlights;
+    size_t doc_highlight_count;
+    uint64_t doc_highlights_rev;
+    int64_t doc_highlight_req_id;
+    uint64_t doc_highlight_req_rev;
+    uint64_t doc_highlight_req_off;
+    uint64_t doc_highlight_client_id;
+    uint64_t doc_highlight_seen_off;
+    uint64_t doc_highlight_seen_rev;
+    uint64_t doc_highlight_due_ms;
+    bool doc_highlight_seen_valid;
+    bool doc_highlight_due_valid;
 
     /* Pointer hover dwell tracking. */
     bool hover_pending;
@@ -299,6 +321,19 @@ void wsap_editor_view_set_matches(wsap_editor_view *view,
                                   const struct wsap_search_match *matches,
                                   size_t count,
                                   size_t active_index);
+
+/* Replaces semantic document highlight ranges with copies of ranges for
+ * document revision revision, discarding ranges whose end does not exceed
+ * their start. Passing NULL or count 0 clears the semantic ranges. No-op if
+ * view is NULL. */
+void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
+                                         const struct wsap_doc_highlight *ranges,
+                                         size_t count, uint64_t revision);
+
+/* Clears semantic document highlight ranges and resets request tracking so a
+ * late response is ignored and the next poll requests highlights again. No-op
+ * if view is NULL. */
+void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
 
 /* Scrolls the viewport minimally so the primary caret stays visible. */
 void wsap_editor_view_scroll_to_caret(wsap_editor_view *view);

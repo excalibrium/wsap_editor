@@ -206,10 +206,10 @@ typedef struct wsap_pane {
     wui_tk_widget *replace_row;
     wui_tk_input *replace_input;
     wui_tk_label *search_count_lbl;
-    wui_tk_widget *search_replace_toggle_btn;
-    wui_tk_widget *search_case_btn;
-    wui_tk_widget *search_word_btn;
-    wui_tk_widget *search_regex_btn;
+    wui_tk_button *search_replace_toggle_btn;
+    wui_tk_button *search_case_btn;
+    wui_tk_button *search_word_btn;
+    wui_tk_button *search_regex_btn;
     wui_tk_widget *content_host;
 } wsap_pane;
 
@@ -295,6 +295,9 @@ struct wsap_dnd;
 
 /* Recursive filesystem watcher owned by wsap_ide. */
 struct wsap_watcher;
+
+/* Private panel state owned by ui/panels.c. */
+struct wsap_panel_state;
 
 /* Central IDE state owned by one application window. */
 typedef struct wsap_ide {
@@ -463,6 +466,14 @@ typedef struct wsap_ide {
     wsap_tab *fmt_save_tab;
     uint64_t fmt_save_doc_rev;
     uint64_t fmt_save_deadline_ms;
+    int64_t fmt_save_req_id;
+    uint64_t fmt_save_session_id;
+    bool fmt_save_from_save_all;
+    bool fmt_save_notify_user;
+    bool save_all_active;
+    wsap_tab *save_as_target;
+    bool save_as_target_lost;
+    bool save_as_from_save_all;
     uint64_t autosave_last_ms;
     bool diag_refresh_paused;
     bool dap_hover_pending;
@@ -532,6 +543,7 @@ typedef struct wsap_ide {
     char last_status_msg[256];
     char last_task_cmd[512];
     bool lsp_args_focused;
+    char lsp_args_query[256];
     size_t skill_dummy;
     /* Last automatic LSP hover request metadata (compared by pointer identity only). */
     const wsap_editor_view *hover_req_ev;
@@ -567,6 +579,9 @@ typedef struct wsap_ide {
     int sash_drag_start_pos;
     int sash_drag_start_size;
     struct wsap_dnd *dnd;
+    struct wsap_panel_state *panel_state;
+    struct wsap_modal_extra *modal_state;
+    char vsix_status[384];
     wui_tk_vec2i last_os_drag_pos;
     bool has_os_drag_pos;
     size_t tab_ctx_pane_idx;
@@ -576,11 +591,14 @@ typedef struct wsap_ide {
     wui_tk_widget *dock_bottom_body;
     wui_tk_label *title_label;
     bool title_compact;
+    wui_tk_widget *menu_strip;
+    wui_tk_widget *menu_toggle;
+    wui_tk_widget *window_controls;
+    wui_tk_button *maximize_btn;
+    wui_tk_widget *title_sidebar_btn;
     wui_tk_widget *title_term_btn;
-    wui_tk_icon *title_term_icon;
     wui_tk_label *status_left;
     wui_tk_widget *status_term_btn;
-    wui_tk_icon *status_term_icon;
     wui_tk_widget *status_pos_btn;
     wui_tk_label *status_pos_lbl;
     wui_tk_widget *status_cursors_btn;
@@ -607,6 +625,9 @@ typedef struct wsap_ide {
     wui_tk_input *dock_commit_input;
     wui_tk_input *dock_watch_input;
 } wsap_ide;
+
+/* Destroys every child of parent without destroying parent. Accepts NULL. */
+void wsap_ui_clear_children(wui_tk_widget *parent);
 
 /* Lifecycle and layout management for wsap_ide. */
 bool wsap_ide_init(wsap_ide *ide, bool headless);
@@ -664,8 +685,23 @@ void wsap_ide_focus_dock_terminal_side(wsap_ide *ide, size_t index, uint8_t side
  * when already open on WSAP_BOTTOM_TERMINAL. No-op when ide is NULL. */
 void wsap_ide_toggle_bottom_terminal(wsap_ide *ide);
 wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind, const char *title, const char *path);
+/* Saves tab, formatting it first through an existing LSP client when
+ * format_first and format_on_save are enabled. Prompts for a path when the tab
+ * is untitled. Returns false when the tab is untitled or writing the file
+ * fails; returns true when the file was written or formatting was queued. */
 bool wsap_ide_save_tab(wsap_ide *ide, wsap_tab *tab, bool format_first);
+/* Saves every dirty editable tab, prompting for each untitled tab, formatting
+ * named tabs with an existing LSP client when format_on_save is enabled, and
+ * skipping clean tabs. Returns false when any save fails, an untitled prompt is
+ * waiting for confirmation, or the sequence was cancelled. */
 bool wsap_ide_save_all(wsap_ide *ide);
+/* Completes the pending Save As prompt for its captured target tab, or for the
+ * active tab when no target was captured. Returns false when the path is empty,
+ * the target is no longer open, or writing the file fails. */
+bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path);
+/* Cancels the pending Save As prompt target and stops any active Save All
+ * sequence without saving further tabs. */
+void wsap_ide_cancel_save_as(wsap_ide *ide);
 void wsap_ide_close_tab(wsap_ide *ide, wsap_pane *pane, size_t index, bool force);
 void wsap_ide_close_other_tabs(wsap_ide *ide, wsap_pane *pane);
 void wsap_ide_close_side_tabs(wsap_ide *ide, wsap_pane *pane, bool right_side);
@@ -716,6 +752,11 @@ void wsap_ide_run_buffer_search(wsap_ide *ide, const char *query, bool jump_next
 /* Spawns or fetches the LSP client matching the active editor's language. */
 void wsap_ide_ensure_lsp_for_active(wsap_ide *ide);
 
+/* Stops the active pooled language server slot and starts a fresh server for
+ * the active editor when LSP is enabled and a server is installed. Does nothing
+ * when ide is NULL. */
+void wsap_ide_restart_lsp(wsap_ide *ide);
+
 /* Selects the Python virtualenv override (NULL or empty for auto-detect),
  * persists it in settings.json, and restarts Python LSP servers if active. */
 void wsap_ide_set_python_venv(wsap_ide *ide, const char *venv_path);
@@ -727,7 +768,7 @@ const char *wsap_ide_active_python_venv(const wsap_ide *ide);
  * persists it in settings.json, and refreshes open tabs and panels. */
 void wsap_ide_set_icon_pack(wsap_ide *ide, const char *theme_json_path);
 
-/* Starts an async install of an icon pack from Open VSX/VS Code, GitHub, URL,
+/* Starts an async install of an icon pack from Open VSX, GitHub, URL,
  * or local path/archive. Results are applied automatically on poll. */
 void wsap_ide_install_icon_pack(wsap_ide *ide, const char *spec);
 
@@ -738,8 +779,11 @@ void wsap_ide_close_folder(wsap_ide *ide, size_t root_index);
 void wsap_ide_close_all_folders(wsap_ide *ide);
 void wsap_ide_request_open_dialog(wsap_ide *ide, bool folder);
 void wsap_ide_update_title(wsap_ide *ide);
-/* Hides redundant titlebar crumb text when narrow so every menu button fits. */
-void wsap_ide_sync_title_compact(wsap_ide *ide);
+/* Builds the title bar in ui_root before the body is appended. */
+void wsap_ide_build_titlebar(wsap_ide *ide);
+/* Applies the negotiated YASL window state before layout. Pass the logical
+ * window width and whether the compositor supports transparent corners. */
+void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transparent);
 
 /* Returns the static tab title for panel_id, or "Panel" for unrecognized IDs. */
 const char *wsap_dock_panel_title(wsap_dock_panel_id panel_id);

@@ -15,14 +15,7 @@
 
 #include "editor/file.h"
 #include "editor/journal.h"
-
-static void write_file(const char *path, const char *bytes, size_t length)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    assert(fd >= 0);
-    assert(write(fd, bytes, length) == (ssize_t)length);
-    assert(close(fd) == 0);
-}
+#include "../test_support.h"
 
 static void expect_text(const struct editor_recovery *recovery, const char *expected)
 {
@@ -35,7 +28,7 @@ static void expect_text(const struct editor_recovery *recovery, const char *expe
 static void test_untitled(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/untitled.journal", directory);
+    test_path_join(path, sizeof(path), directory, "untitled.journal");
     struct editor_session session = { .base_hash = editor_file_hash("", 0) };
     struct editor_journal *journal = editor_journal_create(path, &session);
     assert(journal);
@@ -61,9 +54,9 @@ static void test_base_file(const char *directory)
 {
     char file[PATH_MAX];
     char journal_path[PATH_MAX];
-    snprintf(file, sizeof(file), "%s/base.txt", directory);
-    snprintf(journal_path, sizeof(journal_path), "%s/base.journal", directory);
-    write_file(file, "one\ntwo\n", 8);
+    test_path_join(file, sizeof(file), directory, "base.txt");
+    test_path_join(journal_path, sizeof(journal_path), directory, "base.journal");
+    test_write_file(file, "one\ntwo\n", 8);
 
     struct editor_session session = { .path = file };
     assert(editor_file_state_get(file, &session.base));
@@ -90,9 +83,9 @@ static void test_crash_replay(const char *directory)
 {
     char file[PATH_MAX];
     char journal_path[PATH_MAX];
-    snprintf(file, sizeof(file), "%s/crash.txt", directory);
-    snprintf(journal_path, sizeof(journal_path), "%s/crash.journal", directory);
-    write_file(file, "base\n", 5);
+    test_path_join(file, sizeof(file), directory, "crash.txt");
+    test_path_join(journal_path, sizeof(journal_path), directory, "crash.journal");
+    test_write_file(file, "base\n", 5);
 
     struct editor_session session = { .path = file };
     assert(editor_file_state_get(file, &session.base));
@@ -129,9 +122,9 @@ static void test_base_changed(const char *directory)
 {
     char file[PATH_MAX];
     char journal_path[PATH_MAX];
-    snprintf(file, sizeof(file), "%s/changed.txt", directory);
-    snprintf(journal_path, sizeof(journal_path), "%s/changed.journal", directory);
-    write_file(file, "one", 3);
+    test_path_join(file, sizeof(file), directory, "changed.txt");
+    test_path_join(journal_path, sizeof(journal_path), directory, "changed.journal");
+    test_write_file(file, "one", 3);
 
     struct editor_session session = { .path = file };
     assert(editor_file_state_get(file, &session.base));
@@ -142,7 +135,7 @@ static void test_base_changed(const char *directory)
     assert(editor_journal_cursor(journal, 4, 4));
     editor_journal_destroy(journal, false);
 
-    write_file(file, "two", 3);
+    test_write_file(file, "two", 3);
     struct editor_recovery recovery = {0};
     assert(editor_journal_replay(journal_path, &recovery) == EDITOR_JOURNAL_BASE_CHANGED);
     assert(recovery.path && strcmp(recovery.path, file) == 0);
@@ -161,14 +154,14 @@ static void test_base_changed(const char *directory)
 static void test_none(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/absent.journal", directory);
+    test_path_join(path, sizeof(path), directory, "absent.journal");
     struct editor_recovery recovery = {0};
     assert(editor_journal_replay(path, &recovery) == EDITOR_JOURNAL_NONE);
     assert(recovery.text == NULL);
 
-    write_file(path, "", 0);
+    test_write_file(path, "", 0);
     assert(editor_journal_replay(path, &recovery) == EDITOR_JOURNAL_NONE);
-    write_file(path, "not a journal", 13);
+    test_write_file(path, "not a journal", 13);
     assert(editor_journal_replay(path, &recovery) == EDITOR_JOURNAL_NONE);
     editor_recovery_destroy(&recovery);
     unlink(path);
@@ -177,7 +170,7 @@ static void test_none(const char *directory)
 static void test_commit(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/commit.journal", directory);
+    test_path_join(path, sizeof(path), directory, "commit.journal");
     struct editor_session session = { .base_hash = editor_file_hash("", 0) };
     struct editor_journal *journal = editor_journal_create(path, &session);
     assert(journal);
@@ -191,15 +184,15 @@ static void test_commit(const char *directory)
 
 int main(void)
 {
-    char directory[] = "/tmp/editor-journal-XXXXXX";
-    assert(mkdtemp(directory));
+    char directory[PATH_MAX];
+    test_temp_dir_create(directory, sizeof(directory), "editor-journal");
     test_untitled(directory);
     test_base_file(directory);
     test_crash_replay(directory);
     test_base_changed(directory);
     test_none(directory);
     test_commit(directory);
-    assert(rmdir(directory) == 0);
+    test_temp_dir_remove(directory);
     printf("PASS: editor journal tests\n");
     return 0;
 }

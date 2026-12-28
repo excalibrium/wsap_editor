@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/wenekar/wsap_term.git
+revision = 0f16199d1dd761f3134cd18ee83d1d06d09edf79
+depth = 1
+patch_directory = wsap_vtcore
+
+[provide]
+dependency_names = wsap_vtcore

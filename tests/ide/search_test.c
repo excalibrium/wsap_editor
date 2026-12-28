@@ -5,44 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "ide/search.h"
-
-#define SCRATCH_ROOT "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests/search"
-
-static void mkdir_p(const char *path)
-{
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            (void)mkdir(buf, 0755);
-            *p = '/';
-        }
-    }
-    (void)mkdir(buf, 0755);
-}
-
-static void write_file(const char *path, const char *data, size_t len)
-{
-    FILE *fp = fopen(path, "wb");
-    assert(fp != NULL);
-    assert(fwrite(data, 1u, len, fp) == len);
-    assert(fclose(fp) == 0);
-}
-
-static void isolate_env(void)
-{
-    mkdir_p(SCRATCH_ROOT "/config");
-    mkdir_p(SCRATCH_ROOT "/data");
-    mkdir_p(SCRATCH_ROOT "/cache");
-    mkdir_p(SCRATCH_ROOT "/home");
-    assert(setenv("XDG_CONFIG_HOME", SCRATCH_ROOT "/config", 1) == 0);
-    assert(setenv("XDG_DATA_HOME", SCRATCH_ROOT "/data", 1) == 0);
-    assert(setenv("XDG_CACHE_HOME", SCRATCH_ROOT "/cache", 1) == 0);
-    assert(setenv("HOME", SCRATCH_ROOT "/home", 1) == 0);
-}
+#include "../test_support.h"
 
 static void test_buffer_search_and_replace(void)
 {
@@ -130,22 +96,27 @@ static void test_history_ring(void)
     wsap_search_history_clear(&h);
 }
 
-static void test_project_search(void)
+static void test_project_search(const char *root_base)
 {
-    const char *root = SCRATCH_ROOT "/repo";
-    mkdir_p(SCRATCH_ROOT "/repo/.git");
-    mkdir_p(SCRATCH_ROOT "/repo/src");
+    char root[PATH_MAX];
+    char path[PATH_MAX];
+    test_path_join(root, sizeof(root), root_base, "repo");
+    test_path_join(path, sizeof(path), root, ".git");
+    test_mkdir_p(path);
+    test_path_join(path, sizeof(path), root, "src");
+    test_mkdir_p(path);
 
-    const char *gi = "*.log\nbuild/\n";
-    write_file(SCRATCH_ROOT "/repo/.gitignore", gi, strlen(gi));
-    const char *a = "hello needle world\nsecond line\n";
-    write_file(SCRATCH_ROOT "/repo/src/a.c", a, strlen(a));
-    const char *ignored = "needle in log\n";
-    write_file(SCRATCH_ROOT "/repo/debug.log", ignored, strlen(ignored));
-    const char *gitf = "needle in git\n";
-    write_file(SCRATCH_ROOT "/repo/.git/config", gitf, strlen(gitf));
+    test_path_join(path, sizeof(path), root, ".gitignore");
+    test_write_string(path, "*.log\nbuild/\n");
+    test_path_join(path, sizeof(path), root, "src/a.c");
+    test_write_string(path, "hello needle world\nsecond line\n");
+    test_path_join(path, sizeof(path), root, "debug.log");
+    test_write_string(path, "needle in log\n");
+    test_path_join(path, sizeof(path), root, ".git/config");
+    test_write_string(path, "needle in git\n");
     const char bin[] = { 'a', 'b', '\0', 'n', 'e', 'e', 'd', 'l', 'e' };
-    write_file(SCRATCH_ROOT "/repo/src/blob.bin", bin, sizeof(bin));
+    test_path_join(path, sizeof(path), root, "src/blob.bin");
+    test_write_file(path, bin, sizeof(bin));
 
     wsap_search_options opts = { .case_sensitive = true };
     wsap_project_search_hit *hits = NULL;
@@ -168,6 +139,52 @@ static void test_project_search(void)
     wsap_search_project_hits_free(hits, count);
 }
 
+static void wait_search_job_done(const wsap_search_job *job)
+{
+    const struct timespec nap = { 0, 2 * 1000 * 1000 };
+    for (int i = 0; i < 5000; i++) {
+        if (wsap_search_job_is_done(job)) {
+            return;
+        }
+        (void)nanosleep(&nap, NULL);
+    }
+    fprintf(stderr, "search_test: timed out waiting for search worker\n");
+    abort();
+}
+
+static void test_async_search_job(const char *root_base)
+{
+    char root[PATH_MAX];
+    test_path_join(root, sizeof(root), root_base, "repo");
+    const char *roots[1] = { root };
+    wsap_search_options opts = { .case_sensitive = true };
+
+    wsap_search_job *job = wsap_search_job_start(roots, 1u, "needle", &opts, 0u, 7u);
+    assert(job != NULL);
+    assert(wsap_search_job_generation(job) == 7u);
+    wait_search_job_done(job);
+    wsap_search_job_result res = { 0 };
+    assert(wsap_search_job_finish(job, &res));
+    assert(!res.cancelled && res.ok && res.generation == 7u && res.count == 1u);
+    wsap_search_project_hits_free(res.hits, res.count);
+
+    job = wsap_search_job_start(roots, 1u, "needle", &opts, 0u, 8u);
+    assert(job != NULL);
+    wsap_search_job_cancel(job);
+    assert(!wsap_search_job_is_done(NULL));
+    memset(&res, 0, sizeof(res));
+    assert(wsap_search_job_finish(job, &res));
+    assert(res.cancelled && res.generation == 8u);
+    wsap_search_project_hits_free(res.hits, res.count);
+
+    job = wsap_search_job_start(roots, 1u, "needle", &opts, 0u, 9u);
+    assert(job != NULL);
+    wsap_search_job_destroy(job);
+    wsap_search_job_cancel(NULL);
+    wsap_search_job_destroy(NULL);
+    assert(wsap_search_job_generation(NULL) == 0u);
+}
+
 static void test_fuzzy_score(void)
 {
     uint32_t pos[16];
@@ -187,11 +204,15 @@ static void test_fuzzy_score(void)
 
 int main(void)
 {
-    isolate_env();
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "search");
+    test_env_isolate(root);
     test_buffer_search_and_replace();
     test_history_ring();
-    test_project_search();
+    test_project_search(root);
+    test_async_search_job(root);
     test_fuzzy_score();
+    test_temp_dir_remove(root);
     printf("search_test: PASS\n");
     return 0;
 }

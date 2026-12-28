@@ -1,82 +1,95 @@
 # wsap_editor
 
-Local code editor built on `wui_tk`, `yasl`, and `wsap_vtcore`.
+`wsap_editor` is a local code editor with project search, Git, terminals, language servers, debugging, tasks, and Vim bindings. It uses `wui_tk` for the interface and rendering, YASL for desktop windows, and `wsap_vtcore` for terminal emulation. Editing does not require an account or a cloud service.
 
-The editor keeps the core document model under `src/editor/` and implements Zed-style editing, navigation, project search, Git, integrated terminal, LSP, DAP, tasks, viewers, settings, and keymap workflows with local engines only. Cloud and proprietary Zed services (agent, collaboration, edit predictions, onboarding, skill creator, remote projects, and AI commit generation) are excluded.
+## Build from the workspace
 
-## Action parity
-
-`tools/gen_actions.py` generates `src/ide/actions.h`, `src/ide/actions_table.inc`, and `assets/keymaps/ide_manifest.json` from the verbatim Zed keymaps in `assets/keymaps/default-{linux,macos,windows}.json`.
-
-| Set | Count | Notes |
-|---|---|---|
-| Union of upstream Zed keymap actions | 602 | Combined across Linux, macOS, and Windows keymaps |
-| Implemented local IDE actions | 509 | Exhaustively handled in `wsap_dispatch_action()` with `-Wswitch-enum -Wshadow -Werror` |
-| Excluded cloud or proprietary actions | 93 | Retained in the excluded table so upstream keymaps parse with zero unknown actions |
-
-Default bindings select `default-linux.json` on Linux (827 bindings, 148 skipped), `default-macos.json` on macOS (818 bindings, 153 skipped), and `default-windows.json` on Windows (770 bindings, 146 skipped). User overrides are read from the XDG configuration directory.
-
-## Dependencies
-
-| Dependency | Role | Status in build |
-|---|---|---|
-| `wui_tk` | Retained widget toolkit, CSS theming, font metrics, and CPU scene renderer | Subproject (`subprojects/wui_tk.wrap`, pinned to `11ca88c9caee8ef566b28ea7d8d5d88b768028b4`) |
-| `yasl` | Event loop and Wayland/desktop window host | Subproject via `wui_tk` |
-| `wsap_vtcore` | Terminal emulation engine for integrated terminal tabs and dock | Subproject (`subprojects/wsap_vtcore`) |
-| `yyjson` | JSON parsing for settings, keymaps, tasks, DAP, LSP, and notebooks | Optional |
-| `libpcre2-8` | Regex buffer and project search | Optional |
-| `libgit2` | Status, diffs, staging, commits, branches, stashes, worktrees, and commit graph | Optional |
-| `tree-sitter` | Syntax parsing for C, Lua, Markdown, Query, and Vimdoc (plus built-in lexer fallback for 22 languages) | Optional |
-| `libpng`, `libjpeg`, `libwebp`, `librsvg-2.0`, `cairo` | Raster and SVG image viewer decoding | Optional |
-
-## Build and test
+For a fresh checkout, run the following commands from `wsap_editor`. Meson fetches [the toolkit](subprojects/wui_tk.wrap) and [the terminal sources](subprojects/wsap_vtcore.wrap) at pinned revisions. The build uses the toolkit's vendored YASL and only the standalone core from `wsap_term`.
 
 ```sh
-meson setup build -Dwui_tk:accessibility=disabled
-ninja -C build
+meson setup build -Dbuildtype=debugoptimized
+meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
-The binary is `build/src/app/wsap_editor`. All 21 tests cover the editor model, multi-cursor engine, syntax engine, keymap parsing and action coverage, search, project tree, Git, tasks, viewers, PTY/vtcore terminal integration, and exhaustive UI action dispatch.
+### Local dependencies without downloads
 
-To run the test suite with AddressSanitizer and UndefinedBehaviorSanitizer in an isolated scratch directory:
+To use sibling `wui_tk` and `wsap_term` directories instead, set up these links before the first Meson configuration. The commands do not replace downloaded subprojects. Check existing directories or links before configuring Meson. Do not run `meson subprojects update` through a link to a working tree: it can change the linked repository.
 
 ```sh
-meson setup .scratch/wsap-editor-asan . -Db_sanitize=address,undefined -Dbuildtype=debug -Dwui_tk:accessibility=disabled
-ninja -C .scratch/wsap-editor-asan
-UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 meson test -C .scratch/wsap-editor-asan --print-errorlogs
+mkdir -p subprojects
+test -e subprojects/wui_tk || ln -s ../../wui_tk subprojects/wui_tk
+test -e subprojects/yasl || ln -s wui_tk/subprojects/yasl subprojects/yasl
+test -e subprojects/wsap_vtcore || ln -s ../../wsap_term/subprojects/term subprojects/wsap_vtcore
+meson setup build --wrap-mode=nodownload -Dbuildtype=debugoptimized
+meson compile -C build
+meson test -C build --print-errorlogs
 ```
+
+| Dependency | Use |
+|---|---|
+| Meson 1.6 or newer, Ninja, a C23 compiler, Python 3.10 or newer, `yyjson` | Build tools, embedded assets, and JSON parsing |
+| `wui_tk`, its vendored YASL, and `wsap_vtcore` | Required subprojects. Install Git for wrap downloads and the toolkit's font and desktop backend dependencies. |
+| Vulkan | Optional GPU rendering. Set `-Dvulkan_render=disabled` for a CPU-only build. |
+| `libarchive` | Optional local VSIX snippet import |
+| `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
+| Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
+| `libpng`, `libjpeg`, `libwebp`, `librsvg-2.0`, Cairo | Optional image previews |
+
+Meson prints detected features during setup. Tests and source-tree asset paths default to enabled. Keep `dev_paths` enabled when running the keymap tests. Archive tests use the `zip`, `unzip`, and `tar` commands.
 
 ## Run
 
 ```sh
 build/src/app/wsap_editor [OPTIONS] [FILE[:LINE[:COL]]...]
+build/src/app/wsap_editor --dir . src/ui/chrome.c:24
 ```
 
-| Option | Default | Behavior |
-|---|---|---|
-| `--width N` | `1280` | Sets initial window width in pixels (minimum `320`) |
-| `--height N` | `800` | Sets initial window height in pixels (minimum `240`) |
-| `--dir PATH` | none | Opens `PATH` as the workspace folder, Git repo, task root, and DAP config root |
-| `--debug-socket PATH` | none | Starts the `wui_tk` UI inspector Unix socket at `PATH` |
-| `FILE[:LINE[:COL]]` | Welcome tab | Opens each file and jumps to the 1-based line and column when supplied |
+| Option | Behavior |
+|---|---|
+| `--dir PATH` | Opens a workspace folder for project search, Git, tasks, and debugger configuration |
+| `FILE[:LINE[:COL]]` | Opens a file at an optional 1-based line and column |
+| `--width N`, `--height N` | Sets the initial size. Values below 320 or 240 revert to the corresponding default of 1280 or 800. |
+| `--csd`, `--ssd` | Requests client-side or system decorations for this launch. The last flag takes precedence over the saved preference. |
+| `--debug-socket PATH` | Starts the toolkit inspector on a local Unix socket. Use a private directory. |
+| `WSAP_EDITOR_CPU=1` | Forces CPU rendering without rebuilding |
+| `WSAP_DEBUG_GPU=1` | Prints the selected renderer on startup |
+| `WSAP_NO_SESSION=1` | Disables workspace session restoration and saving |
 
-## Layout
+The editor requests client-side decorations by default. To change the next launch, open **Settings → Appearance → Server-side decorations** and save the settings. The compositor decides which decoration mode applies. On Wayland, floating client-decorated windows use rounded corners. Maximized, tiled, and fullscreen windows have square corners. The title bar switches to a compact menu when space is limited.
+
+## Local workflows
+
+| Task | Behavior |
+|---|---|
+| Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
+| Find symbols and references | Searches the local project symbol index. See [Find All References](docs/find-references-behavior.md) for result navigation. |
+| Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
+| Change keyboard shortcuts | Edit the user keymap in `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the keymap editor. Settings use `settings.json` in the same directory. The default configuration root is `~/.config`. |
+
+The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
+
+## Development
 
 | Path | Responsibility |
 |---|---|
-| `assets/keymaps/` | Verbatim Zed keymaps and generated IDE action manifest |
-| `tools/gen_actions.py` | Action enum, table, and manifest generator |
-| `src/editor/` | Document model, pieces, undo, encoding, journal, largefile, multi-cursor, and syntax engines |
-| `src/ide/` | Action registry, keymap engine, settings, PCRE2 search, project tree, Git, LSP, DAP, tasks, and viewer parsers |
-| `src/terminal/` | POSIX PTY manager and `wsap_vtcore` session wrapper |
-| `src/ui/` | Themes, editor view, terminal view, viewer widgets, panels, modals, workspace, dispatch, and app host |
-| `src/app/` | `main()` entry point |
-| `tests/` | Unit, integration, action coverage, and dispatch test suites |
+| `assets/keymaps/`, `tools/gen_actions.py` | Source keymaps and generated action registry |
+| `assets/ui/editor.css`, `src/ui/theme.c` | Embedded screen styles and runtime theme colors |
+| `src/editor/` | Documents, undo, encoding, journals, multiple cursors, and syntax |
+| `src/ide/` | Project services, search, Git, LSP, DAP, tasks, settings, and snippet import |
+| `src/terminal/` | PTY and terminal core integration |
+| `src/ui/` | Window chrome, editor and terminal views, panels, modals, workspace, and action dispatch |
+| `tests/` | Model, service, terminal, and UI tests |
 
-## Headless Sway verification
+For a sanitizer build, run these commands from the editor directory. The test fixtures use `TMPDIR` or the build working directory. If your shell preloads another library, unset `LD_PRELOAD` before launching AddressSanitizer.
 
-Run GUI checks inside an isolated headless Sway session (`WLR_BACKENDS=headless`, `WLR_LIBINPUT_NO_DEVICES=1`, `WLR_RENDERER=pixman`) with `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `HOME` pointed at a per-task scratch directory and with `DISPLAY`, `WAYLAND_DISPLAY`, `SWAYSOCK`, `DBUS_SESSION_BUS_ADDRESS`, `PIPEWIRE_*`, and `PULSE_*` unset so the user's desktop, XDG directories, and PipeWire session remain untouched.
+```sh
+meson setup build-asan --wrap-mode=nodownload -Dbuildtype=debug -Db_sanitize=address,undefined
+meson compile -C build-asan
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 meson test -C build-asan --print-errorlogs
+```
+
+For GUI checks, use a separate headless Wayland session with a private home, runtime directory, and XDG configuration, cache, and data directories. Clear inherited display and session variables before starting the compositor. Use Sway with the headless backend and Pixman for CPU checks, or Weston with the GL renderer for Vulkan. Check the selected renderer rather than assuming that a GPU build used Vulkan.
 
 ## License
 

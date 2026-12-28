@@ -14,42 +14,27 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static void ensure_dir(const char *path)
-{
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-        perror("mkdir");
-        abort();
-    }
-}
-
-static void write_file(const char *path, const char *content)
-{
-    FILE *fp = fopen(path, "wb");
-    assert(fp != NULL);
-    size_t len = strlen(content);
-    assert(fwrite(content, 1, len, fp) == len);
-    assert(fclose(fp) == 0);
-}
+#include "../test_support.h"
 
 static void test_tasks(const char *dir)
 {
-    char zed_dir[PATH_MAX + 32];
-    snprintf(zed_dir, sizeof(zed_dir), "%s/.zed", dir);
-    ensure_dir(zed_dir);
+    char zed_dir[PATH_MAX];
+    char tasks_path[PATH_MAX];
+    test_path_join(zed_dir, sizeof(zed_dir), dir, ".zed");
+    test_mkdir_p(zed_dir);
 
-    char tasks_path[PATH_MAX + 64];
-    snprintf(tasks_path, sizeof(tasks_path), "%s/tasks.json", zed_dir);
-    write_file(tasks_path,
-               "[\n"
-               "  // Build task with trailing comma\n"
-               "  {\n"
-               "    \"label\": \"Greet\",\n"
-               "    \"command\": \"echo\",\n"
-               "    \"args\": [\"hello world\", \"it's ok\",], \n"
-               "    \"cwd\": \"/tmp\",\n"
-               "    \"env\": { \"FOO\": \"BAR\" },\n"
-               "  },\n"
-               "]\n");
+    test_path_join(tasks_path, sizeof(tasks_path), zed_dir, "tasks.json");
+    test_write_string(tasks_path,
+                      "[\n"
+                      "  // Build task with trailing comma\n"
+                      "  {\n"
+                      "    \"label\": \"Greet\",\n"
+                      "    \"command\": \"echo\",\n"
+                      "    \"args\": [\"hello world\", \"it's ok\",], \n"
+                      "    \"cwd\": \"/work\",\n"
+                      "    \"env\": { \"FOO\": \"BAR\" },\n"
+                      "  },\n"
+                      "]\n");
 
     wsap_task_list list;
     wsap_tasks_init(&list);
@@ -69,9 +54,6 @@ static void test_tasks(const char *dir)
     assert(wsap_tasks_build_cmdline(&list.items[0], cmd, sizeof(cmd)));
     assert(strcmp(cmd, "echo 'hello world' 'it'\\''s ok'") == 0);
     wsap_tasks_free(&list);
-
-    unlink(tasks_path);
-    rmdir(zed_dir);
 }
 
 static void test_toolchains(void)
@@ -115,8 +97,8 @@ static void test_notebook(const char *dir)
     assert(nb.cells[1].execution_count == 1);
     assert(strcmp(nb.cells[1].outputs_text, "42\n") == 0);
 
-    char ipynb[PATH_MAX + 32];
-    snprintf(ipynb, sizeof(ipynb), "%s/sample.ipynb", dir);
+    char ipynb[PATH_MAX];
+    test_path_join(ipynb, sizeof(ipynb), dir, "sample.ipynb");
     assert(wsap_notebook_save(&nb, ipynb));
     wsap_notebook_free(&nb);
 
@@ -134,25 +116,17 @@ static void test_notebook(const char *dir)
     assert(loaded.cells[1].execution_count == -1);
     assert(strcmp(loaded.cells[1].outputs_text, "") == 0);
     wsap_notebook_free(&loaded);
-    unlink(ipynb);
 }
 
 int main(void)
 {
-    const char *base_root = "/mnt/HDD/GitHub/guistuff/.scratch";
-    const char *scratch = "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests";
-    ensure_dir(base_root);
-    ensure_dir(scratch);
-
-    char dir[PATH_MAX];
-    snprintf(dir, sizeof(dir), "%s/tasks-XXXXXX", scratch);
-    assert(mkdtemp(dir) != NULL);
-
-    test_tasks(dir);
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "tasks");
+    test_env_isolate(root);
+    test_tasks(root);
     test_toolchains();
-    test_notebook(dir);
-
-    rmdir(dir);
+    test_notebook(root);
+    test_temp_dir_remove(root);
     printf("PASS: tasks tests\n");
     return 0;
 }

@@ -11,6 +11,7 @@
 #include "editor/undo.h"
 
 struct editor_document;
+struct wsap_snippets;
 
 struct editor_document *editor_document_create(void);
 void editor_document_destroy(struct editor_document *document);
@@ -27,6 +28,13 @@ const char *editor_document_path(const struct editor_document *document);
  * change. */
 uint64_t editor_document_revision(const struct editor_document *document);
 const struct editor_text *editor_document_text(const struct editor_document *document);
+
+/* Binds `snippets` as the active snippet state of the document. Passing NULL
+ * unbinds it. Each text edit shifts the tabstop ranges, and an undo, a redo,
+ * a load, and a restore clear the state. The caller must unbind `snippets`
+ * before it frees the state. */
+void editor_document_set_snippets(struct editor_document *document,
+                                  struct wsap_snippets *snippets);
 
 /* How the file holds the text. The document text stays UTF-8, and a save
  * converts it back. A load sets it from the byte order mark or the bytes. */

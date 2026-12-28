@@ -13,21 +13,12 @@
 #include <unistd.h>
 
 #include "editor/largefile.h"
+#include "../test_support.h"
 
 static char *make_directory(void)
 {
-    static char path[] = "/tmp/editor-largefile-XXXXXX";
-    char *directory = mkdtemp(path);
-    assert(directory);
-    return directory;
-}
-
-static void write_file(const char *path, const char *bytes, size_t length)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    assert(fd >= 0);
-    assert(write(fd, bytes, length) == (ssize_t)length);
-    assert(close(fd) == 0);
+    static char path[PATH_MAX];
+    return test_temp_dir_create(path, sizeof(path), "editor-largefile");
 }
 
 /* A small file must not select large-file mode. The threshold is the contract,
@@ -35,8 +26,8 @@ static void write_file(const char *path, const char *bytes, size_t length)
 static void test_threshold(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/small.txt", directory);
-    write_file(path, "one\ntwo\n", 8);
+    test_path_join(path, sizeof(path), directory, "small.txt");
+    test_write_file(path, "one\ntwo\n", 8);
     struct editor_largefile *file = editor_largefile_open(path);
     assert(file);
     assert(editor_largefile_size(file) == 8);
@@ -53,7 +44,7 @@ static void test_threshold(const char *directory)
 static void test_large_file_mode(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/large.txt", directory);
+    test_path_join(path, sizeof(path), directory, "large.txt");
     uint64_t size = EDITOR_LARGEFILE_THRESHOLD + 1;
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     assert(fd >= 0);
@@ -90,9 +81,9 @@ static void test_large_file_mode(const char *directory)
 static void test_binary_nul(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/nul.bin", directory);
+    test_path_join(path, sizeof(path), directory, "nul.bin");
     const char bytes[] = "ELF\0\1\2";
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_write_file(path, bytes, sizeof(bytes) - 1);
     struct editor_largefile *file = editor_largefile_open(path);
     assert(file);
     assert(editor_largefile_binary(file, 0));
@@ -103,9 +94,9 @@ static void test_binary_nul(const char *directory)
 static void test_binary_invalid_utf8(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/broken.bin", directory);
+    test_path_join(path, sizeof(path), directory, "broken.bin");
     const char bytes[] = "text\xFFmore";
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_write_file(path, bytes, sizeof(bytes) - 1);
     struct editor_largefile *file = editor_largefile_open(path);
     assert(file);
     assert(editor_largefile_binary(file, 0));
@@ -115,9 +106,9 @@ static void test_binary_invalid_utf8(const char *directory)
 static void test_text_is_not_binary(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/text.txt", directory);
+    test_path_join(path, sizeof(path), directory, "text.txt");
     const char bytes[] = "caf\xC3\xA9\n";
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_write_file(path, bytes, sizeof(bytes) - 1);
     struct editor_largefile *file = editor_largefile_open(path);
     assert(file);
     assert(!editor_largefile_binary(file, 0));
@@ -128,12 +119,12 @@ static void test_text_is_not_binary(const char *directory)
 static void test_slice_long_line(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/longline.txt", directory);
+    test_path_join(path, sizeof(path), directory, "longline.txt");
     char *bytes = malloc(1001);
     assert(bytes);
     memset(bytes, 'x', 1000);
     bytes[1000] = '\n';
-    write_file(path, bytes, 1001);
+    test_write_file(path, bytes, 1001);
     free(bytes);
 
     struct editor_largefile *file = editor_largefile_open(path);
@@ -170,9 +161,9 @@ static void test_slice_long_line(const char *directory)
 static void test_crlf_lines(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/crlf.txt", directory);
+    test_path_join(path, sizeof(path), directory, "crlf.txt");
     const char bytes[] = "a\r\nb\r\nc";
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_write_file(path, bytes, sizeof(bytes) - 1);
     struct editor_largefile *file = editor_largefile_open(path);
     assert(file);
     assert(editor_largefile_count_lines(file, 0, sizeof(bytes) - 1) == 3);
@@ -188,8 +179,8 @@ static void test_crlf_lines(const char *directory)
 static void test_empty_file(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/empty.txt", directory);
-    write_file(path, "", 0);
+    test_path_join(path, sizeof(path), directory, "empty.txt");
+    test_write_file(path, "", 0);
     struct editor_largefile *file = editor_largefile_open(path);
     assert(file);
     assert(editor_largefile_size(file) == 0);
@@ -209,6 +200,7 @@ int main(void)
     test_slice_long_line(directory);
     test_crlf_lines(directory);
     test_empty_file(directory);
+    test_temp_dir_remove(directory);
     printf("editor largefile tests passed\n");
     return 0;
 }

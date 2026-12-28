@@ -18,14 +18,7 @@
 #include <unistd.h>
 
 #include "editor/file.h"
-
-static void write_file(const char *path, const char *bytes, size_t length)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    assert(fd >= 0);
-    assert(write(fd, bytes, length) == (ssize_t)length);
-    assert(close(fd) == 0);
-}
+#include "../test_support.h"
 
 static mode_t file_mode(const char *path)
 {
@@ -58,7 +51,7 @@ static int directory_entries(const char *path)
 static void test_read_and_save(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/note.txt", directory);
+    test_path_join(path, sizeof(path), directory, "note.txt");
     const char bytes[] = "hello\0world";
     struct editor_file_state state;
     assert(editor_file_save(path, bytes, sizeof(bytes) - 1, &state));
@@ -79,8 +72,8 @@ static void test_read_and_save(const char *directory)
 static void test_mode_and_inode(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/mode.txt", directory);
-    write_file(path, "old", 3);
+    test_path_join(path, sizeof(path), directory, "mode.txt");
+    test_write_file(path, "old", 3);
     assert(chmod(path, 0640) == 0);
     struct stat before;
     assert(stat(path, &before) == 0);
@@ -111,9 +104,9 @@ static void test_symlink_save(const char *directory)
 {
     char target[PATH_MAX];
     char link[PATH_MAX];
-    snprintf(target, sizeof(target), "%s/target.txt", directory);
-    snprintf(link, sizeof(link), "%s/link.txt", directory);
-    write_file(target, "old", 3);
+    test_path_join(target, sizeof(target), directory, "target.txt");
+    test_path_join(link, sizeof(link), directory, "link.txt");
+    test_write_file(target, "old", 3);
     assert(symlink("target.txt", link) == 0);
 
     struct editor_file_state state;
@@ -141,9 +134,9 @@ static void test_hard_link_save(const char *directory)
 {
     char first[PATH_MAX];
     char second[PATH_MAX];
-    snprintf(first, sizeof(first), "%s/first.txt", directory);
-    snprintf(second, sizeof(second), "%s/second.txt", directory);
-    write_file(first, "old", 3);
+    test_path_join(first, sizeof(first), directory, "first.txt");
+    test_path_join(second, sizeof(second), directory, "second.txt");
+    test_write_file(first, "old", 3);
     assert(link(first, second) == 0);
     ino_t inode = file_inode(first);
 
@@ -166,8 +159,8 @@ static void test_xattr_save(const char *directory)
 {
 #ifdef __linux__
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/xattr.txt", directory);
-    write_file(path, "old", 3);
+    test_path_join(path, sizeof(path), directory, "xattr.txt");
+    test_write_file(path, "old", 3);
     assert(setxattr(path, "user.editor", "keep", 4, 0) == 0);
     struct editor_file_state state;
     assert(editor_file_save(path, "new", 3, &state));
@@ -184,7 +177,7 @@ static void test_xattr_save(const char *directory)
 static void test_new_file_mode(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/new.txt", directory);
+    test_path_join(path, sizeof(path), directory, "new.txt");
     mode_t mask = umask(0022);
     struct editor_file_state state;
     assert(editor_file_save(path, "x", 1, &state));
@@ -196,14 +189,14 @@ static void test_new_file_mode(const char *directory)
 static void test_missing_file(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/absent.txt", directory);
+    test_path_join(path, sizeof(path), directory, "absent.txt");
     errno = 0;
     assert(editor_file_read(path, NULL) == NULL);
     assert(errno == ENOENT);
 
     struct editor_file_state state = {0};
     assert(editor_file_check(&state, path) == EDITOR_FILE_UNCHANGED);
-    write_file(path, "x", 1);
+    test_write_file(path, "x", 1);
     assert(editor_file_check(&state, path) == EDITOR_FILE_CHANGED);
 
     struct editor_file_state present;
@@ -212,25 +205,25 @@ static void test_missing_file(const char *directory)
     assert(editor_file_check(&present, path) == EDITOR_FILE_MISSING);
 
     char missing[PATH_MAX];
-    snprintf(missing, sizeof(missing), "%s/no/such/dir/file", directory);
+    test_path_join(missing, sizeof(missing), directory, "no/such/dir/file");
     assert(!editor_file_save(missing, "x", 1, NULL));
 }
 
 static void test_external_change(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/external.txt", directory);
+    test_path_join(path, sizeof(path), directory, "external.txt");
     struct editor_file_state state;
     assert(editor_file_save(path, "first", 5, &state));
     assert(editor_file_check(&state, path) == EDITOR_FILE_UNCHANGED);
 
-    write_file(path, "second", 6);
+    test_write_file(path, "second", 6);
     assert(editor_file_check(&state, path) == EDITOR_FILE_CHANGED);
 
     assert(editor_file_save(path, "third", 5, &state));
     assert(editor_file_check(&state, path) == EDITOR_FILE_UNCHANGED);
     /* A same-size change with a later timestamp is a change too. */
-    write_file(path, "other", 5);
+    test_write_file(path, "other", 5);
     struct timespec times[2] = {
         { .tv_sec = state.mtime_ns / 1000000000 + 5, .tv_nsec = 0 },
         { .tv_sec = state.mtime_ns / 1000000000 + 5, .tv_nsec = 0 },
@@ -250,8 +243,8 @@ static void test_hash(void)
 
 int main(void)
 {
-    char directory[] = "/tmp/editor-file-XXXXXX";
-    assert(mkdtemp(directory));
+    char directory[PATH_MAX];
+    test_temp_dir_create(directory, sizeof(directory), "editor-file");
     test_read_and_save(directory);
     test_mode_and_inode(directory);
     test_symlink_save(directory);
@@ -261,7 +254,7 @@ int main(void)
     test_missing_file(directory);
     test_external_change(directory);
     test_hash();
-    assert(rmdir(directory) == 0);
+    test_temp_dir_remove(directory);
     printf("PASS: editor file tests\n");
     return 0;
 }

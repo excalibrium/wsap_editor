@@ -11,53 +11,23 @@
 #include "ide/actions.h"
 #include "ui/dispatch.h"
 #include "ui/workspace.h"
+#include "../test_support.h"
 
-#define SCRATCH_ROOT "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests/dispatch"
+static const char SAMPLE_SOURCE[] =
+    "int add(int a, int b) {\n"
+    "    int sum = a + b;\n"
+    "    return sum;\n"
+    "}\n"
+    "\n"
+    "int main(void) {\n"
+    "    return add(1, 2);\n"
+    "}\n";
 
-static void ensure_dir(const char *path)
+static void test_all_actions_exhaustive(const char *root)
 {
-    char buf[512];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            mkdir(buf, 0755);
-            *p = '/';
-        }
-    }
-    mkdir(buf, 0755);
-}
-
-static void write_sample_file(const char *path)
-{
-    FILE *f = fopen(path, "wb");
-    assert(f != NULL);
-    const char *sample =
-        "int add(int a, int b) {\n"
-        "    int sum = a + b;\n"
-        "    return sum;\n"
-        "}\n"
-        "\n"
-        "int main(void) {\n"
-        "    return add(1, 2);\n"
-        "}\n";
-    size_t n = fwrite(sample, 1u, strlen(sample), f);
-    assert(n == strlen(sample));
-    fclose(f);
-}
-
-static void test_all_actions_exhaustive(void)
-{
-    ensure_dir(SCRATCH_ROOT "/config");
-    ensure_dir(SCRATCH_ROOT "/data");
-    ensure_dir(SCRATCH_ROOT "/home");
-
-    assert(setenv("XDG_CONFIG_HOME", SCRATCH_ROOT "/config", 1) == 0);
-    assert(setenv("XDG_DATA_HOME", SCRATCH_ROOT "/data", 1) == 0);
-    assert(setenv("HOME", SCRATCH_ROOT "/home", 1) == 0);
-
-    const char *sample_path = SCRATCH_ROOT "/sample.c";
-    write_sample_file(sample_path);
+    char sample_path[PATH_MAX];
+    test_path_join(sample_path, sizeof(sample_path), root, "sample.c");
+    test_write_string(sample_path, SAMPLE_SOURCE);
 
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
@@ -91,10 +61,11 @@ static void test_all_actions_exhaustive(void)
     wsap_ide_destroy(&ide);
 }
 
-static void test_targeted_behavior(void)
+static void test_targeted_behavior(const char *root)
 {
-    const char *sample_path = SCRATCH_ROOT "/behavior.c";
-    write_sample_file(sample_path);
+    char sample_path[PATH_MAX];
+    test_path_join(sample_path, sizeof(sample_path), root, "behavior.c");
+    test_write_string(sample_path, SAMPLE_SOURCE);
 
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
@@ -185,8 +156,12 @@ static void test_targeted_behavior(void)
 
 int main(void)
 {
-    test_all_actions_exhaustive();
-    test_targeted_behavior();
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "dispatch");
+    test_env_isolate(root);
+    test_all_actions_exhaustive(root);
+    test_targeted_behavior(root);
+    test_temp_dir_remove(root);
     printf("dispatch_test: PASS (%zu actions verified)\n", wsap_action_count());
     return 0;
 }

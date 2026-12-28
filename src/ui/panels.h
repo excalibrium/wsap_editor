@@ -20,6 +20,34 @@ void wsap_panels_rebuild_all(wsap_ide *ide);
  * the dock hosting the Debug panel. */
 void wsap_panels_debug_collapse_selected(wsap_ide *ide);
 
+/* Allocates and attaches the private panel state for ide, including per-dock
+ * animation and scroll state. Returns true without changing existing state
+ * when ide->panel_state is non-NULL, and false when ide is NULL or allocation
+ * fails, leaving ide->panel_state NULL. Call after clearing the wsap_ide
+ * storage and before any other panel function. */
+bool wsap_panels_init(wsap_ide *ide);
+
+/* Releases panel-owned async jobs, overlay tickers, and the private panel state
+ * attached to ide, and clears ide->panel_state. Does nothing when ide or its
+ * panel state is NULL. Call from wsap_ide_destroy() before the wsap_ide storage
+ * is freed or reused. */
+void wsap_panels_cleanup(wsap_ide *ide);
+
+/* Expands or collapses the selected Git status entry's inline hunks and
+ * rebuilds the dock hosting the Git panel. Does nothing when the Changes tab
+ * is inactive or the selected index does not name a status entry. */
+void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded);
+
+/* Collapses or expands the selected outline symbol when it has visible child
+ * symbols and rebuilds the dock hosting the Outline panel. Does nothing when
+ * no outline symbol is selected or the selected symbol has no children. */
+void wsap_panels_outline_set_selected_collapsed(wsap_ide *ide, bool collapsed);
+
+/* Collapses or expands the active Settings Editor navigation category and
+ * refreshes open Settings Editor views. Entries outside the supported range
+ * select the first category. */
+void wsap_panels_settings_set_nav_collapsed(wsap_ide *ide, bool collapsed);
+
 /* Builds the interactive Settings Editor tab root widget. */
 wui_tk_widget *wsap_panels_build_settings_view(wsap_ide *ide);
 

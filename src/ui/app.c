@@ -7,7 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <time.h>
 
 #include <wui_tk/color.h>
 #include <wui_tk/damage.h>
@@ -194,15 +193,6 @@ static bool parse_file_arg(const char *arg, char **out_path, uint32_t *out_line,
     return *out_path != NULL;
 }
 
-static uint64_t app_mono_ns(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0u;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
 static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void *ud)
 {
     wsap_app_ctx *ctx = ud;
@@ -239,7 +229,7 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             ctx->ide.fps_display_ms = (float)obs_ref / 1000000.0f;
         }
     }
-    uint64_t t_start_ns = (track_fps || ctx->ide.debug_stats_reset) ? app_mono_ns() : 0u;
+    uint64_t t_start_ns = track_fps ? wui_tk_time_now_ns() : 0u;
     if (track_fps && ctx->ide.fps_input_await_screen && !ctx->ide.fps_input_await_present &&
         t_start_ns > ctx->ide.fps_input_pending_ns) {
         ctx->ide.fps_input_screen_ms = (float)(t_start_ns - ctx->ide.fps_input_pending_ns) / 1000000.0f;
@@ -258,12 +248,23 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         }
     }
     wsap_ide_tick_dock_anims(&ctx->ide, now_ms);
-    wsap_ide_sync_title_compact(&ctx->ide);
+    yasl_surface *main_surface = wui_tk_yasl_window_surface(w);
+    bool main_surf = frame->surface == main_surface;
+    struct yasl_surface_info info = yasl_surface_get_info(main_surface);
+    wsap_ide_sync_chrome(&ctx->ide, info.state, info.width, yasl_get_backend() == YASL_BACKEND_WAYLAND);
     if (ctx->ide.settings.vim_mode) {
         wsap_ide_sync_vim_statusbar(&ctx->ide);
     }
     wui_tk_yasl_ui_prepare_frame(w, now_ms);
     wui_tk_surface_prepare(wui_tk_yasl_ui_surface(w));
+    if (main_surf) {
+        wui_tk_rect2i drag = wui_tk_widget_bounds(wui_tk_label_widget(ctx->ide.title_label));
+        drag.y = ctx->ide.titlebar->bounds.y;
+        drag.height = ctx->ide.titlebar->bounds.height;
+        bool draggable = ((info.state & YASL_STATE_CSD) || info.titlebar_height) &&
+                         !(info.state & YASL_STATE_FULLSCREEN) && !ctx->ide.modal_kind;
+        wui_tk_yasl_window_set_titlebar_areas(w, &drag, draggable ? 1 : 0);
+    }
 
     wui_tk_yasl_ui_frame ui = { 0 };
     if (!wui_tk_yasl_ui_build_frame(w, frame->surface, now_ms, &ui)) {
@@ -276,7 +277,6 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         return;
     }
 
-    bool main_surf = (frame->surface == wui_tk_yasl_window_surface(w));
     bool use_gpu = main_surf && !ui.gpu_off && wui_tk_yasl_window_has_gpu(w) &&
                    (frame->target.drawable != NULL || frame->target.acquire != NULL);
     if (track_fps) {
@@ -286,6 +286,8 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         ctx->ide.fps_viewport_h = sz.y;
     }
     wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
+    wui_tk_damage dmg = { 0 };
+    bool presented;
     if (use_gpu) {
         wui_tk_grid_frame gf = {
             .ui = ui.scene,
@@ -296,57 +298,35 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             .cpu_only = false,
         };
         wui_tk_grid_result res = wui_tk_renderer_draw_grid(ctx->renderer, &frame->target, &gf);
-        uint64_t t_pres0 = track_fps ? app_mono_ns() : 0u;
-        wui_tk_yasl_window_present(w, frame, &res.damage, res.presented);
-        if (track_fps) {
-            uint64_t t_pres1 = app_mono_ns();
-            if (res.damage.count > 0) ctx->ide.fps_damage_rects = (uint32_t)res.damage.count;
-            if (t_pres0 >= t_start_ns) ctx->ide.fps_cpu_ms = (float)(t_pres0 - t_start_ns) / 1000000.0f;
-            if (atomic_load_explicit(&ctx->telemetry.last_present_screen_ns, memory_order_relaxed) == 0u &&
-                t_pres1 >= t_pres0) {
-                ctx->ide.fps_present_ms = (float)(t_pres1 - t_pres0) / 1000000.0f;
-            }
-            if (ctx->ide.fps_input_await_present && t_pres1 >= ctx->ide.fps_input_pending_ns) {
-                ctx->ide.fps_input_present_ms = (float)(t_pres1 - ctx->ide.fps_input_pending_ns) / 1000000.0f;
-                ctx->ide.fps_input_present_valid = true;
-                ctx->ide.fps_input_await_present = false;
-            }
+        dmg = res.damage;
+        presented = res.presented;
+        if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
+    } else {
+        uint32_t *pixels = frame->target.pixels;
+        if (!pixels && frame->target.acquire_pixels) {
+            pixels = frame->target.acquire_pixels(frame->target.acquire_pixels_ud, sz);
         }
-        wui_tk_yasl_ui_frame_done(w, frame, now_ms);
-        return;
-    }
-
-    uint32_t *pixels = frame->target.pixels;
-    if (!pixels && frame->target.acquire_pixels) {
-        pixels = frame->target.acquire_pixels(frame->target.acquire_pixels_ud, sz);
-    }
-    if (pixels) {
-        /* Popup surfaces return ui.background == 0 so shadow margins stay transparent. */
-        uint32_t bg = ui.background;
-        size_t total = (size_t)sz.x * (size_t)sz.y;
-        if (bg == 0u) {
-            memset(pixels, 0, total * sizeof(*pixels));
-        } else {
-            for (size_t i = 0u; i < total; i++) {
-                pixels[i] = bg;
+        presented = pixels != NULL;
+        if (pixels) {
+            size_t total = (size_t)sz.x * (size_t)sz.y;
+            if (!ui.background) {
+                memset(pixels, 0, total * sizeof(*pixels));
+            } else {
+                for (size_t i = 0u; i < total; i++) pixels[i] = ui.background;
             }
-        }
-        if (ui.scene) {
-            wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
-            if (ctx->renderer) {
-                wui_tk_renderer_sync_font_atlas(ctx->renderer);
+            if (ui.scene) {
+                wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
+                if (ctx->renderer) wui_tk_renderer_sync_font_atlas(ctx->renderer);
+                wui_tk_render_scene_cpu_clipped(ui.scene, ctx->fonts, &ui.font,
+                                                pixels, sz.x, sz.y, sz.x, full);
             }
-            wui_tk_render_scene_cpu_clipped(ui.scene, ctx->fonts, &ui.font,
-                                            pixels, sz.x, sz.y, sz.x, full);
+            wui_tk_damage_add_all(&dmg);
         }
     }
-
-    wui_tk_damage dmg = { 0 };
-    wui_tk_damage_add_all(&dmg);
-    uint64_t t_pres0 = track_fps ? app_mono_ns() : 0u;
-    wui_tk_yasl_window_present(w, frame, &dmg, true);
+    uint64_t t_pres0 = track_fps ? wui_tk_time_now_ns() : 0u;
+    wui_tk_yasl_window_present(w, frame, &dmg, presented);
     if (track_fps) {
-        uint64_t t_pres1 = app_mono_ns();
+        uint64_t t_pres1 = wui_tk_time_now_ns();
         if (t_pres0 >= t_start_ns) ctx->ide.fps_cpu_ms = (float)(t_pres0 - t_start_ns) / 1000000.0f;
         if (atomic_load_explicit(&ctx->telemetry.last_present_screen_ns, memory_order_relaxed) == 0u &&
             t_pres1 >= t_pres0) {
@@ -395,19 +375,6 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
     return 20ULL * 1000000ULL; /* 20 ms */
 }
 
-static bool host_close_cb(void *ud, wui_tk_yasl_window *w)
-{
-    (void)w;
-    wsap_app_ctx *ctx = ud;
-    if (!ctx->ide.quit_requested && wsap_ide_has_dirty_tabs(&ctx->ide)) {
-        wsap_ide_request_quit(&ctx->ide);
-        return false;
-    }
-    ctx->quit_loop = true;
-    yasl_loop_quit(ctx->loop);
-    return true;
-}
-
 static bool host_quit_req_cb(void *ud)
 {
     wsap_app_ctx *ctx = ud;
@@ -418,6 +385,12 @@ static bool host_quit_req_cb(void *ud)
     ctx->quit_loop = true;
     yasl_loop_quit(ctx->loop);
     return true;
+}
+
+static bool host_close_cb(void *ud, wui_tk_yasl_window *w)
+{
+    (void)w;
+    return host_quit_req_cb(ud);
 }
 
 static void host_quit_cb(void *ud)
@@ -440,7 +413,8 @@ static void host_service_cb(void *ud, uint64_t now_ms, bool modal)
 
 static void ui_destroy_cb(wui_tk_yasl_window *w)
 {
-    (void)w;
+    wsap_ide *ide = wui_tk_yasl_ui_content(w);
+    if (ide) ide->window = NULL;
 }
 
 int wsap_app_run(int argc, char **argv)
@@ -451,9 +425,12 @@ int wsap_app_run(int argc, char **argv)
     const char *open_dir = NULL;
     const char *files[64];
     int file_count = 0;
+    const char *decoration = NULL;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
+        if (!strcmp(argv[i], "--ssd") || !strcmp(argv[i], "--csd")) {
+            decoration = argv[i];
+        } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             width = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             height = atoi(argv[++i]);
@@ -511,13 +488,11 @@ int wsap_app_run(int argc, char **argv)
         wui_tk_yasl_host_set_fonts(&ctx.host, ctx.fonts);
     }
 
-    if (!wsap_ide_init(&ctx.ide, false)) {
+    int rc = 1;
+    bool initialized = wsap_ide_init(&ctx.ide, false);
+    if (!initialized) {
         fprintf(stderr, "wsap_editor: failed to initialize IDE state\n");
-        wui_tk_yasl_host_destroy(&ctx.host);
-        wui_tk_renderer_destroy(ctx.renderer);
-        wui_tk_font_done_session(ctx.fonts);
-        yasl_loop_destroy(ctx.loop);
-        return 1;
+        goto cleanup;
     }
     ctx.ide.loop = ctx.loop;
     ctx.ide.host = &ctx.host;
@@ -525,6 +500,7 @@ int wsap_app_run(int argc, char **argv)
 
     wsap_ide_build_ui(&ctx.ide);
 
+    bool client = decoration ? !strcmp(decoration, "--csd") : !ctx.ide.settings.server_side_decorations;
     wui_tk_yasl_window *w = wui_tk_yasl_window_open(&ctx.host, &(wui_tk_yasl_open_spec){
         .title = "wsap_editor",
         .acquire_device = ctx.cpu_mode ? NULL : app_acquire_device,
@@ -533,15 +509,15 @@ int wsap_app_run(int argc, char **argv)
         .compose_ud = &ctx,
         .size = (wui_tk_vec2i){ width, height },
         .windowed = true,
+#ifdef __APPLE__
+        .titlebar_overlay = client,
+#else
+        .client_decorations = client,
+#endif
     });
     if (!w) {
         fprintf(stderr, "wsap_editor: failed to open window\n");
-        wsap_ide_destroy(&ctx.ide);
-        wui_tk_yasl_host_destroy(&ctx.host);
-        wui_tk_renderer_destroy(ctx.renderer);
-        wui_tk_font_done_session(ctx.fonts);
-        yasl_loop_destroy(ctx.loop);
-        return 1;
+        goto cleanup;
     }
     if (!wui_tk_yasl_window_has_gpu(w)) {
         wui_tk_renderer_drop_gpu(ctx.renderer);
@@ -565,13 +541,7 @@ int wsap_app_run(int argc, char **argv)
     };
     if (!wui_tk_yasl_ui_mount(w, &ui_spec)) {
         fprintf(stderr, "wsap_editor: failed to mount UI tree\n");
-        wui_tk_yasl_window_close(w);
-        wsap_ide_destroy(&ctx.ide);
-        wui_tk_yasl_host_destroy(&ctx.host);
-        wui_tk_renderer_destroy(ctx.renderer);
-        wui_tk_font_done_session(ctx.fonts);
-        yasl_loop_destroy(ctx.loop);
-        return 1;
+        goto cleanup;
     }
     wui_tk_surface *surf = wui_tk_yasl_ui_surface(w);
     if (surf) {
@@ -626,7 +596,7 @@ int wsap_app_run(int argc, char **argv)
     ctx.poll_timer = yasl_loop_add_timer(ctx.loop, 20ULL * 1000000ULL, on_poll_timer, &ctx);
     wui_tk_yasl_window_redraw(w);
 
-    int rc = yasl_loop_run(ctx.loop);
+    rc = yasl_loop_run(ctx.loop);
 
     if (ctx.debug_socket && ctx.debug_socket[0]) {
         wui_tk_yasl_debug_server_stop();
@@ -638,8 +608,13 @@ int wsap_app_run(int argc, char **argv)
     if (!ctx.ide.headless && !ctx.ide.session_disabled && !ctx.ide.session_save_disabled) {
         (void)wsap_ide_save_session(&ctx.ide);
     }
-    wsap_ide_destroy(&ctx.ide);
+cleanup:
+    /* The host borrows the root and stylesheet until it detaches the UI. */
     wui_tk_yasl_host_destroy(&ctx.host);
+    if (initialized) {
+        ctx.ide.window = NULL;
+        wsap_ide_destroy(&ctx.ide);
+    }
     wui_tk_renderer_destroy(ctx.renderer);
     wui_tk_font_done_session(ctx.fonts);
     yasl_loop_destroy(ctx.loop);

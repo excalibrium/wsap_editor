@@ -9,22 +9,7 @@
 
 #include "ide/project.h"
 #include "ide/settings.h"
-
-#define SCRATCH_ROOT "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests/project"
-
-static void mkdir_p(const char *path)
-{
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            (void)mkdir(buf, 0755);
-            *p = '/';
-        }
-    }
-    (void)mkdir(buf, 0755);
-}
+#include "../test_support.h"
 
 static bool exists(const char *path)
 {
@@ -32,19 +17,7 @@ static bool exists(const char *path)
     return lstat(path, &st) == 0;
 }
 
-static void isolate_env(void)
-{
-    mkdir_p(SCRATCH_ROOT "/config");
-    mkdir_p(SCRATCH_ROOT "/data");
-    mkdir_p(SCRATCH_ROOT "/cache");
-    mkdir_p(SCRATCH_ROOT "/home");
-    assert(setenv("XDG_CONFIG_HOME", SCRATCH_ROOT "/config", 1) == 0);
-    assert(setenv("XDG_DATA_HOME", SCRATCH_ROOT "/data", 1) == 0);
-    assert(setenv("XDG_CACHE_HOME", SCRATCH_ROOT "/cache", 1) == 0);
-    assert(setenv("HOME", SCRATCH_ROOT "/home", 1) == 0);
-}
-
-static void test_settings_roundtrip(void)
+static void test_settings_roundtrip(const char *root)
 {
     wsap_settings s;
     wsap_settings_init_defaults(&s);
@@ -64,8 +37,11 @@ static void test_settings_roundtrip(void)
     assert(wsap_settings_is_path_trusted(&s, "/work/a/sub"));
     assert(!wsap_settings_is_path_trusted(&s, "/work/ab"));
 
+    char expected_cfg[PATH_MAX];
+    test_path_join(expected_cfg, sizeof(expected_cfg), root,
+                   "config/wsap_editor/settings.json");
     char *cfg = wsap_settings_config_path();
-    assert(cfg && strstr(cfg, SCRATCH_ROOT "/config/wsap_editor/settings.json") != NULL);
+    assert(cfg && strstr(cfg, expected_cfg) != NULL);
     assert(wsap_settings_save(&s));
 
     wsap_settings s2;
@@ -80,25 +56,21 @@ static void test_settings_roundtrip(void)
     free(cfg);
 }
 
-static void test_project_tree_and_ops(void)
+static void test_project_tree_and_ops(const char *root)
 {
-    const char *root_dir = SCRATCH_ROOT "/ws";
-    const char *root2_dir = SCRATCH_ROOT "/ws2";
-    /* Remove leftover scratch workspace from earlier runs so repeated meson tests stay idempotent. */
-    wsap_project *cleanup = wsap_project_create();
-    if (cleanup) {
-        wsap_project_delete_permanent(cleanup, root_dir);
-        wsap_project_delete_permanent(cleanup, root2_dir);
-        wsap_project_destroy(cleanup);
-    }
-    mkdir_p(SCRATCH_ROOT "/ws/sub");
-    mkdir_p(SCRATCH_ROOT "/ws/.git");
-    mkdir_p(SCRATCH_ROOT "/ws2");
+    char root_dir[PATH_MAX];
+    char root2_dir[PATH_MAX];
+    char path[PATH_MAX];
+    test_path_join(root_dir, sizeof(root_dir), root, "ws");
+    test_path_join(root2_dir, sizeof(root2_dir), root, "ws2");
+    test_path_join(path, sizeof(path), root_dir, "sub");
+    test_mkdir_p(path);
+    test_path_join(path, sizeof(path), root_dir, ".git");
+    test_mkdir_p(path);
+    test_mkdir_p(root2_dir);
 
-    FILE *gi = fopen(SCRATCH_ROOT "/ws/.gitignore", "wb");
-    assert(gi != NULL);
-    fputs("*.tmp\n", gi);
-    fclose(gi);
+    test_path_join(path, sizeof(path), root_dir, ".gitignore");
+    test_write_string(path, "*.tmp\n");
 
     wsap_project *p = wsap_project_create();
     assert(p != NULL);
@@ -106,10 +78,18 @@ static void test_project_tree_and_ops(void)
     assert(wsap_project_add_root(p, root2_dir));
     assert(wsap_project_root_count(p) == 2u);
 
-    const char *f1 = SCRATCH_ROOT "/ws/alpha.txt";
-    const char *f2 = SCRATCH_ROOT "/ws/beta.txt";
-    const char *f_ign = SCRATCH_ROOT "/ws/skip.tmp";
-    const char *f_ren = SCRATCH_ROOT "/ws/alpha_renamed.txt";
+    char f1[PATH_MAX];
+    char f2[PATH_MAX];
+    char f_ign[PATH_MAX];
+    char f_ren[PATH_MAX];
+    char sub_dir[PATH_MAX];
+    char missing[PATH_MAX];
+    test_path_join(f1, sizeof(f1), root_dir, "alpha.txt");
+    test_path_join(f2, sizeof(f2), root_dir, "beta.txt");
+    test_path_join(f_ign, sizeof(f_ign), root_dir, "skip.tmp");
+    test_path_join(f_ren, sizeof(f_ren), root_dir, "alpha_renamed.txt");
+    test_path_join(sub_dir, sizeof(sub_dir), root_dir, "sub");
+    test_path_join(missing, sizeof(missing), root_dir, "does_not_exist");
     assert(wsap_project_new_file(p, f1));
     assert(wsap_project_new_file(p, f2));
     assert(wsap_project_new_file(p, f_ign));
@@ -144,7 +124,7 @@ static void test_project_tree_and_ops(void)
 
     assert(wsap_project_clipboard_cut(p, dup));
     char *moved = NULL;
-    assert(wsap_project_clipboard_paste(p, SCRATCH_ROOT "/ws/sub", &moved));
+    assert(wsap_project_clipboard_paste(p, sub_dir, &moved));
     assert(moved && exists(moved) && !exists(dup));
     assert(wsap_project_undo(p));
     assert(exists(dup) && !exists(moved));
@@ -173,17 +153,20 @@ static void test_project_tree_and_ops(void)
     assert(wsap_project_entry_count(p) == 2u);
     assert(wsap_project_remove_root(p, 1u));
     assert(wsap_project_root_count(p) == 1u);
-    assert(!wsap_project_open_with_system(SCRATCH_ROOT "/ws/does_not_exist"));
-    assert(!wsap_project_reveal_in_file_manager(SCRATCH_ROOT "/ws/does_not_exist"));
+    assert(!wsap_project_open_with_system(missing));
+    assert(!wsap_project_reveal_in_file_manager(missing));
 
     wsap_project_destroy(p);
 }
 
 int main(void)
 {
-    isolate_env();
-    test_settings_roundtrip();
-    test_project_tree_and_ops();
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "project");
+    test_env_isolate(root);
+    test_settings_roundtrip(root);
+    test_project_tree_and_ops(root);
+    test_temp_dir_remove(root);
     printf("project_test: PASS\n");
     return 0;
 }

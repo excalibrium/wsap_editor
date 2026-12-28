@@ -19,6 +19,7 @@
 
 static const char *const k_stdio_args[] = { "--stdio" };
 static const char *const k_server_args[] = { "server" };
+static uint64_t g_client_session_counter;
 
 static const wsap_lsp_server_spec k_lsp_servers[] = {
     { "c", "clangd", NULL, 0 },
@@ -54,11 +55,13 @@ typedef struct open_doc {
 } open_doc;
 
 struct wsap_lsp_client {
+    uint64_t session_id;
     pid_t pid;
     int stdin_fd;
     int stdout_fd;
     bool alive;
     int text_sync_kind; /* LSP TextDocumentSyncKind: 0=none, 1=full, 2=incremental. */
+    bool document_highlight_supported;
     bool prepare_rename_supported;
     char *root_path;
     char *root_uri;
@@ -582,6 +585,25 @@ static void parse_workspace_edit(yyjson_val *v, wsap_lsp_workspace_edit *we)
     }
 }
 
+static bool parse_location_value(yyjson_val *el, wsap_lsp_location *loc)
+{
+    if (!yyjson_is_obj(el))
+        return false;
+    yyjson_val *uri = yyjson_obj_get(el, "uri");
+    if (!uri)
+        uri = yyjson_obj_get(el, "targetUri");
+    if (!yyjson_is_str(uri))
+        return false;
+    yyjson_val *rng = yyjson_obj_get(el, "range");
+    if (!rng)
+        rng = yyjson_obj_get(el, "targetSelectionRange");
+    if (!rng)
+        rng = yyjson_obj_get(el, "targetRange");
+    loc->uri = dup_str(yyjson_get_str(uri));
+    loc->range = parse_range(rng);
+    return true;
+}
+
 static void parse_locations(yyjson_val *v, wsap_lsp_location **out,
                             size_t *out_count)
 {
@@ -597,38 +619,14 @@ static void parse_locations(yyjson_val *v, wsap_lsp_location **out,
         return;
     size_t count = 0;
     if (yyjson_is_obj(v)) {
-        yyjson_val *uri = yyjson_obj_get(v, "uri");
-        if (!uri)
-            uri = yyjson_obj_get(v, "targetUri");
-        yyjson_val *rng = yyjson_obj_get(v, "range");
-        if (!rng)
-            rng = yyjson_obj_get(v, "targetSelectionRange");
-        if (!rng)
-            rng = yyjson_obj_get(v, "targetRange");
-        if (yyjson_is_str(uri)) {
-            locs[count].uri = dup_str(yyjson_get_str(uri));
-            locs[count].range = parse_range(rng);
+        if (parse_location_value(v, &locs[count]))
             count++;
-        }
     } else if (yyjson_is_arr(v)) {
         size_t i, max;
         yyjson_val *el;
         yyjson_arr_foreach(v, i, max, el) {
-            if (!yyjson_is_obj(el))
-                continue;
-            yyjson_val *uri = yyjson_obj_get(el, "uri");
-            if (!uri)
-                uri = yyjson_obj_get(el, "targetUri");
-            yyjson_val *rng = yyjson_obj_get(el, "range");
-            if (!rng)
-                rng = yyjson_obj_get(el, "targetSelectionRange");
-            if (!rng)
-                rng = yyjson_obj_get(el, "targetRange");
-            if (yyjson_is_str(uri)) {
-                locs[count].uri = dup_str(yyjson_get_str(uri));
-                locs[count].range = parse_range(rng);
+            if (parse_location_value(el, &locs[count]))
                 count++;
-            }
         }
     }
     *out = locs;
@@ -715,6 +713,7 @@ static void free_response(wsap_lsp_response *r)
     for (size_t i = 0; i < r->location_count; i++)
         free(r->locations[i].uri);
     free(r->locations);
+    free(r->highlights);
     for (size_t i = 0; i < r->completion_count; i++) {
         free(r->completions[i].label);
         free(r->completions[i].detail);
@@ -855,6 +854,26 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
     case WSAP_LSP_REQ_IMPLEMENTATION:
     case WSAP_LSP_REQ_REFERENCES:
         parse_locations(res, &resp->locations, &resp->location_count);
+        break;
+    case WSAP_LSP_REQ_DOCUMENT_HIGHLIGHT:
+        if (yyjson_is_arr(res)) {
+            size_t n = yyjson_arr_size(res);
+            resp->highlights = n ? calloc(n, sizeof(*resp->highlights)) : NULL;
+            if (resp->highlights) {
+                size_t i, max;
+                yyjson_val *hv;
+                yyjson_arr_foreach(res, i, max, hv) {
+                    if (!yyjson_is_obj(hv))
+                        continue;
+                    wsap_lsp_document_highlight_info *h =
+                        &resp->highlights[resp->highlight_count++];
+                    h->range = parse_range(yyjson_obj_get(hv, "range"));
+                    yyjson_val *kind = yyjson_obj_get(hv, "kind");
+                    if (yyjson_is_int(kind))
+                        h->kind = (int)yyjson_get_int(kind);
+                }
+            }
+        }
         break;
     case WSAP_LSP_REQ_PREPARE_RENAME:
         if (yyjson_is_obj(res)) {
@@ -1040,6 +1059,8 @@ static void parse_initialize_capabilities(wsap_lsp_client *client,
             client->docs[i].text = NULL;
         }
     }
+    yyjson_val *dh = yyjson_obj_get(caps, "documentHighlightProvider");
+    client->document_highlight_supported = yyjson_is_true(dh) || yyjson_is_obj(dh);
     yyjson_val *ren = yyjson_obj_get(caps, "renameProvider");
     if (yyjson_is_obj(ren)) {
         yyjson_val *pp = yyjson_obj_get(ren, "prepareProvider");
@@ -1169,7 +1190,9 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
             }
         }
         if (found) {
-            wsap_lsp_response resp = { .id = id, .kind = req.kind };
+            wsap_lsp_response resp = {
+                .session_id = client->session_id, .id = id, .kind = req.kind,
+            };
             yyjson_val *err = yyjson_obj_get(root, "error");
             if (yyjson_is_obj(err)) {
                 resp.has_error = true;
@@ -1553,6 +1576,7 @@ static bool lsp_start_impl(const char *command, const char *const *args,
         waitpid(pid, NULL, 0);
         return false;
     }
+    client->session_id = ++g_client_session_counter;
     client->pid = pid;
     client->stdin_fd = in_pipe[1];
     client->stdout_fd = out_pipe[0];
@@ -1649,6 +1673,11 @@ int wsap_lsp_poll_fd(const wsap_lsp_client *client)
 bool wsap_lsp_is_alive(const wsap_lsp_client *client)
 {
     return client && client->alive;
+}
+
+uint64_t wsap_lsp_client_session_id(const wsap_lsp_client *client)
+{
+    return client ? client->session_id : 0u;
 }
 
 static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_len)
@@ -2081,6 +2110,20 @@ int64_t wsap_lsp_implementation(wsap_lsp_client *c, const char *u,
                                 wsap_lsp_position p, wsap_lsp_response_cb cb, void *ud)
 {
     return send_doc_pos_req(c, "textDocument/implementation", WSAP_LSP_REQ_IMPLEMENTATION, u, p, cb, ud);
+}
+
+bool wsap_lsp_supports_document_highlight(const wsap_lsp_client *client)
+{
+    return client && client->document_highlight_supported;
+}
+
+int64_t wsap_lsp_document_highlight(wsap_lsp_client *client, const char *uri,
+                                    wsap_lsp_position pos,
+                                    wsap_lsp_response_cb cb, void *user_data)
+{
+    return send_doc_pos_req(client, "textDocument/documentHighlight",
+                            WSAP_LSP_REQ_DOCUMENT_HIGHLIGHT, uri, pos, cb,
+                            user_data);
 }
 
 int64_t wsap_lsp_references(wsap_lsp_client *client, const char *uri,

@@ -16,14 +16,7 @@
 
 #include "editor/document.h"
 #include "editor/file.h"
-
-static void write_file(const char *path, const char *bytes, size_t length)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    assert(fd >= 0);
-    assert(write(fd, bytes, length) == (ssize_t)length);
-    assert(close(fd) == 0);
-}
+#include "../test_support.h"
 
 static void expect_file(const char *path, const char *expected)
 {
@@ -63,7 +56,7 @@ static void expect_document(const struct editor_document *document,
 static void test_save_and_reload(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/save.txt", directory);
+    test_path_join(path, sizeof(path), directory, "save.txt");
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -94,8 +87,8 @@ static void test_save_and_reload(const char *directory)
 static void test_crlf_round_trip(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/crlf.txt", directory);
-    write_file(path, "a\r\nb\r\n", 6);
+    test_path_join(path, sizeof(path), directory, "crlf.txt");
+    test_write_file(path, "a\r\nb\r\n", 6);
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -119,7 +112,7 @@ static void test_crlf_round_trip(const char *directory)
 static void test_undo_groups(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/undo.txt", directory);
+    test_path_join(path, sizeof(path), directory, "undo.txt");
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -153,7 +146,7 @@ static void test_undo_groups(const char *directory)
 static void test_save_breaks_undo_group(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/save-group.txt", directory);
+    test_path_join(path, sizeof(path), directory, "save-group.txt");
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -179,14 +172,14 @@ static void test_save_breaks_undo_group(const char *directory)
 static void test_external_change(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/external.txt", directory);
-    write_file(path, "one", 3);
+    test_path_join(path, sizeof(path), directory, "external.txt");
+    test_write_file(path, "one", 3);
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
     assert(!editor_document_disk_changed(document));
 
-    write_file(path, "one two", 7);
+    test_write_file(path, "one two", 7);
     assert(editor_document_disk_changed(document));
     assert(editor_document_reload(document));
     expect_document(document, "one two");
@@ -196,7 +189,7 @@ static void test_external_change(const char *directory)
         { .tv_sec = time(NULL) + 10, .tv_nsec = 0 },
         { .tv_sec = time(NULL) + 10, .tv_nsec = 0 },
     };
-    write_file(path, "other!!", 7);
+    test_write_file(path, "other!!", 7);
     assert(utimensat(AT_FDCWD, path, times, 0) == 0);
     assert(editor_document_disk_changed(document));
     editor_document_destroy(document);
@@ -206,8 +199,8 @@ static void test_external_change(const char *directory)
 static void test_permissions(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/mode.txt", directory);
-    write_file(path, "x", 1);
+    test_path_join(path, sizeof(path), directory, "mode.txt");
+    test_write_file(path, "x", 1);
     assert(chmod(path, 0640) == 0);
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -225,9 +218,9 @@ static void test_journal_restore(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/restore.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/restore.journal", directory);
-    write_file(path, "base\n", 5);
+    test_path_join(path, sizeof(path), directory, "restore.txt");
+    test_path_join(journal, sizeof(journal), directory, "restore.journal");
+    test_write_file(path, "base\n", 5);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -266,9 +259,9 @@ static void test_journal_restore_deletes(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/deletes.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/deletes.journal", directory);
-    write_file(path, "base\n", 5);
+    test_path_join(path, sizeof(path), directory, "deletes.txt");
+    test_path_join(journal, sizeof(journal), directory, "deletes.journal");
+    test_write_file(path, "base\n", 5);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -318,9 +311,9 @@ static void test_journal_restore_bom(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/bom.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/bom.journal", directory);
-    write_file(path, "\xEF\xBB\xBF" "abc\n", 7);
+    test_path_join(path, sizeof(path), directory, "bom.txt");
+    test_path_join(journal, sizeof(journal), directory, "bom.journal");
+    test_write_file(path, "\xEF\xBB\xBF" "abc\n", 7);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -350,9 +343,9 @@ static void test_journal_restore_bom_clean(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/bom-clean.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/bom-clean.journal", directory);
-    write_file(path, "\xEF\xBB\xBF" "abc\n", 7);
+    test_path_join(path, sizeof(path), directory, "bom-clean.txt");
+    test_path_join(journal, sizeof(journal), directory, "bom-clean.journal");
+    test_write_file(path, "\xEF\xBB\xBF" "abc\n", 7);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -380,9 +373,9 @@ static void test_journal_restore_latin1(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/latin1.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/latin1.journal", directory);
-    write_file(path, "caf\xE9\n", 5);
+    test_path_join(path, sizeof(path), directory, "latin1.txt");
+    test_path_join(journal, sizeof(journal), directory, "latin1.journal");
+    test_write_file(path, "caf\xE9\n", 5);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -407,8 +400,8 @@ static void test_journal_after_save(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/saved.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/saved.journal", directory);
+    test_path_join(path, sizeof(path), directory, "saved.txt");
+    test_path_join(journal, sizeof(journal), directory, "saved.journal");
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -444,9 +437,9 @@ static void test_journal_after_undo(const char *directory)
 {
     char path[PATH_MAX];
     char journal[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/undo-journal.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/undo-journal.journal", directory);
-    write_file(path, "base\n", 5);
+    test_path_join(path, sizeof(path), directory, "undo-journal.txt");
+    test_path_join(journal, sizeof(journal), directory, "undo-journal.journal");
+    test_write_file(path, "base\n", 5);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -482,9 +475,9 @@ static void test_journal_restore_encoding(const char *directory)
     char path[PATH_MAX];
     char journal[PATH_MAX];
     /* "ab\n" in UTF-16LE with a byte order mark: FF FE 61 00 62 00 0A 00. */
-    snprintf(path, sizeof(path), "%s/utf16.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/utf16.journal", directory);
-    write_file(path, "\xFF\xFE" "a\0b\0\n\0", 8);
+    test_path_join(path, sizeof(path), directory, "utf16.txt");
+    test_path_join(journal, sizeof(journal), directory, "utf16.journal");
+    test_write_file(path, "\xFF\xFE" "a\0b\0\n\0", 8);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -511,9 +504,9 @@ static void test_journal_restore_encoding(const char *directory)
     unlink(journal);
     unlink(path);
 
-    snprintf(path, sizeof(path), "%s/latin1-enc.txt", directory);
-    snprintf(journal, sizeof(journal), "%s/latin1-enc.journal", directory);
-    write_file(path, "caf\xE9\n", 5);
+    test_path_join(path, sizeof(path), directory, "latin1-enc.txt");
+    test_path_join(journal, sizeof(journal), directory, "latin1-enc.journal");
+    test_write_file(path, "caf\xE9\n", 5);
     document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -541,8 +534,8 @@ static void test_bad_bom_keeps_bytes(const char *directory)
 {
     static const char bytes[] = "\xEF\xBB\xBF" "a\xE9\n";
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/bad-bom.txt", directory);
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_path_join(path, sizeof(path), directory, "bad-bom.txt");
+    test_write_file(path, bytes, sizeof(bytes) - 1);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -562,8 +555,8 @@ static void test_lossy_load_refuses_save(const char *directory)
     static const char bytes[] = "\xFF\xFE" "a\0\0\xD8\n\0";
     static const char replaced[] = "\xFF\xFE" "a\0\xFD\xFF\n\0";
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/lone-surrogate.txt", directory);
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_path_join(path, sizeof(path), directory, "lone-surrogate.txt");
+    test_write_file(path, bytes, sizeof(bytes) - 1);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -584,8 +577,8 @@ static void test_lossy_load_refuses_save(const char *directory)
 
 int main(void)
 {
-    char directory[] = "/tmp/editor-document-XXXXXX";
-    assert(mkdtemp(directory));
+    char directory[PATH_MAX];
+    test_temp_dir_create(directory, sizeof(directory), "editor-document");
     test_save_and_reload(directory);
     test_crlf_round_trip(directory);
     test_save_breaks_undo_group(directory);
@@ -602,7 +595,7 @@ int main(void)
     test_journal_after_undo(directory);
     test_bad_bom_keeps_bytes(directory);
     test_lossy_load_refuses_save(directory);
-    assert(rmdir(directory) == 0);
+    test_temp_dir_remove(directory);
     printf("PASS: editor document tests\n");
     return 0;
 }

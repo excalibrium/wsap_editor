@@ -65,7 +65,7 @@ void wsap_icon_pack_destroy(wsap_icon_pack *pack);
 
 /* Starts an asynchronous installation for spec (local directory, local
  * .vsix/.zip/.tar.gz/.tgz archive, HTTPS archive URL, GitHub repository, or
- * VS Code/Open VSX publisher.extension ID) into dest_root (or
+ * Open VSX publisher.extension ID) into dest_root (or
  * wsap_icon_packs_dir() when dest_root is NULL). Returns NULL only if spec is
  * NULL or job allocation fails; validation and transfer errors are reported
  * through wsap_icon_pack_install_poll(). Release with

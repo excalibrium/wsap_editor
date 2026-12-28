@@ -10,42 +10,7 @@
 #include <unistd.h>
 
 #include "ide/symbol_index.h"
-
-static void mkdir_p(const char *path)
-{
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-                perror("mkdir");
-                exit(1);
-            }
-            *p = '/';
-        }
-    }
-    if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-        perror("mkdir");
-        exit(1);
-    }
-}
-
-static void write_file(const char *path, const char *content)
-{
-    FILE *f = fopen(path, "wb");
-    assert(f != NULL);
-    size_t len = strlen(content);
-    assert(fwrite(content, 1u, len, f) == len);
-    assert(fclose(f) == 0);
-}
-
-static void remove_tree(const char *cmd_path)
-{
-    char cmd[1200];
-    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cmd_path);
-    (void)system(cmd);
-}
+#include "../test_support.h"
 
 static void wait_done(wsap_symbol_index *idx, uint64_t *seq, wsap_symbol_snapshot *out)
 {
@@ -67,26 +32,23 @@ static void wait_done(wsap_symbol_index *idx, uint64_t *seq, wsap_symbol_snapsho
 
 int main(void)
 {
-    char root[512];
-    const char *base = getenv("WSAP_TEST_TMPDIR");
-    if (!base || !base[0]) base = ".";
-    snprintf(root, sizeof(root), "%s/wsap_symidx_%ld", base, (long)getpid());
-    remove_tree(root);
-    mkdir_p(root);
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "symbol-index");
+    test_env_isolate(root);
 
     /* Ignore generated.py via .gitignore and place noisy dirs that must be skipped. */
-    char p[1024];
-    snprintf(p, sizeof(p), "%s/.gitignore", root);
-    write_file(p, "ignored_file.py\n");
-    snprintf(p, sizeof(p), "%s/ignored_file.py", root);
-    write_file(p, "class IgnoredSocialViewSet:\n    pass\n");
+    char p[PATH_MAX + 64];
+    test_path_join(p, sizeof(p), root, ".gitignore");
+    test_write_string(p, "ignored_file.py\n");
+    test_path_join(p, sizeof(p), root, "ignored_file.py");
+    test_write_string(p, "class IgnoredSocialViewSet:\n    pass\n");
 
     const char *noisy[] = { "__pycache__", ".venv", "node_modules" };
     for (size_t i = 0u; i < 3u; i++) {
-        snprintf(p, sizeof(p), "%s/%s", root, noisy[i]);
-        mkdir_p(p);
+        test_path_join(p, sizeof(p), root, noisy[i]);
+        test_mkdir_p(p);
         snprintf(p, sizeof(p), "%s/%s/noise.py", root, noisy[i]);
-        write_file(p, "class NoiseSocialViewSet:\n    pass\n");
+        test_write_string(p, "class NoiseSocialViewSet:\n    pass\n");
     }
 
     /* Create 400 files * 105 symbols = 42,000 symbols (> old 32,768 cap). */
@@ -94,7 +56,7 @@ int main(void)
     assert(body != NULL);
     for (int f = 0; f < 400; f++) {
         snprintf(p, sizeof(p), "%s/app_%03d", root, f);
-        mkdir_p(p);
+        test_mkdir_p(p);
         size_t pos = 0u;
         for (int s = 0; s < 105; s++) {
             pos += (size_t)snprintf(body + pos, 16384u - pos,
@@ -109,7 +71,7 @@ int main(void)
                                     "class LateTargetViewSet:\n    pass\n");
         }
         snprintf(p, sizeof(p), "%s/app_%03d/views.py", root, f);
-        write_file(p, body);
+        test_write_string(p, body);
     }
     free(body);
 
@@ -166,6 +128,6 @@ int main(void)
     wsap_symbol_snapshot_free(&snap);
 
     wsap_symbol_index_destroy(idx);
-    remove_tree(root);
+    test_temp_dir_remove(root);
     return 0;
 }

@@ -16,48 +16,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../test_support.h"
+
 #ifdef WSAP_HAS_LIBGIT2
-static void ensure_dir(const char *path)
-{
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-        perror("mkdir");
-        abort();
-    }
-}
-
-static void remove_rf(const char *path)
-{
-    struct stat st;
-    if (lstat(path, &st) != 0)
-        return;
-    if (!S_ISDIR(st.st_mode)) {
-        unlink(path);
-        return;
-    }
-    DIR *d = opendir(path);
-    if (!d)
-        return;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
-            continue;
-        char child[PATH_MAX];
-        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        remove_rf(child);
-    }
-    closedir(d);
-    rmdir(path);
-}
-
-static void write_file(const char *path, const char *content)
-{
-    FILE *fp = fopen(path, "wb");
-    assert(fp != NULL);
-    size_t len = strlen(content);
-    assert(fwrite(content, 1, len, fp) == len);
-    assert(fclose(fp) == 0);
-}
-
 static char *read_file(const char *path)
 {
     FILE *fp = fopen(path, "rb");
@@ -110,23 +71,18 @@ int main(void)
     printf("PASS: git stub test (libgit2 disabled)\n");
     return 0;
 #else
-    const char *base_root = "/mnt/HDD/GitHub/guistuff/.scratch";
-    const char *scratch = "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests";
-    ensure_dir(base_root);
-    ensure_dir(scratch);
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "git");
+    test_env_isolate(root);
 
     char workdir[PATH_MAX];
-    snprintf(workdir, sizeof(workdir), "%s/git-repo-XXXXXX", scratch);
-    assert(mkdtemp(workdir) != NULL);
-
     char bare_dir[PATH_MAX];
-    snprintf(bare_dir, sizeof(bare_dir), "%s/git-bare-XXXXXX", scratch);
-    assert(mkdtemp(bare_dir) != NULL);
-
     char wt_dir[PATH_MAX];
-    snprintf(wt_dir, sizeof(wt_dir), "%s/git-wt-XXXXXX", scratch);
-    assert(mkdtemp(wt_dir) != NULL);
-    rmdir(wt_dir);
+    test_path_join(workdir, sizeof(workdir), root, "repo");
+    test_path_join(bare_dir, sizeof(bare_dir), root, "bare");
+    test_path_join(wt_dir, sizeof(wt_dir), root, "wt");
+    test_mkdir_p(workdir);
+    test_mkdir_p(bare_dir);
 
     assert(wsap_git_init() == WSAP_GIT_OK);
 
@@ -140,9 +96,9 @@ int main(void)
     const char *bare_init[] = { "git", "init", "--bare", "-b", "main", NULL };
     run_git(bare_dir, bare_init);
 
-    char sub_dir[PATH_MAX + 32];
-    snprintf(sub_dir, sizeof(sub_dir), "%s/sub", workdir);
-    ensure_dir(sub_dir);
+    char sub_dir[PATH_MAX];
+    test_path_join(sub_dir, sizeof(sub_dir), workdir, "sub");
+    test_mkdir_p(sub_dir);
 
     /* Open from a nested directory inside the worktree. */
     wsap_git *repo = NULL;
@@ -151,11 +107,11 @@ int main(void)
     assert(wsap_git_workdir(repo) != NULL);
     assert(strcmp(wsap_git_workdir(repo), workdir) == 0);
 
-    char f1[PATH_MAX + 32];
-    char f2[PATH_MAX + 32];
-    snprintf(f1, sizeof(f1), "%s/hello.txt", workdir);
-    snprintf(f2, sizeof(f2), "%s/scratch.tmp", workdir);
-    write_file(f1, "line1\nline2\nline3\n");
+    char f1[PATH_MAX];
+    char f2[PATH_MAX];
+    test_path_join(f1, sizeof(f1), workdir, "hello.txt");
+    test_path_join(f2, sizeof(f2), workdir, "scratch.tmp");
+    test_write_string(f1, "line1\nline2\nline3\n");
 
     wsap_git_status_entry *entries = NULL;
     size_t scount = 0;
@@ -173,7 +129,7 @@ int main(void)
     assert(strlen(h1) == 40);
 
     /* Modify and inspect diff + hunks. */
-    write_file(f1, "line1\nline2_mod\nline3\nline4_add\n");
+    test_write_string(f1, "line1\nline2_mod\nline3\nline4_add\n");
     wsap_git_diff diff = { 0 };
     assert(wsap_git_diff_file(repo, "hello.txt", false, &diff) == WSAP_GIT_OK);
     assert(diff.patch && strstr(diff.patch, "+line2_mod") != NULL);
@@ -194,7 +150,7 @@ int main(void)
 
     /* Unstage, stage_all, unstage_all, restore, trash_untracked. */
     assert(wsap_git_unstage_file(repo, "hello.txt") == WSAP_GIT_OK);
-    write_file(f2, "temp\n");
+    test_write_string(f2, "temp\n");
     assert(wsap_git_stage_all(repo) == WSAP_GIT_OK);
     assert(wsap_git_unstage_all(repo) == WSAP_GIT_OK);
     assert(wsap_git_restore_file(repo, "hello.txt") == WSAP_GIT_OK);
@@ -205,7 +161,7 @@ int main(void)
     assert(access(f2, F_OK) != 0);
 
     /* Second commit + amend + blame + log. */
-    write_file(f1, "line1\nline2_v2\nline3\n");
+    test_write_string(f1, "line1\nline2_v2\nline3\n");
     assert(wsap_git_stage_file(repo, "hello.txt") == WSAP_GIT_OK);
     char h2[41] = { 0 };
     assert(wsap_git_commit(repo, "Second draft", false, h2) == WSAP_GIT_OK);
@@ -238,7 +194,7 @@ int main(void)
     assert(wsap_git_create_branch(repo, "feature", true) == WSAP_GIT_OK);
     assert(wsap_git_current_branch(repo, cur, sizeof(cur)) == WSAP_GIT_OK);
     assert(strcmp(cur, "feature") == 0);
-    write_file(f1, "line1\nfeature_change\nline3\n");
+    test_write_string(f1, "line1\nfeature_change\nline3\n");
     assert(wsap_git_stage_file(repo, "hello.txt") == WSAP_GIT_OK);
     assert(wsap_git_commit(repo, "Feature work", false, NULL) == WSAP_GIT_OK);
 
@@ -253,7 +209,7 @@ int main(void)
     assert(wsap_git_delete_branch(repo, "feature", true) == WSAP_GIT_OK);
 
     /* Stashes. */
-    write_file(f1, "line1\nstashed\nline3\n");
+    test_write_string(f1, "line1\nstashed\nline3\n");
     assert(wsap_git_stash_save(repo, "wip", false) == WSAP_GIT_OK);
     char *after_stash = read_file(f1);
     assert(strcmp(after_stash, "line1\nline2_v2\nline3\n") == 0);
@@ -300,9 +256,7 @@ int main(void)
     wsap_git_close(repo);
     wsap_git_shutdown();
 
-    remove_rf(wt_dir);
-    remove_rf(bare_dir);
-    remove_rf(workdir);
+    test_temp_dir_remove(root);
     printf("PASS: git tests\n");
     return 0;
 #endif

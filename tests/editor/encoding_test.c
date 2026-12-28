@@ -15,21 +15,12 @@
 
 #include "editor/document.h"
 #include "editor/encoding.h"
+#include "../test_support.h"
 
 static char *make_directory(void)
 {
-    static char path[] = "/tmp/editor-encoding-XXXXXX";
-    char *directory = mkdtemp(path);
-    assert(directory);
-    return directory;
-}
-
-static void write_file(const char *path, const char *bytes, size_t length)
-{
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    assert(fd >= 0);
-    assert(write(fd, bytes, length) == (ssize_t)length);
-    assert(close(fd) == 0);
+    static char path[PATH_MAX];
+    return test_temp_dir_create(path, sizeof(path), "editor-encoding");
 }
 
 static char *read_file(const char *path, size_t *length)
@@ -73,9 +64,9 @@ static void test_utf8_bom(void)
 static void test_utf16le_bom_round_trip(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/utf16le.txt", directory);
+    test_path_join(path, sizeof(path), directory, "utf16le.txt");
     const char bytes[] = "\xFF\xFEh\0i\0\n\0\xAC\x20";
-    write_file(path, bytes, sizeof(bytes) - 1);
+    test_write_file(path, bytes, sizeof(bytes) - 1);
 
     struct editor_document *document = editor_document_create();
     assert(document);
@@ -156,8 +147,8 @@ static void test_latin1_byte(void)
 static void test_latin1_no_bom_on_save(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/latin1.txt", directory);
-    write_file(path, "caf\xE9\n", 5);
+    test_path_join(path, sizeof(path), directory, "latin1.txt");
+    test_write_file(path, "caf\xE9\n", 5);
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -230,8 +221,8 @@ static void test_latin1_unencodable_fails(void)
 static void test_latin1_save_fails(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/latin1-fail.txt", directory);
-    write_file(path, "caf\xE9\n", 5);
+    test_path_join(path, sizeof(path), directory, "latin1-fail.txt");
+    test_write_file(path, "caf\xE9\n", 5);
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -283,8 +274,8 @@ static void test_windows_1252_undefined_byte_round_trip(void)
 static void test_windows_1252_save_keeps_byte(const char *directory)
 {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/windows-1252.txt", directory);
-    write_file(path, "\x80\x81 x\n", 5);
+    test_path_join(path, sizeof(path), directory, "windows-1252.txt");
+    test_write_file(path, "\x80\x81 x\n", 5);
     struct editor_document *document = editor_document_create();
     assert(document);
     assert(editor_document_open(document, path));
@@ -326,6 +317,7 @@ int main(void)
     test_windows_1252_undefined_byte_round_trip();
     test_windows_1252_save_keeps_byte(directory);
     test_utf8_validity();
+    test_temp_dir_remove(directory);
     printf("editor encoding tests passed\n");
     return 0;
 }

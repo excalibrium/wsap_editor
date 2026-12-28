@@ -8,6 +8,7 @@ ide_src = files(
     'project.c',
     'search.c',
     'settings.c',
+    'snippets.c',
     'symbol_index.c',
     'tasks.c',
     'viewers.c',

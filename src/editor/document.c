@@ -8,6 +8,7 @@
 
 #include "editor/encoding.h"
 #include "editor/file.h"
+#include "editor/multicursor.h"
 #include "editor/undo.h"
 
 struct editor_document {
@@ -29,9 +30,17 @@ struct editor_document {
     bool lossy;
     /* The file starts with a UTF-8 byte order mark, but it is not UTF-8. */
     bool mark_ignored;
+    /* The active snippet state that follows text changes. */
+    struct wsap_snippets *snippets;
     /* The count of text changes. */
     uint64_t revision;
 };
+
+static void snippets_clear(struct editor_document *document)
+{
+    if (document->snippets)
+        wsap_snippets_clear(document->snippets);
+}
 
 /* True when `bytes` start with a UTF-8 byte order mark, but `encoding` is not
  * UTF-8. The detection then ignored the mark. */
@@ -144,6 +153,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         /* A NULL path gives a new document with no file behind it. */
         if (!editor_text_set(document->text, "", 0))
             return false;
+        snippets_clear(document);
         document->encoding = (struct editor_encoding_info){0};
         document->lossy = false;
         document->mark_ignored = false;
@@ -175,6 +185,7 @@ bool editor_document_open(struct editor_document *document, const char *path)
         free(bytes);
         return false;
     }
+    snippets_clear(document);
     document->revision++;
     document->encoding = encoding;
     document->lossy = lossy;
@@ -227,6 +238,13 @@ const struct editor_text *editor_document_text(const struct editor_document *doc
     return document ? document->text : NULL;
 }
 
+void editor_document_set_snippets(struct editor_document *document,
+                                  struct wsap_snippets *snippets)
+{
+    if (document)
+        document->snippets = snippets;
+}
+
 struct editor_encoding_info editor_document_encoding(const struct editor_document *document)
 {
     if (!document)
@@ -257,6 +275,9 @@ bool editor_document_replace(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_TYPING,
                              offset, remove, insert, insert_length))
         return false;
+    if (document->snippets)
+        wsap_snippets_adjust_edit(document->snippets, offset, remove,
+                                  insert_length);
     document->revision++;
     if (document->journal && document->journal_ok &&
         !editor_journal_edit(document->journal, offset, remove, insert, insert_length))
@@ -281,6 +302,8 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_DELETE,
                              offset, length, NULL, 0))
         return false;
+    if (document->snippets)
+        wsap_snippets_adjust_edit(document->snippets, offset, length, 0);
     document->revision++;
     if (document->journal && document->journal_ok &&
         !editor_journal_edit(document->journal, offset, length, NULL, 0))
@@ -318,6 +341,7 @@ bool editor_document_undo(struct editor_document *document,
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_undo(document->undo, document->text, range))
         return false;
+    snippets_clear(document);
     document->revision++;
     journal_whole_text(document, old_length);
     return true;
@@ -331,6 +355,7 @@ bool editor_document_redo(struct editor_document *document,
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_redo(document->undo, document->text, range))
         return false;
+    snippets_clear(document);
     document->revision++;
     journal_whole_text(document, old_length);
     return true;
@@ -503,8 +528,12 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
         return result;
     }
     document->revision++;
-    if (!editor_text_set(document->text, recovery.text, recovery.length) ||
-        !set_path(document, recovery.path)) {
+    if (!editor_text_set(document->text, recovery.text, recovery.length)) {
+        editor_recovery_destroy(&recovery);
+        return EDITOR_JOURNAL_ERROR;
+    }
+    snippets_clear(document);
+    if (!set_path(document, recovery.path)) {
         editor_recovery_destroy(&recovery);
         return EDITOR_JOURNAL_ERROR;
     }

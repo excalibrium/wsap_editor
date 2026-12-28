@@ -59,6 +59,7 @@ typedef struct wsap_settings {
     uint8_t line_numbers;
     bool inlay_hints;
     bool show_minimap;
+    bool server_side_decorations;
     bool format_on_save;
     uint32_t autosave_ms;
     float left_dock_width;

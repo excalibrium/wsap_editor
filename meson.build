@@ -47,6 +47,7 @@ dl_dep = cc.find_library('dl', required: system == 'linux')
 util_dep = cc.find_library('util', required: false)
 thread_dep = dependency('threads')
 yyjson_dep = dependency('yyjson')
+archive_dep = dependency('libarchive', required: false)
 pcre2_dep = dependency('libpcre2-8', required: get_option('pcre2'))
 git2_dep = dependency('libgit2', required: get_option('git'))
 png_dep = dependency('libpng', required: false)
@@ -68,6 +69,10 @@ feature_defines = []
 if pcre2_dep.found()
     feature_defines += ['-DWSAP_HAS_PCRE2=1']
     feature_deps += [pcre2_dep]
+endif
+if archive_dep.found()
+    feature_defines += ['-DWSAP_HAS_LIBARCHIVE=1']
+    feature_deps += [archive_dep]
 endif
 if git2_dep.found()
     feature_defines += ['-DWSAP_HAS_LIBGIT2=1']
@@ -186,6 +191,7 @@ summary({
     'Vulkan': has_vulkan,
     'wsap_vtcore': true,
     'yyjson': yyjson_dep.found(),
+    'libarchive': archive_dep.found(),
     'PCRE2': pcre2_dep.found(),
     'libgit2': git2_dep.found(),
     'tree-sitter': ts_dep.found(),

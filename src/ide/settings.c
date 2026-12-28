@@ -379,6 +379,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     s->line_numbers = (uint8_t)ln;
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
     load_bool_field(root, "show_minimap", &s->show_minimap);
+    load_bool_field(root, "server_side_decorations", &s->server_side_decorations);
     load_bool_field(root, "format_on_save", &s->format_on_save);
     load_u32_field(root, "autosave_ms", &s->autosave_ms, 0u, 3600000u);
     load_float_field(root, "left_dock_width", &s->left_dock_width, 120.0f, 1200.0f);
@@ -439,6 +440,7 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     yyjson_mut_obj_add_uint(mdoc, root, "line_numbers", s->line_numbers);
     yyjson_mut_obj_add_bool(mdoc, root, "inlay_hints", s->inlay_hints);
     yyjson_mut_obj_add_bool(mdoc, root, "show_minimap", s->show_minimap);
+    yyjson_mut_obj_add_bool(mdoc, root, "server_side_decorations", s->server_side_decorations);
     yyjson_mut_obj_add_bool(mdoc, root, "format_on_save", s->format_on_save);
     yyjson_mut_obj_add_uint(mdoc, root, "autosave_ms", s->autosave_ms);
     yyjson_mut_obj_add_real(mdoc, root, "left_dock_width", (double)s->left_dock_width);

@@ -144,7 +144,8 @@ wsap_search_job *wsap_search_job_start(const char *const *root_dirs,
                                        size_t max_hits,
                                        uint64_t generation);
 
-/* Requests early cancellation of job. Safe to call with NULL. */
+/* Requests early cancellation of job without waiting for the worker. Safe to
+ * call with NULL. */
 void wsap_search_job_cancel(wsap_search_job *job);
 
 /* Returns true once the worker thread has finished. Returns false for NULL or

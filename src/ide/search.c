@@ -1298,9 +1298,8 @@ void wsap_search_job_cancel(wsap_search_job *job)
     if (!job) {
         return;
     }
-    pthread_mutex_lock(&job->mu);
+    /* The worker polls this flag without the mutex, so storing it is lock-free. */
     job->cancel = true;
-    pthread_mutex_unlock(&job->mu);
 }
 
 bool wsap_search_job_is_done(const wsap_search_job *job)

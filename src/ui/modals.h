@@ -56,9 +56,17 @@ void wsap_modals_prompt_text(struct wsap_ide *ide,
 void wsap_modals_open_char_palette(struct wsap_ide *ide);
 
 /* Opens the Extensions & Tooling modal displaying built-in language grammars,
- * live LSP server status, and the active icon pack with a button to switch
- * icon packs. No-op when ide is NULL. */
+ * live LSP server status, the active icon pack with a button to switch icon
+ * packs, and local VSIX snippet installation and snippet picker buttons.
+ * No-op when ide is NULL. */
 void wsap_modals_open_extensions(struct wsap_ide *ide);
+
+/* Opens the VSIX snippet picker filtered to the active editor language.
+ * Confirming an entry expands the snippet and inserts it into the active
+ * editor with its tabstops active. Shows a toast and opens no modal when the
+ * active editor is missing or no snippets are installed. No-op when ide is
+ * NULL. */
+void wsap_modals_open_snippets(struct wsap_ide *ide);
 
 /* Opens an unsaved-changes confirmation dialog with Save, Don't Save, and
  * Cancel actions. Pressing Enter selects Save; Escape or clicking the backdrop
@@ -89,6 +97,12 @@ void wsap_modals_remove_selected(wsap_ide *ide);
 
 /* Refreshes the visible modal list rows after query or filter changes. */
 void wsap_modals_refresh(wsap_ide *ide);
+
+/* Toggles focus between the command filter and arguments field in the open
+ * LSP command selector. Returns false when ide is NULL, the selector is closed,
+ * or the selected command takes no arguments; focus then remains on the command
+ * filter. */
+bool wsap_modals_toggle_lsp_arguments_focus(wsap_ide *ide);
 
 /* Updates the floating which-key chord popup from ide->pending_hints. */
 void wsap_modals_refresh_which_key(wsap_ide *ide);

@@ -3616,6 +3616,40 @@ static void draw_doc_highlights_for_span(wui_tk_paint_context *paint,
     }
 }
 
+static void draw_lsp_doc_highlights_for_span(wui_tk_paint_context *paint,
+                                             const wsap_editor_view *view,
+                                             const wsap_theme *th,
+                                             const char *rbytes, uint64_t rlen,
+                                             const struct wsap_tok *rtoks, size_t nrtoks,
+                                             uint64_t r_start,
+                                             int text_x0, int py, int lh, uint32_t tab_sz,
+                                             const struct span_inlay_hint *sh, size_t nsh)
+{
+    uint64_t r_end = r_start + rlen;
+    for (size_t i = 0u; i < view->doc_highlight_count; i++) {
+        const struct wsap_doc_highlight *h = &view->doc_highlights[i];
+        if (h->end <= r_start || h->start >= r_end) {
+            continue;
+        }
+        uint64_t cs = h->start > r_start ? h->start - r_start : 0u;
+        uint64_t ce = h->end < r_end ? h->end - r_start : rlen;
+        if (ce <= cs) {
+            continue;
+        }
+        int hx = text_x0 - view->scroll_x_px +
+                 line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks,
+                                     cs, tab_sz, sh, nsh, true);
+        int ex = text_x0 - view->scroll_x_px +
+                 line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks,
+                                     ce, tab_sz, sh, nsh, false);
+        float alpha = h->kind == 3 ? 0.24f : (h->kind == 2 ? 0.17f : 0.14f);
+        wui_tk_paint_rounded_rect(
+            paint,
+            (wui_tk_rect2i){ hx - 1, py + 1, (ex - hx > 2 ? ex - hx : 2) + 2, lh - 2 },
+            2, wui_tk_color_scale_alpha(th->accent, alpha));
+    }
+}
+
 static int find_active_param_index(const wsap_editor_view *view, uint64_t caret_off)
 {
     if (!view || !view->doc || caret_off == 0u) {
@@ -4100,6 +4134,9 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     uint64_t hl_self_s = 0u, hl_self_e = 0u;
     bool has_hl_word = find_caret_highlight_word(view, pc, hl_word, &hl_word_len,
                                                  &hl_self_s, &hl_self_e);
+    bool has_lsp_highlights = pc && pc->anchor == pc->head &&
+                              view->doc_highlights && view->doc_highlight_count > 0u &&
+                              view->doc_highlights_rev == doc_rev;
     view->lightbulb_visible = false;
     view->lightbulb_rect = (wui_tk_rect2i){ 0 };
 
@@ -4340,7 +4377,11 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
                     3, wui_tk_color_scale_alpha(th->accent, 0.16f));
             }
 
-            if (has_hl_word && hl_word_len > 0u) {
+            if (has_lsp_highlights) {
+                draw_lsp_doc_highlights_for_span(paint, view, th, rbytes, rlen, use_toks,
+                                                 use_ntoks, r_start, text_x0, py, lh, tab_sz,
+                                                 span_hints, nsh);
+            } else if (has_hl_word && hl_word_len > 0u) {
                 draw_doc_highlights_for_span(paint, view, th, rbytes, rlen, use_toks, use_ntoks,
                                              r_start, hl_word, hl_word_len, hl_self_s, hl_self_e,
                                              text_x0, py, lh, tab_sz, span_hints, nsh);
@@ -5890,6 +5931,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
     wsap_diff_hunks_init(&view->diff_hunks);
     wsap_blame_init(&view->blame);
     wsap_snippets_init(&view->snippets);
+    editor_document_set_snippets(view->doc, &view->snippets);
     wsap_kill_ring_init(&view->kill_ring);
 
     const char *path = editor_document_path(view->doc);
@@ -5941,10 +5983,12 @@ void wsap_editor_view_destroy(wsap_editor_view *view)
     wsap_inlay_hints_free(&view->inlay_hints);
     wsap_diff_hunks_free(&view->diff_hunks);
     wsap_blame_free(&view->blame);
+    editor_document_set_snippets(view->doc, NULL);
     wsap_snippets_free(&view->snippets);
     wsap_kill_ring_free(&view->kill_ring);
     popup_clear_interactive(view);
     free(view->fold_candidates);
+    free(view->doc_highlights);
     free(view->minimap_bands);
     free(view->vim);
     free(view->search_matches);
@@ -6016,6 +6060,54 @@ void wsap_editor_view_set_matches(wsap_editor_view *view,
             view->search_active_index = active_index < count ? active_index : 0u;
         }
     }
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
+                                         const struct wsap_doc_highlight *ranges,
+                                         size_t count, uint64_t revision)
+{
+    if (!view) return;
+    free(view->doc_highlights);
+    view->doc_highlights = NULL;
+    view->doc_highlight_count = 0u;
+    view->doc_highlights_rev = revision;
+    if (ranges && count > 0u) {
+        view->doc_highlights = malloc(count * sizeof(*ranges));
+        if (view->doc_highlights) {
+            size_t kept = 0u;
+            for (size_t i = 0u; i < count; i++) {
+                if (ranges[i].end > ranges[i].start) {
+                    view->doc_highlights[kept++] = ranges[i];
+                }
+            }
+            if (kept == 0u) {
+                free(view->doc_highlights);
+                view->doc_highlights = NULL;
+            } else {
+                view->doc_highlight_count = kept;
+            }
+        }
+    }
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view)
+{
+    if (!view) return;
+    free(view->doc_highlights);
+    view->doc_highlights = NULL;
+    view->doc_highlight_count = 0u;
+    view->doc_highlights_rev = UINT64_MAX;
+    view->doc_highlight_req_id = 0;
+    view->doc_highlight_req_rev = 0u;
+    view->doc_highlight_req_off = 0u;
+    view->doc_highlight_client_id = 0u;
+    view->doc_highlight_seen_off = 0u;
+    view->doc_highlight_seen_rev = 0u;
+    view->doc_highlight_due_ms = 0u;
+    view->doc_highlight_seen_valid = false;
+    view->doc_highlight_due_valid = false;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 

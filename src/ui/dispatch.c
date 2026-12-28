@@ -4176,7 +4176,21 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_RENAME: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        char new_name[sizeof(ide->lsp_args_query)] = { 0 };
+        if (!arg_str(arg_json, "name", new_name, sizeof(new_name))) {
+            (void)arg_str(arg_json, NULL, new_name, sizeof(new_name));
+        }
         if (ev && lsp_ready_or_toast(ide, ev)) {
+            if (new_name[0]) {
+                char *uri = NULL;
+                wsap_lsp_position pos = { 0 };
+                if (active_lsp_pos(ev, &uri, &pos)) {
+                    wsap_lsp_rename(ide->lsp, uri, pos, new_name,
+                                    lsp_workspace_edit_cb, ide);
+                    free(uri);
+                }
+                return true;
+            }
             if (wsap_lsp_supports_prepare_rename(ide->lsp)) {
                 dispatch_lsp_cache *slot = dispatch_cache_for(ide);
                 char *uri = NULL;
@@ -4332,8 +4346,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_modals_open(ide, WSAP_MODAL_LANGUAGES);
         return true;
     case WSAP_ACT_LSP_COMMAND_SELECTOR_TOGGLE_ARGUMENTS_FOCUS:
-        ide->lsp_args_focused = !ide->lsp_args_focused;
-        wsap_ide_show_toast(ide, ide->lsp_args_focused ? "LSP arguments focused" : "LSP command list focused", NULL);
+        (void)wsap_modals_toggle_lsp_arguments_focus(ide);
         return true;
     case WSAP_ACT_LSP_TOOL_TOGGLE_MENU:
         wsap_modals_open(ide, WSAP_MODAL_LSP_COMMANDS);
@@ -4632,8 +4645,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_ide_open_special_tab(ide, WSAP_ITEM_GIT_GRAPH, "Git History", NULL);
         return true;
     case WSAP_ACT_GIT_PANEL_COLLAPSE_SELECTED_ENTRY:
+        wsap_panels_git_set_selected_expanded(ide, false);
+        return true;
     case WSAP_ACT_GIT_PANEL_EXPAND_SELECTED_ENTRY:
-        wsap_panels_rebuild_left(ide);
+        wsap_panels_git_set_selected_expanded(ide, true);
         return true;
     case WSAP_ACT_GIT_PANEL_FIRST_ENTRY:
         ide->git_selected = 0u;
@@ -5013,8 +5028,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         else wsap_modals_open(ide, WSAP_MODAL_OUTLINE);
         return true;
     case WSAP_ACT_OUTLINE_PANEL_COLLAPSE_SELECTED_ENTRY:
+        wsap_panels_outline_set_selected_collapsed(ide, true);
+        return true;
     case WSAP_ACT_OUTLINE_PANEL_EXPAND_SELECTED_ENTRY:
-        wsap_panels_rebuild_left(ide);
+        wsap_panels_outline_set_selected_collapsed(ide, false);
         return true;
     case WSAP_ACT_OUTLINE_PANEL_COPY_PATH: {
         const char *path = active_file_path(ide);
@@ -5480,8 +5497,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
 
     /* --- Settings editor & profile selector --- */
     case WSAP_ACT_SETTINGS_EDITOR_COLLAPSE_NAV_ENTRY:
+        wsap_panels_settings_set_nav_collapsed(ide, true);
+        return true;
     case WSAP_ACT_SETTINGS_EDITOR_EXPAND_NAV_ENTRY:
-        wsap_ide_rebuild_panes(ide);
+        wsap_panels_settings_set_nav_collapsed(ide, false);
         return true;
     case WSAP_ACT_SETTINGS_EDITOR_FOCUS_FILE: {
         int64_t idx = arg_int(arg_json, NULL, 0);

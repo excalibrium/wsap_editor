@@ -7,38 +7,13 @@
 
 #include "ide/actions.h"
 #include "ide/keymap.h"
-
-#define SCRATCH_ROOT "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests/action_coverage"
-
-static void mkdir_p(const char *path)
-{
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            (void)mkdir(buf, 0755);
-            *p = '/';
-        }
-    }
-    (void)mkdir(buf, 0755);
-}
-
-static void isolate_env(void)
-{
-    mkdir_p(SCRATCH_ROOT "/config");
-    mkdir_p(SCRATCH_ROOT "/data");
-    mkdir_p(SCRATCH_ROOT "/cache");
-    mkdir_p(SCRATCH_ROOT "/home");
-    assert(setenv("XDG_CONFIG_HOME", SCRATCH_ROOT "/config", 1) == 0);
-    assert(setenv("XDG_DATA_HOME", SCRATCH_ROOT "/data", 1) == 0);
-    assert(setenv("XDG_CACHE_HOME", SCRATCH_ROOT "/cache", 1) == 0);
-    assert(setenv("HOME", SCRATCH_ROOT "/home", 1) == 0);
-}
+#include "../test_support.h"
 
 int main(void)
 {
-    isolate_env();
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "action-coverage");
+    test_env_isolate(root);
 
     size_t act_count = wsap_action_count();
     assert(act_count == 509u);
@@ -91,6 +66,7 @@ int main(void)
         wsap_keymap_destroy(km);
     }
 
+    test_temp_dir_remove(root);
     printf("action_coverage_test: PASS (actions=%zu, excluded=%zu)\n", act_count, excl_count);
     return 0;
 }

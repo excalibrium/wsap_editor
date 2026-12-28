@@ -2368,7 +2368,7 @@ static char *unwrap_single_top_dir(const char *extract_dir)
         }
     }
     closedir(d);
-    if (count == 1u && only_name) {
+    if (only_name) {
         char *child = path_join(extract_dir, only_name);
         free(only_name);
         if (child && is_dir(child)) {
@@ -2376,7 +2376,6 @@ static char *unwrap_single_top_dir(const char *extract_dir)
         }
         free(child);
     }
-    free(only_name);
     return dup_str(extract_dir);
 }
 
@@ -2694,6 +2693,9 @@ static bool install_execute(wsap_icon_install_job *job,
     char *expanded = expand_tilde_path(spec);
     char *owner = NULL;
     char *repo = NULL;
+    char *url = NULL;
+    char *download = NULL;
+    archive_kind kind = archive_kind_from_name(spec);
     bool ok = false;
 
     if (!extract_dir || !expanded) {
@@ -2718,10 +2720,74 @@ static bool install_execute(wsap_icon_install_job *job,
         free(base);
         content_root = dup_str(extract_dir);
     } else if (is_regular_file(expanded)) {
-        archive_kind kind = archive_kind_from_name(expanded);
-        if (kind == ARCHIVE_UNKNOWN) {
-            kind = archive_kind_from_magic(expanded);
+        slug = slug_from_archive_path(expanded);
+    } else if (expanded[0] == '/' ||
+               strncmp(expanded, "./", 2u) == 0 ||
+               strncmp(expanded, "../", 3u) == 0 ||
+               (!strstr(spec, "://") && kind != ARCHIVE_UNKNOWN)) {
+        snprintf(err, err_cap, "Local path does not exist");
+        goto cleanup;
+    } else if (strstr(spec, "://") != NULL && strncmp(spec, "https://", 8u) != 0) {
+        snprintf(err, err_cap, "Only HTTPS URLs are supported");
+        goto cleanup;
+    } else if (kind == ARCHIVE_UNKNOWN && parse_github_owner_repo(spec, &owner, &repo)) {
+        size_t ucap = strlen(owner) + strlen(repo) + 64u;
+        url = malloc(ucap);
+        if (!url) {
+            snprintf(err, err_cap, "Out of memory");
+            goto cleanup;
         }
+        snprintf(url, ucap, "https://github.com/%s/%s/archive/HEAD.tar.gz", owner, repo);
+        kind = ARCHIVE_TAR_GZ;
+        size_t scap = strlen(owner) + strlen(repo) + 4u;
+        char *raw_slug = malloc(scap);
+        if (raw_slug) {
+            snprintf(raw_slug, scap, "%s-%s", owner, repo);
+            slug = sanitize_slug(raw_slug);
+            free(raw_slug);
+        }
+    } else if (strncmp(spec, "https://", 8u) == 0) {
+        url = dup_str(spec);
+        if (!url) {
+            snprintf(err, err_cap, "Out of memory");
+            goto cleanup;
+        }
+        slug = slug_from_archive_path(spec);
+    } else if (strchr(spec, '.') != NULL && strchr(spec, '/') == NULL) {
+        const char *dot = strchr(spec, '.');
+        char *pub = dup_strn(spec, (size_t)(dot - spec));
+        const char *ext = dot + 1;
+        if (!is_valid_ident(pub) || !is_valid_ident(ext)) {
+            free(pub);
+            snprintf(err, err_cap, "Invalid extension identifier");
+            goto cleanup;
+        }
+        job_set_status(job, false, false, "Querying Open VSX...", NULL);
+        url = fetch_openvsx_download_url(pub, ext);
+        free(pub);
+        if (!url) {
+            snprintf(err, err_cap, "No download available from Open VSX for %s", spec);
+            goto cleanup;
+        }
+        kind = ARCHIVE_ZIP;
+        slug = sanitize_slug(spec);
+    } else {
+        snprintf(err, err_cap, "Unrecognized icon pack specifier");
+        goto cleanup;
+    }
+
+    if (url) {
+        download = path_join(stage, "download.archive");
+        if (!download) {
+            snprintf(err, err_cap, "Out of memory");
+            goto cleanup;
+        }
+        job_set_status(job, false, false, "Downloading icon pack...", NULL);
+        if (!curl_download(url, download, err, err_cap)) goto cleanup;
+    }
+    if (!content_root) {
+        const char *archive = download ? download : expanded;
+        if (kind == ARCHIVE_UNKNOWN) kind = archive_kind_from_magic(archive);
         if (kind == ARCHIVE_UNKNOWN) {
             snprintf(err, err_cap, "Unsupported archive format");
             goto cleanup;
@@ -2732,194 +2798,13 @@ static bool install_execute(wsap_icon_install_job *job,
         }
         job_set_status(job, false, false, "Validating and extracting archive...", NULL);
         if (kind == ARCHIVE_ZIP) {
-            if (!extract_zip_safe(expanded, extract_dir, err, err_cap)) {
-                goto cleanup;
-            }
+            if (!extract_zip_safe(archive, extract_dir, err, err_cap)) goto cleanup;
             content_root = dup_str(extract_dir);
         } else {
-            if (!extract_tar_gz_safe(expanded, extract_dir, err, err_cap)) {
-                goto cleanup;
-            }
+            if (!extract_tar_gz_safe(archive, extract_dir, err, err_cap)) goto cleanup;
             content_root = unwrap_single_top_dir(extract_dir);
         }
-        slug = slug_from_archive_path(expanded);
-    } else if (expanded[0] == '/' ||
-               strncmp(expanded, "./", 2u) == 0 ||
-               strncmp(expanded, "../", 3u) == 0) {
-        snprintf(err, err_cap, "Local path does not exist");
-        goto cleanup;
-    } else if (strstr(spec, "://") != NULL && strncmp(spec, "https://", 8u) != 0) {
-        snprintf(err, err_cap, "Only HTTPS URLs are supported");
-        goto cleanup;
-    } else if (strncmp(spec, "https://", 8u) == 0 &&
-               archive_kind_from_name(spec) != ARCHIVE_UNKNOWN) {
-        archive_kind kind = archive_kind_from_name(spec);
-        char *dl = path_join(stage, kind == ARCHIVE_ZIP ? "download.zip" : "download.tar.gz");
-        if (!dl) {
-            snprintf(err, err_cap, "Out of memory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Downloading icon pack...", NULL);
-        if (!curl_download(spec, dl, err, err_cap)) {
-            free(dl);
-            goto cleanup;
-        }
-        if (mkdir(extract_dir, 0700) != 0) {
-            free(dl);
-            snprintf(err, err_cap, "Failed to create extraction directory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Validating and extracting archive...", NULL);
-        if (kind == ARCHIVE_ZIP) {
-            ok = extract_zip_safe(dl, extract_dir, err, err_cap);
-            content_root = ok ? dup_str(extract_dir) : NULL;
-        } else {
-            ok = extract_tar_gz_safe(dl, extract_dir, err, err_cap);
-            content_root = ok ? unwrap_single_top_dir(extract_dir) : NULL;
-        }
-        free(dl);
-        if (!ok) {
-            goto cleanup;
-        }
-        ok = false;
-        slug = slug_from_archive_path(spec);
-    } else if (parse_github_owner_repo(spec, &owner, &repo)) {
-        size_t ucap = strlen(owner) + strlen(repo) + 64u;
-        char *url = malloc(ucap);
-        char *dl = path_join(stage, "github.tar.gz");
-        if (!url || !dl) {
-            free(url);
-            free(dl);
-            snprintf(err, err_cap, "Out of memory");
-            goto cleanup;
-        }
-        snprintf(url, ucap, "https://github.com/%s/%s/archive/HEAD.tar.gz", owner, repo);
-        job_set_status(job, false, false, "Downloading from GitHub...", NULL);
-        if (!curl_download(url, dl, err, err_cap)) {
-            free(url);
-            free(dl);
-            goto cleanup;
-        }
-        free(url);
-        if (mkdir(extract_dir, 0700) != 0) {
-            free(dl);
-            snprintf(err, err_cap, "Failed to create extraction directory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Validating and extracting archive...", NULL);
-        if (!extract_tar_gz_safe(dl, extract_dir, err, err_cap)) {
-            free(dl);
-            goto cleanup;
-        }
-        free(dl);
-        content_root = unwrap_single_top_dir(extract_dir);
-        size_t scap = strlen(owner) + strlen(repo) + 4u;
-        char *raw_slug = malloc(scap);
-        if (raw_slug) {
-            snprintf(raw_slug, scap, "%s-%s", owner, repo);
-            slug = sanitize_slug(raw_slug);
-            free(raw_slug);
-        }
-    } else if (strncmp(spec, "https://", 8u) == 0) {
-        char *dl = path_join(stage, "download.archive");
-        if (!dl) {
-            snprintf(err, err_cap, "Out of memory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Downloading icon pack...", NULL);
-        if (!curl_download(spec, dl, err, err_cap)) {
-            free(dl);
-            goto cleanup;
-        }
-        archive_kind kind = archive_kind_from_magic(dl);
-        if (kind == ARCHIVE_UNKNOWN) {
-            free(dl);
-            snprintf(err, err_cap, "Downloaded file is not a supported zip or tar.gz archive");
-            goto cleanup;
-        }
-        if (mkdir(extract_dir, 0700) != 0) {
-            free(dl);
-            snprintf(err, err_cap, "Failed to create extraction directory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Validating and extracting archive...", NULL);
-        if (kind == ARCHIVE_ZIP) {
-            ok = extract_zip_safe(dl, extract_dir, err, err_cap);
-            content_root = ok ? dup_str(extract_dir) : NULL;
-        } else {
-            ok = extract_tar_gz_safe(dl, extract_dir, err, err_cap);
-            content_root = ok ? unwrap_single_top_dir(extract_dir) : NULL;
-        }
-        free(dl);
-        if (!ok) {
-            goto cleanup;
-        }
-        ok = false;
-        slug = slug_from_archive_path(spec);
-    } else if (strchr(spec, '.') != NULL && strchr(spec, '/') == NULL) {
-        const char *dot = strchr(spec, '.');
-        char *pub = dup_strn(spec, (size_t)(dot - spec));
-        char *ext = dup_str(dot + 1);
-        if (!is_valid_ident(pub) || !is_valid_ident(ext)) {
-            free(pub);
-            free(ext);
-            snprintf(err, err_cap, "Invalid extension identifier");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Querying Open VSX...", NULL);
-        char *dl_url = fetch_openvsx_download_url(pub, ext);
-        if (!dl_url) {
-            size_t ucap = strlen(pub) * 2u + strlen(ext) + 160u;
-            dl_url = malloc(ucap);
-            if (dl_url) {
-                snprintf(dl_url, ucap,
-                         "https://%s.gallery.vsassets.io/_apis/public/gallery/publisher/%s/"
-                         "extension/%s/latest/assetbyname/Microsoft.VisualStudio.Services.VSIXPackage",
-                         pub, pub, ext);
-            }
-        }
-        char *dl = path_join(stage, "extension.vsix");
-        if (!dl_url || !dl) {
-            free(dl_url);
-            free(dl);
-            free(pub);
-            free(ext);
-            snprintf(err, err_cap, "Out of memory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Downloading extension package...", NULL);
-        bool downloaded = curl_download(dl_url, dl, err, err_cap);
-        free(dl_url);
-        if (!downloaded) {
-            free(dl);
-            free(pub);
-            free(ext);
-            goto cleanup;
-        }
-        if (mkdir(extract_dir, 0700) != 0) {
-            free(dl);
-            free(pub);
-            free(ext);
-            snprintf(err, err_cap, "Failed to create extraction directory");
-            goto cleanup;
-        }
-        job_set_status(job, false, false, "Validating and extracting package...", NULL);
-        bool extracted = extract_zip_safe(dl, extract_dir, err, err_cap);
-        free(dl);
-        if (!extracted) {
-            free(pub);
-            free(ext);
-            goto cleanup;
-        }
-        content_root = dup_str(extract_dir);
-        slug = sanitize_slug(spec);
-        free(pub);
-        free(ext);
-    } else {
-        snprintf(err, err_cap, "Unrecognized icon pack specifier");
-        goto cleanup;
     }
-
     if (!content_root || !slug) {
         snprintf(err, err_cap, "Out of memory");
         goto cleanup;
@@ -2968,6 +2853,8 @@ static bool install_execute(wsap_icon_install_job *job,
     ok = true;
 
 cleanup:
+    free(download);
+    free(url);
     free(owner);
     free(repo);
     free(slug);

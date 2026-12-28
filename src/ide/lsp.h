@@ -24,6 +24,7 @@ typedef enum wsap_lsp_request_kind {
     WSAP_LSP_REQ_TYPE_DEFINITION,
     WSAP_LSP_REQ_IMPLEMENTATION,
     WSAP_LSP_REQ_REFERENCES,
+    WSAP_LSP_REQ_DOCUMENT_HIGHLIGHT,
     WSAP_LSP_REQ_PREPARE_RENAME,
     WSAP_LSP_REQ_RENAME,
     WSAP_LSP_REQ_CODE_ACTION,
@@ -98,6 +99,13 @@ typedef struct wsap_lsp_signature_info {
     char *label;
     char *documentation;
 } wsap_lsp_signature_info;
+
+/* One textDocument/documentHighlight range. kind is 1 for text, 2 for read,
+ * and 3 for write per LSP DocumentHighlightKind. */
+typedef struct wsap_lsp_document_highlight_info {
+    wsap_lsp_range range;
+    int kind;
+} wsap_lsp_document_highlight_info;
 
 /* Parsed payload from textDocument/signatureHelp. */
 typedef struct wsap_lsp_signature_help_info {
@@ -176,6 +184,8 @@ typedef struct wsap_lsp_folding_range_info {
 /* Parsed LSP response delivered to request callbacks. All pointed-to memory is
  * owned by the dispatcher and invalidated as soon as the callback returns. */
 typedef struct wsap_lsp_response {
+    /* Request IDs are unique within a single server session. */
+    uint64_t session_id;
     int64_t id;
     wsap_lsp_request_kind kind;
     bool has_error;
@@ -185,6 +195,9 @@ typedef struct wsap_lsp_response {
 
     wsap_lsp_location *locations;
     size_t location_count;
+
+    wsap_lsp_document_highlight_info *highlights;
+    size_t highlight_count;
 
     wsap_lsp_completion_item *completions;
     size_t completion_count;
@@ -330,6 +343,11 @@ int wsap_lsp_poll_fd(const wsap_lsp_client *client);
 /* Returns true when client has a live server pipe and has not hit EOF. */
 bool wsap_lsp_is_alive(const wsap_lsp_client *client);
 
+/* Returns a process-unique session identifier that changes for every started
+ * client, or 0 when client is NULL. Compare stored identifiers to detect a
+ * replaced server. */
+uint64_t wsap_lsp_client_session_id(const wsap_lsp_client *client);
+
 /* Flushes pending outbound bytes, drains stdout without blocking, parses
  * complete Content-Length framed JSON-RPC messages, and dispatches responses
  * and notifications. Returns the number of messages dispatched, or -1 on EOF
@@ -349,8 +367,10 @@ bool wsap_lsp_initialized(wsap_lsp_client *client);
 bool wsap_lsp_did_open(wsap_lsp_client *client, const char *uri,
                        const char *language_id, const char *text);
 
-/* Sends a full-document textDocument/didChange notification for uri, bumping
- * the tracked version counter. */
+/* Sends a textDocument/didChange notification for uri and bumps the tracked
+ * version counter. Sends an incremental UTF-16 range edit when the server
+ * advertised incremental sync and the client retained a snapshot for uri, and
+ * a full-document update otherwise. */
 bool wsap_lsp_did_change(wsap_lsp_client *client, const char *uri,
                          const char *text);
 
@@ -400,6 +420,16 @@ int64_t wsap_lsp_implementation(wsap_lsp_client *client, const char *uri,
 int64_t wsap_lsp_references(wsap_lsp_client *client, const char *uri,
                             wsap_lsp_position pos, bool include_declaration,
                             wsap_lsp_response_cb cb, void *user_data);
+
+/* Returns true when the server advertised documentHighlightProvider in its
+ * initialize response. Returns false when client is NULL or uninitialized. */
+bool wsap_lsp_supports_document_highlight(const wsap_lsp_client *client);
+
+/* Sends textDocument/documentHighlight. Returns request ID or -1 on failure. */
+int64_t wsap_lsp_document_highlight(wsap_lsp_client *client, const char *uri,
+                                    wsap_lsp_position pos,
+                                    wsap_lsp_response_cb cb,
+                                    void *user_data);
 
 /* Returns true when the server advertised renameProvider.prepareProvider in its
  * initialize response. Returns false when client is NULL or uninitialized. */

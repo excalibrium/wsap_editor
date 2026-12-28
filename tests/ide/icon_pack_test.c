@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "ide/icon_pack.h"
+#include "../test_support.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -28,62 +29,6 @@ static void fmt_path(char *buf, size_t cap, const char *fmt, ...)
     int n = vsnprintf(buf, cap, fmt, ap);
     va_end(ap);
     assert(n >= 0 && (size_t)n < cap);
-}
-
-static void mkdir_p(const char *path)
-{
-    char buf[PATH_MAX];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-                perror("mkdir");
-                exit(1);
-            }
-            *p = '/';
-        }
-    }
-    if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
-        perror("mkdir");
-        exit(1);
-    }
-}
-
-static void write_file(const char *path, const char *content)
-{
-    FILE *f = fopen(path, "wb");
-    assert(f != NULL);
-    size_t len = strlen(content);
-    assert(fwrite(content, 1u, len, f) == len);
-    assert(fclose(f) == 0);
-}
-
-static void remove_tree(const char *path)
-{
-    struct stat st;
-    if (lstat(path, &st) != 0) {
-        return;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        unlink(path);
-        return;
-    }
-    DIR *d = opendir(path);
-    if (!d) {
-        return;
-    }
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-            continue;
-        }
-        char child[PATH_MAX];
-        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-        remove_tree(child);
-    }
-    closedir(d);
-    rmdir(path);
 }
 
 static void wait_install(wsap_icon_install_job *job,
@@ -220,43 +165,22 @@ static bool ends_with(const char *s, const char *suffix)
 int main(void)
 {
     char root[PATH_MAX];
-    const char *base = getenv("WSAP_TEST_TMPDIR");
-    if (!base || !base[0]) {
-        char cwd_buf[PATH_MAX];
-        if (!getcwd(cwd_buf, sizeof(cwd_buf))) {
-            perror("getcwd");
-            return 1;
-        }
-        int rn = snprintf(root, sizeof(root), "%.4000s/wsap_icon_pack_%ld",
-                          cwd_buf, (long)getpid());
-        assert(rn > 0 && (size_t)rn < sizeof(root));
-    } else {
-        int rn = snprintf(root, sizeof(root), "%.4000s/wsap_icon_pack_%ld",
-                          base, (long)getpid());
-        assert(rn > 0 && (size_t)rn < sizeof(root));
-    }
-    remove_tree(root);
-    mkdir_p(root);
+    test_temp_dir_create(root, sizeof(root), "icon-pack");
+    test_env_isolate(root);
 
     char p[PATH_MAX];
-    char xdg_data[PATH_MAX];
     char home_dir[PATH_MAX];
-    fmt_path(xdg_data, sizeof(xdg_data), "%s/xdg_data", root);
-    fmt_path(home_dir, sizeof(home_dir), "%s/home", root);
-    mkdir_p(xdg_data);
-    mkdir_p(home_dir);
-    assert(setenv("XDG_DATA_HOME", xdg_data, 1) == 0);
-    assert(setenv("HOME", home_dir, 1) == 0);
+    test_path_join(home_dir, sizeof(home_dir), root, "home");
 
     /* Escape target outside the VS Code pack directory. */
     fmt_path(p, sizeof(p), "%s/escape.svg", root);
-    write_file(p, "<svg></svg>");
+    test_write_string(p, "<svg></svg>");
 
     /* Synthetic VS Code icon pack. */
     char vsc_dir[PATH_MAX];
     fmt_path(vsc_dir, sizeof(vsc_dir), "%s/vscode_pack", root);
     fmt_path(p, sizeof(p), "%s/svg", vsc_dir);
-    mkdir_p(p);
+    test_mkdir_p(p);
 
     const char *vsc_svgs[] = {
         "file.svg", "file_light.svg", "folder.svg", "folder_open.svg",
@@ -265,11 +189,11 @@ int main(void)
     };
     for (size_t i = 0u; i < sizeof(vsc_svgs) / sizeof(vsc_svgs[0]); i++) {
         fmt_path(p, sizeof(p), "%s/svg/%s", vsc_dir, vsc_svgs[i]);
-        write_file(p, "<svg></svg>");
+        test_write_string(p, "<svg></svg>");
     }
 
     fmt_path(p, sizeof(p), "%s/package.json", vsc_dir);
-    write_file(p,
+    test_write_string(p,
                "{\n"
                "  \"name\": \"test-vscode-icons\",\n"
                "  \"contributes\": {\n"
@@ -280,7 +204,7 @@ int main(void)
                "}\n");
 
     fmt_path(p, sizeof(p), "%s/icons.json", vsc_dir);
-    write_file(p,
+    test_write_string(p,
                "{\n"
                "  \"iconDefinitions\": {\n"
                "    \"_file\": { \"iconPath\": \"./svg/file.svg\" },\n"
@@ -356,19 +280,19 @@ int main(void)
     char zed_dir[PATH_MAX];
     fmt_path(zed_dir, sizeof(zed_dir), "%s/zed_pack", root);
     fmt_path(p, sizeof(p), "%s/icon_themes", zed_dir);
-    mkdir_p(p);
+    test_mkdir_p(p);
     fmt_path(p, sizeof(p), "%s/icons", zed_dir);
-    mkdir_p(p);
+    test_mkdir_p(p);
     const char *zed_svgs[] = {
         "dark_default.svg", "light_default.svg", "rust.svg", "rust_light.svg",
         "cargo.svg", "folder.svg", "folder_open.svg", "src.svg", "src_open.svg"
     };
     for (size_t i = 0u; i < sizeof(zed_svgs) / sizeof(zed_svgs[0]); i++) {
         fmt_path(p, sizeof(p), "%s/icons/%s", zed_dir, zed_svgs[i]);
-        write_file(p, "<svg></svg>");
+        test_write_string(p, "<svg></svg>");
     }
     fmt_path(p, sizeof(p), "%s/icon_themes/test.json", zed_dir);
-    write_file(p,
+    test_write_string(p,
                "{\n"
                "  \"name\": \"Test Zed Icons\",\n"
                "  \"themes\": [\n"
@@ -493,6 +417,42 @@ int main(void)
     wsap_icon_pack_install_destroy(tgz_job);
     assert(wsap_icon_pack_remove("packed_vscode"));
 
+    /* A lone regular file is not a directory to unwrap. */
+    create_tar_gz_from_dir(root, tgz_path, "escape.svg");
+    tgz_job = wsap_icon_pack_install_async(tgz_path, packs_dir);
+    wait_install(tgz_job, &ok, msg, sizeof(msg), installed_theme, sizeof(installed_theme));
+    assert(!ok && strstr(msg, "No valid") != NULL);
+    wsap_icon_pack_install_destroy(tgz_job);
+
+    /* A missing archive is not a GitHub or Open VSX ID. Trap every curl call. */
+    char curl[PATH_MAX], calls[PATH_MAX];
+    test_path_join(curl, sizeof(curl), root, "curl");
+    test_path_join(calls, sizeof(calls), root, "curl.log");
+    test_write_string(curl, "#!/bin/sh\nfor arg do url=$arg; done\n"
+                            "echo \"$url\" >> \"$0.log\"\nexit 1\n");
+    assert(chmod(curl, 0700) == 0);
+    char *original_path = strdup(getenv("PATH"));
+    assert(original_path && setenv("PATH", root, 1) == 0);
+    const char *missing[] = { "missing.vsix", "icons/missing.VSIX", "missing.zip" };
+    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
+        wsap_icon_install_job *job = wsap_icon_pack_install_async(missing[i], packs_dir);
+        wait_install(job, &ok, msg, sizeof(msg), installed_theme, sizeof(installed_theme));
+        assert(!ok && strstr(msg, "Local path") != NULL);
+        wsap_icon_pack_install_destroy(job);
+    }
+    assert(access(calls, F_OK) != 0 && errno == ENOENT);
+    wsap_icon_install_job *remote = wsap_icon_pack_install_async("example.icons", packs_dir);
+    wait_install(remote, &ok, msg, sizeof(msg), installed_theme, sizeof(installed_theme));
+    wsap_icon_pack_install_destroy(remote);
+    assert(!ok && strstr(msg, "Open VSX") != NULL);
+    FILE *requests = fopen(calls, "r");
+    assert(requests && fgets(msg, sizeof(msg), requests));
+    assert(strcmp(msg, "https://open-vsx.org/api/example/icons/latest\n") == 0);
+    assert(fgetc(requests) == EOF);
+    fclose(requests);
+    assert(setenv("PATH", original_path, 1) == 0);
+    free(original_path);
+
     /* Specifier validation rejects insecure URLs and traversal IDs without network calls. */
     const char *bad_specs[] = {
         "http://example.com/icons.zip",
@@ -513,17 +473,17 @@ int main(void)
     char nested_vsc[PATH_MAX];
     fmt_path(nested_vsc, sizeof(nested_vsc), "%s/nested_vsc", root);
     fmt_path(p, sizeof(p), "%s/themes", nested_vsc);
-    mkdir_p(p);
+    test_mkdir_p(p);
     fmt_path(p, sizeof(p), "%s/icons", nested_vsc);
-    mkdir_p(p);
+    test_mkdir_p(p);
     fmt_path(p, sizeof(p), "%s/icons/ok.svg", nested_vsc);
-    write_file(p, "<svg></svg>");
+    test_write_string(p, "<svg></svg>");
     fmt_path(p, sizeof(p), "%s/package.json", nested_vsc);
-    write_file(p,
+    test_write_string(p,
                "{\"name\":\"nested\",\"contributes\":{\"iconThemes\":["
                "{\"label\":\"Nested Icons\",\"path\":\"./themes/icons.json\"}]}}");
     fmt_path(p, sizeof(p), "%s/themes/icons.json", nested_vsc);
-    write_file(p,
+    test_write_string(p,
                "{\"iconDefinitions\":{"
                "\"_ok\":{\"iconPath\":\"../icons/ok.svg\"},"
                "\"_bad\":{\"iconPath\":\"../../escape.svg\"}},"
@@ -537,27 +497,27 @@ int main(void)
     /* Discovery finds VS Code, Zed (skipping non-icon extensions), and deduplicates. */
     char vsc_ext[PATH_MAX];
     fmt_path(vsc_ext, sizeof(vsc_ext), "%s/.vscode/extensions/pub.nested-1.0.0", home_dir);
-    mkdir_p(vsc_ext);
+    test_mkdir_p(vsc_ext);
     fmt_path(p, sizeof(p), "%s/package.json", vsc_ext);
-    write_file(p,
+    test_write_string(p,
                "{\"name\":\"nested\",\"contributes\":{\"iconThemes\":["
                "{\"label\":\"Home VS Code\",\"path\":\"./t.json\"}]}}");
     fmt_path(p, sizeof(p), "%s/t.json", vsc_ext);
-    write_file(p, "{\"iconDefinitions\":{}}");
+    test_write_string(p, "{\"iconDefinitions\":{}}");
 
     char zed_ext[PATH_MAX];
     fmt_path(zed_ext, sizeof(zed_ext), "%s/.local/share/zed/extensions/installed/my-zed", home_dir);
     fmt_path(p, sizeof(p), "%s/icon_themes", zed_ext);
-    mkdir_p(p);
+    test_mkdir_p(p);
     fmt_path(p, sizeof(p), "%s/icon_themes/z.json", zed_ext);
-    write_file(p, "{\"name\":\"Home Zed\",\"themes\":[{\"name\":\"Z\",\"appearance\":\"dark\"}]}");
+    test_write_string(p, "{\"name\":\"Home Zed\",\"themes\":[{\"name\":\"Z\",\"appearance\":\"dark\"}]}");
     fmt_path(p, sizeof(p), "%s/icon_themes/not_a_theme.json", zed_ext);
-    write_file(p, "{\"foo\":123}");
+    test_write_string(p, "{\"foo\":123}");
 
     char zed_non_icon[PATH_MAX];
     fmt_path(zed_non_icon, sizeof(zed_non_icon),
              "%s/.local/share/zed/extensions/installed/plain-ext", home_dir);
-    mkdir_p(zed_non_icon);
+    test_mkdir_p(zed_non_icon);
 
     size_t dcount = wsap_icon_pack_discover(&infos);
     assert(dcount == 2u);
@@ -572,9 +532,9 @@ int main(void)
     /* Large pack (2,200 extension entries) lookup check. */
     char big_dir[PATH_MAX];
     fmt_path(big_dir, sizeof(big_dir), "%s/big_pack", root);
-    mkdir_p(big_dir);
+    test_mkdir_p(big_dir);
     fmt_path(p, sizeof(p), "%s/item.svg", big_dir);
-    write_file(p, "<svg></svg>");
+    test_write_string(p, "<svg></svg>");
     fmt_path(p, sizeof(p), "%s/big.json", big_dir);
     FILE *bf = fopen(p, "wb");
     assert(bf != NULL);
@@ -592,7 +552,7 @@ int main(void)
     wsap_icon_pack_destroy(big);
 
     free(packs_dir);
-    remove_tree(root);
+    test_temp_dir_remove(root);
     printf("icon_pack_test: ok\n");
     return 0;
 }

@@ -9,34 +9,7 @@
 
 #include "ide/actions.h"
 #include "ide/keymap.h"
-
-#define SCRATCH_ROOT "/mnt/HDD/GitHub/guistuff/.scratch/wsap-editor-tests/keymap"
-
-static void mkdir_p(const char *path)
-{
-    char buf[1024];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            (void)mkdir(buf, 0755);
-            *p = '/';
-        }
-    }
-    (void)mkdir(buf, 0755);
-}
-
-static void isolate_env(void)
-{
-    mkdir_p(SCRATCH_ROOT "/config");
-    mkdir_p(SCRATCH_ROOT "/data");
-    mkdir_p(SCRATCH_ROOT "/cache");
-    mkdir_p(SCRATCH_ROOT "/home");
-    assert(setenv("XDG_CONFIG_HOME", SCRATCH_ROOT "/config", 1) == 0);
-    assert(setenv("XDG_DATA_HOME", SCRATCH_ROOT "/data", 1) == 0);
-    assert(setenv("XDG_CACHE_HOME", SCRATCH_ROOT "/cache", 1) == 0);
-    assert(setenv("HOME", SCRATCH_ROOT "/home", 1) == 0);
-}
+#include "../test_support.h"
 
 static void test_keystroke_parse_and_format(void)
 {
@@ -179,7 +152,7 @@ static void test_context_expressions(void)
     assert(bad == NULL && err[0] != '\0');
 }
 
-static void test_resolve_unbind_hints_and_save(void)
+static void test_resolve_unbind_hints_and_save(const char *root)
 {
     const char *jsonc =
         "[\n"
@@ -252,7 +225,9 @@ static void test_resolve_unbind_hints_and_save(void)
     assert(wsap_keymap_add_binding(km, "Editor", "ctrl-alt-t", "terminal_panel::Toggle", "{\"focus\":true}", true, &added_idx));
     assert(wsap_keymap_edit_binding(km, added_idx, "Editor", "ctrl-alt-t", "workspace::NewTerminal", "{\"split\":false}"));
 
-    const char *save_path = SCRATCH_ROOT "/config/wsap_editor/keymap.json";
+    char save_path[PATH_MAX];
+    test_path_join(save_path, sizeof(save_path), root,
+                   "config/wsap_editor/keymap.json");
     assert(wsap_keymap_save_user(km, save_path));
 
     wsap_keymap *reloaded = wsap_keymap_create();
@@ -281,11 +256,14 @@ static void test_load_defaults(void)
 
 int main(void)
 {
-    isolate_env();
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "keymap");
+    test_env_isolate(root);
     test_keystroke_parse_and_format();
     test_context_expressions();
-    test_resolve_unbind_hints_and_save();
+    test_resolve_unbind_hints_and_save(root);
     test_load_defaults();
+    test_temp_dir_remove(root);
     printf("keymap_test: PASS\n");
     return 0;
 }

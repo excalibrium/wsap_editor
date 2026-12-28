@@ -29,8 +29,10 @@ ide_test_src = files(
     'ide/git_test.c',
     'ide/icon_pack_test.c',
     'ide/keymap_test.c',
+    'ide/lsp_test.c',
     'ide/project_test.c',
     'ide/search_test.c',
+    'ide/snippets_test.c',
     'ide/symbol_index_test.c',
     'ide/tasks_test.c',
     'ide/viewers_test.c',
@@ -54,20 +56,20 @@ terminal_test = executable(
 )
 test('terminal_test', terminal_test)
 
-ui_test = executable(
-    'ui_dispatch_test',
-    files('ui/dispatch_test.c'),
-    link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
-    include_directories: inc,
-    dependencies: ui_deps,
+ui_test_src = files(
+    'ui/chrome_test.c',
+    'ui/dispatch_test.c',
+    'ui/dnd_test.c',
+    'ui/lsp_commands_test.c',
+    'ui/panels_test.c',
+    'ui/save_test.c',
+    'ui/snippet_test.c',
 )
-test('ui_dispatch_test', ui_test)
 
-ui_dnd_test = executable(
-    'ui_dnd_test',
-    files('ui/dnd_test.c'),
-    link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
-    include_directories: inc,
-    dependencies: ui_deps,
-)
-test('ui_dnd_test', ui_dnd_test)
+foreach source : ui_test_src
+    name = 'ui_' + fs.stem(source)
+    test(name, executable(name, source,
+                          link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
+                          include_directories: inc,
+                          dependencies: ui_deps))
+endforeach

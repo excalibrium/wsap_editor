@@ -1,0 +1,292 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include <assert.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ide/lsp.h"
+#include "../test_support.h"
+
+static bool read_frame(FILE *in, char **out_body, size_t *out_len)
+{
+    size_t content_len = 0u;
+    char line[512];
+    for (;;) {
+        if (!fgets(line, sizeof(line), in)) return false;
+        if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0) break;
+        if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            content_len = (size_t)strtoul(line + 15, NULL, 10);
+        }
+    }
+    if (content_len == 0u) return false;
+    char *body = malloc(content_len + 1u);
+    if (!body) return false;
+    size_t got = fread(body, 1u, content_len, in);
+    if (got != content_len) {
+        free(body);
+        return false;
+    }
+    body[got] = '\0';
+    *out_body = body;
+    *out_len = got;
+    return true;
+}
+
+static void write_frame(FILE *out, const char *body)
+{
+    size_t len = strlen(body);
+    fprintf(out, "Content-Length: %zu\r\n\r\n", len);
+    fwrite(body, 1u, len, out);
+    fflush(out);
+}
+
+static const char *json_method(const char *body)
+{
+    const char *p = strstr(body, "\"method\":\"");
+    if (!p) return NULL;
+    return p + 10;
+}
+
+static bool json_method_is(const char *body, const char *method)
+{
+    const char *m = json_method(body);
+    if (!m) return false;
+    size_t n = strlen(method);
+    return strncmp(m, method, n) == 0 && m[n] == '"';
+}
+
+static long long json_request_id(const char *body)
+{
+    const char *p = strstr(body, "\"id\":");
+    if (!p) return -1;
+    return strtoll(p + 5, NULL, 10);
+}
+
+static int fake_lsp_server(int argc, char **argv)
+{
+    const char *log_path = argc > 2 ? argv[2] : NULL;
+    bool no_highlight = argc > 3 && strcmp(argv[3], "no-highlight") == 0;
+    char *body = NULL;
+    size_t len = 0u;
+    while (read_frame(stdin, &body, &len)) {
+        if (json_method_is(body, "initialize")) {
+            long long id = json_request_id(body);
+            char reply[512];
+            if (no_highlight) {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
+                         "{\"textDocumentSync\":{\"change\":2}}}}",
+                         id);
+            } else {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
+                         "{\"textDocumentSync\":{\"change\":2},"
+                         "\"documentHighlightProvider\":true}}}",
+                         id);
+            }
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/didChange")) {
+            if (log_path) {
+                FILE *fp = fopen(log_path, "wb");
+                if (fp) {
+                    fwrite(body, 1u, len, fp);
+                    fclose(fp);
+                }
+            }
+        } else if (json_method_is(body, "textDocument/documentHighlight")) {
+            long long id = json_request_id(body);
+            char reply[768];
+            if (strstr(body, "\"character\":9")) {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"error\":{\"code\":-32601,"
+                         "\"message\":\"Method not found\"}}",
+                         id);
+            } else {
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":["
+                         "{\"range\":{\"start\":{\"line\":0,\"character\":4},"
+                         "\"end\":{\"line\":0,\"character\":7}},\"kind\":3},"
+                         "{\"range\":{\"start\":{\"line\":1,\"character\":0},"
+                         "\"end\":{\"line\":1,\"character\":3}},\"kind\":2}]}",
+                         id);
+            }
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "shutdown")) {
+            long long id = json_request_id(body);
+            char reply[160];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":null}", id);
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "exit")) {
+            free(body);
+            return 0;
+        }
+        free(body);
+        body = NULL;
+    }
+    return 0;
+}
+
+static void pump_until(wsap_lsp_client *client, const int *flag)
+{
+    for (int i = 0; i < 400 && !*flag; i++) {
+        int n = wsap_lsp_poll(client);
+        if (n < 0) break;
+        struct timespec ts = { 0, 5000000L };
+        nanosleep(&ts, NULL);
+    }
+    assert(*flag);
+}
+
+static void on_init(const wsap_lsp_response *resp, void *ud)
+{
+    int *calls = ud;
+    assert(resp && !resp->has_error);
+    assert(resp->kind == WSAP_LSP_REQ_INITIALIZE);
+    (*calls)++;
+}
+
+struct highlight_result {
+    uint64_t session_id;
+    int calls;
+    bool has_error;
+    int error_code;
+    size_t count;
+    int kind[4];
+    uint32_t start_line[4];
+    uint32_t start_char[4];
+    uint32_t end_line[4];
+    uint32_t end_char[4];
+};
+
+static void on_highlight(const wsap_lsp_response *resp, void *ud)
+{
+    struct highlight_result *res = ud;
+    assert(resp);
+    assert(resp->kind == WSAP_LSP_REQ_DOCUMENT_HIGHLIGHT);
+    res->session_id = resp->session_id;
+    res->has_error = resp->has_error;
+    res->error_code = resp->error_code;
+    res->count = resp->highlight_count;
+    assert(resp->highlight_count <= 4u);
+    for (size_t i = 0u; i < resp->highlight_count; i++) {
+        res->kind[i] = resp->highlights[i].kind;
+        res->start_line[i] = resp->highlights[i].range.start.line;
+        res->start_char[i] = resp->highlights[i].range.start.character;
+        res->end_line[i] = resp->highlights[i].range.end.line;
+        res->end_char[i] = resp->highlights[i].range.end.character;
+    }
+    res->calls++;
+}
+
+static void test_uri_conversion(void)
+{
+    assert(wsap_lsp_path_to_uri("relative.c") == NULL);
+    assert(wsap_lsp_uri_to_path("https://example.com/x.c") == NULL);
+    char *uri = wsap_lsp_path_to_uri("/home/user/a b-\xc3\xa9.c");
+    assert(uri != NULL);
+    assert(strcmp(uri, "file:///home/user/a%20b-%C3%A9.c") == 0);
+    char *path = wsap_lsp_uri_to_path(uri);
+    assert(path != NULL && strcmp(path, "/home/user/a b-\xc3\xa9.c") == 0);
+    free(path);
+    free(uri);
+    assert(!wsap_lsp_supports_document_highlight(NULL));
+    assert(wsap_lsp_document_highlight(NULL, "file:///x.c",
+                                       (wsap_lsp_position){ 0, 0 }, NULL, NULL) < 0);
+}
+
+static void test_document_highlight_request(const char *self_exe, const char *root,
+                                           const char *change_log, bool supported)
+{
+    wsap_lsp_client *client = NULL;
+    const char *args[3];
+    size_t arg_count = 0u;
+    args[arg_count++] = "--fake-lsp";
+    args[arg_count++] = change_log;
+    if (!supported) args[arg_count++] = "no-highlight";
+    assert(wsap_lsp_start(self_exe, args, arg_count, root, NULL, &client));
+    assert(client != NULL);
+    assert(!wsap_lsp_supports_document_highlight(client));
+
+    int init_calls = 0;
+    int64_t init_id = wsap_lsp_initialize(client, on_init, &init_calls);
+    assert(init_id > 0);
+    pump_until(client, &init_calls);
+    assert(init_calls == 1);
+    assert(wsap_lsp_supports_document_highlight(client) == supported);
+    if (!supported) {
+        wsap_lsp_destroy(client);
+        return;
+    }
+
+    const char *uri = "file:///project/example.c";
+    const char *before = "a\xf0\x9f\x98\x80" "b\n";
+    const char *after = "a\xf0\x9f\x98\x80" "Xb\n";
+    assert(wsap_lsp_did_open(client, uri, "c", before));
+    assert(wsap_lsp_did_change(client, uri, after));
+
+    struct highlight_result res = { 0 };
+    int64_t req_id = wsap_lsp_document_highlight(
+        client, uri, (wsap_lsp_position){ 0, 4 }, on_highlight, &res);
+    assert(req_id > 0);
+    pump_until(client, &res.calls);
+    assert(!res.has_error);
+    assert(res.session_id != 0u && res.session_id == wsap_lsp_client_session_id(client));
+    assert(res.count == 2u);
+    assert(res.kind[0] == 3 && res.start_line[0] == 0 && res.start_char[0] == 4 &&
+           res.end_line[0] == 0 && res.end_char[0] == 7);
+    assert(res.kind[1] == 2 && res.start_line[1] == 1 && res.start_char[1] == 0 &&
+           res.end_line[1] == 1 && res.end_char[1] == 3);
+
+    /* The fake server processed didChange before the highlight request, so the
+     * logged payload must hold the incremental UTF-16 edit after the emoji. */
+    FILE *fp = fopen(change_log, "rb");
+    assert(fp != NULL);
+    char logged[4096];
+    size_t got = fread(logged, 1u, sizeof(logged) - 1u, fp);
+    fclose(fp);
+    logged[got] = '\0';
+    assert(strstr(logged, "\"method\":\"textDocument/didChange\"") != NULL);
+    assert(strstr(logged, "\"character\":3") != NULL);
+    assert(strstr(logged, "\"text\":\"X\"") != NULL);
+    assert(strstr(logged, "\"character\":5") == NULL);
+
+    struct highlight_result err = { 0 };
+    int64_t err_id = wsap_lsp_document_highlight(
+        client, uri, (wsap_lsp_position){ 0, 9 }, on_highlight, &err);
+    assert(err_id > 0);
+    pump_until(client, &err.calls);
+    assert(err.has_error && err.error_code == -32601);
+    wsap_lsp_destroy(client);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
+        return fake_lsp_server(argc, argv);
+    }
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "lsp");
+    test_env_isolate(root);
+    char change_log[PATH_MAX];
+    test_path_join(change_log, sizeof(change_log), root, "last_change.json");
+
+    char self_exe[PATH_MAX];
+    assert(realpath(argv[0], self_exe) != NULL);
+
+    test_uri_conversion();
+    test_document_highlight_request(self_exe, root, change_log, true);
+    test_document_highlight_request(self_exe, root, change_log, false);
+    test_temp_dir_remove(root);
+    return 0;
+}
