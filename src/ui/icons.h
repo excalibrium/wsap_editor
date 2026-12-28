@@ -10,8 +10,7 @@ struct wui_tk_widget;
 struct wsap_theme;
 struct wsap_icon_pack;
 
-/* Built-in monochrome stroke icons rasterized via librsvg and cached by
- * (icon id, tint color, pixel size). */
+/* Built-in stroke icons cached by icon ID, tint color, and pixel size. */
 typedef enum wsap_icon_id {
     WSAP_ICON_CHEVRON_RIGHT = 0,
     WSAP_ICON_CHEVRON_DOWN,
@@ -53,8 +52,8 @@ void wsap_icon_cache_destroy(wsap_icon_cache *cache);
 
 /* Returns a borrowed wui_tk_image_ref for id tinted to color at size_px by
  * size_px, rasterizing and caching on first miss. The returned pixels remain
- * valid until cache is destroyed. Returns false when rasterization is
- * unavailable (e.g., built without librsvg) or allocation fails. */
+ * valid until cache is destroyed. Returns false if rasterization or
+ * allocation fails. */
 bool wsap_icon_cache_get(wsap_icon_cache *cache,
                          wsap_icon_id id,
                          wui_tk_color color,
@@ -68,23 +67,14 @@ void wsap_icon_for_file(const struct wsap_theme *theme,
                         wsap_icon_id *out_id,
                         wui_tk_color *out_color);
 
-/* Appends a fixed-slot row containing a cached SVG icon to parent. Promotes
- * 14 px requests to 16 px for "ide-tree-icon-slot" and "ide-row-icon" so
- * 16x16 icons render unscaled. */
+/* Appends an icon slot that borrows cache and resolves size_px in logical pixels
+ * at layout. Tree and row slots promote 14 px requests to 16 px. */
 void wsap_icon_add_widget(wsap_icon_cache *cache,
                           struct wui_tk_widget *parent,
                           wsap_icon_id id,
                           wui_tk_color color,
                           uint32_t size_px,
                           const char *slot_cls);
-
-/* Sets the device pixel ratio used by wsap_icon_add_widget(),
- * wsap_icon_add_file(), and wsap_icon_add_folder() when sizing and rasterizing
- * icons. Non-finite or non-positive values fall back to 1.0f. */
-void wsap_icon_cache_set_dpr(wsap_icon_cache *cache, float dpr);
-
-/* Returns the device pixel ratio configured on cache, or 1.0f when NULL. */
-float wsap_icon_cache_dpr(const wsap_icon_cache *cache);
 
 /* Attaches or clears the active external icon pack borrowed by cache. Evicts
  * cached external-pack SVG bitmaps whenever pack changes. */
@@ -102,9 +92,8 @@ bool wsap_icon_cache_get_path(wsap_icon_cache *cache,
                               uint32_t size_px,
                               wui_tk_image_ref *out_ref);
 
-/* Appends a file icon using the active icon pack when matched, falling back to
- * built-in themed stroke icons. Promotes 14 px requests to 16 px for
- * "ide-tree-icon-slot" and "ide-row-icon" so 16x16 icons render unscaled. */
+/* Appends a file icon that borrows cache and follows wsap_icon_add_widget()
+ * sizing. Falls back to a themed built-in icon if the pack has no usable SVG. */
 void wsap_icon_add_file(wsap_icon_cache *cache,
                         const struct wsap_theme *theme,
                         struct wui_tk_widget *parent,
@@ -112,10 +101,8 @@ void wsap_icon_add_file(wsap_icon_cache *cache,
                         uint32_t size_px,
                         const char *slot_cls);
 
-/* Appends a folder icon using the active icon pack when matched, falling back
- * to built-in folder stroke icons tinted with fallback_tint. Promotes 14 px
- * requests to 16 px for "ide-tree-icon-slot" and "ide-row-icon" so 16x16 icons
- * render unscaled. */
+/* Appends a folder icon with the same sizing and cache lifetime as a file
+ * icon. Tints the built-in fallback with fallback_tint. */
 void wsap_icon_add_folder(wsap_icon_cache *cache,
                           const struct wsap_theme *theme,
                           struct wui_tk_widget *parent,

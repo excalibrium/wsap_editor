@@ -25,6 +25,8 @@ struct wsap_term {
     size_t write_cap;
     int cols;
     int rows;
+    int cell_w;
+    int cell_h;
     int scroll_offset;
     bool has_selection;
     int sel_start_col;

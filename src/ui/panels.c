@@ -4,12 +4,14 @@
 
 #include <ctype.h>
 #include <fnmatch.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wui_tk/custom.h>
 #include "ui/icons.h"
 
 #include "editor/annotations.h"
@@ -621,11 +623,11 @@ static void panel_ticker_destroy(wui_tk_widget *widget)
     ps->ticker = NULL;
 }
 
-static wui_tk_vec2i panel_ticker_measure(const wui_tk_widget *widget, wui_tk_constraints c)
+static wui_tk_vec2f panel_ticker_measure(const wui_tk_widget *widget, wui_tk_constraintsf c)
 {
     (void)widget;
     (void)c;
-    return (wui_tk_vec2i){ 0, 0 };
+    return (wui_tk_vec2f){ 0, 0 };
 }
 
 static const wui_tk_widget_ops WSAP_PANEL_TICKER_OPS = {
@@ -908,11 +910,11 @@ typedef struct dock_tab_indicator {
     uint32_t now_ms;
 } dock_tab_indicator;
 
-static wui_tk_vec2i dock_ind_measure(const wui_tk_widget *widget, wui_tk_constraints c)
+static wui_tk_vec2f dock_ind_measure(const wui_tk_widget *widget, wui_tk_constraintsf c)
 {
     (void)widget;
-    int32_t w = (c.max.x > 0 && c.max.x < INT32_MAX) ? c.max.x : 0;
-    return (wui_tk_vec2i){ w, 2 };
+    float w = c.max.x > 0 && isfinite(c.max.x) ? c.max.x : 0;
+    return (wui_tk_vec2f){ w, 2 };
 }
 
 static void dock_ind_style_changed(wui_tk_widget *widget)
@@ -1109,7 +1111,7 @@ static const wui_tk_widget_ops WSAP_DOCK_INDICATOR_OPS = {
     .measure = dock_ind_measure,
     .style_changed = dock_ind_style_changed,
     .tick = dock_ind_tick,
-    .paint = dock_ind_paint,
+    .paint_px = dock_ind_paint,
 };
 
 static dock_tab_indicator *add_dock_tab_indicator(wsap_ide *ide, wui_tk_widget *parent,
@@ -1297,21 +1299,10 @@ static void apply_layout_settings(wsap_ide *ide)
     if (!ide) {
         return;
     }
-    if (ide->dock_left) {
-        wui_tk_widget_set_fixed_size(
-            ide->dock_left, (wui_tk_vec2i){ (int)ide->settings.left_dock_width, 0 });
-        wui_tk_widget_set_hidden(ide->dock_left, !ide->settings.left_dock_open);
-    }
-    if (ide->dock_right) {
-        wui_tk_widget_set_fixed_size(
-            ide->dock_right, (wui_tk_vec2i){ (int)ide->settings.right_dock_width, 0 });
-        wui_tk_widget_set_hidden(ide->dock_right, !ide->settings.right_dock_open);
-    }
-    if (ide->dock_bottom) {
-        wui_tk_widget_set_fixed_size(
-            ide->dock_bottom, (wui_tk_vec2i){ 0, (int)ide->settings.bottom_dock_height });
-        wui_tk_widget_set_hidden(ide->dock_bottom, !ide->settings.bottom_dock_open);
-    }
+    wsap_ide_sync_dock_sizes(ide);
+    wui_tk_widget_set_hidden(ide->dock_left, !ide->settings.left_dock_open);
+    wui_tk_widget_set_hidden(ide->dock_right, !ide->settings.right_dock_open);
+    wui_tk_widget_set_hidden(ide->dock_bottom, !ide->settings.bottom_dock_open);
 }
 
 static void sync_all_settings(wsap_ide *ide)
@@ -5948,22 +5939,11 @@ static void add_settings_stepper(wui_tk_widget *parent, const char *label,
                 "Increase", settings_step_cb, ide, (uintptr_t)inc_id);
 }
 
-typedef struct settings_focus_bar {
-    wui_tk_widget widget;
-    wsap_ide *ide;
-} settings_focus_bar;
-
-static void settings_focus_bar_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void settings_focus_bar_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
-    const settings_focus_bar *fb = (const settings_focus_bar *)widget;
-    wui_tk_rect2i b = wui_tk_paint_bounds(paint);
-    if (b.width <= 0 || b.height <= 0) {
-        return;
-    }
-    wui_tk_color accent = (fb->ide && fb->ide->theme)
-        ? fb->ide->theme->accent
-        : wui_tk_rgb(97, 175, 239);
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, b.width, b.height }, accent);
+    const wsap_ide *ide = widget->userdata;
+    wui_tk_color accent = ide && ide->theme ? ide->theme->accent : wui_tk_rgb(97, 175, 239);
+    (void)wui_tk_canvas_rect(canvas, canvas->bounds, accent);
 }
 
 static const wui_tk_widget_ops WSAP_SETTINGS_FOCUS_BAR_OPS = {
@@ -5990,15 +5970,14 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
     wui_tk_widget *nav_outer = wui_tk_row_new(root);
     wui_tk_widget_set_fixed_size(nav_outer, (wui_tk_vec2i){ 200, 0 });
     if (ide->settings_focus_nav) {
-        settings_focus_bar *fb = calloc(1u, sizeof(*fb));
-        if (fb) {
-            fb->ide = ide;
-            wui_tk_widget_init(&fb->widget, &WSAP_SETTINGS_FOCUS_BAR_OPS, fb);
-            fb->widget.impl.owns_storage = true;
-            wui_tk_widget_set_pointer_transparent(&fb->widget, true);
-            wui_tk_widget_set_fixed_size(&fb->widget, (wui_tk_vec2i){ 2, 0 });
-            if (!wui_tk_widget_add_child(nav_outer, &fb->widget)) {
-                wui_tk_widget_destroy(&fb->widget);
+        wui_tk_widget *bar = calloc(1u, sizeof(*bar));
+        if (bar) {
+            wui_tk_widget_init(bar, &WSAP_SETTINGS_FOCUS_BAR_OPS, ide);
+            bar->impl.owns_storage = true;
+            wui_tk_widget_set_pointer_transparent(bar, true);
+            wui_tk_widget_set_fixed_size(bar, (wui_tk_vec2i){ 2, 0 });
+            if (!wui_tk_widget_add_child(nav_outer, bar)) {
+                wui_tk_widget_destroy(bar);
             }
         }
     }

@@ -35,10 +35,9 @@ add_project_link_arguments(
 asset_defines = [
     '-DWSAP_EDITOR_DATADIR="' + (get_option('prefix') / get_option('datadir') / 'wsap_editor') + '"',
 ]
+dev_assets_arg = '-DWSAP_EDITOR_DEV_ASSETS_DIR="' + (meson.project_source_root() / 'assets') + '"'
 if get_option('dev_paths')
-    asset_defines += [
-        '-DWSAP_EDITOR_DEV_ASSETS_DIR="' + (meson.project_source_root() / 'assets') + '"',
-    ]
+    asset_defines += [dev_assets_arg]
 endif
 add_project_arguments(asset_defines, language: 'c')
 
@@ -114,7 +113,9 @@ if webp_dep.found()
     feature_defines += ['-DWSAP_HAS_LIBWEBP=1']
     feature_deps += [webp_dep]
 endif
-if rsvg_dep.found() and cairo_dep.found()
+has_rsvg = rsvg_dep.found() and cairo_dep.found()
+use_appkit_icons = system == 'darwin' and not has_rsvg
+if has_rsvg
     feature_defines += ['-DWSAP_HAS_RSVG=1']
     feature_deps += [rsvg_dep, cairo_dep]
 endif
@@ -184,6 +185,10 @@ ui_deps = [
 if has_vulkan
     ui_deps += [vulkan_dep]
 endif
+if use_appkit_icons
+    add_languages('objc', native: false)
+    ui_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreGraphics'])]
+endif
 
 subdir('src')
 if get_option('tests')
@@ -207,5 +212,5 @@ summary({
     'libpng': png_dep.found(),
     'libjpeg': jpeg_dep.found(),
     'libwebp': webp_dep.found(),
-    'librsvg': rsvg_dep.found() and cairo_dep.found(),
+    'librsvg': has_rsvg,
 }, section: 'wsap_editor', bool_yn: true)

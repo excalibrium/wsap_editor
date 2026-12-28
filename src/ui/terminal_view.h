@@ -7,6 +7,7 @@
 #include <wui_tk/view.h>
 
 #include "terminal/terminal.h"
+#include "ui/mono.h"
 #include "ui/theme.h"
 
 /* Invoked when the user Ctrl+Clicks a detected file:line[:col] reference. */
@@ -19,9 +20,12 @@ typedef struct wsap_terminal_view {
     struct wsap_term *term;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int font_size_px;
+    int font_size_px; /* Logical pixels. */
+    wsap_mono_metrics mono;
+    /* Device pixels. */
+    int pad_x;
+    int pad_y;
     int cell_w;
-    float cell_wf;
     int cell_h;
     bool selecting;
     bool sel_drag_started;

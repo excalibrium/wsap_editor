@@ -46,10 +46,15 @@ ide_test_src = files(
 
 foreach source : ide_test_src
     name = 'ide_' + fs.stem(source)
+    args = test_support_args
+    # Only the coverage test reads the source keymaps for all three platforms.
+    if name == 'ide_action_coverage_test' and not get_option('dev_paths')
+        args += [dev_assets_arg]
+    endif
     test(name, executable(name, source,
                           link_with: [ide_lib, editor_lib],
                           include_directories: inc,
-                          c_args: test_support_args,
+                          c_args: args,
                           dependencies: feature_deps))
 endforeach
 
@@ -67,11 +72,18 @@ ui_test_src = files(
     'ui/chrome_test.c',
     'ui/dispatch_test.c',
     'ui/dnd_test.c',
+    'ui/editor_scale_test.c',
     'ui/lsp_commands_test.c',
     'ui/panels_test.c',
     'ui/save_test.c',
     'ui/snippet_test.c',
+    'ui/terminal_scale_test.c',
+    'ui/viewer_scale_test.c',
 )
+
+if has_rsvg or use_appkit_icons
+    ui_test_src += files('ui/icons_test.c')
+endif
 
 foreach source : ui_test_src
     name = 'ui_' + fs.stem(source)

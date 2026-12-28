@@ -13,8 +13,7 @@
 #include <yyjson.h>
 
 #include <wui_tk/color.h>
-#include <wui_tk/font.h>
-#include <wui_tk/scene.h>
+#include <wui_tk/custom.h>
 
 #include "editor/annotations.h"
 #include "editor/document.h"
@@ -3274,14 +3273,14 @@ static void overlay_host_start_close(wsap_ide *ide, wsap_overlay_role role,
     wui_tk_yasl_window_redraw(ide->window);
 }
 
-static wui_tk_vec2i overlay_host_measure(const wui_tk_widget *widget,
-                                         wui_tk_constraints constraints)
+static wui_tk_vec2f overlay_host_measure(const wui_tk_widget *widget,
+                                         wui_tk_constraintsf constraints)
 {
     (void)widget;
     return constraints.max;
 }
 
-static void overlay_host_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
+static void overlay_host_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
 {
     wsap_overlay_host *h = WUI_TK_CONTAINER_OF(widget, wsap_overlay_host, widget);
     if (!h->ide || !h->child || h->child->impl.hidden) {
@@ -3293,27 +3292,16 @@ static void overlay_host_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
     bool *open_visual = NULL;
     overlay_host_refs(h->ide, h->role, &anim, &progress, &closing, &open_visual);
 
-    wui_tk_constraints c = { .min = { 0, 0 }, .max = { bounds.width, bounds.height } };
-    wui_tk_vec2i sz = wui_tk_widget_measure(h->child, c);
-    if (sz.x > bounds.width) sz.x = bounds.width;
-    if (sz.y > bounds.height) sz.y = bounds.height;
-    int32_t free_h = bounds.height - sz.y;
-    if (free_h < 0) free_h = 0;
-    int32_t base_y = bounds.y + (int32_t)((float)free_h * h->y_fraction);
-    float slide_px = *closing ? h->slide_out_px : h->slide_in_px;
-    int32_t y = base_y + round_px((1.0f - *progress) * slide_px);
-    if (y < bounds.y) y = bounds.y;
-    if (y > bounds.y + free_h) y = bounds.y + free_h;
-    wui_tk_rect2i r = {
-        .x = bounds.x + (bounds.width - sz.x) / 2,
-        .y = y,
-        .width = sz.x,
-        .height = sz.y,
-    };
-    wui_tk_widget_place(h->child, r);
+    wui_tk_vec2f size = wui_tk_custom_measure_child(h->child,
+        (wui_tk_constraintsf){ .max = wui_tk_rect2f_size(bounds) });
+    float free_h = wui_tk_max_f(0.0f, bounds.height - size.y);
+    float slide = *closing ? h->slide_out_px : h->slide_in_px;
+    float y = free_h * h->y_fraction + (1.0f - *progress) * slide;
+    wui_tk_custom_place_child(h->child, wui_tk_rect2f_make(
+        (bounds.width - size.x) / 2.0f, wui_tk_clamp_f(y, 0, free_h), size.x, size.y));
 }
 
-static void overlay_host_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void overlay_host_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     const wsap_overlay_host *h = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
                                                      wsap_overlay_host, widget);
@@ -3324,7 +3312,7 @@ static void overlay_host_paint(const wui_tk_widget *widget, wui_tk_paint_context
     float max_alpha = (h->ide->theme && !h->ide->theme->dark) ? 88.0f : 148.0f;
     uint8_t a = (uint8_t)round_px(p * max_alpha);
     if (a > 0u) {
-        wui_tk_paint_rect(paint, wui_tk_paint_bounds(paint), wui_tk_rgba(0, 0, 0, a));
+        wui_tk_canvas_rect(canvas, canvas->bounds, wui_tk_rgba(0, 0, 0, a));
     }
 }
 
@@ -3453,7 +3441,7 @@ static const wui_tk_widget_ops WSAP_OVERLAY_MODAL_OPS = {
     .name = "wsap_modal_backdrop",
     .measure = overlay_host_measure,
     .layout = overlay_host_layout,
-    .event = modal_backdrop_event,
+    .event_px = modal_backdrop_event,
     .tick = overlay_host_tick,
     .paint = overlay_host_paint,
 };
@@ -4661,9 +4649,8 @@ typedef struct wsap_hl_label {
     char *text;
     uint32_t match_pos[64];
     size_t match_count;
-    wui_tk_font_session *fonts;
     const wsap_theme *theme;
-    int font_size_px;
+    float font_size;
     bool active;
 } wsap_hl_label;
 
@@ -4714,64 +4701,25 @@ static bool hl_next_run(const wsap_hl_label *hl, size_t len,
     return true;
 }
 
-static int hl_font_size(const wsap_hl_label *hl)
+static wui_tk_text_spec hl_text_spec(const wsap_hl_label *hl, bool matched)
 {
-    return (hl->font_size_px >= 9 && hl->font_size_px <= 36) ? hl->font_size_px : 13;
+    return (wui_tk_text_spec){
+        .family = "sans-serif",
+        .role = matched ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
+        .weight = matched ? 700u : 400u,
+        .size = hl->font_size,
+    };
 }
 
-static float hl_measure_segment_px(const wsap_hl_label *hl,
-                                   const char *utf8, size_t len, bool bold)
+static wui_tk_vec2f hl_label_measure(const wui_tk_widget *widget,
+                                     wui_tk_constraintsf constraints)
 {
-    if (!utf8 || len == 0u) return 0.0f;
-    int fsize = hl_font_size(hl);
-    if (hl->fonts) {
-        wui_tk_font_text_style st = {
-            .family = "sans-serif",
-            .role = bold ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-            .weight = bold ? 700u : 400u,
-            .size_px = (float)fsize,
-            .device_pixel_ratio = 1.0f,
-        };
-        wui_tk_font_text_extent ext = { 0 };
-        if (wui_tk_font_measure_text_px(hl->fonts, &st, wui_tk_str_from(utf8, len),
-                                        0.0f, &ext) == WUI_TK_OK) {
-            return ext.width_px;
-        }
-    }
-    return (float)len * (float)fsize * (bold ? 0.56f : 0.52f);
-}
-
-static int hl_line_height(const wsap_hl_label *hl)
-{
-    int fsize = hl_font_size(hl);
-    int lh = (int)((float)fsize * 1.35f + 0.5f);
-    if (lh < fsize + 4) lh = fsize + 4;
-    if (hl->fonts) {
-        wui_tk_font_text_style st = {
-            .family = "sans-serif",
-            .role = WUI_TK_FONT_REGULAR,
-            .weight = 400u,
-            .size_px = (float)fsize,
-            .device_pixel_ratio = 1.0f,
-        };
-        wui_tk_font_text_metrics tm = { 0 };
-        if (wui_tk_font_get_text_metrics(hl->fonts, &st, &tm) == WUI_TK_OK &&
-            tm.line_height_px > 1.0f) {
-            int measured = (int)(tm.line_height_px * 1.25f + 0.5f);
-            if (measured > lh) lh = measured;
-        }
-    }
-    return lh;
-}
-
-static wui_tk_vec2i hl_label_measure(const wui_tk_widget *widget,
-                                     wui_tk_constraints constraints)
-{
-    const wsap_hl_label *hl = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
-                                                  wsap_hl_label, widget);
-    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
-    wui_tk_vec2i pad_ext = wui_tk_insets2i_extent(pad);
+    (void)constraints;
+    const wsap_hl_label *hl = WUI_TK_CONTAINER_OF(widget, const wsap_hl_label, widget);
+    wui_tk_vec2f pad = wui_tk_insets2f_extent(wui_tk_custom_padding(widget));
     float total_w = 0.0f;
+    float line_h = hl->font_size * 1.35f;
+    if (line_h < hl->font_size + 4.0f) line_h = hl->font_size + 4.0f;
     if (hl->text && hl->text[0]) {
         size_t len = strlen(hl->text);
         size_t pos = 0u;
@@ -4780,74 +4728,45 @@ static wui_tk_vec2i hl_label_measure(const wui_tk_widget *widget,
         size_t re = 0u;
         bool matched = false;
         while (hl_next_run(hl, len, &pos, &mi, &rs, &re, &matched)) {
-            total_w += hl_measure_segment_px(hl, hl->text + rs, re - rs, matched);
+            wui_tk_str text = wui_tk_str_from(hl->text + rs, re - rs);
+            wui_tk_vec2f size = wui_tk_widget_measure_text(widget, hl_text_spec(hl, matched), text);
+            total_w += size.x;
+            if (size.y * 1.25f > line_h) line_h = size.y * 1.25f;
         }
     }
-    int w = (int)(total_w + 0.5f) + pad_ext.x;
-    int h = hl_line_height(hl) + pad_ext.y;
-    return wui_tk_constraints_clamp(constraints, wui_tk_vec2i_make(w, h));
+    return wui_tk_vec2f_make(total_w + pad.x, line_h + pad.y);
 }
 
-static void hl_label_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void hl_label_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
-    const wsap_hl_label *hl = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
-                                                  wsap_hl_label, widget);
-    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_insets2i pad = wui_tk_css_ctx_insets(&widget->style_scale, widget->style.padding, 0);
-    wui_tk_rect2i content = wui_tk_rect2i_apply_insets(bounds, pad);
-    if (content.width <= 0 || content.height <= 0 || !hl->text || !hl->text[0]) {
-        return;
-    }
-    if (!wui_tk_paint_push_clip(paint, content)) {
+    const wsap_hl_label *hl = WUI_TK_CONTAINER_OF(widget, const wsap_hl_label, widget);
+    wui_tk_rect2f run = wui_tk_rect2f_apply_insets(canvas->bounds, wui_tk_custom_padding(widget));
+    if (!hl->text || !hl->text[0] || wui_tk_rect2f_is_empty(run) ||
+        !wui_tk_canvas_push_clip(canvas, run)) {
         return;
     }
 
     const wsap_theme *th = hl->theme ? hl->theme : wsap_theme_at(0);
     float opacity = wui_tk_css_effective_opacity(&widget->style);
-    int fsize = hl_font_size(hl);
     size_t len = strlen(hl->text);
     size_t pos = 0u;
     size_t mi = 0u;
     size_t rs = 0u;
     size_t re = 0u;
     bool matched = false;
-    float cur_x = (float)content.x;
-    int right = content.x + content.width;
+    float right = run.x + run.width;
 
-    while (hl_next_run(hl, len, &pos, &mi, &rs, &re, &matched)) {
-        int rx = (int)(cur_x + 0.5f);
-        if (rx >= right) {
-            break;
-        }
-        float seg_w = hl_measure_segment_px(hl, hl->text + rs, re - rs, matched);
-        int rw = (int)(seg_w + 0.5f) + 8;
-        if (rw < 1) rw = 1;
-        wui_tk_rect2i r = { rx, content.y, rw, content.height };
+    while (run.x < right && hl_next_run(hl, len, &pos, &mi, &rs, &re, &matched)) {
+        wui_tk_str text = wui_tk_str_from(hl->text + rs, re - rs);
+        wui_tk_text_spec spec = hl_text_spec(hl, matched);
+        float width = wui_tk_widget_measure_text(widget, spec, text).x;
+        run.width = width + 8.0f;
         wui_tk_color color = wui_tk_color_opacity(matched ? th->accent : th->fg, opacity);
-        if (hl->fonts) {
-            wui_tk_scene_text_style st = {
-                .family = "sans-serif",
-                .role = matched ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-                .weight = matched ? 700u : 400u,
-                .size_px = (float)fsize,
-                .line_height_px = (float)content.height,
-                .color = color,
-            };
-            wui_tk_scene_add_text_run_px(paint->scene, r,
-                                         wui_tk_str_from(hl->text + rs, re - rs), &st);
-        } else {
-            wui_tk_grid_text_style gs = {
-                .advance = fsize / 2 + 1,
-                .cell_h = content.height,
-                .flags = matched ? WUI_TK_GRID_TEXT_BOLD : WUI_TK_GRID_TEXT_PLAIN,
-            };
-            wui_tk_paint_text(paint, r, gs, color,
-                              wui_tk_str_from(hl->text + rs, re - rs));
-        }
-        cur_x += seg_w;
+        wui_tk_canvas_text(canvas, run, text, color, spec);
+        run.x += width;
     }
 
-    wui_tk_paint_pop_clip(paint);
+    wui_tk_canvas_pop_clip(canvas);
 }
 
 static void hl_label_destroy(wui_tk_widget *widget)
@@ -4868,7 +4787,6 @@ static wsap_hl_label *wsap_hl_label_new(wui_tk_widget *parent,
                                         const char *text,
                                         const uint32_t *match_pos,
                                         size_t match_count,
-                                        wui_tk_font_session *fonts,
                                         const wsap_theme *theme,
                                         int font_size_px,
                                         bool active)
@@ -4886,9 +4804,8 @@ static wsap_hl_label *wsap_hl_label_new(wui_tk_widget *parent,
         memcpy(hl->match_pos, match_pos, match_count * sizeof(*match_pos));
         hl->match_count = match_count;
     }
-    hl->fonts = fonts;
     hl->theme = theme ? theme : wsap_theme_at(0);
-    hl->font_size_px = (font_size_px >= 9 && font_size_px <= 36) ? font_size_px : 13;
+    hl->font_size = (font_size_px >= 9 && font_size_px <= 36) ? (float)font_size_px : 13.0f;
     hl->active = active;
 
     wui_tk_widget_init(&hl->widget, &WSAP_HL_LABEL_OPS, hl);
@@ -5395,7 +5312,7 @@ void wsap_modals_refresh(wsap_ide *ide)
             int score = wsap_fuzzy_score(ide->modal_query, e->label, pos, 64u, &pos_count);
             if (score >= 0 && pos_count > 0u) {
                 wsap_hl_label *hl = wsap_hl_label_new(
-                    row, e->label, pos, pos_count, ide->fonts, ide->theme,
+                    row, e->label, pos, pos_count, ide->theme,
                     (int)ide->settings.ui_font_size, i == ide->picker_selected);
                 if (hl) {
                     wui_tk_widget_set_class(&hl->widget, "ide-picker-label");

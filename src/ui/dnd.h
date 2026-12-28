@@ -18,10 +18,10 @@
 #define PATH_MAX 4096
 #endif
 
-/* Minimum pointer movement in surface pixels before a drag candidate activates. */
+/* Minimum pointer movement in logical pixels before a drag candidate activates. */
 #define WSAP_DND_DRAG_THRESHOLD_PX 6
 
-/* Maximum single-layer Gaussian shadow blur radius in pixels for the drag ghost. */
+/* Single-layer Gaussian shadow blur radius in logical pixels for the drag ghost. */
 #define WSAP_DND_GHOST_SHADOW_BLUR_PX 14
 
 /* Payload category carried by an active drag operation. */
@@ -179,7 +179,7 @@ void wsap_dnd_set_theme(wsap_dnd *dnd, const wsap_theme *theme, wui_tk_font_sess
 void wsap_dnd_set_icon_cache(wsap_dnd *dnd, wsap_icon_cache *icon_cache);
 
 /* Begins tracking a potential drag from press_pos without activating the overlay until
- * the pointer moves at least WSAP_DND_DRAG_THRESHOLD_PX pixels. Copies payload and
+ * the pointer moves at least WSAP_DND_DRAG_THRESHOLD_PX logical pixels. Copies payload and
  * origin_rect (used for snap-back on cancel). Cancels any prior tracking or active drag
  * silently without invoking on_cancel. No-op when dnd or payload is NULL or
  * payload->kind is WSAP_DND_NONE. */

@@ -1,4 +1,5 @@
 #include "ui/icons.h"
+#include "ui/icon_raster.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -43,7 +44,6 @@ struct wsap_icon_cache {
     size_t path_cap;
     const wsap_icon_pack *pack;
     uint64_t next_gen;
-    float dpr;
 };
 
 static const char *icon_svg_body(wsap_icon_id id)
@@ -158,39 +158,7 @@ wsap_icon_cache *wsap_icon_cache_create(void)
         return NULL;
     }
     cache->next_gen = 1u;
-    cache->dpr = 1.0f;
     return cache;
-}
-
-static float sanitize_dpr(float dpr)
-{
-    return (isfinite(dpr) && dpr > 0.0f) ? dpr : 1.0f;
-}
-
-static uint32_t scale_icon_px(const wsap_icon_cache *cache, uint32_t logical_px)
-{
-    float dpr = cache ? sanitize_dpr(cache->dpr) : 1.0f;
-    double scaled = (double)logical_px * (double)dpr;
-    if (scaled < 1.0) {
-        return 1u;
-    }
-    if (scaled > 4096.0) {
-        return 4096u;
-    }
-    return (uint32_t)lround(scaled);
-}
-
-void wsap_icon_cache_set_dpr(wsap_icon_cache *cache, float dpr)
-{
-    if (!cache) {
-        return;
-    }
-    cache->dpr = sanitize_dpr(dpr);
-}
-
-float wsap_icon_cache_dpr(const wsap_icon_cache *cache)
-{
-    return cache ? sanitize_dpr(cache->dpr) : 1.0f;
 }
 
 static void clear_path_entries(wsap_icon_cache *cache)
@@ -227,9 +195,6 @@ void wsap_icon_cache_destroy(wsap_icon_cache *cache)
     clear_path_entries(cache);
     free(cache);
 }
-
-static uint32_t *rasterize_svg_premul_argb(const uint8_t *svg, size_t len,
-                                           uint32_t size_px);
 
 bool wsap_icon_cache_get(wsap_icon_cache *cache,
                          wsap_icon_id id,
@@ -280,7 +245,7 @@ bool wsap_icon_cache_get(wsap_icon_cache *cache,
         return false;
     }
 
-    uint32_t *argb = rasterize_svg_premul_argb((const uint8_t *)svg, (size_t)n, size_px);
+    uint32_t *argb = wsap_icon_rasterize_svg((const uint8_t *)svg, (size_t)n, size_px);
     if (!argb) {
         return false;
     }
@@ -435,16 +400,74 @@ void wsap_icon_for_file(const wsap_theme *th,
     if (out_color) *out_color = col;
 }
 
-/* Tree and row icon slots expose 16 px of inner width in theme.c, so 16 px
- * icons match 16x16 icon packs natively and 32x32 packs at an exact 2:1 ratio. */
-static uint32_t resolve_slot_icon_size(uint32_t size_px, const char *slot_cls)
+/* Tree and row slots have 16 logical pixels of inner width in editor.css. */
+static int32_t resolve_slot_icon_size(uint32_t size_px, const char *slot_cls)
 {
     if (size_px == 14u && slot_cls &&
         (strcmp(slot_cls, "ide-tree-icon-slot") == 0 ||
          strcmp(slot_cls, "ide-row-icon") == 0)) {
-        return 16u;
+        return 16;
     }
-    return size_px;
+    return wui_tk_max_i32(1, wui_tk_sat_i32(size_px));
+}
+
+typedef struct icon_source {
+    wsap_icon_cache *cache;
+    wsap_icon_id id;
+    wui_tk_color color;
+    wui_tk_color tint;
+    char path[];
+} icon_source;
+
+static bool resolve_icon_image(void *userdata, wui_tk_vec2i target_px, wui_tk_image_ref *out_image)
+{
+    const icon_source *source = userdata;
+    /* The fitted target is square. Limit the raster to the SVG renderer's maximum. */
+    uint32_t size = (uint32_t)wui_tk_min_i32(target_px.x, 4096);
+    if (source->path[0] &&
+        wsap_icon_cache_get_path(source->cache, source->path, source->tint, size, out_image)) {
+        return true;
+    }
+    return wsap_icon_cache_get(source->cache, source->id, source->color, size, out_image);
+}
+
+static void free_icon_source(wui_tk_widget *widget, void *userdata)
+{
+    (void)widget;
+    free(userdata);
+}
+
+static void add_icon(wsap_icon_cache *cache, wui_tk_widget *parent,
+                     wsap_icon_id id, wui_tk_color color, uint32_t size_px,
+                     const char *slot_cls, const char *path, const wsap_theme *theme)
+{
+    if (!parent) return;
+    wui_tk_widget *slot = wui_tk_row_new(parent);
+    if (!slot) return;
+    if (slot_cls) wui_tk_widget_set_class(slot, slot_cls);
+    if (!cache) return;
+
+    size_t len = path ? strlen(path) : 0;
+    if (len > SIZE_MAX - sizeof(icon_source) - 1u) return;
+    icon_source *source = calloc(1, sizeof(*source) + len + 1u);
+    if (!source) return;
+    source->cache = cache;
+    source->id = id;
+    source->color = color;
+    source->tint = theme ? theme->fg_muted : wui_tk_rgb(160, 168, 180);
+    if (len) memcpy(source->path, path, len);
+
+    wui_tk_icon *icon = wui_tk_icon_new(slot);
+    if (!icon) {
+        free(source);
+        return;
+    }
+    wui_tk_widget *widget = wui_tk_icon_widget(icon);
+    wui_tk_widget_set_destroy_observer(widget, free_icon_source, source);
+    wui_tk_widget_set_pointer_transparent(widget, true);
+    wui_tk_widget_set_accessibility_ignored(widget, true);
+    int32_t size = resolve_slot_icon_size(size_px, slot_cls);
+    wui_tk_icon_set_image_source(icon, wui_tk_vec2i_make(size, size), resolve_icon_image, source);
 }
 
 void wsap_icon_add_widget(wsap_icon_cache *cache,
@@ -454,25 +477,7 @@ void wsap_icon_add_widget(wsap_icon_cache *cache,
                           uint32_t size_px,
                           const char *slot_cls)
 {
-    if (!parent) return;
-    wui_tk_widget *slot = wui_tk_row_new(parent);
-    if (!slot) return;
-    if (slot_cls) {
-        wui_tk_widget_set_class(slot, slot_cls);
-    }
-    uint32_t resolved = scale_icon_px(cache, resolve_slot_icon_size(size_px, slot_cls));
-    wui_tk_image_ref ref = { 0 };
-    if (cache && wsap_icon_cache_get(cache, id, color, resolved, &ref)) {
-        wui_tk_icon *ic = wui_tk_icon_new(slot);
-        if (ic) {
-            wui_tk_icon_set_image(ic, &ref);
-            /* Pin physical size to the rasterized bitmap so wui_tk_icon renders
-             * 1:1 on HiDPI displays instead of scaling by dpi_scale a second time. */
-            wui_tk_widget_set_fixed_size(
-                wui_tk_icon_widget(ic),
-                (wui_tk_vec2i){ (int32_t)resolved, (int32_t)resolved });
-        }
-    }
+    add_icon(cache, parent, id, color, size_px, slot_cls, NULL, NULL);
 }
 
 #ifdef WSAP_HAS_RSVG
@@ -621,8 +626,7 @@ static uint32_t *downsample_premul_linear(const uint8_t *src_data, int stride,
     return out;
 }
 
-static uint32_t *rasterize_svg_premul_argb(const uint8_t *svg, size_t len,
-                                           uint32_t size_px)
+uint32_t *wsap_icon_rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_px)
 {
     if (!svg || len == 0u || size_px == 0u || size_px > 4096u) {
         return NULL;
@@ -668,9 +672,8 @@ static uint32_t *rasterize_svg_premul_argb(const uint8_t *svg, size_t len,
     cairo_surface_destroy(surface);
     return argb;
 }
-#else
-static uint32_t *rasterize_svg_premul_argb(const uint8_t *svg, size_t len,
-                                           uint32_t size_px)
+#elif !defined(__APPLE__)
+uint32_t *wsap_icon_rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_px)
 {
     (void)svg;
     (void)len;
@@ -788,7 +791,7 @@ bool wsap_icon_cache_get_path(wsap_icon_cache *cache,
                             ? replace_current_color(raw, len, color, &patched_len) : NULL;
                         const uint8_t *svg = patched ? patched : raw;
                         size_t slen = patched ? patched_len : len;
-                        argb = rasterize_svg_premul_argb(svg, slen, size_px);
+                        argb = wsap_icon_rasterize_svg(svg, slen, size_px);
                         free(patched);
                     }
                     free(raw);
@@ -833,34 +836,6 @@ bool wsap_icon_cache_get_path(wsap_icon_cache *cache,
     return true;
 }
 
-static bool add_external_svg(wsap_icon_cache *cache, const wsap_theme *th,
-                             wui_tk_widget *parent, const char *svg_path,
-                             uint32_t size_px, const char *slot_cls)
-{
-    if (!cache || !parent || !svg_path || !svg_path[0]) {
-        return false;
-    }
-    wui_tk_color tint = th ? th->fg_muted : wui_tk_rgb(160, 168, 180);
-    uint32_t phys_px = scale_icon_px(cache, size_px);
-    wui_tk_image_ref ref = { 0 };
-    if (!wsap_icon_cache_get_path(cache, svg_path, tint, phys_px, &ref)) {
-        return false;
-    }
-    wui_tk_widget *slot = wui_tk_row_new(parent);
-    if (!slot) return true;
-    if (slot_cls) {
-        wui_tk_widget_set_class(slot, slot_cls);
-    }
-    wui_tk_icon *ic = wui_tk_icon_new(slot);
-    if (ic) {
-        wui_tk_icon_set_image(ic, &ref);
-        wui_tk_widget_set_fixed_size(
-            wui_tk_icon_widget(ic),
-            (wui_tk_vec2i){ (int32_t)phys_px, (int32_t)phys_px });
-    }
-    return true;
-}
-
 void wsap_icon_add_file(wsap_icon_cache *cache,
                         const wsap_theme *theme,
                         wui_tk_widget *parent,
@@ -869,17 +844,11 @@ void wsap_icon_add_file(wsap_icon_cache *cache,
                         const char *slot_cls)
 {
     if (!parent) return;
-    uint32_t resolved = resolve_slot_icon_size(size_px, slot_cls);
-    if (cache && cache->pack) {
-        const char *svg = wsap_icon_pack_resolve_file(cache->pack, name_or_path);
-        if (svg && add_external_svg(cache, theme, parent, svg, resolved, slot_cls)) {
-            return;
-        }
-    }
+    const char *svg = cache && cache->pack ? wsap_icon_pack_resolve_file(cache->pack, name_or_path) : NULL;
     wsap_icon_id fid = WSAP_ICON_FILE;
     wui_tk_color fcol = theme ? theme->fg_muted : wui_tk_rgb(140, 148, 160);
     wsap_icon_for_file(theme, name_or_path, &fid, &fcol);
-    wsap_icon_add_widget(cache, parent, fid, fcol, resolved, slot_cls);
+    add_icon(cache, parent, fid, fcol, size_px, slot_cls, svg, theme);
 }
 
 void wsap_icon_add_folder(wsap_icon_cache *cache,
@@ -892,14 +861,7 @@ void wsap_icon_add_folder(wsap_icon_cache *cache,
                           const char *slot_cls)
 {
     if (!parent) return;
-    uint32_t resolved = resolve_slot_icon_size(size_px, slot_cls);
-    if (cache && cache->pack) {
-        const char *svg = wsap_icon_pack_resolve_folder(cache->pack, name, expanded);
-        if (svg && add_external_svg(cache, theme, parent, svg, resolved, slot_cls)) {
-            return;
-        }
-    }
-    wsap_icon_add_widget(cache, parent,
-                         expanded ? WSAP_ICON_FOLDER_OPEN : WSAP_ICON_FOLDER,
-                         fallback_tint, resolved, slot_cls);
+    const char *svg = cache && cache->pack ? wsap_icon_pack_resolve_folder(cache->pack, name, expanded) : NULL;
+    add_icon(cache, parent, expanded ? WSAP_ICON_FOLDER_OPEN : WSAP_ICON_FOLDER,
+             fallback_tint, size_px, slot_cls, svg, theme);
 }

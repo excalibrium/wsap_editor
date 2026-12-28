@@ -531,6 +531,8 @@ bool wsap_term_resize(struct wsap_term *t, int cols, int rows,
     wsap_vtcore_set_cell_pixels(t->core, (struct wsap_vtcore_vector2i){ cell_w, cell_h });
     t->cols = cols;
     t->rows = rows;
+    t->cell_w = cell_w;
+    t->cell_h = cell_h;
     t->vi_col = clamp_int(t->vi_col, 0, cols - 1);
     t->vi_row = clamp_int(t->vi_row, 0, rows - 1);
 

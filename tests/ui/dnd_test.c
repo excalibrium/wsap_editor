@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -137,6 +138,71 @@ static void test_threshold_and_click(void)
     assert(!wui_tk_widget_is_hidden(&dnd.overlay));
 
     wsap_dnd_destroy(&dnd);
+}
+
+static void test_ghost_scale(void)
+{
+    test_ctx ctx = {
+        .next_hit = true,
+        .next_target = { .kind = WSAP_DND_TARGET_TAB_BAR, .line_x = 400, .line_y = 50, .line_h = 60 },
+    };
+    wsap_dnd_callbacks cb = { .ud = &ctx, .hit_test = test_hit_cb };
+    wsap_dnd dnd;
+    wsap_dnd_init(&dnd, &cb);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 2.0f);
+    wui_tk_surface surf;
+    wui_tk_surface_init(&surf, NULL, NULL);
+    wui_tk_surface_set_fonts(&surf, fonts);
+    wui_tk_widget *root = wui_tk_row_new(NULL);
+    assert(wui_tk_surface_set_root(&surf, root));
+    assert(wsap_dnd_attach_surface(&dnd, &surf));
+    wsap_dnd_set_theme(&dnd, NULL, fonts);
+    wui_tk_surface_set_scale(&surf, (wui_tk_css_scale_ctx){ .dpi_scale = 2.0f });
+    wui_tk_surface_resize(&surf, wui_tk_vec2i_make(1280, 800));
+
+    wsap_dnd_payload payload = { .kind = WSAP_DND_FILE, .label = "main.c" };
+    wsap_dnd_begin_candidate(&dnd, &payload, wui_tk_vec2i_make(300, 200), (wui_tk_rect2i){0});
+    assert(!wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(311, 200), 100u));
+    assert(wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(312, 200), 110u));
+    assert(dnd.ghost_x.target == 340.0f && dnd.ghost_y.target == 224.0f);
+    wui_tk_surface_tick(&surf, 310u);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    bool label = false, badge = false, shadow = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_SHADOW) {
+            assert(op->stroke_width == 28.0f);
+            shadow = true;
+        }
+        if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+        wui_tk_str text = wui_tk_scene_op_text(&scene, op);
+        /* The pickup animation settles at 1.04 independently of the display scale. */
+        if (wui_tk_str_eq(text, WUI_TK_LIT("main.c"))) {
+            assert(fabsf(op->param0 - 24.0f * 1.04f) < 0.001f);
+            assert(op->bounds_px.height == 62);
+            label = true;
+        } else if (wui_tk_str_eq(text, WUI_TK_LIT("Insert Tab"))) {
+            assert(fabsf(op->param0 - 22.0f * 1.04f) < 0.001f);
+            assert(op->bounds_px.height == 42);
+            wui_tk_font_text_style font = {
+                .role = WUI_TK_FONT_BOLD, .weight = 600u,
+                .size_px = op->param0, .device_pixel_ratio = 2.0f,
+            };
+            wui_tk_font_text_extent extent;
+            assert(wui_tk_font_measure_text_px(fonts, &font, text, 0, &extent) == WUI_TK_OK);
+            assert(op->bounds_px.width == (int32_t)ceilf(extent.width_px));
+            badge = true;
+        }
+    }
+    assert(label && badge && shadow);
+    wui_tk_scene_destroy(&scene);
+    wsap_dnd_destroy(&dnd);
+    assert(wui_tk_surface_finish(&surf));
+    wui_tk_widget_destroy(root);
+    wui_tk_font_done_session(fonts);
 }
 
 static void test_target_switch_scene_and_settle(void)
@@ -393,6 +459,7 @@ int main(void)
 {
     test_pane_zones();
     test_threshold_and_click();
+    test_ghost_scale();
     test_target_switch_scene_and_settle();
     test_release_on_no_target_cancels();
     test_dock_panel_header_dnd();

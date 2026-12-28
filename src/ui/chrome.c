@@ -146,7 +146,7 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
     wui_tk_widget_set_hidden(ide->window_controls, !csd && !overlay.height);
     if (overlay.height) {
         wui_tk_yasl_window_set_titlebar_style(ide->window, WUI_TK_YASL_TITLEBAR_BUTTONS);
-        wui_tk_widget_set_fixed_size(ide->window_controls,
+        wui_tk_widget_set_fixed_size_px(ide->window_controls,
             (wui_tk_vec2i){ overlay.controls.x + overlay.controls.width, overlay.height });
     }
     if (ide->maximize_btn) {

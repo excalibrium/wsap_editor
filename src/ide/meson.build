@@ -15,9 +15,21 @@ ide_src = files(
     'watcher.c',
 )
 
+default_keymap = {
+    'darwin': 'default-macos.json',
+    'windows': 'default-windows.json',
+}.get(system, 'default-linux.json')
+keymap_header = custom_target(
+    'wsap-editor-default-keymap',
+    input: '../../assets/keymaps' / default_keymap,
+    output: 'default_keymap.h',
+    command: embed_text + ['WSAP_DEFAULT_KEYMAP', '@INPUT@', '@OUTPUT@'],
+)
+
 ide_lib = static_library(
     'wsap-editor-ide',
-    ide_src,
+    ide_src + [keymap_header],
+    c_args: ['-DWSAP_DEFAULT_KEYMAP_FILE="' + default_keymap + '"'],
     include_directories: inc,
     dependencies: feature_deps,
     link_with: editor_lib,

@@ -7,7 +7,10 @@
 #include <string.h>
 
 #include <wui_tk/color.h>
+#include <wui_tk/dpi.h>
 #include <wui_tk/scene.h>
+#include <wui_tk/unicode.h>
+#include <wui_tk/widget_text.h>
 
 #define WSAP_DND_SPRING_OMEGA 34.0f
 #define WSAP_DND_SPRING_ZETA 0.88f
@@ -127,32 +130,33 @@ static bool target_equal(const wsap_dnd_target *a, const wsap_dnd_target *b)
     }
 }
 
-static wui_tk_vec2f ghost_anchor_for_pointer(const wsap_dnd *dnd,
-                                             wui_tk_vec2i pos,
-                                             int32_t card_w,
-                                             int32_t card_h)
+static wui_tk_vec2f ghost_anchor_for_pointer(const wsap_dnd *dnd, wui_tk_vec2i pos)
 {
-    float x = (float)pos.x + WSAP_DND_CURSOR_OFFSET_X_PX;
-    float y = (float)pos.y + WSAP_DND_CURSOR_OFFSET_Y_PX;
+    float scale = wui_tk_widget_scale(&dnd->overlay);
+    float x = (float)pos.x + WSAP_DND_CURSOR_OFFSET_X_PX * scale;
+    float y = (float)pos.y + WSAP_DND_CURSOR_OFFSET_Y_PX * scale;
     wui_tk_rect2i b = dnd->overlay.bounds;
     if (b.width > 0 && b.height > 0) {
-        float max_x = (float)b.width - (float)card_w - WSAP_DND_VIEWPORT_PAD_PX;
-        float max_y = (float)b.height - (float)card_h - WSAP_DND_VIEWPORT_PAD_PX;
-        if (max_x < WSAP_DND_VIEWPORT_PAD_PX) max_x = WSAP_DND_VIEWPORT_PAD_PX;
-        if (max_y < WSAP_DND_VIEWPORT_PAD_PX) max_y = WSAP_DND_VIEWPORT_PAD_PX;
-        x = clamp_f32(x, WSAP_DND_VIEWPORT_PAD_PX, max_x);
-        y = clamp_f32(y, WSAP_DND_VIEWPORT_PAD_PX, max_y);
+        float pad = WSAP_DND_VIEWPORT_PAD_PX * scale;
+        float max_x = (float)b.width - 180.0f * scale - pad;
+        float max_y = (float)b.height - WSAP_DND_CARD_H_PX * scale - pad;
+        x = clamp_f32(x, pad, fmaxf(pad, max_x));
+        y = clamp_f32(y, pad, fmaxf(pad, max_y));
     }
     return wui_tk_vec2f_make(x, y);
 }
 
-static wui_tk_vec2f origin_center(wui_tk_rect2i rect, wui_tk_vec2i fallback)
+static wui_tk_vec2f ghost_origin(const wsap_dnd *dnd)
 {
+    wui_tk_rect2i rect = dnd->origin_rect;
+    float scale = wui_tk_widget_scale(&dnd->overlay);
+    wui_tk_vec2f center = wui_tk_vec2f_make((float)dnd->press_pos.x, (float)dnd->press_pos.y);
     if (rect.width > 0 && rect.height > 0) {
-        return wui_tk_vec2f_make((float)rect.x + (float)rect.width * 0.5f,
-                                 (float)rect.y + (float)rect.height * 0.5f);
+        center.x = (float)rect.x + (float)rect.width * 0.5f;
+        center.y = (float)rect.y + (float)rect.height * 0.5f;
     }
-    return wui_tk_vec2f_make((float)fallback.x, (float)fallback.y);
+    return wui_tk_vec2f_make(center.x - 64.0f * scale,
+                             center.y - WSAP_DND_CARD_H_PX * 0.5f * scale);
 }
 
 static void rect_anim_clear(wsap_dnd_rect_anim *ra)
@@ -353,85 +357,42 @@ static void reset_to_idle(wsap_dnd *dnd)
     }
 }
 
-static size_t utf8_codepoint_count(const char *s, size_t len)
+static wui_tk_grid_text_style ghost_grid(const wui_tk_font_text_style *font)
 {
-    size_t n = 0u;
-    for (size_t i = 0u; i < len; i++) {
-        if (((unsigned char)s[i] & 0xC0u) != 0x80u) {
-            n++;
-        }
-    }
-    return n;
+    return (wui_tk_grid_text_style){
+        .advance = wui_tk_max_i32(1, round_i32(font->size_px * 0.56f)),
+        .cell_h = wui_tk_max_i32(1, round_i32(font->size_px * 1.25f)),
+        .flags = font->weight >= 600u ? WUI_TK_GRID_TEXT_BOLD : WUI_TK_GRID_TEXT_PLAIN,
+    };
 }
 
-static float measure_text_w(wui_tk_font_session *fonts,
-                          wui_tk_font_role role,
-                          uint32_t weight,
-                          float size_px,
-                          const char *s,
-                          size_t len)
+static float measure_text_w(wui_tk_font_session *fonts, const wui_tk_font_text_style *font,
+                            const char *s, size_t len)
 {
-    if (!s || len == 0u || size_px <= 0.0f) return 0.0f;
-    if (fonts) {
-        wui_tk_font_text_style st = {
-            .role = role,
-            .weight = weight,
-            .size_px = size_px,
-            .device_pixel_ratio = 1.0f,
-        };
-        wui_tk_font_text_extent ext = {0};
-        if (wui_tk_font_measure_text_px(fonts, &st, wui_tk_str_from(s, len), 0.0f, &ext) == WUI_TK_OK) {
-            return ext.width_px;
-        }
+    if (!s || len == 0u) return 0.0f;
+    wui_tk_str text = wui_tk_str_from(s, len);
+    wui_tk_font_text_extent ext = {0};
+    if (fonts && wui_tk_font_measure_text_px(fonts, font, text, 0.0f, &ext) == WUI_TK_OK) {
+        return ext.width_px;
     }
-    float avg = weight >= 600u ? 0.56f : 0.53f;
-    return (float)utf8_codepoint_count(s, len) * size_px * avg;
+    return (float)wui_tk_utf8_run_cells(text) * (float)ghost_grid(font).advance;
 }
 
-static void draw_text_px(wui_tk_paint_context *paint,
-                         wui_tk_font_session *fonts,
-                         wui_tk_rect2i box,
-                         const char *s,
-                         size_t len,
-                         wui_tk_font_role role,
-                         uint32_t weight,
-                         float size_px,
-                         wui_tk_color color)
+static void draw_text_px(wui_tk_paint_context *paint, wui_tk_font_session *fonts,
+                         wui_tk_rect2i box, wui_tk_str text,
+                         const wui_tk_font_text_style *font, wui_tk_color color)
 {
-    if (!paint || !paint->scene || !s || len == 0u || color.a == 0u ||
-        box.width <= 0 || box.height <= 0 || size_px <= 0.0f) {
-        return;
+    wui_tk_grid_text_style grid = {0};
+    if (!fonts) {
+        grid = ghost_grid(font);
+        box.y += (box.height - grid.cell_h) / 2;
+        box.height = grid.cell_h;
     }
-    float clamped = clamp_f32(size_px, 1.0f, WUI_TK_SCENE_TEXT_MAX_SIZE_PX);
-    if (fonts) {
-        wui_tk_scene_text_style tst = {
-            .role = role,
-            .weight = weight > 1000u ? 1000u : weight,
-            .size_px = clamped,
-            .line_height_px = (float)box.height,
-            .color = color,
-        };
-        wui_tk_scene_add_text_run_px(paint->scene, box, wui_tk_str_from(s, len), &tst);
-    } else {
-        int32_t adv = round_i32(clamped * 0.56f);
-        if (adv < 5) adv = 5;
-        int32_t ch = round_i32(clamped * 1.25f);
-        if (ch < 8) ch = 8;
-        wui_tk_grid_text_style gs = {
-            .advance = adv,
-            .cell_h = ch,
-            .flags = weight >= 600u ? (uint16_t)WUI_TK_GRID_TEXT_BOLD : (uint16_t)WUI_TK_GRID_TEXT_PLAIN,
-        };
-        wui_tk_rect2i centered = wui_tk_rect2i_make(
-            box.x, box.y + (box.height - ch) / 2, box.width, ch);
-        wui_tk_paint_text(paint, centered, gs, color, wui_tk_str_from(s, len));
-    }
+    wui_tk_paint_font_px(paint, box, text, color, fonts ? font : NULL, grid);
 }
 
 static size_t truncate_utf8_to_width(wui_tk_font_session *fonts,
-                                     wui_tk_font_role role,
-                                     uint32_t weight,
-                                     float size_px,
+                                     const wui_tk_font_text_style *font,
                                      const char *src,
                                      float max_w,
                                      char *out,
@@ -443,7 +404,7 @@ static size_t truncate_utf8_to_width(wui_tk_font_session *fonts,
         out[0] = '\0';
         return 0u;
     }
-    if (len < out_cap && measure_text_w(fonts, role, weight, size_px, src, len) <= max_w) {
+    if (len < out_cap && measure_text_w(fonts, font, src, len) <= max_w) {
         memcpy(out, src, len + 1u);
         return len;
     }
@@ -453,13 +414,13 @@ static size_t truncate_utf8_to_width(wui_tk_font_session *fonts,
         out[0] = '\0';
         return 0u;
     }
-    float ell_w = measure_text_w(fonts, role, weight, size_px, ell, ell_len);
+    float ell_w = measure_text_w(fonts, font, ell, ell_len);
     size_t keep = len < (out_cap - ell_len - 1u) ? len : (out_cap - ell_len - 1u);
     while (keep > 0u) {
         while (keep > 0u && (((unsigned char)src[keep] & 0xC0u) == 0x80u)) {
             keep--;
         }
-        if (measure_text_w(fonts, role, weight, size_px, src, keep) + ell_w <= max_w) {
+        if (measure_text_w(fonts, font, src, keep) + ell_w <= max_w) {
             break;
         }
         if (keep > 0u) keep--;
@@ -546,14 +507,20 @@ static void paint_fallback_icon(wui_tk_scene *scene,
     uint8_t a = scale_alpha(220u, opacity);
     if (a == 0u) return;
     wui_tk_color c = with_alpha(tint, a);
+    float scale = (float)box.width / WSAP_DND_CARD_ICON_PX;
+    wui_tk_vec2i origin = wui_tk_vec2i_make(box.x, box.y);
+    int32_t stroke = wui_tk_max_i32(1, wui_tk_snap_px(scale, 1));
+    int32_t radius = wui_tk_snap_px(scale, 2);
     if (p->kind == WSAP_DND_DIR || p->is_dir) {
-        wui_tk_rect2i tab = wui_tk_rect2i_make(box.x + 2, box.y + 3, 6, 3);
-        wui_tk_rect2i body = wui_tk_rect2i_make(box.x + 2, box.y + 5, box.width - 4, box.height - 8);
-        wui_tk_scene_add_rounded_rect_px(scene, tab, 1, c);
-        wui_tk_scene_add_rounded_rect_stroke_px(scene, body, 2, 1, c);
+        wui_tk_rect2i tab = wui_tk_rect_to_px(scale, wui_tk_rect2f_make(2, 3, 6, 3));
+        wui_tk_rect2i body = wui_tk_rect_to_px(scale, wui_tk_rect2f_make(2, 5, 12, 8));
+        wui_tk_scene_add_rounded_rect_px(scene, wui_tk_rect2i_translate(tab, origin), stroke, c);
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, wui_tk_rect2i_translate(body, origin),
+                                                radius, stroke, c);
     } else {
-        wui_tk_rect2i doc = wui_tk_rect2i_make(box.x + 3, box.y + 2, box.width - 6, box.height - 4);
-        wui_tk_scene_add_rounded_rect_stroke_px(scene, doc, 2, 1, c);
+        wui_tk_rect2i doc = wui_tk_rect_to_px(scale, wui_tk_rect2f_make(3, 2, 10, 12));
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, wui_tk_rect2i_translate(doc, origin),
+                                                radius, stroke, c);
     }
 }
 
@@ -562,6 +529,7 @@ static void paint_preview_rect(wui_tk_scene *scene,
                                wui_tk_color accent,
                                bool dark,
                                int32_t radius,
+                               int32_t stroke,
                                float opacity)
 {
     uint8_t fill_a = scale_alpha(dark ? 40u : 34u, opacity);
@@ -570,11 +538,12 @@ static void paint_preview_rect(wui_tk_scene *scene,
         wui_tk_scene_add_rounded_rect_px(scene, rect, radius, with_alpha(accent, fill_a));
     }
     if (stroke_a > 0u) {
-        wui_tk_scene_add_rounded_rect_stroke_px(scene, rect, radius, 2, with_alpha(accent, stroke_a));
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, rect, radius, stroke, with_alpha(accent, stroke_a));
     }
 }
 
 static void paint_insert_line(wui_tk_scene *scene,
+                              float scale,
                               int32_t x,
                               int32_t y,
                               int32_t h,
@@ -584,10 +553,12 @@ static void paint_insert_line(wui_tk_scene *scene,
     uint8_t a = scale_alpha(255u, opacity);
     if (a == 0u) return;
     wui_tk_color c = with_alpha(accent, a);
-    wui_tk_rect2i bar = wui_tk_rect2i_make(x - 1, y, 2, h);
-    wui_tk_scene_add_rounded_rect_px(scene, bar, 1, c);
-    wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + 2), 3, accent, a);
-    wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + h - 2), 3, accent, a);
+    int32_t width = wui_tk_snap_px(scale, 2);
+    int32_t radius = wui_tk_snap_px(scale, 3);
+    wui_tk_rect2i bar = wui_tk_rect2i_make(x - width / 2, y, width, h);
+    wui_tk_scene_add_rounded_rect_px(scene, bar, wui_tk_snap_px(scale, 1), c);
+    wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + width), radius, accent, a);
+    wui_tk_scene_add_circle_px(scene, wui_tk_vec2i_make(x, y + h - width), radius, accent, a);
 }
 
 static void paint_ghost_card(const wsap_dnd *dnd,
@@ -603,75 +574,73 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     float opacity = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_opacity, now_ms), 0.0f, 1.0f);
     if (opacity <= 0.005f) return;
 
-    float scale = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_scale, now_ms), 0.75f, 1.15f);
+    float zoom = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_scale, now_ms), 0.75f, 1.15f);
+    float dpr = wui_tk_widget_scale(&dnd->overlay);
+    float card_scale = dpr * zoom;
     float badge_op = clamp_f32(wui_tk_scalar_anim_sample(&dnd->badge_opacity, now_ms), 0.0f, 1.0f);
     const char *badge = (badge_op > 0.02f)
         ? wsap_dnd_target_badge_for(&dnd->payload, &dnd->badge_target)
         : NULL;
 
-    const float label_sz = 12.0f;
-    const float badge_sz = 11.0f;
-    const char *raw_label = dnd->payload.label[0] ? dnd->payload.label : "Item";
-
-    float badge_pill_w = 0.0f;
+    wui_tk_font_text_style label_font = wui_tk_widget_text_font(&dnd->overlay, (wui_tk_text_spec){
+        .role = WUI_TK_FONT_REGULAR, .weight = 500u, .size = 12.0f * zoom,
+    });
+    wui_tk_font_text_style badge_font = wui_tk_widget_text_font(&dnd->overlay, (wui_tk_text_spec){
+        .role = WUI_TK_FONT_BOLD, .weight = 600u, .size = 11.0f * zoom,
+    });
+    int32_t pad_x = wui_tk_snap_px(card_scale, WSAP_DND_CARD_PAD_X_PX);
+    int32_t icon_sz = wui_tk_snap_px(card_scale, WSAP_DND_CARD_ICON_PX);
+    int32_t icon_gap = wui_tk_snap_px(card_scale, WSAP_DND_CARD_ICON_GAP_PX);
+    int32_t fixed_w = pad_x * 2 + icon_sz + icon_gap;
+    int32_t badge_pad = wui_tk_snap_px(card_scale, 7);
+    int32_t pill_w = 0;
     if (badge) {
-        float bw = measure_text_w(dnd->fonts, WUI_TK_FONT_BOLD, 600u, badge_sz, badge, strlen(badge));
-        badge_pill_w = ceilf(bw) + 14.0f;
+        float bw = measure_text_w(dnd->fonts, &badge_font, badge, strlen(badge));
+        pill_w = (int32_t)ceilf(bw) + badge_pad * 2;
+        fixed_w += wui_tk_snap_px(card_scale, WSAP_DND_CARD_BADGE_GAP_PX) + pill_w;
     }
 
-    float fixed_w = (float)(WSAP_DND_CARD_PAD_X_PX * 2 +
-                            WSAP_DND_CARD_ICON_PX +
-                            WSAP_DND_CARD_ICON_GAP_PX);
-    if (badge_pill_w > 0.0f) {
-        fixed_w += (float)WSAP_DND_CARD_BADGE_GAP_PX + badge_pill_w;
-    }
-    float max_label_w = (float)WSAP_DND_CARD_MAX_W_PX - fixed_w - 2.0f;
-    if (max_label_w < 32.0f) max_label_w = 32.0f;
-
+    int32_t max_w = wui_tk_snap_px(card_scale, WSAP_DND_CARD_MAX_W_PX);
+    int32_t overhang = wui_tk_snap_px(card_scale, 2);
+    int32_t max_label_w = wui_tk_max_i32(wui_tk_snap_px(card_scale, 32), max_w - fixed_w - overhang);
+    const char *raw_label = dnd->payload.label[0] ? dnd->payload.label : "Item";
     char label_buf[sizeof(dnd->payload.label)];
-    size_t label_len = truncate_utf8_to_width(dnd->fonts, WUI_TK_FONT_REGULAR, 500u,
-                                              label_sz, raw_label, max_label_w,
+    size_t label_len = truncate_utf8_to_width(dnd->fonts, &label_font, raw_label, (float)max_label_w,
                                               label_buf, sizeof(label_buf));
-    float label_w = ceilf(measure_text_w(dnd->fonts, WUI_TK_FONT_REGULAR, 500u,
-                                         label_sz, label_buf, label_len));
-
-    int32_t base_w = round_i32(fixed_w + label_w);
-    if (base_w < WSAP_DND_CARD_MIN_W_PX) base_w = WSAP_DND_CARD_MIN_W_PX;
-    if (base_w > WSAP_DND_CARD_MAX_W_PX) base_w = WSAP_DND_CARD_MAX_W_PX;
-    int32_t base_h = WSAP_DND_CARD_H_PX;
-
-    int32_t card_w = round_i32((float)base_w * scale);
-    int32_t card_h = round_i32((float)base_h * scale);
-    float cx = dnd->ghost_x.position + (float)base_w * 0.5f;
-    float cy = dnd->ghost_y.position + (float)base_h * 0.5f;
+    int32_t label_w = (int32_t)ceilf(measure_text_w(dnd->fonts, &label_font, label_buf, label_len));
+    int32_t card_w = wui_tk_clamp_i32(fixed_w + label_w,
+                                      wui_tk_snap_px(card_scale, WSAP_DND_CARD_MIN_W_PX), max_w);
+    int32_t card_h = wui_tk_snap_px(card_scale, WSAP_DND_CARD_H_PX);
+    int32_t radius = wui_tk_snap_px(card_scale, WSAP_DND_CARD_RADIUS_PX);
+    int32_t stroke = wui_tk_max_i32(1, wui_tk_snap_px(card_scale, 1));
+    /* Keep the unzoomed card's center fixed relative to the spring. */
+    float inset = (1.0f / zoom - 1.0f) * 0.5f;
     wui_tk_rect2i card = wui_tk_rect2i_make(
-        round_i32(cx - (float)card_w * 0.5f),
-        round_i32(cy - (float)card_h * 0.5f),
-        card_w,
-        card_h);
+        round_i32(dnd->ghost_x.position + (float)card_w * inset),
+        round_i32(dnd->ghost_y.position + (float)card_h * inset), card_w, card_h);
 
-    /* Offset the single-layer shadow slightly opposite pointer velocity for physical depth. */
-    int32_t shadow_dx = round_i32(clamp_f32(-dnd->ghost_x.velocity * 0.004f, -3.0f, 3.0f));
-    int32_t shadow_dy = round_i32(4.0f + clamp_f32(-dnd->ghost_y.velocity * 0.003f, -2.0f, 2.0f));
+    /* Spring velocity is already in device pixels per second. */
+    int32_t shadow_dx = round_i32(clamp_f32(-dnd->ghost_x.velocity * 0.004f, -3.0f * dpr, 3.0f * dpr));
+    int32_t shadow_dy = round_i32(4.0f * dpr + clamp_f32(-dnd->ghost_y.velocity * 0.003f,
+                                                       -2.0f * dpr, 2.0f * dpr));
     uint8_t shadow_a = scale_alpha(dark ? 112u : 68u, opacity);
     if (shadow_a > 0u) {
         wui_tk_rect2i shadow_box = wui_tk_rect2i_make(
             card.x + shadow_dx, card.y + shadow_dy, card.width, card.height);
-        wui_tk_scene_add_shadow_px(paint->scene, shadow_box, WSAP_DND_CARD_RADIUS_PX,
-                                   WSAP_DND_GHOST_SHADOW_BLUR_PX,
+        wui_tk_scene_add_shadow_px(paint->scene, shadow_box, radius,
+                                   wui_tk_snap_px(dpr, WSAP_DND_GHOST_SHADOW_BLUR_PX),
                                    wui_tk_rgba(0, 0, 0, shadow_a));
     }
 
     wui_tk_color stroke_rgb = lerp_color(border, accent, badge_op);
     uint8_t fill_a = scale_alpha(244u, opacity);
     uint8_t stroke_a = scale_alpha(badge_op > 0.02f ? 225u : 190u, opacity);
-    wui_tk_scene_add_rounded_rect_px(paint->scene, card, WSAP_DND_CARD_RADIUS_PX,
+    wui_tk_scene_add_rounded_rect_px(paint->scene, card, radius,
                                      with_alpha(elevated, fill_a));
-    wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, card, WSAP_DND_CARD_RADIUS_PX, 1,
+    wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, card, radius, stroke,
                                             with_alpha(stroke_rgb, stroke_a));
 
-    int32_t cursor_x = card.x + round_i32((float)WSAP_DND_CARD_PAD_X_PX * scale);
-    int32_t icon_sz = round_i32((float)WSAP_DND_CARD_ICON_PX * scale);
+    int32_t cursor_x = card.x + pad_x;
     wui_tk_rect2i icon_box = wui_tk_rect2i_make(
         cursor_x, card.y + (card.height - icon_sz) / 2, icon_sz, icon_sz);
 
@@ -689,31 +658,27 @@ static void paint_ghost_card(const wsap_dnd *dnd,
     } else {
         paint_fallback_icon(paint->scene, icon_box, &dnd->payload, icon_tint, opacity);
     }
-    cursor_x += icon_sz + round_i32((float)WSAP_DND_CARD_ICON_GAP_PX * scale);
+    cursor_x += icon_sz + icon_gap;
 
-    int32_t text_w = round_i32(label_w * scale);
     wui_tk_rect2i label_box = wui_tk_rect2i_make(
-        cursor_x, card.y, text_w + 2, card.height);
-    draw_text_px(paint, dnd->fonts, label_box, label_buf, label_len,
-                 WUI_TK_FONT_REGULAR, 500u, label_sz * scale,
+        cursor_x, card.y, label_w + overhang, card.height);
+    draw_text_px(paint, dnd->fonts, label_box, wui_tk_str_from(label_buf, label_len), &label_font,
                  with_alpha(fg, scale_alpha(255u, opacity)));
 
-    if (badge && badge_op > 0.02f) {
-        int32_t pill_h = round_i32(20.0f * scale);
-        int32_t pill_w = round_i32(badge_pill_w * scale);
-        int32_t pill_x = card.x + card.width - round_i32((float)WSAP_DND_CARD_PAD_X_PX * scale) - pill_w;
+    if (badge) {
+        int32_t pill_h = wui_tk_snap_px(card_scale, 20);
+        int32_t pill_x = card.x + card.width - pad_x - pill_w;
+        int32_t pill_radius = wui_tk_snap_px(card_scale, 6);
         wui_tk_rect2i pill = wui_tk_rect2i_make(
             pill_x, card.y + (card.height - pill_h) / 2, pill_w, pill_h);
         float eff = opacity * badge_op;
         wui_tk_scene_add_rounded_rect_px(
-            paint->scene, pill, 6, with_alpha(accent, scale_alpha(dark ? 56u : 42u, eff)));
+            paint->scene, pill, pill_radius, with_alpha(accent, scale_alpha(dark ? 56u : 42u, eff)));
         wui_tk_scene_add_rounded_rect_stroke_px(
-            paint->scene, pill, 6, 1, with_alpha(accent, scale_alpha(128u, eff)));
-        int32_t pad = round_i32(7.0f * scale);
+            paint->scene, pill, pill_radius, stroke, with_alpha(accent, scale_alpha(128u, eff)));
         wui_tk_rect2i btext_box = wui_tk_rect2i_make(
-            pill.x + pad, pill.y, pill.width - pad * 2, pill.height);
-        draw_text_px(paint, dnd->fonts, btext_box, badge, strlen(badge),
-                     WUI_TK_FONT_BOLD, 600u, badge_sz * scale,
+            pill.x + badge_pad, pill.y, pill.width - badge_pad * 2, pill.height);
+        draw_text_px(paint, dnd->fonts, btext_box, wui_tk_str_from(badge, strlen(badge)), &badge_font,
                      with_alpha(accent, scale_alpha(255u, eff)));
     }
 }
@@ -752,35 +717,40 @@ static void overlay_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
     wui_tk_color elevated, border, fg, fg_muted, accent;
     resolve_ghost_palette(dnd->theme, &dark, &elevated, &border, &fg, &fg_muted, &accent);
 
+    float scale = wui_tk_widget_scale(widget);
     wui_tk_rect2i preview_r = {0};
     float preview_op = 0.0f;
     if (rect_anim_sample(&dnd->preview, now_ms, &preview_r, &preview_op)) {
         if (dnd->badge_target.kind == WSAP_DND_TARGET_DOCK_HEADER) {
+            int32_t radius = wui_tk_snap_px(scale, 5);
             uint8_t fill_a = scale_alpha(dark ? 28u : 22u, preview_op);
             uint8_t stroke_a = scale_alpha(168u, preview_op);
             if (fill_a > 0u) {
-                wui_tk_scene_add_rounded_rect_px(paint->scene, preview_r, 5,
+                wui_tk_scene_add_rounded_rect_px(paint->scene, preview_r, radius,
                                                  with_alpha(accent, fill_a));
             }
             if (stroke_a > 0u) {
-                wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, preview_r, 5, 1,
+                wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, preview_r, radius,
+                                                        wui_tk_snap_px(scale, 1),
                                                         with_alpha(accent, stroke_a));
             }
         } else {
-            paint_preview_rect(paint->scene, preview_r, accent, dark, 6, preview_op);
+            paint_preview_rect(paint->scene, preview_r, accent, dark, wui_tk_snap_px(scale, 6),
+                               wui_tk_snap_px(scale, 2), preview_op);
         }
     }
 
     wui_tk_rect2i row_r = {0};
     float row_op = 0.0f;
     if (rect_anim_sample(&dnd->tree_row, now_ms, &row_r, &row_op)) {
-        paint_preview_rect(paint->scene, row_r, accent, dark, 4, row_op);
+        paint_preview_rect(paint->scene, row_r, accent, dark, wui_tk_snap_px(scale, 4),
+                           wui_tk_snap_px(scale, 2), row_op);
     }
 
     int32_t lx = 0, ly = 0, lh = 0;
     float line_op = 0.0f;
     if (line_anim_sample(&dnd->insert_line, now_ms, &lx, &ly, &lh, &line_op)) {
-        paint_insert_line(paint->scene, lx, ly, lh, accent, line_op);
+        paint_insert_line(paint->scene, scale, lx, ly, lh, accent, line_op);
     }
 
     paint_ghost_card(dnd, paint, now_ms, dark, elevated, border, fg, fg_muted, accent);
@@ -788,10 +758,10 @@ static void overlay_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
 
 static const wui_tk_widget_ops WSAP_DND_OVERLAY_OPS = {
     .name = "wsap_dnd_overlay",
-    .measure = overlay_measure,
-    .hit_test = overlay_hit_test,
+    .measure_px = overlay_measure,
+    .hit_test_px = overlay_hit_test,
     .tick = overlay_tick,
-    .paint = overlay_paint,
+    .paint_px = overlay_paint,
 };
 
 void wsap_dnd_init(wsap_dnd *dnd, const wsap_dnd_callbacks *cb)
@@ -889,10 +859,10 @@ static void activate_drag(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
     dnd->pointer_pos = pos;
     dnd->last_tick_ms = time_ms;
 
-    wui_tk_vec2f start = origin_center(dnd->origin_rect, dnd->press_pos);
-    wui_tk_spring_snap(&dnd->ghost_x, start.x - 64.0f);
-    wui_tk_spring_snap(&dnd->ghost_y, start.y - (float)WSAP_DND_CARD_H_PX * 0.5f);
-    wui_tk_vec2f anchor = ghost_anchor_for_pointer(dnd, pos, 180, WSAP_DND_CARD_H_PX);
+    wui_tk_vec2f start = ghost_origin(dnd);
+    wui_tk_spring_snap(&dnd->ghost_x, start.x);
+    wui_tk_spring_snap(&dnd->ghost_y, start.y);
+    wui_tk_vec2f anchor = ghost_anchor_for_pointer(dnd, pos);
     wui_tk_spring_set_target(&dnd->ghost_x, anchor.x);
     wui_tk_spring_set_target(&dnd->ghost_y, anchor.y);
 
@@ -921,7 +891,7 @@ bool wsap_dnd_pointer_move(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
     if (dnd->phase == WSAP_DND_PHASE_TRACKING) {
         int64_t dx = (int64_t)pos.x - (int64_t)dnd->press_pos.x;
         int64_t dy = (int64_t)pos.y - (int64_t)dnd->press_pos.y;
-        int64_t thresh = (int64_t)WSAP_DND_DRAG_THRESHOLD_PX;
+        int64_t thresh = wui_tk_widget_px(&dnd->overlay, WSAP_DND_DRAG_THRESHOLD_PX);
         if (dx * dx + dy * dy < thresh * thresh) {
             return false;
         }
@@ -930,7 +900,7 @@ bool wsap_dnd_pointer_move(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
     }
     if (dnd->phase == WSAP_DND_PHASE_ACTIVE) {
         dnd->pointer_pos = pos;
-        wui_tk_vec2f anchor = ghost_anchor_for_pointer(dnd, pos, 180, WSAP_DND_CARD_H_PX);
+        wui_tk_vec2f anchor = ghost_anchor_for_pointer(dnd, pos);
         wui_tk_spring_set_target(&dnd->ghost_x, anchor.x);
         wui_tk_spring_set_target(&dnd->ghost_y, anchor.y);
         evaluate_target(dnd, pos, (uint32_t)time_ms, false);
@@ -953,9 +923,7 @@ static void start_settle(wsap_dnd *dnd, bool accepted, uint64_t time_ms)
         fade_all_targets(dnd, t, WSAP_DND_DUR_DROP_SETTLE_MS);
     } else {
         dnd->phase = WSAP_DND_PHASE_SETTLING_CANCEL;
-        wui_tk_vec2f center = origin_center(dnd->origin_rect, dnd->press_pos);
-        dnd->settle_pos = wui_tk_vec2f_make(center.x - 64.0f,
-                                            center.y - (float)WSAP_DND_CARD_H_PX * 0.5f);
+        dnd->settle_pos = ghost_origin(dnd);
         wui_tk_spring_set_target(&dnd->ghost_x, dnd->settle_pos.x);
         wui_tk_spring_set_target(&dnd->ghost_y, dnd->settle_pos.y);
         wui_tk_scalar_anim_retarget(&dnd->ghost_scale, 0.96f, t,
@@ -1064,7 +1032,7 @@ uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms)
     wui_tk_spring_desc spring = {
         .omega = WSAP_DND_SPRING_OMEGA,
         .zeta = WSAP_DND_SPRING_ZETA,
-        .settle_epsilon = WSAP_DND_SPRING_EPSILON,
+        .settle_epsilon = WSAP_DND_SPRING_EPSILON * wui_tk_widget_scale(&dnd->overlay),
     };
     bool spring_active = false;
     if (dt > 0.0f) {

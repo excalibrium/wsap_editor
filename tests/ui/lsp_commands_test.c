@@ -13,6 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <wui_tk/font.h>
+#include <wui_tk/scene.h>
+
 #include "editor/document.h"
 #include "ide/actions.h"
 #include "ide/lsp.h"
@@ -127,6 +130,56 @@ static void install_pool_client(wsap_ide *ide, wsap_lsp_client *client,
     ide->lsp_aux_no_inlay = false;
     ide->lsp_aux_no_folding = false;
     ide->python_venv_active = NULL;
+}
+
+static void test_highlighted_command_scale(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    ide.fonts = fonts;
+    ide.settings.ui_font_size = 14.0f;
+    wsap_modals_build_overlays(&ide);
+    wsap_modals_open(&ide, WSAP_MODAL_LSP_COMMANDS);
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "For");
+    wsap_modals_refresh(&ide);
+
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    assert(wui_tk_surface_set_root(&surface, ide.modal_backdrop));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1600, 900));
+    const float scales[] = {1.25f, 2.0f};
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+        float scale = scales[i];
+        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_scene scene = {0};
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        const wui_tk_scene_op *match = NULL, *suffix = NULL;
+        for (uint32_t j = 0; j < scene.op_count; j++) {
+            const wui_tk_scene_op *op = &scene.ops[j];
+            if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+            wui_tk_str text = wui_tk_scene_op_text(&scene, op);
+            if (wui_tk_str_eq(text, WUI_TK_LIT("For"))) match = op;
+            if (wui_tk_str_eq(text, WUI_TK_LIT("mat"))) suffix = op;
+        }
+        assert(match && suffix);
+        assert(match->font_role == WUI_TK_FONT_BOLD && suffix->font_role == WUI_TK_FONT_REGULAR);
+        wui_tk_font_text_style bold = {
+            .family = "sans-serif", .role = WUI_TK_FONT_BOLD, .weight = 700u,
+            .size_px = 14.0f * scale, .device_pixel_ratio = scale,
+        };
+        assert(match->param0 == bold.size_px && suffix->param0 == bold.size_px);
+        wui_tk_font_text_extent extent;
+        assert(wui_tk_font_measure_text_px(fonts, &bold, WUI_TK_LIT("For"), 0, &extent) == WUI_TK_OK);
+        assert(suffix->bounds_px.x == match->bounds_px.x + (int)(extent.width_px + 0.5f));
+        wui_tk_scene_destroy(&scene);
+    }
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
 }
 
 static void test_focus_state(void)
@@ -321,6 +374,7 @@ int main(int argc, char **argv)
     char self_exe[PATH_MAX];
     assert(realpath(argv[0], self_exe) != NULL);
 
+    test_highlighted_command_scale();
     test_focus_state();
     test_workspace_symbols_uses_typed_args(root);
     test_restart_clears_pool(root, self_exe);

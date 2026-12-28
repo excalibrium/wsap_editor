@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ide/keymap.h"
+#include "default_keymap.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -12,13 +13,8 @@
 
 #if defined(__APPLE__)
 #define WSAP_SECONDARY_MOD WSAP_MOD_SUPER
-#define WSAP_DEFAULT_KEYMAP_FILE "default-macos.json"
-#elif defined(_WIN32)
-#define WSAP_SECONDARY_MOD WSAP_MOD_CTRL
-#define WSAP_DEFAULT_KEYMAP_FILE "default-windows.json"
 #else
 #define WSAP_SECONDARY_MOD WSAP_MOD_CTRL
-#define WSAP_DEFAULT_KEYMAP_FILE "default-linux.json"
 #endif
 
 typedef enum wsap_ctx_node_kind {
@@ -1535,7 +1531,10 @@ bool wsap_keymap_load_defaults(wsap_keymap *km,
         return true;
     }
 #endif
-    return false;
+    /* A standalone build may have neither a source tree nor installed assets. */
+    set_err(err_buf, err_buf_size, "");
+    return wsap_keymap_load_memory(km, WSAP_DEFAULT_KEYMAP, sizeof(WSAP_DEFAULT_KEYMAP) - 1u,
+                                   false, err_buf, err_buf_size);
 }
 
 static bool strokes_match_prefix(const wsap_keybinding *b,

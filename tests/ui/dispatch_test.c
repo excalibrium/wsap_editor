@@ -23,6 +23,81 @@ static const char SAMPLE_SOURCE[] =
     "    return add(1, 2);\n"
     "}\n";
 
+static void press_key(wsap_editor_view *view, wui_tk_ui_key key, uint32_t text, uint32_t mods)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = key, .text = text, .mods = mods, .pressed = true,
+    }, 0);
+    assert(wui_tk_widget_event(&view->widget, &event));
+}
+
+static void test_default_shortcuts(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "keys.txt");
+    test_write_string(path, "abc\ndef\n");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    assert(wsap_ide_open_file(&ide, path, 1u, 1u));
+    wsap_editor_view *view = wsap_ide_active_editor(&ide);
+    assert(view);
+    press_key(view, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(wsap_cursors_primary_const(&view->cursors)->head == 1);
+    press_key(view, WUI_TK_UI_KEY_DOWN, 0, 0);
+    assert(wsap_cursors_primary_const(&view->cursors)->head == 5);
+    press_key(view, WUI_TK_UI_KEY_LEFT, 0, 0);
+    assert(wsap_cursors_primary_const(&view->cursors)->head == 4);
+    press_key(view, WUI_TK_UI_KEY_UP, 0, 0);
+    assert(wsap_cursors_primary_const(&view->cursors)->head == 0);
+
+#ifdef __APPLE__
+    const uint32_t accel = WUI_TK_UI_MOD_SUPER;
+#else
+    const uint32_t accel = WUI_TK_UI_MOD_CTRL;
+#endif
+    bool open = ide.settings.bottom_dock_open;
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'j', accel);
+    assert(ide.settings.bottom_dock_open == !open);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'p', accel);
+    assert(ide.modal_kind == WSAP_MODAL_FILE_FINDER);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_close_during_dispatch(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_tab *keep = wsap_ide_open_new_file(&ide);
+    assert(keep);
+
+    wsap_tab *tab = wsap_ide_open_new_file(&ide);
+    assert(tab);
+    wsap_editor_view_set_vim_enabled(tab->editor, true);
+    wui_tk_ui_event text = wui_tk_ui_event_text(":q!", 3u, 0u);
+    assert(wui_tk_widget_event(&tab->editor->widget, &text));
+    press_key(tab->editor, WUI_TK_UI_KEY_ENTER, 0, 0);
+    assert(wsap_ide_active_tab(&ide) == keep);
+
+    /* A text event can contain more than one command. Stop at the first close. */
+    tab = wsap_ide_open_new_file(&ide);
+    assert(tab);
+    wsap_editor_view_set_vim_enabled(tab->editor, true);
+    text = wui_tk_ui_event_text("ZQZQ", 4u, 0u);
+    assert(wui_tk_widget_event(&tab->editor->widget, &text));
+    assert(wsap_ide_active_tab(&ide) == keep);
+
+    tab = wsap_ide_open_new_file(&ide);
+    assert(tab);
+#ifdef __APPLE__
+    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', WUI_TK_UI_MOD_SUPER);
+#else
+    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', WUI_TK_UI_MOD_CTRL);
+#endif
+    assert(wsap_ide_active_tab(&ide) == keep);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_all_actions_exhaustive(const char *root)
 {
     char sample_path[PATH_MAX];
@@ -159,6 +234,8 @@ int main(void)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "dispatch");
     test_env_isolate(root);
+    test_default_shortcuts(root);
+    test_close_during_dispatch();
     test_all_actions_exhaustive(root);
     test_targeted_behavior(root);
     test_temp_dir_remove(root);

@@ -212,8 +212,8 @@ bool wsap_keymap_load_file(wsap_keymap *km,
                            char *err_buf,
                            size_t err_buf_size);
 
-/* Loads the active platform's default keymap from WSAP_EDITOR_DEV_ASSETS_DIR
- * or WSAP_EDITOR_DATADIR. Returns false if no default file can be loaded. */
+/* Loads the platform defaults from the development assets, the installed
+ * assets, or the embedded keymap, in that order. Returns false on failure. */
 bool wsap_keymap_load_defaults(wsap_keymap *km,
                                char *err_buf,
                                size_t err_buf_size);

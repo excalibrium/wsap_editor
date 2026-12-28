@@ -36,9 +36,10 @@ On macOS, if a build directory was configured before `wsap_vtcore` LTO was disab
 | `libarchive` | Optional local VSIX snippet import |
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
 | Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
-| `libpng`, `libjpeg`, `libwebp`, `librsvg-2.0`, Cairo | Optional image previews |
+| `libpng`, `libjpeg`, `libwebp` | Optional image previews |
+| `librsvg-2.0`, Cairo | SVG previews and icons. Without these libraries, macOS uses AppKit for built-in icons and SVG icon packs, but not for previews. |
 
-Meson prints detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`; `auto` must stand alone. The default `auto` uses Metal on macOS, tries Vulkan on Linux when its build dependencies are available, and always includes the CPU renderer. An explicit GPU choice, such as `-Denabled_renderers=metal` or `-Denabled_renderers=metal,cpu`, also includes the CPU renderer; use `-Denabled_renderers=cpu` for a CPU-only build. `metal` is available only on macOS and `vulkan` only on Linux. Tests and source-tree asset paths default to enabled. Keep `dev_paths` enabled when running the keymap tests. Archive tests use the `zip`, `unzip`, and `tar` commands.
+Meson prints detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`; `auto` must stand alone. The default `auto` uses Metal on macOS, tries Vulkan on Linux when its build dependencies are available, and always includes the CPU renderer. An explicit GPU choice, such as `-Denabled_renderers=metal` or `-Denabled_renderers=metal,cpu`, also includes the CPU renderer; use `-Denabled_renderers=cpu` for a CPU-only build. `metal` is available only on macOS and `vulkan` only on Linux. Tests and source-tree asset paths default to enabled. Archive tests use the `zip`, `unzip`, and `tar` commands.
 
 ## Run
 
@@ -68,6 +69,8 @@ The editor requests client-side decorations by default. To change the next launc
 | Find symbols and references | Searches the local project symbol index. See [Find All References](docs/find-references-behavior.md) for result navigation. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
 | Change keyboard shortcuts | Edit the user keymap in `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the keymap editor. Settings use `settings.json` in the same directory. The default configuration root is `~/.config`. |
+
+The editor loads the platform keymap from the source tree (when `dev_paths` is enabled) or the installation directory. If neither file loads, it uses the copy embedded in the executable. User bindings take precedence in all three cases.
 
 The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
 

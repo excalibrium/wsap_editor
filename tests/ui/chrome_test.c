@@ -21,6 +21,42 @@ static void check_controls(wsap_ide *ide, const char *title)
     assert(label.len == strlen(title) && !memcmp(label.data, title, label.len));
 }
 
+static void check_workspace_scale(wsap_ide *ide)
+{
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    assert(tab && tab->dirty_dot);
+    wui_tk_widget_set_hidden(tab->dirty_dot, false);
+    wui_tk_widget_set_hidden(ide->dock_left, false);
+    wui_tk_widget_set_hidden(ide->dock_right, false);
+    wui_tk_widget_set_hidden(ide->dock_bottom, false);
+
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide->ui_root));
+    const float scales[] = { 2.0f, 1.25f, 1.0f };
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        float scale = scales[i];
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        /* Sync on a high-DPI display, then move displays without reapplying settings. */
+        if (i == 0) wsap_ide_sync_dock_sizes(ide);
+        wui_tk_constraints limits = wui_tk_constraints_unbounded();
+        assert(wui_tk_widget_measure(ide->dock_left, limits).x ==
+               wui_tk_px(scale, (int)ide->settings.left_dock_width));
+        assert(wui_tk_widget_measure(ide->dock_right, limits).x ==
+               wui_tk_px(scale, (int)ide->settings.right_dock_width));
+        assert(wui_tk_widget_measure(ide->dock_bottom, limits).y ==
+               wui_tk_px(scale, (int)ide->settings.bottom_dock_height));
+        wui_tk_vec2i dot = wui_tk_widget_measure(tab->dirty_dot, limits);
+        assert(dot.x == wui_tk_px(scale, 8) && dot.y == dot.x);
+
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 900, true);
+        assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 360, true);
+        assert(wui_tk_widget_is_hidden(ide->menu_strip) && ide->title_compact);
+    }
+    wui_tk_surface_destroy(&surface);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -57,6 +93,7 @@ int main(void)
     wsap_ide_sync_chrome(&ide, 0, 1280, true);
     assert(wui_tk_widget_is_hidden(ide.window_controls));
     assert(!rounded(&ide));
+    check_workspace_scale(&ide);
     ide.settings.server_side_decorations = true;
     assert(wsap_settings_save(&ide.settings));
     wsap_ide_destroy(&ide);

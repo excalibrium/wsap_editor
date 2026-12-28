@@ -2,14 +2,13 @@
 
 #include "ui/viewer_widgets.h"
 
-#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <wui_tk/color.h>
-#include <wui_tk/font.h>
+#include <wui_tk/custom.h>
 #include <wui_tk/scene.h>
 
 #define WSAP_GIT_MAX_LANES 16u
@@ -54,24 +53,13 @@ static int clamp_i32(int v, int lo, int hi)
     return v;
 }
 
-static float clamp_f32(float v, float lo, float hi)
-{
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
-}
-
-/* Maps pointer wheel events across lines, float delta, scroll_y, and wheel buttons. */
-static int scroll_steps_from_pointer(const wui_tk_pointer_event *p)
+static int scroll_steps(const wui_tk_pointer_event *p, float delta)
 {
     if (p->scroll_lines != 0) {
         return -p->scroll_lines;
     }
-    if (p->scroll_delta != 0.0f) {
-        return p->scroll_delta > 0.0f ? -3 : 3;
-    }
-    if (p->scroll_y != 0.0f) {
-        return p->scroll_y > 0.0f ? -3 : 3;
+    if (delta != 0.0f) {
+        return delta > 0.0f ? -3 : 3;
     }
     if (p->button == WUI_TK_POINTER_WHEEL_UP) {
         return -3;
@@ -82,10 +70,19 @@ static int scroll_steps_from_pointer(const wui_tk_pointer_event *p)
     return 0;
 }
 
-static int hscroll_steps_from_pointer(const wui_tk_pointer_event *p)
+static int scroll_distance(const wui_tk_custom_event *event, int line_height)
 {
-    if (p->scroll_x != 0.0f) {
-        return p->scroll_x > 0.0f ? 3 : -3;
+    if (event->scroll_is_distance) {
+        return (int)lroundf(-event->scroll.y);
+    }
+    return scroll_steps(&event->raw->data.pointer, event->scroll.y) * line_height;
+}
+
+static int hscroll_steps(const wui_tk_custom_event *event)
+{
+    const wui_tk_pointer_event *p = &event->raw->data.pointer;
+    if (event->scroll.x != 0.0f) {
+        return event->scroll.x > 0.0f ? 3 : -3;
     }
     if (p->button == WUI_TK_POINTER_WHEEL_LEFT) {
         return -3;
@@ -94,7 +91,7 @@ static int hscroll_steps_from_pointer(const wui_tk_pointer_event *p)
         return 3;
     }
     if (p->mods & WUI_TK_UI_MOD_SHIFT) {
-        return scroll_steps_from_pointer(p);
+        return scroll_steps(p, event->scroll.y);
     }
     return 0;
 }
@@ -134,106 +131,31 @@ static uint8_t *read_file_bytes(const char *path, size_t *out_len)
     return buf;
 }
 
-static size_t utf8_codepoint_count(const char *s, size_t len)
+/* A snapped cell edge can fall just before its logical coordinate. */
+static int grid_index(const wui_tk_widget *widget, float pos, int origin, int stride)
 {
-    size_t n = 0u;
-    for (size_t i = 0u; i < len; i++) {
-        if (((unsigned char)s[i] & 0xC0u) != 0x80u) {
-            n++;
-        }
-    }
-    return n;
+    int index = (int)((pos - origin) / stride);
+    int next = origin + (index + 1) * stride;
+    return index + (wui_tk_widget_px(widget, pos) >= wui_tk_widget_px(widget, next));
 }
 
-static float measure_text_w(wui_tk_font_session *fonts,
-                          wui_tk_font_role role,
-                          uint32_t weight,
-                          bool italic,
-                          float size_px,
-                          const char *s,
-                          size_t len)
+static float measure_text_w(const wui_tk_widget *widget, wui_tk_font_role role,
+                            uint32_t weight, bool italic, float size, const char *s, size_t len)
 {
-    if (!s || len == 0u || size_px <= 0.0f) {
-        return 0.0f;
-    }
-    if (fonts) {
-        wui_tk_font_text_style st = {
-            .role = role,
-            .weight = weight,
-            .italic = italic,
-            .size_px = size_px,
-            .device_pixel_ratio = 1.0f,
-        };
-        wui_tk_font_text_extent ext = { 0 };
-        if (wui_tk_font_measure_text_px(fonts, &st, wui_tk_str_from(s, len), 0.0f, &ext) == WUI_TK_OK) {
-            return ext.width_px;
-        }
-    }
-    bool is_mono = (role == WUI_TK_FONT_MONO || role == WUI_TK_FONT_MONO_BOLD);
-    float avg = is_mono ? 0.60f : (weight >= 600u ? 0.56f : 0.52f);
-    return (float)utf8_codepoint_count(s, len) * size_px * avg;
+    wui_tk_text_spec spec = { .role = role, .weight = weight, .italic = italic, .size = size };
+    return wui_tk_widget_measure_text(widget, spec, wui_tk_str_from(s, len)).x;
 }
 
-static float measure_mono_advance(wui_tk_font_session *fonts, float size_px)
+static void draw_text(wui_tk_canvas *paint, wui_tk_rect2f box, const char *s, size_t len,
+                      wui_tk_font_role role, uint32_t weight, bool italic, float size,
+                      wui_tk_color color)
 {
-    float w = measure_text_w(fonts, WUI_TK_FONT_MONO, 400u, false, size_px, "M", 1u);
-    return w >= 4.0f ? w : size_px * 0.60f;
+    wui_tk_text_spec spec = { .role = role, .weight = weight, .italic = italic, .size = size };
+    wui_tk_canvas_text(paint, box, wui_tk_str_from(s, len), color, spec);
 }
 
-static void draw_text_px(wui_tk_paint_context *paint,
-                         wui_tk_font_session *fonts,
-                         wui_tk_rect2i box,
-                         const char *s,
-                         size_t len,
-                         wui_tk_font_role role,
-                         uint32_t weight,
-                         bool italic,
-                         float size_px,
-                         float line_h_px,
-                         float wrap_w_px,
-                         wui_tk_color color)
-{
-    if (!paint || !paint->scene || !s || len == 0u || color.a == 0u ||
-        box.width <= 0 || box.height <= 0 || size_px <= 0.0f) {
-        return;
-    }
-    float clamped_size = clamp_f32(size_px, 1.0f, WUI_TK_SCENE_TEXT_MAX_SIZE_PX);
-    float lh = line_h_px > 0.0f ? line_h_px : clamped_size;
-    if (fonts) {
-        wui_tk_scene_text_style tst = {
-            .role = role,
-            .weight = weight > 1000u ? 1000u : weight,
-            .italic = italic,
-            .size_px = clamped_size,
-            .line_height_px = lh,
-            .wrap_width_px = wrap_w_px > 0.0f ? wrap_w_px : 0.0f,
-            .color = color,
-        };
-        wui_tk_scene_add_text_run_px(paint->scene, box, wui_tk_str_from(s, len), &tst);
-    } else {
-        int adv = (int)(clamped_size * 0.60f + 0.5f);
-        if (adv < 5) adv = 5;
-        int ch = (int)(lh + 0.5f);
-        if (ch < 8) ch = 8;
-        uint16_t flags = WUI_TK_GRID_TEXT_PLAIN;
-        if (weight >= 600u || role == WUI_TK_FONT_BOLD || role == WUI_TK_FONT_MONO_BOLD) {
-            flags |= WUI_TK_GRID_TEXT_BOLD;
-        }
-        if (italic) {
-            flags |= WUI_TK_GRID_TEXT_ITALIC;
-        }
-        wui_tk_grid_text_style gs = {
-            .advance = adv,
-            .cell_h = ch,
-            .flags = flags,
-        };
-        wui_tk_paint_text(paint, box, gs, color, wui_tk_str_from(s, len));
-    }
-}
-
-static void draw_centered_text(wui_tk_paint_context *paint,
-                               wui_tk_font_session *fonts,
-                               wui_tk_rect2i area,
+static void draw_centered_text(wui_tk_canvas *paint,
+                               wui_tk_rect2f area,
                                const char *msg,
                                float size_px,
                                wui_tk_color color)
@@ -242,18 +164,18 @@ static void draw_centered_text(wui_tk_paint_context *paint,
         return;
     }
     size_t len = strlen(msg);
-    float tw = measure_text_w(fonts, WUI_TK_FONT_REGULAR, 400u, false, size_px, msg, len);
+    float tw = measure_text_w(paint->pixels->widget, WUI_TK_FONT_REGULAR, 400u, false, size_px, msg, len);
     int lh = (int)(size_px * 1.4f + 0.5f);
-    int x = area.x + (area.width - (int)ceilf(tw)) / 2;
-    int y = area.y + (area.height - lh) / 2;
+    float x = area.x + (area.width - tw) / 2;
+    float y = area.y + (area.height - lh) / 2;
     if (x < area.x + 8) x = area.x + 8;
-    wui_tk_rect2i box = { x, y, area.width - (x - area.x), lh };
-    draw_text_px(paint, fonts, box, msg, len, WUI_TK_FONT_REGULAR, 400u, false,
-                 size_px, (float)lh, 0.0f, color);
+    wui_tk_rect2f box = { x, y, area.width - (x - area.x), lh };
+    draw_text(paint, box, msg, len, WUI_TK_FONT_REGULAR, 400u, false,
+              size_px, color);
 }
 
-static void draw_vscrollbar(wui_tk_paint_context *paint,
-                            wui_tk_rect2i viewport,
+static void draw_vscrollbar(wui_tk_canvas *paint,
+                            wui_tk_rect2f viewport,
                             int content_h,
                             int scroll_y,
                             const wsap_theme *th)
@@ -262,24 +184,24 @@ static void draw_vscrollbar(wui_tk_paint_context *paint,
         return;
     }
     int track_pad = 4;
-    int track_h = viewport.height - track_pad * 2;
+    float track_h = viewport.height - track_pad * 2;
     if (track_h < 16) {
         return;
     }
-    int max_scroll = content_h - viewport.height;
-    int thumb_h = (int)((int64_t)track_h * viewport.height / content_h);
+    float max_scroll = content_h - viewport.height;
+    float thumb_h = track_h * viewport.height / content_h;
     if (thumb_h < 24) thumb_h = 24;
     if (thumb_h > track_h) thumb_h = track_h;
-    int travel = track_h - thumb_h;
-    int thumb_y = viewport.y + track_pad + (max_scroll > 0 ? (int)((int64_t)scroll_y * travel / max_scroll) : 0);
-    wui_tk_rect2i thumb = {
+    float travel = track_h - thumb_h;
+    float thumb_y = viewport.y + track_pad + fminf(scroll_y / max_scroll, 1.0f) * travel;
+    wui_tk_rect2f thumb = {
         viewport.x + viewport.width - WSAP_SCROLLBAR_W - 4,
         thumb_y,
         WSAP_SCROLLBAR_W,
         thumb_h,
     };
-    wui_tk_paint_rounded_rect(paint, thumb, WSAP_SCROLLBAR_W / 2,
-                              wui_tk_color_scale_alpha(th->fg_muted, 0.35f));
+    wui_tk_canvas_rounded_rect(paint, thumb, WSAP_SCROLLBAR_W / 2,
+                               wui_tk_color_scale_alpha(th->fg_muted, 0.35f));
 }
 
 static size_t trim_trailing_newlines(const char *s, size_t len)
@@ -290,8 +212,7 @@ static size_t trim_trailing_newlines(const char *s, size_t len)
     return len;
 }
 
-static void draw_text_lines(wui_tk_paint_context *paint,
-                            wui_tk_font_session *fonts,
+static void draw_text_lines(wui_tk_canvas *paint,
                             int x,
                             int y,
                             int max_w,
@@ -320,9 +241,9 @@ static void draw_text_lines(wui_tk_paint_context *paint,
             seg_len--;
         }
         if (paint && seg_len > 0u && cy + line_h >= clip_y0 && cy <= clip_y1) {
-            wui_tk_rect2i lr = { x, cy, max_w, line_h };
-            draw_text_px(paint, fonts, lr, text + pos, seg_len,
-                         role, weight, false, size_px, (float)line_h, 0.0f, color);
+            wui_tk_rect2f lr = { x, cy, max_w, line_h };
+            draw_text(paint, lr, text + pos, seg_len,
+                      role, weight, false, size_px, color);
         }
         cy += line_h;
         if (nl >= len) {
@@ -404,8 +325,8 @@ static md_run_style md_span_style(const wsap_theme *th,
 }
 
 /* Renders or measures one inline segment, wrapping at word boundaries. */
-static void flow_md_segment(wui_tk_paint_context *paint,
-                            wui_tk_font_session *fonts,
+static void flow_md_segment(wui_tk_canvas *paint,
+                            const wui_tk_widget *widget,
                             const wsap_theme *th,
                             const char *text,
                             size_t len,
@@ -443,7 +364,7 @@ static void flow_md_segment(wui_tk_paint_context *paint,
             j++;
         }
         size_t tlen = j - i;
-        float tw = measure_text_w(fonts, st.role, st.weight, st.italic, draw_size, text + i, tlen);
+        float tw = measure_text_w(widget, st.role, st.weight, st.italic, draw_size, text + i, tlen);
         int adv = (int)ceilf(tw) + (is_ws ? 0 : code_pad * 2);
 
         if (!is_ws && *cur_x > x0 && *cur_x + adv > max_x) {
@@ -465,22 +386,22 @@ static void flow_md_segment(wui_tk_paint_context *paint,
                 if (st.is_code && !is_ws) {
                     int pill_w = text_w + code_pad * 2;
                     if (pill_w > avail_w) pill_w = avail_w;
-                    wui_tk_rect2i pill = { draw_x, *cur_y + 2, pill_w, line_h - 4 };
-                    wui_tk_paint_rounded_rect(paint, pill, 3, th->panel);
+                    wui_tk_rect2f pill = { draw_x, *cur_y + 2, pill_w, line_h - 4 };
+                    wui_tk_canvas_rounded_rect(paint, pill, 3, th->panel);
                     draw_x += code_pad;
                     avail_w -= code_pad * 2;
                 }
                 if (avail_w > 0) {
                     int draw_w = text_w < avail_w ? text_w : avail_w;
-                    wui_tk_rect2i tr = { draw_x, *cur_y, draw_w + 2, line_h };
-                    draw_text_px(paint, fonts, tr, text + i, tlen,
-                                 st.role, st.weight, st.italic,
-                                 draw_size, (float)line_h, 0.0f, st.color);
+                    wui_tk_rect2f tr = { draw_x, *cur_y, draw_w + 2, line_h };
+                    draw_text(paint, tr, text + i, tlen,
+                              st.role, st.weight, st.italic,
+                              draw_size, st.color);
                     if (st.is_link && !is_ws) {
-                        wui_tk_rect2i ul = {
+                        wui_tk_rect2f ul = {
                             draw_x, *cur_y + line_h - 3, draw_w, 1,
                         };
-                        wui_tk_paint_rect(paint, ul, wui_tk_color_scale_alpha(th->accent, 0.72f));
+                        wui_tk_canvas_rect(paint, ul, wui_tk_color_scale_alpha(th->accent, 0.72f));
                     }
                 }
             }
@@ -491,9 +412,9 @@ static void flow_md_segment(wui_tk_paint_context *paint,
 }
 
 /* Lays out and optionally paints a Markdown block's text + inline spans.
- * Returns total height in pixels. */
-static int flow_md_block_inline(wui_tk_paint_context *paint,
-                                wui_tk_font_session *fonts,
+ * Returns the height in logical pixels. */
+static int flow_md_block_inline(wui_tk_canvas *paint,
+                                const wui_tk_widget *widget,
                                 const wsap_theme *th,
                                 const wsap_md_block *blk,
                                 md_run_style base,
@@ -527,21 +448,21 @@ static int flow_md_block_inline(wui_tk_paint_context *paint,
             slen = len - sstart;
         }
         if (sstart > pos) {
-            flow_md_segment(paint, fonts, th, blk->text + pos, sstart - pos,
+            flow_md_segment(paint, widget, th, blk->text + pos, sstart - pos,
                             base, size_px, line_h, x0, max_w, &cur_x, &cur_y,
                             clip_y0, clip_y1);
             pos = sstart;
         }
         if (sstart == pos && slen > 0u) {
             md_run_style sst = md_span_style(th, base, sp->kind);
-            flow_md_segment(paint, fonts, th, blk->text + sstart, slen,
+            flow_md_segment(paint, widget, th, blk->text + sstart, slen,
                             sst, size_px, line_h, x0, max_w, &cur_x, &cur_y,
                             clip_y0, clip_y1);
             pos = sstart + slen;
         }
     }
     if (pos < len) {
-        flow_md_segment(paint, fonts, th, blk->text + pos, len - pos,
+        flow_md_segment(paint, widget, th, blk->text + pos, len - pos,
                         base, size_px, line_h, x0, max_w, &cur_x, &cur_y,
                         clip_y0, clip_y1);
     }
@@ -583,9 +504,9 @@ static size_t split_md_table_cells(const char *line, const char **starts, size_t
 }
 
 /* Lays out and optionally paints all blocks of doc inside [x0, x0 + content_w].
- * Returns total content height in pixels starting from y_origin. */
-static int layout_md_doc(wui_tk_paint_context *paint,
-                         wui_tk_font_session *fonts,
+ * Returns the content height in logical pixels starting from y_origin. */
+static int layout_md_doc(wui_tk_canvas *paint,
+                         const wui_tk_widget *widget,
                          const wsap_theme *th,
                          const wsap_md_doc *doc,
                          int base_font_px,
@@ -628,14 +549,14 @@ static int layout_md_doc(wui_tk_paint_context *paint,
             y += top_gap;
             wui_tk_color hcol = (lvl == 6) ? th->fg_muted : th->fg;
             md_run_style hst = md_base_style(th, WUI_TK_FONT_BOLD, 700u, false, hcol);
-            int bh = flow_md_block_inline(paint, fonts, th, blk, hst, hsz, hlh,
+            int bh = flow_md_block_inline(paint, widget, th, blk, hst, hsz, hlh,
                                           x0, y, content_w, clip_y0, clip_y1);
             y += bh;
             if (lvl <= 2) {
                 y += 5;
                 if (paint && y >= clip_y0 && y <= clip_y1) {
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0, y, content_w, 1 },
-                                      wui_tk_color_scale_alpha(th->border, 0.70f));
+                    wui_tk_canvas_rect(paint, (wui_tk_rect2f){ x0, y, content_w, 1 },
+                                       wui_tk_color_scale_alpha(th->border, 0.70f));
                 }
                 y += (int)(base_px * 0.70f);
             } else {
@@ -646,7 +567,7 @@ static int layout_md_doc(wui_tk_paint_context *paint,
         }
         case WSAP_MD_PARAGRAPH: {
             md_run_style pst = md_base_style(th, WUI_TK_FONT_REGULAR, 400u, false, th->fg);
-            int bh = flow_md_block_inline(paint, fonts, th, blk, pst, base_px, base_lh,
+            int bh = flow_md_block_inline(paint, widget, th, blk, pst, base_px, base_lh,
                                           x0, y, content_w, clip_y0, clip_y1);
             y += bh + (int)(base_px * 0.72f);
             i++;
@@ -664,27 +585,27 @@ static int layout_md_doc(wui_tk_paint_context *paint,
             int lang_h = has_lang ? (int)(csz * 1.15f) : 0;
             int block_h = pad_y * 2 + lang_h + lines * clh;
             if (paint && y + block_h >= clip_y0 && y <= clip_y1) {
-                wui_tk_rect2i bg = { x0, y, content_w, block_h };
-                wui_tk_paint_rounded_rect(paint, bg, 6, th->panel);
+                wui_tk_rect2f bg = { x0, y, content_w, block_h };
+                wui_tk_canvas_rounded_rect(paint, bg, 6, th->panel);
                 if (has_lang) {
                     float lsz = fmaxf(10.0f, base_px * 0.76f);
                     size_t llen = strlen(blk->lang);
-                    float lw = measure_text_w(fonts, WUI_TK_FONT_MONO, 400u, false, lsz,
+                    float lw = measure_text_w(widget, WUI_TK_FONT_MONO, 400u, false, lsz,
                                               blk->lang, llen);
                     int lx = x0 + content_w - pad_x - (int)ceilf(lw);
                     if (lx < x0 + pad_x) lx = x0 + pad_x;
-                    draw_text_px(paint, fonts,
-                                 (wui_tk_rect2i){ lx, y + 6, (int)ceilf(lw) + 4, (int)ceilf(lsz * 1.3f) },
-                                 blk->lang, llen, WUI_TK_FONT_MONO, 400u, false,
-                                 lsz, lsz * 1.3f, 0.0f, th->fg_muted);
+                    draw_text(paint,
+                              (wui_tk_rect2f){ lx, y + 6, (int)ceilf(lw) + 4, (int)ceilf(lsz * 1.3f) },
+                              blk->lang, llen, WUI_TK_FONT_MONO, 400u, false,
+                              lsz, th->fg_muted);
                 }
-                wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ x0 + pad_x, y + pad_y + lang_h,
-                                                               content_w - pad_x * 2, lines * clh });
-                draw_text_lines(paint, fonts, x0 + pad_x, y + pad_y + lang_h,
+                wui_tk_canvas_push_clip(paint, (wui_tk_rect2f){ x0 + pad_x, y + pad_y + lang_h,
+                                        content_w - pad_x * 2, lines * clh });
+                draw_text_lines(paint, x0 + pad_x, y + pad_y + lang_h,
                                 content_w - pad_x * 2, txt, tlen,
                                 WUI_TK_FONT_MONO, 400u, csz, clh, th->fg,
                                 clip_y0, clip_y1);
-                wui_tk_paint_pop_clip(paint);
+                wui_tk_canvas_pop_clip(paint);
             }
             y += block_h + (int)(base_px * 0.80f);
             i++;
@@ -697,7 +618,7 @@ static int layout_md_doc(wui_tk_paint_context *paint,
             md_run_style qst = md_base_style(th, WUI_TK_FONT_REGULAR, 400u, false, th->fg_muted);
             int qx = x0 + 16;
             int qw = content_w - 16;
-            int bh = flow_md_block_inline(paint, fonts, th, blk, qst, base_px, base_lh,
+            int bh = flow_md_block_inline(paint, widget, th, blk, qst, base_px, base_lh,
                                           qx, y, qw > 20 ? qw : 20, clip_y0, clip_y1);
             y += bh + 4;
             bool next_is_quote = (i + 1u < doc->block_count && doc->blocks[i + 1u].kind == WSAP_MD_QUOTE);
@@ -706,7 +627,7 @@ static int layout_md_doc(wui_tk_paint_context *paint,
             }
             int bar_h = y - bar_y0 - (next_is_quote ? 0 : (int)(base_px * 0.55f));
             if (paint && bar_y0 + bar_h >= clip_y0 && bar_y0 <= clip_y1) {
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0 + 2, bar_y0, 3, bar_h }, th->accent);
+                wui_tk_canvas_rect(paint, (wui_tk_rect2f){ x0 + 2, bar_y0, 3, bar_h }, th->accent);
             }
             prev_was_quote = true;
             i++;
@@ -726,27 +647,27 @@ static int layout_md_doc(wui_tk_paint_context *paint,
                 char num[24];
                 int nn = snprintf(num, sizeof(num), "%d.", ol_counts[depth]);
                 if (paint && nn > 0 && y + base_lh >= clip_y0 && y <= clip_y1) {
-                    float nw = measure_text_w(fonts, WUI_TK_FONT_REGULAR, 400u, false,
+                    float nw = measure_text_w(widget, WUI_TK_FONT_REGULAR, 400u, false,
                                               base_px, num, (size_t)nn);
                     int nx = x0 + indent - 8 - (int)ceilf(nw);
                     if (nx < x0) nx = x0;
-                    draw_text_px(paint, fonts,
-                                 (wui_tk_rect2i){ nx, y, (int)ceilf(nw) + 4, base_lh },
-                                 num, (size_t)nn, WUI_TK_FONT_REGULAR, 400u, false,
-                                 base_px, (float)base_lh, 0.0f, th->fg_muted);
+                    draw_text(paint,
+                              (wui_tk_rect2f){ nx, y, (int)ceilf(nw) + 4, base_lh },
+                              num, (size_t)nn, WUI_TK_FONT_REGULAR, 400u, false,
+                              base_px, th->fg_muted);
                 }
             } else {
                 ol_counts[depth] = 0;
-                if (paint && paint->scene && y + base_lh >= clip_y0 && y <= clip_y1) {
-                    wui_tk_vec2i dot = { x0 + indent - 11, y + base_lh / 2 };
+                if (paint && paint->pixels->scene && y + base_lh >= clip_y0 && y <= clip_y1) {
+                    wui_tk_vec2f dot = { x0 + indent - 11, y + base_lh / 2 };
                     int r = (depth == 0) ? 3 : 2;
                     wui_tk_color dc = (depth == 0) ? th->accent : th->fg_muted;
-                    wui_tk_scene_add_circle_px(paint->scene, dot, r, dc, 255u);
+                    wui_tk_canvas_circle(paint, dot, r, dc);
                 }
             }
             md_run_style lst = md_base_style(th, WUI_TK_FONT_REGULAR, 400u, false, th->fg);
             int lw = content_w - indent;
-            int bh = flow_md_block_inline(paint, fonts, th, blk, lst, base_px, base_lh,
+            int bh = flow_md_block_inline(paint, widget, th, blk, lst, base_px, base_lh,
                                           x0 + indent, y, lw > 20 ? lw : 20, clip_y0, clip_y1);
             y += bh + 4;
             bool next_is_list = (i + 1u < doc->block_count && doc->blocks[i + 1u].kind == WSAP_MD_LIST_ITEM);
@@ -760,7 +681,7 @@ static int layout_md_doc(wui_tk_paint_context *paint,
         case WSAP_MD_RULE: {
             y += (int)(base_px * 0.70f);
             if (paint && y >= clip_y0 && y <= clip_y1) {
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0, y, content_w, 1 }, th->border);
+                wui_tk_canvas_rect(paint, (wui_tk_rect2f){ x0, y, content_w, 1 }, th->border);
             }
             y += (int)(base_px * 0.90f);
             i++;
@@ -799,25 +720,26 @@ static int layout_md_doc(wui_tk_paint_context *paint,
                 bool is_hdr = (r == i && has_sep);
                 if (paint && y + row_h >= clip_y0 && y <= clip_y1) {
                     if (is_hdr) {
-                        wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0, y, table_w, row_h }, th->panel);
+                        wui_tk_canvas_rect(paint, (wui_tk_rect2f){ x0, y, table_w, row_h }, th->panel);
                     }
                     size_t nc = split_md_table_cells(rb->text, tmp_s, tmp_l, max_cols);
                     for (size_t c = 0u; c < nc; c++) {
                         int cx = x0 + (int)c * col_w + 10;
                         int cw = col_w - 16;
                         if (cw > 0 && tmp_l[c] > 0u) {
-                            wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ cx, y, cw, row_h });
-                            int ty = y + (row_h - (int)ceilf(base_px * 1.2f)) / 2;
-                            draw_text_px(paint, fonts, (wui_tk_rect2i){ cx, ty, cw, row_h },
-                                         tmp_s[c], tmp_l[c],
-                                         is_hdr ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-                                         is_hdr ? 700u : 400u, false,
-                                         base_px * 0.94f, base_px * 1.2f, 0.0f, th->fg);
-                            wui_tk_paint_pop_clip(paint);
+                            wui_tk_canvas_push_clip(paint, (wui_tk_rect2f){ cx, y, cw, row_h });
+                            int line_h = (int)ceilf(base_px * 1.2f);
+                            int ty = y + (row_h - line_h) / 2;
+                            draw_text(paint, (wui_tk_rect2f){ cx, ty, cw, line_h },
+                                      tmp_s[c], tmp_l[c],
+                                      is_hdr ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
+                                      is_hdr ? 700u : 400u, false,
+                                      base_px * 0.94f, th->fg);
+                            wui_tk_canvas_pop_clip(paint);
                         }
                     }
                     wui_tk_color rule_col = is_hdr ? th->border : wui_tk_color_scale_alpha(th->border, 0.45f);
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0, y + row_h - 1, table_w, 1 }, rule_col);
+                    wui_tk_canvas_rect(paint, (wui_tk_rect2f){ x0, y + row_h - 1, table_w, 1 }, rule_col);
                 }
                 y += row_h;
             }
@@ -834,82 +756,81 @@ static int layout_md_doc(wui_tk_paint_context *paint,
  * 1. wsap_md_view
  * ------------------------------------------------------------------------- */
 
-static int md_content_origin_x(wui_tk_rect2i bounds, int *out_w)
+static int md_content_origin_x(wui_tk_rect2f bounds, int *out_w)
 {
     int pad_x = 32;
-    int avail = bounds.width - pad_x * 2;
+    int avail = (int)bounds.width - pad_x * 2;
     if (avail < 120) {
         pad_x = 12;
-        avail = bounds.width - pad_x * 2;
+        avail = (int)bounds.width - pad_x * 2;
     }
     int max_prose = 840;
     if (avail > max_prose) {
         *out_w = max_prose;
-        return (bounds.width - max_prose) / 2;
+        return ((int)bounds.width - max_prose) / 2;
     }
     *out_w = avail > 40 ? avail : 40;
     return pad_x;
 }
 
-static void md_clamp_scroll(wsap_md_view *v)
+static void md_clamp_scroll(wsap_md_view *v, wui_tk_rect2f bounds)
 {
-    int view_h = v->widget.bounds.height;
-    int max_scroll = v->content_h_px - view_h;
+    int max_scroll = v->content_h_px - (int)bounds.height;
     if (max_scroll < 0) max_scroll = 0;
     v->scroll_y_px = clamp_i32(v->scroll_y_px, 0, max_scroll);
 }
 
-static void md_measure_content(wsap_md_view *v)
+static void md_measure_content(wsap_md_view *v, wui_tk_rect2f bounds)
 {
-    if (!v || v->widget.bounds.width <= 0) {
+    if (bounds.width <= 0) {
         return;
     }
     const wsap_theme *th = resolve_theme(v->theme);
     int content_w = 0;
-    int x0 = md_content_origin_x(v->widget.bounds, &content_w);
-    int h = layout_md_doc(NULL, v->fonts, th, &v->doc, v->font_size_px,
+    int x0 = md_content_origin_x(bounds, &content_w);
+    int h = layout_md_doc(NULL, &v->widget, th, &v->doc, v->font_size_px,
                           x0, 28, content_w, 0, 0);
     v->content_h_px = h + 56;
 }
 
-static void md_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void md_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_md_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_md_view, widget);
     const wsap_theme *th = resolve_theme(v->theme);
-    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_paint_rect(paint, bounds, th->bg);
+    wui_tk_rect2f bounds = canvas->bounds;
+    wui_tk_canvas_rect(canvas, bounds, th->bg);
     if (bounds.width <= 0 || bounds.height <= 0) {
         return;
     }
 
     if (v->doc.block_count == 0u) {
-        draw_centered_text(paint, v->fonts, bounds, "Empty Markdown document",
+        draw_centered_text(canvas, bounds, "Empty Markdown document",
                            (float)(v->font_size_px > 0 ? v->font_size_px : 14), th->fg_muted);
         return;
     }
 
     int content_w = 0;
     int x0 = md_content_origin_x(bounds, &content_w);
-    wui_tk_paint_push_clip(paint, bounds);
-    int h = layout_md_doc(paint, v->fonts, th, &v->doc, v->font_size_px,
+    wui_tk_canvas_push_clip(canvas, bounds);
+    int h = layout_md_doc(canvas, &v->widget, th, &v->doc, v->font_size_px,
                           x0, 28 - v->scroll_y_px, content_w,
-                          -64, bounds.height + 64);
+                          -64, (int)bounds.height + 64);
     v->content_h_px = h + 56;
-    md_clamp_scroll(v);
-    draw_vscrollbar(paint, bounds, v->content_h_px, v->scroll_y_px, th);
-    wui_tk_paint_pop_clip(paint);
+    md_clamp_scroll(v, bounds);
+    draw_vscrollbar(canvas, bounds, v->content_h_px, v->scroll_y_px, th);
+    wui_tk_canvas_pop_clip(canvas);
 }
 
-static void md_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
+static void md_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
 {
-    widget->bounds = bounds;
     wsap_md_view *v = WUI_TK_CONTAINER_OF(widget, wsap_md_view, widget);
-    md_measure_content(v);
-    md_clamp_scroll(v);
+    md_measure_content(v, bounds);
+    md_clamp_scroll(v, bounds);
 }
 
-static bool md_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
+static bool md_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
+    const wui_tk_ui_event *ev = event ? event->raw : NULL;
     wsap_md_view *v = WUI_TK_CONTAINER_OF(widget, wsap_md_view, widget);
     if (!ev) {
         return false;
@@ -917,16 +838,17 @@ static bool md_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int steps = scroll_steps_from_pointer(p);
-            if (steps != 0) {
-                wsap_md_view_scroll(v, steps * 48);
+            int delta = scroll_distance(event, 48);
+            if (delta != 0) {
+                wsap_md_view_scroll(v, delta);
                 return true;
             }
         }
         return false;
     }
     if (ev->kind == WUI_TK_EVENT_KEY && ev->data.key.pressed) {
-        int page = v->widget.bounds.height > 80 ? (v->widget.bounds.height * 4) / 5 : 240;
+        int height = (int)wui_tk_custom_bounds(widget).height;
+        int page = height > 80 ? (height * 4) / 5 : 240;
         switch ((wui_tk_ui_key)ev->data.key.key) {
         case WUI_TK_UI_KEY_UP:
             wsap_md_view_scroll(v, -48);
@@ -996,8 +918,7 @@ void wsap_md_view_set_source(wsap_md_view *v, const char *src, size_t len)
     wsap_md_free(&v->doc);
     wsap_md_parse(src ? src : "", src ? len : 0u, &v->doc);
     v->scroll_y_px = 0;
-    md_measure_content(v);
-    md_clamp_scroll(v);
+    md_measure_content(v, wui_tk_custom_bounds(&v->widget));
     wui_tk_widget_invalidate_flags(&v->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -1006,11 +927,12 @@ void wsap_md_view_scroll(wsap_md_view *v, int delta_px)
     if (!v) {
         return;
     }
-    if (v->content_h_px == 0 && v->widget.bounds.width > 0) {
-        md_measure_content(v);
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
+    if (v->content_h_px == 0) {
+        md_measure_content(v, bounds);
     }
     v->scroll_y_px += delta_px;
-    md_clamp_scroll(v);
+    md_clamp_scroll(v, bounds);
     wui_tk_widget_invalidate_flags(&v->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -1020,9 +942,10 @@ void wsap_md_view_scroll_edge(wsap_md_view *v, bool to_bottom)
         return;
     }
     if (to_bottom) {
-        md_measure_content(v);
-        int max_scroll = v->content_h_px - v->widget.bounds.height;
-        v->scroll_y_px = max_scroll > 0 ? max_scroll : 0;
+        wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
+        md_measure_content(v, bounds);
+        v->scroll_y_px = v->content_h_px;
+        md_clamp_scroll(v, bounds);
     } else {
         v->scroll_y_px = 0;
     }
@@ -1168,18 +1091,29 @@ static void draw_checkerboard(wui_tk_paint_context *paint,
     }
 }
 
-static void img_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+wui_tk_rect2i wsap_img_view_canvas_px(const wsap_img_view *v)
 {
+    wui_tk_rect2i bounds = v->widget.bounds;
+    int bar_h = wui_tk_widget_px(&v->widget, WSAP_IMG_BAR_H);
+    if (bounds.height > bar_h * 2) {
+        bounds.height -= bar_h;
+    }
+    return (wui_tk_rect2i){ 0, 0, bounds.width, bounds.height };
+}
+
+static void img_paint(const wui_tk_widget *widget, wui_tk_canvas *ui)
+{
+    wui_tk_paint_context *paint = ui->pixels;
     wsap_img_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_img_view, widget);
     const wsap_theme *th = resolve_theme(v->theme);
-    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_paint_rect(paint, bounds, th->bg);
-    if (bounds.width <= 0 || bounds.height <= 0) {
+    wui_tk_rect2f bounds = ui->bounds;
+    wui_tk_rect2i canvas = wsap_img_view_canvas_px(v);
+    wui_tk_canvas_rect(ui, bounds, th->bg);
+    if (canvas.width <= 0 || canvas.height <= 0) {
         return;
     }
 
-    int bar_h = bounds.height > WSAP_IMG_BAR_H * 2 ? WSAP_IMG_BAR_H : 0;
-    wui_tk_rect2i canvas = { 0, 0, bounds.width, bounds.height - bar_h };
+    float canvas_h = wui_tk_rect_from_px(wui_tk_widget_scale(widget), canvas).height;
     const img_argb_entry *entry = img_cache_find(v);
     bool has_pixels = (entry && entry->argb && entry->width > 0u && entry->height > 0u);
 
@@ -1210,8 +1144,8 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         const char *title = v->is_svg
             ? "SVG preview unavailable (built without librsvg)"
             : "Unable to decode image";
-        draw_centered_text(paint, v->fonts,
-                           (wui_tk_rect2i){ 0, canvas.height / 2 - 22, canvas.width, 24 },
+        draw_centered_text(ui,
+                           (wui_tk_rect2f){ 0, canvas_h / 2 - 22, bounds.width, 24 },
                            title, 14.0f, th->fg);
         char sub[256];
         sub[0] = '\0';
@@ -1233,17 +1167,17 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             snprintf(sub, sizeof(sub), "%s", path_basename(v->source_path));
         }
         if (sub[0]) {
-            draw_centered_text(paint, v->fonts,
-                               (wui_tk_rect2i){ 0, canvas.height / 2 + 4, canvas.width, 20 },
+            draw_centered_text(ui,
+                               (wui_tk_rect2f){ 0, canvas_h / 2 + 4, bounds.width, 20 },
                                sub, 12.0f, th->fg_muted);
         }
     }
     wui_tk_paint_pop_clip(paint);
 
-    if (bar_h > 0) {
-        wui_tk_rect2i bar = { 0, bounds.height - bar_h, bounds.width, bar_h };
-        wui_tk_paint_rect(paint, bar, th->panel);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, bar.y, bounds.width, 1 }, th->border);
+    if (canvas.height < widget->bounds.height) {
+        wui_tk_rect2f bar = { 0, canvas_h, bounds.width, bounds.height - canvas_h };
+        wui_tk_canvas_rect(ui, bar, th->panel);
+        wui_tk_canvas_rect(ui, (wui_tk_rect2f){ 0, bar.y, bar.width, 1 }, th->border);
 
         char left[256];
         const char *name = path_basename(v->source_path);
@@ -1265,11 +1199,11 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         } else {
             snprintf(left, sizeof(left), "%s   No image", name);
         }
-        int ty = bar.y + (bar_h - 16) / 2;
-        draw_text_px(paint, v->fonts,
-                     (wui_tk_rect2i){ 12, ty, bounds.width / 2, 18 },
-                     left, strlen(left), WUI_TK_FONT_REGULAR, 400u, false,
-                     12.0f, 16.0f, 0.0f, th->fg_muted);
+        float ty = canvas_h + (WSAP_IMG_BAR_H - 16) / 2;
+        draw_text(ui,
+                  (wui_tk_rect2f){ 12, ty, bounds.width / 2, 16 },
+                  left, strlen(left), WUI_TK_FONT_REGULAR, 400u, false,
+                  12.0f, th->fg_muted);
 
         char right[128];
         if (has_pixels) {
@@ -1279,13 +1213,13 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             snprintf(right, sizeof(right), "SVG info");
         }
         size_t rlen = strlen(right);
-        float rw = measure_text_w(v->fonts, WUI_TK_FONT_REGULAR, 400u, false, 12.0f, right, rlen);
-        int rx = bounds.width - 12 - (int)ceilf(rw);
+        float rw = measure_text_w(&v->widget, WUI_TK_FONT_REGULAR, 400u, false, 12.0f, right, rlen);
+        float rx = bounds.width - 12 - ceilf(rw);
         if (rx > bounds.width / 2) {
-            draw_text_px(paint, v->fonts,
-                         (wui_tk_rect2i){ rx, ty, (int)ceilf(rw) + 4, 18 },
-                         right, rlen, WUI_TK_FONT_REGULAR, 400u, false,
-                         12.0f, 16.0f, 0.0f, th->fg_muted);
+            draw_text(ui,
+                      (wui_tk_rect2f){ rx, ty, (int)ceilf(rw) + 4, 16 },
+                      right, rlen, WUI_TK_FONT_REGULAR, 400u, false,
+                      12.0f, th->fg_muted);
         }
     }
 }
@@ -1299,7 +1233,7 @@ static bool img_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int steps = scroll_steps_from_pointer(p);
+            int steps = scroll_steps(p, p->scroll_delta != 0.0f ? p->scroll_delta : p->scroll_y);
             if (steps < 0) {
                 wsap_image_view_zoom_in(&v->view_state);
             } else if (steps > 0) {
@@ -1343,12 +1277,10 @@ static bool img_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             v->pan_x = 0;
             v->pan_y = 0;
         } else if (k->text == 'f' || k->text == 'F') {
-            int vh = widget->bounds.height > WSAP_IMG_BAR_H * 2
-                ? widget->bounds.height - WSAP_IMG_BAR_H
-                : widget->bounds.height;
-            if (widget->bounds.width > 0 && vh > 0) {
+            wui_tk_rect2i canvas = wsap_img_view_canvas_px(v);
+            if (canvas.width > 0 && canvas.height > 0) {
                 wsap_image_view_fit_to_view(&v->view_state, v->image.width, v->image.height,
-                                            (uint32_t)widget->bounds.width, (uint32_t)vh);
+                                            (uint32_t)canvas.width, (uint32_t)canvas.height);
                 v->pan_x = 0;
                 v->pan_y = 0;
             }
@@ -1378,7 +1310,7 @@ static void img_cancel_interaction(wui_tk_widget *widget)
     }
 }
 
-static wui_tk_cursor img_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos)
+static wui_tk_cursor img_cursor(const wui_tk_widget *widget, wui_tk_vec2f pos)
 {
     (void)pos;
     const wsap_img_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_img_view, widget);
@@ -1399,7 +1331,7 @@ static void img_destroy_cb(wui_tk_widget *widget)
 
 static const wui_tk_widget_ops WSAP_IMG_VIEW_OPS = {
     .name = "wsap_img_view",
-    .event = img_event,
+    .event_px = img_event,
     .destroy = img_destroy_cb,
     .paint = img_paint,
     .cursor = img_cursor,
@@ -1505,9 +1437,10 @@ static void table_ensure_focus_visible(wsap_table_view *v)
     int rh = v->row_h > 0 ? v->row_h : 26;
     int cw = v->col_w > 0 ? v->col_w : 136;
     int hdr_w = table_row_hdr_w(v);
-    int bar_h = v->widget.bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
-    int vis_rows = (v->widget.bounds.height - rh - bar_h) / rh;
-    int vis_cols = (v->widget.bounds.width - hdr_w) / cw;
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
+    int bar_h = bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
+    int vis_rows = ((int)bounds.height - rh - bar_h) / rh;
+    int vis_cols = ((int)bounds.width - hdr_w) / cw;
     if (vis_rows < 1) vis_rows = 1;
     if (vis_cols < 1) vis_cols = 1;
 
@@ -1524,12 +1457,12 @@ static void table_ensure_focus_visible(wsap_table_view *v)
     v->scroll_col = clamp_i32(v->scroll_col, 0, max_c);
 }
 
-static void table_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_table_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_table_view, widget);
     const wsap_theme *th = resolve_theme(v->theme);
-    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_paint_rect(paint, bounds, th->bg);
+    wui_tk_rect2f bounds = canvas->bounds;
+    wui_tk_canvas_rect(canvas, bounds, th->bg);
     if (bounds.width <= 0 || bounds.height <= 0) {
         return;
     }
@@ -1540,8 +1473,8 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     int bar_h = bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
 
     if (v->doc.row_count == 0u || v->doc.col_count == 0u) {
-        draw_centered_text(paint, v->fonts,
-                           (wui_tk_rect2i){ 0, 0, bounds.width, bounds.height - bar_h },
+        draw_centered_text(canvas,
+                           (wui_tk_rect2f){ 0, 0, bounds.width, bounds.height - bar_h },
                            "Empty table", (float)fsize, th->fg_muted);
         return;
     }
@@ -1549,8 +1482,8 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     int hdr_w = table_row_hdr_w(v);
     int grid_x = hdr_w;
     int grid_y = rh;
-    int grid_w = bounds.width - grid_x;
-    int grid_h = bounds.height - grid_y - bar_h;
+    float grid_w = bounds.width - grid_x;
+    float grid_h = bounds.height - grid_y - bar_h;
     if (grid_w <= 0 || grid_h <= 0) {
         return;
     }
@@ -1562,70 +1495,70 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
     bool has_bounds = wsap_table_selection_bounds(&v->doc, &sr0, &sc0, &sr1, &sc1);
     bool multi_sel = has_bounds && (v->doc.has_selection || sr0 != sr1 || sc0 != sc1);
 
-    int max_vis_rows = (grid_h + rh - 1) / rh;
-    int max_vis_cols = (grid_w + cw - 1) / cw;
+    int max_vis_rows = (int)ceilf(grid_h / rh);
+    int max_vis_cols = (int)ceilf(grid_w / cw);
     int end_r = v->scroll_row + max_vis_rows;
     int end_c = v->scroll_col + max_vis_cols;
     if (end_r > (int)v->doc.row_count) end_r = (int)v->doc.row_count;
     if (end_c > (int)v->doc.col_count) end_c = (int)v->doc.col_count;
 
     /* Corner cell. */
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, hdr_w, rh }, th->panel);
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ hdr_w - 1, 0, 1, rh }, th->border);
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, rh - 1, hdr_w, 1 }, th->border);
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, 0, hdr_w, rh }, th->panel);
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ hdr_w - 1, 0, 1, rh }, th->border);
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, rh - 1, hdr_w, 1 }, th->border);
 
     /* Pinned column headers. */
-    wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ grid_x, 0, grid_w, rh });
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ grid_x, 0, grid_w, rh }, th->panel);
+    wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ grid_x, 0, grid_w, rh });
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ grid_x, 0, grid_w, rh }, th->panel);
     for (int c = v->scroll_col; c < end_c; c++) {
         int x = grid_x + (c - v->scroll_col) * cw;
         bool active_col = has_bounds && (size_t)c >= sc0 && (size_t)c <= sc1;
         if (active_col) {
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ x, 0, cw, rh }, th->hover);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x, 0, cw, rh }, th->hover);
         }
         char label[24];
         table_col_label((size_t)c, label, sizeof(label));
         size_t llen = strlen(label);
-        float lw = measure_text_w(v->fonts, WUI_TK_FONT_BOLD, 600u, false, (float)(fsize - 1), label, llen);
+        float lw = measure_text_w(&v->widget, WUI_TK_FONT_BOLD, 600u, false, (float)(fsize - 1), label, llen);
         int lx = x + (cw - (int)ceilf(lw)) / 2;
         int ly = (rh - fsize) / 2;
-        draw_text_px(paint, v->fonts, (wui_tk_rect2i){ lx, ly, cw, fsize + 4 },
-                     label, llen, WUI_TK_FONT_BOLD, 600u, false,
-                     (float)(fsize - 1), (float)(fsize + 2), 0.0f,
-                     active_col ? th->accent : th->fg_muted);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ x + cw - 1, 0, 1, rh }, grid_line);
+        draw_text(canvas, (wui_tk_rect2f){ lx, ly, cw, fsize + 2 },
+                  label, llen, WUI_TK_FONT_BOLD, 600u, false,
+                  (float)(fsize - 1),
+                  active_col ? th->accent : th->fg_muted);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x + cw - 1, 0, 1, rh }, grid_line);
     }
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ grid_x, rh - 1, grid_w, 1 }, th->border);
-    wui_tk_paint_pop_clip(paint);
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ grid_x, rh - 1, grid_w, 1 }, th->border);
+    wui_tk_canvas_pop_clip(canvas);
 
     /* Pinned row headers. */
-    wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ 0, grid_y, hdr_w, grid_h });
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, grid_y, hdr_w, grid_h }, th->panel);
+    wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ 0, grid_y, hdr_w, grid_h });
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, grid_y, hdr_w, grid_h }, th->panel);
     for (int r = v->scroll_row; r < end_r; r++) {
         int y = grid_y + (r - v->scroll_row) * rh;
         bool active_row = has_bounds && (size_t)r >= sr0 && (size_t)r <= sr1;
         if (active_row) {
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, y, hdr_w, rh }, th->hover);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, y, hdr_w, rh }, th->hover);
         }
         char num[24];
         int nn = snprintf(num, sizeof(num), "%d", r + 1);
         if (nn > 0) {
-            float nw = measure_text_w(v->fonts, WUI_TK_FONT_MONO, 400u, false,
+            float nw = measure_text_w(&v->widget, WUI_TK_FONT_MONO, 400u, false,
                                       (float)(fsize - 1), num, (size_t)nn);
             int nx = hdr_w - 10 - (int)ceilf(nw);
             int ny = y + (rh - fsize) / 2;
-            draw_text_px(paint, v->fonts, (wui_tk_rect2i){ nx, ny, hdr_w, fsize + 4 },
-                         num, (size_t)nn, WUI_TK_FONT_MONO, 400u, false,
-                         (float)(fsize - 1), (float)(fsize + 2), 0.0f,
-                         active_row ? th->accent : th->fg_muted);
+            draw_text(canvas, (wui_tk_rect2f){ nx, ny, hdr_w, fsize + 2 },
+                      num, (size_t)nn, WUI_TK_FONT_MONO, 400u, false,
+                      (float)(fsize - 1),
+                      active_row ? th->accent : th->fg_muted);
         }
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, y + rh - 1, hdr_w, 1 }, grid_line);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, y + rh - 1, hdr_w, 1 }, grid_line);
     }
-    wui_tk_paint_rect(paint, (wui_tk_rect2i){ hdr_w - 1, grid_y, 1, grid_h }, th->border);
-    wui_tk_paint_pop_clip(paint);
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ hdr_w - 1, grid_y, 1, grid_h }, th->border);
+    wui_tk_canvas_pop_clip(canvas);
 
     /* Data cells. */
-    wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ grid_x, grid_y, grid_w, grid_h });
+    wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ grid_x, grid_y, grid_w, grid_h });
     for (int r = v->scroll_row; r < end_r; r++) {
         int y = grid_y + (r - v->scroll_row) * rh;
         bool is_header_row = (r == 0);
@@ -1634,55 +1567,55 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
             bool in_sel = multi_sel && (size_t)r >= sr0 && (size_t)r <= sr1 &&
                           (size_t)c >= sc0 && (size_t)c <= sc1;
             if (in_sel) {
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ x, y, cw, rh }, sel_fill);
+                wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x, y, cw, rh }, sel_fill);
             } else if (is_header_row) {
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ x, y, cw, rh },
-                                  wui_tk_color_scale_alpha(th->panel, 0.55f));
+                wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x, y, cw, rh },
+                                   wui_tk_color_scale_alpha(th->panel, 0.55f));
             }
             const char *cell = wsap_table_cell(&v->doc, (size_t)r, (size_t)c);
             if (cell && cell[0]) {
-                wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ x + 6, y, cw - 12, rh });
+                wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ x + 6, y, cw - 12, rh });
                 int ty = y + (rh - fsize) / 2;
-                draw_text_px(paint, v->fonts,
-                             (wui_tk_rect2i){ x + 8, ty, cw - 14, fsize + 4 },
-                             cell, strlen(cell),
-                             is_header_row ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-                             is_header_row ? 600u : 400u, false,
-                             (float)fsize, (float)(fsize + 2), 0.0f, th->fg);
-                wui_tk_paint_pop_clip(paint);
+                draw_text(canvas,
+                          (wui_tk_rect2f){ x + 8, ty, cw - 14, fsize + 2 },
+                          cell, strlen(cell),
+                          is_header_row ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
+                          is_header_row ? 600u : 400u, false,
+                          (float)fsize, th->fg);
+                wui_tk_canvas_pop_clip(canvas);
             }
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ x + cw - 1, y, 1, rh }, grid_line);
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ x, y + rh - 1, cw, 1 }, grid_line);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x + cw - 1, y, 1, rh }, grid_line);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x, y + rh - 1, cw, 1 }, grid_line);
         }
     }
 
     /* Selection bounding box and focused cell outline. */
     if (multi_sel) {
-        wui_tk_rect2i sbox = {
+        wui_tk_rect2f sbox = {
             grid_x + ((int)sc0 - v->scroll_col) * cw,
             grid_y + ((int)sr0 - v->scroll_row) * rh,
             ((int)(sc1 - sc0) + 1) * cw,
             ((int)(sr1 - sr0) + 1) * rh,
         };
-        wui_tk_paint_rect_stroke(paint, sbox, 1, wui_tk_color_scale_alpha(th->accent, 0.85f));
+        wui_tk_canvas_stroke(canvas, sbox, 0, 1, wui_tk_color_scale_alpha(th->accent, 0.85f));
     }
     if ((int)v->doc.focus_row >= v->scroll_row && (int)v->doc.focus_row < end_r &&
         (int)v->doc.focus_col >= v->scroll_col && (int)v->doc.focus_col < end_c) {
-        wui_tk_rect2i fbox = {
+        wui_tk_rect2f fbox = {
             grid_x + ((int)v->doc.focus_col - v->scroll_col) * cw,
             grid_y + ((int)v->doc.focus_row - v->scroll_row) * rh,
             cw,
             rh,
         };
-        wui_tk_paint_rect_stroke(paint, fbox, 2, th->accent);
+        wui_tk_canvas_stroke(canvas, fbox, 0, 2, th->accent);
     }
-    wui_tk_paint_pop_clip(paint);
+    wui_tk_canvas_pop_clip(canvas);
 
     /* Info bar. */
     if (bar_h > 0) {
-        wui_tk_rect2i bar = { 0, bounds.height - bar_h, bounds.width, bar_h };
-        wui_tk_paint_rect(paint, bar, th->panel);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, bar.y, bounds.width, 1 }, th->border);
+        wui_tk_rect2f bar = { 0, bounds.height - bar_h, bounds.width, bar_h };
+        wui_tk_canvas_rect(canvas, bar, th->panel);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, bar.y, bounds.width, 1 }, th->border);
 
         char c0[16], c1[16], info[256];
         table_col_label(v->doc.focus_col, c0, sizeof(c0));
@@ -1699,25 +1632,26 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint
             snprintf(info, sizeof(info), "%s%zu   %s   %zu rows x %zu cols",
                      c0, v->doc.focus_row + 1u, fmt, v->doc.row_count, v->doc.col_count);
         }
-        int ty = bar.y + (bar_h - 14) / 2;
+        float ty = bar.y + (bar_h - 14) / 2;
         size_t ilen = strlen(info);
-        draw_text_px(paint, v->fonts, (wui_tk_rect2i){ 12, ty, 320, 16 },
-                     info, ilen, WUI_TK_FONT_REGULAR, 400u, false,
-                     11.5f, 14.0f, 0.0f, th->fg_muted);
+        draw_text(canvas, (wui_tk_rect2f){ 12, ty, 320, 14 },
+                  info, ilen, WUI_TK_FONT_REGULAR, 400u, false,
+                  11.5f, th->fg_muted);
 
         const char *val = wsap_table_cell(&v->doc, v->doc.focus_row, v->doc.focus_col);
         if (val && val[0] && bounds.width > 380) {
-            wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ 320, bar.y, bounds.width - 332, bar_h });
-            draw_text_px(paint, v->fonts, (wui_tk_rect2i){ 320, ty, bounds.width - 332, 16 },
-                         val, strlen(val), WUI_TK_FONT_MONO, 400u, false,
-                         11.5f, 14.0f, 0.0f, th->fg);
-            wui_tk_paint_pop_clip(paint);
+            wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ 320, bar.y, bounds.width - 332, bar_h });
+            draw_text(canvas, (wui_tk_rect2f){ 320, ty, bounds.width - 332, 14 },
+                      val, strlen(val), WUI_TK_FONT_MONO, 400u, false,
+                      11.5f, th->fg);
+            wui_tk_canvas_pop_clip(canvas);
         }
     }
 }
 
-static bool table_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
+static bool table_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
+    const wui_tk_ui_event *ev = event ? event->raw : NULL;
     wsap_table_view *v = WUI_TK_CONTAINER_OF(widget, wsap_table_view, widget);
     if (!ev) {
         return false;
@@ -1725,6 +1659,8 @@ static bool table_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     int rh = v->row_h > 0 ? v->row_h : 26;
     int cw = v->col_w > 0 ? v->col_w : 136;
     int hdr_w = table_row_hdr_w(v);
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    int bar_h = bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
 
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
@@ -1732,17 +1668,16 @@ static bool table_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             if (v->doc.row_count == 0u || v->doc.col_count == 0u) {
                 return false;
             }
-            int bar_h = widget->bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
-            int vis_rows = (widget->bounds.height - rh - bar_h) / rh;
-            int vis_cols = (widget->bounds.width - hdr_w) / cw;
+            int vis_rows = ((int)bounds.height - rh - bar_h) / rh;
+            int vis_cols = ((int)bounds.width - hdr_w) / cw;
             if (vis_rows < 1) vis_rows = 1;
             if (vis_cols < 1) vis_cols = 1;
-            int hsteps = hscroll_steps_from_pointer(p);
+            int hsteps = hscroll_steps(event);
             if (hsteps != 0) {
                 int max_c = (int)v->doc.col_count > vis_cols ? (int)v->doc.col_count - vis_cols : 0;
                 v->scroll_col = clamp_i32(v->scroll_col + hsteps, 0, max_c);
             } else {
-                int vsteps = scroll_steps_from_pointer(p);
+                int vsteps = scroll_steps(p, event->scroll.y);
                 int max_r = (int)v->doc.row_count > vis_rows ? (int)v->doc.row_count - vis_rows : 0;
                 v->scroll_row = clamp_i32(v->scroll_row + vsteps, 0, max_r);
             }
@@ -1753,13 +1688,10 @@ static bool table_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             if (v->doc.row_count == 0u || v->doc.col_count == 0u) {
                 return false;
             }
-            int bar_h = widget->bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
-            int grid_h = widget->bounds.height - rh - bar_h;
-            int lx = p->pos.x - widget->bounds.x - hdr_w;
-            int ly = p->pos.y - widget->bounds.y - rh;
-            if (lx >= 0 && ly >= 0 && ly < grid_h) {
-                int r = v->scroll_row + ly / rh;
-                int c = v->scroll_col + lx / cw;
+            wui_tk_rect2f grid = { hdr_w, rh, bounds.width - hdr_w, bounds.height - rh - bar_h };
+            if (wui_tk_custom_contains(widget, grid, event->pos)) {
+                int r = v->scroll_row + grid_index(widget, event->pos.y, rh, rh);
+                int c = v->scroll_col + grid_index(widget, event->pos.x, hdr_w, cw);
                 r = clamp_i32(r, 0, (int)v->doc.row_count - 1);
                 c = clamp_i32(c, 0, (int)v->doc.col_count - 1);
                 int64_t dr = (int64_t)r - (int64_t)v->doc.focus_row;
@@ -1787,14 +1719,12 @@ static bool table_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         case WUI_TK_UI_KEY_LEFT: dc = -1; break;
         case WUI_TK_UI_KEY_RIGHT: dc = 1; break;
         case WUI_TK_UI_KEY_PAGE_UP: {
-            int bar_h = widget->bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
-            int page = (widget->bounds.height - rh - bar_h) / rh;
+            int page = ((int)bounds.height - rh - bar_h) / rh;
             dr = -(page > 1 ? page : 10);
             break;
         }
         case WUI_TK_UI_KEY_PAGE_DOWN: {
-            int bar_h = widget->bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
-            int page = (widget->bounds.height - rh - bar_h) / rh;
+            int page = ((int)bounds.height - rh - bar_h) / rh;
             dr = (page > 1 ? page : 10);
             break;
         }
@@ -1882,18 +1812,18 @@ void wsap_table_view_destroy(wsap_table_view *v)
  * 4. wsap_notebook_view
  * ------------------------------------------------------------------------- */
 
-static int nb_content_origin_x(wui_tk_rect2i bounds, int *out_w)
+static int nb_content_origin_x(wui_tk_rect2f bounds, int *out_w)
 {
     int pad_x = 28;
-    int avail = bounds.width - pad_x * 2;
+    int avail = (int)bounds.width - pad_x * 2;
     if (avail < 160) {
         pad_x = 12;
-        avail = bounds.width - pad_x * 2;
+        avail = (int)bounds.width - pad_x * 2;
     }
     int max_w = 900;
     if (avail > max_w) {
         *out_w = max_w;
-        return (bounds.width - max_w) / 2;
+        return ((int)bounds.width - max_w) / 2;
     }
     *out_w = avail > 60 ? avail : 60;
     return pad_x;
@@ -1909,17 +1839,16 @@ static bool nb_output_looks_error(const char *s, size_t len)
            (len >= 7u && strncmp(s, "STDERR:", 7u) == 0);
 }
 
-/* Lays out and optionally paints notebook cells. When hit_y >= 0, writes the
- * matching cell index to *out_hit. When focus_top/focus_bot are non-NULL,
- * records the vertical range of active_cell in document coordinates. */
-static int layout_notebook(wui_tk_paint_context *paint,
+/* Lays out and optionally paints notebook cells. Hit testing uses local
+ * coordinates. The active cell's vertical range uses document coordinates. */
+static int layout_notebook(wui_tk_canvas *paint,
                            wsap_notebook_view *v,
                            int y_origin,
                            int x0,
                            int content_w,
                            int clip_y0,
                            int clip_y1,
-                           int hit_y,
+                           const wui_tk_vec2f *hit_pos,
                            size_t *out_hit,
                            int *out_active_top,
                            int *out_active_bot)
@@ -1934,6 +1863,7 @@ static int layout_notebook(wui_tk_paint_context *paint,
     if (body_w < 40) body_w = 40;
     int y = y_origin;
 
+    float hit_width = hit_pos ? wui_tk_custom_bounds(&v->widget).width : 0;
     if (out_hit) *out_hit = SIZE_MAX;
 
     for (size_t i = 0u; i < v->nb.cell_count; i++) {
@@ -1957,10 +1887,10 @@ static int layout_notebook(wui_tk_paint_context *paint,
             if (paint && y + cell_h >= clip_y0 && y <= clip_y1) {
                 /* Source surface tint (borderless, Zed-inspired). */
                 if (has_out) {
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ body_x, y, body_w, src_h }, th->panel);
+                    wui_tk_canvas_rect(paint, (wui_tk_rect2f){ body_x, y, body_w, src_h }, th->panel);
                 } else {
-                    wui_tk_paint_rounded_rect(paint, (wui_tk_rect2i){ body_x, y, body_w, src_h },
-                                              6, th->panel);
+                    wui_tk_canvas_rounded_rect(paint, (wui_tk_rect2f){ body_x, y, body_w, src_h },
+                                               6, th->panel);
                 }
 
                 /* Execution count badge [N] or [ ]. */
@@ -1971,43 +1901,43 @@ static int layout_notebook(wui_tk_paint_context *paint,
                     snprintf(badge, sizeof(badge), "[ ]");
                 }
                 size_t blen = strlen(badge);
-                float bw = measure_text_w(v->fonts, WUI_TK_FONT_MONO, 400u, false,
+                float bw = measure_text_w(&v->widget, WUI_TK_FONT_MONO, 400u, false,
                                           csz * 0.90f, badge, blen);
                 int bx = x0 + gutter_w - 10 - (int)ceilf(bw);
                 if (bx < x0 + 6) bx = x0 + 6;
-                draw_text_px(paint, v->fonts,
-                             (wui_tk_rect2i){ bx, y + 10, gutter_w, clh },
-                             badge, blen, WUI_TK_FONT_MONO, 400u, false,
-                             csz * 0.90f, (float)clh, 0.0f,
-                             active ? th->accent : th->fg_muted);
+                draw_text(paint,
+                          (wui_tk_rect2f){ bx, y + 10, gutter_w, clh },
+                          badge, blen, WUI_TK_FONT_MONO, 400u, false,
+                          csz * 0.90f,
+                          active ? th->accent : th->fg_muted);
 
-                wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ body_x + 12, y + 10,
-                                                               body_w - 24, src_h - 16 });
-                draw_text_lines(paint, v->fonts, body_x + 12, y + 10, body_w - 24,
+                wui_tk_canvas_push_clip(paint, (wui_tk_rect2f){ body_x + 12, y + 10,
+                                        body_w - 24, src_h - 16 });
+                draw_text_lines(paint, body_x + 12, y + 10, body_w - 24,
                                 src, slen, WUI_TK_FONT_MONO, 400u, csz, clh, th->fg,
                                 clip_y0, clip_y1);
-                wui_tk_paint_pop_clip(paint);
+                wui_tk_canvas_pop_clip(paint);
 
                 if (has_out) {
                     int oy = y + src_h;
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ body_x, oy, body_w, out_h },
-                                      th->surface);
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ body_x, oy, body_w, 1 },
-                                      wui_tk_color_scale_alpha(th->border, 0.55f));
+                    wui_tk_canvas_rect(paint, (wui_tk_rect2f){ body_x, oy, body_w, out_h },
+                                       th->surface);
+                    wui_tk_canvas_rect(paint, (wui_tk_rect2f){ body_x, oy, body_w, 1 },
+                                       wui_tk_color_scale_alpha(th->border, 0.55f));
                     wui_tk_color ocol = nb_output_looks_error(out, olen) ? th->error : th->fg_muted;
-                    wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ body_x + 12, oy + 8,
-                                                                   body_w - 24, out_h - 12 });
-                    draw_text_lines(paint, v->fonts, body_x + 12, oy + 8, body_w - 24,
+                    wui_tk_canvas_push_clip(paint, (wui_tk_rect2f){ body_x + 12, oy + 8,
+                                            body_w - 24, out_h - 12 });
+                    draw_text_lines(paint, body_x + 12, oy + 8, body_w - 24,
                                     out, olen, WUI_TK_FONT_MONO, 400u, csz, clh, ocol,
                                     clip_y0, clip_y1);
-                    wui_tk_paint_pop_clip(paint);
+                    wui_tk_canvas_pop_clip(paint);
                 }
             }
         } else {
             const char *src = cell->source ? cell->source : "";
             wsap_md_doc mdoc = { 0 };
             wsap_md_parse(src, strlen(src), &mdoc);
-            int mh = layout_md_doc(paint, v->fonts, th, &mdoc, fsize,
+            int mh = layout_md_doc(paint, &v->widget, th, &mdoc, fsize,
                                    body_x + 4, y + 4, body_w - 8, clip_y0, clip_y1);
             wsap_md_free(&mdoc);
             cell_h = mh + 8;
@@ -2015,14 +1945,15 @@ static int layout_notebook(wui_tk_paint_context *paint,
         }
 
         if (paint && active && cell_top + cell_h >= clip_y0 && cell_top <= clip_y1) {
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ x0, cell_top, 3, cell_h }, th->accent);
+            wui_tk_canvas_rect(paint, (wui_tk_rect2f){ x0, cell_top, 3, cell_h }, th->accent);
         }
 
         if (out_active_top && active) {
             *out_active_top = cell_top - y_origin;
             *out_active_bot = cell_top + cell_h - y_origin;
         }
-        if (out_hit && hit_y >= cell_top && hit_y < cell_top + cell_h + 18) {
+        if (out_hit && hit_pos && wui_tk_custom_contains(&v->widget,
+                (wui_tk_rect2f){ 0, cell_top, hit_width, cell_h + 18 }, *hit_pos)) {
             *out_hit = i;
         }
         y += cell_h + 18;
@@ -2045,47 +1976,45 @@ static const char *const NB_BTN_LABELS[NB_BTN_COUNT] = {
     "Save",
 };
 
-static void nb_toolbar_layout(wui_tk_font_session *fonts,
-                              wui_tk_rect2i bounds,
+static void nb_toolbar_layout(const wui_tk_widget *widget,
+                              wui_tk_rect2f bounds,
                               int hdr_h,
-                              wui_tk_rect2i out_rects[NB_BTN_COUNT])
+                              wui_tk_rect2f out_rects[NB_BTN_COUNT])
 {
     int btn_h = hdr_h - 10;
     if (btn_h < 18) btn_h = 18;
     int y = (hdr_h - btn_h) / 2;
-    int x = bounds.width - 12;
+    float x = bounds.width - 12;
     for (int i = NB_BTN_COUNT - 1; i >= 0; i--) {
         const char *lbl = NB_BTN_LABELS[i];
-        float tw = measure_text_w(fonts, WUI_TK_FONT_REGULAR, 500u, false, 11.5f, lbl, strlen(lbl));
+        float tw = measure_text_w(widget, WUI_TK_FONT_REGULAR, 500u, false, 11.5f, lbl, strlen(lbl));
         int bw = (int)ceilf(tw) + 16;
         if (bw < 46) bw = 46;
         x -= bw;
-        out_rects[i] = (wui_tk_rect2i){ x, y, bw, btn_h };
+        out_rects[i] = (wui_tk_rect2f){ x, y, bw, btn_h };
         x -= 6;
     }
 }
 
 static int nb_toolbar_hit(const wsap_notebook_view *v,
-                          wui_tk_rect2i bounds,
+                          wui_tk_rect2f bounds,
                           int hdr_h,
-                          int lx,
-                          int ly)
+                          wui_tk_vec2f pos)
 {
-    if (hdr_h <= 0 || ly < 0 || ly >= hdr_h) {
+    if (hdr_h <= 0 || pos.y < 0 || pos.y >= hdr_h) {
         return -1;
     }
-    wui_tk_rect2i rects[NB_BTN_COUNT];
-    nb_toolbar_layout(v->fonts, bounds, hdr_h, rects);
+    wui_tk_rect2f rects[NB_BTN_COUNT];
+    nb_toolbar_layout(&v->widget, bounds, hdr_h, rects);
     for (int i = 0; i < NB_BTN_COUNT; i++) {
-        if (lx >= rects[i].x && lx < rects[i].x + rects[i].width &&
-            ly >= rects[i].y && ly < rects[i].y + rects[i].height) {
+        if (rects[i].x >= 4 && wui_tk_custom_contains(&v->widget, rects[i], pos)) {
             return i;
         }
     }
     return -1;
 }
 
-static int nb_header_h(const wsap_notebook_view *v, wui_tk_rect2i bounds)
+static int nb_header_h(const wsap_notebook_view *v, wui_tk_rect2f bounds)
 {
     (void)v;
     return bounds.height > WSAP_NB_HEADER_H * 3 ? WSAP_NB_HEADER_H : 0;
@@ -2094,8 +2023,8 @@ static int nb_header_h(const wsap_notebook_view *v, wui_tk_rect2i bounds)
 static int nb_measure_total(wsap_notebook_view *v)
 {
     int cw = 0;
-    int x0 = nb_content_origin_x(v->widget.bounds, &cw);
-    return layout_notebook(NULL, v, 0, x0, cw, 0, 0, -1, NULL, NULL, NULL) + 48;
+    int x0 = nb_content_origin_x(wui_tk_custom_bounds(&v->widget), &cw);
+    return layout_notebook(NULL, v, 0, x0, cw, 0, 0, NULL, NULL, NULL, NULL) + 48;
 }
 
 static void nb_clamp_scroll(wsap_notebook_view *v, int total_h, int view_h)
@@ -2107,15 +2036,16 @@ static void nb_clamp_scroll(wsap_notebook_view *v, int total_h, int view_h)
 
 static void nb_ensure_active_visible(wsap_notebook_view *v)
 {
-    int hdr_h = nb_header_h(v, v->widget.bounds);
-    int view_h = v->widget.bounds.height - hdr_h;
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
+    int hdr_h = nb_header_h(v, bounds);
+    int view_h = (int)bounds.height - hdr_h;
     if (view_h <= 0 || v->nb.cell_count == 0u) {
         return;
     }
     int cw = 0;
-    int x0 = nb_content_origin_x(v->widget.bounds, &cw);
+    int x0 = nb_content_origin_x(bounds, &cw);
     int top = 0, bot = 0;
-    int total_h = layout_notebook(NULL, v, 0, x0, cw, 0, 0, -1, NULL, &top, &bot) + 48;
+    int total_h = layout_notebook(NULL, v, 0, x0, cw, 0, 0, NULL, NULL, &top, &bot) + 48;
     if (top + 20 < v->scroll_y_px) {
         v->scroll_y_px = top;
     } else if (bot + 40 > v->scroll_y_px + view_h) {
@@ -2124,34 +2054,30 @@ static void nb_ensure_active_visible(wsap_notebook_view *v)
     nb_clamp_scroll(v, total_h, view_h);
 }
 
-static void nb_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void nb_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_notebook_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_notebook_view, widget);
     const wsap_theme *th = resolve_theme(v->theme);
-    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_paint_rect(paint, bounds, th->bg);
+    wui_tk_rect2f bounds = canvas->bounds;
+    wui_tk_canvas_rect(canvas, bounds, th->bg);
     if (bounds.width <= 0 || bounds.height <= 0) {
         return;
     }
 
     int hdr_h = nb_header_h(v, bounds);
     if (hdr_h > 0) {
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, bounds.width, hdr_h }, th->panel);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, hdr_h - 1, bounds.width, 1 }, th->border);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, 0, bounds.width, hdr_h }, th->panel);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, hdr_h - 1, bounds.width, 1 }, th->border);
 
-        wui_tk_rect2i btn_rects[NB_BTN_COUNT];
-        nb_toolbar_layout(v->fonts, bounds, hdr_h, btn_rects);
-        int left_max = btn_rects[0].x - 12;
+        wui_tk_rect2f btn_rects[NB_BTN_COUNT];
+        nb_toolbar_layout(&v->widget, bounds, hdr_h, btn_rects);
+        float left_max = btn_rects[0].x - 12;
 
         bool running = wsap_notebook_kernel_running(&v->nb);
         if (left_max > 40) {
             wui_tk_color dot_c = running ? th->git_added : th->fg_muted;
-            wui_tk_scene_add_circle_px(
-                paint->scene,
-                wui_tk_vec2i_make(16, hdr_h / 2),
-                3,
-                dot_c,
-                running ? 235u : 150u);
+            wui_tk_canvas_circle(canvas, wui_tk_vec2f_make(16, hdr_h / 2), 3,
+                                 wui_tk_color_scale_alpha(dot_c, (running ? 235.0f : 150.0f) / 255.0f));
 
             const char *kernel = (v->nb.kernel_name && v->nb.kernel_name[0]) ? v->nb.kernel_name
                                : (v->nb.language && v->nb.language[0]) ? v->nb.language
@@ -2164,18 +2090,18 @@ static void nb_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             } else {
                 snprintf(meta, sizeof(meta), "Kernel: %s", running ? "running" : "idle");
             }
-            wui_tk_rect2i mbox = { 26, (hdr_h - 15) / 2, left_max - 26, 18 };
-            wui_tk_paint_push_clip(paint, mbox);
-            draw_text_px(paint, v->fonts, mbox, meta, strlen(meta),
-                         WUI_TK_FONT_REGULAR, 400u, false, 12.0f, 15.0f, 0.0f, th->fg_muted);
-            wui_tk_paint_pop_clip(paint);
+            wui_tk_rect2f mbox = { 26, (hdr_h - 15) / 2, left_max - 26, 15 };
+            wui_tk_canvas_push_clip(canvas, mbox);
+            draw_text(canvas, mbox, meta, strlen(meta),
+                      WUI_TK_FONT_REGULAR, 400u, false, 12.0f, th->fg_muted);
+            wui_tk_canvas_pop_clip(canvas);
         }
 
         bool can_run = (v->nb.active_cell < v->nb.cell_count &&
                         v->nb.cells[v->nb.active_cell].kind == WSAP_CELL_CODE);
         bool can_save = (v->source_path && v->source_path[0]);
         for (int i = 0; i < NB_BTN_COUNT; i++) {
-            wui_tk_rect2i br = btn_rects[i];
+            wui_tk_rect2f br = btn_rects[i];
             if (br.x < 4) continue;
             bool enabled = (i == NB_BTN_RUN) ? can_run
                          : (i == NB_BTN_INTERRUPT) ? running
@@ -2189,61 +2115,63 @@ static void nb_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                 fill = wui_tk_color_scale_alpha(th->elevated, 0.55f);
                 stroke = wui_tk_color_scale_alpha(th->border, 0.55f);
             }
-            wui_tk_scene_add_rounded_rect_px(paint->scene, br, 4, fill);
-            wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, br, 4, 1, stroke);
+            wui_tk_canvas_rounded_rect(canvas, br, 4, fill);
+            wui_tk_canvas_stroke(canvas, br, 4, 1, stroke);
             const char *lbl = NB_BTN_LABELS[i];
-            float tw = measure_text_w(v->fonts, WUI_TK_FONT_REGULAR, 500u, false, 11.5f, lbl, strlen(lbl));
-            int tx = br.x + (br.width - (int)ceilf(tw)) / 2;
+            float tw = measure_text_w(&v->widget, WUI_TK_FONT_REGULAR, 500u, false, 11.5f, lbl, strlen(lbl));
+            float tx = br.x + (br.width - tw) / 2;
             if (tx < br.x + 4) tx = br.x + 4;
-            wui_tk_rect2i tbox = { tx, br.y + (br.height - 15) / 2, br.width - (tx - br.x), 16 };
-            draw_text_px(paint, v->fonts, tbox, lbl, strlen(lbl),
-                         WUI_TK_FONT_REGULAR, 500u, false, 11.5f, 15.0f, 0.0f, fg);
+            wui_tk_rect2f tbox = { tx, br.y + (br.height - 15) / 2, br.width - (tx - br.x), 15 };
+            draw_text(canvas, tbox, lbl, strlen(lbl),
+                      WUI_TK_FONT_REGULAR, 500u, false, 11.5f, fg);
         }
     }
 
-    wui_tk_rect2i body = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
+    wui_tk_rect2f body = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
     if (v->nb.cell_count == 0u) {
-        draw_centered_text(paint, v->fonts, body, "Empty notebook",
+        draw_centered_text(canvas, body, "Empty notebook",
                            (float)(v->font_size_px > 0 ? v->font_size_px : 13), th->fg_muted);
         return;
     }
 
+    if (v->scroll_y_px != 0) {
+        nb_clamp_scroll(v, nb_measure_total(v), (int)body.height);
+    }
     int cw = 0;
     int x0 = nb_content_origin_x(bounds, &cw);
-    wui_tk_paint_push_clip(paint, body);
-    int total_h = layout_notebook(paint, v, hdr_h + 24 - v->scroll_y_px, x0, cw,
-                                  hdr_h - 64, bounds.height + 64,
-                                  -1, NULL, NULL, NULL) + 48;
-    nb_clamp_scroll(v, total_h, body.height);
-    draw_vscrollbar(paint, body, total_h, v->scroll_y_px, th);
-    wui_tk_paint_pop_clip(paint);
+    wui_tk_canvas_push_clip(canvas, body);
+    int total_h = layout_notebook(canvas, v, hdr_h + 24 - v->scroll_y_px, x0, cw,
+                                  hdr_h - 64, (int)bounds.height + 64,
+                                  NULL, NULL, NULL, NULL) + 48;
+    draw_vscrollbar(canvas, body, total_h, v->scroll_y_px, th);
+    wui_tk_canvas_pop_clip(canvas);
 }
 
-static bool nb_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
+static bool nb_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
+    const wui_tk_ui_event *ev = event ? event->raw : NULL;
     wsap_notebook_view *v = WUI_TK_CONTAINER_OF(widget, wsap_notebook_view, widget);
     if (!ev) {
         return false;
     }
-    int hdr_h = nb_header_h(v, widget->bounds);
-    int view_h = widget->bounds.height - hdr_h;
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    int hdr_h = nb_header_h(v, bounds);
+    int view_h = (int)bounds.height - hdr_h;
 
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int steps = scroll_steps_from_pointer(p);
-            if (steps != 0) {
+            int delta = scroll_distance(event, 56);
+            if (delta != 0) {
                 int total_h = nb_measure_total(v);
-                v->scroll_y_px += steps * 56;
+                v->scroll_y_px += delta;
                 nb_clamp_scroll(v, total_h, view_h);
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
                 return true;
             }
         }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-            int lx = p->pos.x - widget->bounds.x;
-            int ly = p->pos.y - widget->bounds.y;
-            int hit_btn = nb_toolbar_hit(v, widget->bounds, hdr_h, lx, ly);
+            int hit_btn = nb_toolbar_hit(v, bounds, hdr_h, event->pos);
             if (hit_btn >= 0) {
                 if (hit_btn == NB_BTN_RUN) {
                     if (v->nb.active_cell < v->nb.cell_count &&
@@ -2268,12 +2196,13 @@ static bool nb_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 }
                 return true;
             }
-            if (ly >= hdr_h && v->nb.cell_count > 0u) {
+            wui_tk_rect2f body = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
+            if (v->nb.cell_count > 0u && wui_tk_custom_contains(widget, body, event->pos)) {
                 int cw = 0;
-                int x0 = nb_content_origin_x(widget->bounds, &cw);
+                int x0 = nb_content_origin_x(bounds, &cw);
                 size_t hit = SIZE_MAX;
                 layout_notebook(NULL, v, hdr_h + 24 - v->scroll_y_px, x0, cw,
-                                0, 0, ly, &hit, NULL, NULL);
+                                0, 0, &event->pos, &hit, NULL, NULL);
                 if (hit != SIZE_MAX && hit < v->nb.cell_count) {
                     v->nb.active_cell = hit;
                     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -2339,14 +2268,13 @@ static void nb_destroy_cb(wui_tk_widget *widget)
     v->source_path = NULL;
 }
 
-static wui_tk_cursor nb_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos)
+static wui_tk_cursor nb_cursor(const wui_tk_widget *widget, wui_tk_vec2f pos)
 {
     const wsap_notebook_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
                                                       wsap_notebook_view, widget);
-    int hdr_h = nb_header_h(v, widget->bounds);
-    int lx = pos.x - widget->bounds.x;
-    int ly = pos.y - widget->bounds.y;
-    if (nb_toolbar_hit(v, widget->bounds, hdr_h, lx, ly) >= 0) {
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    int hdr_h = nb_header_h(v, bounds);
+    if (nb_toolbar_hit(v, bounds, hdr_h, pos) >= 0) {
         return WUI_TK_CURSOR_HAND;
     }
     return WUI_TK_CURSOR_ARROW;
@@ -2545,8 +2473,9 @@ static void git_ensure_selected_visible(wsap_git_graph_view *v)
         return;
     }
     int rh = git_row_h(v);
-    int hdr_h = v->widget.bounds.height > rh * 3 ? WSAP_GIT_HEADER_H : 0;
-    int vis_rows = (v->widget.bounds.height - hdr_h) / rh;
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
+    int hdr_h = bounds.height > rh * 3 ? WSAP_GIT_HEADER_H : 0;
+    int vis_rows = ((int)bounds.height - hdr_h) / rh;
     if (vis_rows < 1) vis_rows = 1;
     int sel = (int)v->selected;
     if (sel < v->scroll_row) v->scroll_row = sel;
@@ -2555,12 +2484,12 @@ static void git_ensure_selected_visible(wsap_git_graph_view *v)
     v->scroll_row = clamp_i32(v->scroll_row, 0, max_scroll);
 }
 
-static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_git_graph_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_git_graph_view, widget);
     const wsap_theme *th = resolve_theme(v->theme);
-    wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_paint_rect(paint, bounds, th->bg);
+    wui_tk_rect2f bounds = canvas->bounds;
+    wui_tk_canvas_rect(canvas, bounds, th->bg);
     if (bounds.width <= 0 || bounds.height <= 0) {
         return;
     }
@@ -2569,7 +2498,7 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     int rh = git_row_h(v);
 
     if (v->commit_count == 0u || !v->commits) {
-        draw_centered_text(paint, v->fonts, bounds, "No commits to display",
+        draw_centered_text(canvas, bounds, "No commits to display",
                            (float)fsize, th->fg_muted);
         return;
     }
@@ -2589,14 +2518,14 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     int graph_x = 18;
     int graph_w = (int)lane_count * lane_step + 14;
     if (graph_w > bounds.width / 3 && bounds.width > 300) {
-        graph_w = bounds.width / 3;
+        graph_w = (int)bounds.width / 3;
     }
-    float mono_adv = measure_mono_advance(v->fonts, (float)(fsize - 1));
+    float mono_adv = measure_text_w(widget, WUI_TK_FONT_MONO, 400u, false, (float)(fsize - 1), "M", 1u);
     int hash_x = graph_x + graph_w + 8;
     int hash_w = (int)ceilf(mono_adv * 8.5f);
     int msg_x = hash_x + hash_w + 14;
     int author_w = bounds.width > 640 ? 160 : (bounds.width > 420 ? 110 : 0);
-    int msg_w = bounds.width - msg_x - author_w - 16;
+    float msg_w = bounds.width - msg_x - author_w - 16;
     if (msg_w < 60) {
         author_w = 0;
         msg_w = bounds.width - msg_x - 12;
@@ -2604,28 +2533,28 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 
     int hdr_h = bounds.height > rh * 3 ? WSAP_GIT_HEADER_H : 0;
     if (hdr_h > 0) {
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, bounds.width, hdr_h }, th->panel);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, hdr_h - 1, bounds.width, 1 }, th->border);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, 0, bounds.width, hdr_h }, th->panel);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, hdr_h - 1, bounds.width, 1 }, th->border);
         int hy = (hdr_h - 14) / 2;
-        draw_text_px(paint, v->fonts, (wui_tk_rect2i){ graph_x, hy, graph_w, 16 },
-                     "Graph", 5u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, 14.0f, 0.0f, th->fg_muted);
-        draw_text_px(paint, v->fonts, (wui_tk_rect2i){ hash_x, hy, hash_w, 16 },
-                     "Commit", 6u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, 14.0f, 0.0f, th->fg_muted);
+        draw_text(canvas, (wui_tk_rect2f){ graph_x, hy, graph_w, 14 },
+                  "Graph", 5u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, th->fg_muted);
+        draw_text(canvas, (wui_tk_rect2f){ hash_x, hy, hash_w, 14 },
+                  "Commit", 6u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, th->fg_muted);
         if (msg_w > 0) {
-            draw_text_px(paint, v->fonts, (wui_tk_rect2i){ msg_x, hy, msg_w, 16 },
-                         "Message", 7u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, 14.0f, 0.0f, th->fg_muted);
+            draw_text(canvas, (wui_tk_rect2f){ msg_x, hy, msg_w, 14 },
+                      "Message", 7u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, th->fg_muted);
         }
         if (author_w > 0) {
-            draw_text_px(paint, v->fonts,
-                         (wui_tk_rect2i){ bounds.width - author_w - 12, hy, author_w, 16 },
-                         "Author", 6u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, 14.0f, 0.0f, th->fg_muted);
+            draw_text(canvas,
+                      (wui_tk_rect2f){ bounds.width - author_w - 12, hy, author_w, 14 },
+                      "Author", 6u, WUI_TK_FONT_BOLD, 600u, false, 11.0f, th->fg_muted);
         }
     }
 
-    wui_tk_rect2i list_area = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
-    wui_tk_paint_push_clip(paint, list_area);
+    wui_tk_rect2f list_area = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
+    wui_tk_canvas_push_clip(canvas, list_area);
 
-    int vis_rows = (list_area.height + rh - 1) / rh;
+    int vis_rows = (int)ceilf(list_area.height / rh);
     int end_row = v->scroll_row + vis_rows;
     if (end_row > (int)v->commit_count) end_row = (int)v->commit_count;
 
@@ -2642,8 +2571,8 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             : th->bg;
 
         if (is_sel) {
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, y, bounds.width, rh }, sel_bg);
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, y, 2, rh }, th->accent);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, y, bounds.width, rh }, sel_bg);
+            wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, y, 2, rh }, th->accent);
         }
 
         /* Vertical lane connectors entering top half and leaving bottom half. */
@@ -2651,15 +2580,15 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             int lx = graph_x + (int)l * lane_step + 4;
             wui_tk_color lcol = git_lane_color(th, l);
             if (lr->in_mask & (1u << l)) {
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ lx - 1, y, 2, cy - y }, lcol);
+                wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ lx - 1, y, 2, cy - y }, lcol);
             }
             if (lr->out_mask & (1u << l)) {
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ lx - 1, cy, 2, (y + rh) - cy }, lcol);
+                wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ lx - 1, cy, 2, (y + rh) - cy }, lcol);
             }
         }
 
         /* Branch / merge connectors drawn as crisp elbow polylines. */
-        if (paint->scene) {
+        if (canvas->pixels->scene) {
             for (uint8_t e = 0u; e < lr->edge_count; e++) {
                 float fx = (float)(graph_x + (int)lr->edge_from[e] * lane_step + 4);
                 float tx = (float)(graph_x + (int)lr->edge_to[e] * lane_step + 4);
@@ -2671,21 +2600,26 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                 wui_tk_scene_style st = {
                     .color = git_lane_color(th, lr->edge_to[e]),
                 };
-                wui_tk_scene_add_path_px(paint->scene, pts, 3u, false, false, 2.0f, &st);
+                float scale = wui_tk_widget_scale(widget);
+                for (size_t p = 0; p < 3; p++) {
+                    pts[p].x *= scale;
+                    pts[p].y *= scale;
+                }
+                wui_tk_scene_add_path_px(canvas->pixels->scene, pts, 3u, false, false, 2.0f * scale, &st);
             }
 
             /* Commit node circle on top of lane strokes. */
             int nx = graph_x + (int)lr->col * lane_step + 4;
             wui_tk_color ncol = git_lane_color(th, lr->col);
             if (is_sel) {
-                wui_tk_scene_add_circle_px(paint->scene, (wui_tk_vec2i){ nx, cy }, 7,
-                                           wui_tk_color_scale_alpha(th->accent, 0.35f), 255u);
+                wui_tk_canvas_circle(canvas, (wui_tk_vec2f){ nx, cy }, 7,
+                                     wui_tk_color_scale_alpha(th->accent, 0.35f));
             }
             if (lr->is_merge) {
-                wui_tk_scene_add_circle_px(paint->scene, (wui_tk_vec2i){ nx, cy }, 5, ncol, 255u);
-                wui_tk_scene_add_circle_px(paint->scene, (wui_tk_vec2i){ nx, cy }, 2, row_bg, 255u);
+                wui_tk_canvas_circle(canvas, (wui_tk_vec2f){ nx, cy }, 5, ncol);
+                wui_tk_canvas_circle(canvas, (wui_tk_vec2f){ nx, cy }, 2, row_bg);
             } else {
-                wui_tk_scene_add_circle_px(paint->scene, (wui_tk_vec2i){ nx, cy }, 4, ncol, 255u);
+                wui_tk_canvas_circle(canvas, (wui_tk_vec2f){ nx, cy }, 4, ncol);
             }
         }
 
@@ -2695,66 +2629,68 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         if (!c->short_hash[0] && sh_len > 7u) {
             sh_len = 7u;
         }
-        draw_text_px(paint, v->fonts, (wui_tk_rect2i){ hash_x, ty + 1, hash_w, fsize + 2 },
-                     sh, sh_len, WUI_TK_FONT_MONO, 400u, false,
-                     (float)(fsize - 1), (float)(fsize + 1), 0.0f, th->accent);
+        draw_text(canvas, (wui_tk_rect2f){ hash_x, ty + 1, hash_w, fsize + 1 },
+                  sh, sh_len, WUI_TK_FONT_MONO, 400u, false,
+                  (float)(fsize - 1), th->accent);
 
         if (c->summary && c->summary[0] && msg_w > 0) {
-            wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ msg_x, y, msg_w, rh });
-            draw_text_px(paint, v->fonts, (wui_tk_rect2i){ msg_x, ty, msg_w, fsize + 4 },
-                         c->summary, strlen(c->summary),
-                         is_sel ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-                         is_sel ? 600u : 400u, false,
-                         (float)fsize, (float)(fsize + 2), 0.0f, th->fg);
-            wui_tk_paint_pop_clip(paint);
+            wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ msg_x, y, msg_w, rh });
+            draw_text(canvas, (wui_tk_rect2f){ msg_x, ty, msg_w, fsize + 2 },
+                      c->summary, strlen(c->summary),
+                      is_sel ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
+                      is_sel ? 600u : 400u, false,
+                      (float)fsize, th->fg);
+            wui_tk_canvas_pop_clip(canvas);
         }
 
         if (c->author && c->author[0] && author_w > 0) {
-            int ax = bounds.width - author_w - 12;
-            wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ ax, y, author_w, rh });
-            draw_text_px(paint, v->fonts, (wui_tk_rect2i){ ax, ty + 1, author_w, fsize + 2 },
-                         c->author, strlen(c->author),
-                         WUI_TK_FONT_REGULAR, 400u, false,
-                         (float)(fsize - 1), (float)(fsize + 1), 0.0f, th->fg_muted);
-            wui_tk_paint_pop_clip(paint);
+            float ax = bounds.width - author_w - 12;
+            wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ ax, y, author_w, rh });
+            draw_text(canvas, (wui_tk_rect2f){ ax, ty + 1, author_w, fsize + 1 },
+                      c->author, strlen(c->author),
+                      WUI_TK_FONT_REGULAR, 400u, false,
+                      (float)(fsize - 1), th->fg_muted);
+            wui_tk_canvas_pop_clip(canvas);
         }
 
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, y + rh - 1, bounds.width, 1 },
-                          wui_tk_color_scale_alpha(th->border, 0.25f));
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, y + rh - 1, bounds.width, 1 },
+                           wui_tk_color_scale_alpha(th->border, 0.25f));
     }
 
-    draw_vscrollbar(paint, list_area, (int)v->commit_count * rh, v->scroll_row * rh, th);
-    wui_tk_paint_pop_clip(paint);
+    draw_vscrollbar(canvas, list_area, (int)v->commit_count * rh, v->scroll_row * rh, th);
+    wui_tk_canvas_pop_clip(canvas);
 
     if (rows != inline_rows) {
         free(rows);
     }
 }
 
-static bool git_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
+static bool git_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
+    const wui_tk_ui_event *ev = event ? event->raw : NULL;
     wsap_git_graph_view *v = WUI_TK_CONTAINER_OF(widget, wsap_git_graph_view, widget);
     if (!ev || v->commit_count == 0u) {
         return false;
     }
     int rh = git_row_h(v);
-    int hdr_h = widget->bounds.height > rh * 3 ? WSAP_GIT_HEADER_H : 0;
-    int vis_rows = (widget->bounds.height - hdr_h) / rh;
+    wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
+    int hdr_h = bounds.height > rh * 3 ? WSAP_GIT_HEADER_H : 0;
+    int vis_rows = ((int)bounds.height - hdr_h) / rh;
     if (vis_rows < 1) vis_rows = 1;
 
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int steps = scroll_steps_from_pointer(p);
+            int steps = scroll_steps(p, event->scroll.y);
             int max_scroll = (int)v->commit_count > vis_rows ? (int)v->commit_count - vis_rows : 0;
             v->scroll_row = clamp_i32(v->scroll_row + steps, 0, max_scroll);
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
         }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-            int ly = p->pos.y - widget->bounds.y - hdr_h;
-            if (ly >= 0) {
-                size_t idx = (size_t)(v->scroll_row + ly / rh);
+            wui_tk_rect2f list = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
+            if (wui_tk_custom_contains(widget, list, event->pos)) {
+                size_t idx = (size_t)(v->scroll_row + grid_index(widget, event->pos.y, hdr_h, rh));
                 if (idx < v->commit_count) {
                     v->selected = idx;
                     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);

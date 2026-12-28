@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui/app.h"
 
-#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +21,6 @@
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
 #include "ui/modals.h"
-#include "ui/panels.h"
 #include "ui/workspace.h"
 
 #define WSAP_PRESENT_RING_SIZE 16u
@@ -237,16 +235,6 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         ctx->ide.fps_input_await_screen = false;
     }
     uint64_t now_ms = wui_tk_yasl_window_frame_time_ms(w);
-    if (ctx->ide.icon_cache) {
-        float cur_dpr = (float)wui_tk_yasl_window_scale(w);
-        if (cur_dpr > 0.0f && fabsf(cur_dpr - wsap_icon_cache_dpr(ctx->ide.icon_cache)) > 0.01f) {
-            wsap_icon_cache_set_dpr(ctx->ide.icon_cache, cur_dpr);
-            wsap_ide_sync_dock_sizes(&ctx->ide);
-            wsap_ide_rebuild_panes(&ctx->ide);
-            wsap_panels_rebuild_all(&ctx->ide);
-            wsap_ide_update_statusbar(&ctx->ide);
-        }
-    }
     wsap_ide_tick_dock_anims(&ctx->ide, now_ms);
     yasl_surface *main_surface = wui_tk_yasl_window_surface(w);
     bool main_surf = frame->surface == main_surface;
@@ -553,10 +541,6 @@ int wsap_app_run(int argc, char **argv)
         if (ctx.ide.dnd) wsap_dnd_attach_surface(ctx.ide.dnd, surf);
     }
 
-    if (ctx.ide.icon_cache) {
-        wsap_icon_cache_set_dpr(ctx.ide.icon_cache, (float)wui_tk_yasl_window_scale(w));
-    }
-    wsap_ide_sync_dock_sizes(&ctx.ide);
     wsap_ide_apply_theme(&ctx.ide, ctx.ide.settings.theme_name);
 
     bool no_session = wsap_ide_session_env_disabled();

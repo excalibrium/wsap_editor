@@ -11,6 +11,9 @@
 #include "ide/viewers.h"
 #include "ui/theme.h"
 
+/* Preview font sizes, text layout, and scroll distances use logical pixels.
+ * The attached surface supplies the font session for measurement and painting. */
+
 /* Retained Markdown preview widget rendering parsed wsap_md_doc blocks. */
 typedef struct wsap_md_view {
     wui_tk_widget widget;
@@ -23,7 +26,8 @@ typedef struct wsap_md_view {
     int content_h_px;
 } wsap_md_view;
 
-/* Retained raster image and SVG preview widget supporting zoom and pan. */
+/* Raster image and SVG preview. At 100% zoom, each image pixel spans one
+ * device pixel. Pan offsets and drag positions use device pixels. */
 typedef struct wsap_img_view {
     wui_tk_widget widget;
     struct wsap_image image;
@@ -79,6 +83,7 @@ typedef struct wsap_git_graph_view {
 void wsap_md_view_init(wsap_md_view *v, const char *path, const char *src, size_t len,
                        const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
 void wsap_md_view_set_source(wsap_md_view *v, const char *src, size_t len);
+/* Scrolls by delta_px logical pixels. Positive values scroll down. */
 void wsap_md_view_scroll(wsap_md_view *v, int delta_px);
 void wsap_md_view_scroll_edge(wsap_md_view *v, bool to_bottom);
 void wsap_md_view_set_theme(wsap_md_view *v, const wsap_theme *theme);
@@ -86,6 +91,8 @@ void wsap_md_view_destroy(wsap_md_view *v);
 
 bool wsap_img_view_init(wsap_img_view *v, const char *path, bool is_svg,
                         const wsap_theme *theme, wui_tk_font_session *fonts);
+/* Returns the image area in widget-local device pixels, excluding the status bar. */
+wui_tk_rect2i wsap_img_view_canvas_px(const wsap_img_view *v);
 void wsap_img_view_set_theme(wsap_img_view *v, const wsap_theme *theme);
 void wsap_img_view_destroy(wsap_img_view *v);
 

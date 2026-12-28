@@ -20,6 +20,7 @@
 #include "editor/position.h"
 #include "editor/text.h"
 #include "ide/watcher.h"
+#include <wui_tk/custom.h>
 #include <wui_tk/file_dialog.h>
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
@@ -79,12 +80,20 @@ static wsap_pane *pane_create(void)
     return calloc(1u, sizeof(wsap_pane));
 }
 
+static void release_editor(wui_tk_retired_storage *storage)
+{
+    wsap_editor_view *view = WUI_TK_CONTAINER_OF(storage, wsap_editor_view, retired);
+    wsap_editor_view_destroy(view);
+    free(view);
+}
+
 static void tab_destroy(wsap_tab *tab)
 {
     if (!tab) return;
     if (tab->editor) {
-        wsap_editor_view_destroy(tab->editor);
-        free(tab->editor);
+        wui_tk_widget_destroy(&tab->editor->widget);
+        tab->editor->retired.release = release_editor;
+        wui_tk_widget_storage_retire(&tab->editor->retired);
     }
     if (tab->term_view) {
         wsap_terminal_view_destroy(tab->term_view);
@@ -826,14 +835,14 @@ typedef struct dock_anim_widget {
     wsap_ide *ide;
 } dock_anim_widget;
 
-static wui_tk_vec2i dock_anim_measure(const wui_tk_widget *w, wui_tk_constraints c)
+static wui_tk_vec2f dock_anim_measure(const wui_tk_widget *w, wui_tk_constraintsf c)
 {
     (void)w;
     (void)c;
-    return (wui_tk_vec2i){ 0, 0 };
+    return (wui_tk_vec2f){ 0, 0 };
 }
 
-static bool dock_anim_hit_test(const wui_tk_widget *w, wui_tk_vec2i p)
+static bool never_hit_test(const wui_tk_widget *w, wui_tk_vec2f p)
 {
     (void)w;
     (void)p;
@@ -849,70 +858,47 @@ static uint64_t dock_anim_tick(wui_tk_widget *w, uint64_t now_ms)
 static const wui_tk_widget_ops DOCK_ANIM_OPS = {
     .name = "wsap_dock_anim_host",
     .measure = dock_anim_measure,
-    .hit_test = dock_anim_hit_test,
+    .hit_test = never_hit_test,
     .tick = dock_anim_tick,
 };
 
-typedef struct dirty_dot_widget {
-    wui_tk_widget widget;
-    wsap_ide *ide;
-} dirty_dot_widget;
-
-static int32_t scaled_px_i(const wsap_ide *ide, int32_t logical_px);
-
-static wui_tk_vec2i dirty_dot_measure(const wui_tk_widget *w, wui_tk_constraints c)
-{
-    (void)c;
-    const dirty_dot_widget *dd = (const dirty_dot_widget *)w;
-    int32_t sz = scaled_px_i(dd ? dd->ide : NULL, 8);
-    return (wui_tk_vec2i){ sz, sz };
-}
-
-static bool dirty_dot_hit_test(const wui_tk_widget *w, wui_tk_vec2i p)
+static wui_tk_vec2f dirty_dot_measure(const wui_tk_widget *w, wui_tk_constraintsf c)
 {
     (void)w;
-    (void)p;
-    return false;
+    (void)c;
+    return (wui_tk_vec2f){ 8, 8 };
 }
 
-static void dirty_dot_paint(const wui_tk_widget *w, wui_tk_paint_context *paint)
+static void dirty_dot_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
 {
-    const dirty_dot_widget *dd = (const dirty_dot_widget *)w;
-    if (!dd || !paint || !paint->scene) return;
-    int32_t bw = w->bounds.width;
-    int32_t bh = w->bounds.height;
-    if (bw <= 0 || bh <= 0) return;
-    int32_t r = scaled_px_i(dd->ide, 3);
-    if (r < 3) r = 3;
-    wui_tk_color col = (dd->ide && dd->ide->theme)
-        ? dd->ide->theme->accent
-        : wui_tk_rgb(97, 175, 239);
-    (void)wui_tk_scene_add_circle_px(paint->scene,
-                                     (wui_tk_vec2i){ bw / 2, bh / 2 },
-                                     r, col, 255u);
+    const wsap_ide *ide = w->userdata;
+    wui_tk_rect2f b = canvas->bounds;
+    if (b.width <= 0 || b.height <= 0) return;
+    wui_tk_color accent = ide && ide->theme ? ide->theme->accent : wui_tk_rgb(97, 175, 239);
+    (void)wui_tk_canvas_circle(canvas, (wui_tk_vec2f){ b.width / 2, b.height / 2 }, 3, accent);
 }
 
 static const wui_tk_widget_ops DIRTY_DOT_OPS = {
     .name = "wsap_dirty_dot",
     .measure = dirty_dot_measure,
-    .hit_test = dirty_dot_hit_test,
+    .hit_test = never_hit_test,
     .paint = dirty_dot_paint,
 };
 
 static wui_tk_widget *dirty_dot_new(wsap_ide *ide, wui_tk_widget *parent)
 {
-    dirty_dot_widget *dd = calloc(1u, sizeof(*dd));
-    if (!dd) return NULL;
-    dd->ide = ide;
-    wui_tk_widget_init(&dd->widget, &DIRTY_DOT_OPS, ide);
-    dd->widget.impl.owns_storage = true;
-    wui_tk_widget_set_pointer_transparent(&dd->widget, true);
-    wui_tk_widget_set_accessibility_ignored(&dd->widget, true);
-    wui_tk_widget_set_class(&dd->widget, "ide-tab-dirty");
-    if (parent) {
-        wui_tk_widget_add_child(parent, &dd->widget);
+    wui_tk_widget *dot = calloc(1u, sizeof(*dot));
+    if (!dot) return NULL;
+    wui_tk_widget_init(dot, &DIRTY_DOT_OPS, ide);
+    dot->impl.owns_storage = true;
+    wui_tk_widget_set_pointer_transparent(dot, true);
+    wui_tk_widget_set_accessibility_ignored(dot, true);
+    wui_tk_widget_set_class(dot, "ide-tab-dirty");
+    if (parent && !wui_tk_widget_add_child(parent, dot)) {
+        wui_tk_widget_destroy(dot);
+        return NULL;
     }
-    return &dd->widget;
+    return dot;
 }
 
 typedef struct dev_overlay_widget {
@@ -920,63 +906,31 @@ typedef struct dev_overlay_widget {
     wsap_ide *ide;
 } dev_overlay_widget;
 
-static wui_tk_vec2i dev_overlay_measure(const wui_tk_widget *w, wui_tk_constraints c)
+static wui_tk_vec2f dev_overlay_measure(const wui_tk_widget *w, wui_tk_constraintsf c)
 {
     (void)w;
-    int32_t mx = c.max.x > 0 ? c.max.x : 0;
-    int32_t my = c.max.y > 0 ? c.max.y : 0;
-    return (wui_tk_vec2i){ mx, my };
+    return c.max;
 }
 
-static void dev_overlay_draw_line(const wsap_ide *ide, wui_tk_paint_context *paint,
-                                  wui_tk_rect2i box, const char *text,
-                                  wui_tk_color color, float size_px, uint32_t weight)
+static void dev_overlay_draw_line(wui_tk_canvas *canvas, wui_tk_rect2f box,
+                                  const char *text, wui_tk_color color, uint32_t weight)
 {
-    if (!paint || !paint->scene || !text || !text[0] || box.width <= 0 || box.height <= 0) {
-        return;
-    }
-    size_t len = strlen(text);
-    if (ide && ide->fonts) {
-        wui_tk_scene_text_style tst = {
-            .role = WUI_TK_FONT_MONO,
-            .weight = weight,
-            .size_px = size_px,
-            .line_height_px = (float)box.height,
-            .color = color,
-        };
-        (void)wui_tk_scene_add_text_run_px(paint->scene, box,
-                                           wui_tk_str_from(text, len), &tst);
-    } else {
-        int32_t adv = (int32_t)lroundf(size_px * 0.6f);
-        if (adv < 5) adv = 5;
-        wui_tk_grid_text_style gs = {
-            .advance = adv,
-            .cell_h = box.height,
-            .flags = weight >= 600u ? (uint16_t)WUI_TK_GRID_TEXT_BOLD
-                                    : (uint16_t)WUI_TK_GRID_TEXT_PLAIN,
-        };
-        (void)wui_tk_scene_add_grid_text_px(paint->scene, box, gs, color,
-                                            wui_tk_str_from(text, len));
-    }
+    wui_tk_text_spec font = { .role = WUI_TK_FONT_MONO, .weight = weight, .size = 10.5f };
+    wui_tk_canvas_text(canvas, box, wui_tk_cstr(text), color, font);
 }
 
-static void dev_overlay_draw_card(const wsap_ide *ide, wui_tk_paint_context *paint,
-                                  wui_tk_rect2i card)
+static void dev_overlay_draw_card(const wsap_ide *ide, wui_tk_canvas *canvas, wui_tk_rect2f card)
 {
-    const wsap_theme *th = ide ? ide->theme : NULL;
-    bool dark = th ? th->dark : true;
-    int32_t rad = scaled_px_i(ide, 6);
-    int32_t blur = scaled_px_i(ide, 10);
-    if (blur > 12) blur = 12;
-    int32_t sdy = scaled_px_i(ide, 3);
-    wui_tk_rect2i sh = { card.x, card.y + sdy, card.width, card.height };
-    (void)wui_tk_scene_add_shadow_px(paint->scene, sh, rad, blur,
-                                     wui_tk_rgba(0, 0, 0, dark ? 110u : 56u));
+    const wsap_theme *th = ide->theme;
+    bool dark = !th || th->dark;
+    wui_tk_rect2f shadow = card;
+    shadow.y += 3;
+    wui_tk_canvas_shadow(canvas, shadow, 6, 10, wui_tk_rgba(0, 0, 0, dark ? 110u : 56u));
     wui_tk_color bg = th ? th->surface : wui_tk_rgb(33, 37, 43);
     bg.a = 242u;
     wui_tk_color border = th ? th->border : wui_tk_rgb(62, 68, 81);
-    (void)wui_tk_scene_add_rounded_rect_px(paint->scene, card, rad, bg);
-    (void)wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, card, rad, 1, border);
+    wui_tk_canvas_rounded_rect(canvas, card, 6, bg);
+    wui_tk_canvas_stroke(canvas, card, 6, 1, border);
 }
 
 static uint64_t wsap_mono_now_ns(void)
@@ -1076,76 +1030,52 @@ void wsap_ide_apply_fps_overlay_settings(wsap_ide *ide)
     }
 }
 
-static void dev_overlay_draw_sparkline(const wsap_ide *ide, wui_tk_paint_context *paint,
-                                       wui_tk_rect2i box)
+static void dev_overlay_draw_sparkline(const wsap_ide *ide, wui_tk_canvas *canvas,
+                                       wui_tk_rect2f box)
 {
-    if (!ide || !paint || !paint->scene || box.width <= 4 || box.height <= 4) return;
     const wsap_theme *th = ide->theme;
     wui_tk_color track_bg = th ? th->panel : wui_tk_rgb(24, 27, 32);
     wui_tk_color border = th ? th->border : wui_tk_rgb(62, 68, 81);
     wui_tk_color col_ok = th ? th->git_added : wui_tk_rgb(102, 194, 124);
     wui_tk_color col_warn = th ? th->warning : wui_tk_rgb(229, 192, 123);
     wui_tk_color col_bad = th ? th->error : wui_tk_rgb(224, 108, 117);
-    (void)wui_tk_scene_add_rounded_rect_px(paint->scene, box, 2, track_bg);
-    (void)wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, box, 2, 1, border);
+    wui_tk_canvas_rounded_rect(canvas, box, 2, track_bg);
+    wui_tk_canvas_stroke(canvas, box, 2, 1, border);
 
     const float scale_max_ms = 50.0f;
-    int32_t ref_y = box.y + box.height - (int32_t)lroundf((16.7f / scale_max_ms) * (float)(box.height - 2)) - 1;
-    if (ref_y > box.y && ref_y < box.y + box.height - 1) {
-        wui_tk_color ref_col = border;
-        ref_col.a = 180u;
-        (void)wui_tk_scene_add_rect_px(paint->scene,
-                                       (wui_tk_rect2i){ box.x + 1, ref_y, box.width - 2, 1 },
-                                       ref_col);
-    }
+    float ref_y = box.y + box.height - (16.7f / scale_max_ms) * (box.height - 2) - 1;
+    border.a = 180u;
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ box.x + 1, ref_y, box.width - 2, 1 }, border);
     if (ide->fps_sample_count == 0u) return;
 
-    int32_t inner_w = box.width - 4;
-    int32_t inner_h = box.height - 4;
-    if (inner_w <= 0 || inner_h <= 0) return;
-    size_t max_bars = (size_t)(inner_w / 2);
+    wui_tk_rect2f inner = wui_tk_rect2f_inset(box, 2);
+    if (inner.width < 2 || inner.height < 2) return;
+    size_t max_bars = (size_t)(inner.width / 2);
     if (max_bars > 96u) max_bars = 96u;
     size_t n = ide->fps_sample_count < max_bars ? ide->fps_sample_count : max_bars;
     size_t cap = sizeof(ide->fps_samples) / sizeof(ide->fps_samples[0]);
     size_t start = (ide->fps_sample_idx + cap - n) % cap;
-    int32_t bar_w = (int32_t)(inner_w / (int32_t)max_bars);
-    if (bar_w < 1) bar_w = 1;
-    int32_t x0 = box.x + box.width - 2 - (int32_t)n * bar_w;
+    float bar_w = inner.width / (float)max_bars;
+    float x0 = inner.x + inner.width - (float)n * bar_w;
     for (size_t i = 0u; i < n; i++) {
         float ms = ide->fps_samples[(start + i) % cap];
-        float frac = ms / scale_max_ms;
-        if (frac > 1.0f) frac = 1.0f;
-        int32_t bh = (int32_t)lroundf(frac * (float)inner_h);
-        if (bh < 2) bh = 2;
+        float bh = wui_tk_clamp_f(ms / scale_max_ms * inner.height, 2, inner.height);
         wui_tk_color c = ms <= 16.7f ? col_ok : (ms <= 33.3f ? col_warn : col_bad);
-        (void)wui_tk_scene_add_rect_px(
-            paint->scene,
-            (wui_tk_rect2i){ x0 + (int32_t)i * bar_w, box.y + box.height - 2 - bh,
-                             bar_w > 2 ? bar_w - 1 : bar_w, bh },
-            c);
+        wui_tk_canvas_rect(canvas, (wui_tk_rect2f){
+            x0 + (float)i * bar_w, inner.y + inner.height - bh, bar_w, bh }, c);
     }
 }
 
-static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_paint_context *paint)
+static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
 {
-    const dev_overlay_widget *dw = (const dev_overlay_widget *)w;
-    if (!dw || !dw->ide || !paint || !paint->scene) return;
-    const wsap_ide *ide = dw->ide;
-    if (!ide->show_fps && !ide->show_inspector) return;
-
-    int32_t sw = w->bounds.width;
-    if (sw <= 0 && ide->ui_root) sw = ide->ui_root->bounds.width;
+    const wsap_ide *ide = ((const dev_overlay_widget *)w)->ide;
+    if (!ide || (!ide->show_fps && !ide->show_inspector)) return;
+    float sw = canvas->bounds.width;
     if (sw <= 0) return;
 
-    float dpr = wsap_icon_cache_dpr(ide->icon_cache);
-    if (dpr <= 0.0f) dpr = 1.0f;
-    int32_t margin = scaled_px_i(ide, 12);
-    int32_t pad_x = scaled_px_i(ide, 10);
-    int32_t pad_y = scaled_px_i(ide, 7);
-    int32_t line_h = scaled_px_i(ide, 15);
-    float fs = 10.5f * dpr;
-    int32_t cur_y = scaled_px_i(ide, 40);
-
+    float dpr = wui_tk_widget_scale(w);
+    const float margin = 12, pad_x = 10, pad_y = 7, line_h = 15;
+    float cur_y = 40;
     const wsap_theme *th = ide->theme;
     wui_tk_color fg = th ? th->fg : wui_tk_rgb(220, 224, 232);
     wui_tk_color muted = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
@@ -1328,43 +1258,41 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_paint_context *pain
             nlines++;
         }
 
-        int32_t cw = scaled_px_i(ide, 258);
-        int32_t graph_h = want_graph ? scaled_px_i(ide, 34) : 0;
-        int32_t graph_gap = (want_graph && nlines > 0u) ? scaled_px_i(ide, 6) : 0;
-        int32_t ch = pad_y * 2 + (int32_t)nlines * line_h + graph_gap + graph_h;
-        wui_tk_rect2i card = { sw - margin - cw, cur_y, cw, ch };
-        dev_overlay_draw_card(ide, paint, card);
+        float cw = 258;
+        float graph_h = want_graph ? 34 : 0;
+        float graph_gap = (want_graph && nlines > 0u) ? 6 : 0;
+        float ch = pad_y * 2 + (float)nlines * line_h + graph_gap + graph_h;
+        wui_tk_rect2f card = { sw - margin - cw, cur_y, cw, ch };
+        dev_overlay_draw_card(ide, canvas, card);
 
-        int32_t tw = cw - pad_x * 2;
-        int32_t ly = card.y + pad_y;
+        float tw = cw - pad_x * 2;
+        float ly = card.y + pad_y;
         for (size_t i = 0u; i < nlines; i++) {
-            dev_overlay_draw_line(ide, paint, (wui_tk_rect2i){ card.x + pad_x, ly, tw, line_h },
-                                  lines[i].text, lines[i].col, fs, lines[i].weight);
+            dev_overlay_draw_line(canvas, (wui_tk_rect2f){ card.x + pad_x, ly, tw, line_h },
+                                  lines[i].text, lines[i].col, lines[i].weight);
             ly += line_h;
         }
         if (want_graph) {
             ly += graph_gap;
-            dev_overlay_draw_sparkline(ide, paint,
-                                       (wui_tk_rect2i){ card.x + pad_x, ly, tw, graph_h });
+            dev_overlay_draw_sparkline(ide, canvas,
+                                       (wui_tk_rect2f){ card.x + pad_x, ly, tw, graph_h });
         }
-        cur_y += ch + scaled_px_i(ide, 8);
+        cur_y += ch + 8;
     }
 
     if (ide->show_inspector) {
-        int32_t cw = scaled_px_i(ide, 290);
-        int32_t ch = pad_y * 2 + line_h * 4;
-        wui_tk_rect2i card = { sw - margin - cw, cur_y, cw, ch };
-        dev_overlay_draw_card(ide, paint, card);
+        float cw = 290;
+        float ch = pad_y * 2 + line_h * 4;
+        wui_tk_rect2f card = { sw - margin - cw, cur_y, cw, ch };
+        dev_overlay_draw_card(ide, canvas, card);
 
         char l1[128], l2[96], l3[96], l4[96];
         if (ide->inspector_has_target) {
-            int lx = (int)lroundf((float)ide->inspector_bounds.x / dpr);
-            int ly = (int)lroundf((float)ide->inspector_bounds.y / dpr);
-            int lw = (int)lroundf((float)ide->inspector_bounds.width / dpr);
-            int lh = (int)lroundf((float)ide->inspector_bounds.height / dpr);
+            wui_tk_rect2f r = wui_tk_rect_from_px(dpr, ide->inspector_bounds);
             snprintf(l1, sizeof(l1), "INSPECT  %s", ide->inspector_class[0] ? ide->inspector_class : "(widget)");
             snprintf(l2, sizeof(l2), "tag: %.48s", ide->inspector_tag[0] ? ide->inspector_tag : "-");
-            snprintf(l3, sizeof(l3), "bounds: %d,%d  %dx%d", lx, ly, lw, lh);
+            snprintf(l3, sizeof(l3), "bounds: %.0f,%.0f  %.0fx%.0f",
+                     (double)r.x, (double)r.y, (double)r.width, (double)r.height);
             snprintf(l4, sizeof(l4), "pseudo:0x%02x inv:%u %s%s%s",
                      (unsigned)ide->inspector_pseudo,
                      (unsigned)ide->inspector_inval,
@@ -1377,18 +1305,18 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_paint_context *pain
             l3[0] = '\0';
             l4[0] = '\0';
         }
-        int32_t tw = cw - pad_x * 2;
-        dev_overlay_draw_line(ide, paint, (wui_tk_rect2i){ card.x + pad_x, card.y + pad_y, tw, line_h },
-                              l1, accent, fs, 600u);
-        dev_overlay_draw_line(ide, paint, (wui_tk_rect2i){ card.x + pad_x, card.y + pad_y + line_h, tw, line_h },
-                              l2, fg, fs, 400u);
+        float tw = cw - pad_x * 2;
+        dev_overlay_draw_line(canvas, (wui_tk_rect2f){ card.x + pad_x, card.y + pad_y, tw, line_h },
+                              l1, accent, 600u);
+        dev_overlay_draw_line(canvas, (wui_tk_rect2f){ card.x + pad_x, card.y + pad_y + line_h, tw, line_h },
+                              l2, fg, 400u);
         if (l3[0]) {
-            dev_overlay_draw_line(ide, paint, (wui_tk_rect2i){ card.x + pad_x, card.y + pad_y + line_h * 2, tw, line_h },
-                                  l3, muted, fs, 400u);
+            dev_overlay_draw_line(canvas, (wui_tk_rect2f){ card.x + pad_x, card.y + pad_y + line_h * 2, tw, line_h },
+                                  l3, muted, 400u);
         }
         if (l4[0]) {
-            dev_overlay_draw_line(ide, paint, (wui_tk_rect2i){ card.x + pad_x, card.y + pad_y + line_h * 3, tw, line_h },
-                                  l4, muted, fs, 400u);
+            dev_overlay_draw_line(canvas, (wui_tk_rect2f){ card.x + pad_x, card.y + pad_y + line_h * 3, tw, line_h },
+                                  l4, muted, 400u);
         }
     }
 }
@@ -1396,7 +1324,7 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_paint_context *pain
 static const wui_tk_widget_ops DEV_OVERLAY_OPS = {
     .name = "wsap_dev_overlay",
     .measure = dev_overlay_measure,
-    .hit_test = dock_anim_hit_test,
+    .hit_test = never_hit_test,
     .paint = dev_overlay_paint,
 };
 
@@ -1476,31 +1404,15 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
     ide->fps_last_frame_ns = now_ns;
 }
 
-static int32_t scaled_px_i(const wsap_ide *ide, int32_t logical_px)
-{
-    float dpr = wsap_icon_cache_dpr(ide ? ide->icon_cache : NULL);
-    long px = lroundf((float)logical_px * (dpr > 0.0f ? dpr : 1.0f));
-    return px > 0 ? (int32_t)px : logical_px;
-}
-
 void wsap_ide_sync_dock_sizes(wsap_ide *ide)
 {
     if (!ide) return;
-    if (ide->dock_left) {
-        wui_tk_widget_set_fixed_size(
-            ide->dock_left,
-            (wui_tk_vec2i){ scaled_px_i(ide, (int32_t)ide->settings.left_dock_width), 0 });
-    }
-    if (ide->dock_right) {
-        wui_tk_widget_set_fixed_size(
-            ide->dock_right,
-            (wui_tk_vec2i){ scaled_px_i(ide, (int32_t)ide->settings.right_dock_width), 0 });
-    }
-    if (ide->dock_bottom) {
-        wui_tk_widget_set_fixed_size(
-            ide->dock_bottom,
-            (wui_tk_vec2i){ 0, scaled_px_i(ide, (int32_t)ide->settings.bottom_dock_height) });
-    }
+    wui_tk_widget_set_fixed_size(ide->dock_left,
+        (wui_tk_vec2i){ (int32_t)ide->settings.left_dock_width, 0 });
+    wui_tk_widget_set_fixed_size(ide->dock_right,
+        (wui_tk_vec2i){ (int32_t)ide->settings.right_dock_width, 0 });
+    wui_tk_widget_set_fixed_size(ide->dock_bottom,
+        (wui_tk_vec2i){ 0, (int32_t)ide->settings.bottom_dock_height });
 }
 
 static void collect_panes(wsap_pane_node *root, wsap_pane **out, size_t cap, size_t *count);
@@ -6360,6 +6272,7 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
         return false;
     }
     memset(out_target, 0, sizeof(*out_target));
+    float dpr = wui_tk_widget_scale(ide->ui_root);
 
     /* Dockable sidebar and bottom panel header reordering and cross-dock moves. */
     if (payload->kind == WSAP_DND_DOCK_PANEL) {
@@ -6392,11 +6305,11 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
         if (!ide->zoomed && ide->body) {
             wui_tk_rect2i br = wui_tk_widget_bounds(ide->body);
             if (rect_contains_pt(br, pos)) {
-                int32_t edge = scaled_px_i(ide, 36);
-                int32_t min_w = scaled_px_i(ide, 180);
+                int32_t edge = wui_tk_px(dpr, 36);
+                int32_t min_w = wui_tk_px(dpr, 180);
                 if (!dock_is_open(ide, WSAP_DOCK_LEFT) && pos.x < br.x + edge) {
-                    int32_t pw = scaled_px_i(ide, (int32_t)ide->settings.left_dock_width);
-                    if (pw < min_w) pw = scaled_px_i(ide, 240);
+                    int32_t pw = wui_tk_px(dpr, (int32_t)ide->settings.left_dock_width);
+                    if (pw < min_w) pw = wui_tk_px(dpr, 240);
                     if (pw > br.width / 2) pw = br.width / 2;
                     out_target->kind = WSAP_DND_TARGET_DOCK_HEADER;
                     out_target->dst_dock = WSAP_DOCK_LEFT;
@@ -6406,8 +6319,8 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
                     return true;
                 }
                 if (!dock_is_open(ide, WSAP_DOCK_RIGHT) && pos.x >= br.x + br.width - edge) {
-                    int32_t pw = scaled_px_i(ide, (int32_t)ide->settings.right_dock_width);
-                    if (pw < min_w) pw = scaled_px_i(ide, 240);
+                    int32_t pw = wui_tk_px(dpr, (int32_t)ide->settings.right_dock_width);
+                    if (pw < min_w) pw = wui_tk_px(dpr, 240);
                     if (pw > br.width / 2) pw = br.width / 2;
                     out_target->kind = WSAP_DND_TARGET_DOCK_HEADER;
                     out_target->dst_dock = WSAP_DOCK_RIGHT;
@@ -6420,11 +6333,11 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
         }
         if (!ide->zoomed && !dock_is_open(ide, WSAP_DOCK_BOTTOM) && ide->center_area) {
             wui_tk_rect2i cr = wui_tk_widget_bounds(ide->center_area);
-            int32_t edge = scaled_px_i(ide, 36);
-            int32_t min_h = scaled_px_i(ide, 120);
+            int32_t edge = wui_tk_px(dpr, 36);
+            int32_t min_h = wui_tk_px(dpr, 120);
             if (rect_contains_pt(cr, pos) && pos.y >= cr.y + cr.height - edge) {
-                int32_t ph = scaled_px_i(ide, (int32_t)ide->settings.bottom_dock_height);
-                if (ph < min_h) ph = scaled_px_i(ide, 180);
+                int32_t ph = wui_tk_px(dpr, (int32_t)ide->settings.bottom_dock_height);
+                if (ph < min_h) ph = wui_tk_px(dpr, 180);
                 if (ph > cr.height / 2) ph = cr.height / 2;
                 out_target->kind = WSAP_DND_TARGET_DOCK_HEADER;
                 out_target->dst_dock = WSAP_DOCK_BOTTOM;
@@ -6526,10 +6439,10 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
     if (tab_is_terminal && (term_dock < 0 || !dock_is_open(ide, term_dock)) &&
         !ide->zoomed && ide->center_area) {
         wui_tk_rect2i cr = wui_tk_widget_bounds(ide->center_area);
-        int32_t zone_h = cr.height >= scaled_px_i(ide, 96) ? scaled_px_i(ide, 48) : cr.height / 2;
+        int32_t zone_h = cr.height >= wui_tk_px(dpr, 96) ? wui_tk_px(dpr, 48) : cr.height / 2;
         if (zone_h > 0 && rect_contains_pt(cr, pos) && pos.y >= cr.y + cr.height - zone_h) {
-            int32_t preview_h = scaled_px_i(ide, (int32_t)ide->settings.bottom_dock_height);
-            if (preview_h < scaled_px_i(ide, 120)) preview_h = scaled_px_i(ide, 180);
+            int32_t preview_h = wui_tk_px(dpr, (int32_t)ide->settings.bottom_dock_height);
+            if (preview_h < wui_tk_px(dpr, 120)) preview_h = wui_tk_px(dpr, 180);
             if (preview_h > cr.height / 2) preview_h = cr.height / 2;
             out_target->kind = WSAP_DND_TARGET_BOTTOM_TERM_DOCK;
             out_target->insert_idx = ide->dock_term_count;
@@ -7236,17 +7149,16 @@ static bool split_sash_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev
     }
     if (p->kind == WUI_TK_POINTER_MOTION && ctx->dragging) {
         wui_tk_rect2i pb = wui_tk_widget_bounds(ctx->parent_split);
-        int total = (vert ? pb.height : pb.width) - 4;
-        if (total < 120) return true;
+        int total = (vert ? pb.height : pb.width) - wui_tk_widget_px(widget, 4);
+        if (total < wui_tk_widget_px(widget, 120)) return true;
         int cur = vert ? p->pos.y : p->pos.x;
         float r = ctx->start_ratio + (float)(cur - ctx->start_pos) / (float)total;
         if (r < 0.15f) r = 0.15f;
         if (r > 0.85f) r = 0.85f;
         ctx->node->ratio = r;
         int px = (int)((float)total * r);
-        wui_tk_widget_set_fixed_size(ctx->first_w,
-                                     vert ? (wui_tk_vec2i){ 0, px }
-                                          : (wui_tk_vec2i){ px, 0 });
+        wui_tk_widget_set_fixed_size_px(ctx->first_w,
+            vert ? (wui_tk_vec2i){ 0, px } : (wui_tk_vec2i){ px, 0 });
         return true;
     }
     if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY &&
@@ -7769,11 +7681,11 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
         if (c1) {
             if (node->ratio >= 0.15f && node->ratio <= 0.85f && ide->panes_host) {
                 wui_tk_rect2i hb = wui_tk_widget_bounds(ide->panes_host);
-                int total = (vert ? hb.height : hb.width) - 4;
-                if (total > 160 && node->ratio != 0.5f) {
+                int total = (vert ? hb.height : hb.width) - wui_tk_widget_px(ide->panes_host, 4);
+                if (total > wui_tk_widget_px(ide->panes_host, 160) && node->ratio != 0.5f) {
                     int px = (int)((float)total * node->ratio);
-                    wui_tk_widget_set_fixed_size(c1, vert ? (wui_tk_vec2i){ 0, px }
-                                                          : (wui_tk_vec2i){ px, 0 });
+                    wui_tk_widget_set_fixed_size_px(c1,
+                        vert ? (wui_tk_vec2i){ 0, px } : (wui_tk_vec2i){ px, 0 });
                 }
             }
             wui_tk_widget_add_child(split, c1);
@@ -8493,8 +8405,7 @@ static bool dock_sash_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev,
         return true;
     }
     if (p->kind == WUI_TK_POINTER_MOTION && ide->sash_drag_kind == ctx->kind) {
-        float dpr = wsap_icon_cache_dpr(ide->icon_cache);
-        if (dpr <= 0.0f) dpr = 1.0f;
+        float dpr = wui_tk_widget_scale(widget);
         int cur = (ctx->kind == 3) ? p->pos.y : p->pos.x;
         int delta = (int)lroundf((float)(cur - ide->sash_drag_start_pos) / dpr);
         if (ctx->kind == 1) {

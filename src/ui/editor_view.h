@@ -12,6 +12,7 @@
 #include "editor/multicursor.h"
 #include "editor/syntax.h"
 #include "ide/search.h"
+#include "ui/mono.h"
 #include "ui/theme.h"
 
 /* Operating mode of the inline editor popup overlay. */
@@ -90,10 +91,18 @@ typedef struct wsap_editor_view {
     uint64_t parsed_revision;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int font_size_px;
+    int font_size_px; /* Logical pixels, independent of the display scale. */
+    wsap_mono_metrics mono;
+    /* Shared device pixel metrics for layout, painting, and hit testing. */
     int cell_w;
     int line_h;
     int gutter_w;
+    int pad_y;
+    int scrollbar_lane;
+    int scrollbar_pad;
+    int minimap_pitch;
+    int popup_pad;
+    int popup_rule_h;
     int scroll_x_px;
     int scroll_y_lines;
     int scroll_y_subrow;
@@ -206,7 +215,6 @@ typedef struct wsap_editor_view {
     /* Cached overlay scrollbar metrics, geometry (widget-local), and drag state. */
     int cached_max_line_w;
     uint64_t cached_max_line_rev;
-    int cached_max_line_font_px;
     uint32_t cached_max_line_tab_sz;
     int cached_wrap_w_px;
     uint32_t cached_wrap_total_rows;
@@ -272,6 +280,9 @@ typedef struct wsap_editor_view {
     int debug_hover_selected;
     char debug_hover_expr[128];
     char debug_hover_value[1024];
+
+    /* A key or Vim command can close the tab that is dispatching it. */
+    wui_tk_retired_storage retired;
 
     /* Callbacks routed into the workspace controller. */
     bool (*on_key)(void *ud, struct wsap_editor_view *ev, const wui_tk_key_event *key);

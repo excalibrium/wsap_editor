@@ -1981,12 +1981,12 @@ static bool harvest_dispatch_git_job(dispatch_lsp_cache *slot)
     return true;
 }
 
-static wui_tk_vec2i dispatch_ticker_measure(const wui_tk_widget *widget,
-                                            wui_tk_constraints constraints)
+static wui_tk_vec2f dispatch_ticker_measure(const wui_tk_widget *widget,
+                                            wui_tk_constraintsf constraints)
 {
     (void)widget;
     (void)constraints;
-    return (wui_tk_vec2i){ 0, 0 };
+    return (wui_tk_vec2f){ 0, 0 };
 }
 
 static uint64_t dispatch_ticker_tick(wui_tk_widget *widget, uint64_t now_ms)
@@ -4703,8 +4703,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_IMAGE_VIEWER_FIT_TO_VIEW: {
         wsap_tab *tab = wsap_ide_active_tab(ide);
         if (tab && tab->img_view) {
-            uint32_t vw = tab->img_view->widget.bounds.width > 0 ? (uint32_t)tab->img_view->widget.bounds.width : 1024u;
-            uint32_t vh = tab->img_view->widget.bounds.height > 0 ? (uint32_t)tab->img_view->widget.bounds.height : 768u;
+            wui_tk_rect2i canvas = wsap_img_view_canvas_px(tab->img_view);
+            uint32_t vw = canvas.width > 0 ? (uint32_t)canvas.width : 1024u;
+            uint32_t vh = canvas.height > 0 ? (uint32_t)canvas.height : 768u;
             uint32_t iw = tab->img_view->image.width > 0 ? tab->img_view->image.width : (uint32_t)tab->img_view->svg_info.width;
             uint32_t ih = tab->img_view->image.height > 0 ? tab->img_view->image.height : (uint32_t)tab->img_view->svg_info.height;
             wsap_image_view_fit_to_view(&tab->img_view->view_state, iw, ih, vw, vh);

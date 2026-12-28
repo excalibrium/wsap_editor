@@ -22,42 +22,29 @@
 
 static void update_cell_metrics(wsap_terminal_view *view)
 {
-    int fsize = view->font_size_px > 0 ? view->font_size_px : 13;
-    int cw = (int)((float)fsize * 0.62f + 0.5f);
-    int ch = (int)((float)fsize * 1.35f + 0.5f);
-    if (cw < 6) cw = 6;
-    if (ch < 10) ch = 10;
-
-    if (view->fonts) {
-        wui_tk_font_text_style st = { 0 };
-        st.family = "monospace";
-        st.role = WUI_TK_FONT_MONO;
-        st.size_px = (float)fsize;
-        st.device_pixel_ratio = 1.0f;
-        wui_tk_font_text_metrics tm = { 0 };
-        wui_tk_font_text_extent ext = { 0 };
-        if (wui_tk_font_get_text_metrics(view->fonts, &st, &tm) == WUI_TK_OK &&
-            tm.line_height_px > 1.0f) {
-            ch = (int)(tm.line_height_px + 2.0f);
-        }
-        if (wui_tk_font_measure_text_px(view->fonts, &st, WUI_TK_LIT("0123456789abcdef"), 0.0f, &ext) == WUI_TK_OK &&
-            ext.width_px > 16.0f) {
-            float cwf = ext.width_px / 16.0f;
-            view->cell_wf = cwf;
-            cw = (int)(cwf + 0.5f);
-        }
-    }
-    if (view->cell_wf < 1.0f) {
-        view->cell_wf = (float)cw;
-    }
-    view->cell_w = cw;
-    view->cell_h = ch;
+    if (!wsap_mono_sync(&view->mono, &view->widget, view->fonts, view->font_size_px)) return;
+    float scale = view->mono.scale;
+    view->pad_x = wui_tk_px(scale, 8);
+    view->pad_y = wui_tk_px(scale, 6);
+    view->cell_w = (int)(view->mono.advance + 0.5f);
+    int ch = view->mono.line_height > 0.0f
+        ? (int)(view->mono.line_height + 2.0f * scale + 0.5f)
+        : wui_tk_max_i32(wui_tk_px(scale, 10), (int)(view->mono.size_px * 1.35f + 0.5f));
+    view->cell_h = wui_tk_max_i32(1, ch);
 }
 
 static int col_to_x(const wsap_terminal_view *view, int col)
 {
-    float cwf = view->cell_wf > 1.0f ? view->cell_wf : (float)(view->cell_w > 0 ? view->cell_w : 8);
-    return 8 + (int)((float)col * cwf + 0.5f);
+    return view->pad_x + (int)((float)col * view->mono.advance + 0.5f);
+}
+
+/* Invert the rounded column boundaries used for painting. A boundary can
+ * round down to the last pixel of the preceding mathematical cell. */
+static int x_to_col(const wsap_terminal_view *view, int x)
+{
+    if (x <= view->pad_x) return 0;
+    int col = (int)((float)(x - view->pad_x) / view->mono.advance);
+    return col + (x >= col_to_x(view, col + 1));
 }
 
 static size_t encode_utf8(uint32_t cp, char out[4])
@@ -244,36 +231,6 @@ static wui_tk_color resolve_vt_color(const struct wsap_vtcore_view *v,
     return wui_tk_color_from_argb32(argb);
 }
 
-static void draw_term_text(const wsap_terminal_view *view,
-                           wui_tk_paint_context *paint,
-                           wui_tk_rect2i r,
-                           const char *utf8, size_t len,
-                           int fsize, int cw, int ch,
-                           bool bold, wui_tk_color fg)
-{
-    if (!utf8 || len == 0u || r.width <= 0 || r.height <= 0) {
-        return;
-    }
-    if (view->fonts) {
-        wui_tk_scene_text_style tst = {
-            .family = "monospace",
-            .role = bold ? WUI_TK_FONT_MONO_BOLD : WUI_TK_FONT_MONO,
-            .weight = bold ? 700u : 400u,
-            .size_px = (float)fsize,
-            .line_height_px = (float)ch,
-            .color = fg,
-        };
-        wui_tk_scene_add_text_run_px(paint->scene, r, wui_tk_str_from(utf8, len), &tst);
-    } else {
-        wui_tk_grid_text_style gs = {
-            .advance = cw,
-            .cell_h = ch,
-            .flags = bold ? WUI_TK_GRID_TEXT_BOLD : WUI_TK_GRID_TEXT_PLAIN,
-        };
-        wui_tk_paint_text(paint, r, gs, fg, wui_tk_str_from(utf8, len));
-    }
-}
-
 static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest)
 {
     if (!view || !view->term) {
@@ -359,35 +316,38 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
     if (alpha <= 0.01f) {
         return;
     }
-    int slide_y = (int)((1.0f - alpha) * -10.0f);
-
-    int bar_w = bounds.width - 20;
-    if (bar_w > 340) bar_w = 340;
-    if (bar_w < 160) bar_w = bounds.width - 8;
-    int bar_h = ch + 10;
-    if (bar_h < 28) bar_h = 28;
-    int bx = bounds.width - bar_w - 10;
-    int by = 6 + slide_y;
-    if (bx < 4) bx = 4;
+    float scale = view->mono.scale;
+    int margin = wui_tk_px(scale, 10);
+    int radius = wui_tk_px(scale, 5);
+    int gap = wui_tk_px(scale, 2);
+    int inset = wui_tk_px(scale, 4);
+    int text_pad = wui_tk_px(scale, 6);
+    int slide_y = (int)((alpha - 1.0f) * margin);
+    int bar_w = wui_tk_min_i32(bounds.width - 2 * margin, wui_tk_px(scale, 340));
+    if (bar_w < wui_tk_px(scale, 160)) bar_w = bounds.width - 2 * inset;
+    int bar_h = wui_tk_max_i32(ch + margin, wui_tk_px(scale, 28));
+    int bx = wui_tk_max_i32(inset, bounds.width - bar_w - margin);
+    int by = view->pad_y + slide_y;
 
     wui_tk_rect2i bar = { bx, by, bar_w, bar_h };
     view->search_bar_rect = bar;
-    wui_tk_scene_add_shadow_px(paint->scene, bar, 5, 12,
+    wui_tk_scene_add_shadow_px(paint->scene, bar, radius, wui_tk_px(scale, 12),
                                wui_tk_color_scale_alpha(wui_tk_rgba(0, 0, 0, 105), alpha));
-    wui_tk_scene_add_rounded_rect_px(paint->scene, bar, 5,
+    wui_tk_scene_add_rounded_rect_px(paint->scene, bar, radius,
                                      wui_tk_color_scale_alpha(th->elevated, alpha));
-    /* Subtle accent focus ring while the find bar is open. */
     wui_tk_color ring = view->search_closing
         ? wui_tk_color_scale_alpha(th->border, alpha)
         : wui_tk_color_scale_alpha(th->accent, 0.72f * alpha);
-    wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, bar, 5, 1, ring);
+    int stroke = wui_tk_px(scale, 1);
+    wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, bar, radius, stroke, ring);
 
-    int btn_w = 22;
-    int close_x = bx + bar_w - btn_w - 4;
-    int next_x = close_x - btn_w - 2;
-    int prev_x = next_x - btn_w - 2;
-    int btn_y = by + 3;
-    int btn_h = bar_h - 6;
+    int btn_w = wui_tk_px(scale, 22);
+    int close_x = bx + bar_w - btn_w - inset;
+    int next_x = close_x - btn_w - gap;
+    int prev_x = next_x - btn_w - gap;
+    int btn_pad = wui_tk_px(scale, 3);
+    int btn_y = by + btn_pad;
+    int btn_h = bar_h - 2 * btn_pad;
     view->search_prev_rect = (wui_tk_rect2i){ prev_x, btn_y, btn_w, btn_h };
     view->search_next_rect = (wui_tk_rect2i){ next_x, btn_y, btn_w, btn_h };
     view->search_close_rect = (wui_tk_rect2i){ close_x, btn_y, btn_w, btn_h };
@@ -397,16 +357,18 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
         { 2, view->search_next_rect, "\xe2\x86\x93" },
         { 3, view->search_close_rect, "\xc3\x97" },
     };
-    int ui_sz = view->font_size_px > 12 ? view->font_size_px - 1 : 12;
+    int ui_sz = wui_tk_max_i32(12, view->font_size_px - 1);
+    wui_tk_font_text_style ui_font = wsap_mono_font(&view->widget, ui_sz, false, false);
     for (int i = 0; i < 3; i++) {
         if (view->search_hover_btn == btns[i].id) {
-            wui_tk_scene_add_rounded_rect_px(paint->scene, btns[i].r, 3,
+            wui_tk_scene_add_rounded_rect_px(paint->scene, btns[i].r, btn_pad,
                                              wui_tk_color_scale_alpha(th->hover, alpha));
         }
-        wui_tk_rect2i tr = { btns[i].r.x + 6, btns[i].r.y + (btn_h - ch) / 2, btn_w - 6, ch };
+        wui_tk_rect2i tr = { btns[i].r.x + text_pad, btns[i].r.y + (btn_h - ch) / 2,
+                             btn_w - text_pad, ch };
         wui_tk_color bfg = view->search_hover_btn == btns[i].id ? th->fg : th->fg_muted;
-        draw_term_text(view, paint, tr, btns[i].lbl, strlen(btns[i].lbl),
-                       ui_sz, cw, ch, false, wui_tk_color_scale_alpha(bfg, alpha));
+        wsap_mono_paint(paint, tr, wui_tk_cstr(btns[i].lbl), wui_tk_color_scale_alpha(bfg, alpha),
+                        view->fonts, ui_font, cw);
     }
 
     char count_buf[48];
@@ -419,18 +381,18 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
                  view->search_current + 1u, view->search_match_count,
                  view->search_truncated ? "+" : "");
     }
-    int count_w = count_buf[0] ? (int)strlen(count_buf) * 7 + 8 : 0;
+    int count_w = count_buf[0] ? wui_tk_px(scale, (int)strlen(count_buf) * 7 + 8) : 0;
     int count_x = prev_x - count_w;
     if (count_buf[0] && count_w > 0) {
         wui_tk_rect2i cr = { count_x, by + (bar_h - ch) / 2, count_w, ch };
         wui_tk_color cfg = view->search_match_count == 0u ? th->error : th->fg_muted;
-        draw_term_text(view, paint, cr, count_buf, strlen(count_buf),
-                       11, cw, ch, false, wui_tk_color_scale_alpha(cfg, alpha));
+        wsap_mono_paint(paint, cr, wui_tk_cstr(count_buf), wui_tk_color_scale_alpha(cfg, alpha),
+                        view->fonts, wsap_mono_font(&view->widget, 11, false, false), cw);
     }
 
-    int qx = bx + 8;
-    int qw = count_x - qx - 6;
-    if (qw > 10) {
+    int qx = bx + view->pad_x;
+    int qw = count_x - qx - text_pad;
+    if (qw > margin) {
         wui_tk_rect2i qr = { qx, by + (bar_h - ch) / 2, qw, ch };
         wui_tk_paint_push_clip(paint, qr);
         if (view->search_query_len > 0u) {
@@ -438,34 +400,20 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
             char disp[260];
             int dn = snprintf(disp, sizeof(disp), "%s%s", prefix, view->search_query);
             if (dn > 0) {
-                draw_term_text(view, paint, qr, disp, (size_t)dn,
-                               ui_sz, cw, ch, false,
-                               wui_tk_color_scale_alpha(th->fg, alpha));
-                int caret_off = (int)((float)dn * (float)(cw > 0 ? cw : 7) * 0.92f);
-                if (view->fonts) {
-                    wui_tk_font_text_style fst = {
-                        .family = "monospace",
-                        .role = WUI_TK_FONT_MONO,
-                        .size_px = (float)ui_sz,
-                        .device_pixel_ratio = 1.0f,
-                    };
-                    wui_tk_font_text_extent ext = { 0 };
-                    if (wui_tk_font_measure_text_px(
-                            view->fonts, &fst, wui_tk_str_from(disp, (size_t)dn),
-                            0.0f, &ext) == WUI_TK_OK) {
-                        caret_off = (int)(ext.width_px + 1.0f);
-                    }
-                }
-                int caret_x = qx + caret_off;
-                if (caret_x > qx + qw - 2) caret_x = qx + qw - 2;
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ caret_x, qr.y + 2, 1, ch - 4 },
+                wui_tk_str query = wui_tk_str_from(disp, (size_t)dn);
+                wsap_mono_paint(paint, qr, query, wui_tk_color_scale_alpha(th->fg, alpha),
+                                view->fonts, ui_font, cw);
+                wui_tk_vec2f size = wui_tk_measure_font_px(view->fonts, query, &ui_font,
+                    (wui_tk_grid_text_style){ .advance = cw });
+                int caret_off = (int)lroundf(size.x) + stroke;
+                int caret_x = qx + wui_tk_min_i32(caret_off, qw - gap);
+                wui_tk_paint_rect(paint, (wui_tk_rect2i){ caret_x, qr.y + gap, stroke, ch - 2 * gap },
                                   wui_tk_color_scale_alpha(th->caret, alpha));
             }
         } else {
             const char *ph = view->search_from_vi ? "/ Search..." : "Find in terminal...";
-            draw_term_text(view, paint, qr, ph, strlen(ph),
-                           ui_sz, cw, ch, false,
-                           wui_tk_color_scale_alpha(th->fg_muted, alpha));
+            wsap_mono_paint(paint, qr, wui_tk_cstr(ph), wui_tk_color_scale_alpha(th->fg_muted, alpha),
+                            view->fonts, ui_font, cw);
         }
         wui_tk_paint_pop_clip(paint);
     }
@@ -491,11 +439,13 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         return;
     }
 
-    int cw = view->cell_w > 0 ? view->cell_w : 8;
-    int ch = view->cell_h > 0 ? view->cell_h : 16;
-    int pad_x = 8;
-    int pad_y = 6;
-    int fsize = view->font_size_px > 0 ? view->font_size_px : 13;
+    int cw = view->cell_w;
+    int ch = view->cell_h;
+    int pad_x = view->pad_x;
+    int pad_y = view->pad_y;
+    float scale = view->mono.scale;
+    int stroke = wui_tk_px(scale, 1);
+    int thick = wui_tk_px(scale, 2);
 
     wui_tk_paint_push_clip(paint, bounds);
 
@@ -508,12 +458,6 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     if (max_rows > v->size.y) {
         max_rows = v->size.y;
     }
-
-    wui_tk_grid_text_style gstyle = {
-        .advance = cw,
-        .cell_h = ch,
-        .flags = WUI_TK_GRID_TEXT_PLAIN,
-    };
 
     char run_buf[1024];
     for (int y = 0; y < max_rows; y++) {
@@ -614,25 +558,10 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                 int rx0 = col_to_x(view, run_start);
                 int rx1 = col_to_x(view, run_start + run_cols);
                 wui_tk_rect2i tr = { rx0, py, rx1 - rx0, ch };
-                if (view->fonts) {
-                    wui_tk_scene_text_style tst = {
-                        .family = "monospace",
-                        .role = (style_bits & WSAP_VTCORE_ATTR_BOLD)
-                            ? WUI_TK_FONT_MONO_BOLD : WUI_TK_FONT_MONO,
-                        .weight = (style_bits & WSAP_VTCORE_ATTR_BOLD) ? 700u : 400u,
-                        .italic = (style_bits & WSAP_VTCORE_ATTR_ITALIC) != 0u,
-                        .size_px = (float)fsize,
-                        .line_height_px = (float)ch,
-                        .color = fg,
-                    };
-                    wui_tk_scene_add_text_run_px(paint->scene, tr,
-                                                 wui_tk_str_from(run_buf, run_len), &tst);
-                } else {
-                    gstyle.flags = 0u;
-                    if (style_bits & WSAP_VTCORE_ATTR_BOLD) gstyle.flags |= WUI_TK_GRID_TEXT_BOLD;
-                    if (style_bits & WSAP_VTCORE_ATTR_ITALIC) gstyle.flags |= WUI_TK_GRID_TEXT_ITALIC;
-                    wui_tk_paint_text(paint, tr, gstyle, fg, wui_tk_str_from(run_buf, run_len));
-                }
+                bool bold = (style_bits & WSAP_VTCORE_ATTR_BOLD) != 0;
+                bool italic = (style_bits & WSAP_VTCORE_ATTR_ITALIC) != 0;
+                wsap_mono_paint(paint, tr, wui_tk_str_from(run_buf, run_len), fg, view->fonts,
+                                wsap_mono_font(&view->widget, view->font_size_px, bold, italic), cw);
             }
 
             enum wsap_vtcore_underline ul = wsap_vtcore_attr_underline(style_bits);
@@ -643,20 +572,20 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                 }
                 int ux0 = col_to_x(view, run_start);
                 int ux1 = col_to_x(view, run_start + run_cols);
-                wui_tk_rect2i ur = { ux0, py + ch - 2, ux1 - ux0, 2 };
+                wui_tk_rect2i ur = { ux0, py + ch - thick, ux1 - ux0, thick };
                 if (ul == WSAP_VTCORE_UNDERLINE_CURLY) {
-                    wui_tk_scene_add_wavy_underline_px(paint->scene, ur, 2, 6, 1, ulc);
+                    wui_tk_scene_add_wavy_underline_px(paint->scene, ur, thick, wui_tk_px(scale, 6), stroke, ulc);
                 } else {
-                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ ur.x, py + ch - 2, ur.width, 1 }, ulc);
+                    wui_tk_paint_rect(paint, (wui_tk_rect2i){ ur.x, ur.y, ur.width, stroke }, ulc);
                     if (ul == WSAP_VTCORE_UNDERLINE_DOUBLE) {
-                        wui_tk_paint_rect(paint, (wui_tk_rect2i){ ur.x, py + ch - 4, ur.width, 1 }, ulc);
+                        wui_tk_paint_rect(paint, (wui_tk_rect2i){ ur.x, ur.y - thick, ur.width, stroke }, ulc);
                     }
                 }
             }
             if ((style_bits & WSAP_VTCORE_ATTR_STRIKE) != 0u && run_cols > 0) {
                 int sx0 = col_to_x(view, run_start);
                 int sx1 = col_to_x(view, run_start + run_cols);
-                wui_tk_paint_rect(paint, (wui_tk_rect2i){ sx0, py + ch / 2, sx1 - sx0, 1 }, fg);
+                wui_tk_paint_rect(paint, (wui_tk_rect2i){ sx0, py + ch / 2, sx1 - sx0, stroke }, fg);
             }
         }
     }
@@ -682,7 +611,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                 wui_tk_rect2i mr = { x0, pad_y + vy * ch, x1 - x0, ch };
                 wui_tk_paint_rect(paint, mr, active ? th->find_active : th->find_match);
                 if (active) {
-                    wui_tk_paint_rect_stroke(paint, mr, 1, th->accent);
+                    wui_tk_paint_rect_stroke(paint, mr, stroke, th->accent);
                 }
             }
         }
@@ -693,8 +622,8 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         view->hover_link_row < max_rows && view->hover_link_end > view->hover_link_start) {
         int ux0 = col_to_x(view, view->hover_link_start);
         int ux1 = col_to_x(view, view->hover_link_end);
-        int uy = pad_y + view->hover_link_row * ch + ch - 2;
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ ux0, uy, ux1 - ux0, 1 }, th->accent);
+        int uy = pad_y + view->hover_link_row * ch + ch - thick;
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ ux0, uy, ux1 - ux0, stroke }, th->accent);
     }
 
     /* Draw vi-mode or live terminal cursor. */
@@ -704,21 +633,21 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         if (vx >= 0 && vx < v->size.x && vy >= 0 && vy < max_rows) {
             int cx0 = col_to_x(view, vx);
             wui_tk_rect2i cr = { cx0, pad_y + vy * ch, col_to_x(view, vx + 1) - cx0, ch };
-            wui_tk_paint_rect_stroke(paint, cr, 2, th->accent);
+            wui_tk_paint_rect_stroke(paint, cr, thick, th->accent);
         }
         const char *mode_lbl = view->term->vi_visual == 2
             ? "-- VISUAL LINE --"
             : (view->term->vi_visual == 1 ? "-- VISUAL --" : "-- VI --");
-        int ml = (int)strlen(mode_lbl);
-        int pill_w = ml * 7 + 16;
-        int pill_h = ch + 2;
-        wui_tk_rect2i pill = { bounds.width - pill_w - 8, bounds.height - pill_h - 6,
+        int pill_w = wui_tk_px(scale, (int)strlen(mode_lbl) * 7 + 16);
+        int pill_h = ch + 2 * stroke;
+        int radius = wui_tk_px(scale, 4);
+        wui_tk_rect2i pill = { bounds.width - pill_w - pad_x, bounds.height - pill_h - pad_y,
                                pill_w, pill_h };
-        wui_tk_scene_add_rounded_rect_px(paint->scene, pill, 4, th->elevated);
-        wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, pill, 4, 1, th->accent);
-        draw_term_text(view, paint,
-                       (wui_tk_rect2i){ pill.x + 8, pill.y + 1, pill_w - 12, ch },
-                       mode_lbl, (size_t)ml, 11, cw, ch, true, th->accent);
+        wui_tk_scene_add_rounded_rect_px(paint->scene, pill, radius, th->elevated);
+        wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, pill, radius, stroke, th->accent);
+        wui_tk_rect2i label = { pill.x + pad_x, pill.y + stroke, pill_w - 2 * pad_x, ch };
+        wsap_mono_paint(paint, label, wui_tk_cstr(mode_lbl), th->accent, view->fonts,
+                        wsap_mono_font(&view->widget, 11, true, false), cw);
     } else if (v->scroll_offset == 0 && v->cursor.visible &&
                (!v->cursor.blink || view->cursor_blink_on)) {
         int cx = v->cursor.pos.x;
@@ -729,12 +658,12 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             wui_tk_color cc = wui_tk_color_scale_alpha(th->caret, 0.85f);
             switch (v->cursor.style) {
             case WSAP_VTCORE_CURSOR_BAR:
-                cr.width = 2;
+                cr.width = thick;
                 wui_tk_paint_rect(paint, cr, cc);
                 break;
             case WSAP_VTCORE_CURSOR_UNDERLINE:
-                cr.y += ch - 2;
-                cr.height = 2;
+                cr.y += ch - thick;
+                cr.height = thick;
                 wui_tk_paint_rect(paint, cr, cc);
                 break;
             default:
@@ -749,21 +678,20 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     }
 
     if (view->term->exited) {
-        wui_tk_rect2i badge = { pad_x, bounds.height - ch - 4, bounds.width - 2 * pad_x, ch };
+        wui_tk_rect2i badge = { pad_x, bounds.height - ch - wui_tk_px(scale, 4), bounds.width - 2 * pad_x, ch };
         wui_tk_paint_rect(paint, badge, wui_tk_color_scale_alpha(th->surface, 0.9f));
         char msg[128];
         int mn = snprintf(msg, sizeof(msg), "[Process exited with status %d]",
                           view->term->exit_status);
         if (mn > 0) {
-            wui_tk_grid_text_style gs = { .advance = cw, .cell_h = ch };
-            wui_tk_paint_text(paint, badge, gs, th->fg_muted,
-                              wui_tk_str_from(msg, (size_t)mn));
+            wsap_mono_paint(paint, badge, wui_tk_str_from(msg, (size_t)mn), th->fg_muted,
+                            view->fonts, wsap_mono_font(&view->widget, view->font_size_px, false, false), cw);
         }
     }
 
     if (view->has_split_state) {
         if (view->is_active_pane) {
-            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, bounds.width, 2 },
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, bounds.width, thick },
                               wui_tk_color_scale_alpha(th->accent, 0.85f));
         } else {
             wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, bounds.width, bounds.height },
@@ -776,7 +704,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 
 static void term_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
 {
-    widget->bounds = bounds;
+    (void)bounds;
     wsap_terminal_view *view = WUI_TK_CONTAINER_OF(widget, wsap_terminal_view, widget);
     wsap_terminal_view_sync_size(view);
 }
@@ -1151,10 +1079,9 @@ static void update_hover_link(wsap_terminal_view *view, int col, int row)
 
 static void apply_drag_autoscroll(wsap_terminal_view *view, wui_tk_vec2i pos)
 {
-    int ch = view->cell_h > 0 ? view->cell_h : 16;
-    int pad_y = 6;
+    int ch = view->cell_h;
     int rows = view->term->rows > 0 ? view->term->rows : 1;
-    int top_y = view->widget.bounds.y + pad_y;
+    int top_y = view->widget.bounds.y + view->pad_y;
     int bot_y = top_y + rows * ch;
     int dir = 0;
     int delta_px = 0;
@@ -1199,21 +1126,16 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         return false;
     }
 
-    int cw = view->cell_w > 0 ? view->cell_w : 8;
-    int ch = view->cell_h > 0 ? view->cell_h : 16;
-    int pad_x = 8;
-    int pad_y = 6;
-
+    int ch = view->cell_h;
     switch (ev->kind) {
     case WUI_TK_EVENT_POINTER: {
         const wui_tk_pointer_event *p = &ev->data.pointer;
-        float cwf = view->cell_wf > 1.0f ? view->cell_wf : (float)cw;
-        int rel_x = p->pos.x - widget->bounds.x - pad_x;
-        int rel_y = p->pos.y - widget->bounds.y - pad_y;
-        int col = rel_x >= 0 ? (int)((float)rel_x / cwf) : 0;
+        int x = p->pos.x - widget->bounds.x;
+        int rel_x = x - view->pad_x;
+        int rel_y = p->pos.y - widget->bounds.y - view->pad_y;
+        int col = x_to_col(view, x);
         int row = rel_y >= 0 ? (rel_y / ch) : 0;
-        float frac = rel_x >= 0 ? ((float)rel_x / cwf - (float)col) : 0.0f;
-        bool right_half = rel_x >= 0 && frac >= 0.5f;
+        bool right_half = x - col_to_x(view, col) >= col_to_x(view, col + 1) - x;
         bool shift = (p->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
         bool ctrl = (p->mods & WUI_TK_UI_MOD_CTRL) != 0u;
         bool app_mouse = !shift && wsap_term_mouse_reporting(view->term);
@@ -1311,9 +1233,10 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 }
                 uint64_t dt = ev->time_ms >= view->last_click_ms
                     ? (ev->time_ms - view->last_click_ms) : 1000u;
+                int threshold = wui_tk_px(view->mono.scale, 6);
                 if (dt <= 450u &&
-                    abs(p->pos.x - view->last_click_pos.x) < 6 &&
-                    abs(p->pos.y - view->last_click_pos.y) < 6) {
+                    abs(p->pos.x - view->last_click_pos.x) < threshold &&
+                    abs(p->pos.y - view->last_click_pos.y) < threshold) {
                     view->click_count++;
                 } else {
                     view->click_count = 1;
@@ -1379,7 +1302,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     view->sel_drag_started = true;
                 }
                 int rows = view->term->rows > 0 ? view->term->rows : 1;
-                int top_y = widget->bounds.y + pad_y;
+                int top_y = widget->bounds.y + view->pad_y;
                 int bot_y = top_y + rows * ch;
                 if (p->pos.y < top_y || p->pos.y >= bot_y) {
                     apply_drag_autoscroll(view, p->pos);
@@ -1623,9 +1546,9 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     if (view->selecting) {
-        int ch = view->cell_h > 0 ? view->cell_h : 16;
+        int ch = view->cell_h;
         int rows = view->term->rows > 0 ? view->term->rows : 1;
-        int top_y = widget->bounds.y + 6;
+        int top_y = widget->bounds.y + view->pad_y;
         int bot_y = top_y + rows * ch;
         if (view->sel_last_pos.y < top_y || view->sel_last_pos.y >= bot_y) {
             if (view->next_autoscroll_ms == 0u || now_ms >= view->next_autoscroll_ms) {
@@ -1673,11 +1596,11 @@ static wui_tk_cursor term_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos)
 
 static const wui_tk_widget_ops WSAP_TERMINAL_VIEW_OPS = {
     .name = "wsap_terminal_view",
-    .layout = term_layout,
-    .event = term_event,
+    .layout_px = term_layout,
+    .event_px = term_event,
     .tick = term_tick,
-    .paint = term_paint,
-    .cursor = term_cursor,
+    .paint_px = term_paint,
+    .cursor_px = term_cursor,
     .clip_children = true,
 };
 
@@ -1697,8 +1620,8 @@ void wsap_terminal_view_init(wsap_terminal_view *view,
     view->font_size_px = font_size_px > 0 ? font_size_px : 13;
     view->cursor_blink_on = true;
     view->is_active_pane = true;
-    update_cell_metrics(view);
     wui_tk_widget_init(&view->widget, &WSAP_TERMINAL_VIEW_OPS, view);
+    update_cell_metrics(view);
     wui_tk_widget_set_focusable(&view->widget, true);
     wui_tk_widget_set_class(&view->widget, "wsap-terminal");
     if (view->term && view->theme) {
@@ -1742,24 +1665,22 @@ void wsap_terminal_view_set_font_size(wsap_terminal_view *view,
         return;
     }
     view->font_size_px = (font_size_px >= 8 && font_size_px <= 48) ? font_size_px : 13;
-    update_cell_metrics(view);
     wsap_terminal_view_sync_size(view);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
 void wsap_terminal_view_sync_size(wsap_terminal_view *view)
 {
-    if (!view || !view->term) {
-        return;
-    }
-    int cw = view->cell_w > 0 ? view->cell_w : 8;
-    int ch = view->cell_h > 0 ? view->cell_h : 16;
-    int cols = (view->widget.bounds.width - 16) / cw;
-    int rows = (view->widget.bounds.height - 12) / ch;
-    if (cols < 10) cols = 10;
-    if (rows < 4) rows = 4;
-    if (cols != view->term->cols || rows != view->term->rows) {
-        wsap_term_resize(view->term, cols, rows, cw, ch);
+    if (!view) return;
+    update_cell_metrics(view);
+    struct wsap_term *term = view->term;
+    wui_tk_rect2i bounds = view->widget.bounds;
+    if (!term || bounds.width <= 0 || bounds.height <= 0) return;
+    int cols = wui_tk_max_i32(10, x_to_col(view, bounds.width - view->pad_x));
+    int rows = wui_tk_max_i32(4, (bounds.height - 2 * view->pad_y) / view->cell_h);
+    if (cols != term->cols || rows != term->rows ||
+        view->cell_w != term->cell_w || view->cell_h != term->cell_h) {
+        wsap_term_resize(term, cols, rows, view->cell_w, view->cell_h);
     }
 }
 
