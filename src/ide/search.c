@@ -4,6 +4,7 @@
 
 #include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -997,6 +998,7 @@ typedef struct project_search_ctx {
     const char *query;
     wsap_search_options opts;
     size_t max_hits;
+    const _Atomic bool *cancel_atomic;
     const volatile bool *cancel;
 #ifdef WSAP_HAS_PCRE2
     pcre2_code *re;
@@ -1012,6 +1014,14 @@ typedef struct line_cursor {
     uint32_t line;
     size_t line_start;
 } line_cursor;
+
+static inline bool search_cancelled(const project_search_ctx *ctx)
+{
+    if (ctx->cancel_atomic) {
+        return atomic_load_explicit(ctx->cancel_atomic, memory_order_relaxed);
+    }
+    return ctx->cancel && *ctx->cancel;
+}
 
 static char *extract_preview(const char *data, size_t len, size_t offset,
                              line_cursor *cursor,
@@ -1062,7 +1072,7 @@ static char *extract_preview(const char *data, size_t len, size_t offset,
 
 static void search_one_file(project_search_ctx *ctx, const char *path, size_t size)
 {
-    if (ctx->count >= ctx->max_hits || (ctx->cancel && *ctx->cancel)) {
+    if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
         return;
     }
     if (size == 0u || size > WSAP_SEARCH_MAX_FILE_BYTES) {
@@ -1107,7 +1117,7 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
     if (ok) {
         line_cursor lcur = { .offset = 0u, .line = 1u, .line_start = 0u };
         for (size_t i = 0u; i < mc && ctx->count < ctx->max_hits; i++) {
-            if (ctx->cancel && *ctx->cancel) {
+            if (search_cancelled(ctx)) {
                 break;
             }
             if (ctx->count == ctx->cap) {
@@ -1145,7 +1155,7 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
 
 static void search_walk(project_search_ctx *ctx, const char *dir_path)
 {
-    if (ctx->count >= ctx->max_hits || (ctx->cancel && *ctx->cancel)) {
+    if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
         return;
     }
     size_t saved_gi = ctx->gi.count;
@@ -1163,7 +1173,7 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
 
     struct dirent *ent = NULL;
     while ((ent = readdir(dir)) != NULL) {
-        if (ctx->count >= ctx->max_hits || (ctx->cancel && *ctx->cancel)) {
+        if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
             break;
         }
         const char *name = ent->d_name;
@@ -1211,15 +1221,16 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
     }
 }
 
-bool wsap_search_project(const char *root_dir,
-                         const char *query,
-                         const wsap_search_options *opts,
-                         size_t max_hits,
-                         const volatile bool *cancel,
-                         wsap_project_search_hit **out_hits,
-                         size_t *out_count,
-                         char *err_buf,
-                         size_t err_buf_size)
+static bool search_project_impl(const char *root_dir,
+                                const char *query,
+                                const wsap_search_options *opts,
+                                size_t max_hits,
+                                const _Atomic bool *cancel_atomic,
+                                const volatile bool *cancel,
+                                wsap_project_search_hit **out_hits,
+                                size_t *out_count,
+                                char *err_buf,
+                                size_t err_buf_size)
 {
     if (!out_hits || !out_count) {
         set_err(err_buf, err_buf_size, "null output parameter");
@@ -1246,6 +1257,7 @@ bool wsap_search_project(const char *root_dir,
     ctx.query = query;
     ctx.opts = normalize_opts(opts);
     ctx.max_hits = max_hits == 0u ? WSAP_SEARCH_DEFAULT_MAX_HITS : max_hits;
+    ctx.cancel_atomic = cancel_atomic;
     ctx.cancel = cancel;
 
 #ifdef WSAP_HAS_PCRE2
@@ -1270,6 +1282,20 @@ bool wsap_search_project(const char *root_dir,
     return true;
 }
 
+bool wsap_search_project(const char *root_dir,
+                         const char *query,
+                         const wsap_search_options *opts,
+                         size_t max_hits,
+                         const volatile bool *cancel,
+                         wsap_project_search_hit **out_hits,
+                         size_t *out_count,
+                         char *err_buf,
+                         size_t err_buf_size)
+{
+    return search_project_impl(root_dir, query, opts, max_hits, NULL, cancel,
+                               out_hits, out_count, err_buf, err_buf_size);
+}
+
 void wsap_search_project_hits_free(wsap_project_search_hit *hits, size_t count)
 {
     if (!hits) {
@@ -1287,7 +1313,7 @@ struct wsap_search_job {
     bool thread_started;
     pthread_mutex_t mu;
     bool mu_ready;
-    volatile bool cancel;
+    _Atomic bool cancel;
     bool done;
 
     char **roots;
@@ -1329,15 +1355,15 @@ static void *search_job_worker(void *arg)
     size_t limit = job->max_hits;
 
     for (size_t r = 0u; r < job->root_count; r++) {
-        if (job->cancel || total > limit) {
+        if (atomic_load_explicit(&job->cancel, memory_order_relaxed) || total > limit) {
             break;
         }
         size_t rem = (limit - total) + 1u;
         wsap_project_search_hit *hits = NULL;
         size_t count = 0u;
         char rerr[160] = { 0 };
-        if (!wsap_search_project(job->roots[r], job->query, &job->opts,
-                                 rem, &job->cancel, &hits, &count,
+        if (!search_project_impl(job->roots[r], job->query, &job->opts,
+                                 rem, &job->cancel, NULL, &hits, &count,
                                  rerr, sizeof(rerr))) {
             if (!err[0] && rerr[0]) {
                 snprintf(err, sizeof(err), "%s", rerr);
@@ -1458,8 +1484,8 @@ void wsap_search_job_cancel(wsap_search_job *job)
     if (!job) {
         return;
     }
-    /* The worker polls this flag without the mutex, so storing it is lock-free. */
-    job->cancel = true;
+    /* The worker polls this flag without the mutex, so store atomically. */
+    atomic_store_explicit(&job->cancel, true, memory_order_relaxed);
 }
 
 bool wsap_search_job_is_done(const wsap_search_job *job)
@@ -1491,7 +1517,7 @@ bool wsap_search_job_finish(wsap_search_job *job,
         job->thread_started = false;
     }
     out_result->ok = job->ok;
-    out_result->cancelled = job->cancel;
+    out_result->cancelled = atomic_load_explicit(&job->cancel, memory_order_relaxed);
     out_result->truncated = job->truncated;
     out_result->generation = job->generation;
     out_result->hits = job->hits;
