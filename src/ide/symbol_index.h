@@ -67,8 +67,8 @@ void wsap_symbol_index_invalidate_files(wsap_symbol_index *idx);
 
 /* Marks a single file path as dirty so the next query re-stats and re-parses
  * only that file without re-walking the workspace when the path is already
- * cached (falling back to an incremental refresh for newly created/deleted
- * paths or large bursts). Non-blocking. */
+ * cached. Changes to .gitignore, new or deleted paths, and large bursts
+ * trigger an incremental workspace refresh. Non-blocking. */
 void wsap_symbol_index_invalidate_path(wsap_symbol_index *idx,
                                        const char *path);
 

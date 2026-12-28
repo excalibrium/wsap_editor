@@ -1848,12 +1848,13 @@ void wsap_symbol_index_invalidate_path(wsap_symbol_index *idx,
                                        const char *path)
 {
     if (!idx || !path || !path[0]) return;
-    pthread_mutex_lock(&idx->mu);
-    if (!idx->files_valid) {
-        /* Full incremental refresh already pending. */
-        pthread_mutex_unlock(&idx->mu);
+    const char *slash = strrchr(path, '/');
+    if (strcmp(slash ? slash + 1 : path, ".gitignore") == 0) {
+        wsap_symbol_index_invalidate_files(idx);
         return;
     }
+    pthread_mutex_lock(&idx->mu);
+    /* Queue edits even during a refresh: the worker may already have passed this path. */
     for (size_t i = 0u; i < idx->dirty_count; i++) {
         if (strcmp(idx->dirty_paths[i], path) == 0) {
             pthread_mutex_unlock(&idx->mu);

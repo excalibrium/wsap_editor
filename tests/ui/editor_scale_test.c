@@ -202,6 +202,17 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(view.ws_dot_tex_gen == ws_gen0);
     assert(scene.op_count == ops0);
 
+    /* Returning to the same scroll position must restore the enclosing function. */
+    assert(view.sticky_count == 1u && scene_contains_text(&scene, "func_03"));
+    view.scroll_y_lines = 0;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.sticky_count == 0u);
+    view.scroll_y_lines = 40;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.sticky_count == 1u && scene_contains_text(&scene, "func_03"));
+
     /* Direct annotation mutations must invalidate the viewport batch cache. */
     uint32_t vis_line = (uint32_t)view.scroll_y_lines + 3u;
     struct editor_line vli;
@@ -230,6 +241,7 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(paths >= 1u);
 
     /* Scroll shifts minimap bitmap and bumps minimap_tex_gen. */
+    mm_gen0 = view.minimap_tex_gen;
     view.scroll_y_lines += 20;
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
@@ -254,10 +266,22 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
 #ifndef WSAP_HAS_TREE_SITTER
     assert(view.reparse_deferred);
     assert(view.parsed_revision != editor_document_revision(doc));
-    /* Advancing tick past 150ms completes the deferred full reparse. */
+    /* A second edit restarts the delay even when the document size stays the same. */
     wui_tk_surface_tick(&surface, 1000u);
     assert(view.reparse_deferred);
+    assert(editor_document_replace(doc, edit_off, 3u, "JLK", 3u));
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_contains_text(&scene, "JLK"));
+    wui_tk_surface_tick(&surface, 1100u);
+
+    /* Scrolling and repainting without another edit must not postpone the parse. */
+    view.scroll_y_lines++;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     wui_tk_surface_tick(&surface, 1200u);
+    assert(view.reparse_deferred);
+    wui_tk_surface_tick(&surface, 1250u);
     assert(!view.reparse_deferred);
     assert(view.parsed_revision == editor_document_revision(doc));
 

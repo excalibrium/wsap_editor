@@ -387,6 +387,32 @@ static void term_row_cache_reverse(struct term_row_cache *arr, int lo, int hi)
     }
 }
 
+static int term_row_cache_shift(const struct wsap_term_render_cache *rc,
+                                const struct wsap_vtcore_snapshot *snap,
+                                const struct wsap_vtcore_view *v)
+{
+    /* The scroll hint is relative to the last snapshot, not the last paint. */
+    if (v->version == rc->last_snap_version + 1u &&
+        (v->scrolled != 0 || v->scroll_offset == rc->last_scroll_offset)) {
+        return v->scrolled;
+    }
+
+    const struct term_row_cache *old = rc->row_entries;
+    uint64_t top = wsap_vtcore_snapshot_row_key(snap, 0);
+    if (old[0].valid && old[0].row_key == top) {
+        return 0;
+    }
+    for (int y = 1; y < rc->rows; y++) {
+        if (old[y].valid && old[y].row_key == top) {
+            return y;
+        }
+        if (old[0].valid && old[0].row_key == wsap_vtcore_snapshot_row_key(snap, y)) {
+            return -y;
+        }
+    }
+    return 0;
+}
+
 static void term_row_cache_rotate(struct term_row_cache *arr, int rows, int shift)
 {
     if (shift == 0 || rows <= 0) {
@@ -840,34 +866,7 @@ static bool term_render_cache_prepare(wsap_terminal_view *view,
         rc->last_snap_version = v->version;
         rc->last_scroll_offset = v->scroll_offset;
     } else if (v->version != rc->last_snap_version) {
-        int shift = v->scrolled;
-        if (shift == 0 && v->scroll_offset != rc->last_scroll_offset) {
-            int diff = rc->last_scroll_offset - v->scroll_offset;
-            if (diff > 0 && diff < rows) {
-                for (int y = 0; y + diff < rows; y++) {
-                    if (rc->row_entries[y + diff].valid &&
-                        rc->row_entries[y + diff].row_key != 0u) {
-                        if (rc->row_entries[y + diff].row_key ==
-                            wsap_vtcore_snapshot_row_key(snap, y)) {
-                            shift = diff;
-                        }
-                        break;
-                    }
-                }
-            } else if (diff < 0 && -diff < rows) {
-                int d = -diff;
-                for (int y = 0; y + d < rows; y++) {
-                    if (rc->row_entries[y].valid &&
-                        rc->row_entries[y].row_key != 0u) {
-                        if (rc->row_entries[y].row_key ==
-                            wsap_vtcore_snapshot_row_key(snap, y + d)) {
-                            shift = -d;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
+        int shift = term_row_cache_shift(rc, snap, v);
         if (shift != 0) {
             term_row_cache_rotate(rc->row_entries, rows, shift);
             view->render_cache_rotations++;

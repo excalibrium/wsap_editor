@@ -256,7 +256,9 @@ struct wsap_editor_paint_cache {
     /* Deferred full-file reparse tracking for large single-line edits. */
     uint64_t syntax_gen;
     uint32_t parsed_line_count;
+    uint64_t last_paint_rev;
     uint64_t last_paint_bytes;
+    enum wsap_lang last_edit_lang;
     uint32_t last_edit_line;
     bool last_edit_line_valid;
     bool last_edit_line_had_ml;
@@ -278,7 +280,6 @@ struct wsap_editor_paint_cache {
     uint32_t sticky_res_top_line;
     uint64_t sticky_res_folds_hash;
     int sticky_res_lh;
-    bool sticky_res_tall_enough;
 
     /* Cached viewport batch state for zero-recompute replay on steady frames. */
     uint64_t batch_key_hash;
@@ -4995,31 +4996,25 @@ static void compute_sticky_scroll(wsap_editor_view *view,
                                   uint64_t doc_rev,
                                   uint64_t folds_hash)
 {
-    bool tall_enough = (bounds_h >= lh * 8);
-    if (!view->syntax || !tall_enough ||
-        (view->scroll_y_lines <= 0 && view->scroll_y_subrow <= 0)) {
-        view->sticky_count = 0u;
-        view->sticky_height_px = 0;
-        view->sticky_hover_idx = -1;
-        return;
-    }
+    struct wsap_editor_paint_cache *pc = view->paint_cache;
     uint32_t top_line = (uint32_t)(view->scroll_y_lines > 0 ? view->scroll_y_lines : 0);
-    if (top_line >= total_lines) {
+    if (!view->syntax || bounds_h < lh * 8 || top_line >= total_lines ||
+        (top_line == 0u && view->scroll_y_subrow <= 0)) {
+        /* The resolved header lives in the view, not in a separate cache entry. */
+        if (pc) pc->sticky_res_rev = UINT64_MAX;
         view->sticky_count = 0u;
         view->sticky_height_px = 0;
         view->sticky_hover_idx = -1;
         return;
     }
     enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-    struct wsap_editor_paint_cache *pc = ensure_paint_cache(view);
     uint64_t scope_key = view->reparse_deferred ? view->parsed_revision : doc_rev;
     if (pc &&
         pc->sticky_res_rev == scope_key &&
         pc->sticky_res_lang == lang &&
         pc->sticky_res_top_line == top_line &&
         pc->sticky_res_folds_hash == folds_hash &&
-        pc->sticky_res_lh == lh &&
-        pc->sticky_res_tall_enough == tall_enough) {
+        pc->sticky_res_lh == lh) {
         if (view->sticky_hover_idx >= (int)view->sticky_count) {
             view->sticky_hover_idx = -1;
         }
@@ -5085,7 +5080,6 @@ static void compute_sticky_scroll(wsap_editor_view *view,
         pc->sticky_res_top_line = top_line;
         pc->sticky_res_folds_hash = folds_hash;
         pc->sticky_res_lh = lh;
-        pc->sticky_res_tall_enough = tall_enough;
     }
     for (size_t i = 0u; i < nchosen; i++) {
         view->sticky_lines[i] = chosen[i];
@@ -5558,8 +5552,11 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     editor_text_locate(txt, pc ? pc->head : 0u, &primary_line, &primary_col);
 
     enum wsap_lang cur_lang = view->syntax ? wsap_syntax_lang(view->syntax) : WSAP_LANG_PLAIN;
+    bool same_revision = pcache->last_edit_line_valid && pcache->last_paint_rev == doc_rev;
     bool cur_line_has_ml = false;
-    {
+    if (same_revision && pcache->last_edit_line == primary_line && pcache->last_edit_lang == cur_lang) {
+        cur_line_has_ml = pcache->last_edit_line_had_ml;
+    } else {
         struct editor_line pli;
         char pl_stack[512];
         bool pl_heap = false;
@@ -5590,17 +5587,20 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
             }
         }
 #endif
-        if (defer) {
+        if (!defer) {
+            wsap_editor_view_reparse(view, false);
+        } else if (!view->reparse_deferred || !same_revision) {
+            /* Debounce edits, not repaints of the pending revision. */
             view->reparse_deferred = true;
             view->reparse_due_ms = 0u;
             pcache->bmatch_valid = false;
             pcache->hl_valid = false;
             pcache->batch_valid = false;
-        } else {
-            wsap_editor_view_reparse(view, false);
         }
     }
+    pcache->last_paint_rev = doc_rev;
     pcache->last_paint_bytes = total_bytes;
+    pcache->last_edit_lang = cur_lang;
     pcache->last_edit_line = primary_line;
     pcache->last_edit_line_valid = true;
     pcache->last_edit_line_had_ml = cur_line_has_ml;

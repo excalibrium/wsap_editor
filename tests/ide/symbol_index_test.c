@@ -423,6 +423,10 @@ int main(void)
     test_temp_dir_create(root2, sizeof(root2), "symbol-index-r2");
     snprintf(p, sizeof(p), "%s/small.py", root2);
     test_write_string(p, "def alpha_only():\n    pass\ndef beta_only():\n    pass\n");
+    snprintf(p, sizeof(p), "%s/hidden.py", root2);
+    test_write_string(p, "def alpha_hidden():\n    pass\n");
+    snprintf(p, sizeof(p), "%s/.gitignore", root2);
+    test_write_string(p, "hidden.py\n");
     const char *roots2[1] = { root2 };
     wsap_symbol_index_set_roots(idx, roots2, 1u);
 
@@ -440,6 +444,16 @@ int main(void)
     (void)query_timed_ms(idx, &seq, "alpha_only", NULL, &snap);
     assert(snap.count == 1u);
     assert(strcmp(snap.hits[0].name, "alpha_only") == 0);
+    wsap_symbol_snapshot_free(&snap);
+
+    /* An edit to a cached ignore file changes which files a narrower query can see. */
+    (void)query_timed_ms(idx, &seq, "alpha", NULL, &snap);
+    assert(snap.count == 1u && strcmp(snap.hits[0].name, "alpha_only") == 0);
+    wsap_symbol_snapshot_free(&snap);
+    test_write_string(p, "small.py\n");
+    wsap_symbol_index_invalidate_path(idx, p);
+    (void)query_timed_ms(idx, &seq, "alpha_", NULL, &snap);
+    assert(snap.count == 1u && strcmp(snap.hits[0].name, "alpha_hidden") == 0);
     wsap_symbol_snapshot_free(&snap);
 
     /* Clearing roots produces empty results cleanly. */

@@ -187,6 +187,76 @@ static void test_async_search_job(const char *root_base)
     assert(wsap_search_job_generation(NULL) == 0u);
 }
 
+static void test_dense_project_search(const char *root_base)
+{
+    char root[PATH_MAX];
+    char path[PATH_MAX];
+    test_path_join(root, sizeof(root), root_base, "dense");
+    test_mkdir_p(root);
+    test_path_join(path, sizeof(path), root, "dense.txt");
+
+    /* Exercise the exact preview limit, a one-byte overflow, and a long line. */
+    const size_t third = 240u + 2u + 241u + 2u;
+    const size_t len = third + 1024u * 1024u;
+    char *text = malloc(len);
+    assert(text);
+    memset(text, 'x', third);
+    memcpy(text + 180u, "@A", 2u);
+    memcpy(text + 240u, "\r\n", 2u);
+    memcpy(text + 242u + 180u, "@A", 2u);
+    memcpy(text + third - 2u, "\r\n", 2u);
+    for (size_t i = third; i < len; i += 2u) {
+        memcpy(text + i, "@A", 2u);
+    }
+    test_write_file(path, text, len);
+
+    const char *roots[] = { root };
+    const struct {
+        const char *query;
+        wsap_search_options opts;
+        size_t shift;
+    } cases[] = {
+        { "@A", { .case_sensitive = true }, 0u },
+        { "@a", { 0 }, 0u },
+        { "a", { 0 }, 1u },
+        { "@[A-Z]", { .regex = true }, 0u },
+    };
+    for (size_t q = 0u; q < sizeof(cases) / sizeof(cases[0]); q++) {
+        wsap_search_job *job = wsap_search_job_start(roots, 1u, cases[q].query,
+                                                      &cases[q].opts, 128u, q);
+        assert(job);
+        wait_search_job_done(job);
+        wsap_search_job_result res = { 0 };
+        assert(wsap_search_job_finish(job, &res));
+        assert(res.ok && res.truncated && res.count == 128u);
+        size_t shift = cases[q].shift;
+        for (size_t i = 0u; i < res.count; i++) {
+            const wsap_project_search_hit *hit = &res.hits[i];
+            size_t line_start = i == 0u ? 0u : (i == 1u ? 242u : third);
+            size_t pos = (i < 2u ? 180u : (i - 2u) * 2u) + shift;
+            assert(hit->line == (i < 2u ? i + 1u : 3u));
+            assert(hit->col == pos + 1u && hit->offset == line_start + pos);
+            assert(hit->len == 2u - shift);
+            size_t start = i > 0u && pos > 120u ? pos - 120u : 0u;
+            size_t plen = i == 1u ? 241u - start : 240u;
+            assert(strlen(hit->preview) == plen);
+            assert(memcmp(hit->preview, text + line_start + start, plen) == 0);
+        }
+        wsap_search_project_hits_free(res.hits, res.count);
+    }
+    free(text);
+
+    /* A suffix that exceeds the regex match limit must not discard a full result set. */
+    test_write_string(path, "@A@A@Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb!");
+    wsap_search_options opts = { .regex = true };
+    wsap_project_search_hit *hits = NULL;
+    size_t count = 0u;
+    assert(wsap_search_project(root, "(*LIMIT_MATCH=100)@A|(b+)+$", &opts, 2u, NULL,
+                               &hits, &count, NULL, 0u));
+    assert(count == 2u && hits[0].offset == 0u && hits[1].offset == 2u);
+    wsap_search_project_hits_free(hits, count);
+}
+
 /* ---------- Reference original fuzzy matcher for differential tests ---------- */
 
 static bool ref_is_sep_char(unsigned char c)
@@ -919,6 +989,7 @@ int main(void)
     test_history_ring();
     test_project_search(root);
     test_async_search_job(root);
+    test_dense_project_search(root);
     test_fuzzy_score();
     test_literal_search_edge_cases(root);
     benchmark_fuzzy_16k();

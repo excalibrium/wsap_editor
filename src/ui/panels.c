@@ -7551,7 +7551,7 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
     };
 
     wui_tk_widget *nav_outer = wui_tk_row_new(root);
-    wui_tk_widget_set_fixed_size(nav_outer, (wui_tk_vec2i){ 200, 0 });
+    wui_tk_widget_set_class(nav_outer, "ide-settings-sidebar");
     if (ide->settings_focus_nav) {
         wui_tk_widget *bar = calloc(1u, sizeof(*bar));
         if (bar) {
@@ -7566,7 +7566,6 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
     }
     wui_tk_widget *nav = wui_tk_column_new(nav_outer);
     wui_tk_widget_set_class(nav, "ide-settings-nav");
-    wui_tk_widget_set_fixed_size(nav, (wui_tk_vec2i){ ide->settings_focus_nav ? 198 : 200, 0 });
     wui_tk_label *nav_title = wui_tk_label_new(nav, "Settings");
     if (nav_title) {
         wui_tk_widget_set_class(wui_tk_label_widget(nav_title), "ide-settings-nav-title");
@@ -7597,7 +7596,10 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
         }
     }
 
-    wui_tk_widget *main_col = wui_tk_column_new(root);
+    /* Let the header wrap at the space left after the settings navigation. */
+    wui_tk_widget *page = wui_tk_stack_new(root);
+    wui_tk_widget_set_class(page, "ide-settings-page");
+    wui_tk_widget *main_col = wui_tk_column_new(page);
     wui_tk_widget_set_class(main_col, "ide-center");
 
     size_t cat = ide->settings_nav_index < WSAP_SETTINGS_NAV_COUNT

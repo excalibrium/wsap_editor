@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <wui_tk/font.h>
 #include <wui_tk/view.h>
 #include <wui_tk/widgets.h>
 
@@ -336,6 +337,63 @@ static void test_settings_nav_collapse_expand_and_state_cleanup(void)
     wsap_ide_destroy(&ide);
 }
 
+static void test_settings_resize(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    static const int widths[] = { 1160, 544, 380, 1160 };
+    static const float scales[] = { 1.0f, 1.25f, 2.0f };
+
+    for (size_t cat = 0; cat < 5; cat++) {
+        ide.settings_nav_index = cat;
+        wui_tk_widget *root = wsap_panels_build_settings_view(&ide);
+        assert(root && wui_tk_surface_set_root(&surface, root));
+        wui_tk_widget *open = find_widget_containing(root, "Open settings.json");
+        wui_tk_widget *save = find_widget_containing(root, "Save Settings");
+        assert(open && save);
+        wui_tk_widget *header = open->parent->parent;
+        wui_tk_widget *title = header->first_child->first_child;
+        wui_tk_widget *subtitle = title->next_sibling;
+        wui_tk_widget *body = header->next_sibling;
+        assert(subtitle && body);
+        for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); s++) {
+            float scale = scales[s];
+            wui_tk_font_begin_frame(fonts, scale);
+            wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+            for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+                int width = (int)(widths[i] * scale);
+                wui_tk_surface_resize(&surface, wui_tk_vec2i_make(width, (int)(720 * scale)));
+                assert(title->bounds.height > 0 && title->bounds.height < 30 * scale);
+                assert(wui_tk_rect2i_end(open->bounds).y <= body->bounds.y);
+                assert(wui_tk_rect2i_end(save->bounds).y <= body->bounds.y);
+                assert(wui_tk_rect2i_end(save->bounds).x <= width);
+                assert(open->bounds.width > 0 && save->bounds.width > 0);
+                if (widths[i] <= 544) {
+                    assert(open->bounds.y >= wui_tk_rect2i_end(subtitle->bounds).y);
+                    assert(title->bounds.width > 150 * scale);
+                } else {
+                    assert(open->bounds.x >= wui_tk_rect2i_end(title->bounds).x);
+                    assert(open->bounds.y < wui_tk_rect2i_end(subtitle->bounds).y);
+                }
+            }
+        }
+        assert(wui_tk_surface_set_root(&surface, NULL));
+        wui_tk_widget_destroy(root);
+    }
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_settings_switch_callback_without_action_handler(void)
 {
     wsap_ide ide;
@@ -444,6 +502,7 @@ int main(void)
     test_git_panel_selected_entry_expand_collapse(root);
     test_outline_panel_selected_entry_expand_collapse(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
+    test_settings_resize();
     test_settings_switch_callback_without_action_handler();
     test_concurrent_ides_panel_state_isolation();
 

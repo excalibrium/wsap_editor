@@ -148,7 +148,7 @@ static bool search_literal(const char *text,
                            const char *query,
                            const wsap_search_options *opts,
                            size_t from_offset,
-                           bool first_only,
+                           size_t max_matches,
                            wsap_search_match **out_matches,
                            size_t *out_count)
 {
@@ -182,7 +182,7 @@ static bool search_literal(const char *text,
                     free(matches);
                     return false;
                 }
-                if (first_only) {
+                if (count == max_matches) {
                     break;
                 }
                 pos += qlen;
@@ -219,7 +219,7 @@ static bool search_literal(const char *text,
                         free(matches);
                         return false;
                     }
-                    if (first_only) {
+                    if (count == max_matches) {
                         break;
                     }
                     pos += qlen;
@@ -254,7 +254,7 @@ static bool search_literal(const char *text,
                         free(matches);
                         return false;
                     }
-                    if (first_only) {
+                    if (count == max_matches) {
                         break;
                     }
                     pos += qlen;
@@ -304,7 +304,7 @@ static bool search_with_pcre2(const pcre2_code *re,
                               size_t text_len,
                               const wsap_search_options *opts,
                               size_t from_offset,
-                              bool first_only,
+                              size_t max_matches,
                               wsap_search_match **out_matches,
                               size_t *out_count)
 {
@@ -336,7 +336,7 @@ static bool search_with_pcre2(const pcre2_code *re,
                 free(matches);
                 return false;
             }
-            if (first_only) {
+            if (count == max_matches) {
                 break;
             }
         }
@@ -443,7 +443,7 @@ bool wsap_search_buffer(const char *text,
         if (!re) {
             return false;
         }
-        bool ok = search_with_pcre2(re, text, text_len, &o, 0u, false,
+        bool ok = search_with_pcre2(re, text, text_len, &o, 0u, SIZE_MAX,
                                     out_matches, out_count);
         pcre2_code_free(re);
         if (!ok) {
@@ -452,7 +452,7 @@ bool wsap_search_buffer(const char *text,
         return ok;
     }
 #endif
-    bool ok = search_literal(text, text_len, query, &o, 0u, false,
+    bool ok = search_literal(text, text_len, query, &o, 0u, SIZE_MAX,
                              out_matches, out_count);
     if (!ok) {
         set_err(err_buf, err_buf_size, "out of memory");
@@ -517,7 +517,7 @@ char *wsap_search_replace_one(const char *text,
         if (!re) {
             return NULL;
         }
-        if (!search_with_pcre2(re, text, text_len, &o, from_offset, true, &m, &mc)) {
+        if (!search_with_pcre2(re, text, text_len, &o, from_offset, 1u, &m, &mc)) {
             pcre2_code_free(re);
             set_err(err_buf, err_buf_size, "regex search failed");
             return NULL;
@@ -525,7 +525,7 @@ char *wsap_search_replace_one(const char *text,
     } else
 #endif
     {
-        if (!search_literal(text, text_len, query, &o, from_offset, true, &m, &mc)) {
+        if (!search_literal(text, text_len, query, &o, from_offset, 1u, &m, &mc)) {
             set_err(err_buf, err_buf_size, "out of memory");
             return NULL;
         }
@@ -661,7 +661,7 @@ char *wsap_search_replace_all(const char *text,
         if (!re) {
             return NULL;
         }
-        if (!search_with_pcre2(re, text, text_len, &o, 0u, false, &matches, &mc)) {
+        if (!search_with_pcre2(re, text, text_len, &o, 0u, SIZE_MAX, &matches, &mc)) {
             pcre2_code_free(re);
             set_err(err_buf, err_buf_size, "regex search failed");
             return NULL;
@@ -669,7 +669,7 @@ char *wsap_search_replace_all(const char *text,
     } else
 #endif
     {
-        if (!search_literal(text, text_len, query, &o, 0u, false, &matches, &mc)) {
+        if (!search_literal(text, text_len, query, &o, 0u, SIZE_MAX, &matches, &mc)) {
             set_err(err_buf, err_buf_size, "out of memory");
             return NULL;
         }
@@ -1037,7 +1037,10 @@ static char *extract_preview(const char *data, size_t len, size_t offset,
     uint32_t line = cursor->line;
     size_t line_start = cursor->line_start;
     size_t line_end = offset;
-    while (line_end < len && data[line_end] != '\n' && data[line_end] != '\r') {
+    /* A longer suffix cannot change the preview window, even on a minified line. */
+    size_t limit = len - offset > WSAP_SEARCH_PREVIEW_MAX
+                   ? offset + WSAP_SEARCH_PREVIEW_MAX : len;
+    while (line_end < limit && data[line_end] != '\n' && data[line_end] != '\r') {
         line_end++;
     }
     *out_line = line;
@@ -1090,14 +1093,15 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
 
     wsap_search_match *matches = NULL;
     size_t mc = 0u;
+    size_t remaining = ctx->max_hits - ctx->count;
     bool ok = false;
 #ifdef WSAP_HAS_PCRE2
     if (ctx->re) {
-        ok = search_with_pcre2(ctx->re, buf, got, &ctx->opts, 0u, false, &matches, &mc);
+        ok = search_with_pcre2(ctx->re, buf, got, &ctx->opts, 0u, remaining, &matches, &mc);
     } else
 #endif
     {
-        ok = search_literal(buf, got, ctx->query, &ctx->opts, 0u, false, &matches, &mc);
+        ok = search_literal(buf, got, ctx->query, &ctx->opts, 0u, remaining, &matches, &mc);
     }
 
     if (ok) {

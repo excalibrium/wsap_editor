@@ -282,6 +282,32 @@ static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
     assert(view.render_cache_misses <= misses_before + 3u);
     wui_tk_scene_destroy(&scene);
 
+    /* The PTY can advance the snapshot twice before the next paint. */
+    const char *bursts[] = { "SCROLL_LINE_062\n", "SCROLL_LINE_063\n" };
+    for (int i = 0; i < 2; i++) {
+        assert(wsap_vtcore_feed(term->core, bursts[i], strlen(bursts[i]), WSAP_VTCORE_FEED_ONLCR));
+        term->snapshot_dirty = true;
+        assert(wsap_term_pump(term));
+    }
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    misses_before = view.render_cache_misses;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_misses == misses_before + 3u);
+    bool retained = false, appended = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+        wui_tk_str text = wui_tk_scene_op_text(&scene, op);
+        if (text.len != strlen("SCROLL_LINE_061")) continue;
+        if (!memcmp(text.data, "SCROLL_LINE_061", text.len))
+            retained = op->bounds_px.y == view.pad_y + (rows - 4) * view.cell_h;
+        if (!memcmp(text.data, "SCROLL_LINE_063", text.len))
+            appended = op->bounds_px.y == view.pad_y + (rows - 2) * view.cell_h;
+    }
+    assert(retained && appended);
+    wui_tk_scene_destroy(&scene);
+
     /* Scroll viewport UP into scrollback by 3 rows -> downward content shift rotation! */
     wsap_term_scroll_lines(term, 3);
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -300,6 +326,19 @@ static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     memset(&scene, 0, sizeof(scene));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+
+    /* Reversing a scroll between paints leaves every cached row in place. */
+    wsap_term_scroll_lines(term, 3);
+    assert(wsap_term_pump(term));
+    wsap_term_scroll_to_bottom(term);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    misses_before = view.render_cache_misses;
+    rot_before = view.render_cache_rotations;
+    memset(&scene, 0, sizeof(scene));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.render_cache_rotations == rot_before);
+    assert(view.render_cache_misses == misses_before);
     wui_tk_scene_destroy(&scene);
 
     /* 4. term_tick() unnecessary blink invalidation checks. */
