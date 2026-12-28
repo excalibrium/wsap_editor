@@ -130,36 +130,80 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
     icon_button(bar, "Command Palette", WUI_TK_SVG_PALETTE, WSAP_ACT_COMMAND_PALETTE_TOGGLE);
     icon_button(bar, "Settings", WUI_TK_SVG_SETTINGS, WSAP_ACT_ZED_OPEN_SETTINGS);
     if (!layout.on_left) build_controls(ide, &layout);
+    ide->chrome_cache_valid = false;
 }
 
 void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transparent)
 {
+    bool left_open = ide->settings.left_dock_open;
+    float ui_font_size = ide->settings.ui_font_size;
+    wui_tk_yasl_titlebar overlay = ide->window
+        ? wui_tk_yasl_window_titlebar(ide->window)
+        : (wui_tk_yasl_titlebar){ 0 };
+    int overlay_h = overlay.height;
+    int overlay_ctrl_r = overlay.controls.x + overlay.controls.width;
+
+    if (ide->chrome_cache_valid &&
+        ide->chrome_state == state &&
+        ide->chrome_width == width &&
+        ide->chrome_transparent == transparent &&
+        ide->chrome_left_dock_open == left_open &&
+        ide->chrome_ui_font_size == ui_font_size &&
+        ide->chrome_overlay_h == overlay_h &&
+        ide->chrome_overlay_ctrl_r == overlay_ctrl_r) {
+        return;
+    }
+
     bool fullscreen = (state & YASL_STATE_FULLSCREEN) != 0;
     bool csd = (state & YASL_STATE_CSD) && !fullscreen;
     bool maximized = (state & YASL_STATE_MAXIMIZED) != 0;
     bool rounded = transparent && csd && !maximized && !(state & YASL_STATE_TILED);
+    bool controls_hidden = !csd && !overlay_h;
+    int menu_width = (int)(ui_font_size * 36.0f) + (csd || overlay_h ? 220 : 136);
+    bool compact = width < menu_width;
+    bool hide_title = width < 420 || (!compact && width < menu_width + 120);
+
     ide->fullscreen = fullscreen;
-    wui_tk_widget_set_class(ide->ui_root, rounded ? "ide-root floating" : "ide-root");
-    wui_tk_widget_set_class(ide->title_sidebar_btn, ide->settings.left_dock_open
-                             ? "ide-icon-btn active" : "ide-icon-btn");
-    wui_tk_yasl_titlebar overlay = wui_tk_yasl_window_titlebar(ide->window);
-    wui_tk_widget_set_hidden(ide->window_controls, !csd && !overlay.height);
-    if (overlay.height) {
+    if (!ide->chrome_cache_valid || ide->chrome_rounded != rounded) {
+        wui_tk_widget_set_class(ide->ui_root, rounded ? "ide-root floating" : "ide-root");
+    }
+    if (!ide->chrome_cache_valid || ide->chrome_left_dock_open != left_open) {
+        wui_tk_widget_set_class(ide->title_sidebar_btn, left_open
+                                 ? "ide-icon-btn active" : "ide-icon-btn");
+    }
+    if (!ide->chrome_cache_valid || ide->chrome_controls_hidden != controls_hidden) {
+        wui_tk_widget_set_hidden(ide->window_controls, controls_hidden);
+    }
+    if (overlay_h && (!ide->chrome_cache_valid ||
+                      ide->chrome_overlay_h != overlay_h ||
+                      ide->chrome_overlay_ctrl_r != overlay_ctrl_r)) {
         wui_tk_yasl_window_set_titlebar_style(ide->window, WUI_TK_YASL_TITLEBAR_BUTTONS);
         wui_tk_widget_set_fixed_size_px(ide->window_controls,
-            (wui_tk_vec2i){ overlay.controls.x + overlay.controls.width, overlay.height });
+            (wui_tk_vec2i){ overlay_ctrl_r, overlay_h });
     }
-    if (ide->maximize_btn) {
+    if (ide->maximize_btn && (!ide->chrome_cache_valid || ide->chrome_maximized != maximized)) {
         wui_tk_button_set_text(ide->maximize_btn, maximized ? "Restore" : "Maximize");
         wui_tk_button_set_icon(ide->maximize_btn, maximized ? WUI_TK_SVG_RESTORE : WUI_TK_SVG_MAXIMIZE);
     }
-    int menu_width = (int)(ide->settings.ui_font_size * 36.0f) + (csd || overlay.height ? 220 : 136);
-    bool compact = width < menu_width;
-    wui_tk_widget_set_hidden(ide->menu_strip, compact);
-    wui_tk_widget_set_hidden(ide->menu_toggle, !compact);
-    bool hide_title = width < 420 || (!compact && width < menu_width + 120);
+    if (!ide->chrome_cache_valid || ide->chrome_compact != compact) {
+        wui_tk_widget_set_hidden(ide->menu_strip, compact);
+        wui_tk_widget_set_hidden(ide->menu_toggle, !compact);
+    }
     if (ide->title_compact != hide_title) {
         ide->title_compact = hide_title;
         wsap_ide_update_title(ide);
     }
+
+    ide->chrome_cache_valid = true;
+    ide->chrome_state = state;
+    ide->chrome_width = width;
+    ide->chrome_transparent = transparent;
+    ide->chrome_left_dock_open = left_open;
+    ide->chrome_ui_font_size = ui_font_size;
+    ide->chrome_overlay_h = overlay_h;
+    ide->chrome_overlay_ctrl_r = overlay_ctrl_r;
+    ide->chrome_rounded = rounded;
+    ide->chrome_controls_hidden = controls_hidden;
+    ide->chrome_maximized = maximized;
+    ide->chrome_compact = compact;
 }

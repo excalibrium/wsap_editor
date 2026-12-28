@@ -11,9 +11,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <wui_tk/cell_font.h>
 #include <wui_tk/color.h>
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
+#include <wui_tk/str.h>
+#include <wui_tk/unicode.h>
 
 #define TERM_SEARCH_MAX_MATCHES 4096u
 #define TERM_AUTOSCROLL_MS 45u
@@ -22,8 +25,60 @@
 #define TERM_SEARCH_OPEN_MS 160.0f
 #define TERM_SEARCH_CLOSE_MS 120.0f
 
+static uint32_t grid_size_pt_for_px(int font_size_px)
+{
+    int pt = (font_size_px * 3 + 2) / 4;
+    if (pt < WUI_TK_FONT_MIN_SIZE_PT) {
+        pt = WUI_TK_FONT_MIN_SIZE_PT;
+    } else if (pt > WUI_TK_FONT_MAX_SIZE_PT) {
+        pt = WUI_TK_FONT_MAX_SIZE_PT;
+    }
+    return (uint32_t)pt;
+}
+
 static void update_cell_metrics(wsap_terminal_view *view)
 {
+    if (view->grid_enabled && view->fonts) {
+        wui_tk_font_text_style style = wsap_mono_font(&view->widget, view->font_size_px, false, false);
+        float scale = style.device_pixel_ratio > 0.0f ? style.device_pixel_ratio : 1.0f;
+        uint32_t scale_120 = (uint32_t)lroundf(scale * 120.0f);
+        if (scale_120 == 0u) {
+            scale_120 = 120u;
+        }
+        wui_tk_grid_font want = {
+            .size_pt = (int32_t)grid_size_pt_for_px(view->font_size_px),
+            .scale_120 = scale_120,
+        };
+        uint64_t epoch = 0u;
+        (void)wui_tk_font_get_epoch(view->fonts, &epoch);
+        if (epoch == view->grid_font_epoch &&
+            want.size_pt == view->grid_font.size_pt &&
+            want.scale_120 == view->grid_font.scale_120 &&
+            view->cell_w > 0 && view->cell_h > 0) {
+            return;
+        }
+        wui_tk_grid_cell_metrics m;
+        if (wui_tk_grid_get_cell_metrics(view->fonts, want, &m) == WUI_TK_OK &&
+            m.cell_w > 0 && m.cell_h > 0) {
+            if (m.cell_w != view->cell_w || m.cell_h != view->cell_h) {
+                view->scroll_remainder = (wui_tk_vec2f){0};
+            }
+            view->grid_font = want;
+            view->grid_font_epoch = epoch;
+            view->mono = (wsap_mono_metrics){
+                .font_epoch = epoch,
+                .scale = scale,
+                .size_px = (float)m.pixel_size,
+                .advance = (float)m.cell_w,
+                .line_height = (float)m.cell_h,
+            };
+            view->pad_x = wui_tk_px(scale, 8);
+            view->pad_y = wui_tk_px(scale, 6);
+            view->cell_w = m.cell_w;
+            view->cell_h = m.cell_h;
+            return;
+        }
+    }
     if (!wsap_mono_sync(&view->mono, &view->widget, view->fonts, view->font_size_px)) return;
     view->scroll_remainder = (wui_tk_vec2f){0};
     float scale = view->mono.scale;
@@ -38,6 +93,9 @@ static void update_cell_metrics(wsap_terminal_view *view)
 
 static int col_to_x(const wsap_terminal_view *view, int col)
 {
+    if (view->grid_enabled && view->cell_w > 0) {
+        return view->pad_x + col * view->cell_w;
+    }
     return view->pad_x + (int)((float)col * view->mono.advance + 0.5f);
 }
 
@@ -46,6 +104,9 @@ static int col_to_x(const wsap_terminal_view *view, int col)
 static int x_to_col(const wsap_terminal_view *view, int x)
 {
     if (x <= view->pad_x) return 0;
+    if (view->grid_enabled && view->cell_w > 0) {
+        return (x - view->pad_x) / view->cell_w;
+    }
     int col = (int)((float)(x - view->pad_x) / view->mono.advance);
     return col + (x >= col_to_x(view, col + 1));
 }
@@ -1068,23 +1129,585 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
     }
 }
 
+#define TERM_ATTR_DECOR_BITS \
+    (WSAP_VTCORE_ATTR_UNDERLINE_MASK | WSAP_VTCORE_ATTR_STRIKE | \
+     WSAP_VTCORE_ATTR_OVERLINE | WSAP_VTCORE_ATTR_LINK)
+#define TERM_ATTR_VARIANT_BITS (WSAP_VTCORE_ATTR_BOLD | WSAP_VTCORE_ATTR_ITALIC)
+#define TERM_ROW_KEY_SELECTION UINT64_C(0x51E5E1EC7105E1EC)
+#define TERM_ROW_KEY_CURSOR    UINT64_C(0xC0125012C0125012)
+
+_Static_assert((unsigned)WSAP_VTCORE_ATTR_BOLD == (unsigned)WUI_TK_CELL_STYLE_BOLD,
+               "BOLD attribute bit must match wui_tk style bit");
+_Static_assert((unsigned)WSAP_VTCORE_ATTR_ITALIC == (unsigned)WUI_TK_CELL_STYLE_ITALIC,
+               "ITALIC attribute bit must match wui_tk style bit");
+_Static_assert(((unsigned)WSAP_VTCORE_ATTR_EMOJI << 1) == (unsigned)WUI_TK_CELL_STYLE_EMOJI,
+               "EMOJI attribute bit must shift cleanly into wui_tk style bit");
+_Static_assert(((unsigned)WSAP_VTCORE_ATTR_TEXT << 1) == (unsigned)WUI_TK_CELL_STYLE_TEXT,
+               "TEXT attribute bit must shift cleanly into wui_tk style bit");
+_Static_assert((int)WSAP_VTCORE_UNDERLINE_NONE == (int)WUI_TK_UNDERLINE_NONE &&
+               (int)WSAP_VTCORE_UNDERLINE_SINGLE == (int)WUI_TK_UNDERLINE_SINGLE &&
+               (int)WSAP_VTCORE_UNDERLINE_DOUBLE == (int)WUI_TK_UNDERLINE_DOUBLE &&
+               (int)WSAP_VTCORE_UNDERLINE_CURLY == (int)WUI_TK_UNDERLINE_CURLY &&
+               (int)WSAP_VTCORE_UNDERLINE_DOTTED == (int)WUI_TK_UNDERLINE_DOTTED &&
+               (int)WSAP_VTCORE_UNDERLINE_DASHED == (int)WUI_TK_UNDERLINE_DASHED,
+               "wsap_vtcore underline enum must match wui_tk underline enum");
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TERM_NOINLINE __attribute__((noinline))
+#else
+#define TERM_NOINLINE
+#endif
+
+static const uint32_t s_zero_palette[WSAP_VTCORE_PALETTE_SIZE];
+
+static inline uint32_t grid_resolve_color(const uint32_t *palette, wsap_vtcore_color c)
+{
+    uint32_t idx = c - WSAP_VTCORE_COLOR_SLOT;
+    if (idx < WSAP_VTCORE_PALETTE_SIZE) {
+        return palette[idx];
+    }
+    if (!wsap_vtcore_color_is_slot(c)) {
+        return c;
+    }
+    idx = c & WSAP_VTCORE_COLOR_SLOT_INDEX;
+    return idx < WSAP_VTCORE_PALETTE_SIZE ? palette[idx] : 0u;
+}
+
+static inline uint16_t grid_cell_style(const struct wsap_vtcore_cell *c)
+{
+    uint16_t a = c->attrs;
+    return (uint16_t)((a & TERM_ATTR_VARIANT_BITS) |
+                      ((a & (WSAP_VTCORE_ATTR_EMOJI | WSAP_VTCORE_ATTR_TEXT)) << 1) |
+                      (c->width == 2 ? WUI_TK_CELL_STYLE_WIDE : 0u));
+}
+
+static inline uint16_t grid_decor_flags(uint16_t attrs)
+{
+    if (!(attrs & TERM_ATTR_DECOR_BITS)) {
+        return 0u;
+    }
+    unsigned ul = (unsigned)wsap_vtcore_attr_underline(attrs);
+    uint16_t fl = 0u;
+    if (attrs & WSAP_VTCORE_ATTR_LINK) {
+        fl |= WUI_TK_CELL_LINK;
+        if (ul == WUI_TK_UNDERLINE_NONE) {
+            ul = WUI_TK_UNDERLINE_SINGLE;
+        }
+    }
+    fl |= (uint16_t)(ul << WUI_TK_CELL_UNDERLINE_SHIFT);
+    if (attrs & WSAP_VTCORE_ATTR_STRIKE) {
+        fl |= WUI_TK_CELL_STRIKE;
+    }
+    if (attrs & WSAP_VTCORE_ATTR_OVERLINE) {
+        fl |= WUI_TK_CELL_OVERLINE;
+    }
+    return fl;
+}
+
+static inline uint16_t grid_faint_flag(uint16_t attrs, uint16_t flags)
+{
+    bool marks = !(flags & WUI_TK_CELL_BLANK) || (flags & WUI_TK_CELL_DECOR_MASK);
+    return (attrs & WSAP_VTCORE_ATTR_FAINT) && marks ? WUI_TK_CELL_FAINT : 0u;
+}
+
+/* Keep grapheme interning out of line so locking stays out of the cell loop. */
+static TERM_NOINLINE uint32_t grid_resolve_cluster(const wsap_term_grid_entry *f,
+                                                   wui_tk_font_session *fonts,
+                                                   uint32_t text)
+{
+    int n = 0;
+    const uint32_t *cps = wsap_vtcore_snapshot_cluster_direct(f->snap, text, &n);
+    if (!cps || n <= 0) {
+        return ' ';
+    }
+    if (n == 1) {
+        return cps[0];
+    }
+    uint32_t id = wui_tk_grid_intern_grapheme(fonts, cps, n);
+    return id ? id : 0xFFFDu;
+}
+
+static TERM_NOINLINE void grid_translate_wide_head_for_tail(
+    const wsap_term_grid_entry *f, wui_tk_font_session *fonts,
+    const struct wsap_vtcore_cell *head, uint16_t hidden_mask,
+    wui_tk_grid_cell *out)
+{
+    if (head->text == 0u) {
+        out->text = ' ';
+        out->style = 0u;
+        out->flags = WUI_TK_CELL_BLANK | WUI_TK_CELL_WIDE_TAIL;
+        return;
+    }
+    out->style = grid_cell_style(head);
+    uint32_t text = (head->text & WSAP_VTCORE_TEXT_CLUSTER)
+                        ? grid_resolve_cluster(f, fonts, head->text)
+                        : head->text;
+    out->text = text;
+    if (head->attrs & hidden_mask) {
+        out->flags = WUI_TK_CELL_BLANK | WUI_TK_CELL_WIDE_TAIL;
+        return;
+    }
+    uint16_t flags = (uint16_t)(grid_decor_flags(head->attrs) | WUI_TK_CELL_WIDE);
+    if (text <= ' ') {
+        flags |= WUI_TK_CELL_BLANK;
+    }
+    flags |= grid_faint_flag(head->attrs, flags);
+    out->flags = (uint16_t)((flags & ~WUI_TK_CELL_WIDE) | WUI_TK_CELL_WIDE_TAIL);
+}
+
+static inline struct wsap_vtcore_span grid_cursor_span(
+    const struct wsap_vtcore_cell *cells, int32_t cols, int x)
+{
+    struct wsap_vtcore_span s = { .begin = x, .end = x + 1 };
+    if (!cells) {
+        return s;
+    }
+    if (cells[x].width == 2 && x + 1 < cols && cells[x + 1].width == 0) {
+        s.end = x + 2;
+    } else if (cells[x].width == 0 && x > 0 && cells[x - 1].width == 2) {
+        s.begin = x - 1;
+    }
+    return s;
+}
+
+static TERM_NOINLINE void grid_apply_policy_row(
+    const wsap_term_grid_entry *f, const struct wsap_vtcore_cell *cells,
+    int32_t cols, int32_t row, int32_t c0, int32_t c1,
+    wui_tk_grid_cell *out_cells)
+{
+    int32_t n = c1 - c0;
+    if (f->reverse_video) {
+        for (int32_t i = 0; i < n; i++) {
+            uint32_t fg = out_cells[i].fg;
+            out_cells[i].fg = out_cells[i].bg;
+            out_cells[i].bg = fg;
+        }
+    }
+    if (f->has_selection) {
+        struct wsap_vtcore_span sel = wsap_vtcore_snapshot_row_selection(f->snap, row);
+        if (sel.begin < 0) sel.begin = 0;
+        if (sel.end > cols) sel.end = cols;
+        if (sel.begin < sel.end) {
+            int32_t s0 = sel.begin > c0 ? sel.begin : c0;
+            int32_t s1 = sel.end < c1 ? sel.end : c1;
+            for (int32_t col = s0; col < s1; col++) {
+                if (f->selection_fg != 0u) {
+                    out_cells[col - c0].fg = f->selection_fg;
+                }
+                out_cells[col - c0].bg = f->selection_bg;
+            }
+        }
+    }
+    if (f->cursor_y == row && f->cursor_x >= 0 && f->cursor_x < cols) {
+        bool block = false;
+        uint16_t cur_first = 0u;
+        uint16_t cur_rest = 0u;
+        struct wsap_vtcore_span cur = {0};
+        switch (f->cursor_style) {
+        case WSAP_VTCORE_CURSOR_BLOCK:
+            block = true;
+            cur = grid_cursor_span(cells, cols, f->cursor_x);
+            break;
+        case WSAP_VTCORE_CURSOR_BAR:
+            cur_first = WUI_TK_CELL_CURSOR_BAR;
+            cur = grid_cursor_span(cells, cols, f->cursor_x);
+            break;
+        case WSAP_VTCORE_CURSOR_UNDERLINE:
+            cur_first = cur_rest = WUI_TK_CELL_CURSOR_UNDERLINE;
+            cur = grid_cursor_span(cells, cols, f->cursor_x);
+            break;
+        default:
+            return;
+        }
+        int32_t k0 = cur.begin > c0 ? cur.begin : c0;
+        int32_t k1 = cur.end < c1 ? cur.end : c1;
+        for (int32_t col = k0; col < k1; col++) {
+            wui_tk_grid_cell *rc = &out_cells[col - c0];
+            if (block) {
+                rc->fg = rc->bg == f->cursor_color ? f->default_bg : rc->bg;
+                rc->bg = f->cursor_color;
+            }
+            rc->flags |= (col == cur.begin) ? cur_first : cur_rest;
+        }
+    }
+}
+
+static TERM_NOINLINE void grid_fill_blank_row(
+    const wsap_term_grid_entry *f, int32_t cols, int32_t row,
+    int32_t c0, int32_t c1, wui_tk_grid_cell *out_cells)
+{
+    int32_t n = c1 - c0;
+    for (int32_t i = 0; i < n; i++) {
+        out_cells[i] = (wui_tk_grid_cell){
+            .fg = f->default_fg,
+            .bg = f->default_bg,
+            .text = ' ',
+            .flags = WUI_TK_CELL_BLANK,
+        };
+    }
+    if (f->reverse_video || f->has_selection || f->cursor_y == row) {
+        grid_apply_policy_row(f, NULL, cols, row, c0, c1, out_cells);
+    }
+}
+
+static wui_tk_grid_line_size grid_line_size(const void *source, int32_t row)
+{
+    const wsap_term_grid_entry *f = source;
+    if (!f || !f->snap) {
+        return WUI_TK_LINE_SINGLE;
+    }
+    switch (wsap_vtcore_snapshot_row_size(f->snap, row)) {
+    case WSAP_VTCORE_LINE_DOUBLE_WIDTH:  return WUI_TK_LINE_DOUBLE_WIDTH;
+    case WSAP_VTCORE_LINE_DOUBLE_TOP:    return WUI_TK_LINE_DOUBLE_TOP;
+    case WSAP_VTCORE_LINE_DOUBLE_BOTTOM: return WUI_TK_LINE_DOUBLE_BOTTOM;
+    case WSAP_VTCORE_LINE_SINGLE:
+    default:                             return WUI_TK_LINE_SINGLE;
+    }
+}
+
+static void grid_read_row(const void *source, wui_tk_font_session *fonts,
+                          int32_t row, int32_t c0, int32_t c1,
+                          wui_tk_grid_cell *out_cells)
+{
+    const wsap_term_grid_entry *f = source;
+    if (!f || !f->snap || !out_cells || c1 <= c0) {
+        return;
+    }
+    int32_t cols = f->cols;
+    if (wsap_vtcore_snapshot_row_size(f->snap, row) != WSAP_VTCORE_LINE_SINGLE && cols > 0) {
+        cols = cols / 2 > 0 ? cols / 2 : 1;
+    }
+    if (c0 < 0) c0 = 0;
+    if (c1 > cols) c1 = cols;
+    if (c0 >= c1) return;
+
+    const struct wsap_vtcore_cell *cells = wsap_vtcore_snapshot_row(f->snap, row);
+    if (!cells) {
+        grid_fill_blank_row(f, cols, row, c0, c1, out_cells);
+        return;
+    }
+
+    const struct wsap_vtcore_view *view = wsap_vtcore_snapshot_view(f->snap);
+    const uint32_t *palette = (view && view->palette) ? view->palette : s_zero_palette;
+    const wsap_vtcore_color *ul = wsap_vtcore_snapshot_row_underline_colors(f->snap, row);
+    const uint32_t default_fg = f->default_fg;
+    const uint32_t default_bg = f->default_bg;
+    const uint16_t hidden_mask = (uint16_t)(WSAP_VTCORE_ATTR_CONCEAL |
+                                            (f->blink_on ? 0u : WSAP_VTCORE_ATTR_BLINK));
+    const uint16_t wide_special_mask = (uint16_t)(TERM_ATTR_DECOR_BITS |
+                                                  WSAP_VTCORE_ATTR_FAINT |
+                                                  hidden_mask);
+    const uint16_t special_mask = (uint16_t)(wide_special_mask |
+                                             WSAP_VTCORE_ATTR_EMOJI |
+                                             WSAP_VTCORE_ATTR_TEXT);
+
+    wsap_vtcore_color last_raw_fg = WSAP_VTCORE_COLOR_FG;
+    wsap_vtcore_color last_raw_bg = WSAP_VTCORE_COLOR_BG;
+    uint32_t last_fg = palette[WSAP_VTCORE_PALETTE_FG];
+    uint32_t last_bg = palette[WSAP_VTCORE_PALETTE_BG];
+    bool prev_shapeable = false;
+    if (c0 > 0) {
+        const struct wsap_vtcore_cell *p = &cells[c0 - 1];
+        if (p->width != 0 && p->width != 2 && p->text != 0u) {
+            uint32_t pt = (p->text & WSAP_VTCORE_TEXT_CLUSTER)
+                              ? grid_resolve_cluster(f, fonts, p->text)
+                              : p->text;
+            prev_shapeable = pt > ' ' && pt < WUI_TK_GRAPHEME_HANDLE_BASE;
+        }
+        if (prev_shapeable) {
+            last_raw_fg = p->fg;
+            last_raw_bg = p->bg;
+            last_fg = grid_resolve_color(palette, last_raw_fg);
+            last_bg = grid_resolve_color(palette, last_raw_bg);
+        }
+    }
+
+    wui_tk_grid_cell *out = out_cells;
+    int32_t col = c0;
+    while (col < c1) {
+        const struct wsap_vtcore_cell *c = &cells[col];
+
+        if (c->width == 1 && !(c->attrs & special_mask) &&
+            c->fg == last_raw_fg && c->bg == last_raw_bg &&
+            (c->text - 1u) < WUI_TK_GRAPHEME_HANDLE_BASE - 1u) {
+            uint32_t last_text = c->text;
+            do {
+                uint32_t text = c->text;
+                last_text = text;
+                *out++ = (wui_tk_grid_cell){
+                    .fg = last_fg,
+                    .bg = last_bg,
+                    .text = text,
+                    .style = (uint16_t)(c->attrs & TERM_ATTR_VARIANT_BITS),
+                    .flags = text <= ' ' ? WUI_TK_CELL_BLANK : 0u,
+                };
+                col++;
+                if (col >= c1) goto done_cells;
+                c = &cells[col];
+            } while (c->width == 1 && !(c->attrs & special_mask) &&
+                     c->fg == last_raw_fg && c->bg == last_raw_bg &&
+                     (c->text - 1u) < WUI_TK_GRAPHEME_HANDLE_BASE - 1u);
+            prev_shapeable = last_text > ' ';
+        }
+
+        if (c->width != 0 && c->text == 0u) {
+            if (c->width == 1) {
+                const wui_tk_grid_cell blank = {
+                    .fg = default_fg, .bg = default_bg, .text = ' ',
+                    .flags = WUI_TK_CELL_BLANK,
+                };
+                do {
+                    *out++ = blank;
+                    col++;
+                    if (col >= c1) goto done_cells;
+                    c = &cells[col];
+                } while (c->width == 1 && c->text == 0u);
+                prev_shapeable = false;
+                continue;
+            }
+            *out++ = (wui_tk_grid_cell){
+                .fg = default_fg, .bg = default_bg, .text = ' ',
+                .flags = (uint16_t)((c->width == 2 ? WUI_TK_CELL_WIDE : 0u) |
+                                    WUI_TK_CELL_BLANK),
+            };
+            prev_shapeable = false;
+            col++;
+            continue;
+        }
+
+        bool color_changed = false;
+        if (c->fg != last_raw_fg) {
+            last_raw_fg = c->fg;
+            last_fg = grid_resolve_color(palette, c->fg);
+            color_changed = true;
+        }
+        if (c->bg != last_raw_bg) {
+            last_raw_bg = c->bg;
+            last_bg = grid_resolve_color(palette, c->bg);
+            color_changed = true;
+        }
+
+        if (c->width == 1 && !(c->attrs & special_mask) &&
+            (c->text - 1u) < WUI_TK_GRAPHEME_HANDLE_BASE - 1u) {
+            uint32_t text = c->text;
+            bool is_shape = text > ' ';
+            *out++ = (wui_tk_grid_cell){
+                .fg = last_fg,
+                .bg = last_bg,
+                .text = text,
+                .style = (uint16_t)(c->attrs & TERM_ATTR_VARIANT_BITS),
+                .flags = !is_shape
+                    ? WUI_TK_CELL_BLANK
+                    : (prev_shapeable ? WUI_TK_CELL_SHAPE_BREAK : 0u),
+            };
+            prev_shapeable = is_shape;
+            col++;
+            continue;
+        }
+
+        if (c->width == 2 && col + 1 < c1 && cells[col + 1].width == 0 &&
+            !(c->attrs & wide_special_mask) &&
+            !(c->text & WSAP_VTCORE_TEXT_CLUSTER)) {
+            do {
+                uint32_t text = c->text;
+                uint16_t style = (uint16_t)((c->attrs & TERM_ATTR_VARIANT_BITS) |
+                                            ((c->attrs & (WSAP_VTCORE_ATTR_EMOJI |
+                                                          WSAP_VTCORE_ATTR_TEXT)) << 1) |
+                                            WUI_TK_CELL_STYLE_WIDE);
+                uint16_t blank = text <= ' ' ? WUI_TK_CELL_BLANK : 0u;
+                uint32_t head_fg = last_fg;
+                uint32_t head_bg = last_bg;
+                const struct wsap_vtcore_cell *tail = &cells[col + 1];
+                if (tail->fg != last_raw_fg) {
+                    last_raw_fg = tail->fg;
+                    last_fg = grid_resolve_color(palette, tail->fg);
+                }
+                if (tail->bg != last_raw_bg) {
+                    last_raw_bg = tail->bg;
+                    last_bg = grid_resolve_color(palette, tail->bg);
+                }
+                out[0] = (wui_tk_grid_cell){
+                    .fg = head_fg, .bg = head_bg, .text = text, .style = style,
+                    .flags = (uint16_t)(WUI_TK_CELL_WIDE | blank),
+                };
+                out[1] = (wui_tk_grid_cell){
+                    .fg = last_fg, .bg = last_bg, .text = text, .style = style,
+                    .flags = (uint16_t)(WUI_TK_CELL_WIDE_TAIL | blank),
+                };
+                out += 2;
+                col += 2;
+                if (col >= c1) goto done_cells;
+                c = &cells[col];
+            } while (col + 1 < c1 && c->width == 2 && cells[col + 1].width == 0 &&
+                     !(c->attrs & wide_special_mask) &&
+                     c->text != 0u && !(c->text & WSAP_VTCORE_TEXT_CLUSTER) &&
+                     c->fg == last_raw_fg && c->bg == last_raw_bg);
+            prev_shapeable = false;
+            continue;
+        }
+
+        if (c->width == 0) {
+            uint16_t flags;
+            if (col == 0 || cells[col - 1].width != 2) {
+                out->text = ' ';
+                out->style = grid_cell_style(c);
+                if (c->attrs & hidden_mask) {
+                    flags = WUI_TK_CELL_BLANK;
+                } else {
+                    flags = (uint16_t)(grid_decor_flags(c->attrs) | WUI_TK_CELL_BLANK);
+                    flags |= grid_faint_flag(c->attrs, flags);
+                }
+            } else if (col > c0) {
+                out->text = out[-1].text;
+                out->style = out[-1].style;
+                flags = (uint16_t)((out[-1].flags & ~(WUI_TK_CELL_WIDE | WUI_TK_CELL_UL_COLOR)) |
+                                   WUI_TK_CELL_WIDE_TAIL);
+            } else {
+                grid_translate_wide_head_for_tail(f, fonts, &cells[col - 1], hidden_mask, out);
+                flags = out->flags;
+            }
+            uint32_t ul_color = 0u;
+            if ((flags & WUI_TK_CELL_UNDERLINE_MASK) && ul && ul[col] != WSAP_VTCORE_COLOR_NONE) {
+                ul_color = grid_resolve_color(palette, ul[col]);
+                flags |= WUI_TK_CELL_UL_COLOR;
+            }
+            out->fg = last_fg;
+            out->bg = last_bg;
+            out->ul = ul_color;
+            out->flags = flags;
+            prev_shapeable = false;
+            out++;
+            col++;
+            continue;
+        }
+
+        uint16_t width_flag = c->width == 2 ? WUI_TK_CELL_WIDE : 0u;
+        uint32_t text = (c->text & WSAP_VTCORE_TEXT_CLUSTER)
+                            ? grid_resolve_cluster(f, fonts, c->text)
+                            : c->text;
+        uint16_t style = grid_cell_style(c);
+        uint16_t flags;
+        if (c->attrs & hidden_mask) {
+            flags = (uint16_t)(width_flag | WUI_TK_CELL_BLANK);
+        } else {
+            flags = (uint16_t)(grid_decor_flags(c->attrs) | width_flag);
+            if (text <= ' ') flags |= WUI_TK_CELL_BLANK;
+            flags |= grid_faint_flag(c->attrs, flags);
+        }
+        bool is_shape = text > ' ' && text < WUI_TK_GRAPHEME_HANDLE_BASE && !width_flag;
+        if (is_shape && prev_shapeable && color_changed) {
+            flags |= WUI_TK_CELL_SHAPE_BREAK;
+        }
+        uint32_t ul_color = 0u;
+        if ((flags & WUI_TK_CELL_UNDERLINE_MASK) && ul && ul[col] != WSAP_VTCORE_COLOR_NONE) {
+            ul_color = grid_resolve_color(palette, ul[col]);
+            flags |= WUI_TK_CELL_UL_COLOR;
+        }
+        *out++ = (wui_tk_grid_cell){
+            .fg = last_fg,
+            .bg = last_bg,
+            .text = text,
+            .ul = ul_color,
+            .style = style,
+            .flags = flags,
+        };
+        prev_shapeable = is_shape;
+        col++;
+    }
+
+done_cells:
+    if (f->reverse_video || f->has_selection || f->cursor_y == row) {
+        grid_apply_policy_row(f, cells, cols, row, c0, c1, out_cells);
+    }
+}
+
+static uint64_t grid_row_key(const void *source, int32_t row)
+{
+    const wsap_term_grid_entry *f = source;
+    if (!f || !f->snap) {
+        return 0u;
+    }
+    uint64_t tk = wsap_vtcore_snapshot_row_key(f->snap, row);
+    if (!tk) {
+        return 0u;
+    }
+    bool has_cur = f->cursor_y >= 0 && f->cursor_y == row;
+    if (!f->has_selection && !has_cur) {
+        return tk;
+    }
+    struct wsap_vtcore_span sel = {0};
+    bool has_sel = false;
+    if (f->has_selection) {
+        int max_cols = f->cols;
+        if (wsap_vtcore_snapshot_row_size(f->snap, row) != WSAP_VTCORE_LINE_SINGLE &&
+            max_cols > 0) {
+            max_cols = max_cols / 2 > 0 ? max_cols / 2 : 1;
+        }
+        sel = wsap_vtcore_snapshot_row_selection(f->snap, row);
+        if (sel.begin < 0) sel.begin = 0;
+        if (sel.end > max_cols) sel.end = max_cols;
+        has_sel = sel.end > sel.begin;
+    }
+    if (!has_sel && !has_cur) {
+        return tk;
+    }
+    uint64_t h = wui_tk_hash64_finish(tk ^ WUI_TK_HASH64_BASIS);
+    if (has_sel) {
+        h = wui_tk_hash64_finish(h ^ TERM_ROW_KEY_SELECTION ^
+                                 ((uint64_t)(uint32_t)sel.begin << 32 | (uint32_t)sel.end));
+    }
+    if (has_cur) {
+        h = wui_tk_hash64_finish(h ^ TERM_ROW_KEY_CURSOR ^
+                                 ((uint64_t)(uint32_t)f->cursor_x << 32 |
+                                  (uint32_t)f->cursor_style));
+    }
+    return h ? h : 1u;
+}
+
+static const wui_tk_grid_ops TERM_GRID_OPS = {
+    .read_row = grid_read_row,
+    .line_size = grid_line_size,
+    .row_key = grid_row_key,
+};
+
+static uint32_t blend_over_opaque(wui_tk_color src, uint32_t dst_argb)
+{
+    uint32_t a = src.a;
+    if (a == 255u) {
+        return wui_tk_color_to_argb32(src);
+    }
+    if (a == 0u) {
+        return dst_argb;
+    }
+    uint32_t inv = 255u - a;
+    uint32_t dr = (dst_argb >> 16) & 0xFFu;
+    uint32_t dg = (dst_argb >> 8) & 0xFFu;
+    uint32_t db = dst_argb & 0xFFu;
+    uint32_t r = (src.r * a + dr * inv + 127u) / 255u;
+    uint32_t g = (src.g * a + dg * inv + 127u) / 255u;
+    uint32_t b = (src.b * a + db * inv + 127u) / 255u;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
 static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 {
     wsap_terminal_view *view = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
                                                    wsap_terminal_view, widget);
     const wsap_theme *th = view->theme ? view->theme : wsap_theme_at(0);
     wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
-    wui_tk_paint_rect(paint, bounds, th->panel);
 
     if (!view->term || bounds.width <= 0 || bounds.height <= 0) {
+        wui_tk_paint_rect(paint, bounds, th->panel);
         return;
     }
     const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(view->term);
     if (!snap) {
+        wui_tk_paint_rect(paint, bounds, th->panel);
         return;
     }
     const struct wsap_vtcore_view *v = wsap_vtcore_snapshot_view(snap);
     if (!v || v->size.x <= 0 || v->size.y <= 0) {
+        wui_tk_paint_rect(paint, bounds, th->panel);
         return;
     }
 
@@ -1095,6 +1718,10 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     float scale = view->mono.scale;
     int stroke = wui_tk_px(scale, 1);
     int thick = wui_tk_px(scale, 2);
+    bool use_grid_slot = view->grid_enabled &&
+                         view->grid_slot != WSAP_TERM_GRID_SLOT_NONE &&
+                         cw > 0 && ch > 0;
+    bool active = wsap_caret_active(&view->caret, widget);
 
     wui_tk_paint_push_clip(paint, bounds);
 
@@ -1103,35 +1730,72 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         max_rows = v->size.y;
     }
 
-    wui_tk_font_text_style mono_fonts[4] = {
-        wsap_mono_font(&view->widget, view->font_size_px, false, false),
-        wsap_mono_font(&view->widget, view->font_size_px, true, false),
-        wsap_mono_font(&view->widget, view->font_size_px, false, true),
-        wsap_mono_font(&view->widget, view->font_size_px, true, true),
-    };
+    if (use_grid_slot) {
+        wui_tk_color bg_color = (v->palette && v->palette[WSAP_VTCORE_PALETTE_BG] != 0u)
+            ? wui_tk_color_from_argb32(v->palette[WSAP_VTCORE_PALETTE_BG] | 0xFF000000u)
+            : th->panel;
+        view->last_margin_bg = wui_tk_color_to_argb32(bg_color);
+        int slot_x = pad_x;
+        int slot_y = pad_y;
+        int slot_w = wui_tk_min_i32(v->size.x * cw, bounds.width - slot_x);
+        int slot_h = wui_tk_min_i32(v->size.y * ch, bounds.height - slot_y);
+        if (slot_w <= 0 || slot_h <= 0) {
+            wui_tk_paint_rect(paint, bounds, bg_color);
+            wui_tk_paint_pop_clip(paint);
+            return;
+        }
+        int slot_x1 = slot_x + slot_w;
+        int slot_y1 = slot_y + slot_h;
+        /* Paint only margin strips around the grid slot so the UI pass never
+         * covers the embedded grid with an opaque panel rectangle. */
+        if (slot_y > 0) {
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, 0, bounds.width, slot_y }, bg_color);
+        }
+        if (slot_y1 < bounds.height) {
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, slot_y1, bounds.width, bounds.height - slot_y1 }, bg_color);
+        }
+        if (slot_x > 0) {
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ 0, slot_y, slot_x, slot_h }, bg_color);
+        }
+        if (slot_x1 < bounds.width) {
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ slot_x1, slot_y, bounds.width - slot_x1, slot_h }, bg_color);
+        }
+        wui_tk_scene_add_grid_slot_px(
+            paint->scene,
+            (wui_tk_rect2i){ slot_x, slot_y, slot_w, slot_h },
+            view->grid_slot);
+    } else {
+        wui_tk_paint_rect(paint, bounds, th->panel);
+        wui_tk_font_text_style mono_fonts[4] = {
+            wsap_mono_font(&view->widget, view->font_size_px, false, false),
+            wsap_mono_font(&view->widget, view->font_size_px, true, false),
+            wsap_mono_font(&view->widget, view->font_size_px, false, true),
+            wsap_mono_font(&view->widget, view->font_size_px, true, true),
+        };
 
-    if (term_render_cache_prepare(view, snap, v, th)) {
-        struct wsap_term_render_cache *rc = view->render_cache;
-        for (int y = 0; y < max_rows; y++) {
-            uint64_t key = wsap_vtcore_snapshot_row_key(snap, y);
-            struct wsap_vtcore_span sel = wsap_vtcore_snapshot_row_selection(snap, y);
-            int32_t sel_begin = (sel.end > sel.begin) ? sel.begin : 0;
-            int32_t sel_end = (sel.end > sel.begin) ? sel.end : 0;
-            struct term_row_cache *entry = &rc->row_entries[y];
-            if (entry->valid && key != 0u &&
-                entry->row_key == key &&
-                entry->sel_begin == sel_begin &&
-                entry->sel_end == sel_end) {
-                view->render_cache_hits++;
-            } else {
-                view->render_cache_misses++;
-                if (!term_row_cache_build(view, rc, snap, v, th, y,
-                                          key, sel_begin, sel_end, entry)) {
-                    continue;
+        if (term_render_cache_prepare(view, snap, v, th)) {
+            struct wsap_term_render_cache *rc = view->render_cache;
+            for (int y = 0; y < max_rows; y++) {
+                uint64_t key = wsap_vtcore_snapshot_row_key(snap, y);
+                struct wsap_vtcore_span sel = wsap_vtcore_snapshot_row_selection(snap, y);
+                int32_t sel_begin = (sel.end > sel.begin) ? sel.begin : 0;
+                int32_t sel_end = (sel.end > sel.begin) ? sel.end : 0;
+                struct term_row_cache *entry = &rc->row_entries[y];
+                if (entry->valid && key != 0u &&
+                    entry->row_key == key &&
+                    entry->sel_begin == sel_begin &&
+                    entry->sel_end == sel_end) {
+                    view->render_cache_hits++;
+                } else {
+                    view->render_cache_misses++;
+                    if (!term_row_cache_build(view, rc, snap, v, th, y,
+                                              key, sel_begin, sel_end, entry)) {
+                        continue;
+                    }
                 }
+                term_row_cache_replay(view, paint, entry, pad_y + y * ch,
+                                      cw, ch, scale, stroke, thick, mono_fonts);
             }
-            term_row_cache_replay(view, paint, entry, pad_y + y * ch,
-                                  cw, ch, scale, stroke, thick, mono_fonts);
         }
     }
 
@@ -1189,8 +1853,8 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         wui_tk_paint_rect(paint, (wui_tk_rect2i){ ux0, uy, ux1 - ux0, stroke }, th->accent);
     }
 
-    bool active = wsap_caret_active(&view->caret, widget);
-    /* Draw vi-mode or live terminal cursor. */
+    /* Draw vi-mode or live terminal cursor. In grid-slot mode the focused
+     * cursor is rasterized inside the grid row callback itself. */
     if (view->term->vi_mode) {
         int vx = view->term->vi_col;
         int vy = view->term->vi_row;
@@ -1212,7 +1876,8 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         wui_tk_rect2i label = { pill.x + pad_x, pill.y + stroke, pill_w - 2 * pad_x, ch };
         wsap_mono_paint(paint, label, wui_tk_cstr(mode_lbl), th->accent, view->fonts,
                         wsap_mono_font(&view->widget, 11, true, false), cw);
-    } else if (v->scroll_offset == 0 && v->cursor.visible &&
+    } else if ((!use_grid_slot || !active) &&
+               v->scroll_offset == 0 && v->cursor.visible &&
                (!active || !v->cursor.blink || !view->caret.off)) {
         int cx = v->cursor.pos.x;
         int cy = v->cursor.pos.y;
@@ -2216,6 +2881,7 @@ void wsap_terminal_view_init(wsap_terminal_view *view,
     view->fonts = fonts;
     view->font_size_px = font_size_px > 0 ? font_size_px : 13;
     view->is_active_pane = true;
+    view->grid_slot = WSAP_TERM_GRID_SLOT_NONE;
     wui_tk_widget_init(&view->widget, &WSAP_TERMINAL_VIEW_OPS, view);
     update_cell_metrics(view);
     wui_tk_widget_set_focusable(&view->widget, true);
@@ -2382,4 +3048,175 @@ void wsap_terminal_view_set_active(struct wsap_terminal_view *tv, bool active)
     tv->has_split_state = true;
     tv->is_active_pane = active;
     wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+static void collect_visible_term_views(wui_tk_widget *w,
+                                       wsap_terminal_view **out,
+                                       size_t *count,
+                                       size_t cap)
+{
+    if (!w || *count >= cap || wui_tk_widget_is_destroyed(w) ||
+        wui_tk_widget_is_hidden(w)) {
+        return;
+    }
+    if (w->ops == &WSAP_TERMINAL_VIEW_OPS) {
+        wsap_terminal_view *tv = WUI_TK_CONTAINER_OF(w, wsap_terminal_view, widget);
+        if (tv->fonts) {
+            out[(*count)++] = tv;
+        }
+        return;
+    }
+    for (wui_tk_widget *child = w->first_child; child; child = child->next_sibling) {
+        collect_visible_term_views(child, out, count, cap);
+        if (*count >= cap) {
+            return;
+        }
+    }
+}
+
+void wsap_terminal_view_collect_grids(wui_tk_widget *root,
+                                      wsap_term_grid_batch *batch)
+{
+    if (!batch) {
+        return;
+    }
+    memset(batch, 0, sizeof(*batch));
+    if (!root) {
+        return;
+    }
+    wsap_terminal_view *found[WSAP_TERM_MAX_GRID_SLOTS * 2u];
+    size_t n = 0u;
+    collect_visible_term_views(root, found, &n, sizeof(found) / sizeof(found[0]));
+    if (n == 0u) {
+        return;
+    }
+
+    bool used[WSAP_TERM_MAX_GRID_SLOTS] = {0};
+    uint32_t assigned[WSAP_TERM_MAX_GRID_SLOTS * 2u];
+    for (size_t i = 0u; i < n; i++) {
+        assigned[i] = WSAP_TERM_GRID_SLOT_NONE;
+        uint32_t prev = found[i]->grid_slot;
+        if (prev < WSAP_TERM_MAX_GRID_SLOTS && !used[prev]) {
+            used[prev] = true;
+            assigned[i] = prev;
+        }
+    }
+    for (size_t i = 0u; i < n; i++) {
+        if (assigned[i] != WSAP_TERM_GRID_SLOT_NONE) {
+            continue;
+        }
+        for (uint32_t s = 0u; s < WSAP_TERM_MAX_GRID_SLOTS; s++) {
+            if (!used[s]) {
+                used[s] = true;
+                assigned[i] = s;
+                break;
+            }
+        }
+    }
+
+    uint32_t max_slot_plus_one = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        wsap_terminal_view *tv = found[i];
+        uint32_t slot = assigned[i];
+        if (slot == WSAP_TERM_GRID_SLOT_NONE) {
+            if (tv->grid_slot != WSAP_TERM_GRID_SLOT_NONE) {
+                tv->grid_slot = WSAP_TERM_GRID_SLOT_NONE;
+                wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            continue;
+        }
+        bool changed = !tv->grid_enabled || tv->grid_slot != slot;
+        tv->grid_enabled = true;
+        tv->grid_slot = slot;
+        if (changed) {
+            wsap_terminal_view_sync_size(tv);
+            wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        } else {
+            update_cell_metrics(tv);
+        }
+        if (!tv->term || tv->widget.bounds.width <= 0 || tv->widget.bounds.height <= 0 ||
+            tv->cell_w <= 0 || tv->cell_h <= 0) {
+            continue;
+        }
+        const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(tv->term);
+        if (!snap) {
+            continue;
+        }
+        const struct wsap_vtcore_view *v = wsap_vtcore_snapshot_view(snap);
+        if (!v || v->size.x <= 0 || v->size.y <= 0) {
+            continue;
+        }
+        const wsap_theme *th = tv->theme ? tv->theme : wsap_theme_at(0);
+        const uint32_t *pal = v->palette ? v->palette : s_zero_palette;
+        uint32_t def_fg = pal[WSAP_VTCORE_PALETTE_FG]
+            ? (pal[WSAP_VTCORE_PALETTE_FG] | 0xFF000000u)
+            : wui_tk_color_to_argb32(th->fg);
+        uint32_t def_bg = pal[WSAP_VTCORE_PALETTE_BG]
+            ? (pal[WSAP_VTCORE_PALETTE_BG] | 0xFF000000u)
+            : wui_tk_color_to_argb32(th->panel);
+        if (tv->last_margin_bg != def_bg) {
+            tv->last_margin_bg = def_bg;
+            wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        uint32_t cur_col = pal[WSAP_VTCORE_PALETTE_CURSOR]
+            ? pal[WSAP_VTCORE_PALETTE_CURSOR]
+            : wui_tk_color_to_argb32(th->caret);
+        uint32_t sel_bg = blend_over_opaque(th->selection, def_bg);
+        bool has_sel = false;
+        const struct wsap_vtcore_span *sel = wsap_vtcore_snapshot_selections(snap);
+        if (sel) {
+            for (int y = 0; y < v->size.y; y++) {
+                if (sel[y].end > sel[y].begin) {
+                    has_sel = true;
+                    break;
+                }
+            }
+        }
+        bool active = wsap_caret_active(&tv->caret, &tv->widget);
+        bool show_cur = active && !tv->term->vi_mode && v->scroll_offset == 0 &&
+                        v->cursor.visible && (!v->cursor.blink || !tv->caret.off);
+
+        wsap_term_grid_entry *e = &batch->entries[slot];
+        *e = (wsap_term_grid_entry){
+            .snap = snap,
+            .cols = v->size.x,
+            .rows = v->size.y,
+            .palette_gen = v->palette_version,
+            .default_fg = def_fg,
+            .default_bg = def_bg,
+            .cursor_color = cur_col,
+            .selection_fg = 0u,
+            .selection_bg = sel_bg,
+            .cursor_x = v->cursor.pos.x,
+            .cursor_y = show_cur ? v->cursor.pos.y : -1,
+            .cursor_style = v->cursor.style,
+            .has_selection = has_sel,
+            .reverse_video = v->reverse_video,
+            .blink_on = true,
+        };
+        batch->views[slot] = (wui_tk_grid_view){
+            .ops = &TERM_GRID_OPS,
+            .source = e,
+            .font = tv->grid_font,
+            .rect = {
+                tv->widget.bounds.x + tv->pad_x,
+                tv->widget.bounds.y + tv->pad_y,
+                v->size.x * tv->cell_w,
+                v->size.y * tv->cell_h,
+            },
+            .cells = { v->size.x, v->size.y },
+            .palette_gen = e->palette_gen,
+            .default_fg = def_fg,
+            .default_bg = def_bg,
+            .cursor_color = cur_col,
+            .selection_fg = 0u,
+            .selection_bg = sel_bg,
+            .reverse_video = e->reverse_video,
+            .blink_on = true,
+        };
+        if (slot + 1u > max_slot_plus_one) {
+            max_slot_plus_one = slot + 1u;
+        }
+    }
+    batch->count = max_slot_plus_one;
 }

@@ -22,6 +22,8 @@
 #include "ide/watcher.h"
 #include <wui_tk/custom.h>
 #include <wui_tk/file_dialog.h>
+#include <wui_tk/platform.h>
+#include <poll.h>
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
@@ -382,6 +384,8 @@ bool wsap_ide_init(wsap_ide *ide, bool headless)
     if (!ide) return false;
     memset(ide, 0, sizeof(*ide));
     ide->headless = headless;
+    ide->term_wake_rd = -1;
+    ide->term_wake_wr = -1;
     if (!wsap_panels_init(ide)) return false;
     wsap_git_init();
     wsap_settings_init_defaults(&ide->settings);
@@ -554,6 +558,17 @@ void wsap_ide_destroy(wsap_ide *ide)
     pane_node_destroy(ide->pane_root);
     ide->pane_root = NULL;
     ide->active_pane = NULL;
+    /* All terminal worker threads were joined above; detach and close wakeup fd now. */
+    if (ide->term_wake_watch > 0 && ide->loop) {
+        yasl_loop_del_fd(ide->loop, ide->term_wake_watch);
+        ide->term_wake_watch = 0;
+    }
+    if (ide->term_wake_ready) {
+        wui_tk_proc_eventfd_close(ide->term_wake_rd, ide->term_wake_wr);
+        ide->term_wake_rd = -1;
+        ide->term_wake_wr = -1;
+        ide->term_wake_ready = false;
+    }
 
     for (size_t i = 0u; i < ide->nav_count; i++) free(ide->nav_hist[i].path);
     free(ide->nav_hist);
@@ -2288,6 +2303,80 @@ static void term_on_open_file_cb(void *ud, const char *path, uint32_t line, uint
     wsap_ide_open_file(ide, target, line, col);
 }
 
+static void ide_term_wake_cb(void *ud)
+{
+    wsap_ide *ide = ud;
+    if (!ide || !ide->term_wake_ready || ide->term_wake_wr < 0) return;
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_exchange_explicit(&ide->term_wake_pending, 1, memory_order_seq_cst) == 0) {
+        uint64_t one = 1u;
+        ssize_t n;
+        do {
+            n = write(ide->term_wake_wr, &one, sizeof(one));
+        } while (n < 0 && errno == EINTR);
+        (void)n;
+    }
+}
+
+static void attach_term_wake(wsap_ide *ide, struct wsap_term *term)
+{
+    if (ide && ide->term_wake_ready && term) {
+        wsap_term_set_wake_cb(term, ide_term_wake_cb, ide);
+    }
+}
+
+static void on_ide_term_wake(void *ud, int fd, short revents)
+{
+    (void)revents;
+    wsap_ide *ide = ud;
+    char drain[64];
+    for (;;) {
+        ssize_t n = read(fd, drain, sizeof(drain));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    atomic_store_explicit(&ide->term_wake_pending, 0, memory_order_seq_cst);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (wsap_ide_poll_terminals(ide) && ide->window) {
+        wui_tk_yasl_window_redraw(ide->window);
+    }
+}
+
+bool wsap_ide_attach_term_wake(wsap_ide *ide, struct yasl_loop *loop)
+{
+    if (!ide || !loop) return false;
+    if (ide->term_wake_ready) return true;
+    int wr = -1;
+    int rd = wui_tk_platform_eventfd(&wr);
+    if (rd < 0) return false;
+    int watch = yasl_loop_add_fd(loop, rd, POLLIN, on_ide_term_wake, ide);
+    if (watch <= 0) {
+        wui_tk_proc_eventfd_close(rd, wr);
+        return false;
+    }
+    ide->loop = loop;
+    ide->term_wake_rd = rd;
+    ide->term_wake_wr = wr;
+    ide->term_wake_watch = watch;
+    ide->term_wake_ready = true;
+    atomic_store_explicit(&ide->term_wake_pending, 0, memory_order_seq_cst);
+
+    for (size_t i = 0u; i < ide->dock_term_count; i++) {
+        attach_term_wake(ide, ide->dock_terms[i].term);
+        attach_term_wake(ide, ide->dock_terms[i].split_term);
+    }
+    wsap_pane *panes[32];
+    size_t count = 0u;
+    collect_panes(ide->pane_root, panes, 32u, &count);
+    for (size_t pi = 0u; pi < count; pi++) {
+        for (size_t ti = 0u; ti < panes[pi]->tab_count; ti++) {
+            attach_term_wake(ide, panes[pi]->tabs[ti]->term);
+        }
+    }
+    return true;
+}
+
 static void init_terminal_view(wsap_ide *ide, wsap_terminal_view *view, struct wsap_term *term)
 {
     wsap_terminal_view_init(view, term, ide->theme, ide->fonts,
@@ -2315,6 +2404,7 @@ wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char 
         tab_destroy(tab);
         return NULL;
     }
+    attach_term_wake(ide, tab->term);
     init_terminal_view(ide, tab->term_view, tab->term);
     pane_add_tab(ide->active_pane, tab);
     ide->focus_part = WSAP_FOCUS_TERMINAL;
@@ -2494,6 +2584,7 @@ wsap_terminal_view *wsap_ide_new_dock_terminal(wsap_ide *ide)
         wsap_term_destroy(term);
         return NULL;
     }
+    attach_term_wake(ide, term);
     init_terminal_view(ide, view, term);
 
     ide->dock_term_seq++;
@@ -2573,6 +2664,7 @@ wsap_terminal_view *wsap_ide_split_dock_terminal(wsap_ide *ide, size_t index)
         wsap_term_destroy(term);
         return NULL;
     }
+    attach_term_wake(ide, term);
     init_terminal_view(ide, view, term);
 
     dt->split_term = term;
@@ -6007,61 +6099,138 @@ bool wsap_ide_restore_session(wsap_ide *ide)
     return restored_tabs > 0u;
 }
 
-bool wsap_ide_poll_io(wsap_ide *ide)
+static uint64_t mix_sig64(uint64_t h, uint64_t v)
 {
-    if (!ide) return false;
-    bool changed = false;
-    bool dock_exit_changed = false;
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static uint64_t mix_term_view_sig(uint64_t h, const wsap_terminal_view *tv)
+{
+    if (!tv) return h;
+    h = mix_sig64(h, (uint64_t)(uintptr_t)tv);
+    h = mix_sig64(h, (uint64_t)(uint32_t)tv->widget.bounds.x |
+                     ((uint64_t)(uint32_t)tv->widget.bounds.y << 32));
+    h = mix_sig64(h, (uint64_t)(uint32_t)tv->widget.bounds.width |
+                     ((uint64_t)(uint32_t)tv->widget.bounds.height << 32));
+    h = mix_sig64(h, (uint64_t)tv->grid_slot |
+                     ((uint64_t)(tv->grid_enabled ? 1u : 0u) << 32) |
+                     ((uint64_t)(wui_tk_widget_is_hidden(&tv->widget) ? 2u : 0u) << 32));
+    return h;
+}
+
+uint64_t wsap_ide_term_layout_sig(const wsap_ide *ide)
+{
+    if (!ide) return 0u;
+    uint64_t h = 0x243f6a8885a308d3ULL;
     for (size_t i = 0u; i < ide->dock_term_count; i++) {
-        wsap_dock_terminal *dt = &ide->dock_terms[i];
-        if (dt->term) {
-            bool was_exited = dt->term->exited;
-            if (wsap_term_pump(dt->term)) {
-                if (dt->view) {
-                    wui_tk_widget_invalidate_flags(&dt->view->widget,
-                                                   WUI_TK_WIDGET_INVALIDATE_PAINT);
-                }
-                if (!was_exited && dt->term->exited) {
-                    dock_exit_changed = true;
-                }
-                changed = true;
-            }
-        }
-        if (dt->split_term) {
-            bool was_exited = dt->split_term->exited;
-            if (wsap_term_pump(dt->split_term)) {
-                if (dt->split_view) {
-                    wui_tk_widget_invalidate_flags(&dt->split_view->widget,
-                                                   WUI_TK_WIDGET_INVALIDATE_PAINT);
-                }
-                if (!was_exited && dt->split_term->exited) {
-                    dock_exit_changed = true;
-                }
-                changed = true;
-            }
-        }
-    }
-    int term_dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_TERMINAL);
-    if (dock_exit_changed && term_dock >= 0 &&
-        dock_is_open(ide, term_dock) &&
-        ide->dock_active_panel[term_dock] == WSAP_PANEL_TERMINAL) {
-        rebuild_dock_slot(ide, term_dock);
+        const wsap_dock_terminal *dt = &ide->dock_terms[i];
+        h = mix_term_view_sig(h, dt->view);
+        h = mix_term_view_sig(h, dt->split_view);
     }
     wsap_pane *panes[32];
     size_t count = 0u;
     collect_panes(ide->pane_root, panes, 32u, &count);
     for (size_t pi = 0u; pi < count; pi++) {
-        for (size_t ti = 0u; ti < panes[pi]->tab_count; ti++) {
-            wsap_tab *t = panes[pi]->tabs[ti];
-            if (t->term && wsap_term_pump(t->term)) {
-                if (t->term_view) {
-                    wui_tk_widget_invalidate_flags(&t->term_view->widget,
+        const wsap_tab *active = pane_active_tab(panes[pi]);
+        if (active && active->term_view) {
+            h = mix_term_view_sig(h, active->term_view);
+        }
+    }
+    return h;
+}
+
+static bool term_view_needs_scene_inval(const wsap_terminal_view *tv,
+                                        bool exit_changed)
+{
+    if (!tv || !tv->term) return false;
+    if (exit_changed || !tv->grid_enabled || tv->grid_slot == WSAP_TERM_GRID_SLOT_NONE) {
+        return true;
+    }
+    /* Grid-slot mode renders live cells and the focused cursor without
+     * rebuilding the UI scene unless overlays or an unfocused cursor change. */
+    if (tv->term->exited || tv->term->vi_mode ||
+        tv->search_open || tv->search_closing || tv->search_match_count > 0u ||
+        tv->hover_link_valid || !wsap_caret_active(&tv->caret, &tv->widget)) {
+        return true;
+    }
+    return false;
+}
+
+bool wsap_ide_poll_terminals(wsap_ide *ide)
+{
+    if (!ide) return false;
+    bool visible_changed = false;
+    bool dock_exit_changed = false;
+    int term_dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_TERMINAL);
+    bool dock_visible = term_dock >= 0 && dock_is_open(ide, term_dock) &&
+                        ide->dock_active_panel[term_dock] == WSAP_PANEL_TERMINAL;
+    for (size_t i = 0u; i < ide->dock_term_count; i++) {
+        wsap_dock_terminal *dt = &ide->dock_terms[i];
+        bool is_vis = dock_visible && i == ide->dock_term_active;
+        if (dt->term) {
+            bool was_exited = dt->term->exited;
+            if (wsap_term_poll_events(dt->term)) {
+                bool exit_changed = !was_exited && dt->term->exited;
+                if (dt->view && term_view_needs_scene_inval(dt->view, exit_changed)) {
+                    wui_tk_widget_invalidate_flags(&dt->view->widget,
                                                    WUI_TK_WIDGET_INVALIDATE_PAINT);
                 }
-                changed = true;
+                if (exit_changed) {
+                    dock_exit_changed = true;
+                }
+                if (is_vis) visible_changed = true;
+            }
+        }
+        if (dt->split_term) {
+            bool was_exited = dt->split_term->exited;
+            if (wsap_term_poll_events(dt->split_term)) {
+                bool exit_changed = !was_exited && dt->split_term->exited;
+                if (dt->split_view && term_view_needs_scene_inval(dt->split_view, exit_changed)) {
+                    wui_tk_widget_invalidate_flags(&dt->split_view->widget,
+                                                   WUI_TK_WIDGET_INVALIDATE_PAINT);
+                }
+                if (exit_changed) {
+                    dock_exit_changed = true;
+                }
+                if (is_vis) visible_changed = true;
             }
         }
     }
+    if (dock_exit_changed && dock_visible) {
+        rebuild_dock_slot(ide, term_dock);
+        visible_changed = true;
+    }
+    wsap_pane *panes[32];
+    size_t count = 0u;
+    collect_panes(ide->pane_root, panes, 32u, &count);
+    for (size_t pi = 0u; pi < count; pi++) {
+        wsap_tab *active = pane_active_tab(panes[pi]);
+        for (size_t ti = 0u; ti < panes[pi]->tab_count; ti++) {
+            wsap_tab *t = panes[pi]->tabs[ti];
+            if (t->term) {
+                bool was_exited = t->term->exited;
+                if (wsap_term_poll_events(t->term)) {
+                    bool exit_changed = !was_exited && t->term->exited;
+                    if (t->term_view && term_view_needs_scene_inval(t->term_view, exit_changed)) {
+                        wui_tk_widget_invalidate_flags(&t->term_view->widget,
+                                                       WUI_TK_WIDGET_INVALIDATE_PAINT);
+                    }
+                    if (t == active) visible_changed = true;
+                }
+            }
+        }
+    }
+    return visible_changed;
+}
+
+bool wsap_ide_poll_io(wsap_ide *ide)
+{
+    if (!ide) return false;
+    bool changed = wsap_ide_poll_terminals(ide);
+    wsap_pane *panes[32];
+    size_t count = 0u;
+    collect_panes(ide->pane_root, panes, 32u, &count);
     for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
         wsap_lsp_pool_slot *s = &ide->lsp_pool[i];
         if (s->primary) {

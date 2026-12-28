@@ -1,22 +1,147 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "terminal/terminal.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wsap_vtcore/unicode/grapheme.h>
 #include <wsap_vtcore/unicode/width.h>
+
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#endif
 
 static void term_search_cache_free(struct wsap_term_search_cache *cache);
 
 #define WSAP_TERM_DEFAULT_COLS 80
 #define WSAP_TERM_DEFAULT_ROWS 24
-#define WSAP_TERM_READ_CHUNK 8192
-#define WSAP_TERM_MAX_CHUNKS_PER_PUMP 64
+#define WSAP_TERM_READ_CHUNK (256u * 1024u)
+#define WSAP_TERM_FEED_PIECE (64u * 1024u)
+#define WSAP_TERM_WAKE_BYTES (32u * 1024u)
+#define WSAP_TERM_BATCH_SMALL_READ 1024u
+#define WSAP_TERM_BATCH_TARGET (32u * 1024u)
+#define WSAP_TERM_FLOOD_ENTER_BYTES (64u * 1024u)
+#define WSAP_TERM_FLOOD_COALESCE_NS (4ULL * 1000000ULL)
+#define WSAP_TERM_PASS_BYTES (2u * 1024u * 1024u)
+#define WSAP_TERM_WRITE_BUDGET (64u * 1024u)
+#define WSAP_TERM_REPLY_LIMIT (64u * 1024u)
+#define WSAP_TERM_SYNC_MAX_NS (1000ULL * 1000000ULL)
+#define WSAP_TERM_LEGACY_CHUNK 8192
+#define WSAP_TERM_LEGACY_MAX_CHUNKS 64
+
+static _Thread_local bool tls_in_worker_feed;
+
+static uint64_t monotonic_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int create_wakeup_fd(int *wr_fd)
+{
+    if (wr_fd)
+        *wr_fd = -1;
+#if defined(__linux__)
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd >= 0) {
+        if (wr_fd)
+            *wr_fd = efd;
+        return efd;
+    }
+#endif
+    int fds[2] = { -1, -1 };
+#if defined(__linux__)
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) < 0)
+        return -1;
+#else
+    if (pipe(fds) < 0)
+        return -1;
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) < 0 ||
+            fcntl(fds[i], F_SETFD, FD_CLOEXEC) < 0) {
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+    }
+#endif
+    if (wr_fd)
+        *wr_fd = fds[1];
+    return fds[0];
+}
+
+static void close_wakeup_fd(int *rd_fd, int *wr_fd)
+{
+    int r = rd_fd ? *rd_fd : -1;
+    int w = wr_fd ? *wr_fd : -1;
+    if (r >= 0)
+        close(r);
+    if (w >= 0 && w != r)
+        close(w);
+    if (rd_fd)
+        *rd_fd = -1;
+    if (wr_fd)
+        *wr_fd = -1;
+}
+
+static void signal_wakeup_fd(int fd)
+{
+    if (fd < 0)
+        return;
+    uint64_t one = 1u;
+    ssize_t n;
+    do {
+        n = write(fd, &one, sizeof(one));
+    } while (n < 0 && errno == EINTR);
+    (void)n;
+}
+
+static void drain_wakeup_fd(int fd)
+{
+    if (fd < 0)
+        return;
+    char drain[64];
+    for (;;) {
+        ssize_t n = read(fd, drain, sizeof(drain));
+        if (n > 0)
+            continue;
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+}
+
+static void term_wake_main(struct wsap_term *t)
+{
+    if (!t || !t->sync_init)
+        return;
+    /* Establish seq_cst ordering between prior release writes (feed_seq,
+     * host_mailbox_dirty, worker_eof) and wake_pending on weak memory models. */
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_exchange_explicit(&t->wake_pending, 1, memory_order_seq_cst) != 0)
+        return;
+    signal_wakeup_fd(t->wake_wr);
+    void (*cb)(void *) = NULL;
+    void *ud = NULL;
+    pthread_mutex_lock(&t->host_lock);
+    cb = t->wake_cb;
+    ud = t->wake_cb_ud;
+    if (cb)
+        cb(ud);
+    pthread_mutex_unlock(&t->host_lock);
+}
 
 static char *dup_range(const char *s, size_t len)
 {
@@ -34,7 +159,7 @@ static char *dup_cstr(const char *s)
     return s ? dup_range(s, strlen(s)) : NULL;
 }
 
-static bool write_buf_append(struct wsap_term *t, const char *data, size_t len)
+static bool write_buf_append_locked(struct wsap_term *t, const char *data, size_t len)
 {
     if (!len)
         return true;
@@ -71,41 +196,128 @@ static bool write_buf_append(struct wsap_term *t, const char *data, size_t len)
     return true;
 }
 
-static bool write_buf_flush(struct wsap_term *t)
+/* Returns 1 when drained, 0 when EAGAIN left bytes queued, or -1 on fatal error.
+ * Caller holds t->write_lock when t->sync_init is true. */
+static int write_buf_flush_locked(struct wsap_term *t, int fd)
 {
-    while (t->write_head < t->write_len) {
-        if (t->exited || t->pty.master_fd < 0)
-            return false;
-        ssize_t n = wsap_pty_write(&t->pty,
-                                   t->write_buf + t->write_head,
-                                   t->write_len - t->write_head);
+    size_t budget = WSAP_TERM_WRITE_BUDGET;
+    while (t->write_head < t->write_len && budget > 0u) {
+        if (fd < 0) {
+            t->write_head = 0;
+            t->write_len = 0;
+            if (t->sync_init)
+                atomic_store_explicit(&t->write_pending, false, memory_order_release);
+            return -1;
+        }
+        size_t rem = t->write_len - t->write_head;
+        size_t to_write = rem < budget ? rem : budget;
+        ssize_t n;
+        do {
+            n = write(fd, t->write_buf + t->write_head, to_write);
+        } while (n < 0 && errno == EINTR);
         if (n > 0) {
             t->write_head += (size_t)n;
-        } else if (n == 0) {
-            return true;
+            budget -= (size_t)n;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (t->sync_init)
+                atomic_store_explicit(&t->write_pending, true, memory_order_release);
+            return 0;
         } else {
-            return false;
+            t->write_head = 0;
+            t->write_len = 0;
+            if (t->sync_init)
+                atomic_store_explicit(&t->write_pending, false, memory_order_release);
+            return -1;
         }
     }
-    t->write_head = 0;
-    t->write_len = 0;
-    return true;
+    if (t->write_head == t->write_len) {
+        t->write_head = 0;
+        t->write_len = 0;
+        if (t->write_cap > 4096u) {
+            free(t->write_buf);
+            t->write_buf = NULL;
+            t->write_cap = 0u;
+        }
+        if (t->sync_init)
+            atomic_store_explicit(&t->write_pending, false, memory_order_release);
+        return 1;
+    }
+    if (t->sync_init)
+        atomic_store_explicit(&t->write_pending, true, memory_order_release);
+    return 0;
+}
+
+static bool write_buf_flush(struct wsap_term *t)
+{
+    if (!t->sync_init)
+        return write_buf_flush_locked(t, t->exited ? -1 : t->pty.master_fd) >= 0;
+    pthread_mutex_lock(&t->write_lock);
+    int rc = write_buf_flush_locked(t, t->exited ? -1 : t->pty.master_fd);
+    pthread_mutex_unlock(&t->write_lock);
+    if (rc == 0 && t->worker_active)
+        signal_wakeup_fd(t->req_wr);
+    return rc >= 0;
+}
+
+static int worker_flush_writes(struct wsap_term *t, int fd)
+{
+    if (!atomic_load_explicit(&t->write_pending, memory_order_acquire))
+        return 1;
+    pthread_mutex_lock(&t->write_lock);
+    int rc = write_buf_flush_locked(t, fd);
+    pthread_mutex_unlock(&t->write_lock);
+    return rc;
 }
 
 static bool queue_and_flush(struct wsap_term *t, const char *data, size_t len)
 {
-    if (!write_buf_append(t, data, len))
-        return false;
-    return write_buf_flush(t);
+    if (!t->sync_init) {
+        if (!write_buf_append_locked(t, data, len))
+            return false;
+        return write_buf_flush_locked(t, t->exited ? -1 : t->pty.master_fd) >= 0;
+    }
+    pthread_mutex_lock(&t->write_lock);
+    bool appended = write_buf_append_locked(t, data, len);
+    int rc = appended ? write_buf_flush_locked(t, t->exited ? -1 : t->pty.master_fd) : -1;
+    pthread_mutex_unlock(&t->write_lock);
+    if (rc == 0 && t->worker_active)
+        signal_wakeup_fd(t->req_wr);
+    return appended && rc >= 0;
+}
+
+static bool host_mailbox_is_empty(const struct wsap_term *t)
+{
+    return !t->has_pending_title && !t->pending_bell;
 }
 
 /* wsap_vtcore invokes callbacks under its internal lock, so callbacks only
- * mutate wrapper-owned fields and never re-enter wsap_vtcore. */
+ * mutate mailbox/buffer fields under leaf locks (never re-entering wsap_vtcore
+ * or performing blocking syscalls). */
 static void on_vt_reply(void *ud, const char *bytes, size_t len)
 {
     struct wsap_term *t = ud;
-    if (t && bytes && len && !t->exited)
-        (void)write_buf_append(t, bytes, len);
+    if (!t || !bytes || !len)
+        return;
+    if (!t->sync_init) {
+        if (!t->exited)
+            (void)write_buf_append_locked(t, bytes, len);
+        return;
+    }
+    if (atomic_load_explicit(&t->worker_eof, memory_order_relaxed) ||
+        atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        return;
+    }
+    bool notify_worker = false;
+    pthread_mutex_lock(&t->write_lock);
+    size_t pending = t->write_len - t->write_head;
+    if (len <= WSAP_TERM_REPLY_LIMIT && pending <= WSAP_TERM_REPLY_LIMIT - len &&
+        write_buf_append_locked(t, bytes, len)) {
+        atomic_store_explicit(&t->write_pending, true, memory_order_release);
+        notify_worker = t->worker_active && !tls_in_worker_feed;
+    }
+    pthread_mutex_unlock(&t->write_lock);
+    if (notify_worker)
+        signal_wakeup_fd(t->req_wr);
 }
 
 static void on_vt_title(void *ud, const char *title)
@@ -113,18 +325,55 @@ static void on_vt_title(void *ud, const char *title)
     struct wsap_term *t = ud;
     if (!t)
         return;
-    char *copy = dup_cstr(title ? title : "");
-    if (!copy)
+    const char *src = title ? title : "";
+    if (!t->sync_init) {
+        char *copy = dup_cstr(src);
+        if (!copy)
+            return;
+        free(t->title);
+        t->title = copy;
         return;
-    free(t->title);
-    t->title = copy;
+    }
+    size_t len = strlen(src);
+    pthread_mutex_lock(&t->host_lock);
+    bool was_empty = host_mailbox_is_empty(t);
+    if (len > 0u) {
+        if (len + 1u > t->pending_title_cap) {
+            size_t cap = len + 1u < 64u ? 64u : len + 1u;
+            char *buf = realloc(t->pending_title, cap);
+            if (!buf) {
+                pthread_mutex_unlock(&t->host_lock);
+                return;
+            }
+            t->pending_title = buf;
+            t->pending_title_cap = cap;
+        }
+        memcpy(t->pending_title, src, len + 1u);
+    }
+    t->pending_title_len = len;
+    t->has_pending_title = true;
+    atomic_store_explicit(&t->host_mailbox_dirty, true, memory_order_release);
+    pthread_mutex_unlock(&t->host_lock);
+    if (was_empty)
+        term_wake_main(t);
 }
 
 static void on_vt_bell(void *ud)
 {
     struct wsap_term *t = ud;
-    if (t)
+    if (!t)
+        return;
+    if (!t->sync_init) {
         t->bell_pending = true;
+        return;
+    }
+    pthread_mutex_lock(&t->host_lock);
+    bool was_empty = host_mailbox_is_empty(t);
+    t->pending_bell = true;
+    atomic_store_explicit(&t->host_mailbox_dirty, true, memory_order_release);
+    pthread_mutex_unlock(&t->host_lock);
+    if (was_empty)
+        term_wake_main(t);
 }
 
 static int clamp_int(int val, int lo, int hi)
@@ -375,6 +624,345 @@ static bool parse_keystroke_token(const char *tok, size_t len,
     return true;
 }
 
+enum read_pass_result {
+    READ_PASS_EMPTY = 0,
+    READ_PASS_EOF = 1,
+};
+
+static void publish_worker_sync_frame(struct wsap_term *t, uint64_t frame)
+{
+    if (atomic_load_explicit(&t->worker_sync_frame, memory_order_relaxed) != frame)
+        atomic_store_explicit(&t->worker_sync_frame, frame, memory_order_release);
+}
+
+/* Feeds one read chunk in WSAP_TERM_FEED_PIECE slices so UI snapshot calls do
+ * not stall behind a full 256 KiB flood parse. */
+static void feed_chunk_to_core(struct wsap_term *t, int fd, const char *buf, size_t len)
+{
+    while (len > 0u && !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        size_t piece = len < WSAP_TERM_FEED_PIECE ? len : WSAP_TERM_FEED_PIECE;
+        wsap_vtcore_lock(t->core);
+        tls_in_worker_feed = true;
+        (void)wsap_vtcore_feed(t->core, buf, piece, 0);
+        tls_in_worker_feed = false;
+        publish_worker_sync_frame(t, wsap_vtcore_sync_frame(t->core));
+        wsap_vtcore_unlock(t->core);
+        atomic_fetch_add_explicit(&t->feed_seq, 1u, memory_order_release);
+        if (atomic_load_explicit(&t->write_pending, memory_order_acquire))
+            (void)worker_flush_writes(t, fd);
+        buf += piece;
+        len -= piece;
+    }
+}
+
+struct worker_coalesce {
+    uint64_t last_wake_ns;
+    uint64_t window_start_ns;
+    size_t window_bytes;
+    size_t unsignaled;
+    bool flood_active;
+};
+
+static void coalesce_wake_now(struct wsap_term *t, struct worker_coalesce *c,
+                              uint64_t now, bool keep_flood)
+{
+    if (c->unsignaled > 0u) {
+        term_wake_main(t);
+        c->unsignaled = 0u;
+    }
+    c->last_wake_ns = now;
+    c->window_start_ns = now;
+    c->window_bytes = 0u;
+    c->flood_active = keep_flood;
+}
+
+static void coalesce_after_read(struct wsap_term *t, struct worker_coalesce *c,
+                                size_t n)
+{
+    c->unsignaled += n;
+    c->window_bytes += n;
+    if (!c->flood_active) {
+        if (c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES) {
+            uint64_t now = monotonic_ns();
+            c->flood_active = true;
+            if (c->last_wake_ns == 0u ||
+                (now >= c->last_wake_ns &&
+                 now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS)) {
+                coalesce_wake_now(t, c, now, true);
+            }
+        }
+        return;
+    }
+    if (c->unsignaled >= WSAP_TERM_WAKE_BYTES) {
+        uint64_t now = monotonic_ns();
+        if (now >= c->last_wake_ns &&
+            now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS) {
+            coalesce_wake_now(t, c, now, true);
+        }
+    }
+}
+
+static void coalesce_on_drain(struct wsap_term *t, struct worker_coalesce *c)
+{
+    if (c->unsignaled == 0u)
+        return;
+    uint64_t now = monotonic_ns();
+    if (!c->flood_active) {
+        term_wake_main(t);
+        c->unsignaled = 0u;
+        c->last_wake_ns = now;
+        if (c->window_start_ns == 0u ||
+            (now >= c->window_start_ns &&
+             now - c->window_start_ns >= WSAP_TERM_FLOOD_COALESCE_NS)) {
+            c->window_start_ns = now;
+            c->window_bytes = 0u;
+        }
+        return;
+    }
+    if (now >= c->last_wake_ns &&
+        now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS) {
+        coalesce_wake_now(t, c, now, c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES);
+    }
+}
+
+static void coalesce_on_timeout(struct wsap_term *t, struct worker_coalesce *c)
+{
+    uint64_t now = monotonic_ns();
+    coalesce_wake_now(t, c, now, c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES);
+}
+
+static int coalesce_timeout_ms(const struct worker_coalesce *c)
+{
+    if (!c->flood_active && c->unsignaled == 0u)
+        return -1;
+    uint64_t now = monotonic_ns();
+    uint64_t elapsed = now >= c->last_wake_ns ? (now - c->last_wake_ns) : 0u;
+    if (elapsed >= WSAP_TERM_FLOOD_COALESCE_NS)
+        return 0;
+    uint64_t rem = WSAP_TERM_FLOOD_COALESCE_NS - elapsed;
+    int ms = (int)((rem + 999999ULL) / 1000000ULL);
+    return ms < 1 ? 1 : ms;
+}
+
+static enum read_pass_result term_worker_read_pass(struct wsap_term *t, int fd,
+                                                   struct worker_coalesce *c)
+{
+    enum read_pass_result result = READ_PASS_EMPTY;
+    bool drained = false;
+    size_t pending = 0u;
+    size_t total = 0u;
+    while (total + pending < WSAP_TERM_PASS_BYTES &&
+           !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        size_t avail = WSAP_TERM_READ_CHUNK - pending;
+        ssize_t n = read(fd, t->read_buf + pending, avail);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (pending > 0u) {
+                feed_chunk_to_core(t, fd, t->read_buf, pending);
+                total += pending;
+                coalesce_after_read(t, c, pending);
+                pending = 0u;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                coalesce_on_drain(t, c);
+                drained = true;
+                break;
+            }
+            if (c->unsignaled > 0u) {
+                term_wake_main(t);
+                c->unsignaled = 0u;
+            }
+            c->flood_active = false;
+            c->window_bytes = 0u;
+            result = READ_PASS_EOF;
+            break;
+        }
+        pending += (size_t)n;
+        /* Coalesce short cooked n_tty reads (< 1 KiB) during active floods to cut
+         * per-read vtcore lock and feed_seq overhead; larger reads feed right away
+         * to stay L1-hot, and interactive bursts flush immediately. */
+        if (c->flood_active && (size_t)n < WSAP_TERM_BATCH_SMALL_READ &&
+            pending < WSAP_TERM_BATCH_TARGET &&
+            total + pending < WSAP_TERM_PASS_BYTES &&
+            pending < WSAP_TERM_READ_CHUNK) {
+            continue;
+        }
+        feed_chunk_to_core(t, fd, t->read_buf, pending);
+        total += pending;
+        coalesce_after_read(t, c, pending);
+        pending = 0u;
+    }
+    if (pending > 0u && !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        feed_chunk_to_core(t, fd, t->read_buf, pending);
+        coalesce_after_read(t, c, pending);
+    }
+    if (result == READ_PASS_EMPTY && !drained)
+        coalesce_on_drain(t, c);
+    return result;
+}
+
+static void *term_reader_worker(void *arg)
+{
+    struct wsap_term *t = arg;
+    int fd = t->worker_fd;
+    struct pollfd pfd[2] = {
+        { .fd = fd, .events = POLLIN },
+        { .fd = t->req_fd, .events = POLLIN },
+    };
+    struct worker_coalesce c = {0};
+    bool read_open = (fd >= 0);
+    bool want_pollout = false;
+
+    while (!atomic_load_explicit(&t->worker_stop, memory_order_relaxed) &&
+           (read_open || want_pollout)) {
+        if (read_open && atomic_load_explicit(&t->worker_end_requested, memory_order_acquire)) {
+            (void)term_worker_read_pass(t, fd, &c);
+            if (c.unsignaled > 0u) {
+                term_wake_main(t);
+                c.unsignaled = 0u;
+            }
+            read_open = false;
+            want_pollout = false;
+            atomic_store_explicit(&t->worker_eof, true, memory_order_release);
+            break;
+        }
+        int timeout_ms = coalesce_timeout_ms(&c);
+        if (timeout_ms == 0) {
+            coalesce_on_timeout(t, &c);
+            timeout_ms = coalesce_timeout_ms(&c);
+        }
+        pfd[0].fd = (read_open || want_pollout) ? fd : -1;
+        pfd[0].events = (short)((read_open ? POLLIN : 0) | (want_pollout ? POLLOUT : 0));
+        int pr = poll(pfd, 2, timeout_ms);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr == 0) {
+            coalesce_on_timeout(t, &c);
+            continue;
+        }
+        if (pfd[1].revents & POLLIN) {
+            drain_wakeup_fd(t->req_fd);
+            if (atomic_load_explicit(&t->worker_stop, memory_order_relaxed))
+                break;
+            if (read_open &&
+                atomic_load_explicit(&t->worker_end_requested, memory_order_acquire)) {
+                (void)term_worker_read_pass(t, fd, &c);
+                if (c.unsignaled > 0u) {
+                    term_wake_main(t);
+                    c.unsignaled = 0u;
+                }
+                read_open = false;
+                want_pollout = false;
+                atomic_store_explicit(&t->worker_eof, true, memory_order_release);
+                break;
+            }
+            if (atomic_load_explicit(&t->write_pending, memory_order_acquire)) {
+                int wrc = worker_flush_writes(t, fd);
+                want_pollout = (wrc == 0);
+            }
+        }
+        if (read_open && pfd[0].fd >= 0 &&
+            (pfd[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            if (term_worker_read_pass(t, fd, &c) == READ_PASS_EOF) {
+                read_open = false;
+                want_pollout = false;
+                atomic_store_explicit(&t->worker_eof, true, memory_order_release);
+            } else if (atomic_load_explicit(&t->write_pending, memory_order_acquire)) {
+                int wrc = worker_flush_writes(t, fd);
+                want_pollout = (wrc == 0);
+            }
+        } else if (want_pollout && pfd[0].fd >= 0 && (pfd[0].revents & POLLOUT)) {
+            int wrc = worker_flush_writes(t, fd);
+            want_pollout = (wrc == 0);
+        }
+    }
+
+    if (c.unsignaled > 0u && !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        term_wake_main(t);
+        c.unsignaled = 0u;
+    }
+    atomic_store_explicit(&t->worker_done, true, memory_order_release);
+    if (!atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        if (atomic_load_explicit(&t->worker_end_requested, memory_order_acquire))
+            atomic_store_explicit(&t->worker_eof, true, memory_order_release);
+        term_wake_main(t);
+    }
+    return NULL;
+}
+
+static bool term_alloc_read_buf(struct wsap_term *t)
+{
+#if defined(MAP_ANONYMOUS)
+    void *mem = mmap(NULL, WSAP_TERM_READ_CHUNK, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem && mem != MAP_FAILED) {
+#if defined(__linux__) && defined(MADV_DONTFORK)
+        (void)madvise(mem, WSAP_TERM_READ_CHUNK, MADV_DONTFORK);
+#endif
+#if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+        (void)madvise(mem, WSAP_TERM_READ_CHUNK, MADV_NOHUGEPAGE);
+#endif
+        t->read_buf = mem;
+        t->read_buf_mmap = true;
+        return true;
+    }
+#endif
+    t->read_buf = malloc(WSAP_TERM_READ_CHUNK);
+    t->read_buf_mmap = false;
+    return t->read_buf != NULL;
+}
+
+static bool term_drain_host_mailbox(struct wsap_term *t)
+{
+    if (!t->sync_init || !atomic_load_explicit(&t->host_mailbox_dirty, memory_order_acquire))
+        return false;
+    char *title_copy = NULL;
+    bool title_ready = false;
+    bool bell = false;
+
+    pthread_mutex_lock(&t->host_lock);
+    atomic_store_explicit(&t->host_mailbox_dirty, false, memory_order_relaxed);
+    if (t->has_pending_title) {
+        if (t->pending_title_len > 0u) {
+            title_copy = malloc(t->pending_title_len + 1u);
+            if (title_copy) {
+                memcpy(title_copy, t->pending_title, t->pending_title_len + 1u);
+                title_ready = true;
+            }
+        } else {
+            title_ready = true;
+        }
+        t->has_pending_title = false;
+        t->pending_title_len = 0u;
+        if (t->pending_title_cap > 4096u) {
+            free(t->pending_title);
+            t->pending_title = NULL;
+            t->pending_title_cap = 0u;
+        }
+    }
+    if (t->pending_bell) {
+        bell = true;
+        t->pending_bell = false;
+    }
+    pthread_mutex_unlock(&t->host_lock);
+
+    bool changed = false;
+    if (title_ready) {
+        free(t->title);
+        t->title = title_copy;
+        changed = true;
+    }
+    if (bell) {
+        t->bell_pending = true;
+        changed = true;
+    }
+    return changed;
+}
+
 struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
                                    const char *cmd, const char *title)
 {
@@ -383,8 +971,21 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
         return NULL;
     t->pty.master_fd = -1;
     t->pty.pid = -1;
+    t->worker_fd = -1;
+    t->req_fd = -1;
+    t->req_wr = -1;
+    t->wake_fd = -1;
+    t->wake_wr = -1;
     t->cols = cols > 0 ? cols : WSAP_TERM_DEFAULT_COLS;
     t->rows = rows > 0 ? rows : WSAP_TERM_DEFAULT_ROWS;
+
+    if (pthread_mutex_init(&t->write_lock, NULL) != 0)
+        goto fail;
+    if (pthread_mutex_init(&t->host_lock, NULL) != 0) {
+        pthread_mutex_destroy(&t->write_lock);
+        goto fail;
+    }
+    t->sync_init = true;
 
     if (title) {
         t->title = dup_cstr(title);
@@ -415,6 +1016,15 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
     if (!t->snapshot)
         goto fail;
 
+    if (!term_alloc_read_buf(t))
+        goto fail;
+    t->req_fd = create_wakeup_fd(&t->req_wr);
+    if (t->req_fd < 0)
+        goto fail;
+    t->wake_fd = create_wakeup_fd(&t->wake_wr);
+    if (t->wake_fd < 0)
+        goto fail;
+
     struct wsap_pty_spec spec = {
         .cols = t->cols,
         .rows = t->rows,
@@ -430,6 +1040,11 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
 
     (void)wsap_vtcore_snapshot_update(t->snapshot, t->core);
     sync_scroll_offset(t);
+
+    t->worker_fd = t->pty.master_fd;
+    if (pthread_create(&t->worker_thread, NULL, term_reader_worker, t) != 0)
+        goto fail;
+    t->worker_active = true;
     return t;
 
 fail:
@@ -441,14 +1056,38 @@ void wsap_term_destroy(struct wsap_term *t)
 {
     if (!t)
         return;
+    /* Stop and join the reader worker before closing master_fd or freeing core. */
+    if (t->worker_active) {
+        atomic_store_explicit(&t->worker_stop, true, memory_order_release);
+        signal_wakeup_fd(t->req_wr);
+        pthread_join(t->worker_thread, NULL);
+        t->worker_active = false;
+    }
+    if (t->sync_init) {
+        close_wakeup_fd(&t->req_fd, &t->req_wr);
+        close_wakeup_fd(&t->wake_fd, &t->wake_wr);
+    }
     wsap_pty_destroy(&t->pty);
     wsap_vtcore_free(t->core);
     wsap_vtcore_snapshot_free(t->snapshot);
     wsap_vtcore_snapshot_free(t->search_snap);
     term_search_cache_free(t->search_cache);
+    if (t->read_buf) {
+        if (t->read_buf_mmap)
+            munmap(t->read_buf, WSAP_TERM_READ_CHUNK);
+        else
+            free(t->read_buf);
+        t->read_buf = NULL;
+    }
+    free(t->pending_title);
     free(t->write_buf);
     free(t->title);
     free(t->last_command);
+    if (t->sync_init) {
+        pthread_mutex_destroy(&t->host_lock);
+        pthread_mutex_destroy(&t->write_lock);
+        t->sync_init = false;
+    }
     free(t);
 }
 
@@ -459,13 +1098,39 @@ int wsap_term_fd(const struct wsap_term *t)
     return t->pty.master_fd;
 }
 
+int wsap_term_wake_fd(const struct wsap_term *t)
+{
+    if (!t || !t->sync_init || !t->worker_active || t->exited || t->wake_fd < 0)
+        return -1;
+    return t->wake_fd;
+}
+
+void wsap_term_set_wake_cb(struct wsap_term *t, void (*cb)(void *ud), void *ud)
+{
+    if (!t || !t->sync_init)
+        return;
+    pthread_mutex_lock(&t->host_lock);
+    t->wake_cb = cb;
+    t->wake_cb_ud = ud;
+    pthread_mutex_unlock(&t->host_lock);
+
+    if (cb && t->worker_active) {
+        bool pending =
+            atomic_load_explicit(&t->feed_seq, memory_order_acquire) != t->last_polled_feed_seq ||
+            atomic_load_explicit(&t->host_mailbox_dirty, memory_order_acquire) ||
+            atomic_load_explicit(&t->worker_eof, memory_order_acquire);
+        if (pending)
+            cb(ud);
+    }
+}
+
 static bool drain_pty_reads(struct wsap_term *t, bool flush_replies,
                             bool *eof, bool *truncated)
 {
-    char buf[WSAP_TERM_READ_CHUNK];
+    char buf[WSAP_TERM_LEGACY_CHUNK];
     bool changed = false;
     int i;
-    for (i = 0; i < WSAP_TERM_MAX_CHUNKS_PER_PUMP; i++) {
+    for (i = 0; i < WSAP_TERM_LEGACY_MAX_CHUNKS; i++) {
         ssize_t n = wsap_pty_read(&t->pty, buf, sizeof(buf));
         if (n > 0) {
             (void)wsap_vtcore_feed(t->core, buf, (size_t)n, 0);
@@ -479,28 +1144,119 @@ static bool drain_pty_reads(struct wsap_term *t, bool flush_replies,
             break;
         }
     }
-    *truncated = (i == WSAP_TERM_MAX_CHUNKS_PER_PUMP && !*eof);
+    *truncated = (i == WSAP_TERM_LEGACY_MAX_CHUNKS && !*eof);
     return changed;
 }
 
-bool wsap_term_pump(struct wsap_term *t)
+static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
 {
     if (!t)
         return false;
 
     bool changed = false;
+    bool event_changed = false;
+    bool exit_changed = false;
+
+    if (t->worker_active) {
+        if (atomic_load_explicit(&t->wake_pending, memory_order_relaxed) != 0)
+            drain_wakeup_fd(t->wake_fd);
+        atomic_store_explicit(&t->wake_pending, 0, memory_order_seq_cst);
+        atomic_thread_fence(memory_order_seq_cst);
+
+        event_changed = term_drain_host_mailbox(t);
+
+        uint64_t seq = atomic_load_explicit(&t->feed_seq, memory_order_acquire);
+        if (seq != t->last_polled_feed_seq) {
+            t->last_polled_feed_seq = seq;
+            t->snapshot_dirty = true;
+            changed = true;
+        }
+
+        if (!update_snapshot) {
+            uint64_t sync_frame =
+                atomic_load_explicit(&t->worker_sync_frame, memory_order_acquire);
+            if (sync_frame != 0u) {
+                uint64_t now = monotonic_ns();
+                if (sync_frame == t->last_sync_frame) {
+                    if (now - t->sync_since_ns >= WSAP_TERM_SYNC_MAX_NS) {
+                        wsap_vtcore_lock(t->core);
+                        wsap_vtcore_sync_end(t->core);
+                        publish_worker_sync_frame(t, 0u);
+                        wsap_vtcore_unlock(t->core);
+                        t->last_sync_frame = 0u;
+                        t->snapshot_dirty = true;
+                        changed = true;
+                    } else {
+                        changed = false;
+                    }
+                } else {
+                    t->last_sync_frame = sync_frame;
+                    t->sync_since_ns = now;
+                }
+            } else {
+                t->last_sync_frame = 0u;
+            }
+        }
+
+        if (!t->exited) {
+            bool eof = atomic_load_explicit(&t->worker_eof, memory_order_acquire);
+            if ((eof || t->pty.pid > 0) && wsap_pty_poll_exit(&t->pty)) {
+                if (!eof && !atomic_load_explicit(&t->worker_end_requested, memory_order_relaxed)) {
+                    atomic_store_explicit(&t->worker_end_requested, true, memory_order_release);
+                    signal_wakeup_fd(t->req_wr);
+                }
+                if (atomic_load_explicit(&t->worker_done, memory_order_acquire)) {
+                    pthread_join(t->worker_thread, NULL);
+                    t->worker_active = false;
+                    event_changed = term_drain_host_mailbox(t) || event_changed;
+                    uint64_t final_seq = atomic_load_explicit(&t->feed_seq, memory_order_acquire);
+                    if (final_seq != t->last_polled_feed_seq) {
+                        t->last_polled_feed_seq = final_seq;
+                        t->snapshot_dirty = true;
+                        changed = true;
+                    }
+                    t->exited = true;
+                    t->exit_status = t->pty.exit_status;
+                    if (t->pty.master_fd >= 0) {
+                        close(t->pty.master_fd);
+                        t->pty.master_fd = -1;
+                    }
+                    t->worker_fd = -1;
+                    wsap_vtcore_lock(t->core);
+                    wsap_vtcore_sync_end(t->core);
+                    publish_worker_sync_frame(t, 0u);
+                    wsap_vtcore_unlock(t->core);
+                    t->last_sync_frame = 0u;
+                    t->snapshot_dirty = true;
+                    exit_changed = true;
+                }
+            }
+        }
+
+        bool any = changed || event_changed || exit_changed;
+        if (update_snapshot) {
+            if (any || t->snapshot_dirty) {
+                uint64_t snap_seq = atomic_load_explicit(&t->feed_seq, memory_order_acquire);
+                if (t->snapshot && wsap_vtcore_snapshot_update(t->snapshot, t->core)) {
+                    t->snapshot_dirty = false;
+                    t->snapshot_feed_seq = snap_seq;
+                }
+                sync_scroll_offset(t);
+                return true;
+            }
+            return false;
+        }
+        return any;
+    }
+
     bool eof = false;
     bool truncated = false;
-
     if (!t->exited)
         (void)write_buf_flush(t);
-
     if (!t->exited && t->pty.master_fd >= 0)
         changed = drain_pty_reads(t, true, &eof, &truncated);
-
     if (!t->exited && !truncated && (eof || t->pty.pid > 0) &&
         wsap_pty_poll_exit(&t->pty)) {
-        /* Drain any output queued between the read loop and waitpid before closing master_fd. */
         if (!eof && t->pty.master_fd >= 0)
             changed = drain_pty_reads(t, false, &eof, &truncated) || changed;
         if (!truncated) {
@@ -514,14 +1270,34 @@ bool wsap_term_pump(struct wsap_term *t)
             changed = true;
         }
     }
-
-    if (changed || t->snapshot_dirty) {
-        if (t->snapshot && wsap_vtcore_snapshot_update(t->snapshot, t->core))
-            t->snapshot_dirty = false;
-        sync_scroll_offset(t);
-        return true;
+    if (t->sync_init)
+        event_changed = term_drain_host_mailbox(t);
+    bool any = changed || event_changed;
+    if (update_snapshot) {
+        if (any || t->snapshot_dirty) {
+            uint64_t snap_seq = t->sync_init
+                ? atomic_load_explicit(&t->feed_seq, memory_order_acquire)
+                : 0u;
+            if (t->snapshot && wsap_vtcore_snapshot_update(t->snapshot, t->core)) {
+                t->snapshot_dirty = false;
+                t->snapshot_feed_seq = snap_seq;
+            }
+            sync_scroll_offset(t);
+            return true;
+        }
+        return false;
     }
-    return false;
+    return any;
+}
+
+bool wsap_term_poll_events(struct wsap_term *t)
+{
+    return term_sync_events(t, false);
+}
+
+bool wsap_term_pump(struct wsap_term *t)
+{
+    return term_sync_events(t, true);
 }
 
 bool wsap_term_resize(struct wsap_term *t, int cols, int rows,
@@ -2354,9 +3130,14 @@ const struct wsap_vtcore_snapshot *wsap_term_snapshot(struct wsap_term *t)
 {
     if (!t || !t->snapshot)
         return NULL;
-    if (t->snapshot_dirty) {
-        if (wsap_vtcore_snapshot_update(t->snapshot, t->core))
+    uint64_t seq = t->sync_init
+        ? atomic_load_explicit(&t->feed_seq, memory_order_acquire)
+        : 0u;
+    if (t->snapshot_dirty || (t->sync_init && seq != t->snapshot_feed_seq)) {
+        if (wsap_vtcore_snapshot_update(t->snapshot, t->core)) {
             t->snapshot_dirty = false;
+            t->snapshot_feed_seq = seq;
+        }
         sync_scroll_offset(t);
     }
     return t->snapshot;
@@ -2374,7 +3155,17 @@ bool wsap_term_run_command(struct wsap_term *t, const char *cmdline)
     t->last_command = saved;
 
     size_t len = strlen(cmdline);
-    if (!write_buf_append(t, cmdline, len) || !write_buf_append(t, "\r", 1))
-        return false;
-    return write_buf_flush(t);
+    if (!t->sync_init) {
+        if (!write_buf_append_locked(t, cmdline, len) || !write_buf_append_locked(t, "\r", 1))
+            return false;
+        return write_buf_flush_locked(t, t->exited ? -1 : t->pty.master_fd) >= 0;
+    }
+    pthread_mutex_lock(&t->write_lock);
+    bool appended = write_buf_append_locked(t, cmdline, len) &&
+                    write_buf_append_locked(t, "\r", 1);
+    int rc = appended ? write_buf_flush_locked(t, t->exited ? -1 : t->pty.master_fd) : -1;
+    pthread_mutex_unlock(&t->write_lock);
+    if (rc == 0 && t->worker_active)
+        signal_wakeup_fd(t->req_wr);
+    return appended && rc >= 0;
 }

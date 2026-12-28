@@ -4,6 +4,9 @@
 #include "terminal/terminal.h"
 
 #include <assert.h>
+#include <dirent.h>
+#include <poll.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -660,6 +663,236 @@ static void test_search_scrollback_10k_and_benchmark(void)
     wsap_term_destroy(t);
 }
 
+static int count_open_fds(void)
+{
+#if defined(__linux__)
+    DIR *d = opendir("/proc/self/fd");
+    if (!d)
+        return -1;
+    int n = 0;
+    while (readdir(d) != NULL)
+        n++;
+    closedir(d);
+    return n;
+#else
+    return -1;
+#endif
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static void on_test_wake_cb(void *ud)
+{
+    _Atomic int *count = ud;
+    atomic_fetch_add_explicit(count, 1, memory_order_relaxed);
+}
+
+static bool wait_wake_until_text(struct wsap_term *t, const char *needle, int timeout_ms)
+{
+    int64_t deadline = now_ms() + timeout_ms;
+    while (now_ms() < deadline) {
+        (void)wsap_term_poll_events(t);
+        if (snapshot_find_text(wsap_term_snapshot(t), needle, NULL, NULL))
+            return true;
+        int wfd = wsap_term_wake_fd(t);
+        if (wfd < 0) {
+            sleep_ms(2);
+            continue;
+        }
+        int rem = (int)(deadline - now_ms());
+        if (rem <= 0)
+            break;
+        struct pollfd pfd = { .fd = wfd, .events = POLLIN };
+        (void)poll(&pfd, 1, rem > 20 ? 20 : rem);
+    }
+    return false;
+}
+
+static void test_wake_fd_and_echo_latency(void)
+{
+    struct wsap_term *t = wsap_term_create(
+        80, 24, NULL, "stty raw -echo; printf 'READY\\r\\n'; exec cat", "Echo");
+    assert(t != NULL);
+    assert(wsap_term_wake_fd(t) >= 0);
+
+    _Atomic int wake_hits = 0;
+    wsap_term_set_wake_cb(t, on_test_wake_cb, &wake_hits);
+    assert(wait_wake_until_text(t, "READY", 3000));
+    assert(atomic_load_explicit(&wake_hits, memory_order_relaxed) > 0);
+
+    double samples_ms[20];
+    for (int i = 0; i < 20; i++) {
+        char marker[32];
+        char payload[40];
+        snprintf(marker, sizeof(marker), "RT_%02d!", i);
+        snprintf(payload, sizeof(payload), "%s\r\n", marker);
+        double t0 = now_sec();
+        assert(wsap_term_send_text(t, payload, strlen(payload)));
+        assert(wait_wake_until_text(t, marker, 2000));
+        samples_ms[i] = (now_sec() - t0) * 1000.0;
+    }
+    qsort(samples_ms, 20, sizeof(samples_ms[0]), cmp_double);
+    double med_ms = (samples_ms[9] + samples_ms[10]) * 0.5;
+    printf("echo_rtt bench: median=%.3f ms p95=%.3f ms max=%.3f ms\n",
+           med_ms, samples_ms[18], samples_ms[19]);
+    assert(med_ms < 10.0);
+
+    wsap_term_set_wake_cb(t, NULL, NULL);
+    wsap_term_destroy(t);
+}
+
+static void test_cooked_pty_throughput_and_exit_drain(void)
+{
+    /* Generate ~16 MiB of cooked ManyLine output followed by a unique end marker. */
+    const size_t line_count = 290000u;
+    const size_t est_bytes = line_count * 57u;
+    struct wsap_term *t = wsap_term_create(
+        120, 36, NULL,
+        "yes 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef | head -n 290000; printf 'END_MARKER_OK\\n'",
+        "Flood");
+    assert(t != NULL);
+
+    double t0 = now_sec();
+    int64_t deadline = now_ms() + 20000;
+    while (!t->exited && now_ms() < deadline) {
+        (void)wsap_term_poll_events(t);
+        if (t->exited)
+            break;
+        int wfd = wsap_term_wake_fd(t);
+        if (wfd >= 0) {
+            struct pollfd pfd = { .fd = wfd, .events = POLLIN };
+            (void)poll(&pfd, 1, 20);
+        } else {
+            sleep_ms(2);
+        }
+    }
+    double elapsed = now_sec() - t0;
+    assert(t->exited);
+    assert(t->exit_status == 0);
+    assert(snapshot_find_text(wsap_term_snapshot(t), "END_MARKER_OK", NULL, NULL));
+    double mib_s = ((double)est_bytes / (1024.0 * 1024.0)) / (elapsed > 0.0 ? elapsed : 1e-6);
+    printf("cooked_manyline_16mib bench: %.2f MiB/s (%.3f s)\n", mib_s, elapsed);
+
+    wsap_term_destroy(t);
+}
+
+static void test_grandchild_holds_slave_open_exit(void)
+{
+    struct wsap_term *t = wsap_term_create(
+        80, 24, NULL, "printf 'CHILD_DONE\\n'; (sleep 10) & exit 7", "Grandchild");
+    assert(t != NULL);
+    int64_t start = now_ms();
+    assert(pump_until_exit(t, 3000));
+    assert(now_ms() - start < 2000);
+    assert(t->exit_status == 7);
+    assert(snapshot_find_text(wsap_term_snapshot(t), "CHILD_DONE", NULL, NULL));
+    start = now_ms();
+    wsap_term_destroy(t);
+    assert(now_ms() - start < 2000);
+}
+
+static void test_concurrent_resize_title_bell_reply(void)
+{
+    struct wsap_term *t = wsap_term_create(
+        80, 24, NULL,
+        "stty -echo; i=0; while [ $i -lt 400 ]; do "
+        "printf '\\033]0;TITLE_%d\\007\\007\\033[6nLINE_%04d abcdefghijklmnopqrstuvwxyz\\n' $i $i; "
+        "i=$((i+1)); done; printf 'STRESS_DONE\\n'",
+        "Stress");
+    assert(t != NULL);
+
+    int toggle = 0;
+    struct wsap_term_match matches[16];
+    int64_t deadline = now_ms() + 10000;
+    while (!t->exited && now_ms() < deadline) {
+        (void)wsap_term_poll_events(t);
+        (void)wsap_term_snapshot(t);
+        if ((toggle & 7) == 0)
+            (void)wsap_term_resize(t, (toggle & 8) ? 90 : 70, (toggle & 8) ? 28 : 20, 8, 16);
+        bool trunc = false;
+        (void)wsap_term_search_scrollback(t, "LINE_", false, matches, 16, &trunc);
+        toggle++;
+        int wfd = wsap_term_wake_fd(t);
+        if (wfd >= 0 && !t->exited) {
+            struct pollfd pfd = { .fd = wfd, .events = POLLIN };
+            (void)poll(&pfd, 1, 2);
+        }
+    }
+    assert(t->exited);
+    assert(t->exit_status == 0);
+    assert(t->bell_pending);
+    assert(t->title && strncmp(t->title, "TITLE_", 6) == 0);
+    assert(snapshot_find_text(wsap_term_snapshot(t), "STRESS_DONE", NULL, NULL));
+    wsap_term_destroy(t);
+}
+
+static void test_flood_coalescing_preserves_dsr_and_exit(void)
+{
+    /* Burst >64 KiB to enter flood coalescing, then immediately issue DSR and
+     * verify prompt reply + final marker drain before exit. */
+    struct wsap_term *t = wsap_term_create(
+        120, 36, NULL,
+        "stty raw -echo; "
+        "yes 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef | head -n 4000; "
+        "printf '\\033[5nFLOOD_TAIL_OK\\r\\n'; "
+        "read -r -n 4 reply; "
+        "case \"$reply\" in *'0n') printf 'DSR_OK\\r\\n'; exit 0;; *) exit 9;; esac",
+        "Coalesce");
+    assert(t != NULL);
+
+    _Atomic int wake_hits = 0;
+    wsap_term_set_wake_cb(t, on_test_wake_cb, &wake_hits);
+
+    int64_t deadline = now_ms() + 10000;
+    while (!t->exited && now_ms() < deadline) {
+        (void)wsap_term_poll_events(t);
+        if (t->exited)
+            break;
+        int wfd = wsap_term_wake_fd(t);
+        if (wfd >= 0) {
+            struct pollfd pfd = { .fd = wfd, .events = POLLIN };
+            (void)poll(&pfd, 1, 20);
+        } else {
+            sleep_ms(2);
+        }
+    }
+    assert(t->exited);
+    assert(t->exit_status == 0);
+    assert(atomic_load_explicit(&wake_hits, memory_order_relaxed) > 0);
+    const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(t);
+    assert(snapshot_find_text(snap, "FLOOD_TAIL_OK", NULL, NULL));
+    assert(snapshot_find_text(snap, "DSR_OK", NULL, NULL));
+    wsap_term_set_wake_cb(t, NULL, NULL);
+    wsap_term_destroy(t);
+}
+
+static void test_rapid_create_destroy_no_fd_leak(void)
+{
+    /* Warm up once before measuring baseline fd count. */
+    struct wsap_term *warm = wsap_term_create(80, 24, NULL, "exec sleep 1", NULL);
+    assert(warm != NULL);
+    wsap_term_destroy(warm);
+
+    int fds_before = count_open_fds();
+    for (int i = 0; i < 16; i++) {
+        struct wsap_term *t = wsap_term_create(
+            80, 24, NULL, (i & 1) ? "exec yes FLOOD_TEST_LINE" : "exec sleep 5", "Leak");
+        assert(t != NULL);
+        if (i & 1)
+            (void)wsap_term_poll_events(t);
+        wsap_term_destroy(t);
+    }
+    int fds_after = count_open_fds();
+    if (fds_before >= 0 && fds_after >= 0) {
+        assert(fds_after == fds_before);
+    }
+}
+
 int main(void)
 {
     test_spawn_and_capture();
@@ -669,6 +902,12 @@ int main(void)
     test_pty_env_cwd_and_destroy();
     test_search_scrollback_features();
     test_search_scrollback_10k_and_benchmark();
+    test_wake_fd_and_echo_latency();
+    test_cooked_pty_throughput_and_exit_drain();
+    test_grandchild_holds_slave_open_exit();
+    test_concurrent_resize_title_bell_reply();
+    test_flood_coalescing_preserves_dsr_and_exit();
+    test_rapid_create_destroy_no_fd_leak();
     puts("terminal_test: PASS");
     return 0;
 }

@@ -1,6 +1,7 @@
 #ifndef WSAP_UI_WORKSPACE_H
 #define WSAP_UI_WORKSPACE_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -630,6 +631,25 @@ typedef struct wsap_ide {
     wui_tk_input *dock_search_input;
     wui_tk_input *dock_commit_input;
     wui_tk_input *dock_watch_input;
+    /* Cached chrome inputs for wsap_ide_sync_chrome() early-return. */
+    bool chrome_cache_valid;
+    unsigned chrome_state;
+    int chrome_width;
+    bool chrome_transparent;
+    bool chrome_left_dock_open;
+    float chrome_ui_font_size;
+    int chrome_overlay_h;
+    int chrome_overlay_ctrl_r;
+    bool chrome_rounded;
+    bool chrome_controls_hidden;
+    bool chrome_maximized;
+    bool chrome_compact;
+    /* Coalesced wakeup descriptor signaled by terminal reader threads. */
+    int term_wake_rd;
+    int term_wake_wr;
+    int term_wake_watch;
+    bool term_wake_ready;
+    _Atomic int term_wake_pending;
 } wsap_ide;
 
 /* Destroys every child of parent without destroying parent. Accepts NULL. */
@@ -830,6 +850,20 @@ void wsap_ide_resize_bottom_dock(wsap_ide *ide, int delta, bool reset);
  * at now_ms. Returns now_ms while animating (requesting the next display
  * refresh), or 0 when all docks are settled. */
 uint64_t wsap_ide_tick_dock_anims(wsap_ide *ide, uint64_t now_ms);
+
+/* Registers a coalesced wakeup fd on loop for integrated terminal reader
+ * threads and attaches existing terminals to it. Returns false if ide or loop
+ * is NULL or creating the wakeup descriptor/watch fails. */
+bool wsap_ide_attach_term_wake(wsap_ide *ide, struct yasl_loop *loop);
+
+/* Polls integrated terminal events without forcing immediate snapshot rebuilds.
+ * Returns true if any visible terminal view needs a redraw. */
+bool wsap_ide_poll_terminals(wsap_ide *ide);
+
+/* Returns a lightweight signature covering live terminal view pointers,
+ * bounds, visibility, and assigned grid slots for detecting deferred layout
+ * changes across scene build without locking wsap_vtcore. */
+uint64_t wsap_ide_term_layout_sig(const wsap_ide *ide);
 
 /* Polls non-blocking PTY, LSP, and DAP file descriptors. Returns true if UI changed. */
 bool wsap_ide_poll_io(wsap_ide *ide);

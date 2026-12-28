@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <wui_tk/grid.h>
 #include <wui_tk/view.h>
 
 #include "terminal/terminal.h"
@@ -16,6 +17,42 @@ struct wsap_term_render_cache;
 /* Invoked when the user Ctrl+Clicks a detected file:line[:col] reference. */
 typedef void (*wsap_term_open_file_cb)(void *ud, const char *path,
                                        uint32_t line, uint32_t col);
+
+/* Sentinel indicating that a terminal view renders through scene text runs
+ * rather than an embedded wui_tk_grid_frame slot. */
+#define WSAP_TERM_GRID_SLOT_NONE UINT32_MAX
+
+/* Maximum number of simultaneously visible terminal grid slots collected into
+ * one wsap_term_grid_batch. */
+#define WSAP_TERM_MAX_GRID_SLOTS 16u
+
+/* Immutable per-frame terminal snapshot metadata borrowed by wui_tk_grid_view
+ * callbacks during wui_tk_renderer_draw_grid(). */
+typedef struct wsap_term_grid_entry {
+    const struct wsap_vtcore_snapshot *snap;
+    int cols;
+    int rows;
+    uint64_t palette_gen;
+    uint32_t default_fg;
+    uint32_t default_bg;
+    uint32_t cursor_color;
+    uint32_t selection_fg;
+    uint32_t selection_bg;
+    int cursor_x;
+    int cursor_y;
+    int cursor_style;
+    bool has_selection;
+    bool reverse_video;
+    bool blink_on;
+} wsap_term_grid_entry;
+
+/* Frame-scoped array of embedded terminal grid views passed to
+ * wui_tk_grid_frame.grid_slots. Zero-initialized storage is valid. */
+typedef struct wsap_term_grid_batch {
+    wsap_term_grid_entry entries[WSAP_TERM_MAX_GRID_SLOTS];
+    wui_tk_grid_view views[WSAP_TERM_MAX_GRID_SLOTS];
+    uint32_t count;
+} wsap_term_grid_batch;
 
 /* Retained wui_tk widget hosting an interactive wsap_vtcore terminal session. */
 typedef struct wsap_terminal_view {
@@ -90,6 +127,12 @@ typedef struct wsap_terminal_view {
     uint64_t render_cache_hits;
     uint64_t render_cache_misses;
     uint64_t render_cache_rotations;
+    /* Embedded wui_tk_grid_frame slot state (WSAP_TERM_GRID_SLOT_NONE disables). */
+    bool grid_enabled;
+    uint32_t grid_slot;
+    uint32_t last_margin_bg;
+    wui_tk_grid_font grid_font;
+    uint64_t grid_font_epoch;
 } wsap_terminal_view;
 
 /* Initializes caller-owned storage for a terminal view bound to term. The view
@@ -141,5 +184,15 @@ void wsap_terminal_view_send_text(struct wsap_terminal_view *tv,
  * hairline on the active pane, subtle dimming overlay on inactive panes).
  * Safe on NULL. */
 void wsap_terminal_view_set_active(struct wsap_terminal_view *tv, bool active);
+
+/* Walks visible wsap_terminal_view widgets under root, enables grid-slot mode
+ * on each with stable indices in [0, WSAP_TERM_MAX_GRID_SLOTS), populates
+ * batch with borrowed wui_tk_grid_view descriptors valid until the next
+ * snapshot update or terminal destruction, and sets batch->count. Call on the
+ * UI thread after wui_tk_surface_prepare() and before building the scene, and
+ * again after scene build if deferred layout can move or resize a terminal.
+ * Retains no widget pointers in batch after returning. Safe on NULL inputs. */
+void wsap_terminal_view_collect_grids(wui_tk_widget *root,
+                                      wsap_term_grid_batch *batch);
 
 #endif /* WSAP_UI_TERMINAL_VIEW_H */

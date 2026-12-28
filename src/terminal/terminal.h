@@ -3,8 +3,11 @@
 
 #include "terminal/pty.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <wsap_vtcore/wsap_vtcore.h>
 
 #ifdef __cplusplus
@@ -48,6 +51,41 @@ struct wsap_term {
     bool vi_pending_g;
     struct wsap_vtcore_snapshot *search_snap;
     struct wsap_term_search_cache *search_cache;
+
+    /* Dedicated reader worker and synchronized mailbox state (initialized only
+     * when sync_init is true). */
+    bool sync_init;
+    bool worker_active;
+    bool read_buf_mmap;
+    pthread_t worker_thread;
+    pthread_mutex_t write_lock;
+    pthread_mutex_t host_lock;
+    char *read_buf;
+    int worker_fd;
+    int req_fd;
+    int req_wr;
+    int wake_fd;
+    int wake_wr;
+    void (*wake_cb)(void *ud);
+    void *wake_cb_ud;
+    _Atomic int wake_pending;
+    _Atomic bool worker_stop;
+    _Atomic bool worker_end_requested;
+    _Atomic bool worker_eof;
+    _Atomic bool worker_done;
+    _Atomic bool write_pending;
+    _Atomic bool host_mailbox_dirty;
+    _Atomic uint64_t feed_seq;
+    _Atomic uint64_t worker_sync_frame;
+    char *pending_title;
+    size_t pending_title_len;
+    size_t pending_title_cap;
+    bool has_pending_title;
+    bool pending_bell;
+    uint64_t last_polled_feed_seq;
+    uint64_t snapshot_feed_seq;
+    uint64_t last_sync_frame;
+    uint64_t sync_since_ns;
 };
 
 /* Scrollback search match anchored by row indices measured upward from the
@@ -76,10 +114,28 @@ void wsap_term_destroy(struct wsap_term *t);
  * or the child process has exited. */
 int wsap_term_fd(const struct wsap_term *t);
 
-/* Flushes queued writes, reads available PTY output into wsap_vtcore, flushes
- * generated terminal replies, checks child exit status, and refreshes the
- * cached snapshot when output or state changes occur. Returns true if the
- * screen content changed or the child exited during this call. */
+/* Returns a nonblocking descriptor that becomes readable when the reader worker
+ * parses output, queues a title/bell event, or finishes draining on EOF.
+ * Returns -1 if t is NULL, exited, or has no reader worker. */
+int wsap_term_wake_fd(const struct wsap_term *t);
+
+/* Installs or clears an external wakeup callback invoked from the reader worker
+ * when new output, host events, or EOF become pending. The callback must be
+ * async-light (for example writing to an eventfd) and must never call back into
+ * t or wsap_vtcore. Passing NULL clears the callback. Keep ud valid until
+ * cleared or wsap_term_destroy() returns. Safe on NULL t. */
+void wsap_term_set_wake_cb(struct wsap_term *t, void (*cb)(void *ud), void *ud);
+
+/* Drains queued wakeups and mailbox events, checks child exit status, and
+ * marks snapshot_dirty without rebuilding the cached snapshot. Returns true
+ * when visible output, title/bell events, or exit state changed (coalescing
+ * active mode 2026 synchronized output frames up to 1 second). */
+bool wsap_term_poll_events(struct wsap_term *t);
+
+/* Flushes queued writes, drains pending reader worker updates (or reads PTY
+ * output directly when running without a worker), checks child exit status, and
+ * refreshes the cached snapshot when output or state changes occur. Returns
+ * true if the screen content changed or the child exited during this call. */
 bool wsap_term_pump(struct wsap_term *t);
 
 /* Resizes both wsap_vtcore and the underlying PTY. cell_w and cell_h specify

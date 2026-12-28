@@ -7,7 +7,10 @@
 #include <unistd.h>
 
 #include <wui_tk/font.h>
+#include <wui_tk/grid.h>
+#include <wui_tk/render.h>
 #include <wui_tk/scene.h>
+#include <wui_tk/widgets.h>
 
 #include "ui/terminal_view.h"
 
@@ -571,6 +574,273 @@ static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
     wsap_term_destroy(term);
 }
 
+static uint32_t sample_px(const uint32_t *px, int stride, int x, int y)
+{
+    return px[(size_t)y * (size_t)stride + (size_t)x];
+}
+
+static bool rect_has_color(const uint32_t *px, int stride, int w, int h,
+                           wui_tk_rect2i r, uint32_t target)
+{
+    int x0 = r.x < 0 ? 0 : r.x;
+    int y0 = r.y < 0 ? 0 : r.y;
+    int x1 = r.x + r.width > w ? w : r.x + r.width;
+    int y1 = r.y + r.height > h ? h : r.y + r.height;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            if (sample_px(px, stride, x, y) == target) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static struct wsap_term *make_test_term(int cols, int rows)
+{
+    struct wsap_vtcore_options opt = {
+        .size = { cols, rows },
+        .scrollback = 500,
+    };
+    struct wsap_term *term = calloc(1u, sizeof(*term));
+    assert(term != NULL);
+    term->core = wsap_vtcore_new(&opt);
+    term->snapshot = wsap_vtcore_snapshot_new();
+    term->pty.master_fd = -1;
+    term->pty.pid = -1;
+    term->cols = cols;
+    term->rows = rows;
+    assert(term->core && term->snapshot);
+    return term;
+}
+
+static void render_grid_cpu_scene(wui_tk_renderer *rend, wui_tk_surface *surface,
+                                  wui_tk_widget *root, wsap_term_grid_batch *batch,
+                                  wui_tk_framebuffer_history *hist,
+                                  uint32_t *px, int w, int h, bool repaint,
+                                  wui_tk_scene *out_scene)
+{
+    wui_tk_surface_prepare(surface);
+    wsap_terminal_view_collect_grids(root, batch);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wsap_terminal_view_collect_grids(root, batch);
+    wui_tk_framebuffer fb = {
+        .pixels = px,
+        .history = hist,
+        .size = { w, h },
+        .fresh = repaint,
+    };
+    wui_tk_grid_frame gf = {
+        .grid = NULL,
+        .grid_slots = batch->count ? batch->views : NULL,
+        .grid_slot_count = batch->count,
+        .ui = &scene,
+        .ui_damage = NULL,
+        .base = 0xFF111111u,
+        .repaint = repaint,
+        .cpu_only = true,
+    };
+    (void)wui_tk_renderer_draw_grid(rend, &fb, &gf);
+    if (out_scene) {
+        *out_scene = scene;
+    } else {
+        wui_tk_scene_destroy(&scene);
+    }
+}
+
+static void test_grid_slot_mode(wui_tk_font_session *fonts)
+{
+    const int W = 960, H = 480;
+    wui_tk_renderer *rend = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .fonts = fonts,
+        .disable_gpu = true,
+    });
+    assert(rend != NULL);
+    uint32_t *px = calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    uint32_t *px_ref = calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    assert(px && px_ref);
+    wui_tk_framebuffer_history hist = {0};
+
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(wsap_theme_at(0), NULL, 13, &sheet));
+    wui_tk_surface_set_sheet(&surface, &sheet);
+
+    wui_tk_widget *root = wui_tk_row_new(NULL);
+    assert(root != NULL);
+    wui_tk_widget_set_class(root, "ide-pane-row");
+    wui_tk_widget *left = wui_tk_column_new(root);
+    wui_tk_widget *right = wui_tk_column_new(root);
+    assert(left && right);
+    wui_tk_widget_set_class(left, "ide-pane");
+    wui_tk_widget_set_class(right, "ide-pane-content");
+
+    struct wsap_term *term0 = make_test_term(80, 20);
+    struct wsap_term *term1 = make_test_term(40, 20);
+    wsap_terminal_view tv0, tv1;
+    wsap_terminal_view_init(&tv0, term0, wsap_theme_at(0), fonts, 14);
+    wsap_terminal_view_init(&tv1, term1, wsap_theme_at(0), fonts, 14);
+    assert(tv0.grid_slot == WSAP_TERM_GRID_SLOT_NONE);
+    assert(tv1.grid_slot == WSAP_TERM_GRID_SLOT_NONE);
+    assert(wui_tk_widget_add_child(left, &tv0.widget));
+    assert(wui_tk_widget_add_child(right, &tv1.widget));
+    assert(wui_tk_surface_set_root(&surface, root));
+
+    /* Verify slot assignment and stability when hiding/showing split pane. */
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(W, H));
+    wui_tk_surface_prepare(&surface);
+    wsap_term_grid_batch batch = {0};
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(batch.count == 2u);
+    assert(tv0.grid_enabled && tv1.grid_enabled);
+    assert(tv0.grid_slot == 0u && tv1.grid_slot == 1u);
+
+    wui_tk_widget_set_hidden(right, true);
+    wui_tk_surface_prepare(&surface);
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(batch.count == 1u);
+    assert(tv0.grid_slot == 0u);
+
+    /* Emit grid-slot op with colored cells, wide CJK, underline/strike, and overlays. */
+    const char sample[] =
+        "\033[2J\033[H\033[38;2;255;64;64;48;2;24;64;120mCOLOR_BG\033[0m "
+        "\033[1mBOLD\033[0m \033[3mITAL\033[0m \033[4:3;58:2::80;255;80mCURLY\033[0m "
+        "\033[4:2mDBL\033[0m \033[9mSTRK\033[0m \xe4\xb8\xad\xe6\x96\x87\r\n"
+        "PLAIN_LINE_FOR_SCROLL_TEST\r\n";
+    assert(wsap_vtcore_feed(term0->core, sample, sizeof(sample) - 1u, 0));
+    term0->snapshot_dirty = true;
+    wsap_term_set_selection(term0, 0, 1, 5, 1);
+    wsap_terminal_view_set_active(&tv0, true);
+    tv0.hover_link_valid = true;
+    tv0.hover_link_row = 1;
+    tv0.hover_link_start = 6;
+    tv0.hover_link_end = 15;
+    wui_tk_widget_focus(&tv0.widget);
+    wui_tk_widget_invalidate_flags(&tv0.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+
+    wui_tk_scene scene = {0};
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, true, &scene);
+    bool saw_slot = false, saw_text_run = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_GRID_SLOT && op->data_offset == 0u) {
+            saw_slot = true;
+        }
+        if (op->kind == WUI_TK_OP_TEXT_RUN) {
+            wui_tk_str s = wui_tk_scene_op_text(&scene, op);
+            if (s.len == 8 && !memcmp(s.data, "COLOR_BG", 8)) {
+                saw_text_run = true;
+            }
+        }
+    }
+    assert(saw_slot && !saw_text_run);
+    wui_tk_scene_destroy(&scene);
+
+    /* Confirm colored background, glyph foreground, and top active hairline rendered. */
+    wui_tk_rect2i row0 = { tv0.pad_x, tv0.pad_y, 8 * tv0.cell_w, tv0.cell_h };
+    assert(rect_has_color(px, W, W, H, row0, 0xFF184078u));
+    assert(rect_has_color(px, W, W, H, row0, 0xFFFF4040u));
+    const wsap_theme *th = wsap_theme_at(0);
+    assert(sample_px(px, W, W / 2, 0) != wui_tk_color_to_argb32(th->panel));
+
+    /* Verify incremental 1-line scroll matches a full repaint frame pixel-for-pixel. */
+    const char next_ln[] = "INCREMENTAL_SCROLL_CHECK_LINE_42\r\n";
+    assert(wsap_vtcore_feed(term0->core, next_ln, sizeof(next_ln) - 1u, 0));
+    term0->snapshot_dirty = true;
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, false, NULL);
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px_ref, W, H, true, NULL);
+    assert(memcmp(px, px_ref, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+
+    /* Verify HiDPI scale change updates grid_font.scale_120 and integer cell metrics. */
+    const float scales[] = { 1.25f, 1.5f, 2.0f, 1.0f };
+    for (size_t si = 0u; si < sizeof(scales) / sizeof(scales[0]); si++) {
+        float sc = scales[si];
+        wui_tk_font_begin_frame(fonts, sc);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = sc });
+        wui_tk_surface_prepare(&surface);
+        wsap_terminal_view_collect_grids(root, &batch);
+        assert(tv0.grid_font.scale_120 == (uint32_t)lroundf(sc * 120.0f));
+        assert(tv0.cell_w > 0 && tv0.cell_h > 0);
+        assert(tv0.mono.advance == (float)tv0.cell_w);
+        assert(term0->cell_w == tv0.cell_w && term0->cell_h == tv0.cell_h);
+    }
+
+    /* Unhide second split pane and verify both render independently. */
+    wui_tk_widget_set_hidden(right, false);
+    const char split_msg[] = "\033[2J\033[H\033[48;2;20;100;40mSPLIT_RIGHT\033[0m";
+    assert(wsap_vtcore_feed(term1->core, split_msg, sizeof(split_msg) - 1u, 0));
+    term1->snapshot_dirty = true;
+    wsap_terminal_view_set_active(&tv0, false);
+    wsap_terminal_view_set_active(&tv1, true);
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, true, NULL);
+    assert(batch.count == 2u);
+    assert(tv0.grid_slot == 0u && tv1.grid_slot == 1u);
+    wui_tk_rect2i right_row0 = {
+        tv1.widget.bounds.x + tv1.pad_x,
+        tv1.widget.bounds.y + tv1.pad_y,
+        11 * tv1.cell_w,
+        tv1.cell_h,
+    };
+    assert(rect_has_color(px, W, W, H, right_row0, 0xFF146428u));
+
+    /* Verify overlays (search highlights, vi mode pill, exit badge, modal rect) draw above grid. */
+    tv0.search_matches = calloc(1u, sizeof(*tv0.search_matches));
+    assert(tv0.search_matches != NULL);
+    tv0.search_match_cap = 1u;
+    tv0.search_match_count = 1u;
+    tv0.search_matches[0] = (struct wsap_term_match){
+        .hist_row = term0->rows - 1, .start_col = 0, .end_col = 4, .end_hist_row = term0->rows - 1,
+    };
+    tv0.search_current = 0u;
+    wsap_term_toggle_vi_mode(term0);
+    term0->exited = true;
+    term0->exit_status = 7;
+    wui_tk_widget_invalidate_flags(&tv0.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, true, &scene);
+    assert(scene.op_count > 0u);
+    wui_tk_scene_destroy(&scene);
+    term0->exited = false;
+    wsap_term_toggle_vi_mode(term0);
+
+    /* Verify dynamic OSC 11 background requests a paint frame and updates both
+     * grid and margin strips without re-invalidating on an unchanged frame. */
+    wsap_terminal_view_set_active(&tv0, true);
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, false, NULL);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    const char osc11[] = "\033]11;#224466\007";
+    assert(wsap_vtcore_feed(term0->core, osc11, sizeof(osc11) - 1u, 0));
+    term0->snapshot_dirty = true;
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(tv0.last_margin_bg == 0xFF224466u);
+    assert(wui_tk_surface_take_frame_request(&surface));
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, false, NULL);
+    assert(sample_px(px, W, 1, H - 1) == 0xFF224466u);
+    assert(sample_px(px, W, tv0.pad_x / 2, H / 2) == 0xFF224466u);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(!wui_tk_surface_frame_pending(&surface));
+
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_remove_child(left, &tv0.widget);
+    wui_tk_widget_remove_child(right, &tv1.widget);
+    wui_tk_widget_destroy(root);
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_terminal_view_destroy(&tv0);
+    wsap_terminal_view_destroy(&tv1);
+    wsap_term_destroy(term0);
+    wsap_term_destroy(term1);
+    wui_tk_framebuffer_history_release(&hist);
+    wui_tk_renderer_destroy(rend);
+    free(px);
+    free(px_ref);
+}
+
 int main(void)
 {
     char reply[64];
@@ -606,6 +876,7 @@ int main(void)
     free(term.write_buf);
 
     test_render_cache_spans_tick_and_search(fonts);
+    test_grid_slot_mode(fonts);
     wui_tk_font_done_session(fonts);
     puts("ui_terminal_scale_test: PASS");
     return 0;
