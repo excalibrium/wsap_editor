@@ -1,5 +1,11 @@
 option('tests', type: 'boolean', value: true, description: 'Build unit and integration tests')
-option('vulkan_render', type: 'feature', value: 'auto', description: 'Enable Vulkan GPU rendering via wui_tk')
+option(
+    'enabled_renderers',
+    type: 'array',
+    choices: ['auto', 'cpu', 'metal', 'vulkan'],
+    value: ['auto'],
+    description: 'Rendering backends for wui_tk: auto, cpu, metal, or vulkan. CPU is always included; auto includes Metal on macOS and optional Vulkan on Linux',
+)
 option('dev_paths', type: 'boolean', value: true, description: 'Embed source asset directories for local development')
 option('tree_sitter', type: 'feature', value: 'auto', description: 'Enable tree-sitter syntax parsing')
 option('git', type: 'feature', value: 'auto', description: 'Enable libgit2 Git integration')

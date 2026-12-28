@@ -120,28 +120,24 @@ if rsvg_dep.found() and cairo_dep.found()
 endif
 add_project_arguments(feature_defines, language: 'c')
 
-vulkan_opt = get_option('vulkan_render')
-vulkan_str = 'auto'
-if vulkan_opt.enabled()
-    vulkan_str = 'enabled'
-elif vulkan_opt.disabled()
-    vulkan_str = 'disabled'
-endif
+# wui_tk declares the same enabled_renderers option with yield: true, so the
+# toolkit inherits this project's value and follows reconfiguration.
 wui_tk_options = [
     'tests=false',
     'host_sdl3=disabled',
     'host_yasl=enabled',
-    'vulkan_render=' + vulkan_str,
     'json=enabled',
     'accessibility=disabled',
     'cell_grid=enabled',
-    'cpu_render=enabled',
     'yasl:default_library=static',
     'yasl:install=false',
     'yasl:tests=false',
     'yasl:examples=false',
 ]
 wui_tk_sub = subproject('wui_tk', default_options: wui_tk_options)
+if wui_tk_sub.get_variable('enabled_renderers', ['']) != get_option('enabled_renderers')
+    error('wui_tk enabled_renderers does not match enabled_renderers=' + ','.join(get_option('enabled_renderers')) + '. Refresh the downloaded wui_tk subproject, or remove an explicit conflicting -Dwui_tk:enabled_renderers override.')
+endif
 wui_tk_base_dep = dependency('wui_tk-base')
 wui_tk_scene_dep = dependency('wui_tk-scene')
 wui_tk_font_dep = dependency('wui_tk-font')
@@ -150,12 +146,23 @@ wui_tk_ui_dep = dependency('wui_tk-ui')
 wui_tk_host_yasl_dep = dependency('wui_tk-host-yasl')
 yasl_dep = dependency('yasl')
 
-vtcore_sub = subproject('wsap_vtcore', default_options: [
+vtcore_options = [
     'default_library=static',
     'tests=false',
-])
+]
+if system == 'darwin'
+    # wsap_vtcore enables LTO by default. On macOS the C compiler (Apple
+    # clang) can differ from the clang/libLTO driving the link (for example
+    # Homebrew LLVM), and Apple clang's __chkstk_darwin bitcode is rejected
+    # by newer upstream libLTO. b_lto covers the direct symlink layout and
+    # term:b_lto the wrapped bridge; keep both native on Darwin.
+    vtcore_options += ['b_lto=false', 'term:b_lto=false']
+endif
+vtcore_sub = subproject('wsap_vtcore', default_options: vtcore_options)
 vtcore_dep = dependency('wsap_vtcore')
 
+has_cpu_render = wui_tk_sub.get_variable('has_cpu_render')
+has_metal = wui_tk_sub.get_variable('has_metal')
 has_vulkan = wui_tk_sub.get_variable('has_vulkan')
 if has_vulkan
     vulkan_dep = dependency('vulkan', version: '>=1.3.0')
@@ -188,6 +195,8 @@ install_subdir('assets/keymaps', install_dir: get_option('datadir') / 'wsap_edit
 summary({
     'wui_tk': true,
     'YASL': true,
+    'CPU render': has_cpu_render,
+    'Metal': has_metal,
     'Vulkan': has_vulkan,
     'wsap_vtcore': true,
     'yyjson': yyjson_dep.found(),

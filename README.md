@@ -26,17 +26,19 @@ meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
+On macOS, if a build directory was configured before `wsap_vtcore` LTO was disabled, refresh its cached option before rebuilding: run `meson configure build -Dterm:b_lto=false` for the wrapped bridge layout or `meson configure build -Dwsap_vtcore:b_lto=false` for the direct `wsap_vtcore` symlink. Fresh configurations apply this automatically.
+
 | Dependency | Use |
 |---|---|
 | Meson 1.6 or newer, Ninja, a C23 compiler, Python 3.10 or newer, `yyjson` | Build tools, embedded assets, and JSON parsing |
 | `wui_tk`, its vendored YASL, and `wsap_vtcore` | Required subprojects. Install Git for wrap downloads and the toolkit's font and desktop backend dependencies. |
-| Vulkan | Optional GPU rendering. Set `-Dvulkan_render=disabled` for a CPU-only build. |
+| Vulkan, Metal | Optional GPU rendering. Set `-Denabled_renderers=cpu` for a CPU-only build. |
 | `libarchive` | Optional local VSIX snippet import |
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
 | Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
 | `libpng`, `libjpeg`, `libwebp`, `librsvg-2.0`, Cairo | Optional image previews |
 
-Meson prints detected features during setup. Tests and source-tree asset paths default to enabled. Keep `dev_paths` enabled when running the keymap tests. Archive tests use the `zip`, `unzip`, and `tar` commands.
+Meson prints detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`; `auto` must stand alone. The default `auto` uses Metal on macOS, tries Vulkan on Linux when its build dependencies are available, and always includes the CPU renderer. An explicit GPU choice, such as `-Denabled_renderers=metal` or `-Denabled_renderers=metal,cpu`, also includes the CPU renderer; use `-Denabled_renderers=cpu` for a CPU-only build. `metal` is available only on macOS and `vulkan` only on Linux. Tests and source-tree asset paths default to enabled. Keep `dev_paths` enabled when running the keymap tests. Archive tests use the `zip`, `unzip`, and `tar` commands.
 
 ## Run
 

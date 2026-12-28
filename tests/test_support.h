@@ -90,6 +90,14 @@ static inline char *test_temp_dir_create(char *buffer, size_t capacity, const ch
     int written = snprintf(buffer, capacity, "%s/%s-XXXXXX", base, label);
     assert(written > 0 && (size_t)written < capacity);
     assert(mkdtemp(buffer) != NULL);
+#if defined(__APPLE__)
+    /* macOS TMPDIR usually lives under /var, while APIs that canonicalize
+     * paths return /private/var. Keep test paths canonical on both sides. */
+    char resolved[PATH_MAX];
+    assert(realpath(buffer, resolved) != NULL);
+    written = snprintf(buffer, capacity, "%s", resolved);
+    assert(written > 0 && (size_t)written < capacity);
+#endif
     return buffer;
 }
 

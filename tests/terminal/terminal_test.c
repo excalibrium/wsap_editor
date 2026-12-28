@@ -194,7 +194,7 @@ static void test_send_keystroke_and_key(void)
     /* Verify keystroke parsing of navigation, escape, alt, and hyphen keys. */
     struct wsap_term *echo = wsap_term_create(
         80, 24, NULL,
-        "stty raw -echo; printf 'READY\\r\\n'; od -An -tx1 -N 11", NULL);
+        "stty raw -echo; printf 'READY\\r\\n'; od -An -tx1 -N 11 | tr -s '[:space:]' ' '", NULL);
     assert(echo != NULL);
     assert(pump_until_text(echo, "READY", 3000, NULL, NULL));
     assert(wsap_term_send_keystroke_spec(echo, "alt-b"));      /* 1b 62 (2) */
@@ -210,7 +210,7 @@ static void test_send_keystroke_and_key(void)
     /* Verify bracketed paste wrapping honors mode 2004 from wsap_vtcore. */
     struct wsap_term *bp = wsap_term_create(
         80, 24, NULL,
-        "stty raw -echo; printf 'READY\\r\\n'; od -An -tx1 -N 14", NULL);
+        "stty raw -echo; printf 'READY\\r\\n'; od -An -tx1 -N 14 | tr -s '[:space:]' ' '", NULL);
     assert(bp != NULL);
     assert(pump_until_text(bp, "READY", 3000, NULL, NULL));
     static const char enable_bp[] = "\033[?2004h";

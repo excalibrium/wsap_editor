@@ -1,5 +1,9 @@
 fs = import('fs')
 
+# Tests set feature-test macros such as _POSIX_C_SOURCE, which hide Darwin
+# extensions like mkdtemp on macOS unless _DARWIN_C_SOURCE is requested.
+test_support_args = system == 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []
+
 editor_test_src = files(
     'editor/annotations_test.c',
     'editor/document_test.c',
@@ -21,6 +25,7 @@ foreach source : editor_test_src
     test(name, executable(name, source,
                           link_with: editor_lib,
                           include_directories: inc,
+                          c_args: test_support_args,
                           dependencies: core_deps))
 endforeach
 
@@ -44,6 +49,7 @@ foreach source : ide_test_src
     test(name, executable(name, source,
                           link_with: [ide_lib, editor_lib],
                           include_directories: inc,
+                          c_args: test_support_args,
                           dependencies: feature_deps))
 endforeach
 
@@ -52,6 +58,7 @@ terminal_test = executable(
     files('terminal/terminal_test.c'),
     link_with: terminal_lib,
     include_directories: inc,
+    c_args: test_support_args,
     dependencies: [core_deps, vtcore_dep, util_dep],
 )
 test('terminal_test', terminal_test)
@@ -71,5 +78,6 @@ foreach source : ui_test_src
     test(name, executable(name, source,
                           link_with: [ui_lib, ide_lib, terminal_lib, editor_lib],
                           include_directories: inc,
+                          c_args: test_support_args,
                           dependencies: ui_deps))
 endforeach
