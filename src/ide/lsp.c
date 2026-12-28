@@ -1070,6 +1070,15 @@ static void parse_initialize_capabilities(wsap_lsp_client *client,
     }
 }
 
+static open_doc *doc_find(wsap_lsp_client *client, const char *uri)
+{
+    for (size_t i = 0; i < client->doc_count; i++) {
+        if (strcmp(client->docs[i].uri, uri) == 0)
+            return &client->docs[i];
+    }
+    return NULL;
+}
+
 static void dispatch_message(wsap_lsp_client *client, const char *json, size_t len)
 {
     yyjson_doc *doc = yyjson_read(json, len, 0);
@@ -1127,6 +1136,14 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
         if (strcmp(method, "textDocument/publishDiagnostics") == 0 &&
             client->callbacks.on_diagnostics && yyjson_is_obj(params)) {
             const char *uri = yyjson_get_str(yyjson_obj_get(params, "uri"));
+            yyjson_val *version = yyjson_obj_get(params, "version");
+            if (uri && yyjson_is_int(version)) {
+                const open_doc *tracked = doc_find(client, uri);
+                if (tracked && yyjson_get_sint(version) < tracked->version) {
+                    yyjson_doc_free(doc);
+                    return;
+                }
+            }
             yyjson_val *darr = yyjson_obj_get(params, "diagnostics");
             size_t n = yyjson_is_arr(darr) ? yyjson_arr_size(darr) : 0;
             wsap_lsp_diagnostic *diags = n ? calloc(n, sizeof(*diags)) : NULL;
@@ -1759,15 +1776,6 @@ int wsap_lsp_poll(wsap_lsp_client *client)
     return dispatched;
 }
 
-static open_doc *doc_find(wsap_lsp_client *client, const char *uri)
-{
-    for (size_t i = 0; i < client->doc_count; i++) {
-        if (strcmp(client->docs[i].uri, uri) == 0)
-            return &client->docs[i];
-    }
-    return NULL;
-}
-
 static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,
                                int32_t version)
 {
@@ -1926,6 +1934,9 @@ bool wsap_lsp_did_open(wsap_lsp_client *client, const char *uri,
 {
     if (!client || !uri || !language_id || !text)
         return false;
+    /* Selecting a tab can revisit the same document on a warm server. */
+    if (doc_find(client, uri))
+        return true;
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
     if (!mdoc)
         return false;

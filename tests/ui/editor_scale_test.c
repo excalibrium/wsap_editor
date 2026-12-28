@@ -61,6 +61,60 @@ static void check_scale(wsap_editor_view *view, wui_tk_surface *surface,
     wui_tk_scene_destroy(&scene);
 }
 
+static bool scene_has_caret(wui_tk_surface *surface, int height)
+{
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    bool found = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.width == 2 &&
+            op->bounds_px.height == height - 2) found = true;
+    }
+    wui_tk_scene_destroy(&scene);
+    return found;
+}
+
+static void check_caret_focus(wui_tk_font_session *fonts)
+{
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, NULL, fonts, 14));
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(640, 400));
+    wui_tk_surface_tick(&surface, 1000u);
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!scene_has_caret(&surface, view.line_h));
+
+    wui_tk_widget_focus(&view.widget);
+    wui_tk_surface_tick(&surface, 1100u);
+    assert(scene_has_caret(&surface, view.line_h));
+    assert(wui_tk_surface_next_deadline(&surface) == 1630u);
+    wui_tk_surface_tick(&surface, 1630u);
+    assert(!scene_has_caret(&surface, view.line_h));
+
+    wui_tk_ui_event focus = wui_tk_ui_event_window_focus(false, 1700u);
+    wui_tk_surface_deliver_window_focus(&surface, &view.widget, &focus);
+    assert(wui_tk_widget_has_focus(&view.widget));
+    wui_tk_surface_tick(&surface, 2200u);
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    assert(!scene_has_caret(&surface, view.line_h));
+    focus = wui_tk_ui_event_window_focus(true, 2300u);
+    wui_tk_surface_deliver_window_focus(&surface, &view.widget, &focus);
+    wui_tk_surface_tick(&surface, 2300u);
+    assert(scene_has_caret(&surface, view.line_h));
+    assert(wui_tk_surface_next_deadline(&surface) == 2830u);
+
+    wui_tk_surface_focus(&surface, NULL);
+    wui_tk_surface_tick(&surface, 2400u);
+    assert(!scene_has_caret(&surface, view.line_h));
+    assert(wui_tk_surface_next_deadline(&surface) == 0u);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static void check_scrolled_run(wsap_editor_view *view, wui_tk_surface *surface)
 {
     enum { run_len = 1024 };
@@ -531,6 +585,7 @@ int main(void)
     check_scrolled_run(&view, &surface);
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);
+    check_caret_focus(fonts);
     check_pixel_scroll(fonts);
     check_paint_optimizations(fonts);
     wui_tk_font_done_session(fonts);

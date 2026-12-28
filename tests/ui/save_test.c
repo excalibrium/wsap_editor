@@ -423,6 +423,32 @@ static void test_save_all_format_timeout(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void test_dirty_split_close(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    wsap_ide_build_ui(&ide);
+    wsap_tab *left = wsap_ide_open_new_file(&ide);
+    assert(left);
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *right = wsap_ide_active_tab(&ide);
+    assert(right && right != left);
+    edit_append(right, "unsaved");
+
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, false);
+    assert(ide.dirty_prompt_active);
+    wsap_modals_close(&ide);
+    assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == right);
+    assert(ide.pane_root->second->pane == ide.active_pane);
+
+    wsap_ide_close_all_tabs(&ide, ide.active_pane);
+    assert(ide.dirty_prompt_active);
+    assert(wsap_modals_confirm(&ide, true)); /* Discard. */
+    assert(!ide.dirty_prompt_active && !ide.pending_close_pane);
+    assert(ide.pane_root->pane == ide.active_pane && wsap_ide_active_tab(&ide) == left);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_save_as_target_closed_lifetime(const char *root)
 {
     char out[PATH_MAX];
@@ -465,6 +491,7 @@ int main(int argc, char **argv)
     test_late_format_from_another_session(root, self_exe);
     test_save_all_format_timeout(root, self_exe);
     test_save_as_target_closed_lifetime(root);
+    test_dirty_split_close();
 
     test_temp_dir_remove(root);
     printf("ui_save_test: PASS\n");

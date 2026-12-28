@@ -363,7 +363,8 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
  * response. Returns true when queued. */
 bool wsap_lsp_initialized(wsap_lsp_client *client);
 
-/* Sends textDocument/didOpen for uri and records document version 1. */
+/* Sends textDocument/didOpen once per open document. Revisiting an open URI
+ * preserves the current version and incremental sync snapshot. */
 bool wsap_lsp_did_open(wsap_lsp_client *client, const char *uri,
                        const char *language_id, const char *text);
 

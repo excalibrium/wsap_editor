@@ -1396,10 +1396,10 @@ static bool dock_header_tab_event_cb(wui_tk_widget *widget, const wui_tk_ui_even
         return false;
     }
     if (clicked) {
-        wsap_ide_activate_dock_panel(ide, panel_id);
-        if (panel_id == WSAP_PANEL_TERMINAL && ide->dock_term_view) {
-            ide->focus_part = WSAP_FOCUS_TERMINAL;
-            wui_tk_widget_focus(&ide->dock_term_view->widget);
+        if (ctx->src_dock == WSAP_DOCK_BOTTOM || panel_id == WSAP_PANEL_TERMINAL) {
+            wsap_ide_focus_dock_panel(ide, panel_id);
+        } else {
+            wsap_ide_activate_dock_panel(ide, panel_id);
         }
     }
     return true;
@@ -1412,24 +1412,7 @@ static void close_dock_btn_cb(wui_tk_button *btn, void *ud)
     if (!ctx || !ctx->ide) {
         return;
     }
-    wsap_ide *ide = ctx->ide;
-    int dock = ctx->dock;
-    if (dock == WSAP_DOCK_LEFT) {
-        ide->settings.left_dock_open = false;
-        if (ide->dock_left) wui_tk_widget_set_hidden(ide->dock_left, true);
-    } else if (dock == WSAP_DOCK_RIGHT) {
-        ide->settings.right_dock_open = false;
-        if (ide->dock_right) wui_tk_widget_set_hidden(ide->dock_right, true);
-    } else {
-        ide->settings.bottom_dock_open = false;
-        if (ide->dock_bottom) wui_tk_widget_set_hidden(ide->dock_bottom, true);
-    }
-    ide->focus_part = WSAP_FOCUS_EDITOR;
-    wsap_editor_view *aev = wsap_ide_active_editor(ide);
-    if (aev) {
-        wui_tk_widget_focus(&aev->widget);
-    }
-    wsap_ide_update_statusbar(ide);
+    wsap_ide_close_dock(ctx->ide, ctx->dock);
 }
 
 /* Project panel callbacks */
@@ -2392,6 +2375,7 @@ static void search_replace_all_confirmed_cb(void *ud)
                     }
                     wsap_cursors_set(&tab->editor->cursors, caret, caret);
                     wsap_editor_view_reparse(tab->editor, true);
+                    wsap_editor_view_notify_change(tab->editor);
                     wui_tk_widget_invalidate_flags(&tab->editor->widget,
                                                    WUI_TK_WIDGET_INVALIDATE_PAINT);
                     total_replaced += out_count;
@@ -3543,6 +3527,7 @@ static void reload_open_editor_path(wsap_ide *ide, const char *abs_path)
         uint64_t caret = (pc && pc->head < nlen) ? pc->head : nlen;
         wsap_cursors_set(&tab->editor->cursors, caret, caret);
         wsap_editor_view_reparse(tab->editor, true);
+        wsap_editor_view_notify_change(tab->editor);
         wui_tk_widget_invalidate_flags(&tab->editor->widget,
                                        WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
@@ -6696,22 +6681,14 @@ static void build_bottom_console(wsap_ide *ide, wui_tk_widget *parent)
     add_btn(eval_row, "Eval", "ide-btn-accent", console_eval_btn_cb, ide, 0u);
 }
 
-typedef struct dock_term_side_ctx {
-    wsap_ide *ide;
-    size_t idx;
-    uint8_t side;
-} dock_term_side_ctx;
-
 static bool dock_term_side_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
-    (void)widget;
-    dock_term_side_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev || ev->kind != WUI_TK_EVENT_POINTER) {
-        return false;
-    }
-    const wui_tk_pointer_event *p = &ev->data.pointer;
-    if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-        wsap_ide_focus_dock_terminal_side(ctx->ide, ctx->idx, ctx->side);
+    wsap_ide *ide = ud;
+    /* The terminal consumes pointer presses before they can reach its parent. */
+    if (ev->kind == WUI_TK_EVENT_FOCUS_IN && ide->dock_term_active < ide->dock_term_count) {
+        wsap_dock_terminal *dt = &ide->dock_terms[ide->dock_term_active];
+        bool split = dt->split_view && widget == &dt->split_view->widget;
+        wsap_ide_focus_dock_terminal_side(ide, ide->dock_term_active, split);
     }
     return false;
 }
@@ -6741,34 +6718,22 @@ static void build_panel_terminal(wsap_ide *ide, wui_tk_widget *parent)
         wsap_terminal_view *active_view = dt->view;
         wsap_terminal_view *split_view = dt->split_view;
         build_bottom_term_tabs(ide, parent);
+        if (active_view) {
+            wui_tk_widget_set_event_handler(&active_view->widget, dock_term_side_event_cb, ide);
+        }
         if (active_view && split_view) {
+            wui_tk_widget_set_event_handler(&split_view->widget, dock_term_side_event_cb, ide);
             wui_tk_widget *row = wui_tk_row_new(parent);
             if (row) {
                 wui_tk_widget_set_class(row, "ide-pane-row");
                 wui_tk_widget *left = wui_tk_column_new(row);
                 if (left) {
                     wui_tk_widget_set_class(left, "ide-pane");
-                    dock_term_side_ctx *lctx = malloc(sizeof(*lctx));
-                    if (lctx) {
-                        lctx->ide = ide;
-                        lctx->idx = active_idx;
-                        lctx->side = 0u;
-                        wui_tk_widget_set_event_handler(left, dock_term_side_event_cb, lctx);
-                        wui_tk_widget_set_destroy_observer(left, free_ud_cb, lctx);
-                    }
                     wui_tk_widget_add_child(left, &active_view->widget);
                 }
                 wui_tk_widget *right = wui_tk_column_new(row);
                 if (right) {
                     wui_tk_widget_set_class(right, "ide-pane-content");
-                    dock_term_side_ctx *rctx = malloc(sizeof(*rctx));
-                    if (rctx) {
-                        rctx->ide = ide;
-                        rctx->idx = active_idx;
-                        rctx->side = 1u;
-                        wui_tk_widget_set_event_handler(right, dock_term_side_event_cb, rctx);
-                        wui_tk_widget_set_destroy_observer(right, free_ud_cb, rctx);
-                    }
                     wui_tk_widget_add_child(right, &split_view->widget);
                 }
             }
@@ -6866,6 +6831,10 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
     }
 
     /* Detach only views inside this dock so a Terminal moved elsewhere stays mounted. */
+    bool refocus_content = slot->has_active && slot->active_panel == (int)active_panel &&
+                           wui_tk_widget_has_focus(body->last_child);
+    bool refocus_terminal = active_panel == WSAP_PANEL_TERMINAL && ide->dock_term_view &&
+                            wui_tk_widget_has_focus(&ide->dock_term_view->widget);
     detach_dock_terms_in(ide, body);
     clear_stale_dock_refs(ide, body);
     wsap_ui_clear_children(body);
@@ -6996,6 +6965,8 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
         }
     }
 
+    if (refocus_terminal) wui_tk_widget_focus(&ide->dock_term_view->widget);
+    else if (refocus_content) wui_tk_widget_focus(content);
     if (dock == WSAP_DOCK_LEFT && ide->window && ide->modal_kind == WSAP_MODAL_NONE) {
         wui_tk_surface *surf = wui_tk_yasl_ui_surface(ide->window);
         if (surf && !wui_tk_surface_focused(surf)) {
@@ -7174,12 +7145,8 @@ static void settings_step_cb(wui_tk_button *btn, void *ud)
     case 10:
         if (ide->settings.right_dock_width < 600.0f) ide->settings.right_dock_width += 20.0f;
         break;
-    case 11:
-        if (ide->settings.bottom_dock_height > 100.0f) ide->settings.bottom_dock_height -= 20.0f;
-        break;
-    case 12:
-        if (ide->settings.bottom_dock_height < 520.0f) ide->settings.bottom_dock_height += 20.0f;
-        break;
+    case 11: wsap_ide_resize_bottom_dock(ide, -20, false); break;
+    case 12: wsap_ide_resize_bottom_dock(ide, 20, false); break;
     default:
         break;
     }

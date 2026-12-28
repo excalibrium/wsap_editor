@@ -166,6 +166,7 @@ static void refresh_editor(wsap_ide *ide, wsap_editor_view *ev)
     if (!ev) {
         return;
     }
+    wsap_caret_reset(&ev->caret);
     wsap_editor_view_scroll_to_caret(ev);
     invalidate_widget(&ev->widget);
     if (ide) {
@@ -179,7 +180,8 @@ static void reparse_and_refresh_editor(wsap_ide *ide, wsap_editor_view *ev)
         return;
     }
     wsap_editor_view_reparse(ev, false);
-    refresh_editor(ide, ev);
+    bool notified = wsap_editor_view_notify_change(ev);
+    refresh_editor(notified ? NULL : ide, ev);
 }
 
 static void copy_text_to_clipboard(wsap_ide *ide, const char *text)
@@ -352,13 +354,7 @@ static void resize_single_dock(wsap_ide *ide, int dock_idx, int delta_px, bool r
             wui_tk_widget_set_fixed_size(ide->dock_right, (wui_tk_vec2i){ (int)w, 0 });
         }
     } else {
-        float h = reset ? 220.0f : ide->settings.bottom_dock_height + (float)delta_px;
-        if (h < 100.0f) h = 100.0f;
-        if (h > 640.0f) h = 640.0f;
-        ide->settings.bottom_dock_height = h;
-        if (ide->dock_bottom) {
-            wui_tk_widget_set_fixed_size(ide->dock_bottom, (wui_tk_vec2i){ 0, (int)h });
-        }
+        wsap_ide_resize_bottom_dock(ide, delta_px, reset);
     }
 #ifdef WUI_TK_ENABLE_YASL
     if (ide->window) {
@@ -754,56 +750,6 @@ static dispatch_lsp_cache *dispatch_cache_for(const wsap_ide *ide)
     return empty;
 }
 
-static const char *dispatch_lsp_lang_id(enum wsap_lang lang)
-{
-    switch (lang) {
-    case WSAP_LANG_C: return "c";
-    case WSAP_LANG_CPP: return "cpp";
-    case WSAP_LANG_RUST: return "rust";
-    case WSAP_LANG_PYTHON: return "python";
-    case WSAP_LANG_GO: return "go";
-    case WSAP_LANG_LUA: return "lua";
-    case WSAP_LANG_JS: return "javascript";
-    case WSAP_LANG_TS: return "typescript";
-    case WSAP_LANG_ZIG: return "zig";
-    default: return NULL;
-    }
-}
-
-static void notify_lsp_did_change(wsap_ide *ide, wsap_editor_view *ev)
-{
-    if (!ide || !ev || !ev->doc) {
-        return;
-    }
-    const char *path = editor_document_path(ev->doc);
-    if (!path || !path[0]) {
-        return;
-    }
-    const char *lid = ev->syntax ? dispatch_lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
-    bool send_primary = ide->lsp && ide->lsp_initialized &&
-                        lid && ide->lsp_lang && strcmp(lid, ide->lsp_lang) == 0;
-    bool send_aux = ide->lsp_aux && ide->lsp_aux_initialized &&
-                    lid && ide->lsp_aux_lang && strcmp(lid, ide->lsp_aux_lang) == 0;
-    if (!send_primary && !send_aux) {
-        return;
-    }
-    char *uri = wsap_lsp_path_to_uri(path);
-    if (!uri) {
-        return;
-    }
-    char *all = editor_text_dup(editor_document_text(ev->doc), NULL);
-    if (all) {
-        if (send_primary) {
-            wsap_lsp_did_change(ide->lsp, uri, all);
-        }
-        if (send_aux) {
-            wsap_lsp_did_change(ide->lsp_aux, uri, all);
-        }
-        free(all);
-    }
-    free(uri);
-}
-
 static void copy_str_trunc(char *dst, size_t cap, const char *src)
 {
     if (!dst || cap == 0u) {
@@ -891,7 +837,6 @@ static void popup_accept_cb(void *ud, enum wsap_popup_mode mode,
         uint64_t caret = start + (uint64_t)ins_len;
         wsap_cursors_set(&ev->cursors, caret, caret);
         reparse_and_refresh_editor(ide, ev);
-        notify_lsp_did_change(ide, ev);
         return;
     }
     if (mode == WSAP_POPUP_CODE_ACTIONS) {
@@ -1166,7 +1111,6 @@ static void apply_lsp_edits_to_doc(wsap_ide *ide, wsap_editor_view *ev,
     }
     wsap_cursors_normalize(&ev->cursors, ev->doc);
     reparse_and_refresh_editor(ide, ev);
-    notify_lsp_did_change(ide, ev);
 }
 
 static void collect_open_editors_for_path(wsap_pane_node *node, const char *path,
@@ -1289,12 +1233,8 @@ static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *w
                         break;
                     }
                 }
-                if (!dup_doc) {
-                    if (!apply_edits_to_document(views[vi]->doc, g->edits, g->count)) {
-                        file_ok = false;
-                    } else {
-                        notify_lsp_did_change(ide, views[vi]);
-                    }
+                if (!dup_doc && !apply_edits_to_document(views[vi]->doc, g->edits, g->count)) {
+                    file_ok = false;
                 }
                 wsap_cursors_normalize(&views[vi]->cursors, views[vi]->doc);
                 reparse_and_refresh_editor(ide, views[vi]);
@@ -2385,23 +2325,6 @@ static void toggle_left_dock_panel(wsap_ide *ide, wsap_left_panel panel,
     sync_docks(ide);
 }
 
-static void toggle_bottom_dock_panel(wsap_ide *ide, wsap_bottom_panel panel,
-                                     wsap_focus_part focus)
-{
-    if (ide->settings.bottom_dock_open && ide->bottom_panel == panel &&
-        ide->focus_part == focus) {
-        ide->settings.bottom_dock_open = false;
-        ide->focus_part = WSAP_FOCUS_EDITOR;
-    } else {
-        ide->settings.bottom_dock_open = true;
-        ide->bottom_panel = panel;
-        ide->active_dock = 2;
-        ide->focus_part = focus;
-        wsap_panels_rebuild_bottom(ide);
-    }
-    sync_docks(ide);
-}
-
 static void focus_dock_by_index(wsap_ide *ide, int dock_idx)
 {
     ide->active_dock = dock_idx;
@@ -2418,10 +2341,9 @@ static void focus_dock_by_index(wsap_ide *ide, int dock_idx)
             ? WSAP_FOCUS_CALL_HIERARCHY : WSAP_FOCUS_DIAGNOSTICS;
         wsap_panels_rebuild_right(ide);
     } else {
-        ide->settings.bottom_dock_open = true;
-        ide->focus_part = ide->bottom_panel == WSAP_BOTTOM_DEBUG
-            ? WSAP_FOCUS_DEBUG_PANEL : WSAP_FOCUS_TERMINAL;
-        wsap_panels_rebuild_bottom(ide);
+        if (ide->dock_panel_count[WSAP_DOCK_BOTTOM]) {
+            wsap_ide_focus_dock_panel(ide, ide->dock_active_panel[WSAP_DOCK_BOTTOM]);
+        }
     }
     sync_docks(ide);
 }
@@ -2577,7 +2499,6 @@ static void replace_buffer_matches(wsap_ide *ide, bool replace_all)
             editor_document_break_undo(ev->doc);
             editor_document_replace(ev->doc, 0u, len, out, out_len);
             reparse_and_refresh_editor(ide, ev);
-            notify_lsp_did_change(ide, ev);
             char msg[96];
             snprintf(msg, sizeof(msg), "Replaced %zu match(es)", nrep);
             wsap_ide_show_toast(ide, msg, NULL);
@@ -2594,7 +2515,6 @@ static void replace_buffer_matches(wsap_ide *ide, bool replace_all)
             editor_document_break_undo(ev->doc);
             editor_document_replace(ev->doc, 0u, len, out, out_len);
             reparse_and_refresh_editor(ide, ev);
-            notify_lsp_did_change(ide, ev);
         }
     }
     free(out);
@@ -2951,9 +2871,16 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         sync_docks(ide);
         wsap_modals_open_prompt(ide, WSAP_PROMPT_ADD_WATCH, "Add Watch Expression", "");
         return true;
-    case WSAP_ACT_DEBUG_PANEL_TOGGLE_FOCUS:
-        toggle_bottom_dock_panel(ide, WSAP_BOTTOM_DEBUG, WSAP_FOCUS_DEBUG_PANEL);
+    case WSAP_ACT_DEBUG_PANEL_TOGGLE_FOCUS: {
+        int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_DEBUG);
+        if (dock >= 0 && ide->dock_active_panel[dock] == WSAP_PANEL_DEBUG &&
+            ide->focus_part == WSAP_FOCUS_DEBUG_PANEL) {
+            wsap_ide_close_dock(ide, dock);
+        } else {
+            wsap_ide_focus_dock_panel(ide, WSAP_PANEL_DEBUG);
+        }
         return true;
+    }
     case WSAP_ACT_DEBUGGER_CONTINUE:
         if (ide->dap && wsap_dap_continue(ide->dap)) {
             wsap_ide_show_toast(ide, "Debugger continued", NULL);
@@ -3478,7 +3405,6 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             editor_document_break_undo(ev->doc);
             wsap_edit_rewrap(&ev->cursors, ev->doc, (uint32_t)width);
             reparse_and_refresh_editor(ide, ev);
-            notify_lsp_did_change(ide, ev);
         }
         return true;
     }
@@ -5348,8 +5274,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS &&
             ide->picker_selected < ide->picker_count &&
             ide->picker_items[ide->picker_selected].payload) {
-            wsap_project_add_root(ide->project, ide->picker_items[ide->picker_selected].payload);
-            wsap_panels_rebuild_left(ide);
+            wsap_ide_open_folder(ide, ide->picker_items[ide->picker_selected].payload);
         } else {
             wsap_modals_open(ide, WSAP_MODAL_RECENT_PROJECTS);
         }
@@ -5701,11 +5626,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_TERMINAL_PANEL_TOGGLE:
-        if (!ide->headless) {
-            wsap_ide_toggle_bottom_terminal(ide);
-        } else {
-            toggle_bottom_dock_panel(ide, WSAP_BOTTOM_TERMINAL, WSAP_FOCUS_TERMINAL);
-        }
+        wsap_ide_toggle_bottom_terminal(ide);
         return true;
 
     /* --- Text finder, theme, toast, toolchain --- */
@@ -5838,11 +5759,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_modals_open_prompt(ide, WSAP_PROMPT_OPEN_FOLDER, "Add Folder to Project", "");
         return true;
     case WSAP_ACT_WORKSPACE_CLOSE_ACTIVE_DOCK:
-        if (ide->active_dock == 0) ide->settings.left_dock_open = false;
-        else if (ide->active_dock == 1) ide->settings.right_dock_open = false;
-        else ide->settings.bottom_dock_open = false;
-        ide->focus_part = WSAP_FOCUS_EDITOR;
-        sync_docks(ide);
+        wsap_ide_close_dock(ide, ide->active_dock);
         return true;
     case WSAP_ACT_WORKSPACE_CLOSE_ALL_ITEMS_AND_PANES:
         wsap_ide_close_all_tabs(ide, ide->active_pane);
@@ -5967,13 +5884,11 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_WORKSPACE_TOGGLE_BOTTOM_DOCK:
-        ide->settings.bottom_dock_open = !ide->settings.bottom_dock_open;
         if (ide->settings.bottom_dock_open) {
-            ide->active_dock = 2;
-            wsap_panels_rebuild_bottom(ide);
+            wsap_ide_close_dock(ide, WSAP_DOCK_BOTTOM);
+        } else if (ide->dock_panel_count[WSAP_DOCK_BOTTOM]) {
+            wsap_ide_focus_dock_panel(ide, ide->dock_active_panel[WSAP_DOCK_BOTTOM]);
         }
-        sync_docks(ide);
-        wsap_ide_update_statusbar(ide);
         return true;
     case WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK:
         ide->settings.left_dock_open = !ide->settings.left_dock_open;

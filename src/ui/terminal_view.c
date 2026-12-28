@@ -1189,6 +1189,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         wui_tk_paint_rect(paint, (wui_tk_rect2i){ ux0, uy, ux1 - ux0, stroke }, th->accent);
     }
 
+    bool active = wsap_caret_active(&view->caret, widget);
     /* Draw vi-mode or live terminal cursor. */
     if (view->term->vi_mode) {
         int vx = view->term->vi_col;
@@ -1212,14 +1213,16 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         wsap_mono_paint(paint, label, wui_tk_cstr(mode_lbl), th->accent, view->fonts,
                         wsap_mono_font(&view->widget, 11, true, false), cw);
     } else if (v->scroll_offset == 0 && v->cursor.visible &&
-               (!v->cursor.blink || view->cursor_blink_on)) {
+               (!active || !v->cursor.blink || !view->caret.off)) {
         int cx = v->cursor.pos.x;
         int cy = v->cursor.pos.y;
         if (cx >= 0 && cx < v->size.x && cy >= 0 && cy < max_rows) {
             int cx0 = col_to_x(view, cx);
             wui_tk_rect2i cr = { cx0, pad_y + cy * ch, col_to_x(view, cx + 1) - cx0, ch };
             wui_tk_color cc = wui_tk_color_scale_alpha(th->caret, 0.85f);
-            switch (v->cursor.style) {
+            if (!active) {
+                wui_tk_paint_rect_stroke(paint, cr, stroke, cc);
+            } else switch (v->cursor.style) {
             case WSAP_VTCORE_CURSOR_BAR:
                 cr.width = thick;
                 wui_tk_paint_rect(paint, cr, cc);
@@ -1700,6 +1703,11 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
 
     int ch = view->cell_h;
     switch (ev->kind) {
+    case WUI_TK_EVENT_FOCUS_IN:
+    case WUI_TK_EVENT_FOCUS_OUT:
+    case WUI_TK_EVENT_WINDOW_FOCUS:
+        wsap_caret_focus(&view->caret, widget, ev);
+        return false;
     case WUI_TK_EVENT_POINTER: {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         int x = p->pos.x - widget->bounds.x;
@@ -1956,6 +1964,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         }
         bool ctrl = (k->mods & WUI_TK_UI_MOD_CTRL) != 0u;
         bool shift = (k->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
+        wsap_caret_reset(&view->caret);
         uint32_t key_cp = key_event_cp(k);
 
         if (view->search_open) {
@@ -2062,6 +2071,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         return false;
     }
     case WUI_TK_EVENT_TEXT:
+        wsap_caret_reset(&view->caret);
         if (view->search_open && ev->data.text.data && ev->data.text.len > 0u) {
             search_query_append(view, ev->data.text.data, ev->data.text.len);
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -2156,23 +2166,8 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
     bool cursor_blinking = !view->term->exited && !view->term->vi_mode &&
                            v && v->scroll_offset == 0 &&
                            v->cursor.visible && v->cursor.blink;
-    if (cursor_blinking) {
-        if (view->next_blink_ms == 0u) {
-            view->cursor_blink_on = true;
-            view->next_blink_ms = now_ms + 530u;
-        } else if (now_ms >= view->next_blink_ms) {
-            view->cursor_blink_on = !view->cursor_blink_on;
-            view->next_blink_ms = now_ms + 530u;
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        }
-        if (next == 0u || view->next_blink_ms < next) {
-            next = view->next_blink_ms;
-        }
-    } else {
-        view->cursor_blink_on = true;
-        view->next_blink_ms = 0u;
-    }
-    return next;
+    uint64_t blink = wsap_caret_tick(&view->caret, widget, now_ms, cursor_blinking);
+    return blink && (!next || blink < next) ? blink : next;
 }
 
 static wui_tk_cursor term_cursor(const wui_tk_widget *widget, wui_tk_vec2i pos)
@@ -2220,7 +2215,6 @@ void wsap_terminal_view_init(wsap_terminal_view *view,
     view->theme = theme ? theme : wsap_theme_at(0);
     view->fonts = fonts;
     view->font_size_px = font_size_px > 0 ? font_size_px : 13;
-    view->cursor_blink_on = true;
     view->is_active_pane = true;
     wui_tk_widget_init(&view->widget, &WSAP_TERMINAL_VIEW_OPS, view);
     update_cell_metrics(view);
@@ -2294,6 +2288,7 @@ void wsap_terminal_view_paste(wsap_terminal_view *view,
     if (!view || !view->term || !utf8 || len == 0u) {
         return;
     }
+    wsap_caret_reset(&view->caret);
     wsap_term_send_paste(view->term, utf8, len);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
@@ -2371,6 +2366,7 @@ void wsap_terminal_view_send_text(struct wsap_terminal_view *tv,
     if (wsap_term_scroll_offset(tv->term) > 0) {
         wsap_term_scroll_to_bottom(tv->term);
     }
+    wsap_caret_reset(&tv->caret);
     (void)wsap_term_send_paste(tv->term, utf8, len);
     wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }

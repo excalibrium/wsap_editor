@@ -312,6 +312,57 @@ static void test_restart_clears_pool(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void test_edit_notifications(const char *root, const char *self_exe)
+{
+    char path[PATH_MAX], log_path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "edit.c");
+    test_path_join(log_path, sizeof(log_path), root, "edit-lsp.log");
+    test_write_string(path, "\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_ide_open_file(&ide, path, 1u, 1u));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    assert(ev);
+
+    const char *args[] = { "--fake-lsp", log_path };
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2u, root, NULL, &client));
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    char *uri = wsap_lsp_path_to_uri(path);
+    assert(uri && wsap_lsp_did_open(client, uri, "c", "\n"));
+
+    wsap_editor_view_insert_text(ev, "eeee", 4u);
+    wsap_editor_view_set_hover_popup(ev, NULL, "stale", 0u, 0u, 0u, 4u, true);
+    editor_document_break_undo(ev->doc);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_BACKSPACE, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_REDO, NULL));
+    wsap_cursors_set(&ev->cursors, 0u, 3u);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_DELETE, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_BACKSPACE, NULL)); /* No change at start. */
+    assert(wsap_lsp_did_save(client, uri, NULL));
+
+    char *log = wait_log_contains(log_path, "textDocument/didSave");
+    const char *expected[] = { "eeee\\n", "eee\\n", "eeee\\n", "eee\\n", "\\n" };
+    const char *next = log;
+    for (size_t i = 0u; i < sizeof(expected) / sizeof(*expected); i++) {
+        next = strstr(next, "textDocument/didChange");
+        assert(next);
+        char payload[128];
+        snprintf(payload, sizeof(payload),
+                 "\"version\":%zu},\"contentChanges\":[{\"text\":\"%s\"}]", i + 2u, expected[i]);
+        next = strstr(next, payload);
+        assert(next);
+    }
+    assert(!strstr(next, "textDocument/didChange"));
+    assert(!ev->popup_visible);
+    free(log);
+    free(uri);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_rename_uses_typed_args(const char *root, const char *self_exe)
 {
     char sample_path[PATH_MAX];
@@ -378,6 +429,7 @@ int main(int argc, char **argv)
     test_focus_state();
     test_workspace_symbols_uses_typed_args(root);
     test_restart_clears_pool(root, self_exe);
+    test_edit_notifications(root, self_exe);
     test_rename_uses_typed_args(root, self_exe);
 
     test_temp_dir_remove(root);

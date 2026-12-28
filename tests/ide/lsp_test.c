@@ -103,6 +103,15 @@ static int fake_lsp_server(int argc, char **argv)
                     fclose(fp);
                 }
             }
+            /* A delayed error from the previous version must not replace the
+             * current report. A server can also publish without a version. */
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                        "\"params\":{\"uri\":\"file:///project/example.c\",\"version\":2,\"diagnostics\":[]}}");
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                        "\"params\":{\"uri\":\"file:///project/example.c\",\"version\":1,"
+                        "\"diagnostics\":[{\"message\":\"stale\"}]}}");
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                        "\"params\":{\"uri\":\"file:///project/example.c\",\"diagnostics\":[]}}");
         } else if (json_method_is(body, "textDocument/documentHighlight")) {
             long long id = json_request_id(body);
             char reply[768];
@@ -205,6 +214,15 @@ static void test_uri_conversion(void)
                                        (wsap_lsp_position){ 0, 0 }, NULL, NULL) < 0);
 }
 
+static void on_diagnostics(const char *uri, const wsap_lsp_diagnostic *diags,
+                           size_t count, void *ud)
+{
+    (void)diags;
+    assert(strcmp(uri, "file:///project/example.c") == 0);
+    assert(count == 0u);
+    (*(int *)ud)++;
+}
+
 static void test_document_highlight_request(const char *self_exe, const char *root,
                                            const char *change_log, bool supported)
 {
@@ -214,7 +232,9 @@ static void test_document_highlight_request(const char *self_exe, const char *ro
     args[arg_count++] = "--fake-lsp";
     args[arg_count++] = change_log;
     if (!supported) args[arg_count++] = "no-highlight";
-    assert(wsap_lsp_start(self_exe, args, arg_count, root, NULL, &client));
+    int reports = 0;
+    wsap_lsp_callbacks callbacks = { .on_diagnostics = on_diagnostics, .user_data = &reports };
+    assert(wsap_lsp_start(self_exe, args, arg_count, root, &callbacks, &client));
     assert(client != NULL);
     assert(!wsap_lsp_supports_document_highlight(client));
 
@@ -234,6 +254,8 @@ static void test_document_highlight_request(const char *self_exe, const char *ro
     const char *after = "a\xf0\x9f\x98\x80" "Xb\n";
     assert(wsap_lsp_did_open(client, uri, "c", before));
     assert(wsap_lsp_did_change(client, uri, after));
+    /* Refocusing a tab before polling must not roll back the tracked version. */
+    assert(wsap_lsp_did_open(client, uri, "c", after));
 
     struct highlight_result res = { 0 };
     int64_t req_id = wsap_lsp_document_highlight(
@@ -241,6 +263,7 @@ static void test_document_highlight_request(const char *self_exe, const char *ro
     assert(req_id > 0);
     pump_until(client, &res.calls);
     assert(!res.has_error);
+    assert(reports == 2);
     assert(res.session_id != 0u && res.session_id == wsap_lsp_client_session_id(client));
     assert(res.count == 2u);
     assert(res.kind[0] == 3 && res.start_line[0] == 0 && res.start_char[0] == 4 &&

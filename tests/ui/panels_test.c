@@ -462,6 +462,28 @@ static void test_settings_switch_callback_without_action_handler(void)
     wsap_ide_destroy(&ide);
 }
 
+static void test_bottom_dock_height_stepper(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings_nav_index = 2;
+    ide.settings.bottom_dock_height = 720;
+    wui_tk_widget *settings = wsap_panels_build_settings_view(&ide);
+    wui_tk_widget *label = find_widget_containing(settings, "Bottom Dock Height");
+    assert(label);
+    wui_tk_widget *increase = find_widget_with_tooltip(label->parent->parent, "Increase");
+    assert(increase);
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1);
+    assert(wui_tk_widget_event(increase, &key));
+    key.data.key.action = WUI_TK_UI_KEY_RELEASE;
+    assert(wui_tk_widget_event(increase, &key));
+    assert(ide.settings.bottom_dock_height == 740);
+    wui_tk_widget_destroy(settings);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_concurrent_ides_panel_state_isolation(void)
 {
     enum { IDE_COUNT = 6 };
@@ -531,6 +553,7 @@ int main(void)
     test_settings_nav_collapse_expand_and_state_cleanup();
     test_settings_resize();
     test_settings_switch_callback_without_action_handler();
+    test_bottom_dock_height_stepper();
     test_concurrent_ides_panel_state_isolation();
 
     test_temp_dir_remove(root);

@@ -573,6 +573,8 @@ int wsap_app_run(int argc, char **argv)
                 ctx.host_cfg.tearing ? "immediate" : "sync");
     }
     ctx.ide.window = w;
+    ctx.ide.window_inactive =
+        !(yasl_surface_get_info(wui_tk_yasl_window_surface(w)).state & YASL_STATE_ACTIVATED);
 
     int ui_pt = (int)(ctx.ide.settings.ui_font_size * 0.75f + 0.5f);
     if (ui_pt < 7) ui_pt = 7;
@@ -590,6 +592,8 @@ int wsap_app_run(int argc, char **argv)
     }
     wui_tk_surface *surf = wui_tk_yasl_ui_surface(w);
     if (surf) {
+        /* Keep workspace shortcuts reachable after a click on empty chrome. */
+        wui_tk_surface_set_default_focus(surf, ctx.ide.ui_root);
         if (ctx.ide.modal_backdrop) wui_tk_surface_add_overlay(surf, ctx.ide.modal_backdrop);
         if (ctx.ide.which_key_host) wui_tk_surface_add_overlay(surf, ctx.ide.which_key_host);
         if (ctx.ide.toast_host) wui_tk_surface_add_overlay(surf, ctx.ide.toast_host);
@@ -609,22 +613,16 @@ int wsap_app_run(int argc, char **argv)
         if (open_dir) {
             wsap_ide_open_folder(&ctx.ide, open_dir);
         }
-        if (file_count > 0) {
-            for (int i = 0; i < file_count; i++) {
-                char *p = NULL;
-                uint32_t ln = 0u, cl = 0u;
-                if (parse_file_arg(files[i], &p, &ln, &cl)) {
-                    wsap_ide_open_file(&ctx.ide, p, ln, cl);
-                    free(p);
-                }
+        for (int i = 0; i < file_count; i++) {
+            char *p = NULL;
+            uint32_t ln = 0u, cl = 0u;
+            if (parse_file_arg(files[i], &p, &ln, &cl)) {
+                wsap_ide_open_file(&ctx.ide, p, ln, cl);
+                free(p);
             }
-        } else {
-            wsap_ide_open_special_tab(&ctx.ide, WSAP_ITEM_WELCOME, "Welcome", NULL);
         }
-    } else if (!no_session && wsap_ide_restore_session(&ctx.ide)) {
-        /* Restored previous workspace session. */
-    } else {
-        wsap_ide_open_special_tab(&ctx.ide, WSAP_ITEM_WELCOME, "Welcome", NULL);
+    } else if (!no_session) {
+        (void)wsap_ide_restore_session(&ctx.ide);
     }
 
     if (ctx.debug_socket && ctx.debug_socket[0]) {

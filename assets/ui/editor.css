@@ -66,7 +66,7 @@
 .ide-term-tab:active { background: var(--control-active-bg); color: var(--fg); }
 .ide-term-tab.active { background: var(--panel); color: var(--fg); border-color: var(--accent); }
 .ide-center { flex-direction: column; width: grow; height: grow; min-width: 0; overflow: clip; align-items: stretch; background: var(--editor-bg); }
-.ide-panes { flex-direction: row; width: grow; height: grow; align-items: stretch; }
+.ide-panes { flex-direction: row; width: grow; height: grow; align-items: stretch; overflow: clip; }
 .ide-pane-col { flex-direction: column; width: grow; height: grow; align-items: stretch; }
 .ide-pane-row { flex-direction: row; width: grow; height: grow; align-items: stretch; }
 .ide-pane { flex-direction: column; width: grow; height: grow; align-items: stretch; background: var(--editor-bg); border-color: var(--border); border-right-width: 1px; }

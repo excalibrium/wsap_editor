@@ -44,6 +44,10 @@ typedef struct wsap_settings_profile {
     uint8_t line_numbers;
 } wsap_settings_profile;
 
+/* Bottom dock heights in logical pixels, including the sash and tab bars. */
+#define WSAP_BOTTOM_DOCK_MIN_HEIGHT 120.0f
+#define WSAP_BOTTOM_DOCK_DEFAULT_HEIGHT 220.0f
+
 /* Persisted IDE configuration loaded from and saved to settings.json. */
 typedef struct wsap_settings {
     char *theme_name;

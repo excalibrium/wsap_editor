@@ -68,6 +68,8 @@ The editor requests client-side decorations by default. To change the next launc
 | Task | Behavior |
 |---|---|
 | Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
+| Close a split | Closing or moving its last tab removes the split. When no tabs remain, the workspace stays blank if a folder is open. Otherwise, it shows Welcome. |
+| Toggle the bottom panel | Press Command+J on macOS or Ctrl+J on Linux and Windows to focus the selected panel. Press it again to return to the active pane. Drag the divider up to use the full workspace height. |
 | Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
 | Find symbols and references | Searches the local project symbol index. See [Find All References](docs/find-references-behavior.md) for result navigation. |

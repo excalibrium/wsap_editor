@@ -5221,7 +5221,6 @@ static bool dispatch_vim_key(wsap_editor_view *view, uint32_t cp,
     if (!pc) {
         return false;
     }
-    uint64_t rev_before = editor_document_revision(view->doc);
     struct wsap_cursor sel = *pc;
     struct wsap_vim_result res = wsap_vim_handle_key(view->vim, view->doc, &sel,
                                                      cp, special, ctrl, alt);
@@ -5235,14 +5234,7 @@ static bool dispatch_vim_key(wsap_editor_view *view, uint32_t cp,
     if (view->cursors.count > 1u) {
         view->cursors.count = 1u;
     }
-    if (editor_document_revision(view->doc) != rev_before) {
-        view->hover_pending = false;
-        view->hover_has_sent = false;
-        wsap_editor_view_dismiss_hover(view);
-        if (view->on_change) {
-            view->on_change(view->cb_ud, view);
-        }
-    }
+    wsap_editor_view_notify_change(view);
     switch (res.action) {
     case WSAP_VIM_ACT_WRITE:
     case WSAP_VIM_ACT_QUIT:
@@ -5306,7 +5298,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                                             uint64_t folds_hash,
                                             size_t diag_count,
                                             bool has_lsp_highlights,
-                                            bool vim_block,
+                                            bool vim_block, bool show_caret,
                                             bool have_ws_dot_strip,
                                             uint64_t ws_dot_gen,
                                             bool *out_cacheable)
@@ -5336,7 +5328,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                      ((uint64_t)view->line_numbers << 1) |
                      ((uint64_t)(view->show_inlay_hints ? 1u : 0u) << 4) |
                      ((uint64_t)(view->inline_blame_enabled ? 1u : 0u) << 5) |
-                     ((uint64_t)(view->cursor_blink_on ? 1u : 0u) << 6) |
+                     ((uint64_t)(show_caret ? 1u : 0u) << 6) |
                      ((uint64_t)(vim_block ? 1u : 0u) << 7) |
                      ((uint64_t)(view->popup_visible ? 1u : 0u) << 8) |
                      ((uint64_t)(view->popup_is_hover ? 1u : 0u) << 9) |
@@ -5407,6 +5399,11 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     }
     *out_cacheable = true;
     return h;
+}
+
+static bool editor_block_caret(const wsap_editor_view *view)
+{
+    return view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT;
 }
 
 static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
@@ -5531,7 +5528,8 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     bool has_lsp_highlights = pc && pc->anchor == pc->head &&
                               view->doc_highlights && view->doc_highlight_count > 0u &&
                               view->doc_highlights_rev == doc_rev;
-    bool vim_block = view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT;
+    bool vim_block = editor_block_caret(view);
+    bool show_caret = wsap_caret_active(&view->caret, widget) && (vim_block || !view->caret.off);
     uint64_t folds_hash = rows->folds_hash;
     bool has_any_folds = (folds_hash != 0u);
     size_t diag_count = view->diagnostics ? editor_diagnostics_count(view->diagnostics) : 0u;
@@ -5549,7 +5547,7 @@ measure_viewport:
     batch_key = compute_viewport_batch_hash(
         view, pcache, th, bounds, gw, content_right, cw, lh, tab_sz,
         doc_rev, cur_lang, primary_line, folds_hash, diag_count, has_lsp_highlights,
-        vim_block, have_ws_dot_strip, ws_dot_ref.gen, &batch_cacheable);
+        vim_block, show_caret, have_ws_dot_strip, ws_dot_ref.gen, &batch_cacheable);
 
     int vis_max_line_w = 0;
     bool anchor_found = false;
@@ -6360,7 +6358,7 @@ measure_viewport:
                                  th->accent);
                 }
 
-                if (view->cursor_blink_on || vim_block) {
+                if (show_caret) {
                     for (size_t ci = 0u; ci < view->cursors.count; ci++) {
                         uint64_t head = view->cursors.items[ci].head;
                         if (head < r_start || (is_last_wrap ? head > r_end : head >= r_end)) {
@@ -6732,6 +6730,11 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     }
 
     switch (ev->kind) {
+    case WUI_TK_EVENT_FOCUS_IN:
+    case WUI_TK_EVENT_FOCUS_OUT:
+    case WUI_TK_EVENT_WINDOW_FOCUS:
+        wsap_caret_focus(&view->caret, widget, ev);
+        return false;
     case WUI_TK_EVENT_POINTER: {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
@@ -7052,7 +7055,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             /* Focus updates the status bar before this click places the caret.
              * Report the new column even when the line stays the same. */
             view->last_blame_line_valid = false;
-            view->cursor_blink_on = true;
+            wsap_caret_reset(&view->caret);
             view->hover_pending = false;
             view->hover_has_sent = false;
             view->blame_hover_pending = false;
@@ -7392,7 +7395,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             return false;
         }
-        view->cursor_blink_on = true;
+        wsap_caret_reset(&view->caret);
         bool accel = (k->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) != 0u;
         bool alt = (k->mods & WUI_TK_UI_MOD_ALT) != 0u;
         if (wsap_editor_view_popup_is_interactive(view)) {
@@ -7432,7 +7435,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 if (k->key == WUI_TK_UI_KEY_BACKSPACE && !view->read_only) {
                     bool handled = false;
                     if (apply_backspace_pair(view)) {
-                        if (view->on_change) view->on_change(view->cb_ud, view);
+                        wsap_editor_view_notify_change(view);
                         handled = true;
                     } else if (view->on_key && view->on_key(view->cb_ud, view, k)) {
                         if (wui_tk_widget_is_destroyed(widget)) return true;
@@ -7504,7 +7507,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         if (!view->read_only && !accel && !alt && k->key == WUI_TK_UI_KEY_ENTER) {
             if (apply_smart_enter(view)) {
                 wsap_editor_view_popup_dismiss(view);
-                if (view->on_change) view->on_change(view->cb_ud, view);
+                wsap_editor_view_notify_change(view);
                 wsap_editor_view_scroll_to_caret(view);
                 notify_caret_line_if_changed(view);
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -7513,7 +7516,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         }
         if (!view->read_only && !accel && !alt && k->key == WUI_TK_UI_KEY_BACKSPACE) {
             if (apply_backspace_pair(view)) {
-                if (view->on_change) view->on_change(view->cb_ud, view);
+                wsap_editor_view_notify_change(view);
                 wsap_editor_view_scroll_to_caret(view);
                 notify_caret_line_if_changed(view);
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -7557,12 +7560,9 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 i += step;
             }
             if (i < len && view->vim->mode == WSAP_VIM_INSERT) {
-                uint64_t rev_before = editor_document_revision(view->doc);
                 wsap_edit_insert(&view->cursors, view->doc,
                                  ev->data.text.data + i, len - i);
-                if (editor_document_revision(view->doc) != rev_before && view->on_change) {
-                    view->on_change(view->cb_ud, view);
-                }
+                wsap_editor_view_notify_change(view);
                 wsap_editor_view_scroll_to_caret(view);
                 notify_caret_line_if_changed(view);
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -7586,13 +7586,10 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             bool single_ascii = (ev->data.text.len == 1u && (unsigned char)ev->data.text.data[0] < 0x80u);
             char typed = single_ascii ? ev->data.text.data[0] : '\0';
-            uint64_t rev_before = editor_document_revision(view->doc);
             if (!(single_ascii && apply_auto_close_char(view, typed))) {
                 wsap_edit_insert(&view->cursors, view->doc, ev->data.text.data, ev->data.text.len);
             }
-            if (editor_document_revision(view->doc) != rev_before && view->on_change) {
-                view->on_change(view->cb_ud, view);
-            }
+            wsap_editor_view_notify_change(view);
             if (view->popup_mode == WSAP_POPUP_COMPLETIONS && view->popup_visible) {
                 popup_refilter_items(view, false);
             }
@@ -7609,21 +7606,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         return false;
     case WUI_TK_EVENT_PASTE:
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
-            view->hover_pending = false;
-            view->hover_has_sent = false;
-            view->blame_hover_pending = false;
-            view->ctrl_link_active = false;
-            view->ctrl_link_start = 0u;
-            view->ctrl_link_end = 0u;
-            wsap_editor_view_popup_dismiss(view);
-            view->popup_visible = false;
-            clear_popup_anchor(view);
-            editor_document_break_undo(view->doc);
-            wsap_edit_insert(&view->cursors, view->doc, ev->data.text.data, ev->data.text.len);
-            if (view->on_change) view->on_change(view->cb_ud, view);
-            wsap_editor_view_scroll_to_caret(view);
-            notify_caret_line_if_changed(view);
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            wsap_editor_view_insert_text(view, ev->data.text.data, ev->data.text.len);
             return true;
         }
         return false;
@@ -7635,11 +7618,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
 static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
 {
     wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
-    if (view->next_blink_ms == 0u || now_ms >= view->next_blink_ms) {
-        view->cursor_blink_on = !view->cursor_blink_on;
-        view->next_blink_ms = now_ms + 530u;
-        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    }
+    uint64_t next = wsap_caret_tick(&view->caret, widget, now_ms, !editor_block_caret(view));
     if (view->hover_pending && !view->hover_has_sent) {
         if (view->hover_due_ms == 0u) {
             view->hover_due_ms = now_ms + WSAP_HOVER_DWELL_MS;
@@ -7725,7 +7704,6 @@ static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
         }
     }
     notify_caret_line_if_changed(view);
-    uint64_t next = view->next_blink_ms;
     if (view->reparse_deferred && view->reparse_due_ms > 0u &&
         (next == 0u || view->reparse_due_ms < next)) {
         next = view->reparse_due_ms;
@@ -7834,6 +7812,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
         editor_text_copy(txt, li.start, n, first_line);
         first_line[n] = '\0';
     }
+    view->notified_revision = editor_document_revision(view->doc);
     view->syntax = wsap_syntax_create(wsap_lang_detect(path, first_line));
     view->parsed_revision = UINT64_MAX;
     view->minimap_cache_rev = UINT64_MAX;
@@ -7848,7 +7827,6 @@ bool wsap_editor_view_init(wsap_editor_view *view,
     view->line_numbers = 1u;
     view->show_inlay_hints = true;
     view->inline_blame_enabled = true;
-    view->cursor_blink_on = true;
     wui_tk_widget_init(&view->widget, &WSAP_EDITOR_VIEW_OPS, view);
     update_metrics(view);
     view->gutter_w = compute_gutter_layout(view).gutter_w;
@@ -7912,6 +7890,20 @@ void wsap_editor_view_set_lang(wsap_editor_view *view, enum wsap_lang lang)
     wsap_syntax_set_lang(view->syntax, lang);
     wsap_editor_view_reparse(view, true);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+bool wsap_editor_view_notify_change(wsap_editor_view *view)
+{
+    if (!view || !view->doc) return false;
+    uint64_t revision = editor_document_revision(view->doc);
+    if (view->notified_revision == revision) return false;
+    view->notified_revision = revision;
+    wsap_caret_reset(&view->caret);
+    view->hover_has_sent = false;
+    wsap_editor_view_dismiss_hover(view);
+    if (!view->on_change) return false;
+    view->on_change(view->cb_ud, view);
+    return true;
 }
 
 void wsap_editor_view_reparse(wsap_editor_view *view, bool force)
@@ -8255,7 +8247,7 @@ char *wsap_editor_view_cut_selection(wsap_editor_view *view)
     if (!copied) return NULL;
     editor_document_break_undo(view->doc);
     wsap_edit_insert(&view->cursors, view->doc, "", 0u);
-    if (view->on_change) view->on_change(view->cb_ud, view);
+    wsap_editor_view_notify_change(view);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     return copied;
 }
@@ -8607,11 +8599,8 @@ void wsap_editor_view_insert_text(struct wsap_editor_view *ev,
     ev->popup_visible = false;
     clear_popup_anchor(ev);
     editor_document_break_undo(ev->doc);
-    uint64_t rev_before = editor_document_revision(ev->doc);
     wsap_edit_insert(&ev->cursors, ev->doc, utf8, len);
-    if (editor_document_revision(ev->doc) != rev_before && ev->on_change) {
-        ev->on_change(ev->cb_ud, ev);
-    }
+    wsap_editor_view_notify_change(ev);
     wsap_editor_view_scroll_to_caret(ev);
     notify_caret_line_if_changed(ev);
     wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);

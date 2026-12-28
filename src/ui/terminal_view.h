@@ -7,6 +7,7 @@
 #include <wui_tk/view.h>
 
 #include "terminal/terminal.h"
+#include "ui/caret.h"
 #include "ui/mono.h"
 #include "ui/theme.h"
 
@@ -40,8 +41,7 @@ typedef struct wsap_terminal_view {
     uint64_t last_click_ms;
     wui_tk_vec2i last_click_pos;
     int click_count;
-    bool cursor_blink_on;
-    uint64_t next_blink_ms;
+    wsap_caret caret;
     bool (*on_action)(void *ud, const char *action_name, const char *arg_json);
     bool (*on_key)(void *ud, const wui_tk_key_event *ev);
     void (*on_context_menu)(void *ud, struct wsap_terminal_view *view, wui_tk_vec2i pos);

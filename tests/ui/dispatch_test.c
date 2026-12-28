@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,17 +143,153 @@ static void test_tab_focus(const char *root)
     check_editor(left, "abq", 2);
     check_editor(right, "xyz", 3);
 
-    /* Modified shortcuts run at the root before the editor sees the key. */
+    /* A pane selected while the window is inactive must stay idle, even
+     * though the old keyboard target received the deactivation event. */
+    event = wui_tk_ui_event_window_focus(false, 1003);
+    wui_tk_surface_deliver_window_focus(&surface, ide.ui_root, &event);
     wui_tk_widget_focus(&right->widget);
+    wui_tk_surface_tick(&surface, 1004);
+    assert(!left->caret.next_ms && !right->caret.next_ms);
+    event = wui_tk_ui_event_window_focus(true, 1005);
+    wui_tk_surface_deliver_window_focus(&surface, ide.ui_root, &event);
+    wui_tk_surface_tick(&surface, 1005);
+    assert(!left->caret.next_ms && right->caret.next_ms == 1535u);
+
+    /* Modified shortcuts run at the root before the editor sees the key. */
     event = make_key_press(WUI_TK_UI_KEY_CHAR, 'a', ACCEL);
     assert(wui_tk_surface_dispatch(&surface, &event));
-    event = wui_tk_ui_event_text("r", 1, 1005);
+    event = wui_tk_ui_event_text("r", 1, 1400);
     assert(wui_tk_surface_dispatch(&surface, &event));
+    wui_tk_surface_tick(&surface, 1400);
+    assert(!right->caret.off && right->caret.next_ms == 1930u);
     check_editor(right, "r", 1);
     check_editor(left, "abq", 2);
     assert(wui_tk_surface_finish(&surface));
     wui_tk_css_sheet_destroy(&sheet);
     wsap_ide_destroy(&ide);
+}
+
+static void test_empty_splits(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+
+    wsap_tab *left = wsap_ide_open_new_file(&ide);
+    assert(left);
+    wsap_pane *original = ide.active_pane;
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    assert(ide.active_pane != original);
+    wui_tk_ui_event close = make_key_press(WUI_TK_UI_KEY_CHAR, 'w', ACCEL);
+    assert(wui_tk_surface_dispatch(&surface, &close));
+    assert(ide.pane_root->pane == original && ide.active_pane == original);
+    assert(wui_tk_widget_has_focus(&left->editor->widget));
+    wui_tk_ui_event text = wui_tk_ui_event_text("x", 1, 1);
+    assert(wui_tk_surface_dispatch(&surface, &text));
+    check_editor(left->editor, "x", 1);
+
+    /* Removing a background leaf keeps the active nested split intact. */
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, true);
+    wsap_pane *upper = ide.active_pane;
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_VERTICAL, false);
+    wsap_pane *lower = ide.active_pane;
+    wsap_ide_close_tab(&ide, original, 0, true);
+    assert(ide.pane_root->dir == WSAP_SPLIT_VERTICAL && ide.active_pane == lower);
+    assert(ide.pane_root->first->pane == upper && ide.pane_root->second->pane == lower);
+
+    wsap_tab *pinned = wsap_ide_active_tab(&ide);
+    pinned->pinned = true;
+    wsap_ide_close_clean_tabs(&ide, lower);
+    assert(wsap_ide_active_tab(&ide) == pinned);
+    pinned->pinned = false;
+    wsap_ide_close_clean_tabs(&ide, lower);
+    assert(ide.pane_root->pane == upper && ide.active_pane == upper);
+
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_ide_close_all_tabs(&ide, ide.active_pane);
+    assert(ide.pane_root->pane == upper && ide.active_pane == upper);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
+static wsap_terminal_view *test_terminal_view(struct wsap_term **term, int fd)
+{
+    *term = calloc(1, sizeof(**term));
+    wsap_terminal_view *view = calloc(1, sizeof(*view));
+    assert(*term && view);
+    (*term)->pty.master_fd = fd;
+    (*term)->pty.pid = -1;
+    (*term)->core = wsap_vtcore_new(&(struct wsap_vtcore_options){ .size = {80, 20} });
+    assert((*term)->core);
+    wsap_terminal_view_init(view, *term, NULL, NULL, 14);
+    return view;
+}
+
+static void test_bottom_dock_focus(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_editor_view *editor = wsap_ide_active_editor(&ide);
+
+    /* Capture terminal input without launching a shell in the test environment. */
+    int fds[2];
+    assert(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    wsap_dock_terminal *session = calloc(1, sizeof(*session));
+    assert(session);
+    ide.dock_terms = session;
+    ide.dock_term_count = ide.dock_term_cap = 1;
+    session->view = test_terminal_view(&session->term, -1);
+    session->split_view = test_terminal_view(&session->split_term, fds[1]);
+    wsap_ide_select_dock_terminal(&ide, 0);
+    wui_tk_widget_focus(&session->split_view->widget);
+
+    wui_tk_ui_event toggle = make_key_press(WUI_TK_UI_KEY_CHAR, 'j', ACCEL);
+    assert(wui_tk_surface_dispatch(&surface, &toggle));
+    assert(wui_tk_widget_has_focus(&editor->widget));
+    assert(wui_tk_surface_dispatch(&surface, &toggle));
+    assert(wui_tk_widget_has_focus(&session->split_view->widget));
+    wui_tk_ui_event text = wui_tk_ui_event_text("abc", 3, 10);
+    assert(wui_tk_surface_dispatch(&surface, &text));
+    char bytes[8];
+    assert(read(fds[0], bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "abc", 3));
+    wui_tk_ui_event back_word = make_key_press(WUI_TK_UI_KEY_CHAR, 'b', WUI_TK_UI_MOD_ALT);
+    assert(wui_tk_surface_dispatch(&surface, &back_word));
+    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033b", 2));
+    check_editor(editor, "", 0);
+
+    assert(wui_tk_surface_dispatch(&surface, &toggle));
+    assert(wui_tk_surface_dispatch(&surface, &text));
+    check_editor(editor, "abc", 3);
+
+    /* The workspace shortcut reopens the selected panel; Ctrl+` selects Terminal. */
+    wsap_ide_activate_dock_panel(&ide, WSAP_PANEL_CONSOLE);
+    assert(wui_tk_surface_dispatch(&surface, &toggle));
+    assert(wui_tk_surface_dispatch(&surface, &toggle));
+    assert(wui_tk_surface_dispatch(&surface, &text));
+    assert(ide.dock_watch_input && !strcmp(wui_tk_input_text(ide.dock_watch_input), "abc"));
+    wui_tk_ui_event terminal = make_key_press(WUI_TK_UI_KEY_CHAR, '`', WUI_TK_UI_MOD_CTRL);
+    assert(wui_tk_surface_dispatch(&surface, &terminal));
+    assert(wui_tk_widget_has_focus(&session->split_view->widget));
+    assert(wui_tk_surface_dispatch(&surface, &terminal));
+    assert(wui_tk_widget_has_focus(&editor->widget));
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
+    close(fds[0]);
 }
 
 static void test_close_during_dispatch(void)
@@ -323,6 +460,8 @@ int main(void)
     test_env_isolate(root);
     test_default_shortcuts(root);
     test_tab_focus(root);
+    test_empty_splits();
+    test_bottom_dock_focus();
     test_close_during_dispatch();
     test_all_actions_exhaustive(root);
     test_targeted_behavior(root);

@@ -159,7 +159,7 @@ void wsap_settings_init_defaults(wsap_settings *s)
     s->autosave_ms = 0u;
     s->left_dock_width = 280.0f;
     s->right_dock_width = 300.0f;
-    s->bottom_dock_height = 220.0f;
+    s->bottom_dock_height = WSAP_BOTTOM_DOCK_DEFAULT_HEIGHT;
     s->left_dock_open = true;
     s->right_dock_open = false;
     s->bottom_dock_open = false;
@@ -385,7 +385,8 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_u32_field(root, "autosave_ms", &s->autosave_ms, 0u, 3600000u);
     load_float_field(root, "left_dock_width", &s->left_dock_width, 120.0f, 1200.0f);
     load_float_field(root, "right_dock_width", &s->right_dock_width, 120.0f, 1200.0f);
-    load_float_field(root, "bottom_dock_height", &s->bottom_dock_height, 80.0f, 1000.0f);
+    load_float_field(root, "bottom_dock_height", &s->bottom_dock_height,
+                     WSAP_BOTTOM_DOCK_MIN_HEIGHT, (float)INT32_MAX);
     load_bool_field(root, "left_dock_open", &s->left_dock_open);
     load_bool_field(root, "right_dock_open", &s->right_dock_open);
     load_bool_field(root, "bottom_dock_open", &s->bottom_dock_open);

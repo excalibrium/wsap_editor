@@ -4,6 +4,8 @@
 #endif
 
 #include <yasl/yasl.h>
+#include "ui/dispatch.h"
+#include "ui/panels.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 
@@ -79,6 +81,125 @@ static void check_workspace_scale(wsap_ide *ide)
     wui_tk_surface_destroy(&surface);
 }
 
+static void check_bottom_dock_resize(wsap_ide *ide)
+{
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide->theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    const float scale = 1.25f;
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    assert(wui_tk_surface_set_root(&surface, ide->ui_root));
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_PROBLEMS);
+    wui_tk_widget *panel = wui_tk_surface_focused(&surface);
+    assert(panel && panel != &wsap_ide_active_editor(ide)->widget);
+    wui_tk_vec2i tall = wui_tk_vec2i_make(1600, 1800);
+    wui_tk_surface_resize(&surface, tall);
+    wui_tk_rect2i sash = wui_tk_widget_bounds(ide->sash_bottom);
+    wui_tk_ui_event drag = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {sash.x + sash.width / 2, sash.y + sash.height / 2},
+    }, 1);
+    assert(wui_tk_surface_dispatch(&surface, &drag));
+    drag.data.pointer.kind = WUI_TK_POINTER_MOTION;
+    drag.data.pointer.pos.y -= wui_tk_px(scale, 600);
+    assert(wui_tk_surface_dispatch(&surface, &drag));
+    drag.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_surface_dispatch(&surface, &drag));
+    assert(wui_tk_widget_bounds(ide->dock_bottom).height == wui_tk_px(scale, 820));
+    assert(wui_tk_surface_focused(&surface) == panel);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_WORKSPACE_INCREASE_ACTIVE_DOCK_SIZE, "{\"px\":300}"));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_bounds(ide->dock_bottom).height == wui_tk_px(scale, 1120));
+
+    /* A full-height dock keeps its sash visible and retains its preferred size. */
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1600, 720));
+    wui_tk_rect2i dock = wui_tk_widget_bounds(ide->dock_bottom);
+    assert(dock.height > 0 && wui_tk_rect2i_end(dock).y == wui_tk_widget_bounds(ide->statusbar).y);
+    wui_tk_rect2i center = wui_tk_widget_bounds(ide->center_area);
+    assert(dock.y == center.y && dock.height == center.height);
+    sash = wui_tk_widget_bounds(ide->sash_bottom);
+    assert(sash.y == center.y && sash.height > 0);
+    assert(wui_tk_widget_bounds(ide->panes_host).height == 0);
+    wui_tk_surface_resize(&surface, tall);
+    assert(wui_tk_widget_bounds(ide->dock_bottom).height == wui_tk_px(scale, 1120));
+
+    /* A diagnostics refresh rebuilds the panel without taking away its focus. */
+    wsap_panels_rebuild_bottom(ide);
+    assert(wui_tk_surface_focused(&surface) == ide->dock_bottom_body->last_child);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+}
+
+static void check_welcome(const wsap_ide *ide, bool visible)
+{
+    assert(!wsap_ide_active_tab(ide) && ide->pane_root->pane == ide->active_pane);
+    wui_tk_widget *child = ide->panes_host->first_child;
+    if (visible) {
+        assert(child && child->impl.style_class && strstr(child->impl.style_class, "ide-welcome"));
+    } else {
+        assert(!child);
+    }
+}
+
+static void test_empty_workspace(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    check_welcome(&ide, true);
+    wsap_ide_open_folder(&ide, root);
+    check_welcome(&ide, false);
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    assert(ide.pane_root->pane == ide.active_pane && wsap_ide_active_editor(&ide));
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, false);
+    check_welcome(&ide, false);
+    assert(!ide.active_pane->tabbar && !ide.active_pane->search_input);
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_ide_close_all_tabs(&ide, ide.active_pane);
+    check_welcome(&ide, false);
+    wsap_ide_close_folder(&ide, 0);
+    check_welcome(&ide, true);
+
+    /* Legacy sessions could contain both a Welcome tab (kind 0) and empty splits. */
+    char *path = wsap_settings_session_path();
+    assert(path);
+    char session[PATH_MAX + 256];
+    snprintf(session, sizeof(session),
+             "{\"roots\":[\"%s\"],\"pane_tree\":{\"dir\":\"horizontal\","
+             "\"first\":{\"tabs\":[{\"kind\":0}]},\"second\":{\"tabs\":[],\"active_pane\":true}}}",
+             root);
+    test_write_string(path, session);
+    (void)wsap_ide_restore_session(&ide);
+    assert(wsap_project_root_count(ide.project) == 1);
+    check_welcome(&ide, false);
+    wsap_ide_close_all_folders(&ide);
+    check_welcome(&ide, true);
+
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WELCOME_OPEN_RECENT_PROJECT, NULL));
+    check_welcome(&ide, false);
+
+    /* Dropping a legacy tab before the selected file must not change the selection. */
+    char first[PATH_MAX], second[PATH_MAX], mixed[3 * PATH_MAX + 512];
+    test_path_join(first, sizeof(first), root, "first.txt");
+    test_path_join(second, sizeof(second), root, "second.txt");
+    test_write_string(first, "a");
+    test_write_string(second, "b");
+    snprintf(mixed, sizeof(mixed),
+             "{\"pane_tree\":{\"dir\":\"vertical\","
+             "\"first\":{\"active_pane\":true,\"tabs\":[{\"kind\":1,\"path\":\"%s/gone\"}]},"
+             "\"second\":{\"active_index\":1,\"tabs\":[{\"kind\":0},"
+             "{\"kind\":1,\"path\":\"%s\"},{\"kind\":1,\"path\":\"%s\"}]}}}",
+             root, first, second);
+    test_write_string(path, mixed);
+    free(path);
+    assert(wsap_ide_restore_session(&ide));
+    assert(ide.pane_root->pane == ide.active_pane && ide.active_pane->tab_count == 2);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, first));
+    wsap_ide_destroy(&ide);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -117,12 +238,25 @@ int main(void)
     assert(!rounded(&ide));
     check_tabbar_scroll(ide.active_pane->tabbar);
     check_workspace_scale(&ide);
+    check_bottom_dock_resize(&ide);
     ide.settings.server_side_decorations = true;
     assert(wsap_settings_save(&ide.settings));
     wsap_ide_destroy(&ide);
-    assert(wsap_ide_init(&ide, true));
+    assert(wsap_ide_init(&ide, false));
     assert(ide.settings.server_side_decorations);
+    assert(ide.settings.bottom_dock_height == 1120);
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "session.txt");
+    test_write_string(path, "test");
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    assert(wsap_ide_save_session(&ide));
     wsap_ide_destroy(&ide);
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.bottom_dock_height = 220;
+    assert(wsap_ide_restore_session(&ide));
+    assert(ide.settings.bottom_dock_height == 1120);
+    wsap_ide_destroy(&ide);
+    test_empty_workspace(root);
     test_temp_dir_remove(root);
     return 0;
 }

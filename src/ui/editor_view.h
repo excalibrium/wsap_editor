@@ -12,6 +12,7 @@
 #include "editor/multicursor.h"
 #include "editor/syntax.h"
 #include "ide/search.h"
+#include "ui/caret.h"
 #include "ui/mono.h"
 #include "ui/theme.h"
 
@@ -90,6 +91,7 @@ typedef struct wsap_editor_view {
     uint64_t search_max_match_len;
     bool owns_doc;
 
+    uint64_t notified_revision;
     uint64_t parsed_revision;
     bool reparse_deferred;
     uint64_t reparse_due_ms;
@@ -126,8 +128,7 @@ typedef struct wsap_editor_view {
     uint8_t line_numbers; /* 0=off, 1=absolute, 2=relative */
     bool show_inlay_hints;
     bool read_only;
-    bool cursor_blink_on;
-    uint64_t next_blink_ms;
+    wsap_caret caret;
     bool dragging;
     uint8_t drag_mode; /* 0=char, 1=word, 2=line */
     uint64_t drag_anchor_start;
@@ -356,6 +357,10 @@ void wsap_editor_view_set_font_size(wsap_editor_view *view, int font_size_px);
 
 /* Updates the syntax language from lang and reparses the document. */
 void wsap_editor_view_set_lang(wsap_editor_view *view, enum wsap_lang lang);
+
+/* Call after a batch of edits. Dismisses stale hover text and calls on_change
+ * once per changed revision. Returns true if the callback ran. */
+bool wsap_editor_view_notify_change(wsap_editor_view *view);
 
 /* Reparses syntax highlighting, folds, and outline symbols when doc revision
  * changed (or immediately when force is true). */

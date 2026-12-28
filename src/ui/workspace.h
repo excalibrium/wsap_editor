@@ -32,8 +32,8 @@
 
 /* Tab content discriminant hosted inside a workspace pane. */
 typedef enum wsap_item_kind {
-    WSAP_ITEM_WELCOME = 0,
-    WSAP_ITEM_EDITOR,
+    /* Session files reserve 0 for the former Welcome tab. */
+    WSAP_ITEM_EDITOR = 1,
     WSAP_ITEM_TERMINAL,
     WSAP_ITEM_MARKDOWN,
     WSAP_ITEM_IMAGE,
@@ -305,6 +305,7 @@ typedef struct wsap_ide {
     struct yasl_loop *loop;
     wui_tk_yasl_host *host;
     wui_tk_yasl_window *window;
+    bool window_inactive;
     wui_tk_font_session *fonts;
     wui_tk_css_sheet css_sheet;
     bool has_css_sheet;
@@ -638,6 +639,8 @@ void wsap_ui_clear_children(wui_tk_widget *parent);
 bool wsap_ide_init(wsap_ide *ide, bool headless);
 void wsap_ide_destroy(wsap_ide *ide);
 void wsap_ide_build_ui(wsap_ide *ide);
+/* Collapses empty splits and updates the workspace. A pane pointer becomes
+ * invalid when its last tab closes, unless it is the only pane. */
 void wsap_ide_rebuild_panes(wsap_ide *ide);
 void wsap_ide_apply_theme(wsap_ide *ide, const char *theme_name);
 void wsap_ide_update_statusbar(wsap_ide *ide);
@@ -801,6 +804,12 @@ int wsap_ide_dock_of_panel(const wsap_ide *ide, wsap_dock_panel_id panel_id);
  * legacy panel enums synchronized, and rebuilds the dock UI. */
 void wsap_ide_activate_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id);
 
+/* Opens a panel in its current dock and focuses its content after attachment. */
+void wsap_ide_focus_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id);
+
+/* Hides the dock and returns keyboard focus to the active pane. */
+void wsap_ide_close_dock(wsap_ide *ide, int dock);
+
 /* Moves or reorders panel_id into dst_dock at insert_idx, activates panel_id in
  * dst_dock, opens dst_dock, collapses the source dock when emptied, synchronizes
  * legacy panel enums, and rebuilds affected docks. */
@@ -810,9 +819,12 @@ void wsap_ide_move_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id,
 /* Applies ide->settings.show_minimap to every open editor view. */
 void wsap_ide_apply_minimap_setting(wsap_ide *ide);
 
-/* Updates left, right, and bottom dock fixed pixel sizes from logical settings
- * scaled by the active icon cache DPR. */
+/* Applies the preferred dock sizes in logical pixels. */
 void wsap_ide_sync_dock_sizes(wsap_ide *ide);
+
+/* Adjusts the bottom dock from its fitted height by delta logical pixels.
+ * A reset restores the default height instead. */
+void wsap_ide_resize_bottom_dock(wsap_ide *ide, int delta, bool reset);
 
 /* Synchronizes and advances left/right/bottom dock open/close fade animations
  * at now_ms. Returns now_ms while animating (requesting the next display
