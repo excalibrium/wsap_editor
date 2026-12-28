@@ -12,6 +12,8 @@ meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
+If an existing build still uses an older downloaded toolkit after the pin changes, run `meson subprojects update wui_tk` from `wsap_editor`, then rebuild. For a symlink to a local checkout, update that checkout instead.
+
 ### Local dependencies without downloads
 
 To use sibling `wui_tk` and `wsap_term` directories instead, set up these links before the first Meson configuration. The commands do not replace downloaded subprojects. Check existing directories or links before configuring Meson. Do not run `meson subprojects update` through a link to a working tree: it can change the linked repository.
@@ -65,6 +67,8 @@ The editor requests client-side decorations by default. To change the next launc
 
 | Task | Behavior |
 |---|---|
+| Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
+| Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
 | Find symbols and references | Searches the local project symbol index. See [Find All References](docs/find-references-behavior.md) for result navigation. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |

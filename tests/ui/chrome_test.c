@@ -21,6 +21,28 @@ static void check_controls(wsap_ide *ide, const char *title)
     assert(label.len == strlen(title) && !memcmp(label.data, title, label.len));
 }
 
+static void check_tabbar_scroll(wui_tk_widget *bar)
+{
+    /* Before layout the strip retains its requested offset without clamping. */
+    bar->bounds = wui_tk_rect2i_make(0, 0, 180, 30);
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {10, 10}, .scroll_x = 2.5f, .scroll_y = -9,
+    }, 1);
+    assert(wui_tk_widget_event(bar, &ev));
+    assert(wui_tk_widget_scroll_offset(bar).x == 2);
+    assert(wui_tk_widget_event(bar, &ev));
+    assert(wui_tk_widget_scroll_offset(bar).x == 5);
+    ev.data.pointer.scroll_x = 0;
+    ev.data.pointer.scroll_y = -0.5f;
+    ev.data.pointer.notches = true;
+    assert(wui_tk_widget_event(bar, &ev));
+    assert(wui_tk_widget_scroll_offset(bar).x == 25);
+    ev.data.pointer.mods = WUI_TK_UI_MOD_SHIFT;
+    ev.data.pointer.scroll_y = 0.25f;
+    assert(wui_tk_widget_event(bar, &ev));
+    assert(wui_tk_widget_scroll_offset(bar).x == 15);
+}
+
 static void check_workspace_scale(wsap_ide *ide)
 {
     wsap_tab *tab = wsap_ide_active_tab(ide);
@@ -93,6 +115,7 @@ int main(void)
     wsap_ide_sync_chrome(&ide, 0, 1280, true);
     assert(wui_tk_widget_is_hidden(ide.window_controls));
     assert(!rounded(&ide));
+    check_tabbar_scroll(ide.active_pane->tabbar);
     check_workspace_scale(&ide);
     ide.settings.server_side_decorations = true;
     assert(wsap_settings_save(&ide.settings));

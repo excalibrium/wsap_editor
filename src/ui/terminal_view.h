@@ -29,6 +29,9 @@ typedef struct wsap_terminal_view {
     int pad_y;
     int cell_w;
     int cell_h;
+    /* Fractions of grid cells, or of mouse reports when tracking is active. */
+    wui_tk_vec2f scroll_remainder; /* Device pixels toward the next cell. */
+    bool scroll_reports_mouse;
     bool selecting;
     bool sel_drag_started;
     bool sel_anchor_right_half;

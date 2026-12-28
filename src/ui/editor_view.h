@@ -118,6 +118,8 @@ typedef struct wsap_editor_view {
     int scroll_x_px;
     int scroll_y_lines;
     int scroll_y_subrow;
+    int scroll_y_px; /* Device pixels scrolled into the top visual row. */
+    wui_tk_vec2f scroll_remainder_px;
     uint32_t tab_size;
     bool soft_tabs;
     bool soft_wrap;
@@ -168,6 +170,7 @@ typedef struct wsap_editor_view {
     size_t popup_filtered_count;
     size_t popup_selected;
     size_t popup_scroll;
+    float popup_scroll_remainder_px;
     size_t popup_hover_idx;
     bool popup_hover_valid;
     uint64_t popup_filter_anchor;
@@ -379,6 +382,13 @@ void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
 
 /* Scrolls the viewport minimally so the primary caret stays visible. */
 void wsap_editor_view_scroll_to_caret(wsap_editor_view *view);
+
+/* Centers the visual row containing the primary caret. */
+void wsap_editor_view_center_caret(wsap_editor_view *view);
+
+/* Scrolls by visible rows, including wrapped subrows and skipping folded lines.
+ * Positive values move down. */
+void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta);
 
 /* Returns the visible row count fitting inside the current widget bounds. */
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view);

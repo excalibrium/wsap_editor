@@ -17,12 +17,15 @@
 
 #define TERM_SEARCH_MAX_MATCHES 4096u
 #define TERM_AUTOSCROLL_MS 45u
+#define TERM_WHEEL_LINES 3
+#define TERM_MAX_SCROLL_REPORTS 4096
 #define TERM_SEARCH_OPEN_MS 160.0f
 #define TERM_SEARCH_CLOSE_MS 120.0f
 
 static void update_cell_metrics(wsap_terminal_view *view)
 {
     if (!wsap_mono_sync(&view->mono, &view->widget, view->fonts, view->font_size_px)) return;
+    view->scroll_remainder = (wui_tk_vec2f){0};
     float scale = view->mono.scale;
     view->pad_x = wui_tk_px(scale, 8);
     view->pad_y = wui_tk_px(scale, 6);
@@ -1679,6 +1682,15 @@ static enum wsap_vtcore_mouse_button map_mouse_btn(uint8_t btn)
     }
 }
 
+static void send_scroll_reports(struct wsap_term *term,
+                                const struct wsap_vtcore_mouse_event *mev, int steps)
+{
+    int count = abs(wui_tk_clamp_i32(steps, -TERM_MAX_SCROLL_REPORTS, TERM_MAX_SCROLL_REPORTS));
+    for (int i = 0; i < count; i++) {
+        (void)wsap_term_send_mouse(term, mev);
+    }
+}
+
 static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
 {
     wsap_terminal_view *view = WUI_TK_CONTAINER_OF(widget, wsap_terminal_view, widget);
@@ -1712,26 +1724,45 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             return false;
         }
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int delta = p->scroll_lines != 0 ? p->scroll_lines : (p->scroll_delta > 0.0f ? -3 : 3);
-            if (app_mouse && delta != 0) {
-                int steps = abs(delta);
-                if (steps > 5) steps = 5;
+            if (view->scroll_reports_mouse != app_mouse) {
+                view->scroll_reports_mouse = app_mouse;
+                view->scroll_remainder = (wui_tk_vec2f){0};
+            }
+            float cw = view->mono.advance;
+            float step = p->notches && !app_mouse ? TERM_WHEEL_LINES : 1;
+            wui_tk_vec2f delta = wui_tk_scroll_delta_px(p, wui_tk_vec2f_make(cw, ch * step));
+            if (delta.y == 0.0f && (!app_mouse || delta.x == 0.0f)) {
+                return false;
+            }
+            /* Scrollback offsets and wheel reports count upward. */
+            int rows = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.y, -delta.y, ch);
+            if (app_mouse) {
+                int cols = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.x, delta.x, cw);
                 struct wsap_vtcore_mouse_event mev = {
                     .kind = WSAP_VTCORE_MOUSE_SCROLL,
-                    .button = delta < 0 ? WSAP_VTCORE_MOUSE_WHEEL_UP
-                                        : WSAP_VTCORE_MOUSE_WHEEL_DOWN,
                     .pos = { col, row },
                     .pixel = { rel_x, rel_y },
                     .mods = vt_mods,
                 };
-                for (int s = 0; s < steps; s++) {
-                    (void)wsap_term_send_mouse(view->term, &mev);
+                if (cols) {
+                    mev.button = cols > 0 ? WSAP_VTCORE_MOUSE_WHEEL_RIGHT : WSAP_VTCORE_MOUSE_WHEEL_LEFT;
+                    send_scroll_reports(view->term, &mev, cols);
+                }
+                if (rows) {
+                    mev.button = rows > 0 ? WSAP_VTCORE_MOUSE_WHEEL_UP : WSAP_VTCORE_MOUSE_WHEEL_DOWN;
+                    send_scroll_reports(view->term, &mev, rows);
                 }
                 return true;
             }
-            wsap_term_scroll_lines(view->term, delta);
-            view->hover_link_valid = false;
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            if (rows) {
+                wsap_term_scroll_lines(view->term, rows);
+                view->hover_link_valid = false;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            if (view->scroll_remainder.y != 0.0f) {
+                struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(view->term->core);
+                (void)wui_tk_scroll_clamp(sb.offset, sb.total, &view->scroll_remainder.y);
+            }
             return true;
         }
         if (p->kind == WUI_TK_POINTER_PRESS) {

@@ -5539,7 +5539,11 @@ static yyjson_mut_val *serialize_pane_node(yyjson_mut_doc *mdoc, const wsap_ide 
             yyjson_mut_obj_add_uint(mdoc, to, "anchor", pc ? pc->anchor : 0u);
             yyjson_mut_obj_add_sint(mdoc, to, "scroll_y_lines", t->editor->scroll_y_lines);
             yyjson_mut_obj_add_sint(mdoc, to, "scroll_y_subrow", t->editor->scroll_y_subrow);
-            yyjson_mut_obj_add_sint(mdoc, to, "scroll_x_px", t->editor->scroll_x_px);
+            /* Restore the same viewport even if the new window starts on another display. */
+            yyjson_mut_obj_add_real(mdoc, to, "scroll_y_fraction",
+                (double)t->editor->scroll_y_px / wui_tk_max_i32(1, t->editor->line_h));
+            yyjson_mut_obj_add_real(mdoc, to, "scroll_x",
+                t->editor->scroll_x_px / (double)wui_tk_widget_scale(&t->editor->widget));
         }
         yyjson_mut_arr_append(tabs, to);
         saved_count++;
@@ -5737,15 +5741,27 @@ static wsap_pane_node *restore_pane_node(wsap_ide *ide, yyjson_val *obj,
                 wsap_cursors_set(&opened->editor->cursors, anchor, caret);
                 yyjson_val *sy = yyjson_obj_get(tv, "scroll_y_lines");
                 yyjson_val *sr = yyjson_obj_get(tv, "scroll_y_subrow");
-                yyjson_val *sx = yyjson_obj_get(tv, "scroll_x_px");
+                yyjson_val *frac = yyjson_obj_get(tv, "scroll_y_fraction");
+                yyjson_val *sx = yyjson_obj_get(tv, "scroll_x");
                 if (sy && yyjson_is_int(sy) && yyjson_get_sint(sy) >= 0) {
                     opened->editor->scroll_y_lines = (int)yyjson_get_sint(sy);
                 }
                 if (sr && yyjson_is_int(sr) && yyjson_get_sint(sr) >= 0) {
                     opened->editor->scroll_y_subrow = (int)yyjson_get_sint(sr);
                 }
-                if (sx && yyjson_is_int(sx) && yyjson_get_sint(sx) >= 0) {
-                    opened->editor->scroll_x_px = (int)yyjson_get_sint(sx);
+                double part = yyjson_is_num(frac) ? yyjson_get_num(frac) : 0.0;
+                int lh = opened->editor->line_h;
+                if (part > 0.0 && part < 1.0 && lh > 0) {
+                    opened->editor->scroll_y_px = wui_tk_min_i32(lh - 1, (int)(part * lh + 0.5));
+                }
+                if (yyjson_is_num(sx) && yyjson_get_num(sx) >= 0.0) {
+                    opened->editor->scroll_x_px = wui_tk_snap_px(
+                        wui_tk_widget_scale(&opened->editor->widget), (float)yyjson_get_num(sx));
+                } else {
+                    yyjson_val *px = yyjson_obj_get(tv, "scroll_x_px");
+                    if (yyjson_is_int(px) && yyjson_get_sint(px) >= 0) {
+                        opened->editor->scroll_x_px = wui_tk_sat_i32(yyjson_get_sint(px));
+                    }
                 }
             }
             if (out_restored_tabs) (*out_restored_tabs)++;
@@ -7145,17 +7161,26 @@ static void build_pane_breadcrumbs(wsap_ide *ide, wui_tk_widget *parent, const c
 
 static bool tabbar_scroll_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
-    (void)ud;
-    if (!widget || !ev || ev->kind != WUI_TK_EVENT_POINTER) return false;
+    wsap_pane *pane = ud;
+    if (!widget || !pane || !ev || ev->kind != WUI_TK_EVENT_POINTER) return false;
     const wui_tk_pointer_event *p = &ev->data.pointer;
     if (p->kind != WUI_TK_POINTER_SCROLL) return false;
-    int delta = p->scroll_lines != 0 ? -p->scroll_lines * 40
-              : (p->scroll_delta > 0.0f ? -40 : (p->scroll_delta < 0.0f ? 40 : 0));
-    if (delta == 0) return false;
+    float step = 40.0f * wui_tk_widget_scale(widget);
+    wui_tk_vec2f delta = wui_tk_scroll_delta_px(p, wui_tk_vec2f_splat(step));
+    /* A vertical wheel can still move the strip. Native horizontal motion takes priority. */
+    float dx = delta.x != 0.0f ? delta.x : delta.y;
+    if (dx == 0.0f) return false;
     wui_tk_vec2i off = wui_tk_widget_scroll_offset(widget);
-    int nx = off.x + delta;
+    int amount = wui_tk_scroll_accumulate(&pane->tabbar_scroll_remainder, dx);
+    int nx = wui_tk_sat_i32((int64_t)off.x + amount);
     if (nx < 0) nx = 0;
-    (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ nx, off.y });
+    if (nx != off.x) {
+        (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ nx, off.y });
+    }
+    if ((nx == 0 && pane->tabbar_scroll_remainder < 0.0f) ||
+        wui_tk_widget_scroll_offset(widget).x != nx) {
+        pane->tabbar_scroll_remainder = 0.0f;
+    }
     return true;
 }
 
@@ -7784,7 +7809,8 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
 
     wui_tk_widget *tabbar = wui_tk_row_new(col);
     wui_tk_widget_set_class(tabbar, "ide-pane-tabs");
-    wui_tk_widget_set_event_handler(tabbar, tabbar_scroll_event_cb, ide);
+    p->tabbar_scroll_remainder = 0.0f;
+    wui_tk_widget_set_event_handler(tabbar, tabbar_scroll_event_cb, p);
     p->tabbar = tabbar;
 
     for (size_t ti = 0u; ti < p->tab_count; ti++) {

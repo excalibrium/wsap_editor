@@ -1706,7 +1706,7 @@ static size_t sanitize_single_line(const char *src, char *dst, size_t cap)
 
 static bool panel_virtual_wheel_fallback(wui_tk_widget *widget,
                                          const wui_tk_custom_event *event,
-                                         float row_h)
+                                         float row_h, float *remainder)
 {
     /* When mounted in a surface, let wui_tk_scroll_wheel handle smooth wheel/trackpad
      * scrolling and emit WUI_TK_ACTION_SCROLL. Only handle direct widget dispatch here. */
@@ -1715,28 +1715,17 @@ static bool panel_virtual_wheel_fallback(wui_tk_widget *widget,
         event->raw->data.pointer.kind != WUI_TK_POINTER_SCROLL) {
         return false;
     }
-    const wui_tk_pointer_event *p = &event->raw->data.pointer;
-    float delta_logical = 0.0f;
-    if (event->scroll_is_distance) {
-        delta_logical = -event->scroll.y;
-    } else if (p->scroll_lines != 0) {
-        delta_logical = (float)(-p->scroll_lines) * row_h * 3.0f;
-    } else if (event->scroll.y != 0.0f) {
-        delta_logical = -event->scroll.y * row_h * 3.0f;
-    } else if (p->button == WUI_TK_POINTER_WHEEL_UP) {
-        delta_logical = -row_h * 3.0f;
-    } else if (p->button == WUI_TK_POINTER_WHEEL_DOWN) {
-        delta_logical = row_h * 3.0f;
-    }
-    if (delta_logical == 0.0f) {
-        return false;
-    }
-    int32_t cur_y = wui_tk_widget_scroll_offset(widget).y;
-    int32_t step_px = wui_tk_widget_px(widget, delta_logical);
-    int64_t next_y = (int64_t)cur_y + (int64_t)step_px;
+    float step = 3.0f * row_h * wui_tk_widget_scale(widget);
+    float dy = wui_tk_scroll_delta_px(&event->raw->data.pointer, wui_tk_vec2f_splat(step)).y;
+    if (dy == 0.0f) return false;
+    wui_tk_vec2i off = wui_tk_widget_scroll_offset(widget);
+    int amount = wui_tk_scroll_accumulate(remainder, dy);
+    int next_y = wui_tk_sat_i32((int64_t)off.y + amount);
     if (next_y < 0) next_y = 0;
-    if (next_y > INT32_MAX) next_y = INT32_MAX;
-    (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, (int32_t)next_y });
+    if (next_y == 0 && *remainder < 0.0f) *remainder = 0.0f;
+    if (next_y != off.y) {
+        (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ off.x, next_y });
+    }
     return true;
 }
 
@@ -2663,6 +2652,7 @@ typedef struct search_vis_row {
 typedef struct search_results_view {
     wui_tk_widget widget;
     wsap_ide *ide;
+    float scroll_remainder;
     const wsap_project_search_hit *hits_ptr;
     size_t hits_count;
     search_group_entry *groups;
@@ -2939,7 +2929,8 @@ static bool search_view_event(wui_tk_widget *widget, const wui_tk_custom_event *
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            return panel_virtual_wheel_fallback(widget, event, panel_row_height(ide));
+            return panel_virtual_wheel_fallback(widget, event, panel_row_height(ide),
+                                                &v->scroll_remainder);
         }
         if (p->kind == WUI_TK_POINTER_MOTION) {
             size_t next = search_view_row_at(widget, v, event->pos);
@@ -5536,6 +5527,7 @@ typedef struct problem_row_item {
 typedef struct problems_list_view {
     wui_tk_widget widget;
     wsap_ide *ide;
+    float scroll_remainder;
     problem_row_item *items;
     size_t count;
     char *pool;
@@ -5729,7 +5721,8 @@ static bool problems_view_event(wui_tk_widget *widget, const wui_tk_custom_event
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            return panel_virtual_wheel_fallback(widget, event, panel_row_height(ide));
+            return panel_virtual_wheel_fallback(widget, event, panel_row_height(ide),
+                                                &v->scroll_remainder);
         }
         if (p->kind == WUI_TK_POINTER_MOTION) {
             size_t next = problems_view_row_at(widget, v, event->pos);
@@ -6369,6 +6362,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
 typedef struct console_log_view {
     wui_tk_widget widget;
     wsap_ide *ide;
+    float scroll_remainder;
     size_t hovered_row;
     size_t last_count;
     const char *last_tail;
@@ -6560,7 +6554,8 @@ static bool console_log_event(wui_tk_widget *widget, const wui_tk_custom_event *
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            if (panel_virtual_wheel_fallback(widget, event, console_row_height(ide))) {
+            if (panel_virtual_wheel_fallback(widget, event, console_row_height(ide),
+                                             &v->scroll_remainder)) {
                 console_update_follow_state(widget, ide, wui_tk_widget_scroll_offset(widget).y);
                 return true;
             }

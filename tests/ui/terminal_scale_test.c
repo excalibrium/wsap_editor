@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
@@ -95,6 +96,70 @@ static void check_scale(wsap_terminal_view *view, wui_tk_surface *surface,
     assert(selection && !strcmp(selection, "bc"));
     free(selection);
     wsap_term_clear_selection(view->term);
+}
+
+static void check_scroll(wsap_terminal_view *view, wui_tk_surface *surface)
+{
+    struct wsap_term *term = view->term;
+    for (int i = 0; i < term->rows + 10; i++) {
+        assert(wsap_vtcore_feed(term->core, "line\r\n", 6, 0));
+    }
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL,
+        .pos = { view->pad_x + 3, view->pad_y + 4 },
+        .scroll_is_distance = true,
+        .scroll_x = view->mono.advance * 2,
+        .scroll_y = view->cell_h / 2.0f,
+    }, 10000);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wsap_term_scroll_offset(term) == 0);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wsap_term_scroll_offset(term) == 1);
+    ev.data.pointer.scroll_y = 0;
+    assert(!wui_tk_surface_dispatch(surface, &ev));
+    assert(wsap_term_scroll_offset(term) == 1);
+
+    ev.data.pointer.scroll_is_distance = false;
+    ev.data.pointer.notches = true;
+    ev.data.pointer.scroll_x = 0;
+    ev.data.pointer.scroll_y = 0.5f;
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wsap_term_scroll_offset(term) == 2);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wsap_term_scroll_offset(term) == 4);
+    wui_tk_ui_event line = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = ev.data.pointer.pos,
+        .button = WUI_TK_POINTER_WHEEL_DOWN, .scroll_lines = -1,
+    }, 10001);
+    assert(wui_tk_surface_dispatch(surface, &line));
+    assert(wsap_term_scroll_offset(term) == 3);
+    line.data.pointer.mods = WUI_TK_UI_MOD_SHIFT;
+    assert(!wui_tk_surface_dispatch(surface, &line));
+    assert(wsap_term_scroll_offset(term) == 3);
+    wsap_term_scroll_to_bottom(term);
+
+    int fds[2];
+    assert(pipe(fds) == 0);
+    term->pty.master_fd = fds[1];
+    const char tracking[] = "\033[?1000h\033[?1016h";
+    assert(wsap_vtcore_feed(term->core, tracking, sizeof(tracking) - 1, 0));
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    ev.data.pointer.notches = false;
+    ev.data.pointer.scroll_is_distance = true;
+    ev.data.pointer.scroll_x = view->mono.advance / 2;
+    ev.data.pointer.scroll_y = -view->cell_h / 2.0f;
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    ev.data.pointer.pos.x++;
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wsap_term_scroll_offset(term) == 0);
+    close(fds[1]);
+    term->pty.master_fd = -1;
+    const char reports[] = "\033[<64;4;5M\033[<67;5;5M\033[<65;5;5M";
+    char buf[128];
+    assert(read(fds[0], buf, sizeof(buf)) == (ssize_t)sizeof(reports) - 1);
+    assert(!memcmp(buf, reports, sizeof(reports) - 1));
+    close(fds[0]);
 }
 
 static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
@@ -495,7 +560,9 @@ static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
 int main(void)
 {
     char reply[64];
-    struct wsap_vtcore_options opt = { .callbacks = { .ud = reply, .reply = capture_reply } };
+    struct wsap_vtcore_options opt = {
+        .scrollback = 100, .callbacks = { .ud = reply, .reply = capture_reply },
+    };
     struct wsap_term term = {
         .core = wsap_vtcore_new(&opt), .snapshot = wsap_vtcore_snapshot_new(),
         .pty.master_fd = -1,
@@ -516,10 +583,12 @@ int main(void)
     wsap_terminal_view_set_font_size(&view, 16);
     check_scale(&view, &surface, 1.5f, 16, reply);
     check_scale(&view, &surface, 2.0f, 16, reply);
+    check_scroll(&view, &surface);
     wui_tk_surface_destroy(&surface);
     wsap_terminal_view_destroy(&view);
     wsap_vtcore_snapshot_free(term.snapshot);
     wsap_vtcore_free(term.core);
+    free(term.write_buf);
 
     test_render_cache_spans_tick_and_search(fonts);
     wui_tk_font_done_session(fonts);

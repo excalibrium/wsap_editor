@@ -388,6 +388,15 @@ static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
         assert(wui_tk_surface_dispatch(&surface, &motion));
         assert(wui_tk_surface_cursor(&surface) == WUI_TK_CURSOR_HAND);
 
+        wui_tk_ui_event horizontal = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_SCROLL, .pos = pt_row2, .scroll_x = 1, .notches = true,
+        }, 2u);
+        assert(!wui_tk_widget_event(list_w, &horizontal));
+        horizontal.data.pointer.scroll_x = 0;
+        horizontal.data.pointer.scroll_y = -1;
+        horizontal.data.pointer.mods = WUI_TK_UI_MOD_SHIFT;
+        assert(!wui_tk_widget_event(list_w, &horizontal));
+
         /* Wheel scroll down by 3 rows using scroll_lines = -3. */
         wui_tk_ui_event scroll = wui_tk_ui_event_pointer((wui_tk_pointer_event){
             .kind = WUI_TK_POINTER_SCROLL, .pos = pt_row2, .scroll_lines = -3,

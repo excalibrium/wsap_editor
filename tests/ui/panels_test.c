@@ -118,6 +118,32 @@ static void destroy_ide(wsap_ide *ide, wui_tk_widget *fake_dock)
     wsap_ide_destroy(ide);
 }
 
+static void test_search_list_direct_scroll(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.project_hits = calloc(1, sizeof(*ide.project_hits));
+    assert(ide.project_hits);
+    ide.project_hits[0].path = strdup("file.c");
+    ide.project_hit_count = 1;
+    wui_tk_widget *body = make_left_dock(&ide, WSAP_PANEL_SEARCH);
+    wui_tk_widget *list = ide.dock_left_list;
+    assert(list);
+    list->bounds = wui_tk_rect2i_make(0, 0, 160, 60);
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {5, 5}, .scroll_y = -0.5f,
+    }, 1);
+    assert(wui_tk_widget_event(list, &ev));
+    assert(wui_tk_widget_scroll_offset(list).y == 0);
+    assert(wui_tk_widget_event(list, &ev));
+    assert(wui_tk_widget_scroll_offset(list).y == 1);
+    ev.data.pointer.mods = WUI_TK_UI_MOD_SHIFT;
+    ev.data.pointer.scroll_y = -4;
+    assert(!wui_tk_widget_event(list, &ev));
+    assert(wui_tk_widget_scroll_offset(list).y == 1);
+    destroy_ide(&ide, body);
+}
+
 static void run_git(const char *cwd, const char *const *argv)
 {
     pid_t pid = fork();
@@ -498,6 +524,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "panels");
     test_env_isolate(root);
 
+    test_search_list_direct_scroll();
     test_dock_tabs_svg_icons_tooltips_and_dnd();
     test_git_panel_selected_entry_expand_collapse(root);
     test_outline_panel_selected_entry_expand_collapse(root);

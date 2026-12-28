@@ -5779,19 +5779,10 @@ static bool picker_list_event(wui_tk_widget *widget, const wui_tk_custom_event *
         float content_h = (float)visible * row_h;
         float max_scroll = (content_h > bounds.height && bounds.height > 0.0f)
             ? (content_h - bounds.height) : 0.0f;
-        float dy = 0.0f;
-        if (event->scroll_is_distance) {
-            dy = -event->scroll.y;
-        } else if (p->scroll_lines != 0) {
-            dy = (float)(-p->scroll_lines) * row_h;
-        } else if (event->scroll.y != 0.0f) {
-            dy = -event->scroll.y * (row_h * 3.0f);
-        } else if (p->button == WUI_TK_POINTER_WHEEL_UP) {
-            dy = -(row_h * 3.0f);
-        } else if (p->button == WUI_TK_POINTER_WHEEL_DOWN) {
-            dy = (row_h * 3.0f);
-        }
-        if (dy != 0.0f && max_scroll > 0.0f) {
+        float step = p->notches ? row_h * 3.0f : row_h;
+        float dy = wui_tk_scroll_delta(event, wui_tk_vec2f_splat(step)).y;
+        if (dy == 0.0f) return false;
+        if (max_scroll > 0.0f) {
             float next = pl->scroll_y + dy;
             if (next < 0.0f) next = 0.0f;
             if (next > max_scroll) next = max_scroll;

@@ -94,6 +94,204 @@ static void check_scrolled_run(wsap_editor_view *view, wui_tk_surface *surface)
     wui_tk_scene_destroy(&scene);
 }
 
+static wui_tk_rect2i text_bounds(const wui_tk_scene *scene, const char *text)
+{
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+        wui_tk_str run = wui_tk_scene_op_text(scene, op);
+        if (run.len == strlen(text) && !memcmp(run.data, text, run.len)) return op->bounds_px;
+    }
+    assert(0 && "missing text run");
+    return (wui_tk_rect2i){0};
+}
+
+static bool pointer(wui_tk_surface *surface, wui_tk_pointer_event p)
+{
+    static uint64_t time_ms = 1000u;
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer(p, time_ms += 1000u);
+    return wui_tk_surface_dispatch(surface, &ev);
+}
+
+static bool scroll(wui_tk_surface *surface, float dx, float dy)
+{
+    return pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {20, 20}, .scroll_x = dx, .scroll_y = -dy,
+    });
+}
+
+static void click(wui_tk_surface *surface, int x, int y)
+{
+    wui_tk_pointer_event p = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY, .pos = {x, y},
+    };
+    assert(pointer(surface, p));
+    p.kind = WUI_TK_POINTER_RELEASE;
+    pointer(surface, p);
+}
+
+static void check_pixel_scroll(wui_tk_font_session *fonts)
+{
+    char text[1024] = "first\nsecond\n";
+    size_t long_start = strlen(text);
+    memset(text + long_start, 'x', 256);
+    for (int i = 0; i < 60; i++) strcat(text, "\ntail");
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_replace(doc, 0, 0, text, strlen(text)));
+    wui_tk_font_begin_frame(fonts, 1.5f);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, doc, true, wsap_theme_at(0), fonts, 14));
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.5f });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1200, 612));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.line_h == 30 && view.vbar_visible && view.hbar_visible);
+    wui_tk_rect2i second = text_bounds(&scene, "second");
+    int thumb_y = view.vbar_thumb_rect.y;
+    uint64_t gen = view.minimap_tex_gen;
+
+    /* Native distances are device pixels, even at fractional display scale. */
+    assert(scroll(&surface, 0.75f, 0.25f));
+    assert(view.scroll_x_px == 0 && view.scroll_y_px == 0);
+    assert(scroll(&surface, 2.25f, 10.75f));
+    assert(view.scroll_x_px == 3 && view.scroll_y_px == 11 && view.scroll_y_lines == 0);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(text_bounds(&scene, "second").x == second.x - 3);
+    assert(text_bounds(&scene, "second").y == second.y - 11);
+    assert(text_bounds(&scene, "2").y == second.y - 11);
+    assert(view.vbar_thumb_rect.y > thumb_y && view.minimap_tex_gen == gen);
+
+    /* The same cached batch must translate again without accumulating drift. */
+    assert(scroll(&surface, 0, 2));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    int y = second.y - 13;
+    assert(text_bounds(&scene, "second").y == y && text_bounds(&scene, "2").y == y);
+    click(&surface, second.x - 3, y);
+    assert(wsap_cursors_primary_const(&view.cursors)->head == 6u);
+    click(&surface, 2, y);
+    assert(wsap_breakpoints_find(&view.breakpoints, 1u));
+
+    struct wsap_popup_item items[15] = {0};
+    wsap_editor_view_show_items(&view, WSAP_POPUP_CODE_ACTIONS, items, 15u, NULL, NULL);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.popup_rect_valid && view.popup_anchor_rect.y == y);
+    assert(scroll(&surface, 0, 1.5f));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.popup_anchor_rect.y == y - 1);
+    wui_tk_pointer_event list = {
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {view.popup_rect.x + 10, view.popup_rect.y + 10},
+        .scroll_y = -18.0f,
+    };
+    assert(pointer(&surface, list) && view.popup_scroll == 0u);
+    assert(pointer(&surface, list) && view.popup_scroll == 1u);
+    list.scroll_y = -1e10f;
+    assert(pointer(&surface, list) && view.popup_scroll == 5u);
+    assert(view.scroll_y_px == 14 && view.scroll_remainder_px.y == 0.5f);
+    wsap_editor_view_popup_dismiss(&view);
+    assert(scroll(&surface, 0, 0.5f) && view.scroll_y_px == 15);
+
+    wui_tk_pointer_event wheel = {
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {20, 20}, .notches = true, .scroll_y = -0.5f,
+    };
+    assert(pointer(&surface, wheel) && view.scroll_y_lines == 2 && view.scroll_y_px == 0);
+    wheel.mods = WUI_TK_UI_MOD_SHIFT;
+    assert(pointer(&surface, wheel) && view.scroll_x_px == 57 && view.scroll_y_lines == 2);
+    wheel = (wui_tk_pointer_event){.kind = WUI_TK_POINTER_SCROLL, .pos = {20, 20}, .scroll_lines = 1};
+    assert(pointer(&surface, wheel) && view.scroll_y_lines == 1);
+    assert(scroll(&surface, 1e10f, 1e10f));
+    assert(view.scroll_y_lines == 43 && view.scroll_y_px == 0);
+    assert(view.scroll_x_px == view.cached_scroll_x_max);
+    assert(scroll(&surface, 0.75f, 0.75f) && scroll(&surface, -1, -1));
+    assert(view.scroll_y_lines == 42 && view.scroll_y_px == 29);
+    assert(view.scroll_x_px == view.cached_scroll_x_max - 1);
+    assert(scroll(&surface, -1e10f, -1e10f));
+    assert(view.scroll_y_lines == 0 && view.scroll_y_px == 0 && view.scroll_x_px == 0);
+
+    /* A folded line consumes no space. Crossing a wrap boundary in either
+     * direction must keep the top document line and change only the subrow. */
+    assert(editor_folds_add(view.folds, 0, 1, NULL));
+    view.soft_wrap = true;
+    assert(scroll(&surface, 9, 61));
+    assert(view.scroll_x_px == 0 && view.scroll_y_lines == 2);
+    assert(view.scroll_y_subrow == 1 && view.scroll_y_px == 1);
+    assert(!scroll(&surface, 9, 0));
+    assert(scroll(&surface, 0, -2));
+    assert(view.scroll_y_lines == 2 && view.scroll_y_subrow == 0 && view.scroll_y_px == 29);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.hbar_visible);
+    click(&surface, second.x, view.pad_y + 1);
+    uint64_t head = wsap_cursors_primary_const(&view.cursors)->head;
+    assert(head > long_start && head < long_start + 256u);
+    wsap_editor_view_scroll_to_caret(&view);
+    assert(view.scroll_y_px == 29);
+    assert(scroll(&surface, 0, 2.25f));
+    wsap_editor_view_scroll_to_caret(&view);
+    assert(view.scroll_y_subrow == 1 && view.scroll_y_px == 0 && view.scroll_remainder_px.y == 0);
+    assert(scroll(&surface, 0, 1.25f));
+    click(&surface, view.minimap_rect.x + 5, view.pad_y);
+    assert(view.scroll_y_lines == 0 && view.scroll_y_subrow == 0 && view.scroll_y_px == 0);
+    assert(view.scroll_remainder_px.y == 0);
+
+    /* Row commands use the same visual mapping and discard partial wheel movement. */
+    assert(scroll(&surface, 0, 2.75f));
+    wsap_editor_view_scroll_rows(&view, 1);
+    assert(view.scroll_y_lines == 2 && view.scroll_y_subrow == 0 && view.scroll_y_px == 0);
+    assert(scroll(&surface, 0, 0.25f) && view.scroll_y_px == 0);
+    wsap_editor_view_scroll_rows(&view, 1);
+    assert(view.scroll_y_lines == 2 && view.scroll_y_subrow == 1);
+    wsap_editor_view_scroll_rows(&view, -2);
+    assert(view.scroll_y_lines == 0 && view.scroll_y_subrow == 0);
+
+    /* Dragging a thumb uses pixel travel rather than snapping to whole rows. */
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_pointer_event bar = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {view.vbar_thumb_rect.x + 2, view.vbar_thumb_rect.y + 2},
+    };
+    assert(pointer(&surface, bar) && view.vbar_dragging);
+    bar.kind = WUI_TK_POINTER_MOTION;
+    bar.pos.y++;
+    assert(pointer(&surface, bar));
+    assert(view.scroll_y_lines == 0 && view.scroll_y_px > 0);
+    bar.kind = WUI_TK_POINTER_RELEASE;
+    pointer(&surface, bar);
+    assert(!view.vbar_dragging);
+
+    /* The bounded wrap index must follow a jump past the first 4,000 lines. */
+    char prefix[4100];
+    memset(prefix, '\n', sizeof(prefix));
+    assert(editor_document_replace(doc, 0u, 0u, prefix, sizeof(prefix)));
+    view.scroll_y_lines = 4102;
+    view.scroll_y_px = 0;
+    assert(scroll(&surface, 0, 45.25f));
+    assert(view.scroll_y_lines == 4102 && view.scroll_y_subrow == 1 && view.scroll_y_px == 15);
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(800, 408));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.line_h == 20 && view.scroll_y_px == 10 && view.scroll_remainder_px.y == 0);
+
+    /* Shrinking the document clamps both axes before emitting the next frame. */
+    view.soft_wrap = false;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scroll(&surface, 200, 0) && view.scroll_x_px == 200);
+    assert(editor_document_replace(doc, 0u, editor_text_length(editor_document_text(doc)), "short", 5));
+    wsap_cursors_set(&view.cursors, 0u, 0u);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.scroll_x_px && !view.scroll_y_lines && !view.scroll_y_subrow && !view.scroll_y_px);
+    assert(text_bounds(&scene, "short").x > view.gutter_w);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static bool scene_contains_text(const wui_tk_scene *scene, const char *needle)
 {
     size_t nlen = strlen(needle);
@@ -213,6 +411,13 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(view.sticky_count == 1u && scene_contains_text(&scene, "func_03"));
 
+    /* The sticky header stays pinned while the document moves beneath it. */
+    int header_y = text_bounds(&scene, "func_03").y;
+    assert(scroll(&surface, 0, 5));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(text_bounds(&scene, "func_03").y == header_y);
+    assert(scroll(&surface, 0, -5));
+
     /* Direct annotation mutations must invalidate the viewport batch cache. */
     uint32_t vis_line = (uint32_t)view.scroll_y_lines + 3u;
     struct editor_line vli;
@@ -326,6 +531,7 @@ int main(void)
     check_scrolled_run(&view, &surface);
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);
+    check_pixel_scroll(fonts);
     check_paint_optimizations(fonts);
     wui_tk_font_done_session(fonts);
     return 0;

@@ -53,49 +53,6 @@ static int clamp_i32(int v, int lo, int hi)
     return v;
 }
 
-static int scroll_steps(const wui_tk_pointer_event *p, float delta)
-{
-    if (p->scroll_lines != 0) {
-        return -p->scroll_lines;
-    }
-    if (delta != 0.0f) {
-        return delta > 0.0f ? -3 : 3;
-    }
-    if (p->button == WUI_TK_POINTER_WHEEL_UP) {
-        return -3;
-    }
-    if (p->button == WUI_TK_POINTER_WHEEL_DOWN) {
-        return 3;
-    }
-    return 0;
-}
-
-static int scroll_distance(const wui_tk_custom_event *event, int line_height)
-{
-    if (event->scroll_is_distance) {
-        return (int)lroundf(-event->scroll.y);
-    }
-    return scroll_steps(&event->raw->data.pointer, event->scroll.y) * line_height;
-}
-
-static int hscroll_steps(const wui_tk_custom_event *event)
-{
-    const wui_tk_pointer_event *p = &event->raw->data.pointer;
-    if (event->scroll.x != 0.0f) {
-        return event->scroll.x > 0.0f ? 3 : -3;
-    }
-    if (p->button == WUI_TK_POINTER_WHEEL_LEFT) {
-        return -3;
-    }
-    if (p->button == WUI_TK_POINTER_WHEEL_RIGHT) {
-        return 3;
-    }
-    if (p->mods & WUI_TK_UI_MOD_SHIFT) {
-        return scroll_steps(p, event->scroll.y);
-    }
-    return 0;
-}
-
 static uint8_t *read_file_bytes(const char *path, size_t *out_len)
 {
     if (out_len) {
@@ -131,11 +88,41 @@ static uint8_t *read_file_bytes(const char *path, size_t *out_len)
     return buf;
 }
 
+static wui_tk_vec2f grid_scroll_delta(const wui_tk_custom_event *event, float width, float height)
+{
+    float lines = event->raw->data.pointer.notches ? 3.0f : 1.0f;
+    return wui_tk_scroll_delta(event, wui_tk_vec2f_make(width * lines, height * lines));
+}
+
+/* Keep the first visible cell separate so a long grid retains subpixel motion. */
+static bool grid_scroll(int *first, float *inset, int stride, size_t count,
+                        float viewport, double delta)
+{
+    double limit = (double)count * stride - fmaxf(viewport, 1.0f);
+    double position = (double)*first * stride + *inset + delta;
+    position = fmax(0.0, fmin(limit, position));
+    int next = (int)(position / stride);
+    float partial = (float)(position - (double)next * stride);
+    if (*first == next && *inset == partial) return false;
+    *first = next;
+    *inset = partial;
+    return true;
+}
+
+static void grid_reveal(int *first, float *inset, int stride, size_t count,
+                        float viewport, size_t focus)
+{
+    double start = ((double)focus - *first) * stride - *inset;
+    double end = start + stride;
+    double delta = start < 0.0 ? start : fmax(0.0, end - fmaxf(viewport, stride));
+    grid_scroll(first, inset, stride, count, viewport, delta);
+}
+
 /* A snapped cell edge can fall just before its logical coordinate. */
-static int grid_index(const wui_tk_widget *widget, float pos, int origin, int stride)
+static int grid_index(const wui_tk_widget *widget, float pos, float origin, int stride)
 {
     int index = (int)((pos - origin) / stride);
-    int next = origin + (index + 1) * stride;
+    float next = origin + (index + 1) * stride;
     return index + (wui_tk_widget_px(widget, pos) >= wui_tk_widget_px(widget, next));
 }
 
@@ -177,7 +164,7 @@ static void draw_centered_text(wui_tk_canvas *paint,
 static void draw_vscrollbar(wui_tk_canvas *paint,
                             wui_tk_rect2f viewport,
                             int content_h,
-                            int scroll_y,
+                            float scroll_y,
                             const wsap_theme *th)
 {
     if (!paint || !th || viewport.height <= 0 || content_h <= viewport.height) {
@@ -776,8 +763,7 @@ static int md_content_origin_x(wui_tk_rect2f bounds, int *out_w)
 static void md_clamp_scroll(wsap_md_view *v, wui_tk_rect2f bounds)
 {
     int max_scroll = v->content_h_px - (int)bounds.height;
-    if (max_scroll < 0) max_scroll = 0;
-    v->scroll_y_px = clamp_i32(v->scroll_y_px, 0, max_scroll);
+    v->scroll_y_px = (int)wui_tk_scroll_clamp(v->scroll_y_px, max_scroll, &v->scroll_remainder);
 }
 
 static void md_measure_content(wsap_md_view *v, wui_tk_rect2f bounds)
@@ -838,11 +824,11 @@ static bool md_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int delta = scroll_distance(event, 48);
-            if (delta != 0) {
-                wsap_md_view_scroll(v, delta);
-                return true;
-            }
+            float dy = wui_tk_scroll_delta(event, wui_tk_vec2f_splat(48)).y;
+            if (dy == 0.0f) return false;
+            int delta = wui_tk_scroll_accumulate(&v->scroll_remainder, dy);
+            wsap_md_view_scroll(v, delta);
+            return true;
         }
         return false;
     }
@@ -918,6 +904,7 @@ void wsap_md_view_set_source(wsap_md_view *v, const char *src, size_t len)
     wsap_md_free(&v->doc);
     wsap_md_parse(src ? src : "", src ? len : 0u, &v->doc);
     v->scroll_y_px = 0;
+    v->scroll_remainder = 0.0f;
     md_measure_content(v, wui_tk_custom_bounds(&v->widget));
     wui_tk_widget_invalidate_flags(&v->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
@@ -931,9 +918,12 @@ void wsap_md_view_scroll(wsap_md_view *v, int delta_px)
     if (v->content_h_px == 0) {
         md_measure_content(v, bounds);
     }
-    v->scroll_y_px += delta_px;
+    int before = v->scroll_y_px;
+    v->scroll_y_px = wui_tk_sat_i32((int64_t)before + delta_px);
     md_clamp_scroll(v, bounds);
-    wui_tk_widget_invalidate_flags(&v->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    if (v->scroll_y_px != before) {
+        wui_tk_widget_invalidate_flags(&v->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
 }
 
 void wsap_md_view_scroll_edge(wsap_md_view *v, bool to_bottom)
@@ -941,6 +931,7 @@ void wsap_md_view_scroll_edge(wsap_md_view *v, bool to_bottom)
     if (!v) {
         return;
     }
+    v->scroll_remainder = 0.0f;
     if (to_bottom) {
         wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
         md_measure_content(v, bounds);
@@ -1123,8 +1114,8 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_canvas *ui)
         int dh = (int)lround((double)entry->height * v->view_state.zoom);
         if (dw < 1) dw = 1;
         if (dh < 1) dh = 1;
-        int dx = (canvas.width - dw) / 2 + v->pan_x;
-        int dy = (canvas.height - dh) / 2 + v->pan_y;
+        int dx = (canvas.width - dw) / 2 + (int)lroundf(v->pan_x);
+        int dy = (canvas.height - dh) / 2 + (int)lroundf(v->pan_y);
         wui_tk_rect2i dst = { dx, dy, dw, dh };
         wui_tk_rect2i vis = wui_tk_rect2i_intersect(dst, canvas);
         draw_checkerboard(paint, vis, th);
@@ -1208,7 +1199,8 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_canvas *ui)
         char right[128];
         if (has_pixels) {
             int pct = (int)lround(v->view_state.zoom * 100.0);
-            snprintf(right, sizeof(right), "%d%%   wheel zoom  |  drag pan  |  0 reset  |  F fit", pct);
+            snprintf(right, sizeof(right),
+                     "%d%%   wheel or Ctrl+scroll zoom  |  drag pan  |  0 reset  |  F fit", pct);
         } else {
             snprintf(right, sizeof(right), "SVG info");
         }
@@ -1224,8 +1216,9 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_canvas *ui)
     }
 }
 
-static bool img_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
+static bool img_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
+    const wui_tk_ui_event *ev = event ? event->raw : NULL;
     wsap_img_view *v = WUI_TK_CONTAINER_OF(widget, wsap_img_view, widget);
     if (!ev) {
         return false;
@@ -1233,11 +1226,18 @@ static bool img_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int steps = scroll_steps(p, p->scroll_delta != 0.0f ? p->scroll_delta : p->scroll_y);
-            if (steps < 0) {
-                wsap_image_view_zoom_in(&v->view_state);
-            } else if (steps > 0) {
-                wsap_image_view_zoom_out(&v->view_state);
+            float step = 32.0f * wui_tk_widget_scale(widget);
+            wui_tk_vec2f delta = wui_tk_scroll_delta_px(p, wui_tk_vec2f_splat(step));
+            if (delta.x == 0.0f && delta.y == 0.0f) return false;
+            bool zoom = (p->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) != 0u;
+            if (delta.x == 0.0f && (!event->scroll_is_distance || zoom)) {
+                wsap_image_view *view = &v->view_state;
+                double next = view->zoom * pow(1.25, -delta.y / step);
+                view->zoom = fmin(view->max_zoom, fmax(view->min_zoom, next));
+            } else {
+                const float limit = (float)(INT32_MAX / 2);
+                v->pan_x = wui_tk_clamp_f(v->pan_x - delta.x, -limit, limit);
+                v->pan_y = wui_tk_clamp_f(v->pan_y - delta.y, -limit, limit);
             }
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
@@ -1331,7 +1331,7 @@ static void img_destroy_cb(wui_tk_widget *widget)
 
 static const wui_tk_widget_ops WSAP_IMG_VIEW_OPS = {
     .name = "wsap_img_view",
-    .event_px = img_event,
+    .event = img_event,
     .destroy = img_destroy_cb,
     .paint = img_paint,
     .cursor = img_cursor,
@@ -1429,32 +1429,14 @@ static int table_row_hdr_w(const wsap_table_view *v)
 
 static void table_ensure_focus_visible(wsap_table_view *v)
 {
-    if (v->doc.row_count == 0u || v->doc.col_count == 0u) {
-        v->scroll_row = 0;
-        v->scroll_col = 0;
-        return;
-    }
     int rh = v->row_h > 0 ? v->row_h : 26;
     int cw = v->col_w > 0 ? v->col_w : 136;
-    int hdr_w = table_row_hdr_w(v);
     wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
     int bar_h = bounds.height > rh * 3 ? WSAP_TABLE_BAR_H : 0;
-    int vis_rows = ((int)bounds.height - rh - bar_h) / rh;
-    int vis_cols = ((int)bounds.width - hdr_w) / cw;
-    if (vis_rows < 1) vis_rows = 1;
-    if (vis_cols < 1) vis_cols = 1;
-
-    int fr = (int)v->doc.focus_row;
-    int fc = (int)v->doc.focus_col;
-    if (fr < v->scroll_row) v->scroll_row = fr;
-    if (fr >= v->scroll_row + vis_rows) v->scroll_row = fr - vis_rows + 1;
-    if (fc < v->scroll_col) v->scroll_col = fc;
-    if (fc >= v->scroll_col + vis_cols) v->scroll_col = fc - vis_cols + 1;
-
-    int max_r = (int)v->doc.row_count > vis_rows ? (int)v->doc.row_count - vis_rows : 0;
-    int max_c = (int)v->doc.col_count > vis_cols ? (int)v->doc.col_count - vis_cols : 0;
-    v->scroll_row = clamp_i32(v->scroll_row, 0, max_r);
-    v->scroll_col = clamp_i32(v->scroll_col, 0, max_c);
+    grid_reveal(&v->scroll_row, &v->scroll_in_cell.y, rh, v->doc.row_count,
+                bounds.height - rh - bar_h, v->doc.focus_row);
+    grid_reveal(&v->scroll_col, &v->scroll_in_cell.x, cw, v->doc.col_count,
+                bounds.width - table_row_hdr_w(v), v->doc.focus_col);
 }
 
 static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
@@ -1495,8 +1477,12 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     bool has_bounds = wsap_table_selection_bounds(&v->doc, &sr0, &sc0, &sr1, &sc1);
     bool multi_sel = has_bounds && (v->doc.has_selection || sr0 != sr1 || sc0 != sc1);
 
-    int max_vis_rows = (int)ceilf(grid_h / rh);
-    int max_vis_cols = (int)ceilf(grid_w / cw);
+    grid_scroll(&v->scroll_col, &v->scroll_in_cell.x, cw, v->doc.col_count, grid_w, 0);
+    grid_scroll(&v->scroll_row, &v->scroll_in_cell.y, rh, v->doc.row_count, grid_h, 0);
+    float origin_x = grid_x - v->scroll_in_cell.x;
+    float origin_y = grid_y - v->scroll_in_cell.y;
+    int max_vis_rows = (int)ceilf((grid_h + v->scroll_in_cell.y) / rh);
+    int max_vis_cols = (int)ceilf((grid_w + v->scroll_in_cell.x) / cw);
     int end_r = v->scroll_row + max_vis_rows;
     int end_c = v->scroll_col + max_vis_cols;
     if (end_r > (int)v->doc.row_count) end_r = (int)v->doc.row_count;
@@ -1511,7 +1497,7 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ grid_x, 0, grid_w, rh });
     wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ grid_x, 0, grid_w, rh }, th->panel);
     for (int c = v->scroll_col; c < end_c; c++) {
-        int x = grid_x + (c - v->scroll_col) * cw;
+        float x = origin_x + (c - v->scroll_col) * cw;
         bool active_col = has_bounds && (size_t)c >= sc0 && (size_t)c <= sc1;
         if (active_col) {
             wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ x, 0, cw, rh }, th->hover);
@@ -1520,7 +1506,7 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
         table_col_label((size_t)c, label, sizeof(label));
         size_t llen = strlen(label);
         float lw = measure_text_w(&v->widget, WUI_TK_FONT_BOLD, 600u, false, (float)(fsize - 1), label, llen);
-        int lx = x + (cw - (int)ceilf(lw)) / 2;
+        float lx = x + (cw - (int)ceilf(lw)) / 2;
         int ly = (rh - fsize) / 2;
         draw_text(canvas, (wui_tk_rect2f){ lx, ly, cw, fsize + 2 },
                   label, llen, WUI_TK_FONT_BOLD, 600u, false,
@@ -1535,7 +1521,7 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ 0, grid_y, hdr_w, grid_h });
     wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, grid_y, hdr_w, grid_h }, th->panel);
     for (int r = v->scroll_row; r < end_r; r++) {
-        int y = grid_y + (r - v->scroll_row) * rh;
+        float y = origin_y + (r - v->scroll_row) * rh;
         bool active_row = has_bounds && (size_t)r >= sr0 && (size_t)r <= sr1;
         if (active_row) {
             wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, y, hdr_w, rh }, th->hover);
@@ -1546,7 +1532,7 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
             float nw = measure_text_w(&v->widget, WUI_TK_FONT_MONO, 400u, false,
                                       (float)(fsize - 1), num, (size_t)nn);
             int nx = hdr_w - 10 - (int)ceilf(nw);
-            int ny = y + (rh - fsize) / 2;
+            float ny = y + (rh - fsize) / 2;
             draw_text(canvas, (wui_tk_rect2f){ nx, ny, hdr_w, fsize + 2 },
                       num, (size_t)nn, WUI_TK_FONT_MONO, 400u, false,
                       (float)(fsize - 1),
@@ -1560,10 +1546,10 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     /* Data cells. */
     wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ grid_x, grid_y, grid_w, grid_h });
     for (int r = v->scroll_row; r < end_r; r++) {
-        int y = grid_y + (r - v->scroll_row) * rh;
+        float y = origin_y + (r - v->scroll_row) * rh;
         bool is_header_row = (r == 0);
         for (int c = v->scroll_col; c < end_c; c++) {
-            int x = grid_x + (c - v->scroll_col) * cw;
+            float x = origin_x + (c - v->scroll_col) * cw;
             bool in_sel = multi_sel && (size_t)r >= sr0 && (size_t)r <= sr1 &&
                           (size_t)c >= sc0 && (size_t)c <= sc1;
             if (in_sel) {
@@ -1575,7 +1561,7 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
             const char *cell = wsap_table_cell(&v->doc, (size_t)r, (size_t)c);
             if (cell && cell[0]) {
                 wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ x + 6, y, cw - 12, rh });
-                int ty = y + (rh - fsize) / 2;
+                float ty = y + (rh - fsize) / 2;
                 draw_text(canvas,
                           (wui_tk_rect2f){ x + 8, ty, cw - 14, fsize + 2 },
                           cell, strlen(cell),
@@ -1592,8 +1578,8 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     /* Selection bounding box and focused cell outline. */
     if (multi_sel) {
         wui_tk_rect2f sbox = {
-            grid_x + ((int)sc0 - v->scroll_col) * cw,
-            grid_y + ((int)sr0 - v->scroll_row) * rh,
+            origin_x + ((int)sc0 - v->scroll_col) * cw,
+            origin_y + ((int)sr0 - v->scroll_row) * rh,
             ((int)(sc1 - sc0) + 1) * cw,
             ((int)(sr1 - sr0) + 1) * rh,
         };
@@ -1602,8 +1588,8 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     if ((int)v->doc.focus_row >= v->scroll_row && (int)v->doc.focus_row < end_r &&
         (int)v->doc.focus_col >= v->scroll_col && (int)v->doc.focus_col < end_c) {
         wui_tk_rect2f fbox = {
-            grid_x + ((int)v->doc.focus_col - v->scroll_col) * cw,
-            grid_y + ((int)v->doc.focus_row - v->scroll_row) * rh,
+            origin_x + ((int)v->doc.focus_col - v->scroll_col) * cw,
+            origin_y + ((int)v->doc.focus_row - v->scroll_row) * rh,
             cw,
             rh,
         };
@@ -1668,20 +1654,15 @@ static bool table_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
             if (v->doc.row_count == 0u || v->doc.col_count == 0u) {
                 return false;
             }
-            int vis_rows = ((int)bounds.height - rh - bar_h) / rh;
-            int vis_cols = ((int)bounds.width - hdr_w) / cw;
-            if (vis_rows < 1) vis_rows = 1;
-            if (vis_cols < 1) vis_cols = 1;
-            int hsteps = hscroll_steps(event);
-            if (hsteps != 0) {
-                int max_c = (int)v->doc.col_count > vis_cols ? (int)v->doc.col_count - vis_cols : 0;
-                v->scroll_col = clamp_i32(v->scroll_col + hsteps, 0, max_c);
-            } else {
-                int vsteps = scroll_steps(p, event->scroll.y);
-                int max_r = (int)v->doc.row_count > vis_rows ? (int)v->doc.row_count - vis_rows : 0;
-                v->scroll_row = clamp_i32(v->scroll_row + vsteps, 0, max_r);
+            wui_tk_vec2f delta = grid_scroll_delta(event, cw, rh);
+            if (delta.x == 0.0f && delta.y == 0.0f) return false;
+            bool moved_x = grid_scroll(&v->scroll_col, &v->scroll_in_cell.x, cw, v->doc.col_count,
+                                       bounds.width - hdr_w, delta.x);
+            bool moved_y = grid_scroll(&v->scroll_row, &v->scroll_in_cell.y, rh, v->doc.row_count,
+                                       bounds.height - rh - bar_h, delta.y);
+            if (moved_x || moved_y) {
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             }
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
         }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
@@ -1690,8 +1671,8 @@ static bool table_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
             }
             wui_tk_rect2f grid = { hdr_w, rh, bounds.width - hdr_w, bounds.height - rh - bar_h };
             if (wui_tk_custom_contains(widget, grid, event->pos)) {
-                int r = v->scroll_row + grid_index(widget, event->pos.y, rh, rh);
-                int c = v->scroll_col + grid_index(widget, event->pos.x, hdr_w, cw);
+                int r = v->scroll_row + grid_index(widget, event->pos.y, rh - v->scroll_in_cell.y, rh);
+                int c = v->scroll_col + grid_index(widget, event->pos.x, hdr_w - v->scroll_in_cell.x, cw);
                 r = clamp_i32(r, 0, (int)v->doc.row_count - 1);
                 c = clamp_i32(c, 0, (int)v->doc.col_count - 1);
                 int64_t dr = (int64_t)r - (int64_t)v->doc.focus_row;
@@ -2030,8 +2011,7 @@ static int nb_measure_total(wsap_notebook_view *v)
 static void nb_clamp_scroll(wsap_notebook_view *v, int total_h, int view_h)
 {
     int max_scroll = total_h - view_h;
-    if (max_scroll < 0) max_scroll = 0;
-    v->scroll_y_px = clamp_i32(v->scroll_y_px, 0, max_scroll);
+    v->scroll_y_px = (int)wui_tk_scroll_clamp(v->scroll_y_px, max_scroll, &v->scroll_remainder);
 }
 
 static void nb_ensure_active_visible(wsap_notebook_view *v)
@@ -2161,14 +2141,20 @@ static bool nb_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int delta = scroll_distance(event, 56);
+            float dy = wui_tk_scroll_delta(event, wui_tk_vec2f_splat(56)).y;
+            if (dy == 0.0f) return false;
+            int delta = wui_tk_scroll_accumulate(&v->scroll_remainder, dy);
             if (delta != 0) {
-                int total_h = nb_measure_total(v);
-                v->scroll_y_px += delta;
-                nb_clamp_scroll(v, total_h, view_h);
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-                return true;
+                int before = v->scroll_y_px;
+                v->scroll_y_px = wui_tk_sat_i32((int64_t)before + delta);
+                nb_clamp_scroll(v, nb_measure_total(v), view_h);
+                if (before != v->scroll_y_px) {
+                    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+                }
+            } else if (!v->scroll_y_px && v->scroll_remainder < 0.0f) {
+                v->scroll_remainder = 0.0f;
             }
+            return true;
         }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
             int hit_btn = nb_toolbar_hit(v, bounds, hdr_h, event->pos);
@@ -2244,11 +2230,13 @@ static bool nb_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
             return true;
         }
         case WUI_TK_UI_KEY_HOME:
+            v->scroll_remainder = 0.0f;
             v->scroll_y_px = 0;
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
         case WUI_TK_UI_KEY_END: {
             int total_h = nb_measure_total(v);
+            v->scroll_remainder = 0.0f;
             v->scroll_y_px = total_h > view_h ? total_h - view_h : 0;
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
@@ -2466,24 +2454,6 @@ static int git_row_h(const wsap_git_graph_view *v)
     return rh < 26 ? 26 : rh;
 }
 
-static void git_ensure_selected_visible(wsap_git_graph_view *v)
-{
-    if (v->commit_count == 0u) {
-        v->scroll_row = 0;
-        return;
-    }
-    int rh = git_row_h(v);
-    wui_tk_rect2f bounds = wui_tk_custom_bounds(&v->widget);
-    int hdr_h = bounds.height > rh * 3 ? WSAP_GIT_HEADER_H : 0;
-    int vis_rows = ((int)bounds.height - hdr_h) / rh;
-    if (vis_rows < 1) vis_rows = 1;
-    int sel = (int)v->selected;
-    if (sel < v->scroll_row) v->scroll_row = sel;
-    if (sel >= v->scroll_row + vis_rows) v->scroll_row = sel - vis_rows + 1;
-    int max_scroll = (int)v->commit_count > vis_rows ? (int)v->commit_count - vis_rows : 0;
-    v->scroll_row = clamp_i32(v->scroll_row, 0, max_scroll);
-}
-
 static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_git_graph_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_git_graph_view, widget);
@@ -2554,7 +2524,8 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     wui_tk_rect2f list_area = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
     wui_tk_canvas_push_clip(canvas, list_area);
 
-    int vis_rows = (int)ceilf(list_area.height / rh);
+    grid_scroll(&v->scroll_row, &v->scroll_in_row, rh, v->commit_count, list_area.height, 0);
+    int vis_rows = (int)ceilf((list_area.height + v->scroll_in_row) / rh);
     int end_row = v->scroll_row + vis_rows;
     if (end_row > (int)v->commit_count) end_row = (int)v->commit_count;
 
@@ -2562,8 +2533,8 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     for (int i = v->scroll_row; i < end_row; i++) {
         const wsap_git_commit_info *c = &v->commits[i];
         const git_lane_row *lr = &rows[i];
-        int y = hdr_h + (i - v->scroll_row) * rh;
-        int cy = y + rh / 2;
+        float y = hdr_h - v->scroll_in_row + (i - v->scroll_row) * rh;
+        float cy = y + rh / 2;
         bool is_sel = ((size_t)i == v->selected);
         wui_tk_color sel_rgb = wui_tk_rgb(th->selection.r, th->selection.g, th->selection.b);
         wui_tk_color row_bg = is_sel
@@ -2623,7 +2594,7 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
             }
         }
 
-        int ty = y + (rh - fsize) / 2;
+        float ty = y + (rh - fsize) / 2;
         const char *sh = c->short_hash[0] ? c->short_hash : c->hash;
         size_t sh_len = strlen(sh);
         if (!c->short_hash[0] && sh_len > 7u) {
@@ -2657,7 +2628,8 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
                            wui_tk_color_scale_alpha(th->border, 0.25f));
     }
 
-    draw_vscrollbar(canvas, list_area, (int)v->commit_count * rh, v->scroll_row * rh, th);
+    draw_vscrollbar(canvas, list_area, (int)v->commit_count * rh,
+                    v->scroll_row * rh + v->scroll_in_row, th);
     wui_tk_canvas_pop_clip(canvas);
 
     if (rows != inline_rows) {
@@ -2681,16 +2653,19 @@ static bool git_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
-            int steps = scroll_steps(p, event->scroll.y);
-            int max_scroll = (int)v->commit_count > vis_rows ? (int)v->commit_count - vis_rows : 0;
-            v->scroll_row = clamp_i32(v->scroll_row + steps, 0, max_scroll);
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            float dy = grid_scroll_delta(event, rh, rh).y;
+            if (dy == 0.0f) return false;
+            if (grid_scroll(&v->scroll_row, &v->scroll_in_row, rh, v->commit_count,
+                            bounds.height - hdr_h, dy)) {
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
             return true;
         }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
             wui_tk_rect2f list = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
             if (wui_tk_custom_contains(widget, list, event->pos)) {
-                size_t idx = (size_t)(v->scroll_row + grid_index(widget, event->pos.y, hdr_h, rh));
+                int row = grid_index(widget, event->pos.y, hdr_h - v->scroll_in_row, rh);
+                size_t idx = (size_t)(v->scroll_row + row);
                 if (idx < v->commit_count) {
                     v->selected = idx;
                     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -2725,7 +2700,8 @@ static bool git_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
         default:
             return false;
         }
-        git_ensure_selected_visible(v);
+        grid_reveal(&v->scroll_row, &v->scroll_in_row, rh, v->commit_count,
+                    bounds.height - hdr_h, v->selected);
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         return true;
     }
@@ -2776,6 +2752,7 @@ void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
     v->commit_count = 0u;
     v->selected = 0u;
     v->scroll_row = 0;
+    v->scroll_in_row = 0.0f;
 
     if (commits && count > 0u) {
         wsap_git_commit_info *copy = calloc(count, sizeof(*copy));

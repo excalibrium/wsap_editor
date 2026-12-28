@@ -23,6 +23,7 @@ typedef struct wsap_md_view {
     wui_tk_font_session *fonts;
     int font_size_px;
     int scroll_y_px;
+    float scroll_remainder;
     int content_h_px;
 } wsap_md_view;
 
@@ -37,8 +38,8 @@ typedef struct wsap_img_view {
     bool is_svg;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int pan_x;
-    int pan_y;
+    float pan_x;
+    float pan_y;
     bool dragging;
     wui_tk_vec2i drag_last;
 } wsap_img_view;
@@ -53,6 +54,7 @@ typedef struct wsap_table_view {
     int font_size_px;
     int scroll_row;
     int scroll_col;
+    wui_tk_vec2f scroll_in_cell;
     int col_w;
     int row_h;
 } wsap_table_view;
@@ -66,6 +68,7 @@ typedef struct wsap_notebook_view {
     wui_tk_font_session *fonts;
     int font_size_px;
     int scroll_y_px;
+    float scroll_remainder;
 } wsap_notebook_view;
 
 /* Retained Git commit graph viewer rendering topology lanes and summaries. */
@@ -78,6 +81,7 @@ typedef struct wsap_git_graph_view {
     wui_tk_font_session *fonts;
     int font_size_px;
     int scroll_row;
+    float scroll_in_row;
 } wsap_git_graph_view;
 
 void wsap_md_view_init(wsap_md_view *v, const char *path, const char *src, size_t len,

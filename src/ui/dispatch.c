@@ -182,38 +182,6 @@ static void reparse_and_refresh_editor(wsap_ide *ide, wsap_editor_view *ev)
     refresh_editor(ide, ev);
 }
 
-static void center_editor_caret(wsap_editor_view *ev)
-{
-    if (!ev || !ev->doc) {
-        return;
-    }
-    const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
-    uint32_t line = 0u;
-    editor_text_locate(editor_document_text(ev->doc), pc ? pc->head : 0u, &line, NULL);
-    uint32_t page = wsap_editor_view_page_lines(ev);
-    int target = (int)line - (int)(page / 2u);
-    ev->scroll_y_lines = target > 0 ? target : 0;
-    invalidate_widget(&ev->widget);
-}
-
-static void scroll_editor_lines(wsap_editor_view *ev, int delta)
-{
-    if (!ev || !ev->doc) {
-        return;
-    }
-    int total = (int)editor_text_line_count(editor_document_text(ev->doc));
-    int max_scroll = total > 0 ? total - 1 : 0;
-    int next = ev->scroll_y_lines + delta;
-    if (next < 0) {
-        next = 0;
-    }
-    if (next > max_scroll) {
-        next = max_scroll;
-    }
-    ev->scroll_y_lines = next;
-    invalidate_widget(&ev->widget);
-}
-
 static void copy_text_to_clipboard(wsap_ide *ide, const char *text)
 {
     if (!ide || !text || !text[0]) {
@@ -2786,10 +2754,10 @@ static void apply_editor_move_or_select(wsap_ide *ide, wsap_action_id id,
         wsap_cursors_move_down(&ev->cursors, ev->doc, extend);
     } else if (id == WSAP_ACT_EDITOR_MOVE_PAGE_UP) {
         wsap_cursors_move_page_up(&ev->cursors, ev->doc, page, extend);
-        if (center) center_editor_caret(ev);
+        if (center) wsap_editor_view_center_caret(ev);
     } else if (id == WSAP_ACT_EDITOR_MOVE_PAGE_DOWN) {
         wsap_cursors_move_page_down(&ev->cursors, ev->doc, page, extend);
-        if (center) center_editor_caret(ev);
+        if (center) wsap_editor_view_center_caret(ev);
     } else if (id == WSAP_ACT_EDITOR_MOVE_TO_BEGINNING) {
         wsap_cursors_move_doc_start(&ev->cursors, ev->doc, extend);
     } else if (id == WSAP_ACT_EDITOR_MOVE_TO_END) {
@@ -3193,23 +3161,23 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
 
     case WSAP_ACT_EDITOR_LINE_UP:
-        scroll_editor_lines(wsap_ide_active_editor(ide), -1);
+        wsap_editor_view_scroll_rows(wsap_ide_active_editor(ide), -1);
         return true;
     case WSAP_ACT_EDITOR_LINE_DOWN:
-        scroll_editor_lines(wsap_ide_active_editor(ide), 1);
+        wsap_editor_view_scroll_rows(wsap_ide_active_editor(ide), 1);
         return true;
     case WSAP_ACT_EDITOR_PAGE_UP: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev) scroll_editor_lines(ev, -(int)wsap_editor_view_page_lines(ev));
+        if (ev) wsap_editor_view_scroll_rows(ev, -(int)wsap_editor_view_page_lines(ev));
         return true;
     }
     case WSAP_ACT_EDITOR_PAGE_DOWN: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev) scroll_editor_lines(ev, (int)wsap_editor_view_page_lines(ev));
+        if (ev) wsap_editor_view_scroll_rows(ev, (int)wsap_editor_view_page_lines(ev));
         return true;
     }
     case WSAP_ACT_EDITOR_SCROLL_CURSOR_CENTER:
-        center_editor_caret(wsap_ide_active_editor(ide));
+        wsap_editor_view_center_caret(wsap_ide_active_editor(ide));
         return true;
 
     /* --- Editor multi-cursor & selection --- */

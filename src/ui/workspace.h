@@ -201,6 +201,7 @@ typedef struct wsap_pane {
     bool buffer_replace_open;
     wui_tk_widget *root;
     wui_tk_widget *tabbar;
+    float tabbar_scroll_remainder;
     wui_tk_widget *search_bar;
     wui_tk_input *search_input;
     wui_tk_widget *replace_row;
