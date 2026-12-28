@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,7 +31,8 @@ static void term_search_cache_free(struct wsap_term_search_cache *cache);
 #define WSAP_TERM_BATCH_SMALL_READ 1024u
 #define WSAP_TERM_BATCH_TARGET (32u * 1024u)
 #define WSAP_TERM_FLOOD_ENTER_BYTES (64u * 1024u)
-#define WSAP_TERM_FLOOD_COALESCE_NS (4ULL * 1000000ULL)
+#define WSAP_TERM_FLOOD_COALESCE_NS (8ULL * 1000000ULL)
+#define WSAP_TERM_CHECK_STRIDE_MAX (1024u * 1024u)
 #define WSAP_TERM_PASS_BYTES (2u * 1024u * 1024u)
 #define WSAP_TERM_WRITE_BUDGET (64u * 1024u)
 #define WSAP_TERM_REPLY_LIMIT (64u * 1024u)
@@ -637,7 +639,8 @@ static void publish_worker_sync_frame(struct wsap_term *t, uint64_t frame)
 
 /* Feeds one read chunk in WSAP_TERM_FEED_PIECE slices so UI snapshot calls do
  * not stall behind a full 256 KiB flood parse. */
-static void feed_chunk_to_core(struct wsap_term *t, int fd, const char *buf, size_t len)
+static void feed_chunk_to_core(struct wsap_term *t, int fd, const char *buf,
+                               size_t len)
 {
     while (len > 0u && !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
         size_t piece = len < WSAP_TERM_FEED_PIECE ? len : WSAP_TERM_FEED_PIECE;
@@ -660,20 +663,46 @@ struct worker_coalesce {
     uint64_t window_start_ns;
     size_t window_bytes;
     size_t unsignaled;
+    size_t check_stride;
+    size_t next_check_bytes;
     bool flood_active;
 };
+
+static size_t clamp_check_stride(size_t bytes)
+{
+    if (bytes < WSAP_TERM_WAKE_BYTES)
+        return WSAP_TERM_WAKE_BYTES;
+    if (bytes > WSAP_TERM_CHECK_STRIDE_MAX)
+        return WSAP_TERM_CHECK_STRIDE_MAX;
+    return bytes;
+}
+
+static void coalesce_set_flood(struct wsap_term *t, struct worker_coalesce *c,
+                               bool active)
+{
+    if (c->flood_active == active)
+        return;
+    c->flood_active = active;
+    atomic_store_explicit(&t->in_flood, active, memory_order_relaxed);
+}
 
 static void coalesce_wake_now(struct wsap_term *t, struct worker_coalesce *c,
                               uint64_t now, bool keep_flood)
 {
-    if (c->unsignaled > 0u) {
+    size_t sent = c->unsignaled;
+    if (sent > 0u) {
         term_wake_main(t);
         c->unsignaled = 0u;
     }
+    /* Scale the clock-check stride from observed bytes/window so fast floods
+     * avoid calling monotonic_ns() on every 32 KiB batch; poll() timeout still
+     * caps wake latency at WSAP_TERM_FLOOD_COALESCE_NS. */
+    c->check_stride = keep_flood ? clamp_check_stride(sent / 2u) : WSAP_TERM_WAKE_BYTES;
+    c->next_check_bytes = c->check_stride;
     c->last_wake_ns = now;
     c->window_start_ns = now;
     c->window_bytes = 0u;
-    c->flood_active = keep_flood;
+    coalesce_set_flood(t, c, keep_flood);
 }
 
 static void coalesce_after_read(struct wsap_term *t, struct worker_coalesce *c,
@@ -684,20 +713,27 @@ static void coalesce_after_read(struct wsap_term *t, struct worker_coalesce *c,
     if (!c->flood_active) {
         if (c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES) {
             uint64_t now = monotonic_ns();
-            c->flood_active = true;
+            coalesce_set_flood(t, c, true);
             if (c->last_wake_ns == 0u ||
                 (now >= c->last_wake_ns &&
                  now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS)) {
                 coalesce_wake_now(t, c, now, true);
+            } else {
+                c->check_stride = WSAP_TERM_WAKE_BYTES;
+                c->next_check_bytes = c->unsignaled + c->check_stride;
             }
         }
         return;
     }
-    if (c->unsignaled >= WSAP_TERM_WAKE_BYTES) {
+    if (c->unsignaled >= c->next_check_bytes) {
         uint64_t now = monotonic_ns();
         if (now >= c->last_wake_ns &&
             now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS) {
             coalesce_wake_now(t, c, now, true);
+        } else {
+            size_t stride = c->check_stride < WSAP_TERM_WAKE_BYTES
+                ? WSAP_TERM_WAKE_BYTES : c->check_stride;
+            c->next_check_bytes = c->unsignaled + stride;
         }
     }
 }
@@ -705,6 +741,8 @@ static void coalesce_after_read(struct wsap_term *t, struct worker_coalesce *c,
 static void coalesce_on_drain(struct wsap_term *t, struct worker_coalesce *c)
 {
     if (c->unsignaled == 0u)
+        return;
+    if (c->flood_active && c->unsignaled < c->next_check_bytes)
         return;
     uint64_t now = monotonic_ns();
     if (!c->flood_active) {
@@ -722,6 +760,10 @@ static void coalesce_on_drain(struct wsap_term *t, struct worker_coalesce *c)
     if (now >= c->last_wake_ns &&
         now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS) {
         coalesce_wake_now(t, c, now, c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES);
+    } else {
+        size_t stride = c->check_stride < WSAP_TERM_WAKE_BYTES
+            ? WSAP_TERM_WAKE_BYTES : c->check_stride;
+        c->next_check_bytes = c->unsignaled + stride;
     }
 }
 
@@ -745,14 +787,33 @@ static int coalesce_timeout_ms(const struct worker_coalesce *c)
 }
 
 static enum read_pass_result term_worker_read_pass(struct wsap_term *t, int fd,
-                                                   struct worker_coalesce *c)
+                                                   struct worker_coalesce *c,
+                                                   bool saw_hup)
 {
     enum read_pass_result result = READ_PASS_EMPTY;
     bool drained = false;
+    bool last_short_read = false;
     size_t pending = 0u;
     size_t total = 0u;
     while (total + pending < WSAP_TERM_PASS_BYTES &&
            !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+        /* Avoid ~104k EAGAIN read() calls during short cooked n_tty floods
+         * without adding an ioctl per chunk on LongLine/FG/FGBG; skip on the
+         * first read or after POLLHUP/POLLERR so EOF is never missed. */
+        if (last_short_read && c->flood_active && !saw_hup && (total + pending > 0u)) {
+            int ready = 0;
+            if (ioctl(fd, FIONREAD, &ready) == 0 && ready <= 0) {
+                if (pending > 0u) {
+                    feed_chunk_to_core(t, fd, t->read_buf, pending);
+                    total += pending;
+                    coalesce_after_read(t, c, pending);
+                    pending = 0u;
+                }
+                coalesce_on_drain(t, c);
+                drained = true;
+                break;
+            }
+        }
         size_t avail = WSAP_TERM_READ_CHUNK - pending;
         ssize_t n = read(fd, t->read_buf + pending, avail);
         if (n <= 0) {
@@ -773,16 +834,18 @@ static enum read_pass_result term_worker_read_pass(struct wsap_term *t, int fd,
                 term_wake_main(t);
                 c->unsignaled = 0u;
             }
-            c->flood_active = false;
+            coalesce_set_flood(t, c, false);
             c->window_bytes = 0u;
             result = READ_PASS_EOF;
             break;
         }
+        bool short_read = (size_t)n < WSAP_TERM_BATCH_SMALL_READ;
+        last_short_read = short_read;
         pending += (size_t)n;
         /* Coalesce short cooked n_tty reads (< 1 KiB) during active floods to cut
          * per-read vtcore lock and feed_seq overhead; larger reads feed right away
          * to stay L1-hot, and interactive bursts flush immediately. */
-        if (c->flood_active && (size_t)n < WSAP_TERM_BATCH_SMALL_READ &&
+        if (c->flood_active && short_read &&
             pending < WSAP_TERM_BATCH_TARGET &&
             total + pending < WSAP_TERM_PASS_BYTES &&
             pending < WSAP_TERM_READ_CHUNK) {
@@ -810,14 +873,14 @@ static void *term_reader_worker(void *arg)
         { .fd = fd, .events = POLLIN },
         { .fd = t->req_fd, .events = POLLIN },
     };
-    struct worker_coalesce c = {0};
+    struct worker_coalesce c = { .check_stride = WSAP_TERM_WAKE_BYTES };
     bool read_open = (fd >= 0);
     bool want_pollout = false;
 
     while (!atomic_load_explicit(&t->worker_stop, memory_order_relaxed) &&
            (read_open || want_pollout)) {
         if (read_open && atomic_load_explicit(&t->worker_end_requested, memory_order_acquire)) {
-            (void)term_worker_read_pass(t, fd, &c);
+            (void)term_worker_read_pass(t, fd, &c, true);
             if (c.unsignaled > 0u) {
                 term_wake_main(t);
                 c.unsignaled = 0u;
@@ -850,7 +913,7 @@ static void *term_reader_worker(void *arg)
                 break;
             if (read_open &&
                 atomic_load_explicit(&t->worker_end_requested, memory_order_acquire)) {
-                (void)term_worker_read_pass(t, fd, &c);
+                (void)term_worker_read_pass(t, fd, &c, true);
                 if (c.unsignaled > 0u) {
                     term_wake_main(t);
                     c.unsignaled = 0u;
@@ -867,7 +930,8 @@ static void *term_reader_worker(void *arg)
         }
         if (read_open && pfd[0].fd >= 0 &&
             (pfd[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-            if (term_worker_read_pass(t, fd, &c) == READ_PASS_EOF) {
+            bool saw_hup = (pfd[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+            if (term_worker_read_pass(t, fd, &c, saw_hup) == READ_PASS_EOF) {
                 read_open = false;
                 want_pollout = false;
                 atomic_store_explicit(&t->worker_eof, true, memory_order_release);
@@ -881,6 +945,7 @@ static void *term_reader_worker(void *arg)
         }
     }
 
+    coalesce_set_flood(t, &c, false);
     if (c.unsignaled > 0u && !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
         term_wake_main(t);
         c.unsignaled = 0u;
@@ -1122,6 +1187,11 @@ void wsap_term_set_wake_cb(struct wsap_term *t, void (*cb)(void *ud), void *ud)
         if (pending)
             cb(ud);
     }
+}
+
+bool wsap_term_in_flood(const struct wsap_term *t)
+{
+    return t && t->sync_init && atomic_load_explicit(&t->in_flood, memory_order_relaxed);
 }
 
 static bool drain_pty_reads(struct wsap_term *t, bool flush_replies,

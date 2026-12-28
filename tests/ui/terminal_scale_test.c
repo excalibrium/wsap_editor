@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -825,6 +826,36 @@ static void test_grid_slot_mode(wui_tk_font_session *fonts)
     (void)wui_tk_surface_take_frame_request(&surface);
     wsap_terminal_view_collect_grids(root, &batch);
     assert(!wui_tk_surface_frame_pending(&surface));
+
+    /* Verify active output flood suppresses caret blink invalidations and
+     * keeps the caret visible, then resumes normal 530 ms blinking once the
+     * flood flag clears. */
+    const char blink_cur[] = "\033[5 q";
+    assert(wsap_vtcore_feed(term0->core, blink_cur, sizeof(blink_cur) - 1u, 0));
+    term0->snapshot_dirty = true;
+    wui_tk_widget_focus(&tv0.widget);
+    wsap_caret_reset(&tv0.caret);
+    (void)wsap_term_snapshot(term0);
+    term0->sync_init = true;
+    atomic_store_explicit(&term0->in_flood, false, memory_order_relaxed);
+    uint64_t next_ms = tv0.widget.ops->tick(&tv0.widget, 1000u);
+    assert(next_ms == 1530u && !tv0.caret.off);
+    assert(tv0.widget.ops->tick(&tv0.widget, 1530u) == 2060u);
+    assert(tv0.caret.off);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    atomic_store_explicit(&term0->in_flood, true, memory_order_relaxed);
+    assert(wsap_term_in_flood(term0));
+    assert(tv0.widget.ops->tick(&tv0.widget, 2060u) == 0u);
+    assert(!tv0.caret.off && tv0.caret.next_ms == 0u);
+    assert(!wui_tk_surface_frame_pending(&surface));
+    atomic_store_explicit(&term0->in_flood, false, memory_order_relaxed);
+    assert(!wsap_term_in_flood(term0));
+    next_ms = tv0.widget.ops->tick(&tv0.widget, 3000u);
+    assert(next_ms == 3530u && !tv0.caret.off);
+    assert(tv0.widget.ops->tick(&tv0.widget, 3530u) == 4060u);
+    assert(tv0.caret.off);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    term0->sync_init = false;
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_remove_child(left, &tv0.widget);

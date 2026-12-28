@@ -871,6 +871,112 @@ static void test_flood_coalescing_preserves_dsr_and_exit(void)
     wsap_term_destroy(t);
 }
 
+static void test_kernel_onlcr_and_sync_opost_transitions(void)
+{
+    /* Verify default kernel OPOST|ONLCR: LF->CRLF, VT/FF preserve column,
+     * explicit opost -onlcr and raw -opost keep bare LF, and single-process
+     * cooked <-> ~OPOST transitions are synchronous with no async termios race. */
+    struct wsap_term *t = wsap_term_create(
+        80, 24, NULL,
+        "printf 'L1\\nL2\\nV\\vW\\fZ\\n'; "
+        "stty opost -onlcr; printf 'P\\nQ\\r\\n'; "
+        "stty raw -opost; printf 'X\\nY\\r\\n'; "
+        "stty sane",
+        "KernelOnlcr");
+    assert(t != NULL);
+    assert(pump_until_exit(t, 5000));
+    assert(t->exit_status == 0);
+
+    const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(t);
+    int r_l1 = -1, c_l1 = -1, r_l2 = -1, c_l2 = -1;
+    int r_v = -1, c_v = -1, r_w = -1, c_w = -1, r_z = -1, c_z = -1;
+    int r_p = -1, c_p = -1, r_q = -1, c_q = -1;
+    int r_x = -1, c_x = -1, r_y = -1, c_y = -1;
+    assert(snapshot_find_text(snap, "L1", &r_l1, &c_l1));
+    assert(snapshot_find_text(snap, "L2", &r_l2, &c_l2));
+    assert(c_l1 == 0 && c_l2 == 0 && r_l2 == r_l1 + 1);
+
+    assert(snapshot_find_text(snap, "V", &r_v, &c_v));
+    assert(snapshot_find_text(snap, "W", &r_w, &c_w));
+    assert(snapshot_find_text(snap, "Z", &r_z, &c_z));
+    assert(c_v == 0 && r_w == r_v + 1 && c_w == c_v + 1 &&
+           r_z == r_w + 1 && c_z == c_w + 1);
+
+    assert(snapshot_find_text(snap, "P", &r_p, &c_p));
+    assert(snapshot_find_text(snap, "Q", &r_q, &c_q));
+    assert(c_p == 0 && r_q == r_p + 1 && c_q == c_p + 1);
+
+    assert(snapshot_find_text(snap, "X", &r_x, &c_x));
+    assert(snapshot_find_text(snap, "Y", &r_y, &c_y));
+    assert(c_x == 0 && r_y == r_x + 1 && c_y == c_x + 1);
+    wsap_term_destroy(t);
+
+    /* Single-process synchronous cooked -> ~OPOST -> cooked transitions. */
+    struct wsap_term *tr = wsap_term_create(
+        80, 24, NULL,
+        "python3 -c 'import os,termios;"
+        "orig=termios.tcgetattr(1);"
+        "raw=termios.tcgetattr(1); raw[1]&=~termios.OPOST;"
+        "os.write(1,b\"C1\\nC2\\n\");"
+        "termios.tcsetattr(1,termios.TCSANOW,raw);"
+        "os.write(1,b\"R1\\nR2\\n\");"
+        "termios.tcsetattr(1,termios.TCSANOW,orig);"
+        "os.write(1,b\"A1\\nB1\\n\")'",
+        "SyncOpost");
+    assert(tr != NULL);
+    assert(pump_until_exit(tr, 5000));
+    assert(tr->exit_status == 0);
+
+    const struct wsap_vtcore_snapshot *sr = wsap_term_snapshot(tr);
+    int r_c1 = -1, c_c1 = -1, r_c2 = -1, c_c2 = -1;
+    int r_r1 = -1, c_r1 = -1, r_r2 = -1, c_r2 = -1;
+    int r_a1 = -1, c_a1 = -1, r_b1 = -1, c_b1 = -1;
+    assert(snapshot_find_text(sr, "C1", &r_c1, &c_c1));
+    assert(snapshot_find_text(sr, "C2", &r_c2, &c_c2));
+    assert(snapshot_find_text(sr, "R1", &r_r1, &c_r1));
+    assert(snapshot_find_text(sr, "R2", &r_r2, &c_r2));
+    assert(snapshot_find_text(sr, "A1", &r_a1, &c_a1));
+    assert(snapshot_find_text(sr, "B1", &r_b1, &c_b1));
+    assert(c_c1 == 0 && c_c2 == 0 && r_c2 == r_c1 + 1);
+    assert(c_r1 == 0 && r_r2 == r_r1 + 1 && c_r2 == 2);
+    assert(c_a1 == 4 && c_b1 == 0 && r_b1 == r_a1 + 1);
+    wsap_term_destroy(tr);
+}
+
+static void test_flood_flag_clears_after_burst(void)
+{
+    assert(!wsap_term_in_flood(NULL));
+    struct wsap_term *t = wsap_term_create(
+        120, 36, NULL,
+        "stty raw -echo; "
+        "yes 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef | head -n 4000; "
+        "sleep 0.08; printf '\\033[5nPOST_IDLE\\r\\n'; "
+        "read -r -n 4 reply; "
+        "case \"$reply\" in *'0n') printf 'IDLE_DSR_OK\\r\\n'; exit 0;; *) exit 9;; esac",
+        "FloodFlag");
+    assert(t != NULL);
+
+    int64_t deadline = now_ms() + 10000;
+    while (!t->exited && now_ms() < deadline) {
+        (void)wsap_term_poll_events(t);
+        if (snapshot_find_text(wsap_term_snapshot(t), "POST_IDLE", NULL, NULL))
+            break;
+        int wfd = wsap_term_wake_fd(t);
+        if (wfd >= 0) {
+            struct pollfd pfd = { .fd = wfd, .events = POLLIN };
+            (void)poll(&pfd, 1, 20);
+        } else {
+            sleep_ms(2);
+        }
+    }
+    assert(!wsap_term_in_flood(t));
+    assert(pump_until_exit(t, 5000));
+    assert(t->exit_status == 0);
+    assert(!wsap_term_in_flood(t));
+    assert(snapshot_find_text(wsap_term_snapshot(t), "IDLE_DSR_OK", NULL, NULL));
+    wsap_term_destroy(t);
+}
+
 static void test_rapid_create_destroy_no_fd_leak(void)
 {
     /* Warm up once before measuring baseline fd count. */
@@ -907,6 +1013,8 @@ int main(void)
     test_grandchild_holds_slave_open_exit();
     test_concurrent_resize_title_bell_reply();
     test_flood_coalescing_preserves_dsr_and_exit();
+    test_kernel_onlcr_and_sync_opost_transitions();
+    test_flood_flag_clears_after_burst();
     test_rapid_create_destroy_no_fd_leak();
     puts("terminal_test: PASS");
     return 0;

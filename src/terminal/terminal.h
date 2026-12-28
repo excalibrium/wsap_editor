@@ -75,6 +75,7 @@ struct wsap_term {
     _Atomic bool worker_done;
     _Atomic bool write_pending;
     _Atomic bool host_mailbox_dirty;
+    _Atomic bool in_flood;
     _Atomic uint64_t feed_seq;
     _Atomic uint64_t worker_sync_frame;
     char *pending_title;
@@ -125,6 +126,10 @@ int wsap_term_wake_fd(const struct wsap_term *t);
  * t or wsap_vtcore. Passing NULL clears the callback. Keep ud valid until
  * cleared or wsap_term_destroy() returns. Safe on NULL t. */
 void wsap_term_set_wake_cb(struct wsap_term *t, void (*cb)(void *ud), void *ud);
+
+/* Returns true while the reader worker is actively coalescing a sustained
+ * output flood. Safe on NULL (returns false). */
+bool wsap_term_in_flood(const struct wsap_term *t);
 
 /* Drains queued wakeups and mailbox events, checks child exit status, and
  * marks snapshot_dirty without rebuilding the cached snapshot. Returns true

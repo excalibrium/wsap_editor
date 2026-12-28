@@ -2828,7 +2828,11 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
     }
     const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(view->term);
     const struct wsap_vtcore_view *v = snap ? wsap_vtcore_snapshot_view(snap) : NULL;
-    bool cursor_blinking = !view->term->exited && !view->term->vi_mode &&
+    /* Suppress 530 ms blink invalidations and keep the caret steady while the
+     * worker is coalescing a sustained output flood; blinking resumes on the
+     * post-flood frame. */
+    bool cursor_blinking = !wsap_term_in_flood(view->term) &&
+                           !view->term->exited && !view->term->vi_mode &&
                            v && v->scroll_offset == 0 &&
                            v->cursor.visible && v->cursor.blink;
     uint64_t blink = wsap_caret_tick(&view->caret, widget, now_ms, cursor_blinking);
