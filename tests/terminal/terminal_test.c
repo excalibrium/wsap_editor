@@ -290,6 +290,38 @@ static void test_scroll_clear_resize_vi_theme(void)
     wsap_term_destroy(t);
 }
 
+/* Reads until the end of the output, a full buffer, or three seconds pass. */
+static void read_pty_text(struct wsap_pty *pty, char *out, size_t cap)
+{
+    size_t used = 0;
+    int64_t deadline = now_ms() + 3000;
+    while (now_ms() < deadline && used < cap - 1) {
+        ssize_t n = wsap_pty_read(pty, out + used, cap - 1 - used);
+        if (n > 0)
+            used += (size_t)n;
+        else if (n < 0)
+            break;
+        else
+            sleep_ms(5);
+    }
+    out[used] = '\0';
+}
+
+/* Reads only after the child has had time to exit: macOS discards the unread
+ * output of an exited child unless its session has opened /dev/tty. */
+static void test_output_survives_child_exit(void)
+{
+    struct wsap_pty pty;
+    struct wsap_pty_spec spec = { .shell_or_cmd = "echo last words" };
+    assert(wsap_pty_spawn(&pty, &spec) == 0);
+    sleep_ms(200);
+
+    char out[64];
+    read_pty_text(&pty, out, sizeof(out));
+    wsap_pty_destroy(&pty);
+    assert(strstr(out, "last words") != NULL);
+}
+
 static void test_pty_env_cwd_and_destroy(void)
 {
     const char *extra_env[] = {
@@ -312,19 +344,7 @@ static void test_pty_env_cwd_and_destroy(void)
     assert(wsap_pty_spawn(&pty, &spec) == 0);
 
     char out[256];
-    size_t used = 0;
-    int64_t deadline = now_ms() + 3000;
-    while (now_ms() < deadline && used < sizeof(out) - 1) {
-        ssize_t n = wsap_pty_read(&pty, out + used, sizeof(out) - 1 - used);
-        if (n > 0) {
-            used += (size_t)n;
-        } else if (n < 0) {
-            break;
-        } else {
-            sleep_ms(5);
-        }
-    }
-    out[used] = '\0';
+    read_pty_text(&pty, out, sizeof(out));
     assert(strstr(out, "/|xterm-256color|ALPHA_99") != NULL);
     wsap_pty_destroy(&pty);
     assert(pty.master_fd == -1 && pty.exited);
@@ -1016,6 +1036,7 @@ int main(void)
     test_send_keystroke_and_key();
     test_scroll_clear_resize_vi_theme();
     test_pty_env_cwd_and_destroy();
+    test_output_survives_child_exit();
     test_search_scrollback_features();
     test_search_scrollback_10k_and_benchmark();
     test_wake_fd_and_echo_latency();

@@ -323,6 +323,14 @@ static void exec_child(int master_fd, int slave_fd, const struct child_launch *l
         _exit(126);
     (void)ioctl(slave_fd, TIOCSCTTY, 0);
     (void)tcsetpgrp(slave_fd, getpgrp());
+#ifdef __APPLE__
+    /* macOS discards unread output when the last slave descriptor closes. If
+     * the session has opened /dev/tty, exit waits until the master reads the
+     * output or closes. */
+    int tty = open("/dev/tty", O_WRONLY);
+    if (tty >= 0)
+        close(tty);
+#endif
 
     /* Lift slave_fd above stdio before dup2 so low descriptors cannot overwrite it. */
     int target = slave_fd <= STDERR_FILENO ? fcntl(slave_fd, F_DUPFD, 3) : slave_fd;
