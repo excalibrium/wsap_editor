@@ -51,6 +51,9 @@ void wsap_panels_settings_set_nav_collapsed(wsap_ide *ide, bool collapsed);
 /* Builds the interactive Settings Editor tab root widget. */
 wui_tk_widget *wsap_panels_build_settings_view(wsap_ide *ide);
 
+/* Refreshes the open Settings page after a picker changes an option. */
+void wsap_panels_refresh_settings(wsap_ide *ide);
+
 /* Builds the interactive Keymap Editor tab root widget. */
 wui_tk_widget *wsap_panels_build_keymap_view(wsap_ide *ide);
 
@@ -68,6 +71,20 @@ void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
 void wsap_panels_open_terminal_context_menu(wsap_ide *ide,
                                             wsap_terminal_view *tv,
                                             wui_tk_vec2i pos);
+enum { WSAP_APP_MENU_COUNT = 8 };
+extern const char *const wsap_app_menu_names[WSAP_APP_MENU_COUNT];
+typedef struct wsap_app_menu {
+    wui_tk_menu_item items[32];
+    int count;
+} wsap_app_menu;
+
+void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *menu);
+bool wsap_panels_invoke_menu(wsap_ide *ide, int32_t action_id);
+#ifdef __APPLE__
+void wsap_macos_menu_install(wsap_ide *ide);
+void wsap_macos_menu_remove(wsap_ide *ide);
+void wsap_macos_menu_open(wsap_ide *ide, int index);
+#endif
 void wsap_panels_open_app_menu(wsap_ide *ide, int menu_index);
 
 #endif /* WSAP_UI_PANELS_H */

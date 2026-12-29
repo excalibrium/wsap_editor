@@ -22,6 +22,7 @@
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
 #include "ui/modals.h"
+#include "ui/panels.h"
 #include "ui/workspace.h"
 
 #define WSAP_PRESENT_RING_SIZE 16u
@@ -816,6 +817,9 @@ int wsap_app_run(int argc, char **argv)
         if (ctx.ide.dnd) wsap_dnd_attach_surface(ctx.ide.dnd, surf);
     }
 
+#ifdef __APPLE__
+    wsap_macos_menu_install(&ctx.ide);
+#endif
     wsap_ide_apply_theme(&ctx.ide, ctx.ide.settings.theme_name);
 
     bool no_session = wsap_ide_session_env_disabled();
@@ -865,6 +869,9 @@ int wsap_app_run(int argc, char **argv)
         (void)wsap_ide_save_session(&ctx.ide);
     }
 cleanup:
+#ifdef __APPLE__
+    if (initialized) wsap_macos_menu_remove(&ctx.ide);
+#endif
     /* The host borrows the root and stylesheet until it detaches the UI. */
     wui_tk_yasl_host_destroy(&ctx.host);
     if (initialized) {

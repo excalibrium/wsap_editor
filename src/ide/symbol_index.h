@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Maximum file size for workspace indexing and on-disk previews. */
+#define WSAP_SYM_MAX_SCAN_BYTES (4u * 1024u * 1024u)
+
 /* Default cap on returned matching hits per query and on empty-query preview rows. */
 #define WSAP_SYMBOL_INDEX_DEFAULT_MAX_HITS 500u
 #define WSAP_SYMBOL_INDEX_PREVIEW_LIMIT    100u
@@ -15,6 +18,7 @@ typedef struct wsap_symbol_hit {
     char *path;
     char *rel_path;
     uint8_t kind;
+    uint8_t lang; /* Language detected while indexing, including shebangs. */
     uint32_t line; /* 1-based line number */
     uint32_t col;  /* 1-based column number */
     int score;

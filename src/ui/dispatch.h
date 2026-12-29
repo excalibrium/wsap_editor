@@ -11,6 +11,9 @@
  * Returns true when the action was recognized and handled. */
 bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json);
 
+/* Copy callback shared by explicit Vim yanks and the standard Copy command. */
+void wsap_dispatch_copy_text(void *ud, const char *text);
+
 /* Requests LSP completions at the active editor caret and displays them in the
  * interactive completion popup when the response matches the current document
  * revision and caret offset. Pass trigger_char = 0 for manual or identifier

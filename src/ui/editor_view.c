@@ -105,7 +105,7 @@ static void refresh_mono_ascii_cache(wsap_editor_view *view)
             view->mono_ascii_uniform[s] = true;
             continue;
         }
-        wui_tk_font_text_style font = wsap_mono_font(&view->widget, view->font_size_px, bold, italic);
+        wui_tk_font_text_style font = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, bold, italic);
         wui_tk_grid_text_style grid = { .advance = cw };
         float w1 = wui_tk_measure_font_px(view->fonts, WUI_TK_LIT(" "), &font, grid).x;
         bool uniform = (w1 >= 1.0f);
@@ -200,6 +200,11 @@ struct wsap_sticky_scope_span {
 struct pc_rect_op {
     wui_tk_rect2i rect;
     wui_tk_color color;
+};
+
+struct pc_caret_op {
+    wui_tk_rect2i rect;
+    size_t run; /* Text run beneath the block, or SIZE_MAX for a blank cell or bar. */
 };
 
 struct pc_rrect_op {
@@ -335,6 +340,9 @@ struct wsap_editor_paint_cache {
     wui_tk_rect2i batch_anchor_rect;
     int batch_vis_max_line_w;
 
+    /* Only an insertion caret also probes the previous character. */
+    bool highlights_block_caret;
+
     /* Cached matching bracket pair. */
     uint64_t bmatch_rev;
     uint64_t bmatch_head;
@@ -378,8 +386,6 @@ struct wsap_editor_paint_cache {
     size_t layer2_rrect_count, layer2_rrect_cap;
     struct pc_rect_op *layer3_rects;
     size_t layer3_rect_count, layer3_rect_cap;
-    struct pc_rect_op *layer3_strokes;
-    size_t layer3_stroke_count, layer3_stroke_cap;
     struct pc_tab_chev_op *layer4_chevs;
     size_t layer4_chev_count, layer4_chev_cap;
     struct pc_ws_strip_op *layer5_ws_strips;
@@ -396,10 +402,8 @@ struct wsap_editor_paint_cache {
     size_t layer7_rect_count, layer7_rect_cap;
     /* Carets of the visible cursors, kept out of layer7_rects because the batch is reused while
      * the caret blinks: painting emits them only in the visible phase. */
-    struct pc_rect_op *caret_rects;
-    size_t caret_rect_count, caret_rect_cap;
-    struct pc_rect_op *caret_strokes;
-    size_t caret_stroke_count, caret_stroke_cap;
+    struct pc_caret_op *carets;
+    size_t caret_count, caret_cap;
 };
 
 static struct wsap_editor_paint_cache *ensure_paint_cache(wsap_editor_view *view)
@@ -462,7 +466,6 @@ static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
     free(pc->layer1_rects);
     free(pc->layer2_rrects);
     free(pc->layer3_rects);
-    free(pc->layer3_strokes);
     free(pc->layer4_chevs);
     free(pc->layer5_ws_strips);
     free(pc->layer5b_rrects);
@@ -470,8 +473,7 @@ static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
     free(pc->text_pool);
     free(pc->layer7_waves);
     free(pc->layer7_rects);
-    free(pc->caret_rects);
-    free(pc->caret_strokes);
+    free(pc->carets);
     free(pc);
 }
 
@@ -500,7 +502,6 @@ static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
     pc->layer1_rect_count = 0u;
     pc->layer2_rrect_count = 0u;
     pc->layer3_rect_count = 0u;
-    pc->layer3_stroke_count = 0u;
     pc->layer4_chev_count = 0u;
     pc->layer5_ws_strip_count = 0u;
     pc->layer5b_rrect_count = 0u;
@@ -508,8 +509,7 @@ static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
     pc->text_pool_len = 0u;
     pc->layer7_wave_count = 0u;
     pc->layer7_rect_count = 0u;
-    pc->caret_rect_count = 0u;
-    pc->caret_stroke_count = 0u;
+    pc->caret_count = 0u;
 }
 
 static inline void pc_push_rect(struct pc_rect_op **arr, size_t *cnt, size_t *cap,
@@ -984,7 +984,7 @@ static float measure_segment_px(const wsap_editor_view *view,
         return (float)len * view->mono_ascii_adv_px[style_idx];
     }
     int cw = view->cell_w > 0 ? view->cell_w : 8;
-    wui_tk_font_text_style font = wsap_mono_font(&view->widget, view->font_size_px, bold, italic);
+    wui_tk_font_text_style font = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, bold, italic);
     return wui_tk_measure_font_px(view->fonts, wui_tk_str_from(utf8, len), &font,
                                   (wui_tk_grid_text_style){ .advance = cw }).x;
 }
@@ -1164,15 +1164,18 @@ static int line_byte_to_x_px_h(const wsap_editor_view *view,
 
 static uint64_t byte_col_from_x_px_h(const wsap_editor_view *view,
                                      const char *bytes, uint64_t len,
-                                     float rel_x, uint32_t tab_size,
+                                     float rel_x, uint32_t tab_size, bool on_cell,
                                      const struct span_inlay_hint *sh, size_t nsh)
 {
     if (!bytes || len == 0u || rel_x <= 0.0f) return 0u;
+    /* Block carets target the cell under the pointer. Insertion points
+     * and selection endpoints use the closest boundary instead. */
     if (nsh == 0u && view->mono_ascii_uniform[0] && len <= 256u &&
         is_printable_ascii_run(bytes, (size_t)len)) {
         float adv = view->mono_ascii_adv_px[0];
         if (adv >= 1.0f) {
-            uint64_t col = (uint64_t)(rel_x / adv + 0.5f);
+            uint64_t col = (uint64_t)(on_cell ? (rel_x + 0.5f) / adv : rel_x / adv + 0.5f);
+            if (on_cell && col >= len) return len - 1u;
             return col < len ? col : len;
         }
     }
@@ -1194,7 +1197,7 @@ static uint64_t byte_col_from_x_px_h(const wsap_editor_view *view,
         if (bytes[i] == '\t') {
             uint32_t adv = tab_size - (vcol % tab_size);
             float w = (float)adv * space_w;
-            if (rel_x < cur_x + w * 0.5f) return i;
+            if (on_cell ? rel_x < roundf(cur_x + w) : rel_x < cur_x + w * 0.5f) return i;
             cur_x += w;
             vcol += adv;
             i++;
@@ -1205,10 +1208,15 @@ static uint64_t byte_col_from_x_px_h(const wsap_editor_view *view,
             next++;
         }
         float w = measure_segment_px(view, bytes + i, (size_t)(next - i), false, false);
-        if (rel_x < cur_x + w * 0.5f) return i;
+        if (on_cell ? rel_x < roundf(cur_x + w) : rel_x < cur_x + w * 0.5f) return i;
         cur_x += w;
         vcol++;
         i = next;
+    }
+    if (on_cell) {
+        i = len - 1u;
+        while (i > 0u && ((unsigned char)bytes[i] & 0xC0u) == 0x80u) i--;
+        return i;
     }
     return len;
 }
@@ -1709,7 +1717,7 @@ static uint32_t line_at_y(wsap_editor_view *view, int local_y, uint32_t *subrow)
     return line;
 }
 
-static uint64_t offset_from_pos(wsap_editor_view *view, wui_tk_vec2i pos)
+static uint64_t offset_from_pos(wsap_editor_view *view, wui_tk_vec2i pos, bool on_cell)
 {
     uint32_t subrow;
     uint32_t line = line_at_y(view, pos.y - view->widget.bounds.y, &subrow);
@@ -1737,7 +1745,7 @@ static uint64_t offset_from_pos(wsap_editor_view *view, wui_tk_vec2i pos)
     struct span_inlay_hint sh[WSAP_MAX_LINE_HINTS];
     size_t nsh = collect_span_inlay_hints(view, line, ss, se, is_last, raw_hints, sh);
     uint64_t byte_col = byte_col_from_x_px_h(view, bytes + ss, se - ss,
-                                             (float)rel_x, view->tab_size, sh, nsh);
+                                             (float)rel_x, view->tab_size, on_cell, sh, nsh);
     free(bytes);
     return li.start + ss + byte_col;
 }
@@ -1890,6 +1898,13 @@ static void update_scrollbar_layout(wsap_editor_view *view,
     }
 }
 
+static wui_tk_color diff_color(const wsap_theme *th, uint8_t kind)
+{
+    if (kind == WSAP_DIFF_ADDED) return th->diff_added.a ? th->diff_added : th->git_added;
+    if (kind == WSAP_DIFF_MODIFIED) return th->diff_modified.a ? th->diff_modified : th->git_modified;
+    return th->diff_deleted.a ? th->diff_deleted : th->git_deleted;
+}
+
 static void draw_overview_ruler(wui_tk_paint_context *paint,
                                 const wsap_editor_view *view,
                                 const wsap_theme *th,
@@ -1934,9 +1949,7 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
         if (hh < tick) hh = tick;
         if (y0 + hh > ty + track_h) hh = ty + track_h - y0;
         if (hh <= 0) continue;
-        wui_tk_color dc = h->kind == WSAP_DIFF_ADDED ? th->git_added
-                        : h->kind == WSAP_DIFF_MODIFIED ? th->git_modified
-                        : th->git_deleted;
+        wui_tk_color dc = diff_color(th, h->kind);
         wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 1), y0, tick, hh },
                           wui_tk_color_scale_alpha(dc, 0.78f));
     }
@@ -2808,7 +2821,7 @@ static void draw_measured_line_text(wui_tk_paint_context *paint,
     int cw = view->cell_w > 0 ? view->cell_w : 8;
     wui_tk_rect2i r = { x, y, wui_tk_max_i32(1, (int)ceilf(advance)), h };
     wsap_mono_paint(paint, r, wui_tk_str_from(utf8, len), color, view->fonts,
-                    wsap_mono_font(&view->widget, view->font_size_px, bold, italic), cw);
+                    wsap_mono_font(&view->mono, &view->widget, view->font_size_px, bold, italic), cw);
 }
 
 static void draw_line_text(wui_tk_paint_context *paint,
@@ -3178,14 +3191,51 @@ static void rebuild_popup_text(wsap_editor_view *view, uint64_t diag_off,
     view->popup_text = next;
 }
 
+static bool vim_normal(const wsap_editor_view *view)
+{
+    return view->vim && view->vim->enabled && view->vim->mode == WSAP_VIM_NORMAL;
+}
+
+static bool editor_block_caret(const wsap_editor_view *view)
+{
+    return view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT;
+}
+
+/* Editor actions, session restore and reload can all supply insertion
+ * positions. Leave half-open selections and preferred columns intact. */
+void wsap_editor_view_normalize_carets(wsap_editor_view *view)
+{
+    if (!view || !view->doc || !vim_normal(view)) return;
+    const struct editor_text *text = editor_document_text(view->doc);
+    bool changed = false;
+    for (size_t i = 0u; i < view->cursors.count; ++i) {
+        struct wsap_cursor *c = &view->cursors.items[i];
+        if (c->anchor != c->head) continue;
+        uint64_t off = wsap_vim_normal_offset(text, c->head);
+        if (off != c->head) {
+            c->anchor = c->head = off;
+            changed = true;
+        }
+    }
+    if (changed && view->cursors.count > 1u)
+        wsap_cursors_normalize(&view->cursors, view->doc);
+}
+
+uint64_t wsap_editor_view_caret_offset(const wsap_editor_view *view)
+{
+    if (!view || !view->cursors.count) return 0u;
+    if (view->vim && view->vim->enabled && view->vim->mode == WSAP_VIM_VISUAL_LINE)
+        return view->vim->visual_head;
+    return wsap_cursors_primary_const(&view->cursors)->head;
+}
+
 static void notify_caret_line_if_changed(wsap_editor_view *view)
 {
     if (!view || !view->on_caret_line_changed || !view->doc) {
         return;
     }
-    const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
     uint32_t primary_line = 0u;
-    if (!editor_text_locate(editor_document_text(view->doc), pc ? pc->head : 0u,
+    if (!editor_text_locate(editor_document_text(view->doc), wsap_editor_view_caret_offset(view),
                             &primary_line, NULL)) {
         return;
     }
@@ -4092,7 +4142,7 @@ static bool find_matching_bracket_pair(const wsap_editor_view *view,
         editor_text_copy(txt, caret_off, 1u, &ch);
         if (is_pairable_bracket(ch)) probe = caret_off;
     }
-    if (probe == UINT64_MAX && caret_off > 0u) {
+    if (probe == UINT64_MAX && caret_off > 0u && !editor_block_caret(view)) {
         editor_text_copy(txt, caret_off - 1u, 1u, &ch);
         if (is_pairable_bracket(ch)) probe = caret_off - 1u;
     }
@@ -4444,6 +4494,7 @@ static void popup_refilter_items(wsap_editor_view *view, bool keep_all_on_empty)
         wsap_editor_view_popup_dismiss(view);
         return;
     }
+    view->popup_filter_caret = pc->head;
     uint64_t plen_u = pc->head - view->popup_filter_anchor;
     if (plen_u > 127u) {
         wsap_editor_view_popup_dismiss(view);
@@ -4853,7 +4904,8 @@ static bool find_caret_highlight_word(const wsap_editor_view *view,
     }
     uint64_t ws = 0u, we = 0u;
     if (!word_bounds_at(view, pc->head, &ws, &we)) {
-        if (pc->head == 0u || !word_bounds_at(view, pc->head - 1u, &ws, &we)) {
+        if (editor_block_caret(view) || pc->head == 0u ||
+            !word_bounds_at(view, pc->head - 1u, &ws, &we)) {
             return false;
         }
     }
@@ -5387,41 +5439,6 @@ static void ensure_vim_state(wsap_editor_view *view)
     }
 }
 
-static void vim_sync_search_matches(wsap_editor_view *view, const char *pattern, uint64_t caret_off)
-{
-    if (!view || !view->doc) {
-        return;
-    }
-    if (!pattern || !pattern[0]) {
-        wsap_editor_view_set_matches(view, NULL, 0u, 0u);
-        return;
-    }
-    size_t len = 0u;
-    char *all = editor_text_dup(editor_document_text(view->doc), &len);
-    if (!all) {
-        return;
-    }
-    wsap_search_options opts = { 0 };
-    wsap_search_match *matches = NULL;
-    size_t count = 0u;
-    if (wsap_search_buffer(all, len, pattern, &opts, &matches, &count, NULL, 0u)) {
-        size_t active = 0u;
-        for (size_t i = 0u; i < count; i++) {
-            if (matches[i].start == caret_off) {
-                active = i;
-                break;
-            }
-            if (matches[i].start > caret_off) {
-                active = i;
-                break;
-            }
-        }
-        wsap_editor_view_set_matches(view, matches, count, active);
-        free(matches);
-    }
-    free(all);
-}
-
 static bool dispatch_vim_key(wsap_editor_view *view, uint32_t cp,
                              enum wsap_vim_special_key special, bool ctrl, bool alt)
 {
@@ -5432,6 +5449,7 @@ static bool dispatch_vim_key(wsap_editor_view *view, uint32_t cp,
     if (!pc) {
         return false;
     }
+    uint64_t origin = wsap_editor_view_caret_offset(view);
     struct wsap_cursor sel = *pc;
     struct wsap_vim_result res = wsap_vim_handle_key(view->vim, view->doc, &sel,
                                                      cp, special, ctrl, alt);
@@ -5446,27 +5464,17 @@ static bool dispatch_vim_key(wsap_editor_view *view, uint32_t cp,
         view->cursors.count = 1u;
     }
     wsap_editor_view_notify_change(view);
-    switch (res.action) {
-    case WSAP_VIM_ACT_WRITE:
-    case WSAP_VIM_ACT_QUIT:
-    case WSAP_VIM_ACT_WRITE_QUIT:
-    case WSAP_VIM_ACT_FORCE_QUIT:
-    case WSAP_VIM_ACT_GOTO_LINE:
-        if (view->on_vim_cmd) {
-            view->on_vim_cmd(view->vim_cmd_ud, (int)res.action, res.arg, res.text);
-            if (wui_tk_widget_is_destroyed(&view->widget)) return true;
-        }
-        break;
-    case WSAP_VIM_ACT_SEARCH:
-        vim_sync_search_matches(view, res.text, sel.head);
-        break;
-    case WSAP_VIM_ACT_UNDO:
-    case WSAP_VIM_ACT_REDO:
-    case WSAP_VIM_ACT_NONE:
-    default:
-        break;
+    /* Undo and redo have already run in the Vim engine. */
+    if (view->on_vim_cmd && res.action != WSAP_VIM_ACT_NONE &&
+        res.action != WSAP_VIM_ACT_UNDO && res.action != WSAP_VIM_ACT_REDO) {
+        view->on_vim_cmd(view->vim_cmd_ud, res.action, origin);
+        if (wui_tk_widget_is_destroyed(&view->widget)) return true;
     }
     wsap_editor_view_scroll_to_caret(view);
+    /* Vim motions bypass the editor actions that normally refresh the
+     * status bar, including movement within the same line. */
+    if (origin != wsap_editor_view_caret_offset(view))
+        view->last_blame_line_valid = false;
     notify_caret_line_if_changed(view);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     return true;
@@ -5576,6 +5584,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
         h = mix_u64(h, view->ctrl_link_end);
     }
     h = mix_u64(h, view->cursors.count);
+    h = mix_u64(h, pcache->primary_line_head);
     for (size_t ci = 0u; ci < view->cursors.count; ci++) {
         h = mix_u64(h, view->cursors.items[ci].anchor);
         h = mix_u64(h, view->cursors.items[ci].head);
@@ -5617,9 +5626,15 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     return h;
 }
 
-static bool editor_block_caret(const wsap_editor_view *view)
+static void paint_cached_run(wui_tk_paint_context *paint, const wsap_editor_view *view,
+                             const struct wsap_editor_paint_cache *cache, size_t index,
+                             int dy, const wui_tk_font_text_style styles[4], wui_tk_color color)
 {
-    return view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT;
+    const struct pc_text_run_op *run = &cache->layer6_runs[index];
+    int style = (run->bold ? 1 : 0) | (run->italic ? 2 : 0);
+    wsap_mono_paint(paint, (wui_tk_rect2i){ run->x, run->y + dy, run->w, view->line_h },
+                    wui_tk_str_from(cache->text_pool + run->text_off, run->text_len),
+                    color, view->fonts, styles[style], view->cell_w);
 }
 
 /* A guide that grows downward while consecutive rows continue it. */
@@ -5829,7 +5844,7 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     uint64_t doc_rev = editor_document_revision(view->doc);
 
     const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
-    uint64_t head = pc ? pc->head : 0u;
+    uint64_t head = wsap_editor_view_caret_offset(view);
     bool edited = pcache->primary_line_rev != doc_rev;
     if (edited || pcache->primary_line_head != head) {
         pcache->primary_line = 0u;
@@ -5890,7 +5905,7 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
                               view->doc_highlights && view->doc_highlight_count > 0u &&
                               view->doc_highlights_rev == doc_rev;
     bool vim_block = editor_block_caret(view);
-    bool show_caret = wsap_caret_active(&view->caret, widget) && (vim_block || !view->caret.off);
+    bool show_caret = wsap_caret_active(&view->caret, widget) && !view->caret.off;
     uint64_t folds_hash = rows->folds_hash;
     bool has_any_folds = (folds_hash != 0u);
     size_t diag_count = view->diagnostics ? editor_diagnostics_count(view->diagnostics) : 0u;
@@ -5933,18 +5948,23 @@ measure_viewport:
     } else {
         pc_reset_batches(pcache);
 
+        if (pcache->highlights_block_caret != vim_block) {
+            pcache->highlights_block_caret = vim_block;
+            pcache->bmatch_valid = false;
+            pcache->hl_valid = false;
+        }
         uint64_t bmatch_a = 0u, bmatch_b = 0u;
         bool has_bmatch = false;
         if (pc) {
             if (!pcache->bmatch_valid ||
                 pcache->bmatch_rev != doc_rev ||
-                pcache->bmatch_head != pc->head ||
+                pcache->bmatch_head != head ||
                 pcache->bmatch_lang != cur_lang) {
-                pcache->bmatch_has = find_matching_bracket_pair(view, pc->head,
+                pcache->bmatch_has = find_matching_bracket_pair(view, head,
                                                                 &pcache->bmatch_a,
                                                                 &pcache->bmatch_b);
                 pcache->bmatch_rev = doc_rev;
-                pcache->bmatch_head = pc->head;
+                pcache->bmatch_head = head;
                 pcache->bmatch_lang = cur_lang;
                 pcache->bmatch_valid = true;
             }
@@ -6023,10 +6043,8 @@ measure_viewport:
         int fold_rad = editor_px(view, 3);
         wui_tk_color fold_cand_col = wui_tk_color_scale_alpha(th->fg_muted, 0.58f);
         wui_tk_color bp_hov_col = wui_tk_color_scale_alpha(th->error, 0.42f);
-        wui_tk_color bmatch_fill_col = wui_tk_color_scale_alpha(th->accent, 0.16f);
-        wui_tk_color bmatch_stroke_col = wui_tk_color_scale_alpha(th->accent, 0.55f);
+        wui_tk_color bmatch_fill_col = wui_tk_color_scale_alpha(th->fg, 0.14f);
         wui_tk_color hover_hl_col = wui_tk_color_scale_alpha(th->accent, 0.16f);
-        wui_tk_color vim_caret_fill = wui_tk_color_scale_alpha(th->caret, 0.42f);
         bool has_breakpoints = (view->breakpoints.count > 0u);
         bool has_diff_hunks = (view->diff_hunks.count > 0u);
 
@@ -6189,9 +6207,7 @@ measure_viewport:
                     if (has_diff_hunks) {
                         uint8_t dkind = 0u;
                         if (wsap_diff_hunks_kind_for_line(&view->diff_hunks, line, &dkind)) {
-                            wui_tk_color dc = dkind == WSAP_DIFF_ADDED ? th->git_added
-                                            : dkind == WSAP_DIFF_MODIFIED ? th->git_modified
-                                            : th->git_deleted;
+                            wui_tk_color dc = diff_color(th, dkind);
                             pc_push_rect(&pcache->gutter_rects, &pcache->gutter_rect_count,
                                          &pcache->gutter_rect_cap,
                                          (wui_tk_rect2i){ gl.diff_x, py + 1, diff_w, lh - 2 }, dc);
@@ -6391,12 +6407,10 @@ measure_viewport:
                             int bx1 = text_x0 - view->scroll_x_px +
                                       line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
                                                           bc + 1u, tab_sz, span_hints, nsh, false);
-                            int bw = bx1 - bx0 > cw ? bx1 - bx0 : cw;
-                            wui_tk_rect2i br = { bx0, py + 1, bw, lh - 2 };
+                            int bw = bx1 > bx0 ? bx1 - bx0 : cw;
+                            wui_tk_rect2i br = { bx0, py, bw, lh };
                             pc_push_rect(&pcache->layer3_rects, &pcache->layer3_rect_count,
                                          &pcache->layer3_rect_cap, br, bmatch_fill_col);
-                            pc_push_rect(&pcache->layer3_strokes, &pcache->layer3_stroke_count,
-                                         &pcache->layer3_stroke_cap, br, bmatch_stroke_col);
                         }
                     }
                 }
@@ -6434,6 +6448,7 @@ measure_viewport:
                     }
                 }
 
+                size_t first_row_run = pcache->layer6_run_count;
                 size_t pos_b = 0u;
                 size_t ti = 0u;
                 size_t shi = 0u;
@@ -6700,14 +6715,16 @@ measure_viewport:
                 }
 
                 for (size_t ci = 0u; ci < view->cursors.count; ci++) {
-                    uint64_t head = view->cursors.items[ci].head;
-                    if (head < r_start || (is_last_wrap ? head > r_end : head >= r_end)) {
+                    const struct wsap_cursor *cursor = &view->cursors.items[ci];
+                    uint64_t off = cursor == pc ? head : cursor->head;
+                    if (off < r_start || (is_last_wrap ? off > r_end : off >= r_end)) {
                         continue;
                     }
-                    uint64_t hcol = head - r_start;
+                    uint64_t hcol = off - r_start;
                     int cx = text_x0 - view->scroll_x_px +
                              line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
                                                  hcol, tab_sz, span_hints, nsh, hcol < rlen);
+                    struct pc_caret_op caret = { { cx, py + 1, caret_bar_w, lh - 2 }, SIZE_MAX };
                     if (vim_block) {
                         int bw = cw;
                         if (hcol < rlen && rbytes[hcol] != '\t') {
@@ -6718,17 +6735,21 @@ measure_viewport:
                             int nx = text_x0 - view->scroll_x_px +
                                      line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
                                                          next, tab_sz, span_hints, nsh, false);
-                            if (nx - cx > bw) bw = nx - cx;
+                            if (nx > cx) bw = nx - cx;
+                            int mid = cx + bw / 2;
+                            for (size_t ri = first_row_run; ri < pcache->layer6_run_count; ri++) {
+                                const struct pc_text_run_op *run = &pcache->layer6_runs[ri];
+                                if (run->x <= mid && mid < run->x + run->w) {
+                                    caret.run = ri;
+                                    break;
+                                }
+                            }
                         }
-                        wui_tk_rect2i br = { cx, py + 1, bw, lh - 2 };
-                        pc_push_rect(&pcache->caret_rects, &pcache->caret_rect_count,
-                                     &pcache->caret_rect_cap, br, vim_caret_fill);
-                        pc_push_rect(&pcache->caret_strokes, &pcache->caret_stroke_count,
-                                     &pcache->caret_stroke_cap, br, th->caret);
-                    } else {
-                        pc_push_rect(&pcache->caret_rects, &pcache->caret_rect_count,
-                                     &pcache->caret_rect_cap,
-                                     (wui_tk_rect2i){ cx, py + 1, caret_bar_w, lh - 2 }, th->caret);
+                        caret.rect = (wui_tk_rect2i){ cx, py, bw, lh };
+                    }
+                    if (pc_grow((void **)&pcache->carets, &pcache->caret_cap,
+                                pcache->caret_count + 1u, sizeof(*pcache->carets))) {
+                        pcache->carets[pcache->caret_count++] = caret;
                     }
                 }
 
@@ -6804,8 +6825,8 @@ measure_viewport:
         draw_fold_chevron(paint, ch->cx, ch->cy + shift.y, view->mono.scale, ch->collapsed, ch->color);
     }
     if (pcache->gutter_num_count > 0u) {
-        wui_tk_font_text_style num_font_reg = wsap_mono_font(&view->widget, view->font_size_px, false, false);
-        wui_tk_font_text_style num_font_bold = wsap_mono_font(&view->widget, view->font_size_px, true, false);
+        wui_tk_font_text_style num_font_reg = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false);
+        wui_tk_font_text_style num_font_bold = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true, false);
         for (size_t i = 0u; i < pcache->gutter_num_count; i++) {
             const struct pc_gnum_op *gn = &pcache->gutter_nums[i];
             wsap_mono_paint(paint, (wui_tk_rect2i){ gn->x, gn->y + shift.y, gn->w, lh },
@@ -6831,10 +6852,6 @@ measure_viewport:
     for (size_t i = 0u; i < pcache->layer3_rect_count; i++) {
         const struct pc_rect_op *op = &pcache->layer3_rects[i];
         wui_tk_paint_rect(paint, wui_tk_rect2i_translate(op->rect, shift), op->color);
-    }
-    for (size_t i = 0u; i < pcache->layer3_stroke_count; i++) {
-        const struct pc_rect_op *op = &pcache->layer3_strokes[i];
-        wui_tk_scene_add_rect_stroke_px(paint->scene, wui_tk_rect2i_translate(op->rect, shift), 1, op->color);
     }
     for (size_t i = 0u; i < pcache->layer4_chev_count; i++) {
         const struct pc_tab_chev_op *tc = &pcache->layer4_chevs[i];
@@ -6862,20 +6879,14 @@ measure_viewport:
         const struct pc_rrect_op *rr = &pcache->layer5b_rrects[i];
         wui_tk_paint_rounded_rect(paint, wui_tk_rect2i_translate(rr->rect, shift), rr->radius, rr->color);
     }
-    if (pcache->layer6_run_count > 0u) {
-        wui_tk_font_text_style f_styles[4] = {
-            wsap_mono_font(&view->widget, view->font_size_px, false, false),
-            wsap_mono_font(&view->widget, view->font_size_px, true,  false),
-            wsap_mono_font(&view->widget, view->font_size_px, false, true),
-            wsap_mono_font(&view->widget, view->font_size_px, true,  true),
-        };
-        for (size_t i = 0u; i < pcache->layer6_run_count; i++) {
-            const struct pc_text_run_op *tr = &pcache->layer6_runs[i];
-            int sidx = (tr->bold ? 1 : 0) | (tr->italic ? 2 : 0);
-            wsap_mono_paint(paint, (wui_tk_rect2i){ tr->x, tr->y + shift.y, tr->w, lh },
-                            wui_tk_str_from(pcache->text_pool + tr->text_off, tr->text_len),
-                            tr->color, view->fonts, f_styles[sidx], cw);
-        }
+    wui_tk_font_text_style f_styles[4] = {
+        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false),
+        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true,  false),
+        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, true),
+        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true,  true),
+    };
+    for (size_t i = 0u; i < pcache->layer6_run_count; i++) {
+        paint_cached_run(paint, view, pcache, i, shift.y, f_styles, pcache->layer6_runs[i].color);
     }
     if (pcache->layer7_wave_count > 0u) {
         int amp = editor_px(view, 2);
@@ -6891,13 +6902,18 @@ measure_viewport:
         wui_tk_paint_rect(paint, wui_tk_rect2i_translate(op->rect, shift), op->color);
     }
     if (show_caret) {
-        for (size_t i = 0u; i < pcache->caret_rect_count; i++) {
-            const struct pc_rect_op *op = &pcache->caret_rects[i];
-            wui_tk_paint_rect(paint, wui_tk_rect2i_translate(op->rect, shift), op->color);
-        }
-        for (size_t i = 0u; i < pcache->caret_stroke_count; i++) {
-            const struct pc_rect_op *op = &pcache->caret_strokes[i];
-            wui_tk_scene_add_rect_stroke_px(paint->scene, wui_tk_rect2i_translate(op->rect, shift), 1, op->color);
+        wui_tk_color fill = th->caret;
+        if (vim_block) fill.a = 255u;
+        for (size_t i = 0u; i < pcache->caret_count; i++) {
+            const struct pc_caret_op *op = &pcache->carets[i];
+            wui_tk_rect2i rect = wui_tk_rect2i_translate(op->rect, shift);
+            wui_tk_paint_rect(paint, rect, fill);
+            /* Clip the original shaped run to keep the inverted glyph on
+             * the same baseline and pixel grid, even inside a ligature. */
+            if (op->run != SIZE_MAX && wui_tk_paint_push_clip(paint, rect)) {
+                paint_cached_run(paint, view, pcache, op->run, shift.y, f_styles, th->bg);
+                wui_tk_paint_pop_clip(paint);
+            }
         }
     }
 
@@ -7263,7 +7279,14 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return true;
             }
 
-            uint64_t off = offset_from_pos(view, p->pos);
+            if (view->vim && view->vim->enabled &&
+                (view->vim->mode == WSAP_VIM_VISUAL || view->vim->mode == WSAP_VIM_VISUAL_LINE) &&
+                !(p->mods & WUI_TK_UI_MOD_SHIFT)) {
+                wsap_vim_handle_key(view->vim, view->doc, wsap_cursors_primary(&view->cursors),
+                                    0u, WSAP_VIM_KEY_ESC, false, false);
+            }
+            bool on_cell = vim_normal(view) && !(p->mods & WUI_TK_UI_MOD_SHIFT);
+            uint64_t off = offset_from_pos(view, p->pos, on_cell);
             if (ev->time_ms - view->click_at_ms < 400u &&
                 abs(p->pos.x - view->last_click_pos.x) < editor_px(view, 6) &&
                 abs(p->pos.y - view->last_click_pos.y) < editor_px(view, 6)) {
@@ -7510,7 +7533,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 view->gutter_hover_line = -1;
                 sb_changed = true;
             }
-            uint64_t off = offset_from_pos(view, p->pos);
+            uint64_t off = offset_from_pos(view, p->pos, false);
             uint64_t ws = 0u, we = 0u;
             bool on_word = word_bounds_at(view, off, &ws, &we);
             uint64_t ds = 0u, de = 0u;
@@ -7586,7 +7609,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             wui_tk_vec2i clamped = p->pos;
             if (clamped.y < top_edge) clamped.y = top_edge;
             if (clamped.y >= bot_edge && bot_edge > top_edge) clamped.y = bot_edge - 1;
-            uint64_t off = offset_from_pos(view, clamped);
+            uint64_t off = offset_from_pos(view, clamped, false);
             update_drag_selection(view, off);
             if (!outside_y) {
                 wsap_editor_view_scroll_to_caret(view);
@@ -7714,6 +7737,15 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             wsap_editor_view_dismiss_hover(view);
         }
         if (view->vim && view->vim->enabled && !view->read_only) {
+            if (!accel && !alt && (view->vim->mode == WSAP_VIM_VISUAL ||
+                                    view->vim->mode == WSAP_VIM_VISUAL_LINE)) {
+                char motion = k->key == WUI_TK_UI_KEY_LEFT ? 'h' :
+                              k->key == WUI_TK_UI_KEY_DOWN ? 'j' :
+                              k->key == WUI_TK_UI_KEY_UP ? 'k' :
+                              k->key == WUI_TK_UI_KEY_RIGHT ? 'l' : 0;
+                if (motion)
+                    return dispatch_vim_key(view, motion, WSAP_VIM_KEY_NONE, false, false);
+            }
             enum wsap_vim_special_key vkey = WSAP_VIM_KEY_NONE;
             if (k->key == WUI_TK_UI_KEY_ESCAPE) vkey = WSAP_VIM_KEY_ESC;
             else if (k->key == WUI_TK_UI_KEY_ENTER) vkey = WSAP_VIM_KEY_ENTER;
@@ -7760,6 +7792,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         return false;
     }
     case WUI_TK_EVENT_TEXT:
+        wsap_caret_reset(&view->caret);
         if (view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT &&
             !view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
             if (ev->data.text.len == 1u && (unsigned char)ev->data.text.data[0] < 0x20u) {
@@ -7845,7 +7878,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
 static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
 {
     wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
-    uint64_t next = wsap_caret_tick(&view->caret, widget, now_ms, !editor_block_caret(view));
+    uint64_t next = wsap_caret_tick(&view->caret, widget, now_ms, true);
     if (view->hover_pending && !view->hover_has_sent) {
         if (view->hover_due_ms == 0u) {
             view->hover_due_ms = now_ms + WSAP_HOVER_DWELL_MS;
@@ -7896,7 +7929,7 @@ static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
                 scroll_by_y(view, (int64_t)step * view->line_h);
                 wui_tk_vec2i clamped = view->drag_last_pos;
                 clamped.y = step < 0 ? top_edge : (bot_edge > top_edge ? bot_edge - 1 : top_edge);
-                update_drag_selection(view, offset_from_pos(view, clamped));
+                update_drag_selection(view, offset_from_pos(view, clamped, false));
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             }
         } else {
@@ -8084,6 +8117,7 @@ void wsap_editor_view_destroy(wsap_editor_view *view)
     free(view->minimap_pixels);
     free(view->ws_dot_pixels);
     destroy_paint_cache(view->paint_cache);
+    wsap_vim_destroy(view->vim);
     free(view->vim);
     free(view->search_matches);
     if (view->owns_doc) {
@@ -8097,6 +8131,17 @@ void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme)
     if (!view) return;
     view->theme = theme ? theme : wsap_theme_at(0);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, int size_px)
+{
+    if (!view) return;
+    if (wsap_mono_set_family(&view->mono, family)) {
+        if (view->paint_cache) view->paint_cache->batch_valid = false;
+    } else if (view->font_size_px == size_px) {
+        return;
+    }
+    wsap_editor_view_set_font_size(view, size_px);
 }
 
 void wsap_editor_view_set_font_size(wsap_editor_view *view, int font_size_px)
@@ -8122,6 +8167,7 @@ bool wsap_editor_view_notify_change(wsap_editor_view *view)
     uint64_t revision = editor_document_revision(view->doc);
     if (view->notified_revision == revision) return false;
     view->notified_revision = revision;
+    wsap_editor_view_normalize_carets(view);
     wsap_caret_reset(&view->caret);
     view->hover_has_sent = false;
     wsap_editor_view_dismiss_hover(view);
@@ -8172,6 +8218,7 @@ void wsap_editor_view_set_matches(wsap_editor_view *view,
     view->search_matches_sorted = false;
     view->search_max_match_len = 0u;
     view->search_gen++;
+    view->search_revision = view->doc ? editor_document_revision(view->doc) : 0u;
     if (matches && count > 0u) {
         view->search_matches = malloc(count * sizeof(*matches));
         if (view->search_matches) {
@@ -8266,12 +8313,24 @@ void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta)
 static void reveal_caret(wsap_editor_view *view, bool center)
 {
     if (!view || !view->doc) return;
+    wsap_editor_view_normalize_carets(view);
     const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
     const struct editor_text *txt = editor_document_text(view->doc);
     uint32_t line = 0u;
     uint64_t bcol = 0u;
-    if (!pc || !editor_text_locate(txt, pc->head, &line, &bcol)) {
+    if (!pc || !editor_text_locate(txt, wsap_editor_view_caret_offset(view), &line, &bcol)) {
         return;
+    }
+    if (view->popup_visible && view->popup_mode == WSAP_POPUP_COMPLETIONS &&
+        view->popup_filter_anchor_valid) {
+        if (line != view->popup_anchor_line || pc->head != pc->anchor ||
+            view->cursors.count != 1u || pc->head < view->popup_filter_anchor) {
+            wsap_editor_view_popup_dismiss(view);
+        } else if (pc->head != view->popup_filter_caret) {
+            /* Navigation does not produce a text event. Recheck the prefix
+             * here too so crossing whitespace or punctuation closes the list. */
+            popup_refilter_items(view, false);
+        }
     }
     int page = (int)wsap_editor_view_page_lines(view);
     uint32_t tab_sz = view->tab_size > 0u ? view->tab_size : 4u;
@@ -8772,9 +8831,11 @@ void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled)
     if (enabled) {
         ensure_vim_state(ev);
         wsap_vim_set_enabled(ev->vim, true);
+        wsap_editor_view_normalize_carets(ev);
     } else if (ev->vim) {
         wsap_vim_set_enabled(ev->vim, false);
     }
+    wsap_caret_reset(&ev->caret);
     wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 

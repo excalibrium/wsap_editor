@@ -30,6 +30,15 @@ void editor_text_destroy(struct editor_text *text);
 /* Replaces all text with `length` bytes from `bytes`. */
 bool editor_text_set(struct editor_text *text, const char *bytes, size_t length);
 
+/* Borrows the immutable bytes from the last set or rebase. Edits leave them
+ * valid until the next set, rebase, or destruction. The pointer can be NULL
+ * for an empty buffer. The byte count is optional. */
+const char *editor_text_original(const struct editor_text *text, size_t *length);
+
+/* Takes ownership of a successful editor_text_dup() of the current text.
+ * The caller must not edit the text between the copy and this call. */
+void editor_text_rebase(struct editor_text *text, char *copy);
+
 uint64_t editor_text_length(const struct editor_text *text);
 
 /* The number of line breaks. A CRLF pair is one line break. */

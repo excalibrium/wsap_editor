@@ -13,6 +13,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef WSAP_HAS_LIBGIT2
+#include <git2.h>
+#endif
 
 #include "editor/document.h"
 #include "ui/modals.h"
@@ -50,6 +53,76 @@ static void edit_append(wsap_tab *tab, const char *text)
     uint64_t len = editor_text_length(doc_text);
     assert(editor_document_insert(tab->editor->doc, len, text, strlen(text)));
 }
+
+#ifdef WSAP_HAS_LIBGIT2
+static void poll_blame(wsap_ide *ide)
+{
+    assert(ide->blame_job);
+    assert(wsap_ide_poll_delay_ms(ide, 1) == WSAP_IDE_POLL_MS);
+    for (int i = 0; i < 2000 && ide->blame_job; i++) {
+        wsap_ide_poll_io(ide);
+        nanosleep(&(struct timespec){0, 1000000}, NULL);
+    }
+    assert(!ide->blame_job);
+}
+
+static void test_background_blame(const char *root)
+{
+    char repo[PATH_MAX], a[PATH_MAX], b[PATH_MAX];
+    test_path_join(repo, sizeof(repo), root, "repo");
+    test_path_join(a, sizeof(a), repo, "first.c");
+    test_path_join(b, sizeof(b), repo, "second.c");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    git_repository *native = NULL;
+    git_config *config = NULL;
+    assert(git_repository_init(&native, repo, 0) == 0);
+    assert(git_repository_config(&config, native) == 0);
+    assert(git_config_set_string(config, "user.name", "Test User") == 0);
+    assert(git_config_set_string(config, "user.email", "test@example.com") == 0);
+    git_config_free(config);
+    git_repository_free(native);
+    assert(wsap_git_open(repo, &ide.git) == WSAP_GIT_OK);
+    test_write_string(a, "first\nother line\n");
+    test_write_string(b, "second\n");
+    assert(wsap_git_stage_all(ide.git) == WSAP_GIT_OK);
+    assert(wsap_git_commit(ide.git, "initial", false, NULL) == WSAP_GIT_OK);
+
+    /* A late result for a closed tab must never be applied to another file. */
+    assert(wsap_ide_open_file(&ide, a, 0, 0));
+    assert(ide.blame_job);
+    wsap_tab *tab = wsap_ide_open_file(&ide, b, 0, 0);
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, true);
+    assert(tab && wsap_ide_active_tab(&ide) == tab);
+    poll_blame(&ide);
+    assert(tab->blame_cache && tab->editor->blame.count == 1);
+    assert(!strcmp(tab->editor->blame.items[0].summary, "initial"));
+
+    /* Saving a worktree edit keeps the same HEAD. A new commit invalidates it. */
+    edit_append(tab, "addition\n");
+    assert(wsap_ide_save_tab(&ide, tab, true));
+    assert(!ide.blame_job && tab->editor->blame.count == 1);
+    assert(wsap_git_stage_file(ide.git, "second.c") == WSAP_GIT_OK);
+    assert(wsap_git_commit(ide.git, "updated", false, NULL) == WSAP_GIT_OK);
+    tab->editor->inline_blame_enabled = false;
+    wsap_ide_refresh_git_for_active(&ide);
+    assert(!ide.blame_job && !tab->editor->blame.count);
+    tab->editor->inline_blame_enabled = true;
+    wsap_ide_refresh_git_for_active(&ide);
+    /* Move HEAD again before polling the outstanding result. */
+    assert(ide.blame_job);
+    edit_append(tab, "third\n");
+    assert(wsap_ide_save_tab(&ide, tab, true));
+    assert(wsap_git_stage_file(ide.git, "second.c") == WSAP_GIT_OK);
+    assert(wsap_git_commit(ide.git, "latest", false, NULL) == WSAP_GIT_OK);
+    poll_blame(&ide);
+    assert(tab->editor->blame.count == 3);
+    assert(!strcmp(tab->editor->blame.items[1].summary, "updated"));
+    assert(!strcmp(tab->editor->blame.items[2].summary, "latest"));
+    wsap_ide_destroy(&ide);
+}
+#endif
 
 static bool read_frame(FILE *in, char **out_body)
 {
@@ -153,6 +226,140 @@ static void attach_lsp_slot(wsap_lsp_pool_slot *slot, wsap_lsp_client *client, c
     slot->lang = strdup(lang);
     slot->name = strdup("save-test-lsp");
     slot->initialized = true;
+}
+
+static void check_versions(wsap_tab *tab, const char *buffer, const char *disk)
+{
+    struct editor_document *doc = tab->editor->doc;
+    char *text = editor_text_dup(editor_document_text(doc), NULL);
+    char *bytes = read_text(editor_document_path(doc));
+    assert(text && !strcmp(text, buffer));
+    assert(!strcmp(bytes, disk));
+    free(bytes);
+    free(text);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static void wait_for_watch(wsap_ide *ide, wsap_tab *tab, uint64_t revision)
+{
+    /* Only a filesystem event may trigger this check, even on slow hosts. */
+    for (int i = 0; i < 300; ++i) {
+        ide->watch_check_due_ms = UINT64_MAX;
+        wsap_ide_poll_io(ide);
+        if (editor_document_revision(tab->editor->doc) > revision || tab->disk_conflict)
+            return;
+        nanosleep(&(struct timespec){0, 10000000}, NULL);
+    }
+    assert(0 && "missing filesystem event");
+}
+
+static void test_watch_reload(const char *root)
+{
+    char dir[PATH_MAX], path[PATH_MAX], temp[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "watched");
+    test_mkdir_p(dir);
+    test_path_join(path, sizeof(path), dir, "sample.txt");
+    test_path_join(temp, sizeof(temp), dir, "temp.txt");
+    test_write_string(path, "original");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_open_folder(&ide, dir);
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 0, 0);
+    assert(tab && tab->editor);
+    struct editor_document *doc = tab->editor->doc;
+    wsap_cursors_set(&tab->editor->cursors, 3, 7);
+    tab->editor->scroll_x_px = 17;
+    wsap_tab *front = wsap_ide_open_new_file(&ide);
+    assert(front);
+
+    uint64_t rev = editor_document_revision(doc);
+    test_write_string(path, "updated in place");
+    wait_for_watch(&ide, tab, rev);
+    check_versions(tab, "updated in place", "updated in place");
+    assert(!editor_document_modified(doc) && wsap_ide_active_tab(&ide) == front);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&tab->editor->cursors);
+    assert(cursor->anchor == 3 && cursor->head == 7 && tab->editor->scroll_x_px == 17);
+
+    rev = editor_document_revision(doc);
+    test_write_string(temp, "new");
+    assert(rename(temp, path) == 0);
+    wait_for_watch(&ide, tab, rev);
+    check_versions(tab, "new", "new");
+    cursor = wsap_cursors_primary_const(&tab->editor->cursors);
+    assert(cursor->head == 3 && cursor->anchor == 3);
+
+    rev = editor_document_revision(doc);
+    assert(unlink(path) == 0);
+    wait_for_watch(&ide, tab, rev);
+    assert(tab->disk_conflict && editor_document_revision(doc) == rev);
+    assert(editor_text_length(editor_document_text(doc)) == 3);
+    test_write_string(path, "back");
+    tab->disk_conflict = false;
+    wait_for_watch(&ide, tab, rev);
+    check_versions(tab, "back", "back");
+
+    edit_append(tab, " local");
+    rev = editor_document_revision(doc);
+    test_write_string(path, "agent");
+    wait_for_watch(&ide, tab, rev);
+    assert(tab->disk_conflict && strstr(ide.toast_text, "preserved"));
+    assert(editor_document_revision(doc) == rev && editor_document_modified(doc));
+    check_versions(tab, "back local", "agent");
+    wsap_ide_destroy(&ide);
+}
+#endif
+
+static void test_external_save_conflict(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "standalone.txt");
+    test_write_string(path, "original");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_modals_build_overlays(&ide);
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 0, 0);
+    assert(tab && tab->editor);
+
+    /* A standalone tab has no watched project root. */
+    test_write_string(path, "external");
+    wsap_ide_poll_io(&ide);
+    check_versions(tab, "external", "external");
+    edit_append(tab, " local");
+    test_write_string(path, "agent");
+
+    /* A manual save can beat the next notification. Cancellation keeps both
+     * versions. An automatic or bulk save must never grant approval. */
+    assert(!wsap_ide_save_tab(&ide, tab, false));
+    assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+    wsap_modals_close(&ide);
+    check_versions(tab, "external local", "agent");
+    assert(!wsap_ide_save_all(&ide) && !ide.save_all_active);
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    ide.settings.autosave_ms = 1;
+    ide.autosave_last_ms = 1;
+    wsap_ide_poll_io(&ide);
+    assert(ide.autosave_last_ms != 1 && ide.modal_kind == WSAP_MODAL_NONE);
+    check_versions(tab, "external local", "agent");
+
+    /* An earlier approval cannot overwrite a second external edit. */
+    assert(!wsap_ide_save_tab(&ide, tab, false));
+    test_write_string(path, "newer version");
+    assert(wsap_modals_confirm(&ide, false));
+    check_versions(tab, "external local", "newer version");
+    assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+    assert(wsap_modals_confirm(&ide, false));
+    check_versions(tab, "external local", "external local");
+    assert(!tab->disk_conflict && !editor_document_modified(tab->editor->doc));
+
+    /* A delayed notification for our own save leaves undo history intact. */
+    uint64_t rev = editor_document_revision(tab->editor->doc);
+    ide.watch_check_due_ms = 0;
+    wsap_ide_poll_io(&ide);
+    assert(editor_document_revision(tab->editor->doc) == rev);
+    assert(editor_document_can_undo(tab->editor->doc));
+    wsap_ide_destroy(&ide);
 }
 
 static void test_save_all_named_and_clean_external(const char *root)
@@ -484,6 +691,10 @@ int main(int argc, char **argv)
     test_env_isolate(root);
     assert(realpath(argv[0], self_exe) != NULL);
 
+#if defined(__APPLE__) || defined(__linux__)
+    test_watch_reload(root);
+#endif
+    test_external_save_conflict(root);
     test_save_all_named_and_clean_external(root);
     test_save_all_untitled_prompt_target_and_cancel(root);
     test_save_all_failures(root);
@@ -492,6 +703,9 @@ int main(int argc, char **argv)
     test_save_all_format_timeout(root, self_exe);
     test_save_as_target_closed_lifetime(root);
     test_dirty_split_close();
+#ifdef WSAP_HAS_LIBGIT2
+    test_background_blame(root);
+#endif
 
     test_temp_dir_remove(root);
     printf("ui_save_test: PASS\n");

@@ -424,22 +424,52 @@ void editor_text_destroy(struct editor_text *text)
 
 bool editor_text_set(struct editor_text *text, const char *bytes, size_t length)
 {
-    if (!text)
+    if (!text || (!bytes && length))
         return false;
+    /* A failed load must leave the previous file's recovery base intact. */
+    struct editor_text next = {0};
+    if (length) {
+        if (!buffer_append(&next.original, bytes, length))
+            return false;
+        next.root = tree_build(&next, false, 0, length);
+        if (!next.root) {
+            free(next.original.bytes);
+            return false;
+        }
+    }
     node_free(text->root);
-    text->root = NULL;
     free(text->original.bytes);
-    text->original = (struct editor_buffer){0};
     free(text->added.bytes);
+    *text = next;
+    return true;
+}
+
+const char *editor_text_original(const struct editor_text *text, size_t *length)
+{
+    if (length) *length = (size_t)text->original.length;
+    return text->original.bytes;
+}
+
+static void rebase_node(struct editor_node *node, uint64_t offset)
+{
+    if (!node)
+        return;
+    rebase_node(node->left, offset);
+    node->piece.start = offset + node_bytes(node->left);
+    node->piece.added = false;
+    rebase_node(node->right, node->piece.start + node->piece.length);
+}
+
+void editor_text_rebase(struct editor_text *text, char *copy)
+{
+    /* The saved copy contains the same pieces in order. Their line counts,
+     * subtree sizes, and the undo history are still valid. */
+    uint64_t length = node_bytes(text->root);
+    rebase_node(text->root, 0);
+    free(text->original.bytes);
+    free(text->added.bytes);
+    text->original = (struct editor_buffer){copy, length, length + 1};
     text->added = (struct editor_buffer){0};
-    if (length == 0)
-        return true;
-    if (!bytes)
-        return false;
-    if (!buffer_append(&text->original, bytes, length))
-        return false;
-    text->root = tree_build(text, false, 0, length);
-    return text->root != NULL;
 }
 
 uint64_t editor_text_length(const struct editor_text *text)

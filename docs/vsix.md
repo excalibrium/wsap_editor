@@ -4,7 +4,7 @@
 
 ## Install and insert a snippet
 
-Use an archive whose license permits use in this editor. The VSIX format does not grant permission to use or redistribute its contents. The editor does not download a missing archive or check license terms for you.
+Use an archive whose license permits use in this editor. The VSIX format does not grant permission to use or redistribute its contents. The snippet installer does not download a missing archive or check license terms for you.
 
 Open **Extensions & Tooling → Install VSIX...** and enter the path to a local `.vsix` file. Open an editor tab, run **Snippets: Insert Snippet...** from the command palette, and press Enter on a result. Tab and Shift+Tab move between placeholders. Escape ends snippet mode. Undo and redo also end snippet mode.
 
@@ -12,6 +12,7 @@ Open **Extensions & Tooling → Install VSIX...** and enter the path to a local 
 |---|---|
 | `libarchive` available at build time | Enables local ZIP-based VSIX import. Without it, import reports that support is unavailable. |
 | `yyjson` | Required by the editor to read manifest, snippet, and settings data |
+| [Color theme picker](../README.md#theme-downloads) | Downloads theme packages from Zed and Open VSX and saves the selected palette independently of snippets |
 | Separate icon-pack installer | Reads supported icon themes, including local archives. Explicit remote icon sources can use HTTPS, GitHub, or Open VSX. An Open VSX lookup failure does not trigger a Microsoft Marketplace request. |
 
 ## Supported manifest data

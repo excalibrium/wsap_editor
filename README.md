@@ -14,6 +14,8 @@ meson test -C build --print-errorlogs
 
 If an existing build still uses an older downloaded toolkit after the pin changes, run `meson subprojects update wui_tk` from `wsap_editor`, then rebuild. For a symlink to a local checkout, update that checkout instead.
 
+Meson applies the [Core Text patch](subprojects/packagefiles/wui_tk-coretext-stems.patch) on a fresh toolkit download. It aligns vertical strokes on 1× macOS displays. If you already have a toolkit checkout at the pinned revision, check for `ct_align_stems` in `subprojects/wui_tk/src/font/backend_coretext.m`. If it is missing, apply the patch once with `git -C subprojects/wui_tk apply "$(pwd)/subprojects/packagefiles/wui_tk-coretext-stems.patch"`. With a symlink this also changes the linked checkout.
+
 ### Local dependencies without downloads
 
 To use sibling `wui_tk` and `wsap_term` directories instead, set up these links before the first Meson configuration. The commands do not replace downloaded subprojects. Check existing directories or links before configuring Meson. Do not run `meson subprojects update` through a link to a working tree: it can change the linked repository.
@@ -37,7 +39,8 @@ On macOS, if a build directory was configured before `wsap_vtcore` LTO was disab
 | `wui_tk`, its vendored YASL, and `wsap_vtcore` | Required subprojects. Install Git for wrap downloads and the toolkit's font and desktop backend dependencies. |
 | `md4c` | Markdown parsing for previews, notebooks, and language server popups. Meson uses the installed library if it finds one, or downloads [a pinned release](subprojects/md4c.wrap). |
 | Vulkan, Metal | Optional GPU rendering. Set `-Denabled_renderers=cpu` for a CPU-only build. |
-| `libarchive` | Optional local VSIX snippet import |
+| `libarchive` | Optional theme downloads and local VSIX snippet import. On macOS, Meson also checks Homebrew’s `libarchive` prefix. |
+| `curl` executable | HTTPS requests for the theme catalogs and remote icon packs |
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
 | Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
 | `libpng`, `libjpeg`, `libwebp` | Optional image previews |
@@ -69,18 +72,55 @@ The editor requests client-side decorations by default. To change the next launc
 
 | Task | Behavior |
 |---|---|
+| Use the macOS menu bar | File, Edit, Selection, View, Go, Debug, Terminal, and Help appear in the system menu bar. The application and Window menus retain their macOS commands. |
+| Find text | Command+F focuses Find in the current buffer. Command+Shift+F opens Search in the left sidebar and selects the current project query. The two searches have independent options. |
+| Configure VSync | **Settings → Appearance → VSync** synchronizes frames with the display refresh rate by default. Save settings and relaunch to apply a change. The launch flags `--vsync` and `--no-vsync` override this setting. |
 | Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
 | Close a split | Closing or moving its last tab removes the split. When no tabs remain, the workspace stays blank if a folder is open. Otherwise, it shows Welcome. |
 | Toggle the bottom panel | Press Command+J on macOS or Ctrl+J on Linux and Windows to focus the selected panel. Press it again to return to the active pane. Drag the divider up to use the full workspace height. |
 | Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
-| Find symbols and references | Searches the local project symbol index. See [Find All References](docs/find-references-behavior.md) for result navigation. |
+| Work alongside an external editor or agent | Open files without unsaved edits reload automatically. Project folders use FSEvents on macOS and inotify on Linux. Periodic checks also cover standalone files. If you have unsaved edits, the editor keeps them and pauses autosave for that file. Use **Save As** to keep both versions or **Save** to review the overwrite prompt. |
+| Search project symbols | Press Command+T on macOS or Ctrl+T on Linux and Windows. Use the arrow keys to select a declaration. Toggle **Preview** with Command+Option+P or Ctrl+Alt+P. Press Enter to jump to the declaration or Escape to cancel. |
+| Find references | See [Find All References](docs/find-references-behavior.md) for result navigation. |
+| Choose fonts | In **Settings → Appearance → Fonts**, click the UI, buffer, or terminal font name to search installed families and compare samples. Each has its own size. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
+| Install a color theme | Open **Theme Selector → Search Themes on Web...** or run **Search Themes on Web...** in the Command Palette. See [theme downloads](#theme-downloads). |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
 | Change keyboard shortcuts | Edit the user keymap in `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the keymap editor. Settings use `settings.json` in the same directory. The default configuration root is `~/.config`. |
 
 The editor loads the platform keymap from the source tree (when `dev_paths` is enabled) or the installation directory. If neither file loads, it uses the copy embedded in the executable. User bindings take precedence in all three cases.
 
 The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
+
+## Vim navigation and Zed shortcuts
+
+Turn on **Settings → Editor → Vim Mode** and click **Save Settings**. Press Escape for normal mode. Type sequences such as `gd` one key at a time. In insert mode, these characters enter text.
+
+| Normal mode | Action |
+|---|---|
+| `gd`, `gD` | Go to definition or declaration. |
+| `gi`, `gy`, `gr`, `K` | Go to implementation or type definition, find references, or show hover information. |
+| Ctrl+O, Ctrl+I | Go back or forward through jumps, including jumps within a file. The editor can reopen a closed file. |
+| `*`, `#` | Show the word under the cursor in Find and jump forward or backward. Matching is case-sensitive. Use `g*` or `g#` to include partial matches. Press Escape to close Find and clear highlights. |
+| `n`, `N` | Repeat the search in the same or opposite direction. Counts work with search motions, including `2*`. |
+| `v`, `V` | Select characters or whole lines. Arrow keys move the active end of the selection. |
+| `yiw`, `yy`, visual `y` | Copy the inner word, line, or selection to the system clipboard and Vim register. Use `p` or `P` to paste the register. Deletes and changes leave the system clipboard alone. |
+
+Code navigation and hover depend on the active language server. For Python, wsap_editor starts `ty server` when `ty` is on the search path. If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks definition jumps and returns across Python classes and methods.
+
+**Settings → Editor → Zed Shortcuts** is a separate, optional preset. It adds Command+Shift+H/J/K/L for the pane to the left, below, above, or right, Ctrl+Tab and Ctrl+Shift+Tab for tab switching, and Shift+Enter in the terminal to send Escape followed by carriage return.
+
+With both options enabled, Option+Escape requests completions in insert mode. The `b` and `q` text objects target the nearest bracket or quote pair. For example, `dib` deletes the contents of brackets, `ciq` changes quoted text, and `csb]` replaces the surrounding brackets with square brackets. The preset is built in. It never reads Zed configuration files.
+
+## Theme downloads
+
+Open the Theme Selector with Command+K, Command+T on macOS or Ctrl+K, Ctrl+T on Linux and Windows. Type `VSCode Dark Theme`, select **Search Themes on Web...**, and press Enter. Choose **VSCode Dark Modern** from Zed to install and apply it. If a package contains multiple variants, select the one to install.
+
+The web search sends the submitted query to the Zed extension catalog and Open VSX. Typing in the selector filters locally. Results identify the registry and package, and either catalog can return matches when the other is unavailable. Press Escape to dismiss a pending request without applying a theme.
+
+The editor reads Zed theme JSON and VS Code color themes declared in `contributes.themes`. It maps interface colors, syntax categories, and the 16 ANSI colors onto the editor’s palette. Unsupported colors retain the built-in light or dark defaults. VS Code syntax highlighting uses common TextMate scopes. Extension code never runs, and archive members stay in memory.
+
+Installed palettes load offline from `$XDG_DATA_HOME/wsap_editor/themes/installed.json` or `~/.local/share/wsap_editor/themes/installed.json`. The selected theme is saved in `settings.json`. Installing the same variant again updates its colors.
 
 ## Development
 

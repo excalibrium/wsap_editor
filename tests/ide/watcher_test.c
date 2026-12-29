@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 
 #include <assert.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,18 @@ static size_t count_path(
         }
     }
     return hits;
+}
+
+/* macOS delivers FSEvents in asynchronous batches. Exercise the pollable
+ * descriptor the same way the application's event loop does. */
+static size_t read_changes(struct wsap_watcher *w, struct wsap_watch_event *events,
+                           size_t capacity)
+{
+#ifdef __APPLE__
+    struct pollfd fd = { .fd = wsap_watcher_fd(w), .events = POLLIN };
+    assert(poll(&fd, 1, 3000) == 1 && (fd.revents & POLLIN));
+#endif
+    return wsap_watcher_poll(w, events, capacity);
 }
 
 static void test_watcher_lifecycle_and_coalescing(const char *root)
@@ -113,7 +126,7 @@ static void test_watcher_lifecycle_and_coalescing(const char *root)
     test_path_join(head_path, sizeof(head_path), root_dir, ".git/HEAD");
     test_write_string(head_path, "ref: refs/heads/main\n");
 
-    size_t n = wsap_watcher_poll(w, events, 64u);
+    size_t n = read_changes(w, events, 64u);
     assert(count_path(events, n, a_path) == 1u);
     const struct wsap_watch_event *ae = find_event(events, n, a_path);
     assert(ae && (ae->kind & WSAP_WATCH_CREATED) && (ae->kind & WSAP_WATCH_MODIFIED));
@@ -125,28 +138,31 @@ static void test_watcher_lifecycle_and_coalescing(const char *root)
     /* Dynamically created subdirectory receives a watch on poll. */
     test_path_join(dyn_dir, sizeof(dyn_dir), root_dir, "dyn");
     test_mkdir_p(dyn_dir);
-    n = wsap_watcher_poll(w, events, 64u);
+    n = read_changes(w, events, 64u);
     assert(find_event(events, n, dyn_dir) != NULL);
     test_path_join(dyn_file, sizeof(dyn_file), dyn_dir, "live.c");
     test_write_string(dyn_file, "int main(void){return 0;}\n");
-    n = wsap_watcher_poll(w, events, 64u);
+    n = read_changes(w, events, 64u);
     const struct wsap_watch_event *de = find_event(events, n, dyn_file);
     assert(de && (de->kind & WSAP_WATCH_CREATED));
 
     /* Moving a file reports WSAP_WATCH_MOVED on both old and new paths. */
     test_path_join(b_path, sizeof(b_path), root_dir, "b.txt");
     assert(rename(a_path, b_path) == 0);
-    assert(unlink(b_path) == 0);
-    n = wsap_watcher_poll(w, events, 64u);
+    n = read_changes(w, events, 64u);
     const struct wsap_watch_event *old_ev = find_event(events, n, a_path);
     const struct wsap_watch_event *new_ev = find_event(events, n, b_path);
     assert(old_ev && (old_ev->kind & WSAP_WATCH_MOVED));
-    assert(new_ev && (new_ev->kind & WSAP_WATCH_MOVED) && (new_ev->kind & WSAP_WATCH_DELETED));
+    assert(new_ev && (new_ev->kind & WSAP_WATCH_MOVED));
+    assert(unlink(b_path) == 0);
+    n = read_changes(w, events, 64u);
+    new_ev = find_event(events, n, b_path);
+    assert(new_ev && (new_ev->kind & WSAP_WATCH_DELETED));
 
     /* Removing a watched subdirectory drops its watch cleanly. */
     test_path_join(other_dyn_dir, sizeof(other_dyn_dir), other_dir, "dyn");
     assert(rename(dyn_dir, other_dyn_dir) == 0);
-    n = wsap_watcher_poll(w, events, 64u);
+    n = read_changes(w, events, 64u);
     assert(find_event(events, n, dyn_dir) != NULL);
     test_path_join(other_dyn_file, sizeof(other_dyn_file), other_dyn_dir, "after.c");
     test_write_string(other_dyn_file, "// moved out\n");
@@ -157,9 +173,9 @@ static void test_watcher_lifecycle_and_coalescing(const char *root)
     test_path_join(q2_path, sizeof(q2_path), root_dir, "q2.txt");
     test_write_string(q1_path, "1");
     test_write_string(q2_path, "2");
-    n = wsap_watcher_poll(w, events, 1u);
+    n = read_changes(w, events, 1u);
     assert(n == 1u);
-    size_t n2 = wsap_watcher_poll(w, events + 1, 1u);
+    size_t n2 = read_changes(w, events + 1, 1u);
     assert(n2 == 1u);
     assert(strcmp(events[0].path, events[1].path) != 0);
 
@@ -178,7 +194,7 @@ static void test_watcher_lifecycle_and_coalescing(const char *root)
 
 int main(void)
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "watcher");
     test_env_isolate(root);

@@ -126,7 +126,7 @@ static void check_scrolled_run(wsap_editor_view *view, wui_tk_surface *surface)
     line[sizeof(line) - 1] = '\n';
     wsap_editor_view_insert_text(view, line, sizeof(line));
 
-    wui_tk_font_text_style font = wsap_mono_font(&view->widget, view->font_size_px, false, false);
+    wui_tk_font_text_style font = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false);
     wui_tk_font_text_extent run = {0};
     assert(wui_tk_font_measure_text_px(view->fonts, &font, wui_tk_str_from(line + 1, run_len),
                                        0, &run) == WUI_TK_OK);
@@ -182,6 +182,100 @@ static void click(wui_tk_surface *surface, int x, int y)
     assert(pointer(surface, p));
     p.kind = WUI_TK_POINTER_RELEASE;
     pointer(surface, p);
+}
+
+static wui_tk_rect2i check_vim_scene(wui_tk_surface *surface, wsap_editor_view *view, bool visible)
+{
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i text = text_bounds(&scene, "(auth)");
+    wui_tk_rect2i block = {0}, pairs[2] = {0};
+    unsigned n = 0;
+    bool inverted = false;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        wui_tk_rect2i r = op->bounds_px;
+        if (op->kind == WUI_TK_OP_RECT && r.x >= text.x && r.x < text.x + text.width &&
+            r.y >= text.y && r.y < text.y + text.height) {
+            /* A stroked cell would also emit one-pixel edge rectangles. */
+            assert(r.y == text.y && r.height == text.height && r.width > 1);
+            if (wui_tk_color_eq(op->color0, view->theme->caret)) {
+                assert(!block.width && op->color0.a == 255);
+                block = r;
+            } else {
+                assert(n < 2 && op->color0.a < 100);
+                pairs[n++] = r;
+            }
+        }
+        if (op->kind == WUI_TK_OP_TEXT_RUN && wui_tk_rect2i_eq(r, text) &&
+            wui_tk_color_eq(op->color0, view->theme->bg)) {
+            assert(i && scene.ops[i - 1].kind == WUI_TK_OP_PUSH_CLIP);
+            assert(wui_tk_rect2i_eq(scene.ops[i - 1].bounds_px, block));
+            inverted = true;
+        }
+    }
+    assert(n == 2);
+    unsigned left = pairs[0].x < pairs[1].x ? 0 : 1;
+    wui_tk_rect2i right = pairs[1 - left];
+    assert(pairs[left].x == text.x);
+    assert(abs(right.x + right.width - text.x - text.width) <= 1);
+    assert(visible == (block.width > 0) && visible == inverted);
+    if (visible) assert(wui_tk_rect2i_eq(block, right));
+    wui_tk_scene_destroy(&scene);
+    return text;
+}
+
+static void check_vim_caret(wui_tk_font_session *fonts, float scale)
+{
+    const char sample[] = "(auth)\r\nx \n\né";
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_replace(doc, 0, 0, sample, sizeof(sample) - 1));
+    wui_tk_font_begin_frame(fonts, scale);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, doc, true, NULL, fonts, 14));
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(wui_tk_px(scale, 400), wui_tk_px(scale, 200)));
+    wui_tk_widget_focus(&view.widget);
+    wsap_cursors_set(&view.cursors, 6, 6);
+    wsap_editor_view_set_vim_enabled(&view, true);
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&view.cursors);
+    assert(pc->head == 5 && pc->anchor == 5);
+    wui_tk_surface_tick(&surface, 1000);
+    wui_tk_rect2i text = check_vim_scene(&surface, &view, true);
+    wui_tk_surface_tick(&surface, 1530);
+    check_vim_scene(&surface, &view, false);
+    wui_tk_surface_tick(&surface, 2060);
+    check_vim_scene(&surface, &view, true);
+
+    /* The right side of a glyph targets the glyph. A click beyond the
+     * line targets its final character, including an actual space. */
+    int y = text.y + text.height / 2;
+    click(&surface, text.x + view.cell_w - 2, y);
+    assert(pc->head == 0);
+    int past = text.x + text.width + 50;
+    click(&surface, past, y);
+    assert(pc->head == 5);
+    click(&surface, past, y + text.height);
+    assert(pc->head == 9);
+    click(&surface, past, y + 2 * text.height);
+    assert(pc->head == 11);
+    click(&surface, past, y + 3 * text.height);
+    assert(pc->head == 12);
+    wsap_cursors_set(&view.cursors, 14, 14);
+    wsap_editor_view_scroll_to_caret(&view);
+    assert(pc->head == 12 && pc->anchor == 12);
+    wsap_cursors_set(&view.cursors, 0, 6);
+    wsap_editor_view_scroll_to_caret(&view);
+    assert(pc->head == 6 && pc->anchor == 0);
+    wsap_editor_view_set_vim_enabled(&view, false);
+    click(&surface, past, y);
+    assert(pc->head == 6);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
 }
 
 static void check_pixel_scroll(wui_tk_font_session *fonts)
@@ -579,6 +673,8 @@ int main(void)
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);
     check_caret_focus(fonts);
+    check_vim_caret(fonts, 1.0f);
+    check_vim_caret(fonts, 2.0f);
     check_pixel_scroll(fonts);
     check_paint_optimizations(fonts);
     wui_tk_font_done_session(fonts);

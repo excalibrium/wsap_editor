@@ -707,9 +707,18 @@ static bool is_all_caps_ident(const char *s, size_t len)
     return has_alpha;
 }
 
-static uint8_t classify_ident(enum wsap_lang lang, const char *s, size_t len,
-                              char next_nonspace)
+static bool lang_has_variable_idents(enum wsap_lang lang)
 {
+    return lang == WSAP_LANG_C || lang == WSAP_LANG_CPP || lang == WSAP_LANG_RUST ||
+           lang == WSAP_LANG_PYTHON || lang == WSAP_LANG_JS || lang == WSAP_LANG_TS ||
+           lang == WSAP_LANG_GO || lang == WSAP_LANG_ZIG || lang == WSAP_LANG_LUA;
+}
+
+static uint8_t classify_ident(enum wsap_lang lang, const char *line,
+                              uint32_t start, uint32_t end, char next_nonspace)
+{
+    const char *s = line + start;
+    size_t len = end - start;
     if (word_in_list(s, len, CONST_COMMON, false)) {
         return WSAP_TOK_CONSTANT;
     }
@@ -727,6 +736,13 @@ static uint8_t classify_ident(enum wsap_lang lang, const char *s, size_t len,
         if (word_in_list(s, len, TY_RUST, false)) return WSAP_TOK_TYPE;
         break;
     case WSAP_LANG_PYTHON:
+        if (next_nonspace == '"' || next_nonspace == '\'') {
+            static const char *const prefixes[] = {
+                "r", "b", "u", "f", "t", "fr", "rf", "br", "rb", "rt", "tr", NULL
+            };
+            if (line[end] == next_nonspace && word_in_list(s, len, prefixes, true))
+                return WSAP_TOK_STRING;
+        }
         if (word_in_list(s, len, KW_PYTHON, false)) return WSAP_TOK_KEYWORD;
         if (word_in_list(s, len, TY_PYTHON, false)) return WSAP_TOK_TYPE;
         break;
@@ -771,7 +787,14 @@ static uint8_t classify_ident(enum wsap_lang lang, const char *s, size_t len,
             return WSAP_TOK_TYPE;
         }
     }
-    return WSAP_TOK_DEFAULT;
+    if (!lang_has_variable_idents(lang)) return WSAP_TOK_DEFAULT;
+    while (start && (line[start - 1] == ' ' || line[start - 1] == '\t')) start--;
+    if (start && line[start - 1] == '.') return WSAP_TOK_FIELD;
+    if ((lang == WSAP_LANG_C || lang == WSAP_LANG_CPP) &&
+        start >= 2 && line[start - 2] == '-' && line[start - 1] == '>') {
+        return WSAP_TOK_FIELD;
+    }
+    return WSAP_TOK_VARIABLE;
 }
 
 /* --- Multi-line lexer state encoding --- */
@@ -1480,7 +1503,7 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
             } else if (lang == WSAP_LANG_CSS && next_ns == ':') {
                 k = WSAP_TOK_PROPERTY;
             } else {
-                k = classify_ident(lang, line + s, i - s, next_ns);
+                k = classify_ident(lang, line, s, i, next_ns);
                 if (lang == WSAP_LANG_PYTHON && k == WSAP_TOK_KEYWORD &&
                     i - s == 5 && memcmp(line + s, "class", 5) == 0) {
                     after_py_class = true;
@@ -2477,6 +2500,26 @@ static bool yaml_line_ends_colon(const char *line, uint32_t ll, uint32_t p)
     return last_sig == ':';
 }
 
+/* A simple binding starts with a name followed by '=' or a type annotation.
+ * Exclude comparisons, assignment expressions, and attribute assignments. */
+static void extract_python_binding(struct wsap_syntax *syn, const char *line,
+                                   uint32_t len, uint32_t start,
+                                   uint32_t line_idx, uint32_t depth)
+{
+    if (!is_ident_start(line[start])) return;
+    uint32_t end = start + 1;
+    while (end < len && is_ident_cont(line[end])) end++;
+    uint32_t op = end;
+    while (op < len && (line[op] == ' ' || line[op] == '\t')) op++;
+    if (op == len || (line[op] != '=' && line[op] != ':')) return;
+    if (op + 1 < len && line[op + 1] == '=') return;
+    if (line[op] == ':' && op + 1 == len) return;
+    if (word_in_list(line + start, end - start, KW_PYTHON, false)) return;
+    uint8_t kind = is_all_caps_ident(line + start, end - start)
+        ? WSAP_SYM_CONSTANT : WSAP_SYM_VARIABLE;
+    push_symbol(syn, line + start, end - start, kind, line_idx, line_idx, start, depth);
+}
+
 static void extract_indent_folds_and_symbols(struct wsap_syntax *syn)
 {
     struct py_sym_frame sym_stack[128];
@@ -2591,6 +2634,12 @@ static void extract_indent_folds_and_symbols(struct wsap_syntax *syn)
                                 .kind = sk,
                             };
                         }
+                    }
+                } else if (!is_decl) {
+                    bool class_body = ssp && fsp && sym_stack[ssp - 1].kind == WSAP_SYM_CLASS &&
+                                      fold_stack[fsp - 1].sym_idx == sym_stack[ssp - 1].sym_idx;
+                    if (ind == 0 || class_body) {
+                        extract_python_binding(syn, line, ll, p, (uint32_t)li, (uint32_t)ssp);
                     }
                 }
             }
@@ -3688,7 +3737,7 @@ static uint8_t ts_classify_node(const struct wsap_syntax *syn, TSNode node,
         if (is_all_caps_ident(text, tlen)) {
             return WSAP_TOK_CONSTANT;
         }
-        return WSAP_TOK_DEFAULT;
+        return lang_has_variable_idents(syn->lang) ? WSAP_TOK_VARIABLE : WSAP_TOK_DEFAULT;
     }
     if (!named && tlen > 0) {
         if (text[0] == '#') {

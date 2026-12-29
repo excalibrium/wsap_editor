@@ -310,6 +310,14 @@ static void test_random_edits(void)
             assert(editor_text_delete(text, offset, length));
             model_delete(&model, offset, length);
         }
+        if (step % 23 == 0) {
+            char *copy = editor_text_dup(text, NULL);
+            assert(copy);
+            editor_text_rebase(text, copy);
+            size_t length;
+            assert(editor_text_original(text, &length) == copy);
+            assert(length == model.length);
+        }
         model_check(text, &model);
     }
     free(model.bytes);

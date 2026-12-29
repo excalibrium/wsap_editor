@@ -12,6 +12,7 @@
 /* Color palette and syntax token table defining one IDE visual theme. */
 typedef struct wsap_theme {
     const char *name;
+    const char *key; /* Persistent identifier for imported themes, NULL for built-ins. */
     bool dark;
 
     wui_tk_color bg;
@@ -40,6 +41,10 @@ typedef struct wsap_theme {
     wui_tk_color git_added;
     wui_tk_color git_modified;
     wui_tk_color git_deleted;
+    /* Optional gutter and overview colors, falling back to the file statuses. */
+    wui_tk_color diff_added;
+    wui_tk_color diff_modified;
+    wui_tk_color diff_deleted;
     wui_tk_color whitespace;
 
     /* Syntax colors indexed by wsap_tok_kind (0..19). */
@@ -67,6 +72,14 @@ bool wsap_theme_build_css(const wsap_theme *theme,
                           const char *ui_font_family,
                           int ui_font_size_px,
                           wui_tk_css_sheet *out_sheet);
+
+/* Builds the same sheet with a separate family for code in dialogs. */
+bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_font_family,
+                                     int ui_font_size_px, const char *buffer_font_family,
+                                     wui_tk_css_sheet *out_sheet);
+
+/* Returns whether a family can be embedded in a quoted CSS declaration. */
+bool wsap_font_family_valid(const char *name);
 
 /* Populates out with wsap_vtcore terminal colors matching theme. */
 void wsap_theme_fill_vtcore(const wsap_theme *theme,

@@ -11,6 +11,7 @@ enum wsap_watch_kind {
     WSAP_WATCH_CREATED  = 2,
     WSAP_WATCH_DELETED  = 4,
     WSAP_WATCH_MOVED    = 8,
+    WSAP_WATCH_RESCAN   = 16, /* Lost events. Recheck roots and open buffers. */
 };
 
 /* Coalesced filesystem change event for a single normalized path. */
@@ -19,7 +20,7 @@ struct wsap_watch_event {
     uint32_t kind;
 };
 
-/* Opaque recursive directory watcher backed by non-blocking inotify on Linux. */
+/* Opaque recursive directory watcher using inotify on Linux and FSEvents on macOS. */
 struct wsap_watcher;
 
 /* Creates an empty filesystem watcher. Returns NULL if initialization or allocation fails. */

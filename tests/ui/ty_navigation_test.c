@@ -1,0 +1,117 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "ui/workspace.h"
+#include "../test_support.h"
+
+static void poll_server(wsap_ide *ide)
+{
+    assert(wsap_lsp_poll(ide->lsp) >= 0);
+    if (ide->lsp_aux) assert(wsap_lsp_poll(ide->lsp_aux) >= 0);
+    nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+}
+
+static void expect_location(wsap_ide *ide, const char *path, uint64_t offset)
+{
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    uint64_t actual = wsap_cursors_primary_const(&tab->editor->cursors)->head;
+    if (strcmp(tab->path, path) || actual != offset) {
+        fprintf(stderr, "Expected %s at byte %llu, got %s at byte %llu (%s)\n",
+                path, (unsigned long long)offset, tab->path, (unsigned long long)actual,
+                ide->toast_text);
+        abort();
+    }
+}
+
+static void jump_and_return(wsap_ide *ide, wui_tk_surface *surface,
+                            const char *from, uint64_t origin, const char *to, uint64_t dest)
+{
+    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    wsap_cursors_set(&ev->cursors, origin, origin);
+    expect_location(ide, from, origin);
+    for (const char *key = "gd"; *key; key++) {
+        wui_tk_ui_event text = wui_tk_ui_event_text(key, 1, 0);
+        assert(wui_tk_surface_dispatch(surface, &text));
+    }
+    for (int i = 0; i < 1000 && wsap_ide_active_editor(ide) == ev; i++) poll_server(ide);
+    expect_location(ide, to, dest);
+
+    wui_tk_ui_event back = wui_tk_ui_event_key((wui_tk_key_event){
+        .pressed = true, .key = WUI_TK_UI_KEY_CHAR, .text = 'o', .mods = WUI_TK_UI_MOD_CTRL
+    }, 0);
+    assert(wui_tk_surface_dispatch(surface, &back));
+    expect_location(ide, from, origin);
+    assert(wui_tk_widget_has_focus(&ev->widget));
+}
+
+int main(void)
+{
+    char root[PATH_MAX], base[PATH_MAX], child[PATH_MAX], main_py[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "ty-navigation");
+    test_env_isolate(root);
+    test_path_join(base, sizeof(base), root, "base.py");
+    test_path_join(child, sizeof(child), root, "message.py");
+    test_path_join(main_py, sizeof(main_py), root, "main.py");
+    const char *base_src =
+        "from abc import ABC, abstractmethod\n\n"
+        "class BaseAbstractClass(ABC):\n"
+        "    @abstractmethod\n"
+        "    def render(self) -> str: ...\n\n"
+        "    def describe(self) -> str:\n"
+        "        return self.render()\n";
+    const char *child_src =
+        "from base import BaseAbstractClass\n\n"
+        "class Message(BaseAbstractClass):\n"
+        "    def render(self) -> str:\n"
+        "        return 'hello'\n";
+    const char *main_src =
+        "from message import Message\n"
+        "from base import BaseAbstractClass\n\n"
+        "def show(item: BaseAbstractClass) -> str:\n"
+        "    return item.render()\n\n"
+        "message = Message()\n"
+        "message.describe()\n"
+        "message.render()\n";
+    test_write_string(base, base_src);
+    test_write_string(child, child_src);
+    test_write_string(main_py, main_src);
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.vim_mode = true;
+    ide.settings.lsp_enabled = true;
+    assert(wsap_project_add_root(ide.project, root));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    assert(wsap_ide_open_file(&ide, child, 1, 1));
+    assert(ide.lsp && ide.lsp_name && !strcmp(ide.lsp_name, "ty"));
+    for (int i = 0; i < 1000 && !ide.lsp_initialized; i++) poll_server(&ide);
+    assert(ide.lsp_initialized);
+
+    /* Inheritance, then an abstract method, an inherited method, and an override. */
+    jump_and_return(&ide, &surface, child, strstr(child_src, "(Base") + 3 - child_src,
+                    base, strstr(base_src, "BaseAbstractClass") - base_src);
+    assert(wsap_ide_open_file(&ide, main_py, 1, 1));
+    jump_and_return(&ide, &surface, main_py, strstr(main_src, "item.render") + 6 - main_src,
+                    base, strstr(base_src, "render") - base_src);
+    jump_and_return(&ide, &surface, main_py, strstr(main_src, "describe") + 1 - main_src,
+                    base, strstr(base_src, "describe") - base_src);
+    jump_and_return(&ide, &surface, main_py, strstr(main_src, "message.render") + 9 - main_src,
+                    child, strstr(child_src, "render") - child_src);
+
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    test_temp_dir_remove(root);
+    puts("PASS: ty navigation");
+    return 0;
+}

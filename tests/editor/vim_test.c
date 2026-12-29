@@ -66,6 +66,7 @@ static void test_disabled_and_null_safety(void)
     assert(!wsap_vim_handle_key(NULL, doc, &sel, 'j', WSAP_VIM_KEY_NONE, false, false).consumed);
     wsap_vim_set_enabled(&v, true);
     assert(strcmp(wsap_vim_status_label(&v), "NORMAL") == 0);
+    wsap_vim_destroy(&v);
     editor_document_destroy(doc);
 }
 
@@ -122,6 +123,7 @@ static void test_motions_and_counts(void)
     send_str(&v, doc, &sel, "}");
     assert(editor_text_locate(editor_document_text(doc), sel.head, &ln, NULL) && ln == 4u);
 
+    wsap_vim_destroy(&v);
     editor_document_destroy(doc);
 }
 
@@ -208,6 +210,7 @@ static void test_operators_text_objects_and_undo(void)
     assert(strcmp(s, "two\n\n\nthree\n") == 0);
     free(s);
 
+    wsap_vim_destroy(&v);
     editor_document_destroy(doc);
 }
 
@@ -304,11 +307,154 @@ static void test_insert_visual_and_ex_commands(void)
     send_key(&v, doc, &sel, 0u, WSAP_VIM_KEY_BACKSPACE, false);
     assert(v.mode == WSAP_VIM_NORMAL);
 
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
+static void test_navigation_and_pairs(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    set_doc(doc, &sel, "fn([abc])\nnext");
+    assert(send_str(&v, doc, &sel, "gd").action == WSAP_VIM_ACT_DEFINITION);
+    assert(send_str(&v, doc, &sel, "gD").action == WSAP_VIM_ACT_DECLARATION);
+    assert(send_str(&v, doc, &sel, "gi").action == WSAP_VIM_ACT_IMPLEMENTATION);
+    assert(send_str(&v, doc, &sel, "gy").action == WSAP_VIM_ACT_TYPE_DEFINITION);
+    assert(send_str(&v, doc, &sel, "gr").action == WSAP_VIM_ACT_REFERENCES);
+    assert(send_str(&v, doc, &sel, "K").action == WSAP_VIM_ACT_HOVER);
+    assert(send_str(&v, doc, &sel, "G").action == WSAP_VIM_ACT_JUMP);
+    assert(send_str(&v, doc, &sel, "gg").action == WSAP_VIM_ACT_JUMP && sel.head == 0);
+    send_str(&v, doc, &sel, "g");
+    send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
+    assert(send_str(&v, doc, &sel, "d").action == WSAP_VIM_ACT_NONE && v.pending_op == 'd');
+    send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
+    send_str(&v, doc, &sel, "4ldib");
+    char *s = dup_doc(doc);
+    assert(!strcmp(s, "fn()\nnext"));
+    free(s);
+
+    v.any_delimiters = true;
+    set_doc(doc, &sel, "fn([abc])");
+    send_str(&v, doc, &sel, "4lcsb}");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "fn({abc})"));
+    free(s);
+    send_str(&v, doc, &sel, "dib");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "fn({})"));
+    free(s);
+    set_doc(doc, &sel, "x 'word' \"rest\"");
+    send_str(&v, doc, &sel, "3lcsq\"");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "x \"word\" \"rest\""));
+    free(s);
+    send_str(&v, doc, &sel, "daq");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "x  \"rest\""));
+    free(s);
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
+static void capture_yank(void *ud, const char *text)
+{
+    char **copy = ud;
+    free(*copy);
+    *copy = malloc(strlen(text) + 1u);
+    assert(*copy);
+    strcpy(*copy, text);
+}
+
+static void test_yank_clipboard(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    char *copy = NULL;
+    v.on_yank = capture_yank;
+    v.yank_ud = &copy;
+    set_doc(doc, &sel, "a café_name!\nsecond");
+    send_str(&v, doc, &sel, "4lyiw");
+    assert(copy && !strcmp(copy, "café_name") && !strcmp(copy, v.yank_buf));
+    send_str(&v, doc, &sel, "dd");
+    assert(!strcmp(copy, "café_name"));
+    send_str(&v, doc, &sel, "viwy");
+    assert(!strcmp(copy, "second"));
+    char large[9001];
+    memset(large, 'x', sizeof(large) - 1u);
+    large[sizeof(large) - 1u] = 0;
+    set_doc(doc, &sel, large);
+    send_str(&v, doc, &sel, "yy");
+    assert(!strcmp(copy, large) && !strcmp(v.yank_buf, large));
+    free(copy);
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
+static void test_word_search(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    set_doc(doc, &sel, "name name_tag surname Name éname name! name?");
+    struct wsap_vim_result result = send_str(&v, doc, &sel, "ll*");
+    assert(result.action == WSAP_VIM_ACT_WORD_SEARCH && !strcmp(result.text, "name"));
+    assert(sel.head == offset_of(doc, "name!"));
+    send_str(&v, doc, &sel, "n");
+    assert(sel.head == offset_of(doc, "name?"));
+    send_str(&v, doc, &sel, "n");
+    assert(sel.head == 0);
+    send_str(&v, doc, &sel, "ll#");
+    assert(sel.head == offset_of(doc, "name?"));
+    send_str(&v, doc, &sel, "n");
+    assert(sel.head == offset_of(doc, "name!"));
+    send_str(&v, doc, &sel, "N");
+    assert(sel.head == offset_of(doc, "name?"));
+    send_str(&v, doc, &sel, "5*");
+    assert(sel.head == offset_of(doc, "name!"));
+    send_str(&v, doc, &sel, "0g*");
+    assert(sel.head == offset_of(doc, "name_tag"));
+    send_str(&v, doc, &sel, "g#");
+    assert(sel.head == offset_of(doc, "name_tag")); /* Only one name_tag. */
+    send_str(&v, doc, &sel, "0*/name");
+    send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ENTER, false);
+    assert(!v.last_search_whole_word);
+    /* Identifier searches aren't limited to the Ex command input length. */
+    char long_words[602];
+    memset(long_words, 'x', sizeof(long_words));
+    long_words[300] = ' ';
+    long_words[601] = 0;
+    set_doc(doc, &sel, long_words);
+    result = send_str(&v, doc, &sel, "*");
+    assert(sel.head == 301 && strlen(result.text) == 300);
+    /* Matches spanning a search block must see both sides of the word. */
+    char large[8300];
+    memset(large, ' ', sizeof(large));
+    memcpy(large, "word", 4);
+    strcpy(large + 8191, "word word_other");
+    set_doc(doc, &sel, large);
+    send_str(&v, doc, &sel, "*");
+    assert(sel.head == 8191);
+    send_str(&v, doc, &sel, "n");
+    assert(sel.head == 0);
+    send_str(&v, doc, &sel, "#");
+    assert(sel.head == 8191);
+    wsap_vim_destroy(&v);
     editor_document_destroy(doc);
 }
 
 int main(void)
 {
+    test_yank_clipboard();
+    test_word_search();
+    test_navigation_and_pairs();
     test_disabled_and_null_safety();
     test_motions_and_counts();
     test_operators_text_objects_and_undo();

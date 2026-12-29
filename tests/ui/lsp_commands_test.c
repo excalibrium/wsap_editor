@@ -33,8 +33,8 @@ static const char SAMPLE_SOURCE[] =
     "    return add(1, 2);\n"
     "}\n";
 
-/* Answers each code action request with one action titled name, or none when name is
- * "none". */
+/* For definition requests name is the target URI. For code actions it
+ * names the action to return, or "none" for an empty response. */
 static int fake_action_server(const char *name)
 {
     char header[128];
@@ -45,7 +45,16 @@ static int fake_action_server(const char *name)
         char *body = calloc(1u, len + 1u);
         assert(body && fread(body, 1u, len, stdin) == len);
         const char *id = strstr(body, "\"id\":");
-        if (id && strstr(body, "\"textDocument/codeAction\"")) {
+        if (id && strstr(body, "\"textDocument/definition\"")) {
+            char reply[PATH_MAX + 256];
+            int n = snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"uri\":\"%s\","
+                "\"range\":{\"start\":{\"line\":0,\"character\":6},"
+                "\"end\":{\"line\":0,\"character\":9}}}}", strtoll(id + 5, NULL, 10), name);
+            assert(n > 0 && (size_t)n < sizeof(reply));
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
+        } else if (id && strstr(body, "\"textDocument/codeAction\"")) {
             char reply[256], action[128] = "";
             if (strcmp(name, "none") != 0) {
                 snprintf(action, sizeof(action), "{\"title\":\"%s\",\"kind\":\"quickfix\"}", name);
@@ -448,6 +457,43 @@ static void pump(wsap_lsp_client *client)
     }
 }
 
+static void test_vim_definition(const char *root, const char *self_exe)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "jump.c");
+    const char *source = "/*é*/ add();\n    add();";
+    test_write_string(path, source);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    assert(wsap_ide_open_file(&ide, path, 2, 1));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    const uint64_t origin = (uint64_t)(strrchr(source, 'a') - source);
+    wsap_cursors_set(&ev->cursors, origin, origin);
+    char *uri = wsap_lsp_path_to_uri(path);
+    const char *args[] = { "--fake-actions", uri };
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    free(uri);
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    wui_tk_ui_event text = wui_tk_ui_event_text("gd", 2, 0);
+    assert(wui_tk_widget_event(&ev->widget, &text));
+    pump(client);
+    /* UTF-16 column 6 follows seven bytes of UTF-8. */
+    assert(wsap_cursors_primary_const(&ev->cursors)->head == 7);
+    wui_tk_key_event control = { .key = WUI_TK_UI_KEY_CHAR, .text = 15,
+                                 .mods = WUI_TK_UI_MOD_CTRL, .pressed = true };
+    assert(wsap_ide_handle_key(&ide, &control));
+    assert(wsap_cursors_primary_const(&ev->cursors)->head == origin);
+    control.text = 9;
+    assert(wsap_ide_handle_key(&ide, &control));
+    assert(wsap_cursors_primary_const(&ev->cursors)->head == 7);
+    assert(ide.nav_count == 2 && !editor_document_modified(ev->doc));
+    wsap_ide_destroy(&ide);
+}
+
 /* Runs the code action command against two servers, and delivers the primary's
  * response last. */
 static void test_code_actions_of_both_servers(const char *root, const char *self_exe,
@@ -515,6 +561,7 @@ int main(int argc, char **argv)
     test_highlighted_command_scale();
     test_focus_state();
     test_workspace_symbols_uses_typed_args(root);
+    test_vim_definition(root, self_exe);
     test_restart_clears_pool(root, self_exe);
     test_edit_notifications(root, self_exe);
     test_rename_uses_typed_args(root, self_exe);

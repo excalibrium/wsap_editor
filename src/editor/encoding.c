@@ -112,6 +112,16 @@ bool editor_encoding_utf8_valid(const char *bytes, size_t length)
         return length == 0;
     size_t offset = 0;
     while (offset < length) {
+        /* Most source text is ASCII. Skip whole words without requiring
+         * alignment, and decode individually at non-ASCII characters. */
+        if (length - offset >= sizeof(uint64_t)) {
+            uint64_t word;
+            memcpy(&word, bytes + offset, sizeof(word));
+            if (!(word & UINT64_C(0x8080808080808080))) {
+                offset += sizeof(word);
+                continue;
+            }
+        }
         uint32_t code;
         size_t used = utf8_decode_one(bytes + offset, length - offset, &code);
         if (used == 0)

@@ -48,6 +48,19 @@ thread_dep = dependency('threads')
 yyjson_dep = dependency('yyjson')
 md4c_dep = dependency('md4c')
 archive_dep = dependency('libarchive', required: false)
+# Homebrew keeps libarchive out of the default pkg-config search path.
+if system == 'darwin' and not archive_dep.found()
+    brew = find_program('brew', required: false)
+    if brew.found()
+        prefix = run_command(brew, '--prefix', 'libarchive', check: false).stdout().strip()
+        if prefix != '' and import('fs').is_file(prefix / 'include/archive.h')
+            archive_dep = declare_dependency(
+                include_directories: include_directories(prefix / 'include'),
+                dependencies: cc.find_library('archive', dirs: prefix / 'lib'),
+            )
+        endif
+    endif
+endif
 pcre2_dep = dependency('libpcre2-8', required: get_option('pcre2'))
 git2_dep = dependency('libgit2', required: get_option('git'))
 png_dep = dependency('libpng', required: false)
@@ -65,6 +78,9 @@ ts_vimdoc_dep = dependency('tree-sitter-vimdoc', required: false)
 
 feature_deps = [m_dep, dl_dep, thread_dep, yyjson_dep, md4c_dep]
 feature_defines = []
+if system == 'darwin'
+    feature_deps += [dependency('appleframeworks', modules: ['CoreFoundation', 'CoreServices'])]
+endif
 
 if pcre2_dep.found()
     feature_defines += ['-DWSAP_HAS_PCRE2=1']
@@ -186,7 +202,7 @@ ui_deps = [
 if has_vulkan
     ui_deps += [vulkan_dep]
 endif
-if use_appkit_icons
+if system == 'darwin'
     add_languages('objc', native: false)
     ui_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreGraphics'])]
 endif

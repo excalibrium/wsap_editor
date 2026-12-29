@@ -13,6 +13,7 @@
 #include <wui_tk/view.h>
 #include <wui_tk/widgets.h>
 
+#include "editor/file.h"
 #include "ide/actions.h"
 #include "ide/dap.h"
 #include "ide/git.h"
@@ -110,6 +111,10 @@ typedef enum wsap_modal_kind {
     WSAP_MODAL_STASHES,
     WSAP_MODAL_WORKTREES,
     WSAP_MODAL_THEMES,
+    WSAP_MODAL_WEB_THEMES,
+    WSAP_MODAL_UI_FONT,
+    WSAP_MODAL_BUFFER_FONT,
+    WSAP_MODAL_TERMINAL_FONT,
     WSAP_MODAL_LANGUAGES,
     WSAP_MODAL_PYTHON_VENVS,
     WSAP_MODAL_ICON_PACKS,
@@ -177,6 +182,7 @@ typedef struct wsap_tab {
     char *path;
     bool pinned;
     wsap_editor_view *editor;
+    struct wsap_blame_job *blame_cache;
     struct wsap_term *term;
     wsap_terminal_view *term_view;
     wsap_md_view *md_view;
@@ -187,6 +193,7 @@ typedef struct wsap_tab {
     wui_tk_widget *custom_root;
     wui_tk_widget *dirty_dot;
     bool shown_dirty;
+    bool disk_conflict;
     wsap_lsp_folding_range_info *lsp_folds;
     size_t lsp_fold_count;
     uint64_t lsp_folds_rev;
@@ -232,6 +239,9 @@ typedef struct wsap_picker_entry {
     char *payload;
     int score;
     int index;
+    /* Project symbol rows keep the name, path and source location separate. */
+    uint32_t line, col;
+    uint8_t symbol_kind, symbol_lang;
 } wsap_picker_entry;
 
 /* Pending text-prompt action callback kind. */
@@ -318,6 +328,7 @@ typedef struct wsap_ide {
     bool debug_stats_reset;
 
     const wsap_theme *theme;
+    struct wsap_theme_entry *installed_themes;
     wsap_icon_cache *icon_cache;
     wsap_icon_pack *icon_pack;
     wsap_icon_install_job *icon_install_job;
@@ -330,6 +341,7 @@ typedef struct wsap_ide {
     bool sym_scanning;
     bool sym_partial;
     wsap_git *git;
+    struct wsap_blame_job *blame_job;
     wsap_lsp_client *lsp;
     char *lsp_lang;
     char *lsp_name;
@@ -359,8 +371,10 @@ typedef struct wsap_ide {
     /* The watcher holds more events than one poll took. */
     bool watch_more;
     uint64_t watch_refresh_due_ms;
-    char watch_conflict_path[1024];
-    uint64_t watch_conflict_until_ms;
+    uint64_t watch_check_due_ms;
+    wsap_tab *overwrite_target;
+    struct editor_file_state overwrite_state;
+    uint64_t overwrite_revision;
     bool session_disabled;
     bool session_save_disabled;
     bool session_dirty;
@@ -444,8 +458,9 @@ typedef struct wsap_ide {
 
     /* Search state. */
     wsap_search_options search_opts;
+    wsap_search_options project_search_opts;
     wsap_search_history search_history;
-    char buffer_search_query[256];
+    char *buffer_search_query;
     char buffer_replace_query[256];
     char project_search_query[256];
     wsap_project_search_hit *project_hits;
@@ -544,6 +559,7 @@ typedef struct wsap_ide {
     bool toast_closing;
     bool toast_open_visual;
     int app_menu_index;
+    void *native_menu; /* Retained AppKit controller when installed. */
     bool app_menu_active;
     char last_status_msg[256];
     char last_task_cmd[512];
@@ -665,6 +681,12 @@ void wsap_ide_build_ui(wsap_ide *ide);
  * invalid when its last tab closes, unless it is the only pane. */
 void wsap_ide_rebuild_panes(wsap_ide *ide);
 void wsap_ide_apply_theme(wsap_ide *ide, const char *theme_name);
+/* Rebuilds the style sheet for the current theme and font settings. */
+void wsap_ide_refresh_style(wsap_ide *ide);
+/* Updates open editors and terminal grids across tabs and split panes. */
+void wsap_ide_sync_fonts(wsap_ide *ide);
+/* Applies Vim mode and the optional text objects without resetting an active mode. */
+void wsap_ide_sync_editor_vim(const wsap_ide *ide, wsap_editor_view *ev);
 void wsap_ide_update_statusbar(wsap_ide *ide);
 /* Updates the statusbar Vim mode badge when the active editor's mode changes. */
 void wsap_ide_sync_vim_statusbar(wsap_ide *ide);
@@ -678,6 +700,7 @@ wsap_terminal_view *wsap_ide_active_term_view(const wsap_ide *ide);
 
 /* File and tab operations. */
 wsap_tab *wsap_ide_open_file(wsap_ide *ide, const char *path, uint32_t line, uint32_t col);
+void wsap_ide_open_lsp_location(wsap_ide *ide, const char *path, wsap_lsp_position pos);
 wsap_tab *wsap_ide_open_new_file(wsap_ide *ide);
 wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char *title);
 
@@ -762,6 +785,9 @@ void wsap_ide_refresh_git_for_active(wsap_ide *ide);
 void wsap_ide_pane_set_search_open(struct wsap_ide *ide, struct wsap_pane *pane,
                                    bool open, bool show_replace,
                                    bool focus_replace);
+
+/* Own a copy of the complete query, including long identifiers from Vim. */
+bool wsap_ide_set_buffer_query(wsap_ide *ide, const char *query);
 
 /* Re-runs buffer search for pane's active editor and updates highlights and match counter. */
 void wsap_ide_pane_update_search(struct wsap_ide *ide, struct wsap_pane *pane);

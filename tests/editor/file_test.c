@@ -69,6 +69,68 @@ static void test_read_and_save(const char *directory)
     unlink(path);
 }
 
+static void check_contents(const char *path, const char *expected, size_t size)
+{
+    size_t length;
+    char *contents = editor_file_read(path, &length);
+    assert(contents && length == size && !memcmp(contents, expected, size));
+    free(contents);
+}
+
+static void test_incremental_save(const char *directory)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "large.txt");
+    const size_t block = 65536, size = 3 * block + 17;
+    char *bytes = malloc(size);
+    assert(bytes);
+    memset(bytes, 'a', size);
+    test_write_file(path, bytes, size);
+    ino_t inode = file_inode(path);
+
+    /* An unchanged save must not touch an existing file's mtime. */
+    const struct timespec old[2] = {{1000000000, 0}, {1000000000, 0}};
+    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+    struct editor_file_state before, after;
+    assert(editor_file_state_get(path, &before));
+    assert(editor_file_save(path, bytes, size, &after));
+    assert(editor_file_state_equal(&before, &after));
+
+    /* External edit in an otherwise unchanged block, even with identical
+     * size and timestamps. Compare the actual contents of the opened file. */
+    int fd = open(path, O_WRONLY);
+    assert(fd >= 0 && pwrite(fd, "x", 1, 2 * block + 7) == 1);
+    assert(close(fd) == 0);
+    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+    bytes[block - 1] = 'b';
+    bytes[block] = 'c';
+    bytes[size - 1] = 'd';
+    assert(editor_file_save(path, bytes, size, &after));
+    check_contents(path, bytes, size);
+    assert(editor_file_save(path, bytes, block + 1, &after));
+    check_contents(path, bytes, block + 1);
+    assert(editor_file_save(path, bytes, size, &after));
+    check_contents(path, bytes, size);
+    assert(editor_file_save(path, "", 0, &after));
+    check_contents(path, "", 0);
+    assert(file_inode(path) == inode);
+    free(bytes);
+    unlink(path);
+}
+
+static void test_write_only_save(const char *directory)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "write-only.txt");
+    test_write_string(path, "old contents");
+    assert(chmod(path, 0200) == 0);
+    assert(editor_file_save(path, "new", 3, NULL));
+    assert(file_mode(path) == 0200);
+    assert(chmod(path, 0600) == 0);
+    check_contents(path, "new", 3);
+    unlink(path);
+}
+
 static void test_mode_and_inode(const char *directory)
 {
     char path[PATH_MAX];
@@ -246,6 +308,8 @@ int main(void)
     char directory[PATH_MAX];
     test_temp_dir_create(directory, sizeof(directory), "editor-file");
     test_read_and_save(directory);
+    test_incremental_save(directory);
+    test_write_only_save(directory);
     test_mode_and_inode(directory);
     test_symlink_save(directory);
     test_hard_link_save(directory);

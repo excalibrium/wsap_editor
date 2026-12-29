@@ -38,7 +38,7 @@ static uint32_t grid_size_pt_for_px(int font_size_px)
 static void update_cell_metrics(wsap_terminal_view *view)
 {
     if (view->grid_enabled && view->fonts) {
-        wui_tk_font_text_style style = wsap_mono_font(&view->widget, view->font_size_px, false, false);
+        wui_tk_font_text_style style = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false);
         float scale = style.device_pixel_ratio > 0.0f ? style.device_pixel_ratio : 1.0f;
         uint32_t scale_120 = (uint32_t)lroundf(scale * 120.0f);
         if (scale_120 == 0u) {
@@ -64,13 +64,11 @@ static void update_cell_metrics(wsap_terminal_view *view)
             }
             view->grid_font = want;
             view->grid_font_epoch = epoch;
-            view->mono = (wsap_mono_metrics){
-                .font_epoch = epoch,
-                .scale = scale,
-                .size_px = (float)m.pixel_size,
-                .advance = (float)m.cell_w,
-                .line_height = (float)m.cell_h,
-            };
+            view->mono.font_epoch = epoch;
+            view->mono.scale = scale;
+            view->mono.size_px = (float)m.pixel_size;
+            view->mono.advance = (float)m.cell_w;
+            view->mono.line_height = (float)m.cell_h;
             view->pad_x = wui_tk_px(scale, 8);
             view->pad_y = wui_tk_px(scale, 6);
             view->cell_w = m.cell_w;
@@ -1067,7 +1065,7 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
         { 3, view->search_close_rect, "\xc3\x97" },
     };
     int ui_sz = wui_tk_max_i32(12, view->font_size_px - 1);
-    wui_tk_font_text_style ui_font = wsap_mono_font(&view->widget, ui_sz, false, false);
+    wui_tk_font_text_style ui_font = wsap_mono_font(&view->mono, &view->widget, ui_sz, false, false);
     for (int i = 0; i < 3; i++) {
         if (view->search_hover_btn == btns[i].id) {
             wui_tk_scene_add_rounded_rect_px(paint->scene, btns[i].r, btn_pad,
@@ -1096,7 +1094,7 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
         wui_tk_rect2i cr = { count_x, by + (bar_h - ch) / 2, count_w, ch };
         wui_tk_color cfg = view->search_match_count == 0u ? th->error : th->fg_muted;
         wsap_mono_paint(paint, cr, wui_tk_cstr(count_buf), wui_tk_color_scale_alpha(cfg, alpha),
-                        view->fonts, wsap_mono_font(&view->widget, 11, false, false), cw);
+                        view->fonts, wsap_mono_font(&view->mono, &view->widget, 11, false, false), cw);
     }
 
     int qx = bx + view->pad_x;
@@ -1766,10 +1764,10 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     } else {
         wui_tk_paint_rect(paint, bounds, th->panel);
         wui_tk_font_text_style mono_fonts[4] = {
-            wsap_mono_font(&view->widget, view->font_size_px, false, false),
-            wsap_mono_font(&view->widget, view->font_size_px, true, false),
-            wsap_mono_font(&view->widget, view->font_size_px, false, true),
-            wsap_mono_font(&view->widget, view->font_size_px, true, true),
+            wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false),
+            wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true, false),
+            wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, true),
+            wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true, true),
         };
 
         if (term_render_cache_prepare(view, snap, v, th)) {
@@ -1874,7 +1872,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, pill, radius, stroke, th->accent);
         wui_tk_rect2i label = { pill.x + pad_x, pill.y + stroke, pill_w - 2 * pad_x, ch };
         wsap_mono_paint(paint, label, wui_tk_cstr(mode_lbl), th->accent, view->fonts,
-                        wsap_mono_font(&view->widget, 11, true, false), cw);
+                        wsap_mono_font(&view->mono, &view->widget, 11, true, false), cw);
     } else if ((!use_grid_slot || !active) &&
                v->scroll_offset == 0 && v->cursor.visible &&
                (!active || !v->cursor.blink || !view->caret.off)) {
@@ -1915,7 +1913,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                           view->term->exit_status);
         if (mn > 0) {
             wsap_mono_paint(paint, badge, wui_tk_str_from(msg, (size_t)mn), th->fg_muted,
-                            view->fonts, wsap_mono_font(&view->widget, view->font_size_px, false, false), cw);
+                            view->fonts, wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false), cw);
         }
     }
 
@@ -2886,6 +2884,19 @@ void wsap_terminal_view_set_theme(wsap_terminal_view *view,
         wsap_term_set_theme(view->term, &vt_theme);
     }
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_terminal_view_set_font(wsap_terminal_view *view, const char *family, int size_px)
+{
+    if (!view) return;
+    if (wsap_mono_set_family(&view->mono, family)) {
+        view->grid_font_epoch = UINT64_MAX;
+        term_render_cache_free(view->render_cache);
+        view->render_cache = NULL;
+    } else if (view->font_size_px == size_px) {
+        return;
+    }
+    wsap_terminal_view_set_font_size(view, size_px);
 }
 
 void wsap_terminal_view_set_font_size(wsap_terminal_view *view,

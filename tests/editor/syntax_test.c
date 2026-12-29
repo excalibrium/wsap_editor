@@ -124,6 +124,8 @@ static void test_c_parse_folds_symbols_and_ast(void)
     nt = wsap_syntax_tokens_for_line(syn, 7, l7_start, 23, line7, toks, 32);
     assert(nt > 0);
     assert(has_tok_kind(toks, nt, WSAP_TOK_TYPE));
+    assert(tok_kind_at(toks, nt, line7, "x") == WSAP_TOK_VARIABLE);
+    assert(tok_kind_at(toks, nt, line7, "add") == WSAP_TOK_FUNCTION);
 
     /* Line 6: inside block comment. */
     const char *line6 = strstr(src, "   comment */");
@@ -244,8 +246,9 @@ static void test_fallback_languages_and_other_ts(void)
     nt = wsap_syntax_tokens_for_line(
         syn, 1, (uint32_t)(strstr(py_cls, py_cls_l1) - py_cls),
         (uint32_t)strlen(py_cls_l1), py_cls_l1, toks, 32);
+    assert(tok_kind_at(toks, nt, py_cls_l1, "queryset") == WSAP_TOK_VARIABLE);
     assert(tok_kind_at(toks, nt, py_cls_l1, "SocialAccount") == WSAP_TOK_TYPE);
-    assert(tok_kind_at(toks, nt, py_cls_l1, "objects") == WSAP_TOK_DEFAULT);
+    assert(tok_kind_at(toks, nt, py_cls_l1, "objects") == WSAP_TOK_FIELD);
     assert(tok_kind_at(toks, nt, py_cls_l1, "all") == WSAP_TOK_FUNCTION);
 
     nt = wsap_syntax_tokens_for_line(
@@ -259,8 +262,16 @@ static void test_fallback_languages_and_other_ts(void)
         (uint32_t)strlen(py_cls_l3), py_cls_l3, toks, 32);
     assert(tok_kind_at(toks, nt, py_cls_l3, "def") == WSAP_TOK_KEYWORD);
     assert(tok_kind_at(toks, nt, py_cls_l3, "foo") == WSAP_TOK_FUNCTION);
+    assert(tok_kind_at(toks, nt, py_cls_l3, "a") == WSAP_TOK_VARIABLE);
     assert(tok_kind_at(toks, nt, py_cls_l3, "MyType") == WSAP_TOK_TYPE);
     assert(tok_kind_at(toks, nt, py_cls_l3, "RetType") == WSAP_TOK_TYPE);
+
+    const char *expr = "return account.name + f\"!\"";
+    assert(wsap_syntax_parse(syn, expr, strlen(expr)));
+    nt = wsap_syntax_tokens_for_line(syn, 0, 0, (uint32_t)strlen(expr), expr, toks, 32);
+    assert(tok_kind_at(toks, nt, expr, "account") == WSAP_TOK_VARIABLE);
+    assert(tok_kind_at(toks, nt, expr, "name") == WSAP_TOK_FIELD);
+    assert(tok_kind_at(toks, nt, expr, "f\"!\"") == WSAP_TOK_STRING);
 
     /* Rust nested block comments. */
     wsap_syntax_set_lang(syn, WSAP_LANG_RUST);
@@ -286,6 +297,7 @@ static void test_fallback_languages_and_other_ts(void)
     assert(has_tok_kind(toks, nt, WSAP_TOK_PROPERTY));
     assert(has_tok_kind(toks, nt, WSAP_TOK_STRING));
     assert(has_tok_kind(toks, nt, WSAP_TOK_CONSTANT));
+    assert(!has_tok_kind(toks, nt, WSAP_TOK_VARIABLE));
 
     /* Lua (tree-sitter when compiled in, lexer otherwise). */
     wsap_syntax_set_lang(syn, WSAP_LANG_LUA);
@@ -294,6 +306,10 @@ static void test_fallback_languages_and_other_ts(void)
         "    return a + 1\n"
         "end\n";
     assert(wsap_syntax_parse(syn, lua, strlen(lua)));
+    const char *ret = strstr(lua, "    return a + 1");
+    nt = wsap_syntax_tokens_for_line(syn, 1, (uint32_t)(ret - lua),
+                                     (uint32_t)strcspn(ret, "\n"), ret, toks, 32);
+    assert(has_tok_kind(toks, nt, WSAP_TOK_VARIABLE));
     assert(has_symbol(syms, wsap_syntax_symbols(syn, syms, 16), "helper"));
     assert(wsap_syntax_folds(syn, folds, 16) >= 1);
 
@@ -547,6 +563,30 @@ static void test_nested_symbols_python_and_brace_languages(void)
            syms[6].kind == WSAP_SYM_CLASS);
     assert(strcmp(syms[7].name, "tab_method") == 0 && syms[7].depth == 1 &&
            syms[7].kind == WSAP_SYM_METHOD);
+
+    const char *bindings =
+        "MAX_COUNT = 2\n"
+        "seen == 1\n"
+        "data = dict(\n"
+        "    named_argument=2,\n"
+        ")\n"
+        "class Post:\n"
+        "    expiration: int\n"
+        "    max_per_post = 42\n"
+        "    def update(self):\n"
+        "        local = 1\n"
+        "        self.attr = local\n"
+        "    label: str = 'test'\n";
+    assert(wsap_syntax_parse(syn, bindings, strlen(bindings)));
+    ns = wsap_syntax_symbols(syn, syms, 32);
+    assert(ns == 7);
+    assert(syms[0].kind == WSAP_SYM_CONSTANT && !strcmp(syms[0].name, "MAX_COUNT"));
+    assert(syms[1].kind == WSAP_SYM_VARIABLE && !strcmp(syms[1].name, "data"));
+    assert(syms[3].kind == WSAP_SYM_VARIABLE && !strcmp(syms[3].name, "expiration"));
+    assert(!strcmp(syms[4].name, "max_per_post") && syms[4].depth == 1);
+    assert(syms[4].start_line == 7 && syms[4].start_col == 4);
+    assert(!strcmp(syms[6].name, "label") && syms[6].depth == 1);
+    assert(!has_symbol(syms, ns, "local") && !has_symbol(syms, ns, "named_argument"));
 
     /* TypeScript: class methods, nested function inside if, backtick braces. */
     wsap_syntax_set_lang(syn, WSAP_LANG_TS);

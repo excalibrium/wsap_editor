@@ -25,6 +25,10 @@ enum editor_file_result {
  * set. `length` is optional. */
 char *editor_file_read(const char *path, size_t *length);
 
+/* Also captures the opened file's state. With a non-NULL state, fails with
+ * EAGAIN if the file changes during the read. */
+char *editor_file_read_state(const char *path, size_t *length, struct editor_file_state *state);
+
 /* Reads the state of the file. Returns false with errno set when the file is
  * missing or is not a regular file. */
 bool editor_file_state_get(const char *path, struct editor_file_state *state);
@@ -36,10 +40,17 @@ bool editor_file_state_equal(const struct editor_file_state *a,
 enum editor_file_result editor_file_check(const struct editor_file_state *state,
                                           const char *path);
 
-/* Writes the bytes to the file through a temporary file, a flush to disk, and
- * a rename. The mode of the file stays. `state` returns the new state. */
+/* Saves in place and flushes the file. Existing readable files receive only
+ * changed ranges. Preserves links and inode metadata. A failed write may leave
+ * partial changes. On success, state receives the new file state if non-NULL. */
 bool editor_file_save(const char *path, const char *bytes, size_t length,
                       struct editor_file_state *state);
+
+/* Checks the opened file against expected before writing. Returns false
+ * with ESTALE on conflict. NULL skips the check for an explicit Save As. */
+bool editor_file_save_checked(const char *path, const char *bytes, size_t length,
+                              const struct editor_file_state *expected,
+                              struct editor_file_state *state);
 
 /* Hashes the bytes. The journal uses the hash to identify the base text. */
 uint64_t editor_file_hash(const char *bytes, size_t length);

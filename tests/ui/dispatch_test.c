@@ -80,6 +80,253 @@ static void check_editor(const wsap_editor_view *view, const char *expected, uin
     assert(cursor && cursor->head == caret && cursor->anchor == caret);
 }
 
+static void type_keys(wsap_editor_view *view, const char *keys)
+{
+    wui_tk_ui_event text = wui_tk_ui_event_text(keys, strlen(keys), 0);
+    assert(wui_tk_widget_event(&view->widget, &text));
+}
+
+static wsap_action_id binding(wsap_ide *ide, const char *keys)
+{
+    wsap_ctx_kv kv[8];
+    wsap_context_env env;
+    wsap_ide_fill_context(ide, NULL, NULL, kv, 8, NULL, &env);
+    wsap_keystroke stroke;
+    assert(wsap_keystroke_parse(keys, &stroke));
+    wsap_key_match match = { 0 };
+    wsap_keymap_resolve(ide->keymap, NULL, 0, &stroke, &env, &match, NULL, 0, NULL);
+    return match.action_id;
+}
+
+static void test_vim_shortcuts(const char *root)
+{
+    char first[PATH_MAX], second[PATH_MAX];
+    test_path_join(first, sizeof(first), root, "first.txt");
+    test_path_join(second, sizeof(second), root, "second.txt");
+    const char *sample = "one one_extra éone One one\ntwo one";
+    test_write_string(first, sample);
+    test_write_string(second, "test\nnext");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_ide_open_file(&ide, first, 1, 2));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    assert(binding(&ide, "ctrl-o") != WSAP_ACT_PANE_GO_BACK);
+    assert(binding(&ide, "cmd-shift-h") != WSAP_ACT_WORKSPACE_ACTIVATE_PANE_LEFT);
+    ide.settings.vim_mode = true;
+    wsap_ide_sync_editor_vim(&ide, ev);
+    assert(binding(&ide, "ctrl-o") == WSAP_ACT_PANE_GO_BACK);
+    type_keys(ev, "*");
+    check_editor(ev, sample, strstr(sample, "one\n") - sample);
+    assert(ev->search_match_count == 3 && ev->search_active_index == 1);
+    type_keys(ev, "n");
+    assert(ev->search_active_index == 2);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'o', WUI_TK_UI_MOD_CTRL);
+    check_editor(ev, sample, strstr(sample, "one\n") - sample);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'o', WUI_TK_UI_MOD_CTRL);
+    check_editor(ev, sample, 1);
+    type_keys(ev, "G");
+    check_editor(ev, sample, strstr(sample, "two") - sample);
+    assert(ide.nav_pos == ide.nav_count && ide.nav_count == 2);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'i', WUI_TK_UI_MOD_CTRL);
+    check_editor(ev, sample, strstr(sample, "two") - sample);
+    type_keys(ev, "l");
+    assert(wsap_ide_open_file(&ide, second, 2, 3));
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, false);
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'o', WUI_TK_UI_MOD_CTRL);
+    ev = wsap_ide_active_editor(&ide);
+    check_editor(ev, sample, strstr(sample, "two") - sample + 1);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'i', WUI_TK_UI_MOD_CTRL);
+    ev = wsap_ide_active_editor(&ide);
+    check_editor(ev, "test\nnext", 7);
+    assert(ide.nav_count == 3);
+
+    ide.settings.zed_shortcuts = true;
+    wsap_ide_sync_editor_vim(&ide, ev);
+    assert(ev->vim->any_delimiters);
+    assert(ev->vim->on_yank == wsap_dispatch_copy_text && ev->vim->yank_ud == &ide);
+    /* No native window in this test. P still has the full register. */
+    type_keys(ev, "yiwP");
+    check_editor(ev, "test\nnextnext", 8);
+    type_keys(ev, "i");
+    assert(binding(&ide, "ctrl-o") != WSAP_ACT_PANE_GO_BACK);
+    assert(binding(&ide, "alt-escape") == WSAP_ACT_EDITOR_SHOW_COMPLETIONS);
+    type_keys(ev, "gd*");
+    check_editor(ev, "test\nnexgd*tnext", 11);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    assert(binding(&ide, "alt-escape") != WSAP_ACT_EDITOR_SHOW_COMPLETIONS);
+    assert(binding(&ide, "cmd-shift-f") == WSAP_ACT_PANE_DEPLOY_SEARCH);
+    press_key(ev, WUI_TK_UI_KEY_TAB, 0, WUI_TK_UI_MOD_CTRL);
+    assert(wsap_ide_active_editor(&ide) != ev);
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_TAB, 0,
+              WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SHIFT);
+    assert(wsap_ide_active_editor(&ide) == ev);
+    wsap_pane *left = ide.active_pane;
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_pane *upper = ide.active_pane;
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_VERTICAL, false);
+    wsap_pane *lower = ide.active_pane;
+    const uint32_t mods = WUI_TK_UI_MOD_SUPER | WUI_TK_UI_MOD_SHIFT;
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'h', mods);
+    assert(ide.active_pane == left);
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'j', mods);
+    assert(ide.active_pane == left);
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'l', mods);
+    assert(ide.active_pane == upper);
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'j', mods);
+    assert(ide.active_pane == lower);
+    press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'k', mods);
+    assert(ide.active_pane == upper);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_caret_navigation(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "caret.txt");
+    test_write_string(path, "foo bar\nbaz\nend\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 2);
+    wsap_editor_view *ev = tab->editor;
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_TO_END_OF_LINE, NULL));
+    assert(pc->head == 6 && pc->anchor == 6);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(pc->head == 6);
+    type_keys(ev, "a");
+    assert(ev->vim->mode == WSAP_VIM_INSERT && pc->head == 7);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    assert(pc->head == 6 && pc->anchor == 6);
+    press_key(ev, WUI_TK_UI_KEY_DOWN, 0, 0);
+    assert(pc->head == 10 && pc->anchor == 10);
+    press_key(ev, WUI_TK_UI_KEY_UP, 0, 0);
+    assert(pc->head == 6 && pc->anchor == 6);
+    type_keys(ev, "0l");
+    type_keys(ev, "V");
+    assert(ev->vim->mode == WSAP_VIM_VISUAL_LINE && pc->anchor == 0 && pc->head == 8);
+    assert(wsap_editor_view_caret_offset(ev) == 1);
+    press_key(ev, WUI_TK_UI_KEY_DOWN, 0, 0);
+    assert(ev->vim->mode == WSAP_VIM_VISUAL_LINE && pc->anchor == 0 && pc->head == 12);
+    assert(wsap_editor_view_caret_offset(ev) == 9);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(pc->anchor == 0 && pc->head == 12);
+    assert(wsap_editor_view_caret_offset(ev) == 10);
+    press_key(ev, WUI_TK_UI_KEY_DOWN, 0, 0);
+    assert(pc->anchor == 0 && pc->head == 16);
+    press_key(ev, WUI_TK_UI_KEY_UP, 0, 0);
+    assert(pc->anchor == 0 && pc->head == 12);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    assert(pc->anchor == 10 && pc->head == 10);
+    type_keys(ev, "V");
+    press_key(ev, WUI_TK_UI_KEY_UP, 0, 0);
+    assert(pc->anchor == 12 && pc->head == 0);
+    type_keys(ev, "y");
+    assert(!strcmp(ev->vim->yank_buf, "foo bar\nbaz\n"));
+    type_keys(ev, "v");
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(ev->vim->mode == WSAP_VIM_VISUAL && pc->anchor == 0 && pc->head == 1);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    type_keys(ev, "i");
+
+    const struct wsap_popup_item items[] = { { .label = "foobar" }, { .label = "foos" } };
+    wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
+    press_key(ev, WUI_TK_UI_KEY_DOWN, 0, 0);
+    assert(ev->popup_selected == 1 && pc->head == 1);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(ev->popup_visible && pc->head == 2);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(ev->popup_visible && pc->head == 3);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(!ev->popup_visible && pc->head == 4);
+    wsap_cursors_set(&ev->cursors, 7, 7);
+    wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
+    assert(ev->popup_visible);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    assert(!ev->popup_visible && pc->head == 8);
+    wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
+    press_key(ev, WUI_TK_UI_KEY_LEFT, 0, 0);
+    assert(!ev->popup_visible && pc->head == 7);
+    wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_DOWN, NULL));
+    assert(!ev->popup_visible);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_search_shortcuts(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "search.txt");
+    test_write_string(path, "word word2 word Word word");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
+    wsap_pane *pane = ide.active_pane;
+    assert(tab && pane->search_input && !pane->buffer_search_open);
+    ide.search_opts.regex = true;
+    wui_tk_ui_event star = wui_tk_ui_event_text("*", 1, 1);
+    assert(wui_tk_surface_dispatch(&surface, &star));
+    assert(pane->buffer_search_open && !wui_tk_widget_is_hidden(pane->search_bar));
+    assert(!strcmp(wui_tk_input_text(pane->search_input), "word"));
+    assert(!strcmp(wui_tk_label_text(pane->search_count_lbl), "2 of 3"));
+    assert(ide.search_opts.case_sensitive && ide.search_opts.whole_word && !ide.search_opts.regex);
+    assert(wui_tk_widget_has_focus(&tab->editor->widget));
+    wui_tk_ui_event next = wui_tk_ui_event_text("n", 1, 2);
+    assert(wui_tk_surface_dispatch(&surface, &next));
+    assert(!strcmp(wui_tk_label_text(pane->search_count_lbl), "3 of 3"));
+    wui_tk_ui_event esc = make_key_press(WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    assert(wui_tk_surface_dispatch(&surface, &esc));
+    assert(!pane->buffer_search_open && !tab->editor->search_match_count);
+    assert(wui_tk_surface_dispatch(&surface, &next));
+    assert(tab->editor->search_match_count == 3);
+    assert(wui_tk_surface_dispatch(&surface, &esc));
+    assert(!tab->editor->search_match_count);
+    assert(wui_tk_surface_dispatch(&surface, &star));
+    wui_tk_ui_event find = make_key_press(WUI_TK_UI_KEY_CHAR, 'f', ACCEL);
+    assert(wui_tk_surface_dispatch(&surface, &find));
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(pane->search_input)));
+    assert(!strcmp(wui_tk_input_text(pane->search_input), "word"));
+
+    wui_tk_ui_event project = make_key_press(WUI_TK_UI_KEY_CHAR, 'f',
+                                              WUI_TK_UI_MOD_SUPER | WUI_TK_UI_MOD_SHIFT);
+    ide.settings.left_dock_open = false;
+    ide.zoomed = true;
+    assert(wui_tk_surface_dispatch(&surface, &project));
+    assert(ide.settings.left_dock_open && !ide.zoomed && !wui_tk_widget_is_hidden(ide.dock_left));
+    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_SEARCH);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
+    assert(!ide.project_search_opts.whole_word && !ide.project_search_opts.case_sensitive);
+    wui_tk_ui_event query = wui_tk_ui_event_text("abc", 3, 3);
+    assert(wui_tk_surface_dispatch(&surface, &query));
+    assert(!strcmp(ide.project_search_query, "abc"));
+    ide.settings.zed_shortcuts = true;
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_SEARCH, WSAP_DOCK_RIGHT, 0u);
+    assert(wui_tk_surface_dispatch(&surface, &project));
+    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_SEARCH);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
+    assert(!strcmp(wui_tk_input_text(ide.dock_search_input), "abc"));
+
+    wsap_tab *scratch = wsap_ide_open_new_file(&ide);
+    char word[301];
+    memset(word, 'x', sizeof(word) - 1);
+    word[300] = 0;
+    assert(editor_document_insert(scratch->editor->doc, 0, word, 300));
+    assert(wui_tk_surface_dispatch(&surface, &star));
+    assert(!strcmp(wui_tk_input_text(pane->search_input), word));
+    assert(!strcmp(ide.buffer_search_query, word));
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
 static void test_tab_focus(const char *root)
 {
     char path[PATH_MAX];
@@ -270,6 +517,11 @@ static void test_bottom_dock_focus(void)
     assert(wui_tk_surface_dispatch(&surface, &back_word));
     assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033b", 2));
     check_editor(editor, "", 0);
+    ide.settings.zed_shortcuts = true;
+    ide.focus_part = WSAP_FOCUS_TERMINAL;
+    wui_tk_ui_event send = make_key_press(WUI_TK_UI_KEY_ENTER, 0, WUI_TK_UI_MOD_SHIFT);
+    assert(wsap_ide_handle_key(&ide, &send.data.key));
+    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033\r", 2));
 
     assert(wui_tk_surface_dispatch(&surface, &toggle));
     assert(wui_tk_surface_dispatch(&surface, &text));
@@ -459,6 +711,9 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "dispatch");
     test_env_isolate(root);
     test_default_shortcuts(root);
+    test_vim_shortcuts(root);
+    test_search_shortcuts(root);
+    test_caret_navigation(root);
     test_tab_focus(root);
     test_empty_splits();
     test_bottom_dock_focus();

@@ -1,0 +1,38 @@
+[
+  {
+    "context": "Workspace",
+    "bindings": {
+      "cmd-shift-f": "pane::DeploySearch"
+    }
+  },
+  {
+    "context": "Editor && vim_mode == normal",
+    "bindings": {
+      "ctrl-o": "pane::GoBack",
+      "ctrl-i": "pane::GoForward"
+    }
+  },
+  {
+    "context": "Workspace && zed_shortcuts",
+    "bindings": {
+      "cmd-shift-h": "workspace::ActivatePaneLeft",
+      "cmd-shift-j": "workspace::ActivatePaneDown",
+      "cmd-shift-k": "workspace::ActivatePaneUp",
+      "cmd-shift-l": "workspace::ActivatePaneRight",
+      "ctrl-tab": "pane::ActivateNextItem",
+      "ctrl-shift-tab": "pane::ActivatePreviousItem"
+    }
+  },
+  {
+    "context": "Editor && zed_shortcuts && vim_mode == insert",
+    "bindings": {
+      "alt-escape": "editor::ShowCompletions"
+    }
+  },
+  {
+    "context": "Terminal && zed_shortcuts",
+    "bindings": {
+      "shift-enter": ["terminal::SendText", "\u001b\r"]
+    }
+  }
+]

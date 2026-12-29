@@ -1,9 +1,21 @@
 #include "ui/mono.h"
 
+#include <string.h>
+
+bool wsap_mono_set_family(wsap_mono_metrics *metrics, const char *family)
+{
+    if (!family || !*family || !strcmp(family, "monospace") ||
+        strlen(family) >= sizeof(metrics->family)) family = "";
+    if (!strcmp(metrics->family, family)) return false;
+    memcpy(metrics->family, family, strlen(family) + 1);
+    metrics->size_px = 0;
+    return true;
+}
+
 bool wsap_mono_sync(wsap_mono_metrics *metrics, const wui_tk_widget *widget,
                     wui_tk_font_session *fonts, int logical_px)
 {
-    wui_tk_font_text_style font = wsap_mono_font(widget, logical_px, false, false);
+    wui_tk_font_text_style font = wsap_mono_font(metrics, widget, logical_px, false, false);
     float scale = font.device_pixel_ratio;
     uint64_t epoch = 0;
     if (fonts) wui_tk_font_get_epoch(fonts, &epoch);
@@ -17,13 +29,11 @@ bool wsap_mono_sync(wsap_mono_metrics *metrics, const wui_tk_widget *widget,
     wui_tk_str sample = WUI_TK_LIT("0123456789abcdef");
     wui_tk_vec2f size = wui_tk_measure_font_px(fonts, sample, &font, grid);
     if (fonts) wui_tk_font_get_epoch(fonts, &epoch);
-    *metrics = (wsap_mono_metrics){
-        .font_epoch = epoch,
-        .scale = scale,
-        .size_px = font.size_px,
-        .advance = size.x > (float)sample.len ? size.x / (float)sample.len : (float)grid.advance,
-        .line_height = size.y,
-    };
+    metrics->font_epoch = epoch;
+    metrics->scale = scale;
+    metrics->size_px = font.size_px;
+    metrics->advance = size.x > (float)sample.len ? size.x / (float)sample.len : (float)grid.advance;
+    metrics->line_height = size.y;
     return true;
 }
 

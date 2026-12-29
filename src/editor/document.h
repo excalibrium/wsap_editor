@@ -19,7 +19,7 @@ void editor_document_destroy(struct editor_document *document);
 /* Loads the file at `path`. A missing file gives an empty document. A NULL
  * path gives a new empty document with no file. */
 bool editor_document_open(struct editor_document *document, const char *path);
-/* Loads the file again and discards the changes. */
+/* Reloads an existing file. On failure, including deletion, keeps the buffer. */
 bool editor_document_reload(struct editor_document *document);
 
 const char *editor_document_path(const struct editor_document *document);
@@ -76,9 +76,15 @@ bool editor_document_mark_ignored(const struct editor_document *document);
  * save then writes U+FFFD in the file encoding. */
 void editor_document_accept_loss(struct editor_document *document);
 
-/* Writes the text to the file, atomically. A save fails with EILSEQ when the
- * document is lossy, or when the file encoding cannot hold a character. */
+/* Writes the text in place and flushes the file. A save fails with EILSEQ
+ * before writing when the document is lossy or the file encoding cannot
+ * hold a character. Returns false with ESTALE if the file changed on disk
+ * since the last load or save. An I/O failure can leave a partial write. */
 bool editor_document_save(struct editor_document *document);
+/* Writes over the disk version the user approved. A subsequent change
+ * causes another ESTALE instead of overwriting that newer version. */
+bool editor_document_save_confirmed(struct editor_document *document,
+                                    const struct editor_file_state *confirmed);
 /* Writes the text to the file at `path`, as editor_document_save does, and
  * makes `path` the document path. On failure the document keeps its old
  * path, and errno holds the cause. */

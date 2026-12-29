@@ -5,11 +5,9 @@
 
 #include "ui/panels.h"
 
-static const char *const menu_names[] = {
+const char *const wsap_app_menu_names[WSAP_APP_MENU_COUNT] = {
     "File", "Edit", "Selection", "View", "Go", "Debug", "Terminal", "Help"
 };
-
-enum { MENU_COUNT = sizeof(menu_names) / sizeof(menu_names[0]) };
 
 static wui_tk_button *icon_button(wui_tk_widget *parent, const char *label,
                                   wui_tk_svg_icon_id icon, wsap_action_id action)
@@ -61,7 +59,7 @@ static void build_controls(wsap_ide *ide, const wui_tk_window_decoration_layout 
 static bool choose_menu(wui_tk_widget *source, const wui_tk_action *action, void *ud)
 {
     (void)source;
-    if (action->kind != WUI_TK_ACTION_ACTIVATE || action->id < 1 || action->id > MENU_COUNT) {
+    if (action->kind != WUI_TK_ACTION_ACTIVATE || action->id < 1 || action->id > WSAP_APP_MENU_COUNT) {
         return false;
     }
     wsap_panels_open_app_menu(ud, action->id - 1);
@@ -76,13 +74,13 @@ static void open_menu(wui_tk_button *button, void *ud)
         wsap_panels_open_app_menu(ide, (int)(intptr_t)widget->userdata);
         return;
     }
-    wui_tk_menu_item items[MENU_COUNT];
-    for (int i = 0; i < MENU_COUNT; ++i) {
-        items[i] = (wui_tk_menu_item){ .label = menu_names[i], .action = i + 1 };
+    wui_tk_menu_item items[WSAP_APP_MENU_COUNT];
+    for (int i = 0; i < WSAP_APP_MENU_COUNT; ++i) {
+        items[i] = (wui_tk_menu_item){ .label = wsap_app_menu_names[i], .action = i + 1 };
     }
     wui_tk_rect2i b = wui_tk_widget_bounds(widget);
     ide->app_menu_active = false;
-    wui_tk_yasl_menu_open(ide->window, items, MENU_COUNT,
+    wui_tk_yasl_menu_open(ide->window, items, WSAP_APP_MENU_COUNT,
                           (wui_tk_vec2i){ b.x, b.y + b.height }, choose_menu, NULL, ide);
 }
 
@@ -113,8 +111,8 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
     wui_tk_widget_set_hidden(ide->menu_toggle, true);
     ide->menu_strip = wui_tk_row_new(bar);
     wui_tk_widget_set_class(ide->menu_strip, "ide-menu-strip");
-    for (int i = 0; i < MENU_COUNT; ++i) {
-        wui_tk_button *b = wui_tk_button_new(ide->menu_strip, menu_names[i]);
+    for (int i = 0; i < WSAP_APP_MENU_COUNT; ++i) {
+        wui_tk_button *b = wui_tk_button_new(ide->menu_strip, wsap_app_menu_names[i]);
         if (!b) continue;
         wui_tk_widget *widget = wui_tk_button_widget(b);
         ide->menu_btns[i] = widget;
@@ -160,8 +158,8 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
     bool rounded = transparent && csd && !maximized && !(state & YASL_STATE_TILED);
     bool controls_hidden = !csd && !overlay_h;
     int menu_width = (int)(ui_font_size * 36.0f) + (csd || overlay_h ? 220 : 136);
-    bool compact = width < menu_width;
-    bool hide_title = width < 420 || (!compact && width < menu_width + 120);
+    bool compact = !ide->native_menu && width < menu_width;
+    bool hide_title = width < 420 || (!ide->native_menu && !compact && width < menu_width + 120);
 
     ide->fullscreen = fullscreen;
     if (!ide->chrome_cache_valid || ide->chrome_rounded != rounded) {
@@ -186,7 +184,7 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
         wui_tk_button_set_icon(ide->maximize_btn, maximized ? WUI_TK_SVG_RESTORE : WUI_TK_SVG_MAXIMIZE);
     }
     if (!ide->chrome_cache_valid || ide->chrome_compact != compact) {
-        wui_tk_widget_set_hidden(ide->menu_strip, compact);
+        wui_tk_widget_set_hidden(ide->menu_strip, ide->native_menu || compact);
         wui_tk_widget_set_hidden(ide->menu_toggle, !compact);
     }
     if (ide->title_compact != hide_title) {

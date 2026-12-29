@@ -14,6 +14,9 @@ struct wsap_lsp_location;
 /* Opens a fuzzy picker or modal dialog overlay inside ide. */
 void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind);
 
+/* Returns the display name for a stored font family or its platform default. */
+const char *wsap_font_family_label(wsap_modal_kind kind, const char *family);
+
 /* Opens the References picker for count LSP locations in locs without moving the
  * active editor caret. Borrows locs for the duration of the call. Displays a
  * "No references found" toast instead of opening an empty modal when locs is
@@ -113,7 +116,10 @@ void wsap_modals_refresh_toast(wsap_ide *ide);
 /* Re-opens the most recently used fuzzy picker. */
 void wsap_modals_reopen_last_picker(wsap_ide *ide);
 
-/* Polls asynchronous modal results (Project Symbols) and refreshes if updated. */
+/* Returns true while the theme picker is waiting for a network job. */
+bool wsap_modals_theme_pending(const wsap_ide *ide);
+
+/* Polls asynchronous modal results and refreshes the picker on completion. */
 bool wsap_modals_poll_async(wsap_ide *ide);
 
 /* Invalidates the cached File Finder (Cmd+P) file list so the next open

@@ -18,6 +18,9 @@ struct editor_document {
     /* The file state and the base text hash at the last load or save. */
     struct editor_file_state base;
     uint64_t base_hash;
+    /* Plain UTF-8 retains the exact file bytes in the original text buffer.
+     * Only a recovery journal needs their checksum. */
+    bool base_hash_pending;
     /* The byte length of the base text after decode. The journal replay
      * starts from that text, not from the file bytes. */
     uint64_t base_length;
@@ -26,6 +29,9 @@ struct editor_document {
     bool journal_ok;
     /* How the file holds the text. The document text stays UTF-8. */
     struct editor_encoding_info encoding;
+    /* Unedited bytes at both ends since the last UTF-8 validation. */
+    size_t utf8_prefix;
+    size_t utf8_suffix;
     /* The load lost bytes of the file, and no save wrote the text yet. */
     bool lossy;
     /* The file starts with a UTF-8 byte order mark, but it is not UTF-8. */
@@ -63,16 +69,6 @@ static char *string_copy(const char *text)
     return copy;
 }
 
-static bool set_path(struct editor_document *document, const char *path)
-{
-    char *copy = path ? string_copy(path) : NULL;
-    if (path && !copy)
-        return false;
-    free(document->path);
-    document->path = copy;
-    return true;
-}
-
 static void journal_close(struct editor_document *document, bool remove)
 {
     editor_journal_destroy(document->journal, remove);
@@ -83,6 +79,12 @@ static void journal_close(struct editor_document *document, bool remove)
 /* Starts a journal for the current base and text. */
 static bool journal_start(struct editor_document *document, const char *path)
 {
+    if (document->base_hash_pending) {
+        size_t length;
+        const char *original = editor_text_original(document->text, &length);
+        document->base_hash = editor_file_hash(original, length);
+        document->base_hash_pending = false;
+    }
     journal_close(document, true);
     free(document->journal_path);
     document->journal_path = NULL;
@@ -145,7 +147,7 @@ void editor_document_destroy(struct editor_document *document)
     free(document);
 }
 
-bool editor_document_open(struct editor_document *document, const char *path)
+static bool open_document(struct editor_document *document, const char *path, bool allow_missing)
 {
     if (!document)
         return false;
@@ -158,29 +160,42 @@ bool editor_document_open(struct editor_document *document, const char *path)
         document->lossy = false;
         document->mark_ignored = false;
         document->revision++;
-        set_path(document, NULL);
+        free(document->path);
+        document->path = NULL;
         document->base = (struct editor_file_state){0};
         document->base_hash = editor_file_hash("", 0);
+        document->base_hash_pending = false;
         document->base_length = 0;
+        document->utf8_prefix = document->utf8_suffix = 0;
         editor_undo_clear(document->undo);
         journal_close(document, false);
         return true;
     }
     size_t length = 0;
-    char *bytes = editor_file_read(path, &length);
-    if (!bytes && errno != ENOENT)
+    struct editor_file_state base = {0};
+    char *bytes = editor_file_read_state(path, &length, &base);
+    if (!bytes && (!allow_missing || errno != ENOENT))
         return false;
     struct editor_encoding_info encoding =
         editor_encoding_detect(bytes ? bytes : "", bytes ? length : 0);
-    size_t text_length = 0;
+    /* Detection already validated UTF-8. The text model copies the payload,
+     * so the common case needs no conversion buffer or second decoding pass. */
+    size_t text_length = length;
+    const char *text = bytes ? bytes : "";
+    char *decoded = NULL;
     bool lossy = false;
-    char *decoded = editor_encoding_decode(bytes ? bytes : "", bytes ? length : 0,
-                                           encoding, &text_length, &lossy);
-    if (!decoded) {
-        free(bytes);
-        return false;
+    if (encoding.encoding == EDITOR_ENCODING_UTF8) {
+        if (encoding.bom) {
+            text += 3;
+            text_length -= 3;
+        }
+    } else {
+        decoded = editor_encoding_decode(text, length, encoding, &text_length, &lossy);
+        text = decoded;
     }
-    if (!editor_text_set(document->text, decoded, text_length)) {
+    char *new_path = string_copy(path);
+    if (!new_path || !text || !editor_text_set(document->text, text, text_length)) {
+        free(new_path);
         free(decoded);
         free(bytes);
         return false;
@@ -190,37 +205,35 @@ bool editor_document_open(struct editor_document *document, const char *path)
     document->encoding = encoding;
     document->lossy = lossy;
     document->mark_ignored = ignores_mark(bytes, length, encoding);
-    bool ok = set_path(document, path);
-    if (ok) {
-        document->base = (struct editor_file_state){0};
-        if (bytes)
-            editor_file_state_get(path, &document->base);
+    free(document->path);
+    document->path = new_path;
+    document->base = base;
+    document->base_hash_pending = encoding.encoding == EDITOR_ENCODING_UTF8 && !encoding.bom;
+    if (!document->base_hash_pending)
         document->base_hash = editor_file_hash(bytes ? bytes : "", length);
-        document->base_length = text_length;
-        editor_undo_clear(document->undo);
-    }
+    document->base_length = text_length;
+    document->utf8_prefix = document->utf8_suffix = text_length;
+    editor_undo_clear(document->undo);
     free(decoded);
     free(bytes);
-    if (ok && document->journal_path) {
+    if (document->journal_path) {
         char *journal_path = string_copy(document->journal_path);
         if (journal_path) {
             journal_start(document, journal_path);
             free(journal_path);
         }
     }
-    return ok;
+    return true;
+}
+
+bool editor_document_open(struct editor_document *document, const char *path)
+{
+    return open_document(document, path, true);
 }
 
 bool editor_document_reload(struct editor_document *document)
 {
-    if (!document || !document->path)
-        return false;
-    char *path = string_copy(document->path);
-    if (!path)
-        return false;
-    bool ok = editor_document_open(document, path);
-    free(path);
-    return ok;
+    return document && document->path && open_document(document, document->path, false);
 }
 
 uint64_t editor_document_revision(const struct editor_document *document)
@@ -263,6 +276,14 @@ void editor_document_set_encoding(struct editor_document *document,
     document->encoding = encoding;
 }
 
+static void note_edit(struct editor_document *document, uint64_t before, uint64_t after)
+{
+    if (before < document->utf8_prefix)
+        document->utf8_prefix = (size_t)before;
+    if (after < document->utf8_suffix)
+        document->utf8_suffix = (size_t)after;
+}
+
 bool editor_document_replace(struct editor_document *document, uint64_t offset,
                              uint64_t remove, const char *insert,
                              size_t insert_length)
@@ -275,6 +296,7 @@ bool editor_document_replace(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_TYPING,
                              offset, remove, insert, insert_length))
         return false;
+    note_edit(document, offset, total - offset - remove);
     if (document->snippets)
         wsap_snippets_adjust_edit(document->snippets, offset, remove,
                                   insert_length);
@@ -302,6 +324,7 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_DELETE,
                              offset, length, NULL, 0))
         return false;
+    note_edit(document, offset, total - offset - length);
     if (document->snippets)
         wsap_snippets_adjust_edit(document->snippets, offset, length, 0);
     document->revision++;
@@ -341,6 +364,7 @@ bool editor_document_undo(struct editor_document *document,
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_undo(document->undo, document->text, range))
         return false;
+    document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
     document->revision++;
     journal_whole_text(document, old_length);
@@ -355,6 +379,7 @@ bool editor_document_redo(struct editor_document *document,
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_redo(document->undo, document->text, range))
         return false;
+    document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
     document->revision++;
     journal_whole_text(document, old_length);
@@ -392,7 +417,26 @@ void editor_document_accept_loss(struct editor_document *document)
         document->lossy = false;
 }
 
-bool editor_document_save(struct editor_document *document)
+static bool valid_utf8(const struct editor_document *document, const char *text, size_t length)
+{
+    size_t start = document->utf8_prefix;
+    size_t end = length - document->utf8_suffix;
+    if (start == length && !end)
+        return true;
+    /* Byte edits may split a character. Include the last character of the
+     * prefix and any continuation bytes at the start of the suffix. */
+    if (start) {
+        start--;
+        while (start && (text[start] & 0xc0) == 0x80)
+            start--;
+    }
+    while (end < length && (text[end] & 0xc0) == 0x80)
+        end++;
+    return editor_encoding_utf8_valid(text + start, end - start);
+}
+
+static bool save_document(struct editor_document *document,
+                          const struct editor_file_state *expected)
 {
     if (!document || !document->path)
         return false;
@@ -404,20 +448,31 @@ bool editor_document_save(struct editor_document *document)
     char *text = editor_text_dup(document->text, &length);
     if (!text)
         return false;
-    size_t file_length = 0;
-    char *file_bytes =
-        editor_encoding_encode(text, length, document->encoding, &file_length);
-    if (!file_bytes) {
+    size_t file_length = length;
+    char *file_bytes = text;
+    bool direct = document->encoding.encoding == EDITOR_ENCODING_UTF8 &&
+                  !document->encoding.bom && valid_utf8(document, text, length);
+    if (!direct) {
+        file_bytes = editor_encoding_encode(text, length, document->encoding, &file_length);
         free(text);
-        return false;
+        if (!file_bytes)
+            return false;
     }
     struct editor_file_state state;
-    bool ok = editor_file_save(document->path, file_bytes, file_length, &state);
+    bool ok = editor_file_save_checked(document->path, file_bytes, file_length, expected, &state);
+    int error = errno;
     if (ok) {
         document->mark_ignored = ignores_mark(file_bytes, file_length,
                                               document->encoding);
         document->base = state;
-        document->base_hash = editor_file_hash(file_bytes, file_length);
+        document->base_hash_pending = direct;
+        if (direct) {
+            editor_text_rebase(document->text, file_bytes);
+            file_bytes = NULL;
+            document->utf8_prefix = document->utf8_suffix = length;
+        } else {
+            document->base_hash = editor_file_hash(file_bytes, file_length);
+        }
         document->base_length = length;
         editor_undo_mark_saved(document->undo);
         /* The saved group ends here. An edit after the save is a new change
@@ -434,8 +489,19 @@ bool editor_document_save(struct editor_document *document)
         }
     }
     free(file_bytes);
-    free(text);
+    if (!ok) errno = error;
     return ok;
+}
+
+bool editor_document_save(struct editor_document *document)
+{
+    return document && save_document(document, &document->base);
+}
+
+bool editor_document_save_confirmed(struct editor_document *document,
+                                    const struct editor_file_state *confirmed)
+{
+    return confirmed && save_document(document, confirmed);
 }
 
 bool editor_document_save_as(struct editor_document *document,
@@ -452,7 +518,7 @@ bool editor_document_save_as(struct editor_document *document,
     }
     char *old = document->path;
     document->path = copy;
-    if (editor_document_save(document)) {
+    if (save_document(document, NULL)) {
         free(old);
         return true;
     }
@@ -527,16 +593,16 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
         editor_recovery_destroy(&recovery);
         return result;
     }
-    document->revision++;
     if (!editor_text_set(document->text, recovery.text, recovery.length)) {
         editor_recovery_destroy(&recovery);
         return EDITOR_JOURNAL_ERROR;
     }
+    document->revision++;
+    document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
-    if (!set_path(document, recovery.path)) {
-        editor_recovery_destroy(&recovery);
-        return EDITOR_JOURNAL_ERROR;
-    }
+    free(document->path);
+    document->path = recovery.path;
+    recovery.path = NULL;
     document->base = (struct editor_file_state){0};
     if (document->path)
         editor_file_state_get(document->path, &document->base);
@@ -545,6 +611,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     document->lossy = recovery.lossy;
     document->mark_ignored = recovery.mark_ignored;
     document->base_hash = recovery.base_hash;
+    document->base_hash_pending = false;
     document->base_length = recovery.base_length;
     editor_undo_clear(document->undo);
     /* Compare the recovered text with the base text. The base file hash

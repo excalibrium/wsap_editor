@@ -11,6 +11,7 @@
 #include "editor/document.h"
 #include "editor/multicursor.h"
 #include "editor/syntax.h"
+#include "editor/vim.h"
 #include "ide/rich_text.h"
 #include "ide/search.h"
 #include "ide/settings.h"
@@ -84,11 +85,9 @@ struct wsap_doc_highlight {
     uint8_t kind;
 };
 
-/* Invoked when Vim mode emits a host command such as :w, :q, :wq, :q!, or :<line>. */
-typedef void (*wsap_vim_cmd_cb)(void *ud, int action_kind, uint32_t arg,
-                                const char *text);
+/* Receives host commands and the caret offset before the command ran. */
+typedef void (*wsap_vim_cmd_cb)(void *ud, enum wsap_vim_action_kind action, uint64_t origin);
 
-struct wsap_vim_state;
 struct wsap_editor_paint_cache;
 
 /* Retained wui_tk code editor viewport backed by editor_document, multi-cursor
@@ -120,6 +119,7 @@ typedef struct wsap_editor_view {
     bool structure_deferred;
     uint64_t structure_due_ms;
     uint64_t search_gen;
+    uint64_t search_revision;
     uint64_t doc_hl_gen;
     uint64_t fold_cand_gen;
     const wsap_theme *theme;
@@ -204,6 +204,7 @@ typedef struct wsap_editor_view {
     size_t popup_hover_idx;
     bool popup_hover_valid;
     uint64_t popup_filter_anchor;
+    uint64_t popup_filter_caret;
     bool popup_filter_anchor_valid;
     wsap_popup_accept_cb popup_on_accept;
     void *popup_accept_ud;
@@ -388,6 +389,9 @@ void wsap_editor_view_destroy(wsap_editor_view *view);
 /* Applies theme colors and schedules a repaint. */
 void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme);
 
+/* Copies the family and applies the logical pixel size to the view. */
+void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, int size_px);
+
 /* Updates the editor font size in logical pixels and recalculates metrics. */
 void wsap_editor_view_set_font_size(wsap_editor_view *view, int font_size_px);
 
@@ -420,6 +424,12 @@ void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
  * late response is ignored and the next poll requests highlights again. No-op
  * if view is NULL. */
 void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
+
+/* Apply Vim's normal-mode bounds after restoring insertion positions. */
+void wsap_editor_view_normalize_carets(wsap_editor_view *view);
+
+/* The primary caret can be inside a whole-line selection. */
+uint64_t wsap_editor_view_caret_offset(const wsap_editor_view *view);
 
 /* Scrolls the viewport minimally so the primary caret stays visible. */
 void wsap_editor_view_scroll_to_caret(wsap_editor_view *view);
@@ -537,8 +547,7 @@ bool wsap_editor_view_show_minimap(const struct wsap_editor_view *ev);
 /* Enables or disables Vim modal key handling on ev. No-op if ev is NULL. */
 void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled);
 
-/* Registers or clears the callback invoked for Vim ex commands (:w, :q, :wq,
- * :q!, and :<line>). No-op if ev is NULL. */
+/* Registers or clears the host callback for Vim commands and jumps. */
 void wsap_editor_view_set_vim_cmd_cb(struct wsap_editor_view *ev,
                                      wsap_vim_cmd_cb cb, void *ud);
 

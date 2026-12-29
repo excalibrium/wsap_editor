@@ -151,6 +151,9 @@ void wsap_terminal_view_destroy(wsap_terminal_view *view);
 void wsap_terminal_view_set_theme(wsap_terminal_view *view,
                                   const wsap_theme *theme);
 
+/* Copies the family and applies the logical pixel size to the view. */
+void wsap_terminal_view_set_font(wsap_terminal_view *view, const char *family, int size_px);
+
 /* Updates the terminal font size in logical pixels and recalculates cell grid. */
 void wsap_terminal_view_set_font_size(wsap_terminal_view *view,
                                       int font_size_px);

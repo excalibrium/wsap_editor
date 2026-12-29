@@ -91,7 +91,8 @@ static const uint8_t PREV_SEP_BONUS[256] = {
 
 static inline bool is_word_byte(unsigned char c)
 {
-    return IS_WORD_BYTE[c] != 0u;
+    /* Keep UTF-8 identifier boundaries consistent with Vim word motions. */
+    return c >= 0x80u || IS_WORD_BYTE[c] != 0u;
 }
 
 static bool check_whole_word(const char *text, size_t text_len, size_t start, size_t end)

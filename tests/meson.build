@@ -82,11 +82,22 @@ ui_test_src = files(
     'ui/save_test.c',
     'ui/snippet_test.c',
     'ui/terminal_scale_test.c',
+    'ui/theme_test.c',
     'ui/viewer_scale_test.c',
 )
 
+if system == 'darwin'
+    ui_test_src += files('ui/menu_macos_test.m')
+endif
+if find_program('ty', required: false).found()
+    ui_test_src += files('ui/ty_navigation_test.c')
+endif
+
 if has_rsvg or use_appkit_icons
     ui_test_src += files('ui/icons_test.c')
+endif
+if has_cpu_render and wui_tk_sub.get_variable('font_backend') == 'coretext'
+    ui_test_src += files('ui/text_alignment_test.c')
 endif
 
 foreach source : ui_test_src

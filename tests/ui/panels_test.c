@@ -20,6 +20,7 @@
 #include "editor/syntax.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
+#include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -243,6 +244,51 @@ static void test_dock_tabs_svg_icons_tooltips_and_dnd(void)
     destroy_ide(&ide, body);
 }
 
+#ifdef WSAP_HAS_LIBGIT2
+static void check_modified_project_tree(wsap_ide *ide, const char *repo)
+{
+    assert(wsap_project_add_root(ide->project, repo));
+    assert(wsap_project_expand_all(ide->project));
+    ide->dock_active_panel[WSAP_DOCK_LEFT] = WSAP_PANEL_FILES;
+    wsap_panels_rebuild_left(ide);
+    wui_tk_widget *list = ide->dock_left_list;
+    wui_tk_widget *root = find_widget_containing(list, "git-repo");
+    wui_tk_widget *dir = find_widget_containing(list, "services");
+    wui_tk_widget *file = find_widget_containing(list, "sample.txt");
+    wui_tk_widget *badge = find_widget_containing(list, "M");
+    assert(root && dir && file && badge && file->parent == badge->parent);
+
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide->theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_widget_set_class(ide->dock_left_body, "ide-root");
+    assert(wui_tk_surface_set_root(&surface, ide->dock_left_body));
+    for (int scale = 1; scale <= 2; scale++) {
+        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(268 * scale, 256 * scale));
+        const wui_tk_widget *labels[] = { root, dir, file, badge };
+        for (size_t i = 0; i < sizeof(labels) / sizeof(*labels); i++) {
+            const wui_tk_css_style *style = wui_tk_widget_resolved_style(labels[i]);
+            assert(style && wui_tk_color_eq(style->text_color, ide->theme->git_modified));
+        }
+        assert(wui_tk_widget_resolved_style(badge)->font_weight ==
+               wui_tk_widget_resolved_style(file)->font_weight);
+        assert(badge->bounds.width >= 14 * scale);
+        assert(wui_tk_rect2i_end(file->bounds).x <= badge->bounds.x);
+    }
+    assert(wui_tk_surface_set_root(&surface, NULL));
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+}
+#endif
+
 static void test_git_panel_selected_entry_expand_collapse(const char *root)
 {
 #ifdef WSAP_HAS_LIBGIT2
@@ -252,10 +298,12 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
     run_git(repo, (const char *const[]){ "git", "init", "-b", "main", NULL });
     run_git(repo, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
     run_git(repo, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
-    char file[PATH_MAX];
-    test_path_join(file, sizeof(file), repo, "sample.txt");
+    char dir[PATH_MAX], file[PATH_MAX];
+    test_path_join(dir, sizeof(dir), repo, "services");
+    test_mkdir_p(dir);
+    test_path_join(file, sizeof(file), dir, "sample.txt");
     test_write_string(file, "one\n");
-    run_git(repo, (const char *const[]){ "git", "add", "sample.txt", NULL });
+    run_git(repo, (const char *const[]){ "git", "add", "services/sample.txt", NULL });
     run_git(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
     test_write_string(file, "one\ntwo\n");
 
@@ -276,6 +324,7 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
     assert(find_widget_containing(body, "Show Hunks") != NULL);
     assert(find_widget_containing(body, "Hide Hunks") == NULL);
 
+    check_modified_project_tree(&ide, repo);
     destroy_ide(&ide, body);
 #else
     (void)root;
@@ -584,6 +633,122 @@ static void test_guide_and_whitespace_settings(void)
     wsap_ide_destroy(&ide);
 }
 
+static void press_button(wui_tk_widget *button)
+{
+    assert(button);
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1);
+    /* Enter activates on press and can synchronously rebuild the whole page. */
+    assert(wui_tk_widget_event(button, &key));
+}
+
+static wui_tk_widget *font_controls(wsap_tab *settings, const char *title)
+{
+    wui_tk_widget *label = find_widget_containing(settings->custom_root, title);
+    assert(label);
+    return label->parent->next_sibling;
+}
+
+static void test_font_controls(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    ide.fonts = fonts;
+    wsap_modals_build_overlays(&ide);
+    wsap_tab *first = wsap_ide_open_new_file(&ide);
+    wsap_tab *second = wsap_ide_open_new_file(&ide);
+    wsap_tab *settings = wsap_ide_open_special_tab(&ide, WSAP_ITEM_SETTINGS, "Settings", NULL);
+    assert(first && second && settings);
+
+    /* Exercise the terminal grid and the scene fallback without spawning shells. */
+    ide.dock_terms = calloc(1, sizeof(*ide.dock_terms));
+    assert(ide.dock_terms);
+    ide.dock_term_count = ide.dock_term_cap = 1;
+    wsap_terminal_view *grid = ide.dock_terms->view = calloc(1, sizeof(*grid));
+    wsap_terminal_view *split = ide.dock_terms->split_view = calloc(1, sizeof(*split));
+    assert(grid && split);
+    wsap_terminal_view_init(grid, NULL, ide.theme, fonts, 14);
+    wsap_terminal_view_init(split, NULL, ide.theme, fonts, 14);
+    grid->grid_enabled = true;
+    wsap_terminal_view_sync_size(grid);
+
+    press_button(find_widget_with_tooltip(font_controls(settings, "Terminal Font"), "Increase"));
+    assert(grid->font_size_px == 15 && split->font_size_px == 15);
+    assert(first->editor->font_size_px == 14 && ide.settings.ui_font_size == 14);
+    press_button(find_widget_with_tooltip(font_controls(settings, "Buffer Font"), "Decrease"));
+    assert(first->editor->font_size_px == 13 && second->editor->font_size_px == 13);
+    assert(grid->font_size_px == 15 && split->font_size_px == 15);
+    ide.dock_term_view = split;
+    ide.focus_part = WSAP_FOCUS_TERMINAL;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_ZED_INCREASE_BUFFER_FONT_SIZE, NULL));
+    assert(grid->font_size_px == 16 && split->font_size_px == 16 && second->editor->font_size_px == 13);
+    ide.focus_part = WSAP_FOCUS_EDITOR;
+    press_button(find_widget_with_tooltip(font_controls(settings, "UI Font"), "Increase"));
+    assert(ide.settings.ui_font_size == 15 && first->editor->font_size_px == 13);
+
+    const char *titles[] = {"UI Font", "Buffer Font", "Terminal Font"};
+    const wsap_modal_kind kinds[] = {WSAP_MODAL_UI_FONT, WSAP_MODAL_BUFFER_FONT, WSAP_MODAL_TERMINAL_FONT};
+    for (size_t i = 0; i < 3; ++i) {
+        press_button(font_controls(settings, titles[i])->first_child);
+        assert(ide.modal_kind == kinds[i] && ide.picker_count);
+        assert(!strcmp(ide.picker_items[0].payload, i ? "monospace" : "sans-serif"));
+        if (ide.picker_count == 1) {
+            /* A platform without font enumeration still offers its default. */
+            wsap_modals_close(&ide);
+            continue;
+        }
+        size_t index = 1;
+        for (size_t j = 1; j < ide.picker_count; ++j) {
+            if (strstr(ide.picker_items[j].label, i ? "Mono" : "Sans")) {
+                index = j;
+                break;
+            }
+        }
+        char *name = strdup(ide.picker_items[index].label);
+        assert(name);
+        wui_tk_ui_event query = wui_tk_ui_event_text(name, strlen(name), 0);
+        assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &query));
+        assert(!strcmp(ide.picker_items[0].label, name));
+        assert(wsap_modals_confirm(&ide, false));
+        assert(widget_text_contains(font_controls(settings, titles[i])->first_child, name));
+        if (!i) {
+            assert(!strcmp(ide.settings.ui_font_family, name));
+            assert(ide.has_css_sheet && !first->editor->mono.family[0]);
+        } else if (i == 1) {
+            assert(!strcmp(first->editor->mono.family, name));
+            assert(!strcmp(second->editor->mono.family, name));
+            assert(!grid->mono.family[0] && !split->mono.family[0]);
+        } else {
+            assert(!strcmp(grid->mono.family, name) && !strcmp(split->mono.family, name));
+            wui_tk_font_settings cfg;
+            assert(wui_tk_font_get_settings(fonts, &cfg) == WUI_TK_OK);
+            assert(!strcmp(cfg.cell_family, name));
+            assert(grid->grid_font_epoch == grid->mono.font_epoch);
+        }
+        wsap_modals_open(&ide, kinds[i]);
+        assert(!strcmp(ide.picker_items[0].payload, name));
+        wsap_modals_close(&ide);
+        free(name);
+    }
+
+    wsap_tab *fresh = wsap_ide_open_new_file(&ide);
+    assert(fresh && !strcmp(fresh->editor->mono.family, first->editor->mono.family));
+    assert(fresh->editor->font_size_px == 13);
+    wsap_modals_open(&ide, WSAP_MODAL_BUFFER_FONT);
+    if (strcmp(ide.settings.buffer_font_family, "monospace")) {
+        assert(!strcmp(ide.picker_items[1].payload, "monospace"));
+        wsap_modals_move_selection(&ide, 1, 0);
+    }
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!fresh->editor->mono.family[0] && !first->editor->mono.family[0]);
+    assert(!strcmp(ide.settings.buffer_font_family, "monospace"));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
 int main(void)
 {
     char root[512];
@@ -596,6 +761,7 @@ int main(void)
     test_outline_panel_selected_entry_expand_collapse(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
     test_settings_resize();
+    test_font_controls();
     test_guide_and_whitespace_settings();
     test_settings_switch_callback_without_action_handler();
     test_bottom_dock_height_stepper();

@@ -26,8 +26,18 @@ enum wsap_vim_action_kind {
     WSAP_VIM_ACT_FORCE_QUIT,  /* :q! / ZQ */
     WSAP_VIM_ACT_GOTO_LINE,   /* :<num> (arg = 1-based line) */
     WSAP_VIM_ACT_SEARCH,      /* / or ? (text = pattern, arg = 1 fwd / (uint32_t)-1 back) */
+    WSAP_VIM_ACT_WORD_SEARCH, /* *, #, g*, g# */
+    WSAP_VIM_ACT_REPEAT_SEARCH, /* n, N */
+    WSAP_VIM_ACT_ESCAPE,
     WSAP_VIM_ACT_UNDO,        /* u */
     WSAP_VIM_ACT_REDO,        /* Ctrl+R */
+    WSAP_VIM_ACT_JUMP,        /* Completed jump within the buffer. */
+    WSAP_VIM_ACT_DEFINITION,
+    WSAP_VIM_ACT_DECLARATION,
+    WSAP_VIM_ACT_IMPLEMENTATION,
+    WSAP_VIM_ACT_TYPE_DEFINITION,
+    WSAP_VIM_ACT_REFERENCES,
+    WSAP_VIM_ACT_HOVER,
 };
 
 /* Non-printable control key passed to wsap_vim_handle_key(). */
@@ -43,35 +53,44 @@ struct wsap_vim_result {
     bool consumed;
     enum wsap_vim_action_kind action;
     uint32_t arg;
-    char text[128];
+    const char *text; /* Borrowed until the next search or wsap_vim_destroy. */
 };
 
-/* Self-contained modal editing state with zero heap allocations. */
+/* Modal editing state owns the last search and the current register. */
 struct wsap_vim_state {
     bool enabled;
+    bool any_delimiters; /* b and q select the nearest bracket or quote pair. */
     enum wsap_vim_mode mode;
     uint32_t pending_count;
     char pending_op;          /* 0, 'd', 'c', 'y', '>', '<', 'g', 'f', 'F', 't', 'T', 'r', 'Z' */
-    char pending_textobj;     /* 0, 'i', 'a' */
+    char pending_textobj;     /* i/a objects, f/F/t/T motions, s/b/q surround */
     char last_find_char;
     bool last_find_fwd;
     bool last_find_till;
     char cmd_buf[128];
     size_t cmd_len;
-    char last_search[128];
+    char *last_search;
     bool last_search_fwd;
-    char yank_buf[4096];
+    bool last_search_whole_word;
+    char *yank_buf;
+    /* Only explicit yanks publish text. Deleting or changing updates the register locally. */
+    void (*on_yank)(void *ud, const char *text);
+    void *yank_ud;
     size_t yank_len;
     bool yank_linewise;
-    size_t visual_anchor;
-    bool active_reg_valid;
+    uint64_t visual_anchor;
+    uint64_t visual_head; /* Logical caret within the selected whole lines. */
 };
 
 /* Initializes v to a disabled Normal-mode state. Accepts NULL safely. */
 void wsap_vim_init(struct wsap_vim_state *v);
+void wsap_vim_destroy(struct wsap_vim_state *v);
 
 /* Enables or disables Vim mode, resetting mode and pending operators to Normal. Accepts NULL. */
 void wsap_vim_set_enabled(struct wsap_vim_state *v, bool enabled);
+
+/* Convert an insertion position to a Normal-mode cursor on the same line. */
+uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off);
 
 /* Returns the status label for the current mode ("NORMAL", "INSERT", "VISUAL", "V-LINE",
  * or the live command-line buffer while in WSAP_VIM_COMMAND). Returns "" when disabled or NULL. */

@@ -36,6 +36,17 @@ static int64_t stat_mtime(const struct stat *st)
     return (int64_t)mtime.tv_sec * 1000000000 + mtime.tv_nsec;
 }
 
+static struct editor_file_state file_state(const struct stat *st)
+{
+    return (struct editor_file_state){
+        .present = true,
+        .device = (uint64_t)st->st_dev,
+        .inode = (uint64_t)st->st_ino,
+        .size = (uint64_t)st->st_size,
+        .mtime_ns = stat_mtime(st),
+    };
+}
+
 bool editor_file_state_get(const char *path, struct editor_file_state *state)
 {
     if (!path || !state)
@@ -47,13 +58,7 @@ bool editor_file_state_get(const char *path, struct editor_file_state *state)
         errno = EINVAL;
         return false;
     }
-    *state = (struct editor_file_state){
-        .present = true,
-        .device = (uint64_t)st.st_dev,
-        .inode = (uint64_t)st.st_ino,
-        .size = (uint64_t)st.st_size,
-        .mtime_ns = stat_mtime(&st),
-    };
+    *state = file_state(&st);
     return true;
 }
 
@@ -86,6 +91,11 @@ enum editor_file_result editor_file_check(const struct editor_file_state *state,
 }
 
 char *editor_file_read(const char *path, size_t *length)
+{
+    return editor_file_read_state(path, length, NULL);
+}
+
+char *editor_file_read_state(const char *path, size_t *length, struct editor_file_state *state)
 {
     if (!path)
         return NULL;
@@ -126,6 +136,19 @@ char *editor_file_read(const char *path, size_t *length)
             break;
         done += (size_t)got;
     }
+    if (state) {
+        *state = file_state(&st);
+        /* Never associate bytes read from one inode with the state of a
+         * replacement that arrived while the file was being read. */
+        bool stable = done == size && fstat(fd, &st) == 0;
+        struct editor_file_state after = file_state(&st);
+        if (!stable || !editor_file_state_equal(state, &after)) {
+            free(bytes);
+            close(fd);
+            errno = EAGAIN;
+            return NULL;
+        }
+    }
     close(fd);
     bytes[done] = '\0';
     if (length)
@@ -133,19 +156,53 @@ char *editor_file_read(const char *path, size_t *length)
     return bytes;
 }
 
-static bool write_all(int fd, const char *bytes, size_t length)
+static bool write_all_at(int fd, const char *bytes, size_t length, size_t offset)
 {
     size_t done = 0;
     while (done < length) {
-        ssize_t wrote = write(fd, bytes + done, length - done);
+        ssize_t wrote = pwrite(fd, bytes + done, length - done, (off_t)(offset + done));
         if (wrote < 0) {
             if (errno == EINTR)
                 continue;
             return false;
         }
+        if (wrote == 0) {
+            errno = EIO;
+            return false;
+        }
         done += (size_t)wrote;
     }
     return true;
+}
+
+/* Compare against the opened inode, including changes made outside the editor.
+ * Trim equal ends of each changed block. A short read or an unreadable range
+ * falls back to writing the remainder, so no stale bytes are assumed equal. */
+static bool write_changes(int fd, const char *bytes, size_t length, uint64_t old_size)
+{
+    char block[64 * 1024];
+    size_t offset = 0;
+    while (offset < length && offset < old_size) {
+        size_t n = length - offset;
+        if (n > sizeof(block)) n = sizeof(block);
+        if (n > old_size - offset) n = (size_t)(old_size - offset);
+        const char *next = bytes + offset;
+        ssize_t got;
+        do {
+            got = pread(fd, block, n, (off_t)offset);
+        } while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)n)
+            return write_all_at(fd, next, length - offset, offset);
+        if (memcmp(block, next, n) != 0) {
+            size_t first = 0, end = n;
+            while (first < n && block[first] == next[first]) first++;
+            while (end > first && block[end - 1] == next[end - 1]) end--;
+            if (!write_all_at(fd, next + first, end - first, offset + first))
+                return false;
+        }
+        offset += n;
+    }
+    return write_all_at(fd, bytes + offset, length - offset, offset);
 }
 
 /* Copies the name of the directory that holds `path` into `out`. */
@@ -166,8 +223,8 @@ static bool directory_of(const char *path, char *out, size_t size)
     return true;
 }
 
-/* Flushes the directory entry of a rename to disk. A file system that cannot
- * flush a directory keeps the rename in its cache. */
+/* Flushes a new directory entry to disk. A file system that cannot
+ * flush a directory keeps the entry in its cache. */
 static void sync_directory(const char *path)
 {
     char directory[EDITOR_PATH_MAX];
@@ -183,15 +240,31 @@ static void sync_directory(const char *path)
 bool editor_file_save(const char *path, const char *bytes, size_t length,
                       struct editor_file_state *state)
 {
+    return editor_file_save_checked(path, bytes, length, NULL, state);
+}
+
+bool editor_file_save_checked(const char *path, const char *bytes, size_t length,
+                              const struct editor_file_state *expected,
+                              struct editor_file_state *state)
+{
     if (!path || !bytes)
         return false;
     /* Open the path itself. The call follows a symbolic link, and it keeps the
      * inode of an existing file. Hard links, the owner, the mode, the ACLs, and
      * the extended attributes then stay. A save writes in place, so a crash
      * during the write can leave a partial file. */
-    int fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0)
+    bool exclusive = expected && !expected->present;
+    int fd = exclusive ? -1 : open(path, O_RDWR | O_CLOEXEC);
+    bool can_compare = fd >= 0;
+    if (!can_compare) {
+        int create = !expected ? O_CREAT : exclusive ? O_CREAT | O_EXCL : 0;
+        fd = open(path, O_WRONLY | create | O_CLOEXEC, 0666);
+    }
+    if (fd < 0) {
+        if (expected && (exclusive ? errno == EEXIST : errno == ENOENT))
+            errno = ESTALE;
         return false;
+    }
     struct stat st;
     if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
         int error = errno ? errno : EINVAL;
@@ -199,7 +272,16 @@ bool editor_file_save(const char *path, const char *bytes, size_t length,
         errno = error;
         return false;
     }
-    if (!write_all(fd, bytes, length) || ftruncate(fd, (off_t)length) < 0 ||
+    /* A watcher event may still be in flight when the user presses Save. */
+    struct editor_file_state opened = file_state(&st);
+    if (expected && expected->present && !editor_file_state_equal(expected, &opened)) {
+        close(fd);
+        errno = ESTALE;
+        return false;
+    }
+    uint64_t old_size = (uint64_t)st.st_size;
+    if (!write_changes(fd, bytes, length, can_compare ? old_size : 0) ||
+        (old_size > length && ftruncate(fd, (off_t)length) < 0) ||
         fsync(fd) < 0) {
         int error = errno ? errno : EIO;
         close(fd);
@@ -214,15 +296,8 @@ bool editor_file_save(const char *path, const char *bytes, size_t length,
     }
     if (close(fd) < 0)
         return false;
-    sync_directory(path);
-    if (state) {
-        *state = (struct editor_file_state){
-            .present = true,
-            .device = (uint64_t)st.st_dev,
-            .inode = (uint64_t)st.st_ino,
-            .size = (uint64_t)st.st_size,
-            .mtime_ns = stat_mtime(&st),
-        };
-    }
+    if (!can_compare) sync_directory(path);
+    if (state)
+        *state = file_state(&st);
     return true;
 }

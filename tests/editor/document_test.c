@@ -192,6 +192,21 @@ static void test_external_change(const char *directory)
     test_write_file(path, "other!!", 7);
     assert(utimensat(AT_FDCWD, path, times, 0) == 0);
     assert(editor_document_disk_changed(document));
+    assert(!editor_document_save(document) && errno == ESTALE);
+    expect_file(path, "other!!");
+    assert(unlink(path) == 0);
+    assert(!editor_document_reload(document));
+    expect_document(document, "one two");
+    assert(!editor_document_save(document) && errno == ESTALE);
+    assert(access(path, F_OK) != 0);
+    /* A replacement created after a Recreate prompt must survive. */
+    struct editor_file_state missing = {0};
+    test_write_file(path, "new", 3);
+    assert(!editor_document_save_confirmed(document, &missing) && errno == ESTALE);
+    expect_file(path, "new");
+    assert(unlink(path) == 0);
+    assert(editor_document_save_confirmed(document, &missing));
+    expect_file(path, "one two");
     editor_document_destroy(document);
     unlink(path);
 }
@@ -396,6 +411,68 @@ static void test_journal_restore_latin1(const char *directory)
     unlink(path);
 }
 
+static void test_late_journal(const char *directory)
+{
+    char path[PATH_MAX], journal[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "late.txt");
+    test_path_join(journal, sizeof(journal), directory, "late.journal");
+    test_write_file(path, "old\n", 4);
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_open(doc, path));
+    assert(editor_document_replace(doc, 0, 3, "new", 3));
+    assert(editor_document_save(doc));
+    assert(editor_document_undo(doc, NULL));
+    expect_document(doc, "old\n");
+    assert(editor_document_redo(doc, NULL));
+    assert(editor_document_insert(doc, 3, "!", 1));
+
+    /* The disk and the live buffer both differ from the last saved bytes. */
+    test_write_file(path, "bad\n", 4);
+    assert(editor_document_journal_attach(doc, journal));
+    struct editor_recovery recovery = {0};
+    assert(editor_journal_replay(journal, &recovery) == EDITOR_JOURNAL_BASE_CHANGED);
+    editor_recovery_destroy(&recovery);
+    test_write_file(path, "new\n", 4);
+    assert(editor_journal_replay(journal, &recovery) == EDITOR_JOURNAL_OK);
+    assert(recovery.length == 5 && !memcmp(recovery.text, "new!\n", 5));
+    editor_recovery_destroy(&recovery);
+    editor_document_journal_commit(doc);
+    editor_document_destroy(doc);
+    unlink(path);
+}
+
+static void test_save_utf8_boundaries(const char *directory)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "boundaries.txt");
+    const char original[] = "\xC3\xA9 and \xC3\xA9";
+    test_write_file(path, original, sizeof(original) - 1);
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_open(doc, path));
+
+    /* Deleting either half of a character leaves an invalid byte in the
+     * unchanged prefix or suffix. Encoding replaces it on disk. */
+    assert(editor_document_delete(doc, 0, 1));
+    assert(editor_document_save(doc));
+    expect_file(path, "\xEF\xBF\xBD and \xC3\xA9");
+    assert(editor_document_undo(doc, NULL));
+    assert(editor_document_save(doc));
+    expect_file(path, original);
+    assert(editor_document_delete(doc, sizeof(original) - 2, 1));
+    assert(editor_document_save(doc));
+    expect_file(path, "\xC3\xA9 and \xEF\xBF\xBD");
+    assert(editor_document_insert(doc, sizeof(original) - 2, "\xA9", 1));
+    assert(editor_document_replace(doc, 1, 1, "\xA8", 1));
+    assert(editor_document_save(doc));
+    expect_file(path, "\xC3\xA8 and \xC3\xA9");
+    assert(editor_document_insert(doc, 4, "\xFF", 1));
+    assert(editor_document_insert(doc, 0, "!", 1));
+    assert(editor_document_save(doc));
+    expect_file(path, "!\xC3\xA8 a\xEF\xBF\xBDnd \xC3\xA9");
+    editor_document_destroy(doc);
+    unlink(path);
+}
+
 static void test_journal_after_save(const char *directory)
 {
     char path[PATH_MAX];
@@ -591,6 +668,8 @@ int main(void)
     test_journal_restore_bom_clean(directory);
     test_journal_restore_latin1(directory);
     test_journal_restore_encoding(directory);
+    test_late_journal(directory);
+    test_save_utf8_boundaries(directory);
     test_journal_after_save(directory);
     test_journal_after_undo(directory);
     test_bad_bom_keeps_bytes(directory);

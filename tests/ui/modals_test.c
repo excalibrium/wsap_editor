@@ -670,6 +670,142 @@ static void bench_16k_picker(wui_tk_font_session *fonts)
     wui_tk_css_sheet_destroy(&sheet);
 }
 
+static void wait_for_symbols(wsap_ide *ide)
+{
+    double deadline = now_ms() + 5000;
+    while (ide->sym_scanning && now_ms() < deadline) {
+        if (!wsap_modals_poll_async(ide))
+            nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(!ide->sym_scanning);
+}
+
+static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
+{
+    char dir[PATH_MAX], path[PATH_MAX], other[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "symbols");
+    test_mkdir_p(dir);
+    test_path_join(path, sizeof(path), dir, "provider.py");
+    test_path_join(other, sizeof(other), dir, "extract.py");
+    test_write_string(path, "");
+    test_write_string(other, "# module\ndef extract_providers():\n    return registry\n");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.buffer_font_size = 14;
+    ide.fonts = fonts;
+    wsap_modals_build_overlays(&ide);
+    assert(wsap_project_add_root(ide.project, dir));
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(tab && tab->editor);
+    const char src[] = "class XProvider:\n    expiration = 30\n    def login(self): pass\n";
+    assert(editor_document_replace(tab->editor->doc, 0, 0, src, strlen(src)));
+
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.modal_backdrop));
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(720, 520));
+
+    wsap_modals_open(&ide, WSAP_MODAL_PROJECT_SYMBOLS);
+    wui_tk_ui_event text = wui_tk_ui_event_text("xpro", 4, 0);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    wait_for_symbols(&ide);
+    assert(ide.picker_count == 3);
+    assert(!strcmp(ide.picker_items[0].label, "XProvider"));
+    assert(!strcmp(ide.picker_items[0].detail, "provider.py"));
+    assert(ide.picker_items[0].symbol_kind == WSAP_SYM_CLASS);
+    assert(ide.picker_items[1].symbol_lang == WSAP_LANG_PYTHON);
+    assert(!strcmp(ide.picker_items[1].label, "extract_providers"));
+    assert(ide.picker_items[1].line == 2 && ide.picker_items[1].col == 1);
+    assert(ide.picker_items[2].symbol_kind == WSAP_SYM_VARIABLE);
+    assert(ide.picker_items[2].line == 2 && ide.picker_items[2].col == 5);
+
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!scene_has_text(&scene, "Project Symbols"));
+    assert(scene_has_text(&scene, "class ") && scene_has_text(&scene, "def "));
+    assert(scene_has_text(&scene, "extract.py") && scene_has_text(&scene, ":2"));
+    assert(scene_has_text(&scene, "expiration"));
+    assert(!scene_has_text(&scene, "login"));
+    bool colored = false, highlighted = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.height == 22 &&
+            op->bounds_px.width > 20 && op->bounds_px.width < 50) highlighted = true;
+        if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+        wui_tk_str s = wui_tk_scene_op_text(&scene, op);
+        if (s.len == 9 && !memcmp(s.data, "XProvider", 9))
+            colored = wui_tk_color_to_argb32(op->color0) ==
+                      wui_tk_color_to_argb32(ide.theme->tok[WSAP_TOK_TYPE]);
+    }
+    assert(colored && highlighted);
+    wui_tk_scene_destroy(&scene);
+
+    wui_tk_key_event toggle = {.pressed = 1, .text = 'p', .key = WUI_TK_UI_KEY_CHAR};
+#ifdef __APPLE__
+    toggle.mods = WUI_TK_UI_MOD_SUPER | WUI_TK_UI_MOD_ALT;
+#else
+    toggle.mods = WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT;
+#endif
+    wui_tk_ui_event key = wui_tk_ui_event_key(toggle, 1);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "login")); /* Unsaved source. */
+    wui_tk_widget *results = wui_tk_widget_child_at(ide.modal_list, 0);
+    wui_tk_widget *preview = wui_tk_widget_child_at(results, 1);
+    assert(preview && !preview->impl.hidden && preview->bounds.width > 300);
+    assert(ide.modal_overlay->bounds.width <= 720);
+    wui_tk_scene_destroy(&scene);
+
+    key = wui_tk_ui_event_key((wui_tk_key_event){.key = WUI_TK_UI_KEY_DOWN, .pressed = 1}, 2);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!scene_has_text(&scene, "login") && scene_has_text(&scene, "registry"));
+    assert(ide.picker_selected == 1 && !strcmp(ide.modal_query, "xpro"));
+    assert(ide.active_pane->tab_count == 1 && wsap_ide_active_tab(&ide) == tab);
+    assert(wsap_cursors_primary(&tab->editor->cursors)->head == 0);
+    wui_tk_scene_destroy(&scene);
+
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(480, 320));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_widget *footer = wui_tk_widget_child_at(ide.modal_list, 1);
+    wui_tk_widget *button = wui_tk_widget_child_at(footer, 0);
+    assert(preview->bounds.y + preview->bounds.height <= button->bounds.y);
+    assert(button->bounds.y + button->bounds.height <= 320);
+    assert(scene_has_text(&scene, "registry"));
+    wui_tk_scene_destroy(&scene);
+
+    wui_tk_ui_event click = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {button->bounds.x + 12, button->bounds.y + 12},
+    }, 3);
+    assert(wui_tk_surface_dispatch(&surface, &click));
+    click.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_surface_dispatch(&surface, &click));
+    assert(preview->impl.hidden);
+    key = wui_tk_ui_event_key((wui_tk_key_event){.key = WUI_TK_UI_KEY_ENTER, .pressed = 1}, 4);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
+    assert(wsap_cursors_primary(&wsap_ide_active_editor(&ide)->cursors)->head == strlen("# module\n"));
+
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(720, 520));
+    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(ide.modal_overlay->bounds.width == 700);
+    assert(scene_has_text(&scene, "extract.py"));
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -683,6 +819,7 @@ int main(void)
     test_mouse_scroll_and_click_hidpi(fonts);
     test_file_finder_cache_freshness(root);
     test_picker_and_non_picker_transitions(fonts);
+    test_project_symbols(fonts, root);
     bench_16k_picker(fonts);
 
     wui_tk_font_done_session(fonts);

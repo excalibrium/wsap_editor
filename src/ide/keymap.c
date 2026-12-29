@@ -2,6 +2,7 @@
 
 #include "ide/keymap.h"
 #include "default_keymap.h"
+#include "editor_shortcuts.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1508,9 +1509,7 @@ bool wsap_keymap_load_file(wsap_keymap *km,
     return ok;
 }
 
-bool wsap_keymap_load_defaults(wsap_keymap *km,
-                               char *err_buf,
-                               size_t err_buf_size)
+static bool load_platform_defaults(wsap_keymap *km, char *err_buf, size_t err_buf_size)
 {
     if (!km) {
         set_err(err_buf, err_buf_size, "invalid keymap");
@@ -1534,6 +1533,13 @@ bool wsap_keymap_load_defaults(wsap_keymap *km,
     /* A standalone build may have neither a source tree nor installed assets. */
     set_err(err_buf, err_buf_size, "");
     return wsap_keymap_load_memory(km, WSAP_DEFAULT_KEYMAP, sizeof(WSAP_DEFAULT_KEYMAP) - 1u,
+                                   false, err_buf, err_buf_size);
+}
+
+bool wsap_keymap_load_defaults(wsap_keymap *km, char *err_buf, size_t err_buf_size)
+{
+    return load_platform_defaults(km, err_buf, err_buf_size) &&
+           wsap_keymap_load_memory(km, WSAP_EDITOR_SHORTCUTS, sizeof(WSAP_EDITOR_SHORTCUTS) - 1u,
                                    false, err_buf, err_buf_size);
 }
 

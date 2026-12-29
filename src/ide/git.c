@@ -415,6 +415,8 @@ wsap_git_err wsap_git_force_push(wsap_git *repo, const char *remote,
     return run_sync_cmd(repo, "push", "--force", remote, branch, out_result);
 }
 
+#ifdef WSAP_HAS_LIBGIT2
+
 struct wsap_git_async_job {
     pthread_t thread;
     bool thread_started;
@@ -563,6 +565,19 @@ void wsap_git_async_destroy(wsap_git_async_job *job)
         pthread_mutex_destroy(&job->mu);
     free(job);
 }
+
+bool wsap_git_head_id(const wsap_git *repo, char out[65])
+{
+    if (!out) return false;
+    out[0] = '\0';
+    git_oid id;
+    if (!repo || git_reference_name_to_id(&id, repo->repo, "HEAD") != 0)
+        return false;
+    git_oid_tostr(out, 65, &id);
+    return true;
+}
+
+#endif /* WSAP_HAS_LIBGIT2 */
 
 const char *wsap_git_workdir(const wsap_git *repo)
 {
@@ -2228,6 +2243,8 @@ void wsap_git_shutdown(void) {}
 wsap_git_err wsap_git_open(const char *path, wsap_git **out_repo)
 { (void)path; if (out_repo) *out_repo = NULL; return WSAP_GIT_ERR_UNSUPPORTED; }
 void wsap_git_close(wsap_git *repo) { free(repo); }
+bool wsap_git_head_id(const wsap_git *r, char out[65])
+{ (void)r; if (out) out[0] = '\0'; return false; }
 wsap_git_err wsap_git_status(wsap_git *r, wsap_git_status_entry **e, size_t *c)
 { (void)r; if (e) *e = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_diff_file(wsap_git *r, const char *p, bool s, wsap_git_diff *d)

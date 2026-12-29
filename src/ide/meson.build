@@ -10,6 +10,7 @@ ide_src = files(
     'search.c',
     'settings.c',
     'snippets.c',
+    'subprocess.c',
     'symbol_index.c',
     'tasks.c',
     'viewers.c',
@@ -27,9 +28,16 @@ keymap_header = custom_target(
     command: embed_text + ['WSAP_DEFAULT_KEYMAP', '@INPUT@', '@OUTPUT@'],
 )
 
+editor_shortcuts_header = custom_target(
+    'wsap-editor-shortcuts',
+    input: '../../assets/keymaps/editor-shortcuts.json',
+    output: 'editor_shortcuts.h',
+    command: embed_text + ['WSAP_EDITOR_SHORTCUTS', '@INPUT@', '@OUTPUT@'],
+)
+
 ide_lib = static_library(
     'wsap-editor-ide',
-    ide_src + [keymap_header],
+    ide_src + [keymap_header, editor_shortcuts_header],
     c_args: ['-DWSAP_DEFAULT_KEYMAP_FILE="' + default_keymap + '"'],
     include_directories: inc,
     dependencies: feature_deps,

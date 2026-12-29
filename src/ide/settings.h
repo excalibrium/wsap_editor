@@ -89,6 +89,8 @@ typedef struct wsap_settings {
     float ui_font_size;
     char *buffer_font_family;
     float buffer_font_size;
+    char *terminal_font_family;
+    float terminal_font_size;
     uint32_t tab_size;
     bool soft_tabs;
     bool soft_wrap;
@@ -113,6 +115,7 @@ typedef struct wsap_settings {
     char *icon_pack;
     bool lsp_enabled;
     bool vim_mode;
+    bool zed_shortcuts;
     bool show_fps_overlay;
     uint32_t fps_overlay_flags;
     bool vsync;
@@ -162,6 +165,9 @@ bool wsap_settings_save(const wsap_settings *s);
 /* Adjusts buffer_font_size by delta, clamped to [8.0, 48.0]. Passing 0.0
  * resets buffer_font_size to the default 14.0. */
 void wsap_settings_zoom_buffer(wsap_settings *s, float delta);
+
+/* Adjusts the terminal size in logical pixels, clamped to [8, 48]. Zero restores 14. */
+void wsap_settings_zoom_terminal(wsap_settings *s, float delta);
 
 /* Adjusts ui_font_size by delta, clamped to [8.0, 36.0]. Passing 0.0 resets
  * ui_font_size to the default 14.0. */

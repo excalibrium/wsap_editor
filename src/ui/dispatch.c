@@ -32,6 +32,7 @@
 #include "ide/viewers.h"
 #include "terminal/terminal.h"
 #include "ui/editor_view.h"
+#include "ui/git_blame.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/terminal_view.h"
@@ -194,6 +195,11 @@ static void copy_text_to_clipboard(wsap_ide *ide, const char *text)
         wui_tk_yasl_window_copy(ide->window, WUI_TK_YASL_CLIPBOARD, text);
     }
 #endif
+}
+
+void wsap_dispatch_copy_text(void *ud, const char *text)
+{
+    copy_text_to_clipboard(ud, text);
 }
 
 static void request_clipboard_paste(wsap_ide *ide)
@@ -384,22 +390,13 @@ static void apply_editor_font_size(wsap_ide *ide, float delta, bool reset)
     if (!ide) {
         return;
     }
-    wsap_settings_zoom_buffer(&ide->settings, reset ? 0.0f : delta);
-    int px = (int)ide->settings.buffer_font_size;
-    wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    if (ev) {
-        wsap_editor_view_set_font_size(ev, px);
+    if (ide->focus_part == WSAP_FOCUS_TERMINAL && wsap_ide_active_term_view(ide)) {
+        wsap_settings_zoom_terminal(&ide->settings, reset ? 0.0f : delta);
+    } else {
+        wsap_settings_zoom_buffer(&ide->settings, reset ? 0.0f : delta);
     }
-    wsap_terminal_view *tv = wsap_ide_active_term_view(ide);
-    if (tv) {
-        wsap_terminal_view_set_font_size(tv, px);
-    }
-    for (size_t i = 0u; i < ide->dock_term_count; i++) {
-        wsap_terminal_view *dv = ide->dock_terms[i].view;
-        if (dv && dv != tv) {
-            wsap_terminal_view_set_font_size(dv, px);
-        }
-    }
+    wsap_ide_sync_fonts(ide);
+    wsap_panels_refresh_settings(ide);
     wsap_ide_update_statusbar(ide);
 }
 
@@ -409,7 +406,8 @@ static void apply_ui_font_size(wsap_ide *ide, float delta, bool reset)
         return;
     }
     wsap_settings_zoom_ui(&ide->settings, reset ? 0.0f : delta);
-    wsap_ide_apply_theme(ide, ide->settings.theme_name);
+    wsap_ide_refresh_style(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void apply_syntax_selection(wsap_ide *ide, wsap_editor_view *ev,
@@ -1495,9 +1493,7 @@ static void lsp_location_cb_impl(const wsap_lsp_response *resp, wsap_ide *ide, b
         if (split) {
             wsap_ide_split_pane(ide, WSAP_SPLIT_HORIZONTAL, false);
         }
-        uint32_t ln = resp->locations[0].range.start.line + 1u;
-        uint32_t col = resp->locations[0].range.start.character + 1u;
-        wsap_ide_open_file(ide, path, ln, col);
+        wsap_ide_open_lsp_location(ide, path, resp->locations[0].range.start);
         free(path);
     }
     if (resp->location_count > 1u) {
@@ -2225,13 +2221,12 @@ static void deploy_buffer_search(wsap_ide *ide, bool with_replace,
         if (ev) {
             char *sel = wsap_editor_view_copy_selection(ev);
             if (sel && sel[0]) {
-                snprintf(ide->buffer_search_query, sizeof(ide->buffer_search_query), "%s", sel);
+                wsap_ide_set_buffer_query(ide, sel);
             }
             free(sel);
         }
     }
     wsap_ide_pane_set_search_open(ide, ide->active_pane, true, with_replace, false);
-    wsap_ide_pane_update_search(ide, ide->active_pane);
 }
 
 static bool launch_new_window(void)
@@ -2524,7 +2519,7 @@ static void settings_open_active_file(wsap_ide *ide)
 
 static void activate_menu_item_at(wsap_ide *ide, int delta)
 {
-    ide->app_menu_index = (ide->app_menu_index + 5 + delta) % 5;
+    ide->app_menu_index = (ide->app_menu_index + WSAP_APP_MENU_COUNT + delta) % WSAP_APP_MENU_COUNT;
     if (!ide->headless) {
         wsap_panels_open_app_menu(ide, ide->app_menu_index);
     }
@@ -2588,7 +2583,7 @@ static void run_project_search(wsap_ide *ide)
     ide->project_hit_count = 0u;
     volatile bool cancel = false;
     char err[128] = { 0 };
-    wsap_search_project(root, ide->project_search_query, &ide->search_opts,
+    wsap_search_project(root, ide->project_search_query, &ide->project_search_opts,
                         1000u, &cancel, &ide->project_hits,
                         &ide->project_hit_count, err, sizeof(err));
     wsap_panels_rebuild_left(ide);
@@ -2818,6 +2813,8 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return false;
     }
 
+    wsap_search_options *options = ide->focus_part == WSAP_FOCUS_SEARCH_PANEL
+        ? &ide->project_search_opts : &ide->search_opts;
     switch (id) {
     case WSAP_ACT_NONE:
     case WSAP_ACT_COUNT:
@@ -2834,14 +2831,12 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         char name[64];
         int idx = 0;
         if (arg_str(arg_json, NULL, name, sizeof(name))) {
-            if (strcasecmp(name, "File") == 0) idx = 0;
-            else if (strcasecmp(name, "Edit") == 0) idx = 1;
-            else if (strcasecmp(name, "Selection") == 0) idx = 2;
-            else if (strcasecmp(name, "View") == 0) idx = 3;
-            else if (strcasecmp(name, "Go") == 0) idx = 4;
-            else if (strcasecmp(name, "Debug") == 0) idx = 5;
-            else if (strcasecmp(name, "Terminal") == 0) idx = 6;
-            else if (strcasecmp(name, "Help") == 0) idx = 7;
+            for (int i = 0; i < WSAP_APP_MENU_COUNT; i++) {
+                if (!strcasecmp(name, wsap_app_menu_names[i])) {
+                    idx = i;
+                    break;
+                }
+            }
         }
         ide->app_menu_index = idx;
         if (!ide->headless) {
@@ -2877,10 +2872,6 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_BUFFER_SEARCH_DISMISS:
         if (ide->active_pane) {
             wsap_ide_pane_set_search_open(ide, ide->active_pane, false, false, false);
-        }
-        wsap_editor_view *ev_bs = wsap_ide_active_editor(ide);
-        if (ev_bs) {
-            wsap_editor_view_set_matches(ev_bs, NULL, 0u, 0u);
         }
         return true;
     case WSAP_ACT_BUFFER_SEARCH_FOCUS_EDITOR:
@@ -3757,6 +3748,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             ev->inline_blame_enabled = !ev->inline_blame_enabled;
             ev->blaming_hover = ev->inline_blame_enabled;
             if (ev->inline_blame_enabled) {
+                wsap_ide_request_blame(ide);
                 ev->last_blame_line_valid = false;
                 if (ev->on_caret_line_changed && ev->doc) {
                     ev->on_caret_line_changed(ev->cb_ud, ev, cursor_line(ev));
@@ -5064,16 +5056,6 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_PANE_CLOSE_OTHER_ITEMS:
         wsap_ide_close_other_tabs(ide, ide->active_pane);
         return true;
-    case WSAP_ACT_PANE_DEPLOY_SEARCH:
-        ide->settings.left_dock_open = true;
-        ide->left_panel = WSAP_LEFT_SEARCH;
-        ide->focus_part = WSAP_FOCUS_SEARCH_PANEL;
-        wsap_panels_rebuild_left(ide);
-        sync_docks(ide);
-        if (ide->dock_search_input) {
-            wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
-        }
-        return true;
     case WSAP_ACT_PANE_GO_BACK:
         wsap_ide_nav_step(ide, -1);
         return true;
@@ -5276,27 +5258,20 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
-    case WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY:
-        ide->settings.left_dock_open = true;
-        ide->left_panel = WSAP_LEFT_SEARCH;
-        ide->focus_part = WSAP_FOCUS_SEARCH_PANEL;
-        wsap_panels_rebuild_left(ide);
-        sync_docks(ide);
-        if (ide->dock_search_input) {
-            wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
-        }
-        return true;
     case WSAP_ACT_PROJECT_PANEL_TOGGLE_FOCUS:
         toggle_left_dock_panel(ide, WSAP_LEFT_PROJECT, WSAP_FOCUS_PROJECT_PANEL);
         return true;
 
     /* --- Project search & symbols --- */
+    case WSAP_ACT_PANE_DEPLOY_SEARCH:
+    case WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY:
     case WSAP_ACT_PROJECT_SEARCH_OPEN_TEXT_FINDER:
-        ide->settings.left_dock_open = true;
-        ide->left_panel = WSAP_LEFT_SEARCH;
-        ide->focus_part = WSAP_FOCUS_SEARCH_PANEL;
-        wsap_panels_rebuild_left(ide);
+        ide->zoomed = false;
+        if (wsap_ide_dock_of_panel(ide, WSAP_PANEL_SEARCH) != WSAP_DOCK_LEFT)
+            wsap_ide_move_dock_panel(ide, WSAP_PANEL_SEARCH, WSAP_DOCK_LEFT, 1u);
+        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
         sync_docks(ide);
+        if (ide->dock_search_input) wui_tk_input_select_all(ide->dock_search_input);
         return true;
     case WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW:
         wsap_ide_open_new_file(ide);
@@ -5364,7 +5339,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_SEARCH_NEXT_HISTORY_QUERY: {
         const char *q = wsap_search_history_next(&ide->search_history);
         if (q) {
-            snprintf(ide->buffer_search_query, sizeof(ide->buffer_search_query), "%s", q);
+            wsap_ide_set_buffer_query(ide, q);
             if (ide->active_pane && ide->active_pane->search_input) {
                 wui_tk_input_set_text(ide->active_pane->search_input, q);
             }
@@ -5375,7 +5350,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_SEARCH_PREVIOUS_HISTORY_QUERY: {
         const char *q = wsap_search_history_prev(&ide->search_history);
         if (q) {
-            snprintf(ide->buffer_search_query, sizeof(ide->buffer_search_query), "%s", q);
+            wsap_ide_set_buffer_query(ide, q);
             if (ide->active_pane && ide->active_pane->search_input) {
                 wui_tk_input_set_text(ide->active_pane->search_input, q);
             }
@@ -5411,16 +5386,16 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_ide_pane_search_step(ide, ide->active_pane, -1);
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE:
-        toggle_search_option(ide, &ide->search_opts.case_sensitive,
-                             ide->search_opts.case_sensitive ? "Case sensitive: off" : "Case sensitive: on");
+        toggle_search_option(ide, &options->case_sensitive,
+                             options->case_sensitive ? "Case sensitive: off" : "Case sensitive: on");
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_INCLUDE_IGNORED:
-        toggle_search_option(ide, &ide->search_opts.include_ignored,
-                             ide->search_opts.include_ignored ? "Include ignored: off" : "Include ignored: on");
+        toggle_search_option(ide, &options->include_ignored,
+                             options->include_ignored ? "Include ignored: off" : "Include ignored: on");
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_REGEX:
-        toggle_search_option(ide, &ide->search_opts.regex,
-                             ide->search_opts.regex ? "Regex search: off" : "Regex search: on");
+        toggle_search_option(ide, &options->regex,
+                             options->regex ? "Regex search: off" : "Regex search: on");
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_REPLACE:
         if (ide->active_pane) {
@@ -5431,12 +5406,12 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_SELECTION:
-        toggle_search_option(ide, &ide->search_opts.selection_only,
-                             ide->search_opts.selection_only ? "Search selection: off" : "Search selection: on");
+        toggle_search_option(ide, &options->selection_only,
+                             options->selection_only ? "Search selection: off" : "Search selection: on");
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_WHOLE_WORD:
-        toggle_search_option(ide, &ide->search_opts.whole_word,
-                             ide->search_opts.whole_word ? "Whole word: off" : "Whole word: on");
+        toggle_search_option(ide, &options->whole_word,
+                             options->whole_word ? "Whole word: off" : "Whole word: on");
         return true;
 
     /* --- Settings editor & profile selector --- */

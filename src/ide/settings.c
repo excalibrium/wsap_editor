@@ -12,6 +12,7 @@
 
 #define WSAP_DEFAULT_UI_FONT_SIZE 14.0f
 #define WSAP_DEFAULT_BUFFER_FONT_SIZE 14.0f
+#define WSAP_DEFAULT_TERMINAL_FONT_SIZE 14.0f
 #define WSAP_MAX_RECENT_PROJECTS 20u
 
 static char *dup_str(const char *s)
@@ -149,6 +150,8 @@ void wsap_settings_init_defaults(wsap_settings *s)
     s->ui_font_size = WSAP_DEFAULT_UI_FONT_SIZE;
     s->buffer_font_family = dup_str("monospace");
     s->buffer_font_size = WSAP_DEFAULT_BUFFER_FONT_SIZE;
+    s->terminal_font_family = dup_str("monospace");
+    s->terminal_font_size = WSAP_DEFAULT_TERMINAL_FONT_SIZE;
     s->tab_size = 4u;
     s->soft_tabs = true;
     s->soft_wrap = false;
@@ -171,7 +174,7 @@ void wsap_settings_init_defaults(wsap_settings *s)
     s->vim_mode = false;
     s->show_fps_overlay = false;
     s->fps_overlay_flags = WSAP_FPS_METRIC_DEFAULT;
-    s->vsync = false;
+    s->vsync = true;
     s->trust_all_worktrees = false;
 }
 
@@ -191,6 +194,7 @@ void wsap_settings_clear(wsap_settings *s)
     free(s->theme_name);
     free(s->ui_font_family);
     free(s->buffer_font_family);
+    free(s->terminal_font_family);
     free(s->left_dock_panel);
     free(s->profile_name);
     free(s->python_venv);
@@ -404,6 +408,11 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_float_field(root, "ui_font_size", &s->ui_font_size, 8.0f, 36.0f);
     load_str_field(root, "buffer_font_family", &s->buffer_font_family);
     load_float_field(root, "buffer_font_size", &s->buffer_font_size, 8.0f, 48.0f);
+    load_str_field(root, "terminal_font_family", &s->terminal_font_family);
+    /* Older configurations used the buffer size in terminals. */
+    if (yyjson_obj_get(root, "buffer_font_size") && !yyjson_obj_get(root, "terminal_font_size"))
+        s->terminal_font_size = s->buffer_font_size;
+    load_float_field(root, "terminal_font_size", &s->terminal_font_size, 8.0f, 48.0f);
     load_u32_field(root, "tab_size", &s->tab_size, 1u, 16u);
     load_bool_field(root, "soft_tabs", &s->soft_tabs);
     load_bool_field(root, "soft_wrap", &s->soft_wrap);
@@ -439,6 +448,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     }
     load_bool_field(root, "lsp_enabled", &s->lsp_enabled);
     load_bool_field(root, "vim_mode", &s->vim_mode);
+    load_bool_field(root, "zed_shortcuts", &s->zed_shortcuts);
     load_bool_field(root, "show_fps_overlay", &s->show_fps_overlay);
     load_u32_field(root, "fps_overlay_flags", &s->fps_overlay_flags, 0u, WSAP_FPS_METRIC_ALL);
     load_bool_field(root, "vsync", &s->vsync);
@@ -472,6 +482,9 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     yyjson_mut_obj_add_real(mdoc, root, "ui_font_size", (double)s->ui_font_size);
     yyjson_mut_obj_add_strcpy(mdoc, root, "buffer_font_family", s->buffer_font_family ? s->buffer_font_family : "monospace");
     yyjson_mut_obj_add_real(mdoc, root, "buffer_font_size", (double)s->buffer_font_size);
+    yyjson_mut_obj_add_strcpy(mdoc, root, "terminal_font_family",
+                              s->terminal_font_family ? s->terminal_font_family : "monospace");
+    yyjson_mut_obj_add_real(mdoc, root, "terminal_font_size", (double)s->terminal_font_size);
     yyjson_mut_obj_add_uint(mdoc, root, "tab_size", s->tab_size);
     yyjson_mut_obj_add_bool(mdoc, root, "soft_tabs", s->soft_tabs);
     yyjson_mut_obj_add_bool(mdoc, root, "soft_wrap", s->soft_wrap);
@@ -507,6 +520,7 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     }
     yyjson_mut_obj_add_bool(mdoc, root, "lsp_enabled", s->lsp_enabled);
     yyjson_mut_obj_add_bool(mdoc, root, "vim_mode", s->vim_mode);
+    yyjson_mut_obj_add_bool(mdoc, root, "zed_shortcuts", s->zed_shortcuts);
     yyjson_mut_obj_add_bool(mdoc, root, "show_fps_overlay", s->show_fps_overlay);
     yyjson_mut_obj_add_uint(mdoc, root, "fps_overlay_flags", s->fps_overlay_flags);
     yyjson_mut_obj_add_bool(mdoc, root, "vsync", s->vsync);
@@ -613,6 +627,13 @@ void wsap_settings_zoom_buffer(wsap_settings *s, float delta)
     } else {
         s->buffer_font_size = clamp_f(s->buffer_font_size + delta, 8.0f, 48.0f);
     }
+}
+
+void wsap_settings_zoom_terminal(wsap_settings *s, float delta)
+{
+    if (!s) return;
+    s->terminal_font_size = delta == 0.0f ? WSAP_DEFAULT_TERMINAL_FONT_SIZE
+        : clamp_f(s->terminal_font_size + delta, 8.0f, 48.0f);
 }
 
 void wsap_settings_zoom_ui(wsap_settings *s, float delta)

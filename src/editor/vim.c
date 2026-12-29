@@ -146,33 +146,36 @@ static uint64_t clamp_line_normal(const struct editor_text *text, uint32_t line_
     if (!editor_text_line(text, line_idx, &ln)) {
         return editor_text_length(text);
     }
-    if (ln.length == 0u) {
+    if (ln.length == 0u || off <= ln.start) {
         return ln.start;
     }
-    uint64_t line_last = utf8_prev(text, ln.start + ln.length);
-    if (off < ln.start) {
-        return ln.start;
-    }
-    if (off > line_last) {
-        return line_last;
+    if (off >= ln.start + ln.length) {
+        return utf8_prev(text, ln.start + ln.length);
     }
     return off;
+}
+
+uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off)
+{
+    uint64_t total = editor_text_length(text);
+    /* Only line endings and EOF need a line lookup. */
+    if (off < total) {
+        unsigned char ch = byte_at(text, off);
+        if (is_utf8_cont(ch)) return utf8_prev(text, off);
+        if (ch != '\r' && ch != '\n') return off;
+    }
+    if (off > total) off = total;
+    uint32_t line_idx;
+    return editor_text_locate(text, off, &line_idx, NULL)
+        ? clamp_line_normal(text, line_idx, off) : off;
 }
 
 static uint64_t clamp_off_for_mode(const struct wsap_vim_state *v,
                                    const struct editor_text *text, uint64_t off)
 {
+    if (v->mode == WSAP_VIM_NORMAL) return wsap_vim_normal_offset(text, off);
     uint64_t total = editor_text_length(text);
-    if (off > total) {
-        off = total;
-    }
-    if (v->mode == WSAP_VIM_NORMAL) {
-        uint32_t line_idx = 0u;
-        if (editor_text_locate(text, off, &line_idx, NULL)) {
-            return clamp_line_normal(text, line_idx, off);
-        }
-    }
-    return off;
+    return off < total ? off : total;
 }
 
 static void set_caret(struct wsap_cursor *sel, uint64_t off, bool keep_col)
@@ -196,6 +199,7 @@ static void set_visual_head(struct wsap_vim_state *v, const struct editor_text *
         (void)editor_text_locate(text, v->visual_anchor <= total ? v->visual_anchor : total,
                                  &al, NULL);
         (void)editor_text_locate(text, head, &hl, NULL);
+        v->visual_head = clamp_line_normal(text, hl, head);
         struct editor_line la, lh;
         if (editor_text_line(text, al, &la) && editor_text_line(text, hl, &lh)) {
             if (al <= hl) {
@@ -216,22 +220,17 @@ static void set_visual_head(struct wsap_vim_state *v, const struct editor_text *
 }
 
 static void store_yank(struct wsap_vim_state *v, const struct editor_text *text,
-                       uint64_t start, uint64_t end, bool linewise)
+                       uint64_t start, uint64_t end, bool linewise, bool publish)
 {
-    if (end < start) {
-        uint64_t tmp = start;
-        start = end;
-        end = tmp;
-    }
-    uint64_t len = end - start;
-    if (len >= sizeof(v->yank_buf)) {
-        len = sizeof(v->yank_buf) - 1u;
-    }
-    uint64_t got = len > 0u ? editor_text_copy(text, start, len, v->yank_buf) : 0u;
-    v->yank_buf[got] = '\0';
-    v->yank_len = (size_t)got;
+    if (end <= start || end - start >= SIZE_MAX) return;
+    size_t len = 0u;
+    char *copy = copy_slice(text, start, end, &len);
+    if (!copy) return;
+    free(v->yank_buf);
+    v->yank_buf = copy;
+    v->yank_len = len;
     v->yank_linewise = linewise;
-    v->active_reg_valid = true;
+    if (publish && v->on_yank) v->on_yank(v->yank_ud, copy);
 }
 
 static uint64_t first_non_blank(const struct editor_text *text, uint32_t line_idx)
@@ -681,6 +680,46 @@ static bool find_text_object(const struct editor_text *text, uint64_t off,
     return true;
 }
 
+/* Prefer an enclosing pair to a quote pair later on the line. */
+static bool find_any_pair(const struct editor_text *text, uint64_t off, char kind,
+                          bool around, uint64_t *start, uint64_t *end)
+{
+    const char *pairs = kind == 'b' ? "([{<" : "\"'`";
+    uint64_t first = 0u, last = 0u;
+    for (; *pairs; pairs++) {
+        uint64_t s, e;
+        if (!find_text_object(text, off, *pairs, true, &s, &e)) continue;
+        if (!last || (s <= off && (first > off || s > first)) ||
+            (s > off && first > s)) {
+            first = s;
+            last = e;
+        }
+    }
+    if (!last) return false;
+    *start = first + (around ? 0u : 1u);
+    *end = last - (around ? 0u : 1u);
+    return true;
+}
+
+static void change_surround(struct editor_document *doc, uint64_t off, char kind, uint32_t cp)
+{
+    const char *keys = "([{<)]}>\"'`";
+    const char *key = cp && cp < 128u ? strchr(keys, (char)cp) : NULL;
+    uint64_t start, end;
+    if (!key || !find_any_pair(editor_document_text(doc), off, kind, true, &start, &end))
+        return;
+    size_t length = 0u;
+    char *span = copy_slice(editor_document_text(doc), start, end, &length);
+    if (!span) return;
+    size_t i = (size_t)(key - keys);
+    span[0] = "([{<([{<\"'`"[i];
+    span[length - 1u] = ")]}>)]}>\"'`"[i];
+    editor_document_break_undo(doc);
+    editor_document_replace(doc, start, length, span, length);
+    editor_document_break_undo(doc);
+    free(span);
+}
+
 static bool line_range_offsets(const struct editor_text *text, uint32_t start_line,
                                uint32_t end_line, uint64_t *out_start, uint64_t *out_end)
 {
@@ -774,7 +813,7 @@ static void apply_operator_range(struct wsap_vim_state *v, struct editor_documen
         return;
     }
     if (op == 'y') {
-        store_yank(v, text, start, end, linewise);
+        store_yank(v, text, start, end, linewise, true);
         uint64_t dest = clamp_off_for_mode(v, text, start);
         v->mode = WSAP_VIM_NORMAL;
         set_caret(sel, clamp_off_for_mode(v, text, dest), false);
@@ -782,7 +821,7 @@ static void apply_operator_range(struct wsap_vim_state *v, struct editor_documen
         return;
     }
     if (op == 'd' || op == 'c') {
-        store_yank(v, text, start, end, linewise);
+        store_yank(v, text, start, end, linewise, false);
         editor_document_break_undo(doc);
         if (op == 'c' && linewise && end > start) {
             /* Keep the trailing line break when changing whole lines. */
@@ -809,68 +848,103 @@ static void apply_operator_range(struct wsap_vim_state *v, struct editor_documen
     }
 }
 
-static bool search_buffer_simple(const struct editor_text *text, const char *needle,
-                                 uint64_t from, bool fwd, uint64_t *out_off)
+/* Scan candidate starts in bounded blocks so a nearby n/N match doesn't
+ * require flattening a large document. Include both word boundaries. */
+static bool search_range(const struct editor_text *text, const struct wsap_vim_state *v,
+                         char *bytes, size_t len, uint64_t lo, uint64_t hi, bool fwd,
+                         uint32_t *remaining, uint64_t *hit)
 {
-    size_t nlen = needle ? strlen(needle) : 0u;
-    if (nlen == 0u) {
-        return false;
+    size_t block = len > 8192u ? len : 8192u;
+    while (lo < hi) {
+        size_t n = hi - lo > block ? block : (size_t)(hi - lo);
+        uint64_t base = fwd ? lo : hi - n;
+        size_t prefix = (base > 0u);
+        size_t got = (size_t)editor_text_copy(text, base - prefix, prefix + n + len, bytes);
+        if (got < prefix + n + len - 1u) return false;
+        for (size_t i = 0u; i < n; i++) {
+            size_t at = prefix + (fwd ? i : n - 1u - i);
+            if (bytes[at] != v->last_search[0]) continue;
+            if (v->last_search_whole_word &&
+                ((at && is_word_byte((unsigned char)bytes[at - 1u])) ||
+                 (at + len < got && is_word_byte((unsigned char)bytes[at + len])))) continue;
+            if (memcmp(bytes + at, v->last_search, len) != 0) continue;
+            if (--*remaining == 0u) {
+                *hit = base + at - prefix;
+                return true;
+            }
+        }
+        if (fwd) lo += n;
+        else hi -= n;
     }
-    size_t full_len = 0u;
-    char *full = editor_text_dup(text, &full_len);
-    if (!full || full_len < nlen) {
-        free(full);
-        return false;
-    }
+    return false;
+}
+
+static bool search_buffer_simple(const struct editor_text *text, const struct wsap_vim_state *v,
+                                 uint64_t from, bool fwd, uint32_t count, uint64_t *hit)
+{
+    size_t len = v->last_search ? strlen(v->last_search) : 0u;
+    uint64_t total = editor_text_length(text);
+    if (!len || len > total) return false;
+    uint64_t end = total - len + 1u;
+    uint64_t split = from < end ? from + (fwd ? 1u : 0u) : end;
+    char local[8192u + 128u];
+    if (len > (SIZE_MAX - 1u) / 2u) return false;
+    char *bytes = len < 128u ? local : malloc((len > 8192u ? len : 8192u) + len + 1u);
+    if (!bytes) return false;
+    uint32_t remaining = count;
     bool found = false;
-    if (fwd) {
-        uint64_t start = from + 1u;
-        if (start > full_len) {
-            start = 0u;
-        }
-        for (size_t i = (size_t)start; i + nlen <= full_len; i++) {
-            if (memcmp(full + i, needle, nlen) == 0) {
-                *out_off = i;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            for (size_t i = 0u; i < (size_t)start && i + nlen <= full_len; i++) {
-                if (memcmp(full + i, needle, nlen) == 0) {
-                    *out_off = i;
-                    found = true;
-                    break;
-                }
-            }
-        }
-    } else {
-        size_t limit = from < full_len ? (size_t)from : full_len;
-        for (size_t i = limit; i > 0u; i--) {
-            if (i - 1u + nlen <= full_len && memcmp(full + i - 1u, needle, nlen) == 0) {
-                *out_off = i - 1u;
-                found = true;
-                break;
-            }
-        }
-        if (!found && full_len >= nlen) {
-            for (size_t i = full_len - nlen + 1u; i > limit; i--) {
-                if (memcmp(full + i - 1u, needle, nlen) == 0) {
-                    *out_off = i - 1u;
-                    found = true;
-                    break;
-                }
-            }
-        }
+    /* A large count needs at most one additional pass after wrapping. */
+    for (int pass = 0; pass < 2; pass++) {
+        found = search_range(text, v, bytes, len, fwd ? split : 0, fwd ? end : split,
+                             fwd, &remaining, hit) ||
+                search_range(text, v, bytes, len, fwd ? 0 : split, fwd ? split : end,
+                             fwd, &remaining, hit);
+        uint32_t matches = count - remaining;
+        if (found || !matches) break;
+        remaining = (remaining - 1u) % matches + 1u;
     }
-    free(full);
+    if (bytes != local) free(bytes);
     return found;
+}
+
+static void search_word(struct wsap_vim_state *v, const struct editor_text *text,
+                        struct wsap_cursor *sel, bool fwd, bool whole_word,
+                        struct wsap_vim_result *res)
+{
+    uint32_t count = take_count(v);
+    reset_pending(v);
+    uint32_t line;
+    struct editor_line ln;
+    if (!editor_text_locate(text, sel->head, &line, NULL) ||
+        !editor_text_line(text, line, &ln)) return;
+    uint64_t at = sel->head, limit = ln.start + ln.length;
+    while (at < limit && is_space_byte(byte_at(text, at))) at++;
+    if (at >= limit) return;
+    uint64_t first = at;
+    while (at < limit && !is_word_byte(byte_at(text, at))) at++;
+    if (at == limit) {
+        at = first;
+        whole_word = false;
+    }
+    uint64_t start, end;
+    if (!find_text_object(text, at, 'w', false, &start, &end) || end <= start) return;
+    char *word = copy_slice(text, start, end, NULL);
+    if (!word) return;
+    free(v->last_search);
+    v->last_search = word;
+    v->last_search_whole_word = whole_word;
+    v->last_search_fwd = fwd;
+    res->action = WSAP_VIM_ACT_WORD_SEARCH;
+    res->arg = fwd ? 1u : (uint32_t)-1;
+    res->text = v->last_search;
+    uint64_t hit;
+    if (search_buffer_simple(text, v, start, fwd, count, &hit)) set_caret(sel, hit, false);
 }
 
 static void put_yank(struct wsap_vim_state *v, struct editor_document *doc,
                      struct wsap_cursor *sel, bool after)
 {
-    if (!v->active_reg_valid || v->yank_len == 0u) {
+    if (!v->yank_buf || v->yank_len == 0u) {
         return;
     }
     const struct editor_text *text = editor_document_text(doc);
@@ -927,15 +1001,21 @@ static struct wsap_vim_result exec_command_line(struct wsap_vim_state *v,
     if (lead == '/' || lead == '?') {
         bool fwd = (lead == '/');
         if (arg[0] != '\0') {
-            snprintf(v->last_search, sizeof(v->last_search), "%s", arg);
-            v->last_search_fwd = fwd;
+            size_t size = strlen(arg) + 1u;
+            char *pattern = malloc(size);
+            if (pattern) {
+                memcpy(pattern, arg, size);
+                free(v->last_search);
+                v->last_search = pattern;
+                v->last_search_whole_word = false;
+            }
         }
+        v->last_search_fwd = fwd;
         res.action = WSAP_VIM_ACT_SEARCH;
         res.arg = fwd ? 1u : (uint32_t)-1;
-        snprintf(res.text, sizeof(res.text), "%s", v->last_search);
+        res.text = v->last_search;
         uint64_t hit = 0u;
-        if (search_buffer_simple(editor_document_text(doc), v->last_search, sel->head, fwd,
-                                 &hit)) {
+        if (search_buffer_simple(editor_document_text(doc), v, sel->head, fwd, 1u, &hit)) {
             set_caret(sel, hit, false);
         }
     } else if (lead == ':') {
@@ -1086,17 +1166,11 @@ static bool resolve_motion(struct wsap_vim_state *v, const struct editor_text *t
     }
     case 'n':
     case 'N': {
-        if (v->last_search[0] == '\0') {
+        if (!v->last_search) {
             return false;
         }
         bool fwd = (cp == 'n') ? v->last_search_fwd : !v->last_search_fwd;
-        for (uint32_t i = 0u; i < count; i++) {
-            if (!search_buffer_simple(text, v->last_search, pos, fwd, &pos)) {
-                return false;
-            }
-        }
-        *out_pos = pos;
-        return true;
+        return search_buffer_simple(text, v, pos, fwd, count, out_pos);
     }
     default:
         return false;
@@ -1162,6 +1236,14 @@ void wsap_vim_init(struct wsap_vim_state *v)
     if (!v) {
         return;
     }
+    memset(v, 0, sizeof(*v));
+}
+
+void wsap_vim_destroy(struct wsap_vim_state *v)
+{
+    if (!v) return;
+    free(v->yank_buf);
+    free(v->last_search);
     memset(v, 0, sizeof(*v));
 }
 
@@ -1271,6 +1353,9 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
     }
 
     if (special == WSAP_VIM_KEY_ESC) {
+        if (v->mode == WSAP_VIM_NORMAL && !v->pending_op && !v->pending_count)
+            res.action = WSAP_VIM_ACT_ESCAPE;
+        if (v->mode == WSAP_VIM_VISUAL_LINE) sel->head = v->visual_head;
         v->mode = WSAP_VIM_NORMAL;
         reset_pending(v);
         set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
@@ -1399,9 +1484,21 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
             }
             return res;
         }
+        if (tok == 's') {
+            if (cp == 'b' || cp == 'q') v->pending_textobj = (char)cp;
+            else reset_pending(v);
+            return res;
+        }
+        if (tok == 'b' || tok == 'q') {
+            change_surround(doc, sel->head, tok, cp);
+            reset_pending(v);
+            return res;
+        }
         bool around = (tok == 'a');
         uint64_t s = 0u, e = 0u;
-        if (cp <= 0x7Fu && find_text_object(text, sel->head, (char)cp, around, &s, &e)) {
+        bool any = v->any_delimiters && (cp == 'b' || cp == 'q');
+        if (cp <= 0x7Fu && (any ? find_any_pair : find_text_object)(
+                text, sel->head, (char)cp, around, &s, &e)) {
             if (v->pending_op != 0) {
                 apply_operator_range(v, doc, sel, v->pending_op, s, e, false);
             } else if (v->mode == WSAP_VIM_VISUAL || v->mode == WSAP_VIM_VISUAL_LINE) {
@@ -1415,7 +1512,14 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
         return res;
     }
 
-    /* Pending 'g' sequence (gg, count gg). */
+    if (v->mode == WSAP_VIM_NORMAL && (cp == '*' || cp == '#') &&
+        (!v->pending_op || v->pending_op == 'g')) {
+        search_word(v, text, sel, cp == '*', !v->pending_op, &res);
+        return res;
+    }
+
+    /* The second key belongs to the Vim operator, including when the host
+     * has no language server for this file. */
     if (v->pending_op == 'g') {
         if (cp == 'g') {
             uint32_t target_line = v->pending_count > 0u ? v->pending_count : 1u;
@@ -1426,10 +1530,18 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                 uint32_t idx = target_line <= lcount ? target_line - 1u : lcount - 1u;
                 uint64_t dest = first_non_blank(text, idx);
                 apply_motion_or_op(v, doc, sel, dest, false, false, false);
+                res.action = WSAP_VIM_ACT_JUMP;
             }
             return res;
         }
         reset_pending(v);
+        switch (cp) {
+        case 'd': res.action = WSAP_VIM_ACT_DEFINITION; break;
+        case 'D': res.action = WSAP_VIM_ACT_DECLARATION; break;
+        case 'i': res.action = WSAP_VIM_ACT_IMPLEMENTATION; break;
+        case 'y': res.action = WSAP_VIM_ACT_TYPE_DEFINITION; break;
+        case 'r': res.action = WSAP_VIM_ACT_REFERENCES; break;
+        }
         return res;
     }
 
@@ -1449,7 +1561,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
             line_op_count(v, doc, sel, op, count);
             return res;
         }
-        if (cp == 'i' || cp == 'a') {
+        if (cp == 'i' || cp == 'a' || (v->any_delimiters && op == 'c' && cp == 's')) {
             v->pending_textobj = (char)cp;
             return res;
         }
@@ -1520,6 +1632,12 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
             return res;
         }
         if (cp == 'o') {
+            if (linewise) {
+                uint64_t old_anchor = v->visual_anchor;
+                v->visual_anchor = v->visual_head;
+                set_visual_head(v, text, sel, old_anchor, false);
+                return res;
+            }
             uint64_t tmp = sel->anchor;
             sel->anchor = sel->head;
             sel->head = tmp;
@@ -1532,7 +1650,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                 set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
             } else {
                 v->mode = WSAP_VIM_VISUAL;
-                set_visual_head(v, text, sel, sel->head, false);
+                set_visual_head(v, text, sel, v->visual_head, false);
             }
             reset_pending(v);
             return res;
@@ -1540,7 +1658,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
         if (cp == 'V') {
             if (v->mode == WSAP_VIM_VISUAL_LINE) {
                 v->mode = WSAP_VIM_NORMAL;
-                set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
+                set_caret(sel, clamp_off_for_mode(v, text, v->visual_head), false);
             } else {
                 v->mode = WSAP_VIM_VISUAL_LINE;
                 set_visual_head(v, text, sel, sel->head, false);
@@ -1559,6 +1677,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
             uint32_t idx = target <= lcount ? target - 1u : lcount - 1u;
             uint64_t dest = first_non_blank(text, idx);
             apply_motion_or_op(v, doc, sel, dest, false, false, false);
+            if (v->mode == WSAP_VIM_NORMAL) res.action = WSAP_VIM_ACT_JUMP;
         }
         return res;
     }
@@ -1572,14 +1691,29 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
         uint32_t count = take_count(v);
         uint64_t dest = sel->head;
         bool inclusive = false, linewise = false, keep_col = false;
-        if (resolve_motion(v, text, sel, cp, count, 0, &dest, &inclusive, &linewise, &keep_col)) {
+        /* The displayed line selection ends at the start of the following
+         * line. Move from the actual caret so one j selects one more line. */
+        uint64_t selection_end = sel->head;
+        if (v->mode == WSAP_VIM_VISUAL_LINE)
+            sel->head = v->visual_head < total ? v->visual_head : total;
+        bool moved = resolve_motion(v, text, sel, cp, count, 0, &dest,
+                                    &inclusive, &linewise, &keep_col);
+        sel->head = selection_end;
+        if (moved) {
             apply_motion_or_op(v, doc, sel, dest, inclusive, linewise, keep_col);
+            if (v->mode == WSAP_VIM_NORMAL && cp == '%') res.action = WSAP_VIM_ACT_JUMP;
+            if (v->mode == WSAP_VIM_NORMAL && (cp == 'n' || cp == 'N'))
+                res.action = WSAP_VIM_ACT_REPEAT_SEARCH;
         }
         return res;
     }
 
     /* Normal-mode editing, operators, and mode switches. */
     switch (cp) {
+    case 'K':
+        reset_pending(v);
+        res.action = WSAP_VIM_ACT_HOVER;
+        return res;
     case 'g':
         v->pending_op = 'g';
         return res;

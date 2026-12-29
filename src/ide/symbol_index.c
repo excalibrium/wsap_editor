@@ -19,7 +19,6 @@
 #include "editor/syntax.h"
 #include "ide/search.h"
 
-#define WSAP_SYM_MAX_SCAN_BYTES      (4u * 1024u * 1024u)
 #define WSAP_SYM_PUBLISH_NS          (25ULL * 1000000ULL)
 #define WSAP_SYM_MAX_NARROW_REFS     (1024u * 1024u)
 #define WSAP_SYM_EMPTY_PROBE_LIMIT   64u
@@ -325,6 +324,7 @@ static wsap_symbol_hit *hits_clone(const wsap_symbol_hit *src, size_t count)
         dst[i].path = dup_str(src[i].path ? src[i].path : "");
         dst[i].rel_path = dup_str(src[i].rel_path ? src[i].rel_path : "");
         dst[i].kind = src[i].kind;
+        dst[i].lang = src[i].lang;
         dst[i].line = src[i].line;
         dst[i].col = src[i].col;
         dst[i].score = src[i].score;
@@ -1098,6 +1098,7 @@ static wsap_symbol_hit *materialize_sorted_hits(const scan_job *job)
         out[i].path = dup_str(f->path ? f->path : "");
         out[i].rel_path = dup_str(f->rel_path ? f->rel_path : "");
         out[i].kind = it->kind;
+        out[i].lang = f->lang;
         out[i].line = it->line;
         out[i].col = it->col;
         out[i].score = it->score;

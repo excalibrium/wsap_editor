@@ -1,26 +1,45 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#endif
 
 #include "ide/watcher.h"
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 
+#ifdef __APPLE__
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#else
 #include <dirent.h>
+#include <sys/inotify.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define WATCH_PENDING_LIMIT 4096u
+
+#ifdef __APPLE__
+struct mac_root {
+    struct wsap_watcher *owner;
+    FSEventStreamRef stream;
+    char *path;
+    struct mac_root *next;
+};
+#else
 #define WATCH_EVENT_MASK \
     (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_CREATE | IN_DELETE | \
      IN_MOVED_FROM | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF)
 
 #define WATCH_READ_BUF_SIZE 65536u
-#define WATCH_PENDING_LIMIT 4096u
 #define WATCH_EMPTY_SLOT    (-1)
 #define WATCH_TOMB_SLOT     (-2)
 
@@ -29,8 +48,15 @@ struct watch_entry {
     char *path;
 };
 
+#endif
+
 struct wsap_watcher {
     int fd;
+#ifdef __APPLE__
+    int wake_fd;
+    dispatch_queue_t queue;
+    struct mac_root *roots;
+#else
     bool watch_limit_hit;
 
     char **roots;
@@ -47,11 +73,14 @@ struct wsap_watcher {
     size_t wd_map_cap;
     size_t wd_map_used;
 
+#endif
     struct wsap_watch_event *pending;
     size_t pending_count;
     size_t pending_cap;
+    bool rescan;
 };
 
+#ifdef __linux__
 static uint32_t hash_int(int v)
 {
     uint32_t x = (uint32_t)v;
@@ -62,6 +91,8 @@ static uint32_t hash_int(int v)
     x ^= x >> 16;
     return x;
 }
+
+#endif
 
 static void strip_trailing_slashes(char *path)
 {
@@ -107,6 +138,7 @@ static const char *path_basename(const char *path)
     return slash ? slash + 1 : path;
 }
 
+#ifdef __linux__
 static bool is_skipped_dir_name(const char *parent_path, const char *name)
 {
     if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
@@ -125,6 +157,8 @@ static bool is_skipped_dir_name(const char *parent_path, const char *name)
     }
     return false;
 }
+
+#endif
 
 static bool path_has_skipped_segment(const char *rel_path, const char *parent_tail)
 {
@@ -163,6 +197,7 @@ static bool path_has_skipped_segment(const char *rel_path, const char *parent_ta
     return false;
 }
 
+#ifdef __linux__
 static bool skipped_under_any_root(const struct wsap_watcher *w, const char *path)
 {
     for (size_t i = 0u; i < w->root_count; i++) {
@@ -466,6 +501,8 @@ static bool add_dir_recursive(struct wsap_watcher *w, const char *root_dir)
     return added_root;
 }
 
+#endif
+
 static void queue_event_coalesced(struct wsap_watcher *w, const char *path, uint32_t kind)
 {
     if (!path || !path[0] || kind == 0u) {
@@ -473,6 +510,7 @@ static void queue_event_coalesced(struct wsap_watcher *w, const char *path, uint
     }
     size_t plen = strlen(path);
     if (plen >= sizeof(w->pending[0].path)) {
+        w->rescan = true;
         return;
     }
     for (size_t i = 0u; i < w->pending_count; i++) {
@@ -482,6 +520,7 @@ static void queue_event_coalesced(struct wsap_watcher *w, const char *path, uint
         }
     }
     if (w->pending_count >= WATCH_PENDING_LIMIT) {
+        w->rescan = true;
         return;
     }
     if (w->pending_count == w->pending_cap) {
@@ -491,6 +530,7 @@ static void queue_event_coalesced(struct wsap_watcher *w, const char *path, uint
         }
         struct wsap_watch_event *grown = realloc(w->pending, new_cap * sizeof(*grown));
         if (!grown) {
+            w->rescan = true;
             return;
         }
         w->pending = grown;
@@ -501,6 +541,30 @@ static void queue_event_coalesced(struct wsap_watcher *w, const char *path, uint
     ev->kind = kind;
 }
 
+static size_t take_pending(struct wsap_watcher *w, struct wsap_watch_event *out,
+                           size_t max_events)
+{
+    if (w->rescan) {
+        w->rescan = false;
+        w->pending_count = 0;
+        out[0] = (struct wsap_watch_event){ .kind = WSAP_WATCH_RESCAN };
+        return 1;
+    }
+    size_t count = w->pending_count < max_events ? w->pending_count : max_events;
+    if (count > 0u) {
+        memcpy(out, w->pending, count * sizeof(*out));
+        size_t rem = w->pending_count - count;
+        if (rem > 0u) {
+            memmove(w->pending, w->pending + count, rem * sizeof(*w->pending));
+        }
+        w->pending_count = rem;
+    }
+    return count;
+}
+
+#endif
+
+#ifdef __linux__
 static uint32_t map_event_kind(uint32_t mask)
 {
     uint32_t kind = 0u;
@@ -568,6 +632,7 @@ void wsap_watcher_clear(struct wsap_watcher *w)
     w->pending = NULL;
     w->pending_count = 0u;
     w->pending_cap = 0u;
+    w->rescan = false;
     w->watch_limit_hit = false;
 }
 
@@ -685,9 +750,7 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
                 break;
             }
             if (ev->mask & IN_Q_OVERFLOW) {
-                for (size_t r = 0u; r < w->root_count; r++) {
-                    queue_event_coalesced(w, w->roots[r], WSAP_WATCH_MODIFIED);
-                }
+                w->rescan = true;
                 continue;
             }
             if (ev->mask & IN_IGNORED) {
@@ -757,19 +820,217 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
         }
     }
 
-    size_t count = w->pending_count < max_events ? w->pending_count : max_events;
-    if (count > 0u) {
-        memcpy(out, w->pending, count * sizeof(*out));
-        size_t rem = w->pending_count - count;
-        if (rem > 0u) {
-            memmove(w->pending, w->pending + count, rem * sizeof(*w->pending));
-        }
-        w->pending_count = rem;
-    }
-    return count;
+    return take_pending(w, out, max_events);
 }
 
-#else /* !__linux__ */
+#elif defined(__APPLE__)
+
+/* The serial queue owns the pending batch. One pipe byte makes the host
+ * loop readable until the UI has taken the entire batch. */
+static void signal_pending(struct wsap_watcher *w)
+{
+    ssize_t n;
+    do {
+        n = write(w->wake_fd, "w", 1);
+    } while (n < 0 && errno == EINTR);
+}
+
+static void receive_events(ConstFSEventStreamRef stream, void *context, size_t count,
+                           void *paths, const FSEventStreamEventFlags flags[],
+                           const FSEventStreamEventId ids[])
+{
+    (void)stream;
+    (void)ids;
+    const struct mac_root *root = context;
+    struct wsap_watcher *w = root->owner;
+    bool empty = !w->pending_count && !w->rescan;
+    for (size_t i = 0; i < count && !w->rescan; ++i) {
+        FSEventStreamEventFlags f = flags[i];
+        if (f & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped |
+                 kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagRootChanged)) {
+            w->rescan = true;
+            break;
+        }
+        const char *path = ((char **)paths)[i];
+        if (!path_is_same_or_under(path, root->path) ||
+            path_has_skipped_segment(path + strlen(root->path), path_basename(root->path)))
+            continue;
+        uint32_t kind = 0;
+        if (f & kFSEventStreamEventFlagItemCreated) kind |= WSAP_WATCH_CREATED;
+        if (f & kFSEventStreamEventFlagItemRemoved) kind |= WSAP_WATCH_DELETED;
+        if (f & kFSEventStreamEventFlagItemRenamed) kind |= WSAP_WATCH_MOVED;
+        if (f & (kFSEventStreamEventFlagItemModified | kFSEventStreamEventFlagItemInodeMetaMod))
+            kind |= WSAP_WATCH_MODIFIED;
+        queue_event_coalesced(w, path, kind);
+    }
+    if (empty && (w->pending_count || w->rescan)) signal_pending(w);
+}
+
+struct wsap_watcher *wsap_watcher_create(void)
+{
+    int fds[2];
+    if (pipe(fds) != 0) return NULL;
+    struct wsap_watcher *w = calloc(1, sizeof(*w));
+    if (!w || fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(fds[1], F_SETFL, O_NONBLOCK) < 0 ||
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0 ||
+        !(w->queue = dispatch_queue_create("wsap.editor.watch", DISPATCH_QUEUE_SERIAL))) {
+        close(fds[0]);
+        close(fds[1]);
+        free(w);
+        return NULL;
+    }
+    w->fd = fds[0];
+    w->wake_fd = fds[1];
+    return w;
+}
+
+int wsap_watcher_fd(const struct wsap_watcher *w)
+{
+    return w ? w->fd : -1;
+}
+
+bool wsap_watcher_add_root(struct wsap_watcher *w, const char *root_path)
+{
+    if (!w) return false;
+    char *path = normalize_dir_path(root_path);
+    struct stat st;
+    if (!path || stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        free(path);
+        return false;
+    }
+    for (struct mac_root *r = w->roots; r; r = r->next) {
+        if (!strcmp(path, r->path)) {
+            free(path);
+            return true;
+        }
+    }
+    struct mac_root *root = calloc(1, sizeof(*root));
+    if (!root) {
+        free(path);
+        return false;
+    }
+    root->owner = w;
+    root->path = path;
+    CFStringRef name = CFStringCreateWithFileSystemRepresentation(NULL, path);
+    if (name) {
+        const void *values[] = { name };
+        CFArrayRef dirs = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks);
+        if (dirs) {
+            FSEventStreamContext ctx = { .info = root };
+            root->stream = FSEventStreamCreate(NULL, receive_events, &ctx, dirs,
+                kFSEventStreamEventIdSinceNow, 0.08, kFSEventStreamCreateFlagFileEvents |
+                                                       kFSEventStreamCreateFlagWatchRoot);
+            CFRelease(dirs);
+        }
+        CFRelease(name);
+    }
+    if (root->stream) {
+        FSEventStreamSetDispatchQueue(root->stream, w->queue);
+        if (FSEventStreamStart(root->stream)) {
+            root->next = w->roots;
+            w->roots = root;
+            return true;
+        }
+        FSEventStreamInvalidate(root->stream);
+        FSEventStreamRelease(root->stream);
+    }
+    free(path);
+    free(root);
+    return false;
+}
+
+/* Runs after the invalidated stream's last callback. Keep events that are
+ * still covered by another open root. */
+static void discard_unwatched(void *context)
+{
+    struct wsap_watcher *w = context;
+    size_t kept = 0;
+    for (size_t i = 0; i < w->pending_count; ++i) {
+        for (struct mac_root *r = w->roots; r; r = r->next) {
+            if (path_is_same_or_under(w->pending[i].path, r->path)) {
+                w->pending[kept++] = w->pending[i];
+                break;
+            }
+        }
+    }
+    w->pending_count = kept;
+    if (!w->roots) w->rescan = false;
+}
+
+static void stop_root(struct wsap_watcher *w, struct mac_root **link)
+{
+    struct mac_root *root = *link;
+    *link = root->next;
+    FSEventStreamStop(root->stream);
+    FSEventStreamInvalidate(root->stream);
+    dispatch_sync_f(w->queue, w, discard_unwatched);
+    FSEventStreamRelease(root->stream);
+    free(root->path);
+    free(root);
+}
+
+void wsap_watcher_remove_root(struct wsap_watcher *w, const char *root_path)
+{
+    if (!w) return;
+    char *path = normalize_dir_path(root_path);
+    if (!path) return;
+    for (struct mac_root **link = &w->roots; *link; link = &(*link)->next) {
+        if (!strcmp((*link)->path, path)) {
+            stop_root(w, link);
+            break;
+        }
+    }
+    free(path);
+}
+
+void wsap_watcher_clear(struct wsap_watcher *w)
+{
+    if (!w) return;
+    while (w->roots) stop_root(w, &w->roots);
+    char buf[64];
+    while (read(w->fd, buf, sizeof(buf)) > 0) {}
+}
+
+void wsap_watcher_destroy(struct wsap_watcher *w)
+{
+    if (!w) return;
+    wsap_watcher_clear(w);
+    dispatch_release(w->queue);
+    close(w->wake_fd);
+    close(w->fd);
+    free(w->pending);
+    free(w);
+}
+
+struct mac_batch {
+    struct wsap_watcher *watcher;
+    struct wsap_watch_event *out;
+    size_t capacity;
+    size_t count;
+};
+
+static void take_batch(void *context)
+{
+    struct mac_batch *batch = context;
+    struct wsap_watcher *w = batch->watcher;
+    batch->count = take_pending(w, batch->out, batch->capacity);
+    if (w->pending_count) signal_pending(w);
+}
+
+size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
+                         size_t max_events)
+{
+    if (!w || !out || !max_events) return 0;
+    char buf[64];
+    if (read(w->fd, buf, sizeof(buf)) <= 0) return 0;
+    struct mac_batch batch = { w, out, max_events, 0 };
+    dispatch_sync_f(w->queue, &batch, take_batch);
+    return batch.count;
+}
+
+#else
 
 #include <stdlib.h>
 
@@ -820,4 +1081,4 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
     return 0u;
 }
 
-#endif /* __linux__ */
+#endif /* platform */

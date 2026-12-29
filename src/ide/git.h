@@ -130,6 +130,9 @@ void wsap_git_close(wsap_git *repo);
  * NULL or bare. Valid until wsap_git_close. */
 const char *wsap_git_workdir(const wsap_git *repo);
 
+/* Returns the full object ID of HEAD, or false for an unborn or missing HEAD. */
+bool wsap_git_head_id(const wsap_git *repo, char out[65]);
+
 /* Returns the borrowed error message from the most recent failed call on repo,
  * or an empty string if none is recorded. Valid until the next call on repo or
  * wsap_git_close. */

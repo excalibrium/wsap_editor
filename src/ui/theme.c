@@ -405,27 +405,41 @@ bool wsap_theme_build_css(const wsap_theme *theme,
                           int ui_font_size_px,
                           wui_tk_css_sheet *out_sheet)
 {
+    return wsap_theme_build_css_with_fonts(theme, ui_font_family, ui_font_size_px,
+                                           "monospace", out_sheet);
+}
+
+bool wsap_font_family_valid(const char *name)
+{
+    return name && *name && strlen(name) + 2 < sizeof(((wui_tk_css_style *)0)->font_family) &&
+           !strpbrk(name, "\"\\;{}\n\r");
+}
+
+bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_font_family,
+                                     int ui_font_size_px, const char *buffer_font_family,
+                                     wui_tk_css_sheet *out_sheet)
+{
     if (!out_sheet) {
         return false;
     }
     if (!theme) {
         theme = &WSAP_THEMES[0];
     }
-    const char *family = (ui_font_family && ui_font_family[0])
-        ? ui_font_family
-        : "Inter, system-ui, sans-serif";
-    int fsize = (ui_font_size_px >= 9 && ui_font_size_px <= 36)
+    const char *family = wsap_font_family_valid(ui_font_family) ? ui_font_family : "sans-serif";
+    const char *buffer = wsap_font_family_valid(buffer_font_family) ? buffer_font_family : "monospace";
+    int fsize = (ui_font_size_px >= 8 && ui_font_size_px <= 36)
         ? ui_font_size_px : 13;
 
     char bg[10], surface[10], panel[10], elevated[10], border[10], fg[10],
          muted[10], accent[10], accent_hover[10], accent_fg[10], hover[10],
          active[10], sel[10], caret[10], danger[10], git_mod[10], git_add[10],
-         git_del[10], hint_c[10], kw_c[10], guide[10];
+         git_del[10], hint_c[10], kw_c[10], guide[10], picker_border[10];
     fmt_hex(theme->bg, bg);
     fmt_hex(theme->surface, surface);
     fmt_hex(theme->panel, panel);
     fmt_hex(theme->elevated, elevated);
     fmt_hex(theme->border, border);
+    fmt_hex(wui_tk_color_lerp(theme->border, theme->fg, 0.15f), picker_border);
     fmt_hex(theme->fg, fg);
     fmt_hex(theme->fg_muted, muted);
     fmt_hex(theme->accent, accent);
@@ -449,11 +463,13 @@ bool wsap_theme_build_css(const wsap_theme *theme,
     int n = snprintf(
         header, sizeof(header),
         ":root {\n"
+        "  --buffer-family: \"%s\";\n"
         "  --editor-bg: %s;\n"
         "  --surface: %s;\n"
         "  --panel: %s;\n"
         "  --elevated: %s;\n"
         "  --border: %s;\n"
+        "  --picker-border: %s;\n"
         "  --fg: %s;\n"
         "  --muted: %s;\n"
         "  --dim-fg: %s;\n"
@@ -490,7 +506,7 @@ bool wsap_theme_build_css(const wsap_theme *theme,
         "}\n"
         ".ide-root, .ide-overlay, .ide-which-key, .ide-toast, .context-menu, .menu-list, .menu-item { font-family: \"%s\"; font-size: %dpx; }\n"
         ".menu-item { padding: 3px 10px; }\n",
-        bg, surface, panel, elevated, border, fg, muted, muted,
+        buffer, bg, surface, panel, elevated, border, picker_border, fg, muted, muted,
         accent, accent_hover, accent_fg, danger, accent_fg,
         elevated, hover, active, fg, hover, fg, sel, fg, caret,
         muted, fg, panel, muted, hover, bg, fg, elevated, fg, border,

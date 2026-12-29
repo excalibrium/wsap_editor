@@ -6,6 +6,7 @@
 /* Cached device-pixel measurements for one view. Keep the fractional
  * advance until layout resolves a column boundary. */
 typedef struct wsap_mono_metrics {
+    char family[128]; /* Same capacity as a toolkit font-family declaration. */
     uint64_t font_epoch;
     float scale;
     float size_px;
@@ -13,12 +14,16 @@ typedef struct wsap_mono_metrics {
     float line_height; /* Zero when the view must supply a fallback. */
 } wsap_mono_metrics;
 
-/* The editor and embedded terminal share the platform monospace family. */
-static inline wui_tk_font_text_style wsap_mono_font(const wui_tk_widget *widget, int logical_px,
-                                                    bool bold, bool italic)
+/* Copies a family name and invalidates its measurements. Returns true on change. */
+bool wsap_mono_set_family(wsap_mono_metrics *metrics, const char *family);
+
+/* Use the same family for layout, painting, and cursor positioning. */
+static inline wui_tk_font_text_style wsap_mono_font(const wsap_mono_metrics *metrics,
+                                                    const wui_tk_widget *widget,
+                                                    int logical_px, bool bold, bool italic)
 {
     return wui_tk_widget_text_font(widget, (wui_tk_text_spec){
-        .family = "monospace",
+        .family = metrics->family[0] ? metrics->family : "monospace",
         .role = bold ? WUI_TK_FONT_MONO_BOLD : WUI_TK_FONT_MONO,
         .weight = bold ? 700u : 400u,
         .italic = italic,

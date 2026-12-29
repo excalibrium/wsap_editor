@@ -1297,6 +1297,7 @@ static void sync_editor_settings_tree(const wsap_ide *ide, wsap_pane_node *node)
                 continue;
             }
             if (t->editor) {
+                wsap_ide_sync_editor_vim(ide, t->editor);
                 t->editor->tab_size = ide->settings.tab_size ? ide->settings.tab_size : 4u;
                 t->editor->soft_tabs = ide->settings.soft_tabs;
                 t->editor->soft_wrap = ide->settings.soft_wrap;
@@ -1304,11 +1305,7 @@ static void sync_editor_settings_tree(const wsap_ide *ide, wsap_pane_node *node)
                 t->editor->show_inlay_hints = ide->settings.inlay_hints;
                 t->editor->show_whitespaces = ide->settings.show_whitespaces;
                 t->editor->indent_guides = ide->settings.indent_guides;
-                wsap_editor_view_set_font_size(t->editor, (int)ide->settings.buffer_font_size);
                 wui_tk_widget_invalidate_flags(&t->editor->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
-            if (t->term_view) {
-                wsap_terminal_view_set_font_size(t->term_view, (int)ide->settings.buffer_font_size);
             }
         }
         return;
@@ -1334,12 +1331,7 @@ static void sync_all_settings(wsap_ide *ide)
         return;
     }
     sync_editor_settings_tree(ide, ide->pane_root);
-    for (size_t i = 0u; i < ide->dock_term_count; i++) {
-        if (ide->dock_terms[i].view) {
-            wsap_terminal_view_set_font_size(ide->dock_terms[i].view,
-                                             (int)ide->settings.buffer_font_size);
-        }
-    }
+    wsap_ide_sync_fonts(ide);
     apply_layout_settings(ide);
     wsap_ide_update_statusbar(ide);
 }
@@ -1579,7 +1571,7 @@ static const wsap_theme *panel_theme(const wsap_ide *ide)
 
 static float panel_ui_font_size(const wsap_ide *ide)
 {
-    if (ide && ide->settings.ui_font_size >= 9.0f && ide->settings.ui_font_size <= 36.0f) {
+    if (ide && ide->settings.ui_font_size >= 8.0f && ide->settings.ui_font_size <= 36.0f) {
         return ide->settings.ui_font_size;
     }
     return 13.0f;
@@ -1598,7 +1590,10 @@ static float panel_measure_text(const wui_tk_widget *widget, const char *s, size
     if (!widget || !s || len == 0u) {
         return 0.0f;
     }
-    wui_tk_text_spec spec = { .role = role, .weight = weight, .size = size };
+    wui_tk_text_spec spec = {
+        .family = role == WUI_TK_FONT_MONO ? NULL : widget->style.font_family,
+        .role = role, .weight = weight, .size = size,
+    };
     return wui_tk_widget_measure_text(widget, spec, wui_tk_str_from(s, len)).x;
 }
 
@@ -1609,7 +1604,11 @@ static void panel_draw_text(wui_tk_canvas *canvas, wui_tk_rect2f box,
     if (!canvas || !s || len == 0u || box.width <= 0.0f || box.height <= 0.0f) {
         return;
     }
-    wui_tk_text_spec spec = { .role = role, .weight = weight, .size = size };
+    const wui_tk_widget *widget = canvas->pixels->widget;
+    wui_tk_text_spec spec = {
+        .family = widget && role != WUI_TK_FONT_MONO ? widget->style.font_family : NULL,
+        .role = role, .weight = weight, .size = size,
+    };
     (void)wui_tk_canvas_text(canvas, box, wui_tk_str_from(s, len), color, spec);
 }
 
@@ -1800,6 +1799,7 @@ typedef struct git_flag_map {
     git_flag_slot *slots;
     size_t cap;
     size_t count;
+    uint32_t root_flags;
 } git_flag_map;
 
 static void git_flag_map_free(git_flag_map *map)
@@ -1808,9 +1808,7 @@ static void git_flag_map_free(git_flag_map *map)
         return;
     }
     free(map->slots);
-    map->slots = NULL;
-    map->cap = 0u;
-    map->count = 0u;
+    *map = (git_flag_map){ 0 };
 }
 
 static bool git_flag_map_reserve(git_flag_map *map, size_t min_cap)
@@ -1903,6 +1901,7 @@ static void git_flag_map_build(git_flag_map *map,
             continue;
         }
         uint32_t fl = entries[i].status_flags;
+        map->root_flags |= fl;
         size_t plen = strlen(gp);
         git_flag_map_insert(map, gp, plen, fl, true);
         for (size_t k = 1u; k < plen; k++) {
@@ -1920,14 +1919,13 @@ static uint32_t git_flag_map_lookup(const git_flag_map *map,
     if (!map || !map->slots || map->cap == 0u || !workdir || !abs_path) {
         return 0u;
     }
-    const char *rel = abs_path;
-    if (wlen > 0u && strncmp(abs_path, workdir, wlen) == 0) {
-        rel = abs_path + wlen;
-        while (*rel == '/') rel++;
-    }
-    if (!rel[0]) {
+    if (!wlen || strncmp(abs_path, workdir, wlen) != 0) {
         return 0u;
     }
+    const char *rel = abs_path + wlen;
+    if (*rel && *rel != '/' && workdir[wlen - 1] != '/') return 0u;
+    while (*rel == '/') rel++;
+    if (!*rel) return is_dir ? map->root_flags : 0u;
     size_t rlen = strlen(rel);
     uint64_t h = fnv1a_bytes(rel, rlen);
     size_t mask = map->cap - 1u;
@@ -2037,12 +2035,12 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         uint32_t gflags = git_flag_map_lookup(&git_map, wd, wd_len, e->path, e->is_dir);
         const char *lbl_cls = e->is_dir ? "ide-tree-dir" : "ide-tree-label";
         const char *badge_txt = NULL;
-        const char *badge_cls = "ide-tree-badge";
+        const char *badge_cls = NULL;
         wui_tk_color dir_tint = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(140, 148, 160);
         if (gflags & WSAP_GIT_STATUS_CONFLICTED) {
             lbl_cls = "ide-tree-git-del";
             badge_txt = "!";
-            badge_cls = "ide-tree-badge-del";
+            badge_cls = "ide-tree-badge-del ide-tree-status";
             if (ide->theme) dir_tint = ide->theme->git_deleted;
         } else if (e->is_dir) {
             /* Directories prefer modified over deleted so active work does not look like an error. */
@@ -2059,15 +2057,15 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         } else if (gflags & WSAP_GIT_STATUS_DELETED) {
             lbl_cls = "ide-tree-git-del";
             badge_txt = "D";
-            badge_cls = "ide-tree-badge-del";
+            badge_cls = "ide-tree-badge-del ide-tree-status";
         } else if (gflags & (WSAP_GIT_STATUS_UNSTAGED | WSAP_GIT_STATUS_STAGED)) {
             lbl_cls = "ide-tree-git-mod";
             badge_txt = (gflags & WSAP_GIT_STATUS_UNSTAGED) ? "M" : "S";
-            badge_cls = "ide-tree-badge-mod";
+            badge_cls = "ide-tree-badge-mod ide-tree-status";
         } else if (gflags & WSAP_GIT_STATUS_UNTRACKED) {
             lbl_cls = "ide-tree-git-add";
             badge_txt = "U";
-            badge_cls = "ide-tree-badge-add";
+            badge_cls = "ide-tree-badge-add ide-tree-status";
         }
 
         if (e->is_dir) {
@@ -2095,7 +2093,10 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         }
         if (badge_txt && !e->is_dir) {
             wui_tk_label *bg = wui_tk_label_new(row, badge_txt);
-            if (bg) wui_tk_widget_set_class(wui_tk_label_widget(bg), badge_cls);
+            if (bg) {
+                wui_tk_widget_set_class(wui_tk_label_widget(bg), badge_cls);
+                wui_tk_label_set_align(bg, WUI_TK_LABEL_CENTER);
+            }
         }
     }
     git_flag_map_free(&git_map);
@@ -2152,7 +2153,7 @@ static void run_project_search(wsap_ide *ide)
         }
         ps->search_job = wsap_search_job_start(roots, iter_count,
                                                ide->project_search_query,
-                                               &ide->search_opts,
+                                               &ide->project_search_opts,
                                                WSAP_MAX_SEARCH_HITS,
                                                ps->search_gen);
         free(roots);
@@ -2174,7 +2175,7 @@ static void run_project_search(wsap_ide *ide)
         wsap_project_search_hit *hits = NULL;
         size_t count = 0u;
         size_t rem = (WSAP_MAX_SEARCH_HITS - total) + 1u;
-        if (!wsap_search_project(root, ide->project_search_query, &ide->search_opts,
+        if (!wsap_search_project(root, ide->project_search_query, &ide->project_search_opts,
                                  rem, NULL, &hits, &count, err, sizeof(err))) {
             if (err[0]) {
                 wsap_ide_show_toast(ide, err, NULL);
@@ -2357,7 +2358,7 @@ static void search_replace_all_confirmed_cb(void *ud)
             size_t out_count = 0u;
             err[0] = '\0';
             char *dst = wsap_search_replace_all(src, len, ide->project_search_query,
-                                                ps->search_replace_query, &ide->search_opts,
+                                                ps->search_replace_query, &ide->project_search_opts,
                                                 &out_len, &out_count, err, sizeof(err));
             free(src);
             if (!dst) {
@@ -2421,7 +2422,7 @@ static void search_replace_all_confirmed_cb(void *ud)
         size_t out_count = 0u;
         err[0] = '\0';
         char *dst = wsap_search_replace_all(src, got, ide->project_search_query,
-                                            ps->search_replace_query, &ide->search_opts,
+                                            ps->search_replace_query, &ide->project_search_opts,
                                             &out_len, &out_count, err, sizeof(err));
         free(src);
         if (!dst) {
@@ -2539,25 +2540,25 @@ typedef struct search_opt_ctx {
 static void search_toggle_case(wsap_ide *ide, panel_extra_state *ps)
 {
     (void)ps;
-    ide->search_opts.case_sensitive = !ide->search_opts.case_sensitive;
+    ide->project_search_opts.case_sensitive = !ide->project_search_opts.case_sensitive;
 }
 
 static void search_toggle_word(wsap_ide *ide, panel_extra_state *ps)
 {
     (void)ps;
-    ide->search_opts.whole_word = !ide->search_opts.whole_word;
+    ide->project_search_opts.whole_word = !ide->project_search_opts.whole_word;
 }
 
 static void search_toggle_regex(wsap_ide *ide, panel_extra_state *ps)
 {
     (void)ps;
-    ide->search_opts.regex = !ide->search_opts.regex;
+    ide->project_search_opts.regex = !ide->project_search_opts.regex;
 }
 
 static void search_toggle_ignored(wsap_ide *ide, panel_extra_state *ps)
 {
     (void)ps;
-    ide->search_opts.include_ignored = !ide->search_opts.include_ignored;
+    ide->project_search_opts.include_ignored = !ide->project_search_opts.include_ignored;
 }
 
 static void search_toggle_filters(wsap_ide *ide, panel_extra_state *ps)
@@ -3245,16 +3246,16 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
     wui_tk_widget *opts = wui_tk_row_new(parent);
     wui_tk_widget_set_class(opts, "ide-dock-header");
     add_search_opt_btn(opts, "Aa", false, WUI_TK_SVG_NONE,
-                       ide->search_opts.case_sensitive, "Case Sensitive",
+                       ide->project_search_opts.case_sensitive, "Case Sensitive",
                        search_toggle_case, ide);
     add_search_opt_btn(opts, "W", false, WUI_TK_SVG_NONE,
-                       ide->search_opts.whole_word, "Whole Word",
+                       ide->project_search_opts.whole_word, "Whole Word",
                        search_toggle_word, ide);
     add_search_opt_btn(opts, ".*", false, WUI_TK_SVG_NONE,
-                       ide->search_opts.regex, "Regular Expression",
+                       ide->project_search_opts.regex, "Regular Expression",
                        search_toggle_regex, ide);
     add_search_opt_btn(opts, "Ignored", false, WUI_TK_SVG_NONE,
-                       ide->search_opts.include_ignored, "Include Ignored Files",
+                       ide->project_search_opts.include_ignored, "Include Ignored Files",
                        search_toggle_ignored, ide);
 
     wui_tk_widget *view_opts = wui_tk_row_new(parent);
@@ -7034,7 +7035,7 @@ static void open_python_venv_picker_cb(wui_tk_button *btn, void *ud)
 
 static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root);
 
-static void refresh_settings_view(wsap_ide *ide)
+void wsap_panels_refresh_settings(wsap_ide *ide)
 {
     wui_tk_widget *root = find_tab_custom_root(ide->pane_root, WSAP_ITEM_SETTINGS);
     if (root) {
@@ -7057,7 +7058,7 @@ static bool settings_nav_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *
     const wui_tk_pointer_event *p = &ev->data.pointer;
     if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
         ctx->ide->settings_nav_index = ctx->index;
-        refresh_settings_view(ctx->ide);
+        wsap_panels_refresh_settings(ctx->ide);
         return true;
     }
     return false;
@@ -7068,7 +7069,7 @@ static void settings_line_num_cb(wui_tk_button *btn, void *ud)
     wsap_ide *ide = ud;
     ide->settings.line_numbers = (uint8_t)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     sync_all_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_guide_coloring_cb(wui_tk_button *btn, void *ud)
@@ -7077,7 +7078,7 @@ static void settings_guide_coloring_cb(wui_tk_button *btn, void *ud)
     ide->settings.indent_guides.coloring =
         (enum wsap_guide_coloring)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     sync_all_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_guide_background_cb(wui_tk_button *btn, void *ud)
@@ -7086,7 +7087,7 @@ static void settings_guide_background_cb(wui_tk_button *btn, void *ud)
     ide->settings.indent_guides.background_coloring =
         (enum wsap_guide_coloring)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     sync_all_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_whitespace_cb(wui_tk_button *btn, void *ud)
@@ -7095,7 +7096,7 @@ static void settings_whitespace_cb(wui_tk_button *btn, void *ud)
     ide->settings.show_whitespaces =
         (enum wsap_show_whitespaces)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     sync_all_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_toggle_cb(wui_tk_toggle *toggle, bool checked, void *ud)
@@ -7136,11 +7137,13 @@ static void settings_toggle_cb(wui_tk_toggle *toggle, bool checked, void *ud)
         break;
     case 13: ide->settings.server_side_decorations = checked; break;
     case 14: ide->settings.indent_guides.enabled = checked; break;
+    case 15: ide->settings.zed_shortcuts = checked; break;
+    case 16: ide->settings.vsync = checked; break;
     default:
         return;
     }
     sync_all_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_step_cb(wui_tk_button *btn, void *ud)
@@ -7150,11 +7153,11 @@ static void settings_step_cb(wui_tk_button *btn, void *ud)
     switch (id) {
     case 0:
         wsap_settings_zoom_ui(&ide->settings, -1.0f);
-        wsap_ide_apply_theme(ide, ide->theme ? ide->theme->name : "One Dark");
+        wsap_ide_refresh_style(ide);
         break;
     case 1:
         wsap_settings_zoom_ui(&ide->settings, 1.0f);
-        wsap_ide_apply_theme(ide, ide->theme ? ide->theme->name : "One Dark");
+        wsap_ide_refresh_style(ide);
         break;
     case 2: wsap_settings_zoom_buffer(&ide->settings, -1.0f); break;
     case 3: wsap_settings_zoom_buffer(&ide->settings, 1.0f); break;
@@ -7196,11 +7199,13 @@ static void settings_step_cb(wui_tk_button *btn, void *ud)
             ide->settings.indent_guides.active_line_width++;
         }
         break;
+    case 17: wsap_settings_zoom_terminal(&ide->settings, -1.0f); break;
+    case 18: wsap_settings_zoom_terminal(&ide->settings, 1.0f); break;
     default:
         break;
     }
     sync_all_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_save_cb(wui_tk_button *btn, void *ud)
@@ -7278,7 +7283,7 @@ static bool settings_fps_expand_cb(wui_tk_widget *widget, const wui_tk_ui_event 
             return false;
         }
         ps->fps_panel_expanded = !ps->fps_panel_expanded;
-        refresh_settings_view(ide);
+        wsap_panels_refresh_settings(ide);
         return true;
     }
     return false;
@@ -7297,7 +7302,7 @@ static void settings_fps_metric_cb(wui_tk_toggle *tog, bool checked, void *ud)
         ide->settings.fps_overlay_flags &= ~bit;
     }
     wsap_ide_apply_fps_overlay_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_fps_preset_cb(wui_tk_button *btn, void *ud)
@@ -7309,7 +7314,7 @@ static void settings_fps_preset_cb(wui_tk_button *btn, void *ud)
     ide->settings.fps_overlay_flags =
         (uint32_t)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     wsap_ide_apply_fps_overlay_settings(ide);
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 static void settings_fps_reset_cb(wui_tk_button *btn, void *ud)
@@ -7512,11 +7517,9 @@ static void add_settings_toggle(wui_tk_widget *parent, const char *label,
     }
 }
 
-static void add_settings_stepper(wui_tk_widget *parent, const char *label,
-                                 const char *desc, const char *value_text,
+static void add_stepper_controls(wui_tk_widget *ctrl, const char *value_text,
                                  int dec_id, int inc_id, wsap_ide *ide)
 {
-    wui_tk_widget *ctrl = add_settings_row(parent, label, desc);
     wui_tk_widget *grp = wui_tk_row_new(ctrl);
     if (!grp) {
         return;
@@ -7531,6 +7534,33 @@ static void add_settings_stepper(wui_tk_widget *parent, const char *label,
     }
     add_svg_btn(grp, "Increase", WUI_TK_SVG_PLUS, "ide-stepper-btn",
                 "Increase", settings_step_cb, ide, (uintptr_t)inc_id);
+}
+
+static void add_settings_stepper(wui_tk_widget *parent, const char *label,
+                                 const char *desc, const char *value_text,
+                                 int dec_id, int inc_id, wsap_ide *ide)
+{
+    wui_tk_widget *ctrl = add_settings_row(parent, label, desc);
+    add_stepper_controls(ctrl, value_text, dec_id, inc_id, ide);
+}
+
+static void open_font_picker(wui_tk_button *button, void *ud)
+{
+    wsap_modals_open(ud, (wsap_modal_kind)(uintptr_t)wui_tk_button_widget(button)->userdata);
+}
+
+static void add_font_row(wui_tk_widget *parent, wsap_ide *ide, wsap_modal_kind kind,
+                         const char *title, const char *description, const char *family,
+                         float size, int dec_id)
+{
+    wui_tk_widget *ctrl = add_settings_row(parent, title, description);
+    if (!ctrl) return;
+    wui_tk_widget_set_class(ctrl, "ide-settings-ctrl ide-font-controls");
+    const char *label = wsap_font_family_label(kind, family);
+    add_btn(ctrl, label, "ide-btn-compact ide-font-choice", open_font_picker, ide, (uintptr_t)kind);
+    char value[24];
+    snprintf(value, sizeof(value), "%.0f px", size);
+    add_stepper_controls(ctrl, value, dec_id, dec_id + 1, ide);
 }
 
 struct settings_choice {
@@ -7720,17 +7750,19 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
         add_settings_toggle(body, "Dark Mode",
                             "Switch between dark and light variants of the active theme",
                             ide->settings.dark_mode, 0, ide);
+        add_settings_toggle(body, "VSync",
+                            "Synchronize frames with the display refresh rate on next launch",
+                            ide->settings.vsync, 16, ide);
         add_settings_toggle(body, "Server-side decorations",
                             "Use compositor-drawn window decorations; takes effect next launch",
                             ide->settings.server_side_decorations, 13, ide);
-        snprintf(val, sizeof(val), "%.0f px", ide->settings.ui_font_size);
-        add_settings_stepper(body, "UI Font Size",
-                             "Text size for menus, tabs, sidebar panels, and dialogs",
-                             val, 0, 1, ide);
-        snprintf(val, sizeof(val), "%.0f px", ide->settings.buffer_font_size);
-        add_settings_stepper(body, "Buffer Font Size",
-                             "Text size for code editors and integrated terminals",
-                             val, 2, 3, ide);
+        add_settings_section(body, "Fonts");
+        add_font_row(body, ide, WSAP_MODAL_UI_FONT, "UI Font", "Menus, tabs, panels, and dialogs",
+                     ide->settings.ui_font_family, ide->settings.ui_font_size, 0);
+        add_font_row(body, ide, WSAP_MODAL_BUFFER_FONT, "Buffer Font", "Code editors and symbol search",
+                     ide->settings.buffer_font_family, ide->settings.buffer_font_size, 2);
+        add_font_row(body, ide, WSAP_MODAL_TERMINAL_FONT, "Terminal Font", "Terminal tabs and docked terminals",
+                     ide->settings.terminal_font_family, ide->settings.terminal_font_size, 17);
         add_settings_fps_overlay(body, ide);
         break;
     }
@@ -7761,8 +7793,11 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
                             "Show a scaled code overview along the right edge of wide editors",
                             ide->settings.show_minimap, 12, ide);
         add_settings_toggle(body, "Vim Mode",
-                            "Enable modal normal, insert, and visual editing keys",
+                            "Use modal editing, g d for definitions, and Ctrl+O / Ctrl+I for jump history",
                             ide->settings.vim_mode, 11, ide);
+        add_settings_toggle(body, "Zed Shortcuts",
+                            "Use directional pane keys, Ctrl+Tab switching, and extra Vim text objects",
+                            ide->settings.zed_shortcuts, 15, ide);
         static const struct settings_choice whitespaces[] = {
             { "Selection", WSAP_SHOW_WHITESPACES_SELECTION },
             { "None", WSAP_SHOW_WHITESPACES_NONE },
@@ -7907,7 +7942,7 @@ void wsap_panels_settings_set_nav_collapsed(wsap_ide *ide, bool collapsed)
         return;
     }
     ps->settings_nav_collapsed[cat] = collapsed;
-    refresh_settings_view(ide);
+    wsap_panels_refresh_settings(ide);
 }
 
 /* --- Keymap Editor view --- */
@@ -8636,15 +8671,17 @@ static wui_tk_widget *app_menu_anchor(const wsap_ide *ide, int menu_index)
     return NULL;
 }
 
-void wsap_panels_open_app_menu(wsap_ide *ide, int menu_index)
+bool wsap_panels_invoke_menu(wsap_ide *ide, int32_t action_id)
 {
-    if (!ide || !ide->window) {
-        return;
-    }
-    ide->app_menu_index = menu_index;
+    wui_tk_action action = { .kind = WUI_TK_ACTION_ACTIVATE, .id = action_id };
+    return menu_action_cb(NULL, &action, ide);
+}
 
+void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *menu)
+{
+    menu->count = 0;
     size_t rc = ide->project ? wsap_project_root_count(ide->project) : 0u;
-    wui_tk_menu_item file_items[20];
+    wui_tk_menu_item *file_items = menu->items;
     int fc = 0;
     file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("New File", WSAP_ACT_WORKSPACE_NEW_FILE);
     file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("New Window", WSAP_ACT_WORKSPACE_NEW_WINDOW);
@@ -8677,7 +8714,7 @@ void wsap_panels_open_app_menu(wsap_ide *ide, int menu_index)
         MENU_SEP(),
         MENU_ITEM("Find", WSAP_ACT_BUFFER_SEARCH_DEPLOY),
         MENU_ITEM("Replace", WSAP_ACT_BUFFER_SEARCH_DEPLOY_REPLACE),
-        MENU_ITEM("Find in Project", WSAP_ACT_PROJECT_SEARCH_OPEN_TEXT_FINDER),
+        MENU_ITEM("Find in Project", WSAP_ACT_PANE_DEPLOY_SEARCH),
         MENU_SEP(),
         MENU_ITEM("Toggle Comment", WSAP_ACT_EDITOR_TOGGLE_COMMENTS),
         MENU_ITEM("Toggle Block Comment", WSAP_ACT_EDITOR_TOGGLE_BLOCK_COMMENTS),
@@ -8795,6 +8832,23 @@ void wsap_panels_open_app_menu(wsap_ide *ide, int menu_index)
     default: return;
     }
 
+    if ((size_t)count > sizeof(menu->items) / sizeof(menu->items[0])) return;
+    if (items != menu->items) memcpy(menu->items, items, (size_t)count * sizeof(*items));
+    menu->count = count;
+}
+
+void wsap_panels_open_app_menu(wsap_ide *ide, int menu_index)
+{
+    if (!ide || !ide->window || menu_index < 0 || menu_index >= WSAP_APP_MENU_COUNT) return;
+    ide->app_menu_index = menu_index;
+#ifdef __APPLE__
+    if (ide->native_menu) {
+        wsap_macos_menu_open(ide, menu_index);
+        return;
+    }
+#endif
+    wsap_app_menu menu;
+    wsap_panels_build_app_menu(ide, menu_index, &menu);
     wui_tk_vec2i pos = { 12 + menu_index * 52, 32 };
     wui_tk_widget *anchor = app_menu_anchor(ide, menu_index);
     if (anchor) {
@@ -8803,7 +8857,7 @@ void wsap_panels_open_app_menu(wsap_ide *ide, int menu_index)
             pos = (wui_tk_vec2i){ b.x, b.y + b.height };
         }
     }
-    if (wui_tk_yasl_menu_open(ide->window, items, count, pos, menu_action_cb, NULL, ide)) {
+    if (wui_tk_yasl_menu_open(ide->window, menu.items, menu.count, pos, menu_action_cb, NULL, ide)) {
         ide->app_menu_active = true;
         wui_tk_yasl_menu_set_escape(ide->window, menu_bar_escape_cb, ide);
     }

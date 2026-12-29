@@ -4,15 +4,24 @@ ui_src = files(
     'dispatch.c',
     'dnd.c',
     'editor_view.c',
+    'git_blame.c',
     'icons.c',
     'modals.c',
+    'symbol_picker.c',
     'mono.c',
     'panels.c',
     'terminal_view.c',
     'theme.c',
+    'theme_catalog.c',
+    'theme_import.c',
+    'theme_library.c',
     'viewer_widgets.c',
     'workspace.c',
 )
+
+if system == 'darwin'
+    ui_src += files('menu_macos.m')
+endif
 
 if use_appkit_icons
     ui_src += files('icons_macos.m')
