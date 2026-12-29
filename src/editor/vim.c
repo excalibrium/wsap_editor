@@ -612,22 +612,10 @@ static bool find_text_object(const struct editor_text *text, uint64_t off,
         return true;
     }
 
-    char open_ch = 0, close_ch = 0;
-    if (kind == '(' || kind == ')' || kind == 'b') {
-        open_ch = '(';
-        close_ch = ')';
-    } else if (kind == '{' || kind == '}' || kind == 'B') {
-        open_ch = '{';
-        close_ch = '}';
-    } else if (kind == '[' || kind == ']') {
-        open_ch = '[';
-        close_ch = ']';
-    } else if (kind == '<' || kind == '>') {
-        open_ch = '<';
-        close_ch = '>';
-    } else {
-        return false;
-    }
+    char open_ch, close_ch;
+    if (kind == 'b') kind = '(';
+    if (kind == 'B') kind = '{';
+    if (!editor_delimiter_pair(kind, &open_ch, &close_ch)) return false;
 
     uint64_t win_start = off > 65536u ? off - 65536u : 0u;
     uint64_t win_end = total - off > 65536u ? off + 65536u : total;
@@ -705,17 +693,16 @@ static bool find_any_pair(const struct editor_text *text, uint64_t off, char kin
 
 static void change_surround(struct editor_document *doc, uint64_t off, char kind, uint32_t cp)
 {
-    const char *keys = "([{<)]}>\"'`";
-    const char *key = cp && cp < 128u ? strchr(keys, (char)cp) : NULL;
+    char open, close;
     uint64_t start, end;
-    if (!key || !find_any_pair(editor_document_text(doc), off, kind, true, &start, &end))
+    if (cp > 0x7f || !editor_delimiter_pair((char)cp, &open, &close) ||
+        !find_any_pair(editor_document_text(doc), off, kind, true, &start, &end))
         return;
     size_t length = 0u;
     char *span = copy_slice(editor_document_text(doc), start, end, &length);
     if (!span) return;
-    size_t i = (size_t)(key - keys);
-    span[0] = "([{<([{<\"'`"[i];
-    span[length - 1u] = ")]}>)]}>\"'`"[i];
+    span[0] = open;
+    span[length - 1u] = close;
     editor_document_break_undo(doc);
     editor_document_replace(doc, start, length, span, length);
     editor_document_break_undo(doc);
@@ -1420,6 +1407,41 @@ static void handle_operator_motion(struct wsap_vim_state *v, struct editor_docum
         reset_pending(v);
 }
 
+static void wrap_selection(struct wsap_vim_state *v, struct editor_document *doc,
+                           struct wsap_cursor *sel, char open, char close)
+{
+    const struct editor_text *text = editor_document_text(doc);
+    struct wsap_cursor inner = *sel;
+    bool forward = inner.head >= inner.anchor;
+    if (v->mode == WSAP_VIM_VISUAL_LINE) {
+        /* Linewise selections include the final line terminator. Keep that
+         * terminator outside the pair, including when it is CRLF. */
+        uint64_t last = forward ? v->visual_head : v->visual_anchor;
+        uint32_t row;
+        struct editor_line line;
+        if (!editor_text_locate(text, last, &row, NULL) ||
+            !editor_text_line(text, row, &line)) return;
+        if (forward) inner.head = line.start + line.length;
+        else inner.anchor = line.start + line.length;
+    }
+    if (!wsap_edit_wrap_selections(&inner, 1, doc, open, close)) return;
+    *sel = inner;
+    reset_pending(v);
+    if (wsap_vim_is_normal(v) || wsap_cursor_empty(inner)) {
+        v->mode = WSAP_VIM_NORMAL;
+        return;
+    }
+    /* The inner range is now characterwise. Vim's high endpoint is the
+     * start of its last character, while the editor uses an exclusive end. */
+    uint64_t start = wsap_cursor_start(inner);
+    uint64_t last = utf8_prev(text, wsap_cursor_end(inner));
+    if (last > start && byte_at(text, last) == '\n' && byte_at(text, last - 1) == '\r')
+        --last;
+    v->mode = WSAP_VIM_VISUAL;
+    v->visual_anchor = forward ? start : last;
+    v->visual_head = forward ? last : start;
+}
+
 /* Return false for keys shared with Normal mode, such as motions and g. */
 static bool handle_visual_key(struct wsap_vim_state *v, struct editor_document *doc,
                               struct wsap_cursor *sel, uint32_t cp)
@@ -1552,6 +1574,7 @@ static struct wsap_vim_result handle_edit_key(struct wsap_vim_state *v,
             if (!editor_document_undo(doc, &range)) {
                 break;
             }
+            v->mode = WSAP_VIM_NORMAL;
             set_caret(sel, clamp_off_for_mode(v, editor_document_text(doc), range.offset), false);
         }
         reset_pending(v);
@@ -1801,6 +1824,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                 if (!editor_document_redo(doc, &range)) {
                     break;
                 }
+                v->mode = WSAP_VIM_NORMAL;
                 set_caret(sel, clamp_off_for_mode(v, editor_document_text(doc), range.offset),
                           false);
             }
@@ -1843,6 +1867,15 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
     }
 
     if (wsap_vim_is_visual(v) && handle_visual_key(v, doc, sel, cp)) return res;
+
+    /* Give pending motions, text objects, and Visual indentation precedence.
+     * The mouse can also leave a selection while Vim stays in Normal mode. */
+    char open, close;
+    if ((!wsap_cursor_empty(*sel) || wsap_vim_is_visual(v)) && cp <= 0x7f &&
+        editor_delimiter_pair((char)cp, &open, &close)) {
+        wrap_selection(v, doc, sel, open, close);
+        return res;
+    }
 
     if (cp == 'G') {
         uint32_t line = jump_line(v, text, true);

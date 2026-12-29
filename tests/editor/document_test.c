@@ -252,6 +252,35 @@ static void test_permissions(const char *directory)
     unlink(path);
 }
 
+static void test_journal_grouped_insertions(const char *directory)
+{
+    char path[PATH_MAX], journal[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "pairs.txt");
+    test_path_join(journal, sizeof(journal), directory, "pairs.journal");
+    test_write_string(path, "aa bb\n");
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_open(doc, path));
+    assert(editor_document_journal_attach(doc, journal));
+    uint64_t revision = editor_document_revision(doc);
+    const struct editor_insertion edits[] = {
+        {0, "[", 1}, {2, "]", 1}, {3, "[", 1}, {5, "]", 1},
+    };
+    assert(editor_document_insert_many(doc, edits, 4));
+    assert(editor_document_revision(doc) == revision + 1);
+    assert(editor_document_modified(doc) && editor_document_journal_ok(doc));
+    expect_document(doc, "[aa] [bb]\n");
+    editor_document_destroy(doc);
+    expect_file(path, "aa bb\n");
+    doc = editor_document_create();
+    assert(editor_document_restore(doc, journal, NULL, NULL) == EDITOR_JOURNAL_OK);
+    expect_document(doc, "[aa] [bb]\n");
+    assert(editor_document_save(doc));
+    expect_file(path, "[aa] [bb]\n");
+    editor_document_destroy(doc);
+    unlink(journal);
+    unlink(path);
+}
+
 static void test_journal_restore(const char *directory)
 {
     char path[PATH_MAX];
@@ -687,6 +716,7 @@ int main(void)
     test_external_change(directory);
     test_permissions(directory);
     test_journal_restore(directory);
+    test_journal_grouped_insertions(directory);
     test_journal_restore_deletes(directory);
     test_journal_restore_bom(directory);
     test_journal_restore_bom_clean(directory);

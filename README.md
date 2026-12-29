@@ -74,6 +74,7 @@ The editor requests client-side decorations by default. To change the next launc
 |---|---|
 | Use the macOS menu bar | File, Edit, Selection, View, Go, Debug, Terminal, and Help appear in the system menu bar. The application and Window menus retain their macOS commands. |
 | Find text | Command+F focuses Find in the current buffer. Command+Shift+F opens Search in the left sidebar and selects the current project query. The two searches have independent options. |
+| Wrap selected text | Type either side of `()`, `[]`, `{}`, or `<>`, a single or double quote, or a backtick. Each selection stays inside its pair so you can nest another pair. Undo removes one layer across all selections. |
 | Inspect a commit | In **Git → History**, click a commit or use ↑/↓ and Enter. The button beside the branch opens the commit graph. Both views open the message, changed files, and patch in a read-only tab. Merge patches compare against the first parent. Large previews stop at 2 MiB and show a truncation notice. |
 | Configure VSync | **Settings → Appearance → VSync** synchronizes frames with the display refresh rate by default. Save settings and relaunch to apply a change. The launch flags `--vsync` and `--no-vsync` override this setting. |
 | Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
@@ -108,6 +109,7 @@ Turn on **Settings → Editor → Vim Mode** and click **Save Settings**. Press 
 | `*`, `#` | Show the word under the cursor in Find and jump forward or backward. Matching is case-sensitive. Use `g*` or `g#` to include partial matches. Press Escape to close Find and clear highlights. |
 | `n`, `N` | Repeat the search in the same or opposite direction. Counts work with search motions, including `2*`. |
 | `v`, `V` | Select characters or whole lines. The selection includes the character under the block cursor. Arrow keys move the active end. |
+| `viw)`, `V]` | Wrap a word in parentheses or a line in square brackets. Linewise wrapping keeps the final line break outside the pair. In Visual mode, `<` and `>` still adjust indentation. |
 | Visual `gA` | Enter Insert mode with a cursor at the end of each selected line. For example, `VjgA` lets you append to two lines at once. |
 | `yiw`, `yy`, visual `y` | Copy the inner word, line, or selection to the system clipboard and Vim register. Use `p` or `P` to paste the register. Deletes and changes leave the system clipboard alone. |
 | Visual `p`, `P` | Replace the selection. Lowercase `p` keeps the displaced text in the register. Uppercase `P` preserves the original register for repeated pastes. |

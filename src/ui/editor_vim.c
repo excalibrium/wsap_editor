@@ -82,6 +82,17 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
     struct wsap_vim_state *vim = view->vim;
     enum wsap_vim_mode previous = vim->mode;
     uint64_t origin = wsap_editor_view_caret_offset(view);
+    /* Normal mode can also have multiple selections made by the host.
+     * Handle those before reducing a Vim command to the primary cursor. */
+    if (view->cursors.count > 1 && wsap_vim_is_normal(vim) &&
+        !ctrl && !alt && special == WSAP_VIM_KEY_NONE &&
+        !vim->pending_argument && !vim->pending_op && !vim->pending_count &&
+        wsap_edit_try_wrap(&view->cursors, view->doc, cp)) {
+        wsap_editor_view_popup_dismiss(view);
+        wsap_editor_view_notify_change(view);
+        wsap_editor_view_refresh_caret(view);
+        return true;
+    }
     struct wsap_cursor selection = *wsap_cursors_primary(&view->cursors);
     struct wsap_vim_result result = wsap_vim_handle_key(vim, view->doc, &selection,
                                                        cp, special, ctrl, alt);

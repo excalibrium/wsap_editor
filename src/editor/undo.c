@@ -2,6 +2,7 @@
 
 #include "editor/undo.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +139,9 @@ static void update_node_label(struct editor_undo_node *node)
     } else if (total_ins > 0u && total_rem > 0u) {
         snprintf(node->label, sizeof(node->label), "Replace %lluB -> %lluB",
                  (unsigned long long)total_rem, (unsigned long long)total_ins);
+    } else if (total_ins > 0u && g->count > 1) {
+        snprintf(node->label, sizeof(node->label), "Insert %lluB",
+                 (unsigned long long)total_ins);
     } else if (total_ins > 0u) {
         char preview[28];
         format_preview(g->changes[0].insert, g->changes[0].insert_length, preview);
@@ -230,6 +234,40 @@ static void init_root_node(struct editor_undo_node *root)
     snprintf(root->label, sizeof(root->label), "Initial");
 }
 
+/* On success the new branch owns the group's changes. */
+static bool push_group(struct editor_undo *undo, struct editor_group group)
+{
+    if (undo->count == undo->capacity) {
+        size_t capacity = undo->capacity ? undo->capacity * 2u : 16u;
+        struct editor_undo_node *grown =
+            realloc(undo->nodes, capacity * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        undo->nodes = grown;
+        undo->capacity = capacity;
+    }
+    int32_t parent_id = undo->current;
+    int32_t new_id = (int32_t)undo->count;
+    struct editor_undo_node *parent = &undo->nodes[parent_id];
+    struct editor_undo_node *node = &undo->nodes[new_id];
+    *node = (struct editor_undo_node){
+        .group = group,
+        .parent_id = parent_id,
+        .active_child = -1,
+        .prev_parent_active_child = parent->active_child,
+        .depth = parent->depth + 1u,
+        .child_count = 0u,
+        .timestamp_ms = now_epoch_ms(),
+    };
+    update_node_label(node);
+    parent->active_child = new_id;
+    parent->child_count++;
+    undo->count++;
+    undo->current = new_id;
+    return true;
+}
+
 static bool undo_record(struct editor_undo *undo, enum editor_edit_kind kind,
                         uint64_t offset, const char *remove, size_t remove_length,
                         const char *insert, size_t insert_length)
@@ -248,38 +286,12 @@ static bool undo_record(struct editor_undo *undo, enum editor_edit_kind kind,
             return true;
         }
     }
-    if (undo->count == undo->capacity) {
-        size_t capacity = undo->capacity ? undo->capacity * 2u : 16u;
-        struct editor_undo_node *grown =
-            realloc(undo->nodes, capacity * sizeof(*grown));
-        if (!grown) {
-            return false;
-        }
-        undo->nodes = grown;
-        undo->capacity = capacity;
-    }
-    int32_t parent_id = undo->current;
-    int32_t new_id = (int32_t)undo->count;
-    struct editor_undo_node *parent = &undo->nodes[parent_id];
-    struct editor_undo_node *node = &undo->nodes[new_id];
-    *node = (struct editor_undo_node){
-        .group = { .kind = kind },
-        .parent_id = parent_id,
-        .active_child = -1,
-        .prev_parent_active_child = parent->active_child,
-        .depth = parent->depth + 1u,
-        .child_count = 0u,
-        .timestamp_ms = now_epoch_ms(),
-    };
-    if (!group_add(&node->group, offset, remove, remove_length, insert, insert_length)) {
-        *node = (struct editor_undo_node){0};
+    struct editor_group group = { .kind = kind };
+    if (!group_add(&group, offset, remove, remove_length, insert, insert_length) ||
+        !push_group(undo, group)) {
+        group_free(&group);
         return false;
     }
-    update_node_label(node);
-    parent->active_child = new_id;
-    parent->child_count++;
-    undo->count++;
-    undo->current = new_id;
     return true;
 }
 
@@ -402,6 +414,12 @@ static struct editor_edit_range group_range(const struct editor_group *group,
     uint64_t start = group->changes[0].offset;
     uint64_t insert = 0;
     uint64_t remove = 0;
+    /* A multi-insert command records the rightmost edit first. The range
+     * spans the unchanged text between the outermost insertions as well. */
+    if (group->kind == EDITOR_EDIT_COMMAND && group->count > 1) {
+        start = group->changes[group->count - 1].offset;
+        insert = remove = group->changes[0].offset - start;
+    }
     for (int i = 0; i < group->count; i++) {
         const struct editor_change *change = &group->changes[i];
         if (group->kind == EDITOR_EDIT_DELETE && change->offset < start) {
@@ -448,6 +466,36 @@ static bool apply_group_redo(const struct editor_group *group, struct editor_tex
         }
     }
     return true;
+}
+
+bool editor_undo_insert_many(struct editor_undo *undo, struct editor_text *text,
+                             const struct editor_insertion *items, size_t count)
+{
+    if (!undo || !text || !items || !count || count > INT_MAX) return false;
+    uint64_t total = editor_text_length(text);
+    uint64_t limit = total;
+    struct editor_group group = {
+        .kind = EDITOR_EDIT_COMMAND, .closed = true, .capacity = (int)count,
+        .changes = calloc(count, sizeof(struct editor_change)),
+    };
+    if (!group.changes) return false;
+    for (size_t i = count; i > 0; --i) {
+        const struct editor_insertion *item = &items[i - 1];
+        if (item->offset > limit || !item->bytes || !item->length ||
+            item->length > UINT64_MAX - total ||
+            !group_add(&group, item->offset, NULL, 0, item->bytes, item->length)) {
+            group_free(&group);
+            return false;
+        }
+        limit = item->offset;
+        total += item->length;
+    }
+    if (apply_group_redo(&group, text)) {
+        if (push_group(undo, group)) return true;
+        (void)apply_group_undo(&group, text);
+    }
+    group_free(&group);
+    return false;
 }
 
 bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text,

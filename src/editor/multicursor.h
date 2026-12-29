@@ -400,6 +400,15 @@ size_t wsap_cursors_select_all_matches(struct wsap_cursors *cursors,
 
 /* --- Multi-cursor editing --- */
 
+/* Handle a typed delimiter when at least one cursor has selected text. */
+bool wsap_edit_try_wrap(struct wsap_cursors *cursors, struct editor_document *doc,
+                        uint32_t typed);
+
+/* Surround sorted, non-overlapping ranges in one undo step. Keep each
+ * selection's direction and leave empty carets inside their pair. */
+bool wsap_edit_wrap_selections(struct wsap_cursor *items, size_t count,
+                               struct editor_document *doc, char open, char close);
+
 /* Replaces each cursor's selection with len bytes from utf8 in descending byte
  * order and collapses each cursor to the end of its inserted bytes. Returns
  * false on document edit failure. */

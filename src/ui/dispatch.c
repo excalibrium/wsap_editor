@@ -32,6 +32,7 @@
 #include "ide/viewers.h"
 #include "terminal/terminal.h"
 #include "ui/editor_view.h"
+#include "ui/editor_vim.h"
 #include "ui/git_blame.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -3531,6 +3532,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (ev && ev->doc && !ev->read_only) {
             struct editor_edit_range range = { 0 };
             if (editor_document_undo(ev->doc, &range)) {
+                wsap_editor_vim_cancel_visual(ev);
                 uint64_t off = range.offset + range.length;
                 wsap_cursors_set(&ev->cursors, off, off);
                 wsap_cursors_normalize(&ev->cursors, ev->doc);
@@ -3544,6 +3546,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (ev && ev->doc && !ev->read_only) {
             struct editor_edit_range range = { 0 };
             if (editor_document_redo(ev->doc, &range)) {
+                wsap_editor_vim_cancel_visual(ev);
                 uint64_t off = range.offset + range.length;
                 wsap_cursors_set(&ev->cursors, off, off);
                 wsap_cursors_normalize(&ev->cursors, ev->doc);

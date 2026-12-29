@@ -17,6 +17,13 @@ struct editor_edit_range {
     uint64_t length;
 };
 
+/* One insertion at a byte offset in the original text. */
+struct editor_insertion {
+    uint64_t offset;
+    const char *bytes;
+    size_t length;
+};
+
 /* How an edit joins the undo history. */
 enum editor_edit_kind {
     /* Text typed at the caret. Adjacent typing joins one undo group. */
@@ -38,6 +45,11 @@ bool editor_undo_replace(struct editor_undo *undo, struct editor_text *text,
                          enum editor_edit_kind kind, uint64_t offset,
                          uint64_t remove, const char *insert,
                          size_t insert_length);
+
+/* Apply nonempty insertions sorted by increasing offset as one command.
+ * Insertions at the same offset appear in the supplied order. */
+bool editor_undo_insert_many(struct editor_undo *undo, struct editor_text *text,
+                             const struct editor_insertion *items, size_t count);
 
 /* Reverses the last group. `range` is optional: it reports the text range that
  * the operation changed. */

@@ -64,6 +64,19 @@ bool editor_bracket_closes(enum editor_bracket_kind kind, char c)
     return kind != EDITOR_BRACKET_NONE && editor_bracket_close(kind) == c;
 }
 
+bool editor_delimiter_pair(char typed, char *open, char *close)
+{
+    if (typed == '"' || typed == '\'' || typed == '`') {
+        *open = *close = typed;
+        return true;
+    }
+    enum editor_bracket_kind kind = editor_bracket_kind(typed);
+    if (kind == EDITOR_BRACKET_NONE) return false;
+    *open = editor_bracket_open(kind);
+    *close = editor_bracket_close(kind);
+    return true;
+}
+
 static bool is_opening(char c)
 {
     return c == '(' || c == '[' || c == '{' || c == '<';

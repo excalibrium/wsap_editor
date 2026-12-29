@@ -4185,12 +4185,6 @@ static bool apply_auto_close_char(wsap_editor_view *view, char typed)
     if (!is_quote && !is_open_b && !is_close_b) {
         return false;
     }
-    for (size_t i = 0u; i < view->cursors.count; i++) {
-        if (wsap_cursor_start(view->cursors.items[i]) != wsap_cursor_end(view->cursors.items[i])) {
-            return false;
-        }
-    }
-
     const struct editor_text *txt = editor_document_text(view->doc);
     uint64_t total_len = editor_text_length(txt);
     char pair[2] = { typed, '\0' };
@@ -7715,6 +7709,12 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             bool single_ascii = (ev->data.text.len == 1u && (unsigned char)ev->data.text.data[0] < 0x80u);
             char typed = single_ascii ? ev->data.text.data[0] : '\0';
+            if (single_ascii && wsap_edit_try_wrap(&view->cursors, view->doc, typed)) {
+                wsap_editor_view_popup_dismiss(view);
+                wsap_editor_view_notify_change(view);
+                wsap_editor_view_refresh_caret(view);
+                return true;
+            }
             if (!(single_ascii && apply_auto_close_char(view, typed))) {
                 wsap_edit_insert(&view->cursors, view->doc, ev->data.text.data, ev->data.text.len);
             }

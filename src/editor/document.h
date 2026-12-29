@@ -52,6 +52,9 @@ bool editor_document_replace(struct editor_document *document, uint64_t offset,
                              size_t insert_length);
 bool editor_document_insert(struct editor_document *document, uint64_t offset,
                             const char *bytes, size_t length);
+/* Insert in ascending original byte-offset order with one revision and undo step. */
+bool editor_document_insert_many(struct editor_document *document,
+                                 const struct editor_insertion *items, size_t count);
 bool editor_document_delete(struct editor_document *document, uint64_t offset,
                             uint64_t length);
 

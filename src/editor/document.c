@@ -293,12 +293,19 @@ void editor_document_set_encoding(struct editor_document *document,
     document->encoding = encoding;
 }
 
-static void note_edit(struct editor_document *document, uint64_t before, uint64_t after)
+static void note_edit(struct editor_document *document, uint64_t total, uint64_t offset,
+                      uint64_t remove, const char *insert, size_t insert_length)
 {
-    if (before < document->utf8_prefix)
-        document->utf8_prefix = (size_t)before;
+    uint64_t after = total - offset - remove;
+    if (offset < document->utf8_prefix)
+        document->utf8_prefix = (size_t)offset;
     if (after < document->utf8_suffix)
         document->utf8_suffix = (size_t)after;
+    if (document->snippets)
+        wsap_snippets_adjust_edit(document->snippets, offset, remove, insert_length);
+    if (document->journal && document->journal_ok &&
+        !editor_journal_edit(document->journal, offset, remove, insert, insert_length))
+        document->journal_ok = false;
 }
 
 bool editor_document_replace(struct editor_document *document, uint64_t offset,
@@ -313,14 +320,8 @@ bool editor_document_replace(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_TYPING,
                              offset, remove, insert, insert_length))
         return false;
-    note_edit(document, offset, total - offset - remove);
-    if (document->snippets)
-        wsap_snippets_adjust_edit(document->snippets, offset, remove,
-                                  insert_length);
+    note_edit(document, total, offset, remove, insert, insert_length);
     document->revision++;
-    if (document->journal && document->journal_ok &&
-        !editor_journal_edit(document->journal, offset, remove, insert, insert_length))
-        document->journal_ok = false;
     return true;
 }
 
@@ -328,6 +329,22 @@ bool editor_document_insert(struct editor_document *document, uint64_t offset,
                             const char *bytes, size_t length)
 {
     return editor_document_replace(document, offset, 0, bytes, length);
+}
+
+bool editor_document_insert_many(struct editor_document *document,
+                                 const struct editor_insertion *items, size_t count)
+{
+    if (!document) return false;
+    uint64_t total = editor_text_length(document->text);
+    if (!editor_undo_insert_many(document->undo, document->text, items, count)) return false;
+    /* Replay the same descending offsets for snippets and journal recovery. */
+    for (size_t i = count; i > 0; --i) {
+        const struct editor_insertion *item = &items[i - 1];
+        note_edit(document, total, item->offset, 0, item->bytes, item->length);
+        total += item->length;
+    }
+    document->revision++;
+    return true;
 }
 
 bool editor_document_delete(struct editor_document *document, uint64_t offset,
@@ -341,13 +358,8 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
     if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_DELETE,
                              offset, length, NULL, 0))
         return false;
-    note_edit(document, offset, total - offset - length);
-    if (document->snippets)
-        wsap_snippets_adjust_edit(document->snippets, offset, length, 0);
+    note_edit(document, total, offset, length, NULL, 0);
     document->revision++;
-    if (document->journal && document->journal_ok &&
-        !editor_journal_edit(document->journal, offset, length, NULL, 0))
-        document->journal_ok = false;
     return true;
 }
 

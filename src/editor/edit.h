@@ -49,6 +49,9 @@ char editor_bracket_close(enum editor_bracket_kind kind);
 /* The character that opens a bracket of the kind. */
 char editor_bracket_open(enum editor_bracket_kind kind);
 
+/* Either side of a bracket pair, or a symmetric quote, can surround text. */
+bool editor_delimiter_pair(char typed, char *open, char *close);
+
 /* Finds the bracket that pairs with the bracket at `offset`. The search skips a
  * bracket inside a quoted string when the language has quotes. It returns
  * false when the text holds no pair. */

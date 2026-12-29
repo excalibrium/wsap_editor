@@ -71,13 +71,19 @@ static void test_default_shortcuts(const char *root)
     wsap_ide_destroy(&ide);
 }
 
-static void check_editor(const wsap_editor_view *view, const char *expected, uint64_t caret)
+static void check_selection(const wsap_editor_view *view, const char *expected,
+                            uint64_t anchor, uint64_t head)
 {
     char *text = editor_text_dup(editor_document_text(view->doc), NULL);
     assert(text && strcmp(text, expected) == 0);
     free(text);
     const struct wsap_cursor *cursor = wsap_cursors_primary_const(&view->cursors);
-    assert(cursor && cursor->head == caret && cursor->anchor == caret);
+    assert(cursor && cursor->head == head && cursor->anchor == anchor);
+}
+
+static void check_editor(const wsap_editor_view *view, const char *expected, uint64_t caret)
+{
+    check_selection(view, expected, caret, caret);
 }
 
 static void type_keys(wsap_editor_view *view, const char *keys)
@@ -254,6 +260,95 @@ static void test_caret_navigation(const char *root)
     wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_DOWN, NULL));
     assert(!ev->popup_visible);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_selection_wrapping(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "wrap.txt");
+    const char *sample = "X é\nβ Y";
+    test_write_string(path, sample);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = false;
+    wsap_editor_view *ev = wsap_ide_open_file(&ide, path, 1, 1)->editor;
+    const char *pairs[] = {"()", "[]", "{}", "<>", "''", "\"\"", "``"};
+    for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+        char expected[32];
+        snprintf(expected, sizeof(expected), "X %cé\nβ%c Y", pairs[i][0], pairs[i][1]);
+        for (int side = 0; side < 2; ++side) {
+            wsap_cursors_set(&ev->cursors, 7, 2);
+            type_keys(ev, (char[]){pairs[i][side], 0});
+            check_selection(ev, expected, 8, 3);
+            assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+            check_editor(ev, sample, 7);
+            assert(!editor_document_modified(ev->doc));
+        }
+    }
+    wsap_cursors_set(&ev->cursors, 2, 4);
+    assert(wsap_cursors_add(&ev->cursors, (struct wsap_cursor){.anchor = 7, .head = 5}, ev->doc));
+    type_keys(ev, "]");
+    check_selection(ev, "X [é]\n[β] Y", 10, 8);
+    assert(ev->cursors.count == 2 && ev->cursors.primary == 1);
+    assert(ev->cursors.items[0].anchor == 3 && ev->cursors.items[0].head == 5);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+    check_editor(ev, sample, 7);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_REDO, NULL));
+    check_editor(ev, "X [é]\n[β] Y", 11);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+
+    /* Pasting a delimiter still replaces text. Read-only buffers ignore typing. */
+    wsap_cursors_set(&ev->cursors, 2, 4);
+    ev->read_only = true;
+    wui_tk_ui_event input = wui_tk_ui_event_text("(", 1, 0);
+    wui_tk_widget_event(&ev->widget, &input);
+    check_selection(ev, sample, 2, 4);
+    ev->read_only = false;
+    input = wui_tk_ui_event_paste("(", 1, 0);
+    assert(wui_tk_widget_event(&ev->widget, &input));
+    check_editor(ev, "X (\nβ Y", 3);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+    wsap_cursors_set(&ev->cursors, 9, 9);
+    type_keys(ev, "(");
+    check_editor(ev, "X é\nβ Y()", 10);
+    type_keys(ev, ")");
+    check_editor(ev, "X é\nβ Y()", 11);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+    check_editor(ev, sample, 9);
+
+    ide.settings.vim_mode = true;
+    wsap_ide_sync_editor_vim(&ide, ev);
+    /* Keep a second, empty caret inside its own pair in Normal mode. */
+    wsap_cursors_set(&ev->cursors, 2, 4);
+    assert(wsap_cursors_add(&ev->cursors, (struct wsap_cursor){.anchor = 8, .head = 8}, ev->doc));
+    type_keys(ev, "]");
+    check_editor(ev, "X [é]\nβ []Y", 11);
+    assert(ev->cursors.count == 2 && ev->cursors.items[0].head == 5);
+    type_keys(ev, "u");
+    check_editor(ev, sample, 2);
+    wsap_cursors_set(&ev->cursors, 2, 4);
+    type_keys(ev, "}");
+    check_selection(ev, "X {é}\nβ Y", 3, 5);
+    assert(wsap_vim_is_normal(ev->vim));
+    type_keys(ev, "u");
+    check_editor(ev, sample, 2);
+    type_keys(ev, "i");
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, WUI_TK_UI_MOD_SHIFT);
+    type_keys(ev, "(");
+    check_selection(ev, "X (é)\nβ Y", 3, 5);
+    assert(ev->vim->mode == WSAP_VIM_INSERT);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    type_keys(ev, "u");
+    check_editor(ev, sample, 2);
+    type_keys(ev, "v");
+    press_key(ev, WUI_TK_UI_KEY_CHAR, ')', WUI_TK_UI_MOD_SHIFT);
+    check_selection(ev, "X (é)\nβ Y", 3, 5);
+    assert(wsap_editor_view_caret_offset(ev) == 3);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+    assert(wsap_vim_is_normal(ev->vim));
+    check_editor(ev, sample, 2);
     wsap_ide_destroy(&ide);
 }
 
@@ -784,6 +879,7 @@ int main(void)
     test_search_shortcuts(root);
     test_caret_navigation(root);
     test_vim_key_delivery(root);
+    test_selection_wrapping(root);
     test_vim_append_to_lines(root);
     test_tab_focus(root);
     test_empty_splits();

@@ -403,6 +403,61 @@ static void capture_yank(void *ud, const char *text)
     strcpy(*copy, text);
 }
 
+static void expect_doc(const struct editor_document *doc, const char *expected)
+{
+    char *s = dup_doc(doc);
+    assert(!strcmp(s, expected));
+    free(s);
+}
+
+static void test_visual_wrap(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    set_doc(doc, &sel, "éλ next");
+    send_str(&v, doc, &sel, "yiwlvh)");
+    expect_doc(doc, "(éλ) next");
+    assert(v.mode == WSAP_VIM_VISUAL && sel.anchor == 5 && sel.head == 1);
+    assert(v.visual_anchor == 3 && v.visual_head == 1);
+    assert(!strcmp(v.yank_buf, "éλ"));
+    send_str(&v, doc, &sel, "o[");
+    expect_doc(doc, "([éλ]) next");
+    assert(sel.anchor == 2 && sel.head == 6);
+    assert(v.visual_anchor == 2 && v.visual_head == 4);
+    send_str(&v, doc, &sel, "u");
+    expect_doc(doc, "(éλ) next");
+    assert(v.mode == WSAP_VIM_NORMAL && sel.head == 1 && sel.anchor == 1);
+    send_key(&v, doc, &sel, 'r', WSAP_VIM_KEY_NONE, true);
+    expect_doc(doc, "([éλ]) next");
+
+    set_doc(doc, &sel, "one\r\ntwo\r\nthree");
+    send_str(&v, doc, &sel, "jVk}");
+    expect_doc(doc, "{one\r\ntwo}\r\nthree");
+    assert(v.mode == WSAP_VIM_VISUAL && sel.anchor == 9 && sel.head == 1);
+    send_str(&v, doc, &sel, "y");
+    assert(!v.yank_linewise && !strcmp(v.yank_buf, "one\r\ntwo"));
+    set_doc(doc, &sel, "\r\ntwo");
+    send_str(&v, doc, &sel, "V(");
+    expect_doc(doc, "()\r\ntwo");
+    assert(v.mode == WSAP_VIM_NORMAL && sel.anchor == 1 && sel.head == 1);
+
+    /* Motions and text objects get first claim on their delimiter. */
+    set_doc(doc, &sel, "(abc)");
+    send_str(&v, doc, &sel, "lvi(");
+    expect_doc(doc, "(abc)");
+    assert(sel.anchor == 1 && sel.head == 4);
+    send_str(&v, doc, &sel, "f)");
+    expect_doc(doc, "(abc)");
+    assert(v.visual_head == 4);
+    send_str(&v, doc, &sel, "`");
+    expect_doc(doc, "(`abc)`");
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
 static void test_visual_yank_and_put(void)
 {
     struct wsap_vim_state v;
@@ -548,6 +603,7 @@ int main(void)
 {
     test_yank_clipboard();
     test_visual_yank_and_put();
+    test_visual_wrap();
     test_word_search();
     test_navigation_and_pairs();
     test_disabled_and_null_safety();

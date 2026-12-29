@@ -1,4 +1,5 @@
 #include "editor/multicursor.h"
+#include "editor/edit.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -2053,6 +2054,45 @@ static bool apply_cursor_replace(struct wsap_cursors *cursors,
     cursors->items[idx].head = new_head;
     cursors->items[idx].has_preferred_col = false;
     shift_cursors_after(cursors, idx + 1, delta);
+    return true;
+}
+
+bool wsap_edit_try_wrap(struct wsap_cursors *cursors, struct editor_document *doc,
+                        uint32_t typed)
+{
+    char open, close;
+    if (!cursors || !doc || typed > 0x7f ||
+        !editor_delimiter_pair((char)typed, &open, &close)) return false;
+    for (size_t i = 0; i < cursors->count; ++i) {
+        if (wsap_cursor_empty(cursors->items[i])) continue;
+        /* Even on failure, never fall through to replacing selected text. */
+        wsap_edit_wrap_selections(cursors->items, cursors->count, doc, open, close);
+        return true;
+    }
+    return false;
+}
+
+bool wsap_edit_wrap_selections(struct wsap_cursor *items, size_t count,
+                               struct editor_document *doc, char open, char close)
+{
+    struct editor_insertion single[2];
+    if (!items || !count || count > SIZE_MAX / sizeof(single)) return false;
+    struct editor_insertion *edits = count == 1u ? single : malloc(count * sizeof(single));
+    if (!edits) return false;
+    for (size_t i = 0; i < count; ++i) {
+        edits[2 * i] = (struct editor_insertion){wsap_cursor_start(items[i]), &open, 1};
+        edits[2 * i + 1] = (struct editor_insertion){wsap_cursor_end(items[i]), &close, 1};
+    }
+    bool ok = editor_document_insert_many(doc, edits, 2 * count);
+    if (edits != single) free(edits);
+    if (!ok) return false;
+
+    for (size_t i = 0; i < count; ++i) {
+        /* Both delimiters of each earlier range, then our opening one. */
+        items[i].anchor += 2 * i + 1;
+        items[i].head += 2 * i + 1;
+        items[i].has_preferred_col = false;
+    }
     return true;
 }
 
