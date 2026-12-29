@@ -171,8 +171,7 @@ static void test_c_parse_folds_symbols_and_ast(void)
     (void)wsap_syntax_select_next(syn, s, e, &nx_s, &nx_e);
     (void)wsap_syntax_select_prev(syn, nx_s, nx_e, &nx_s, &nx_e);
 
-    /* Incremental edit notification followed by reparse. */
-    wsap_syntax_edit(syn, off, off + 1, off + 2, 9, 15, 9, 16, 9, 17);
+    /* A second parse reuses the tree of the first one. */
     const char *edited =
         "#include <stdio.h>\n"
         "struct Pair {\n"
@@ -717,6 +716,164 @@ static void test_nested_symbols_python_and_brace_languages(void)
     wsap_syntax_destroy(syn);
 }
 
+static uint32_t next_random(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return *state >> 8;
+}
+
+/* Requires the results of syn, which saw every edit, to equal those of a new
+ * engine that sees only text. */
+static void check_same_as_new_parse(struct wsap_syntax *syn, enum wsap_lang lang,
+                                    const char *text, size_t len,
+                                    bool structure)
+{
+    struct wsap_syntax *fresh = wsap_syntax_create(lang);
+    assert(fresh && wsap_syntax_parse(fresh, text, len));
+    uint32_t line = 0;
+    for (size_t at = 0; at <= len; line++) {
+        const char *nl = memchr(text + at, '\n', len - at);
+        size_t end = nl ? (size_t)(nl - text) : len;
+        struct wsap_tok a[256], b[256];
+        size_t na = wsap_syntax_tokens_for_line(syn, line, (uint32_t)at,
+                                                (uint32_t)(end - at), text + at,
+                                                a, 256);
+        size_t nb = wsap_syntax_tokens_for_line(fresh, line, (uint32_t)at,
+                                                (uint32_t)(end - at), text + at,
+                                                b, 256);
+        assert(na == nb);
+        for (size_t i = 0; i < na; i++) {
+            assert(a[i].start == b[i].start && a[i].len == b[i].len &&
+                   a[i].kind == b[i].kind);
+        }
+        at = end + 1;
+    }
+    if (structure) {
+        static struct wsap_syntax_fold fa[4096], fb[4096];
+        size_t nf = wsap_syntax_folds(syn, fa, 4096);
+        assert(nf == wsap_syntax_folds(fresh, fb, 4096) && nf <= 4096);
+        for (size_t i = 0; i < nf; i++) {
+            assert(fa[i].start_line == fb[i].start_line &&
+                   fa[i].end_line == fb[i].end_line &&
+                   fa[i].depth == fb[i].depth && fa[i].kind == fb[i].kind);
+        }
+        static struct wsap_symbol sa[4096], sb[4096];
+        size_t ns = wsap_syntax_symbols(syn, sa, 4096);
+        assert(ns == wsap_syntax_symbols(fresh, sb, 4096) && ns <= 4096);
+        for (size_t i = 0; i < ns; i++) {
+            assert(!strcmp(sa[i].name, sb[i].name) && sa[i].kind == sb[i].kind &&
+                   sa[i].start_line == sb[i].start_line &&
+                   sa[i].end_line == sb[i].end_line &&
+                   sa[i].start_col == sb[i].start_col &&
+                   sa[i].depth == sb[i].depth);
+        }
+    }
+    wsap_syntax_destroy(fresh);
+}
+
+/* Inserts valid snippets at line starts. After a syntax error, tree-sitter can
+ * recover differently in a reparse than in a new parse, so its languages get no
+ * random text. */
+static size_t insert_snippet(char *text, size_t len, enum wsap_lang lang,
+                             uint32_t *rng)
+{
+    static const char *const c[] = {
+        "int f(void) {\n    return 0;\n}\n", "struct S {\n    int a;\n};\n",
+        "/* c\n \xc3\xa9 */\n", "#define K 1\n\n",
+    };
+    static const char *const lua[] = {
+        "function h()\n    print(1)\nend\n", "--[[ c\n \xc3\xa9 ]]\n",
+        "local a = { 1,\n 2 }\n", "\n",
+    };
+    static const char *const text_lines[] = {
+        "# Title\n\ntext\n\n", "\xc3\xa9 text\n\n", "text\n\n", "\n",
+    };
+    const char *const *from = lang == WSAP_LANG_C     ? c
+                              : lang == WSAP_LANG_LUA ? lua
+                                                      : text_lines;
+    const char *snippet = from[next_random(rng) % 4u];
+    size_t at = next_random(rng) % (len + 1);
+    if (lang == WSAP_LANG_C || lang == WSAP_LANG_LUA) {
+        at = at < len / 2 ? 0 : len;
+    }
+    while (at > 0 && at < len && text[at - 1] != '\n') {
+        at--;
+    }
+    memmove(text + at + strlen(snippet), text + at, len - at);
+    memcpy(text + at, snippet, strlen(snippet));
+    return len + strlen(snippet);
+}
+
+/* Replaces random parts of text with pieces that open and close every kind of
+ * multi-line token. */
+static size_t edit_at_random(char *text, size_t len, uint32_t *rng)
+{
+    static const char *const pieces[] = {
+        "/*", "*/", "\"\"\"", "'''", "`", "<!--", "-->", "--[[", "]]", "[==[",
+        "]==]", "\n", "\r\n", "\n\n", "{", "}", "}\n", "\"", "'", "//", "#", "--",
+        "\\", "\xc3\xa9", "\xc3\xa8", "\xe2\x82\xac", " ", "    ", "x", "12",
+        "int f(void) {\n    return 0;\n}\n", "def g(a):\n    pass\n",
+        "function h()\n    return 1\nend\n", "struct S {\n    int a;\n};\n",
+        "# Title\n\ntext\n", "```\ncode\n```\n", "a = [1, 2]\n", "/* c\n c */\n",
+    };
+    enum { PIECES = sizeof(pieces) / sizeof(pieces[0]) };
+    uint32_t action = next_random(rng) % 10u;
+    size_t at = next_random(rng) % (len + 1);
+    size_t cut = 0;
+    if (action < 4u) {
+        cut = next_random(rng) % (len > 3000 ? 600u : 12u);
+        if (cut > len - at) {
+            cut = len - at;
+        }
+    }
+    char add[512];
+    size_t add_len = 0;
+    for (uint32_t n = action == 9u ? 8u : action ? 1u : 0u; n > 0; n--) {
+        const char *p = pieces[next_random(rng) % PIECES];
+        memcpy(add + add_len, p, strlen(p));
+        add_len += strlen(p);
+    }
+    memmove(text + at + add_len, text + at + cut, len - at - cut);
+    memcpy(text + at, add, add_len);
+    return len - cut + add_len;
+}
+
+static void test_edits_match_new_parse(void)
+{
+    enum { STEPS = 200 };
+    static char text[STEPS * 512];
+    for (int l = 0; l < WSAP_LANG_COUNT; l++) {
+        enum wsap_lang lang = (enum wsap_lang)l;
+        bool grammar = lang == WSAP_LANG_C || lang == WSAP_LANG_LUA ||
+                       lang == WSAP_LANG_MARKDOWN || lang == WSAP_LANG_QUERY ||
+                       lang == WSAP_LANG_VIMDOC;
+        uint32_t rng = 7u + (uint32_t)l;
+        struct wsap_syntax *syn = wsap_syntax_create(lang);
+        assert(syn);
+        size_t len = 0;
+        for (int step = 0; step < STEPS; step++) {
+            char *accent = memmem(text, len, "\xc3", 1);
+            if (accent && step % 4 == 0) {
+                /* The change starts inside a character. */
+                accent[1] ^= '\x01';
+            } else if (grammar) {
+                len = insert_snippet(text, len, lang, &rng);
+            } else {
+                len = edit_at_random(text, len, &rng);
+            }
+            assert(wsap_syntax_parse(syn, text, len));
+            check_same_as_new_parse(syn, lang, text, len, step % 3 == 0);
+        }
+        /* A language change must drop the state of the other language. */
+        enum wsap_lang other = (enum wsap_lang)((l + 5) % WSAP_LANG_COUNT);
+        wsap_syntax_set_lang(syn, other);
+        assert(wsap_syntax_folds(syn, NULL, 0) == 0);
+        assert(wsap_syntax_parse(syn, text, len));
+        check_same_as_new_parse(syn, other, text, len, true);
+        wsap_syntax_destroy(syn);
+    }
+}
+
 int main(void)
 {
     test_lang_detect_and_meta();
@@ -725,6 +882,7 @@ int main(void)
     test_lua_nested_symbols_and_blocks();
     test_lua_comments_and_strings_do_not_corrupt_depth();
     test_nested_symbols_python_and_brace_languages();
+    test_edits_match_new_parse();
     printf("editor syntax tests passed\n");
     return 0;
 }

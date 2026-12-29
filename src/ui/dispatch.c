@@ -422,7 +422,7 @@ static void apply_syntax_selection(wsap_ide *ide, wsap_editor_view *ev,
 
 /* --- Folding helpers --- */
 
-static bool copy_syntax_folds(const struct wsap_syntax *syn,
+static bool copy_syntax_folds(struct wsap_syntax *syn,
                               struct wsap_syntax_fold **out, size_t *out_count)
 {
     *out = NULL;
@@ -488,7 +488,7 @@ static void unfold_matching_lines(wsap_editor_view *ev, uint32_t lo, uint32_t hi
     invalidate_widget(&ev->widget);
 }
 
-static bool find_enclosing_syntax_fold(const struct wsap_syntax *syn, uint32_t line,
+static bool find_enclosing_syntax_fold(struct wsap_syntax *syn, uint32_t line,
                                        struct wsap_syntax_fold *out)
 {
     struct wsap_syntax_fold *sfolds = NULL;

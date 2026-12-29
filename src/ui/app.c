@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui/app.h"
 
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,13 @@ typedef struct wsap_present_telemetry {
     _Atomic bool enabled;
 } wsap_present_telemetry;
 
+/* Loop watch for one descriptor of wsap_ide_poll_fds(). */
+typedef struct wsap_io_watch {
+    int fd;
+    /* 0 after an error or a hangup. The poll timer then covers the descriptor. */
+    int id;
+} wsap_io_watch;
+
 typedef struct wsap_app_ctx {
     wsap_ide ide;
     yasl_loop *loop;
@@ -53,6 +61,10 @@ typedef struct wsap_app_ctx {
     wui_tk_gpu_native_handles gpu_handles;
     wsap_present_telemetry telemetry;
     uint64_t poll_timer;
+    uint64_t poll_due_ns;
+    uint64_t last_poll_ns;
+    wsap_io_watch io_watches[WSAP_IDE_POLL_FD_MAX];
+    size_t io_watch_count;
     uint32_t *cpu_shadow;
     size_t cpu_shadow_cap;
     wui_tk_vec2i cpu_shadow_size;
@@ -506,6 +518,71 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
     wui_tk_yasl_ui_frame_done(w, frame, now_ms);
 }
 
+static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns);
+
+/* Makes the poll timer run at due_ns unless it runs earlier. */
+static void arm_poll(wsap_app_ctx *ctx, uint64_t due_ns)
+{
+    if (ctx->poll_timer && ctx->poll_due_ns <= due_ns) return;
+    uint64_t now = yasl_time_ns();
+    uint64_t timer = yasl_loop_add_timer(ctx->loop, due_ns > now ? due_ns - now : 0u,
+                                         on_poll_timer, ctx);
+    if (!timer) return;
+    if (ctx->poll_timer) yasl_loop_del_timer(ctx->loop, ctx->poll_timer);
+    ctx->poll_timer = timer;
+    ctx->poll_due_ns = due_ns;
+}
+
+/* Polls once per interval at most. The watch pauses until that poll reads fd,
+ * because the loop reports unread input in every step. */
+static void on_io_ready(void *ud, int fd, short revents)
+{
+    wsap_app_ctx *ctx = ud;
+    for (size_t i = 0u; i < ctx->io_watch_count; i++) {
+        wsap_io_watch *watch = &ctx->io_watches[i];
+        if (watch->fd != fd || !watch->id) continue;
+        if (revents & ~POLLIN) {
+            yasl_loop_del_fd(ctx->loop, watch->id);
+            watch->id = 0;
+        } else {
+            yasl_loop_set_fd_events(ctx->loop, watch->id, 0);
+        }
+    }
+    arm_poll(ctx, ctx->last_poll_ns + WSAP_IDE_POLL_MS * UINT64_C(1000000));
+}
+
+/* Watches the current descriptors of the IDE. Returns false when the timer must
+ * cover one of them. */
+static bool sync_io_watches(wsap_app_ctx *ctx)
+{
+    int fds[WSAP_IDE_POLL_FD_MAX];
+    size_t count = wsap_ide_poll_fds(&ctx->ide, fds);
+    wsap_io_watch next[WSAP_IDE_POLL_FD_MAX];
+    bool all = true;
+    for (size_t i = 0u; i < count; i++) {
+        next[i] = (wsap_io_watch){ .fd = fds[i] };
+        bool known = false;
+        for (size_t j = 0u; j < ctx->io_watch_count && !known; j++) {
+            if (ctx->io_watches[j].fd != fds[i]) continue;
+            known = true;
+            next[i].id = ctx->io_watches[j].id;
+            ctx->io_watches[j].id = 0;
+            if (next[i].id) yasl_loop_set_fd_events(ctx->loop, next[i].id, POLLIN);
+        }
+        if (!known) {
+            int id = yasl_loop_add_fd(ctx->loop, fds[i], POLLIN, on_io_ready, ctx);
+            next[i].id = id > 0 ? id : 0;
+        }
+        all = all && next[i].id;
+    }
+    for (size_t j = 0u; j < ctx->io_watch_count; j++) {
+        if (ctx->io_watches[j].id) yasl_loop_del_fd(ctx->loop, ctx->io_watches[j].id);
+    }
+    memcpy(ctx->io_watches, next, count * sizeof(next[0]));
+    ctx->io_watch_count = count;
+    return all;
+}
+
 static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
 {
     (void)id;
@@ -515,9 +592,10 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
         yasl_loop_quit(ctx->loop);
         return 0u;
     }
+    ctx->last_poll_ns = yasl_time_ns();
     bool dirty = wsap_ide_poll_io(&ctx->ide);
+    uint64_t now_ms = ctx->ide.window ? wui_tk_yasl_window_frame_time_ms(ctx->ide.window) : 0u;
     if (ctx->ide.window) {
-        uint64_t now_ms = wui_tk_yasl_window_frame_time_ms(ctx->ide.window);
         if (ctx->ide.toast_until_ms > 0u && now_ms >= ctx->ide.toast_until_ms) {
             ctx->ide.toast_until_ms = 0u;
             ctx->ide.toast_text[0] = '\0';
@@ -537,7 +615,11 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
             wui_tk_yasl_window_redraw(ctx->ide.window);
         }
     }
-    return 20ULL * 1000000ULL; /* 20 ms */
+    uint32_t wait_ms = sync_io_watches(ctx) ? wsap_ide_poll_delay_ms(&ctx->ide, now_ms)
+                                            : WSAP_IDE_POLL_MS;
+    uint64_t wait_ns = wait_ms * UINT64_C(1000000);
+    ctx->poll_due_ns = yasl_time_ns() + wait_ns;
+    return wait_ns;
 }
 
 static bool host_quit_req_cb(void *ud)
@@ -574,6 +656,8 @@ static void host_service_cb(void *ud, uint64_t now_ms, bool modal)
         ctx->quit_loop = true;
         yasl_loop_quit(ctx->loop);
     }
+    /* The event of this pass can have changed state that only the poll checks. */
+    arm_poll(ctx, ctx->last_poll_ns + WSAP_IDE_POLL_MS * UINT64_C(1000000));
 }
 
 static void ui_destroy_cb(wui_tk_yasl_window *w)
@@ -762,7 +846,7 @@ int wsap_app_run(int argc, char **argv)
         }
     }
 
-    ctx.poll_timer = yasl_loop_add_timer(ctx.loop, 20ULL * 1000000ULL, on_poll_timer, &ctx);
+    arm_poll(&ctx, 0u);
     wui_tk_yasl_window_redraw(w);
 
     rc = yasl_loop_run(ctx.loop);
@@ -772,6 +856,9 @@ int wsap_app_run(int argc, char **argv)
     }
     if (ctx.poll_timer) {
         yasl_loop_del_timer(ctx.loop, ctx.poll_timer);
+    }
+    for (size_t i = 0u; i < ctx.io_watch_count; i++) {
+        if (ctx.io_watches[i].id) yasl_loop_del_fd(ctx.loop, ctx.io_watches[i].id);
     }
     wui_tk_yasl_host_set_observer(&ctx.host, NULL);
     if (!ctx.ide.headless && !ctx.ide.session_disabled && !ctx.ide.session_save_disabled) {

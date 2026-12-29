@@ -1365,6 +1365,20 @@ bool wsap_term_poll_events(struct wsap_term *t)
     return term_sync_events(t, false);
 }
 
+uint32_t wsap_term_poll_delay_ms(const struct wsap_term *t)
+{
+    if (!t || t->exited)
+        return UINT32_MAX;
+    /* Without a reader thread, only the poll reads the PTY. After the end of the
+     * output, the child is about to exit. A synchronized frame can time out. */
+    if (!t->worker_active || t->last_sync_frame != 0u ||
+        atomic_load_explicit(&t->worker_eof, memory_order_acquire))
+        return 20u;
+    /* A child can exit while a background process keeps the PTY open. Then no
+     * wake reports the exit. */
+    return 250u;
+}
+
 bool wsap_term_pump(struct wsap_term *t)
 {
     return term_sync_events(t, true);

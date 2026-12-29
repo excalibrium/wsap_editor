@@ -1687,6 +1687,11 @@ int wsap_lsp_poll_fd(const wsap_lsp_client *client)
     return (client && client->alive) ? client->stdout_fd : -1;
 }
 
+bool wsap_lsp_has_queued_output(const wsap_lsp_client *client)
+{
+    return client && client->alive && client->out_pos < client->out_buf.len;
+}
+
 bool wsap_lsp_is_alive(const wsap_lsp_client *client)
 {
     return client && client->alive;

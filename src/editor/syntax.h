@@ -143,19 +143,10 @@ void wsap_syntax_set_lang(struct wsap_syntax *syn, enum wsap_lang lang);
 enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn);
 
 /* Parses len UTF-8 bytes from utf8, using tree-sitter when enabled for the
- * active language and falling back to the built-in lexer otherwise. Rebuilds
- * cached line entry states, folds, and symbols. Returns false on allocation
- * failure. */
+ * active language and falling back to the built-in lexer otherwise. The call
+ * compares utf8 with the text parsed before and parses only the part that
+ * changed. Returns false on allocation failure. */
 bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len);
-
-/* Notifies the active incremental syntax tree of a byte-and-point edit so the
- * next wsap_syntax_parse call can reuse unchanged subtrees. No-op when
- * tree-sitter is inactive or no tree exists. */
-void wsap_syntax_edit(struct wsap_syntax *syn, uint32_t start_byte,
-                      uint32_t old_end_byte, uint32_t new_end_byte,
-                      uint32_t start_row, uint32_t start_col,
-                      uint32_t old_end_row, uint32_t old_end_col,
-                      uint32_t new_end_row, uint32_t new_end_col);
 
 /* Emits sorted syntax tokens for one line into out_toks (up to max_toks).
  * line_start is the byte offset of the line inside the parsed buffer; line_len
@@ -166,15 +157,17 @@ size_t wsap_syntax_tokens_for_line(const struct wsap_syntax *syn,
                                    uint32_t line_len, const char *utf8_line,
                                    struct wsap_tok *out_toks, size_t max_toks);
 
-/* Copies up to max_folds cached fold ranges into out_folds. Returns the total
+/* Copies up to max_folds fold ranges into out_folds. The first call after a
+ * parse of a changed text collects the ranges and symbols. Returns the total
  * number of fold ranges available (caller compares against max_folds to detect
  * truncation). */
-size_t wsap_syntax_folds(const struct wsap_syntax *syn,
+size_t wsap_syntax_folds(struct wsap_syntax *syn,
                          struct wsap_syntax_fold *out_folds, size_t max_folds);
 
-/* Copies up to max_syms cached outline symbols into out_syms. Returns the
- * total number of symbols available. */
-size_t wsap_syntax_symbols(const struct wsap_syntax *syn,
+/* Copies up to max_syms outline symbols into out_syms, which the first call
+ * after a parse collects like wsap_syntax_folds(). Returns the total number of
+ * symbols available. */
+size_t wsap_syntax_symbols(struct wsap_syntax *syn,
                            struct wsap_symbol *out_syms, size_t max_syms);
 
 /* Expands the byte range [start, end) to the smallest enclosing syntax node or
@@ -191,17 +184,17 @@ bool wsap_syntax_select_smaller(const struct wsap_syntax *syn, uint32_t start,
 
 /* Moves the byte range [start, end) to the next sibling syntax node or
  * structural range. Returns false when no next sibling exists. */
-bool wsap_syntax_select_next(const struct wsap_syntax *syn, uint32_t start,
+bool wsap_syntax_select_next(struct wsap_syntax *syn, uint32_t start,
                              uint32_t end, uint32_t *out_s, uint32_t *out_e);
 
 /* Moves the byte range [start, end) to the previous sibling syntax node or
  * structural range. Returns false when no previous sibling exists. */
-bool wsap_syntax_select_prev(const struct wsap_syntax *syn, uint32_t start,
+bool wsap_syntax_select_prev(struct wsap_syntax *syn, uint32_t start,
                              uint32_t end, uint32_t *out_s, uint32_t *out_e);
 
 /* Finds the byte range of the innermost symbol definition enclosing offset.
  * Returns false when offset does not fall inside any symbol. */
-bool wsap_syntax_select_enclosing_symbol(const struct wsap_syntax *syn,
+bool wsap_syntax_select_enclosing_symbol(struct wsap_syntax *syn,
                                          uint32_t offset, uint32_t *out_s,
                                          uint32_t *out_e);
 

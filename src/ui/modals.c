@@ -2073,7 +2073,7 @@ static void build_key_hint_index(const wsap_keymap *km, const wsap_keybinding **
 }
 
 static void append_symbols_from_syntax(const wsap_ide *ide,
-                                       const struct wsap_syntax *syn,
+                                       struct wsap_syntax *syn,
                                        const char *path,
                                        bool include_rel_path,
                                        size_t max_add,

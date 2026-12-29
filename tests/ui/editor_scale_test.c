@@ -507,7 +507,7 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(view.minimap_tex_gen != mm_gen0);
     uint64_t mm_gen1 = view.minimap_tex_gen;
 
-    /* Single-line non-multiline edit on >16 KiB file defers full reparse and renders immediately. */
+    /* An edit inside a line parses at once and delays only the folds and scopes. */
     uint32_t edit_line = (uint32_t)view.scroll_y_lines + 4u;
     struct editor_line eli;
     assert(editor_text_line(editor_document_text(doc), edit_line, &eli));
@@ -522,42 +522,34 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_contains_text(&scene, "QZX"));
     assert(view.minimap_tex_gen != mm_gen1);
-#ifndef WSAP_HAS_TREE_SITTER
-    assert(view.reparse_deferred);
-    assert(view.parsed_revision != editor_document_revision(doc));
+    assert(view.structure_deferred);
+    assert(view.parsed_revision == editor_document_revision(doc));
     /* A second edit restarts the delay even when the document size stays the same. */
     wui_tk_surface_tick(&surface, 1000u);
-    assert(view.reparse_deferred);
+    assert(view.structure_deferred);
     assert(editor_document_replace(doc, edit_off, 3u, "JLK", 3u));
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_contains_text(&scene, "JLK"));
     wui_tk_surface_tick(&surface, 1100u);
 
-    /* Scrolling and repainting without another edit must not postpone the parse. */
+    /* Scrolling and repainting without another edit must not postpone the refresh. */
     view.scroll_y_lines++;
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     wui_tk_surface_tick(&surface, 1200u);
-    assert(view.reparse_deferred);
+    assert(view.structure_deferred);
     wui_tk_surface_tick(&surface, 1250u);
-    assert(!view.reparse_deferred);
-    assert(view.parsed_revision == editor_document_revision(doc));
-
-    /* Inserting a multiline comment delimiter forces synchronous reparse. */
-    assert(editor_document_replace(doc, edit_off, 0u, "/*", 2u));
-    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(!view.structure_deferred);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(!view.reparse_deferred);
-    assert(view.parsed_revision == editor_document_revision(doc));
+    assert(!view.structure_deferred);
 
-    /* Inserting a newline also reparses synchronously. */
+    /* A new line moves the folds below it, so they refresh in the same frame. */
     assert(editor_document_replace(doc, edit_off, 2u, "\n", 1u));
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(!view.reparse_deferred);
+    assert(!view.structure_deferred);
     assert(view.parsed_revision == editor_document_revision(doc));
-#endif
 
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_destroy(&surface);

@@ -93,8 +93,10 @@ typedef struct wsap_editor_view {
 
     uint64_t notified_revision;
     uint64_t parsed_revision;
-    bool reparse_deferred;
-    uint64_t reparse_due_ms;
+    /* An edit left the shown folds and sticky scopes out of date. The view
+     * refreshes them at structure_due_ms, 150 ms after the last edit. */
+    bool structure_deferred;
+    uint64_t structure_due_ms;
     uint64_t search_gen;
     uint64_t doc_hl_gen;
     uint64_t fold_cand_gen;

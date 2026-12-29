@@ -560,6 +560,11 @@ int wsap_dap_poll_fd(const wsap_dap_client *c)
     return c ? c->stdout_fd : -1;
 }
 
+bool wsap_dap_has_queued_output(const wsap_dap_client *c)
+{
+    return c && c->stdin_fd >= 0 && c->out_pos < c->out_buf.len;
+}
+
 static void send_pending_launch(wsap_dap_client *c)
 {
     if (!c->pending_launch || !c->has_last_launch)

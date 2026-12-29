@@ -5504,6 +5504,7 @@ static bool poll_watcher(wsap_ide *ide, wsap_pane **panes, size_t pcount, uint64
     bool structural_watch_change = false;
     struct wsap_watch_event evs[64];
     size_t n = wsap_watcher_poll(ide->watcher, evs, 64u);
+    ide->watch_more = n == 64u;
     for (size_t i = 0u; i < n; i++) {
         const struct wsap_watch_event *ev = &evs[i];
         if ((ev->kind & (WSAP_WATCH_CREATED | WSAP_WATCH_DELETED | WSAP_WATCH_MOVED)) != 0u) {
@@ -6224,6 +6225,12 @@ bool wsap_ide_poll_terminals(wsap_ide *ide)
     return visible_changed;
 }
 
+static bool session_save_pending(const wsap_ide *ide)
+{
+    return !ide->headless && !ide->session_disabled && !ide->session_save_disabled &&
+           ide->session_dirty;
+}
+
 bool wsap_ide_poll_io(wsap_ide *ide)
 {
     if (!ide) return false;
@@ -6258,8 +6265,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     uint64_t now_ms = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
     if (poll_watcher(ide, panes, count, now_ms)) changed = true;
     poll_lsp_doc_features(ide, now_ms);
-    if (!ide->headless && !ide->session_disabled && !ide->session_save_disabled &&
-        ide->session_dirty && now_ms > 0u && now_ms >= ide->session_save_due_ms) {
+    if (session_save_pending(ide) && now_ms > 0u && now_ms >= ide->session_save_due_ms) {
         (void)wsap_ide_save_session(ide);
     }
     if (ide->fmt_save_pending) {
@@ -6327,6 +6333,83 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     }
     if (wsap_modals_poll_async(ide)) changed = true;
     return changed;
+}
+
+size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX])
+{
+    int all[WSAP_IDE_POLL_FD_MAX];
+    size_t n = 0u;
+    for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
+        all[n++] = wsap_lsp_poll_fd(ide->lsp_pool[i].primary);
+        all[n++] = wsap_lsp_poll_fd(ide->lsp_pool[i].aux);
+    }
+    all[n++] = wsap_dap_poll_fd(ide->dap);
+    all[n++] = wsap_watcher_fd(ide->watcher);
+    size_t count = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if (all[i] >= 0) fds[count++] = all[i];
+    }
+    return count;
+}
+
+static bool lsp_needs_poll(const wsap_lsp_client *client)
+{
+    return client && (!wsap_lsp_is_alive(client) || wsap_lsp_has_queued_output(client));
+}
+
+uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
+{
+    if (now_ms == 0u || ide->icon_install_job || ide->watch_more ||
+        (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) ||
+        wsap_dap_has_queued_output(ide->dap)) {
+        return WSAP_IDE_POLL_MS;
+    }
+    for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
+        if (lsp_needs_poll(ide->lsp_pool[i].primary) || lsp_needs_poll(ide->lsp_pool[i].aux)) {
+            return WSAP_IDE_POLL_MS;
+        }
+    }
+
+    uint32_t delay = 1000u;
+    for (size_t i = 0u; i < ide->dock_term_count; i++) {
+        uint32_t main_ms = wsap_term_poll_delay_ms(ide->dock_terms[i].term);
+        uint32_t split_ms = wsap_term_poll_delay_ms(ide->dock_terms[i].split_term);
+        if (main_ms < delay) delay = main_ms;
+        if (split_ms < delay) delay = split_ms;
+    }
+    wsap_pane *panes[32];
+    size_t count = 0u;
+    collect_panes(ide->pane_root, panes, 32u, &count);
+    for (size_t pi = 0u; pi < count; pi++) {
+        for (size_t ti = 0u; ti < panes[pi]->tab_count; ti++) {
+            uint32_t ms = wsap_term_poll_delay_ms(panes[pi]->tabs[ti]->term);
+            if (ms < delay) delay = ms;
+        }
+    }
+
+    const wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    const struct {
+        bool pending;
+        uint64_t due_ms;
+    } deadlines[] = {
+        { ide->settings.lsp_enabled && ide->inlay_req_due_ms > 0u, ide->inlay_req_due_ms },
+        { ide->settings.lsp_enabled && ide->fold_req_due_ms > 0u, ide->fold_req_due_ms },
+        { ide->watch_refresh_pending, ide->watch_refresh_due_ms },
+        { session_save_pending(ide), ide->session_save_due_ms },
+        { ide->fmt_save_pending, ide->fmt_save_deadline_ms },
+        { ide->settings.autosave_ms > 0u,
+          ide->autosave_last_ms + (uint64_t)ide->settings.autosave_ms },
+        { ide->toast_until_ms > 0u, ide->toast_until_ms },
+        { ev && ev->doc_highlight_due_valid, ev ? ev->doc_highlight_due_ms : 0u },
+    };
+    for (size_t i = 0u; i < sizeof(deadlines) / sizeof(deadlines[0]); i++) {
+        if (!deadlines[i].pending) continue;
+        /* Work that stays due after a poll is retried at the poll interval. */
+        if (deadlines[i].due_ms <= now_ms) return WSAP_IDE_POLL_MS;
+        uint64_t ms = deadlines[i].due_ms - now_ms;
+        if (ms < delay) delay = (uint32_t)ms;
+    }
+    return delay;
 }
 
 void wsap_ide_on_paste(wsap_ide *ide, const char *utf8, size_t len)

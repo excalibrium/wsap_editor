@@ -340,6 +340,10 @@ void wsap_lsp_destroy(wsap_lsp_client *client);
  * event loop, or -1 when client is NULL or closed. */
 int wsap_lsp_poll_fd(const wsap_lsp_client *client);
 
+/* Returns true while client holds output that the server pipe did not take yet.
+ * wsap_lsp_poll() writes it. */
+bool wsap_lsp_has_queued_output(const wsap_lsp_client *client);
+
 /* Returns true when client has a live server pipe and has not hit EOF. */
 bool wsap_lsp_is_alive(const wsap_lsp_client *client);
 

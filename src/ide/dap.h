@@ -116,6 +116,10 @@ wsap_dap_state wsap_dap_get_state(const wsap_dap_client *client);
  * -1 when no adapter process is running. */
 int wsap_dap_poll_fd(const wsap_dap_client *client);
 
+/* Returns true while client holds output that the adapter pipe did not take yet.
+ * wsap_dap_poll() writes it. */
+bool wsap_dap_has_queued_output(const wsap_dap_client *client);
+
 /* Flushes queued writes, reads available adapter output, parses complete
  * Content-Length framed messages, and updates session state, console output,
  * threads, frames, scopes, and variables. Returns the number of messages

@@ -356,6 +356,8 @@ typedef struct wsap_ide {
     struct wsap_watcher *watcher;
     bool watch_refresh_pending;
     bool watch_refresh_git;
+    /* The watcher holds more events than one poll took. */
+    bool watch_more;
     uint64_t watch_refresh_due_ms;
     char watch_conflict_path[1024];
     uint64_t watch_conflict_until_ms;
@@ -867,6 +869,22 @@ uint64_t wsap_ide_term_layout_sig(const wsap_ide *ide);
 
 /* Polls non-blocking PTY, LSP, and DAP file descriptors. Returns true if UI changed. */
 bool wsap_ide_poll_io(wsap_ide *ide);
+
+/* Interval of wsap_ide_poll_io() calls while work is pending that signals no
+ * descriptor. */
+#define WSAP_IDE_POLL_MS 20u
+
+/* Largest number of descriptors that wsap_ide_poll_fds() reports. */
+#define WSAP_IDE_POLL_FD_MAX (2u * WSAP_LSP_POOL_MAX + 2u)
+
+/* Writes the descriptors whose input wsap_ide_poll_io() reads to fds and returns
+ * their number. The set can change with each event and each poll. */
+size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX]);
+
+/* Returns the time in milliseconds from now_ms until the next wsap_ide_poll_io()
+ * call when no event and no descriptor of wsap_ide_poll_fds() asks for one
+ * earlier: WSAP_IDE_POLL_MS while work is pending, and up to one second. */
+uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms);
 
 /* Records frame cadence metrics for the live FPS developer overlay. No-op when
  * ide->show_fps is false unless debug_stats_reset is set. */

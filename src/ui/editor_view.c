@@ -276,14 +276,15 @@ struct wsap_editor_paint_cache {
 
     /* Deferred full-file reparse tracking for large single-line edits. */
     uint64_t syntax_gen;
-    uint32_t parsed_line_count;
-    uint64_t last_paint_rev;
-    uint64_t last_paint_bytes;
-    enum wsap_lang last_edit_lang;
-    uint32_t last_edit_line;
-    uint64_t last_paint_head;
-    bool last_edit_line_valid;
-    bool last_edit_line_had_ml;
+    uint64_t primary_line_rev;
+    uint64_t primary_line_head;
+    uint32_t primary_line;
+
+    /* Revision and line count of the text whose folds and sticky scopes the
+     * view shows. The next paint takes them from the current text when the
+     * revision is UINT64_MAX or the line count differs. */
+    uint64_t structure_rev;
+    uint32_t structure_line_count;
 
     /* Cached sorted syntax folds. */
     uint64_t folds_rev;
@@ -377,8 +378,12 @@ struct wsap_editor_paint_cache {
     size_t layer7_wave_count, layer7_wave_cap;
     struct pc_rect_op *layer7_rects;
     size_t layer7_rect_count, layer7_rect_cap;
-    struct pc_rect_op *layer7_strokes;
-    size_t layer7_stroke_count, layer7_stroke_cap;
+    /* Carets of the visible cursors, kept out of layer7_rects because the batch is reused while
+     * the caret blinks: painting emits them only in the visible phase. */
+    struct pc_rect_op *caret_rects;
+    size_t caret_rect_count, caret_rect_cap;
+    struct pc_rect_op *caret_strokes;
+    size_t caret_stroke_count, caret_stroke_cap;
 };
 
 static struct wsap_editor_paint_cache *ensure_paint_cache(wsap_editor_view *view)
@@ -388,6 +393,8 @@ static struct wsap_editor_paint_cache *ensure_paint_cache(wsap_editor_view *view
     struct wsap_editor_paint_cache *pc = calloc(1u, sizeof(*pc));
     if (!pc) return NULL;
     pc->tok_rev = UINT64_MAX;
+    pc->primary_line_rev = UINT64_MAX;
+    pc->structure_rev = UINT64_MAX;
     pc->folds_rev = UINT64_MAX;
     pc->sticky_scopes_rev = UINT64_MAX;
     pc->sticky_res_rev = UINT64_MAX;
@@ -400,9 +407,6 @@ static void invalidate_syntax_paint_cache(wsap_editor_view *view)
     if (!view || !view->paint_cache) return;
     struct wsap_editor_paint_cache *pc = view->paint_cache;
     pc->tok_rev = UINT64_MAX;
-    pc->folds_rev = UINT64_MAX;
-    pc->sticky_scopes_rev = UINT64_MAX;
-    pc->sticky_res_rev = UINT64_MAX;
     pc->bmatch_valid = false;
     pc->hl_valid = false;
     pc->batch_valid = false;
@@ -429,35 +433,6 @@ static uint64_t hash_active_folds(const wsap_editor_view *view)
     return h;
 }
 
-static bool line_has_multiline_syntax_token(enum wsap_lang lang, const char *s, size_t n)
-{
-    if (!s || n == 0u) return false;
-    if (lang == WSAP_LANG_PLAIN || lang == WSAP_LANG_JSON || lang == WSAP_LANG_DIFF ||
-        lang == WSAP_LANG_MAKEFILE || lang == WSAP_LANG_YAML || lang == WSAP_LANG_TOML) {
-        return false;
-    }
-    for (size_t i = 0u; i < n; i++) {
-        char c = s[i];
-        if (c == '`') return true;
-        if (c == '/' && i + 1u < n && s[i + 1u] == '*') return true;
-        if (c == '*' && i + 1u < n && s[i + 1u] == '/') return true;
-        if (lang == WSAP_LANG_PYTHON) {
-            if ((c == '"' || c == '\'') && i + 2u < n &&
-                s[i + 1u] == c && s[i + 2u] == c) {
-                return true;
-            }
-        } else if (lang == WSAP_LANG_HTML) {
-            if (c == '<' && i + 3u < n && s[i + 1u] == '!' &&
-                s[i + 2u] == '-' && s[i + 3u] == '-') return true;
-            if (c == '-' && i + 2u < n && s[i + 1u] == '-' && s[i + 2u] == '>') return true;
-        } else if (lang == WSAP_LANG_LUA) {
-            if ((c == '[' || c == ']') && i + 1u < n &&
-                (s[i + 1u] == c || s[i + 1u] == '=')) return true;
-        }
-    }
-    return false;
-}
-
 static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
 {
     if (!pc) return;
@@ -479,7 +454,8 @@ static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
     free(pc->text_pool);
     free(pc->layer7_waves);
     free(pc->layer7_rects);
-    free(pc->layer7_strokes);
+    free(pc->caret_rects);
+    free(pc->caret_strokes);
     free(pc);
 }
 
@@ -516,7 +492,8 @@ static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
     pc->text_pool_len = 0u;
     pc->layer7_wave_count = 0u;
     pc->layer7_rect_count = 0u;
-    pc->layer7_stroke_count = 0u;
+    pc->caret_rect_count = 0u;
+    pc->caret_stroke_count = 0u;
 }
 
 static inline void pc_push_rect(struct pc_rect_op **arr, size_t *cnt, size_t *cap,
@@ -4900,7 +4877,7 @@ static void compute_sticky_scroll(wsap_editor_view *view,
         return;
     }
     enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-    uint64_t scope_key = view->reparse_deferred ? view->parsed_revision : doc_rev;
+    uint64_t scope_key = pc ? pc->structure_rev : doc_rev;
     if (pc &&
         pc->sticky_res_rev == scope_key &&
         pc->sticky_res_lang == lang &&
@@ -5298,7 +5275,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                                             uint64_t folds_hash,
                                             size_t diag_count,
                                             bool has_lsp_highlights,
-                                            bool vim_block, bool show_caret,
+                                            bool vim_block,
                                             bool have_ws_dot_strip,
                                             uint64_t ws_dot_gen,
                                             bool *out_cacheable)
@@ -5328,7 +5305,6 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                      ((uint64_t)view->line_numbers << 1) |
                      ((uint64_t)(view->show_inlay_hints ? 1u : 0u) << 4) |
                      ((uint64_t)(view->inline_blame_enabled ? 1u : 0u) << 5) |
-                     ((uint64_t)(show_caret ? 1u : 0u) << 6) |
                      ((uint64_t)(vim_block ? 1u : 0u) << 7) |
                      ((uint64_t)(view->popup_visible ? 1u : 0u) << 8) |
                      ((uint64_t)(view->popup_is_hover ? 1u : 0u) << 9) |
@@ -5426,70 +5402,31 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
 
     const struct editor_text *txt = editor_document_text(view->doc);
     uint32_t total_lines = editor_text_line_count(txt);
-    uint64_t total_bytes = editor_text_length(txt);
     uint64_t doc_rev = editor_document_revision(view->doc);
 
     const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
     uint64_t head = pc ? pc->head : 0u;
-    bool same_revision = pcache->last_edit_line_valid && pcache->last_paint_rev == doc_rev;
-    uint32_t primary_line = pcache->last_edit_line;
-    if (!same_revision || pcache->last_paint_head != head) {
-        primary_line = 0u;
-        editor_text_locate(txt, head, &primary_line, NULL);
-        pcache->last_paint_head = head;
+    bool edited = pcache->primary_line_rev != doc_rev;
+    if (edited || pcache->primary_line_head != head) {
+        pcache->primary_line = 0u;
+        editor_text_locate(txt, head, &pcache->primary_line, NULL);
+        pcache->primary_line_rev = doc_rev;
+        pcache->primary_line_head = head;
     }
+    uint32_t primary_line = pcache->primary_line;
     enum wsap_lang cur_lang = view->syntax ? wsap_syntax_lang(view->syntax) : WSAP_LANG_PLAIN;
-    bool cur_line_has_ml = false;
-    if (same_revision && pcache->last_edit_line == primary_line && pcache->last_edit_lang == cur_lang) {
-        cur_line_has_ml = pcache->last_edit_line_had_ml;
-    } else {
-        struct editor_line pli;
-        char pl_stack[512];
-        bool pl_heap = false;
-        char *pl_bytes = read_line_into(txt, primary_line, &pli, pl_stack, sizeof(pl_stack), &pl_heap);
-        if (pl_bytes) {
-            cur_line_has_ml = line_has_multiline_syntax_token(cur_lang, pl_bytes, (size_t)pli.length);
-            if (pl_heap) free(pl_bytes);
-        }
+    wsap_editor_view_reparse(view, false);
+    if (pcache->structure_rev == UINT64_MAX ||
+        pcache->structure_line_count != total_lines) {
+        pcache->structure_rev = doc_rev;
+        pcache->structure_line_count = total_lines;
+        view->structure_deferred = false;
+    } else if (edited) {
+        /* To collect folds and scopes, the parser visits the whole text, so
+         * they wait for a pause in typing. */
+        view->structure_deferred = true;
+        view->structure_due_ms = 0u;
     }
-
-    if (view->syntax && view->parsed_revision != doc_rev) {
-        bool defer = false;
-#ifndef WSAP_HAS_TREE_SITTER
-        if (view->parsed_revision != UINT64_MAX &&
-            view->cursors.count <= 1u &&
-            total_bytes > 16384u &&
-            total_lines == pcache->parsed_line_count &&
-            !cur_line_has_ml) {
-            uint64_t delta = total_bytes >= pcache->last_paint_bytes
-                ? (total_bytes - pcache->last_paint_bytes)
-                : (pcache->last_paint_bytes - total_bytes);
-            bool same_line_clean = (pcache->last_edit_line_valid &&
-                                    pcache->last_edit_line == primary_line &&
-                                    !pcache->last_edit_line_had_ml);
-            bool grow_clean = (total_bytes >= pcache->last_paint_bytes);
-            if (delta <= 32u && (same_line_clean || grow_clean)) {
-                defer = true;
-            }
-        }
-#endif
-        if (!defer) {
-            wsap_editor_view_reparse(view, false);
-        } else if (!view->reparse_deferred || !same_revision) {
-            /* Debounce edits, not repaints of the pending revision. */
-            view->reparse_deferred = true;
-            view->reparse_due_ms = 0u;
-            pcache->bmatch_valid = false;
-            pcache->hl_valid = false;
-            pcache->batch_valid = false;
-        }
-    }
-    pcache->last_paint_rev = doc_rev;
-    pcache->last_paint_bytes = total_bytes;
-    pcache->last_edit_lang = cur_lang;
-    pcache->last_edit_line = primary_line;
-    pcache->last_edit_line_valid = true;
-    pcache->last_edit_line_had_ml = cur_line_has_ml;
 
     int cw = view->cell_w > 0 ? view->cell_w : 8;
     int lh = view->line_h > 0 ? view->line_h : 20;
@@ -5547,7 +5484,7 @@ measure_viewport:
     batch_key = compute_viewport_batch_hash(
         view, pcache, th, bounds, gw, content_right, cw, lh, tab_sz,
         doc_rev, cur_lang, primary_line, folds_hash, diag_count, has_lsp_highlights,
-        vim_block, show_caret, have_ws_dot_strip, ws_dot_ref.gen, &batch_cacheable);
+        vim_block, have_ws_dot_strip, ws_dot_ref.gen, &batch_cacheable);
 
     int vis_max_line_w = 0;
     bool anchor_found = false;
@@ -5654,7 +5591,7 @@ measure_viewport:
         bool has_breakpoints = (view->breakpoints.count > 0u);
         bool has_diff_hunks = (view->diff_hunks.count > 0u);
 
-        uint64_t folds_key = view->reparse_deferred ? view->parsed_revision : doc_rev;
+        uint64_t folds_key = pcache->structure_rev;
         const struct wsap_syntax_fold *syn_folds = NULL;
         size_t n_syn_folds = ensure_syn_folds_cached(view, folds_key, &syn_folds);
         size_t syn_fold_idx = 0u;
@@ -6358,38 +6295,36 @@ measure_viewport:
                                  th->accent);
                 }
 
-                if (show_caret) {
-                    for (size_t ci = 0u; ci < view->cursors.count; ci++) {
-                        uint64_t head = view->cursors.items[ci].head;
-                        if (head < r_start || (is_last_wrap ? head > r_end : head >= r_end)) {
-                            continue;
-                        }
-                        uint64_t hcol = head - r_start;
-                        int cx = text_x0 - view->scroll_x_px +
-                                 line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
-                                                     hcol, tab_sz, span_hints, nsh, hcol < rlen);
-                        if (vim_block) {
-                            int bw = cw;
-                            if (hcol < rlen && rbytes[hcol] != '\t') {
-                                uint64_t next = hcol + 1u;
-                                while (next < rlen && ((unsigned char)rbytes[next] & 0xC0u) == 0x80u) {
-                                    next++;
-                                }
-                                int nx = text_x0 - view->scroll_x_px +
-                                         line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
-                                                             next, tab_sz, span_hints, nsh, false);
-                                if (nx - cx > bw) bw = nx - cx;
+                for (size_t ci = 0u; ci < view->cursors.count; ci++) {
+                    uint64_t head = view->cursors.items[ci].head;
+                    if (head < r_start || (is_last_wrap ? head > r_end : head >= r_end)) {
+                        continue;
+                    }
+                    uint64_t hcol = head - r_start;
+                    int cx = text_x0 - view->scroll_x_px +
+                             line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
+                                                 hcol, tab_sz, span_hints, nsh, hcol < rlen);
+                    if (vim_block) {
+                        int bw = cw;
+                        if (hcol < rlen && rbytes[hcol] != '\t') {
+                            uint64_t next = hcol + 1u;
+                            while (next < rlen && ((unsigned char)rbytes[next] & 0xC0u) == 0x80u) {
+                                next++;
                             }
-                            wui_tk_rect2i br = { cx, py + 1, bw, lh - 2 };
-                            pc_push_rect(&pcache->layer7_rects, &pcache->layer7_rect_count,
-                                         &pcache->layer7_rect_cap, br, vim_caret_fill);
-                            pc_push_rect(&pcache->layer7_strokes, &pcache->layer7_stroke_count,
-                                         &pcache->layer7_stroke_cap, br, th->caret);
-                        } else {
-                            pc_push_rect(&pcache->layer7_rects, &pcache->layer7_rect_count,
-                                         &pcache->layer7_rect_cap,
-                                         (wui_tk_rect2i){ cx, py + 1, caret_bar_w, lh - 2 }, th->caret);
+                            int nx = text_x0 - view->scroll_x_px +
+                                     line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
+                                                         next, tab_sz, span_hints, nsh, false);
+                            if (nx - cx > bw) bw = nx - cx;
                         }
+                        wui_tk_rect2i br = { cx, py + 1, bw, lh - 2 };
+                        pc_push_rect(&pcache->caret_rects, &pcache->caret_rect_count,
+                                     &pcache->caret_rect_cap, br, vim_caret_fill);
+                        pc_push_rect(&pcache->caret_strokes, &pcache->caret_stroke_count,
+                                     &pcache->caret_stroke_cap, br, th->caret);
+                    } else {
+                        pc_push_rect(&pcache->caret_rects, &pcache->caret_rect_count,
+                                     &pcache->caret_rect_cap,
+                                     (wui_tk_rect2i){ cx, py + 1, caret_bar_w, lh - 2 }, th->caret);
                     }
                 }
 
@@ -6555,9 +6490,15 @@ measure_viewport:
         const struct pc_rect_op *op = &pcache->layer7_rects[i];
         wui_tk_paint_rect(paint, wui_tk_rect2i_translate(op->rect, shift), op->color);
     }
-    for (size_t i = 0u; i < pcache->layer7_stroke_count; i++) {
-        const struct pc_rect_op *op = &pcache->layer7_strokes[i];
-        wui_tk_scene_add_rect_stroke_px(paint->scene, wui_tk_rect2i_translate(op->rect, shift), 1, op->color);
+    if (show_caret) {
+        for (size_t i = 0u; i < pcache->caret_rect_count; i++) {
+            const struct pc_rect_op *op = &pcache->caret_rects[i];
+            wui_tk_paint_rect(paint, wui_tk_rect2i_translate(op->rect, shift), op->color);
+        }
+        for (size_t i = 0u; i < pcache->caret_stroke_count; i++) {
+            const struct pc_rect_op *op = &pcache->caret_strokes[i];
+            wui_tk_scene_add_rect_stroke_px(paint->scene, wui_tk_rect2i_translate(op->rect, shift), 1, op->color);
+        }
     }
 
     wui_tk_paint_pop_clip(paint);
@@ -7691,22 +7632,20 @@ static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
             view->drag_autoscroll_due_ms = 0u;
         }
     }
-    if (view->reparse_deferred && view->doc) {
-        if (view->reparse_due_ms == 0u) {
-            view->reparse_due_ms = now_ms + 150u;
-        } else if (now_ms >= view->reparse_due_ms) {
-            view->reparse_deferred = false;
-            view->reparse_due_ms = 0u;
-            if (view->parsed_revision != editor_document_revision(view->doc)) {
-                wsap_editor_view_reparse(view, false);
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
+    if (view->structure_deferred && view->paint_cache) {
+        if (view->structure_due_ms == 0u) {
+            view->structure_due_ms = now_ms + 150u;
+        } else if (now_ms >= view->structure_due_ms) {
+            view->structure_deferred = false;
+            view->paint_cache->structure_rev = UINT64_MAX;
+            view->paint_cache->batch_valid = false;
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
     }
     notify_caret_line_if_changed(view);
-    if (view->reparse_deferred && view->reparse_due_ms > 0u &&
-        (next == 0u || view->reparse_due_ms < next)) {
-        next = view->reparse_due_ms;
+    if (view->structure_deferred && view->structure_due_ms > 0u &&
+        (next == 0u || view->structure_due_ms < next)) {
+        next = view->structure_due_ms;
     }
     if (view->hover_pending && view->hover_due_ms > 0u &&
         (next == 0u || view->hover_due_ms < next)) {
@@ -7910,8 +7849,6 @@ void wsap_editor_view_reparse(wsap_editor_view *view, bool force)
 {
     if (!view || !view->doc || !view->syntax) return;
     uint64_t rev = editor_document_revision(view->doc);
-    view->reparse_deferred = false;
-    view->reparse_due_ms = 0u;
     if (!force && view->parsed_revision == rev) {
         return;
     }
@@ -7925,13 +7862,13 @@ void wsap_editor_view_reparse(wsap_editor_view *view, bool force)
     view->parsed_revision = rev;
     struct wsap_editor_paint_cache *pc = ensure_paint_cache(view);
     if (pc) {
-        pc->parsed_line_count = editor_text_line_count(txt);
         pc->syntax_gen++;
     }
     invalidate_syntax_paint_cache(view);
     if (force) {
         view->minimap_cache_rev = UINT64_MAX;
         if (pc) {
+            pc->structure_rev = UINT64_MAX;
             pc->minimap_hashes_valid = false;
         }
     }

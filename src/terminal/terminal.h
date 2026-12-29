@@ -137,6 +137,11 @@ bool wsap_term_in_flood(const struct wsap_term *t);
  * active mode 2026 synchronized output frames up to 1 second). */
 bool wsap_term_poll_events(struct wsap_term *t);
 
+/* Returns the longest time in milliseconds until the next wsap_term_poll_events()
+ * call when the wake callback does not run first, or UINT32_MAX when the child
+ * has exited. */
+uint32_t wsap_term_poll_delay_ms(const struct wsap_term *t);
+
 /* Flushes queued writes, drains pending reader worker updates (or reads PTY
  * output directly when running without a worker), checks child exit status, and
  * refreshes the cached snapshot when output or state changes occur. Returns
