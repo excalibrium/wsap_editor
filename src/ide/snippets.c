@@ -260,74 +260,12 @@ const char *wsap_snippet_vscode_language(enum wsap_lang lang)
     }
 }
 
-static const char *const *lang_aliases(enum wsap_lang lang)
-{
-    static const char *const c_aliases[] = { "c", NULL };
-    static const char *const cpp_aliases[] = { "cpp", "c++", "cc", "cxx", NULL };
-    static const char *const rust_aliases[] = { "rust", NULL };
-    static const char *const python_aliases[] = { "python", "py", NULL };
-    static const char *const js_aliases[] = {
-        "javascript", "javascriptreact", "js", "jsx", NULL
-    };
-    static const char *const ts_aliases[] = {
-        "typescript", "typescriptreact", "ts", "tsx", NULL
-    };
-    static const char *const json_aliases[] = { "json", "jsonc", NULL };
-    static const char *const toml_aliases[] = { "toml", NULL };
-    static const char *const yaml_aliases[] = { "yaml", "yml", NULL };
-    static const char *const shell_aliases[] = {
-        "shellscript", "shell", "sh", "bash", "zsh", NULL
-    };
-    static const char *const html_aliases[] = { "html", "xml", NULL };
-    static const char *const css_aliases[] = { "css", "scss", "less", NULL };
-    static const char *const go_aliases[] = { "go", NULL };
-    static const char *const zig_aliases[] = { "zig", NULL };
-    static const char *const sql_aliases[] = { "sql", NULL };
-    static const char *const make_aliases[] = { "makefile", "make", NULL };
-    static const char *const diff_aliases[] = { "diff", "patch", NULL };
-    static const char *const lua_aliases[] = { "lua", NULL };
-    static const char *const md_aliases[] = { "markdown", "md", NULL };
-    static const char *const query_aliases[] = { "query", "scheme", "scm", NULL };
-    static const char *const vimdoc_aliases[] = { "vimdoc", NULL };
-
-    switch (lang) {
-    case WSAP_LANG_C: return c_aliases;
-    case WSAP_LANG_CPP: return cpp_aliases;
-    case WSAP_LANG_RUST: return rust_aliases;
-    case WSAP_LANG_PYTHON: return python_aliases;
-    case WSAP_LANG_JS: return js_aliases;
-    case WSAP_LANG_TS: return ts_aliases;
-    case WSAP_LANG_JSON: return json_aliases;
-    case WSAP_LANG_TOML: return toml_aliases;
-    case WSAP_LANG_YAML: return yaml_aliases;
-    case WSAP_LANG_SHELL: return shell_aliases;
-    case WSAP_LANG_HTML: return html_aliases;
-    case WSAP_LANG_CSS: return css_aliases;
-    case WSAP_LANG_GO: return go_aliases;
-    case WSAP_LANG_ZIG: return zig_aliases;
-    case WSAP_LANG_SQL: return sql_aliases;
-    case WSAP_LANG_MAKEFILE: return make_aliases;
-    case WSAP_LANG_DIFF: return diff_aliases;
-    case WSAP_LANG_LUA: return lua_aliases;
-    case WSAP_LANG_MARKDOWN: return md_aliases;
-    case WSAP_LANG_QUERY: return query_aliases;
-    case WSAP_LANG_VIMDOC: return vimdoc_aliases;
-    default: return NULL;
-    }
-}
-
 static bool lang_id_matches(const char *candidate, enum wsap_lang lang)
 {
     if (!candidate || !candidate[0]) return false;
     char lower[WSAP_VSIX_MAX_LANG];
     copy_lower_trimmed(lower, sizeof(lower), candidate);
-    if (!lower[0]) return false;
-    const char *const *aliases = lang_aliases(lang);
-    if (!aliases) return false;
-    for (size_t i = 0u; aliases[i]; i++) {
-        if (strcmp(lower, aliases[i]) == 0) return true;
-    }
-    return false;
+    return lang != WSAP_LANG_PLAIN && wsap_lang_from_id(lower, strlen(lower)) == lang;
 }
 
 static bool scope_matches(const char *scope, enum wsap_lang lang)

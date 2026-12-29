@@ -1415,7 +1415,7 @@ static void lsp_hover_cb(const wsap_lsp_response *resp, void *ud)
         wsap_ide_show_toast(ide, "No hover information", NULL);
         return;
     }
-    wsap_editor_view_set_popup(ev, "Hover", resp->hover.markdown, true);
+    wsap_editor_view_set_popup(ev, "Hover", NULL, resp->hover.markdown, true);
 }
 
 static void show_cached_signature(dispatch_lsp_cache *slot)
@@ -1435,14 +1435,8 @@ static void show_cached_signature(dispatch_lsp_cache *slot)
     }
     const char *label = slot->sig_labels[slot->sig_active]
         ? slot->sig_labels[slot->sig_active] : "";
-    const char *doc = slot->sig_docs[slot->sig_active];
-    if (doc && doc[0]) {
-        char body[1024];
-        snprintf(body, sizeof(body), "%s\n%s", label, doc);
-        wsap_editor_view_set_popup(slot->sig_ev, title, body, true);
-    } else {
-        wsap_editor_view_set_popup(slot->sig_ev, title, label, true);
-    }
+    wsap_editor_view_set_popup(slot->sig_ev, title, label,
+                               slot->sig_docs[slot->sig_active], true);
 }
 
 static void lsp_signature_cb(const wsap_lsp_response *resp, void *ud)
@@ -1819,7 +1813,7 @@ static void git_show_blame(wsap_ide *ide, wsap_editor_view *ev, bool popup)
                  bl.author ? bl.author : "Unknown",
                  bl.summary ? bl.summary : "");
         if (popup) {
-            wsap_editor_view_set_popup(ev, "Git Blame", body, true);
+            wsap_editor_view_set_popup(ev, "Git Blame", body, NULL, true);
         } else {
             wsap_ide_show_toast(ide, body, NULL);
         }
@@ -3708,7 +3702,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
                 }
                 wsap_ide_show_toast(ide, "Inline git blame enabled", NULL);
             } else {
-                wsap_editor_view_set_popup(ev, NULL, NULL, false);
+                wsap_editor_view_set_popup(ev, NULL, NULL, NULL, false);
                 wsap_ide_show_toast(ide, "Inline git blame hidden", NULL);
             }
             wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -4150,7 +4144,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
                 if (wsap_editor_view_popup_is_interactive(ev)) {
                     wsap_editor_view_popup_accept(ev, false);
                 } else {
-                    wsap_editor_view_set_popup(ev, NULL, NULL, false);
+                    wsap_editor_view_set_popup(ev, NULL, NULL, NULL, false);
                 }
             }
         }
@@ -4207,7 +4201,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (ev) {
             if (ev->popup_visible || ev->blaming_hover) {
                 ev->blaming_hover = false;
-                wsap_editor_view_set_popup(ev, NULL, NULL, false);
+                wsap_editor_view_set_popup(ev, NULL, NULL, NULL, false);
             } else if (ev->snippets.active) {
                 wsap_snippets_clear(&ev->snippets);
             } else if (ev->cursors.count > 1u) {

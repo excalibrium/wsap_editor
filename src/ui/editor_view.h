@@ -11,6 +11,7 @@
 #include "editor/document.h"
 #include "editor/multicursor.h"
 #include "editor/syntax.h"
+#include "ide/rich_text.h"
 #include "ide/search.h"
 #include "ui/caret.h"
 #include "ui/mono.h"
@@ -146,9 +147,17 @@ typedef struct wsap_editor_view {
     char popup_title[128];
     char popup_diag[1024];
     uint8_t popup_diag_severity;
-    char popup_body[2048];
-    char popup_combined[3200];
+    struct wsap_rich_text popup_text; /* Diagnostics, a rule, then the body. */
     size_t popup_diag_end;
+    struct wsap_popup_row *popup_rows; /* popup_text wrapped to popup_wrap_w. */
+    size_t popup_row_count;
+    size_t popup_row_cap;
+    float popup_wrap_w;
+    float popup_rows_w; /* Width of the widest row. */
+    bool popup_rows_valid;
+    wui_tk_rect2i popup_body_rect; /* Viewport of the rows, widget-local. */
+    int popup_text_scroll_px;
+    int popup_text_scroll_max; /* 0 when every row fits. */
     bool popup_visible;
     bool popup_is_hover;
     uint32_t popup_anchor_line;
@@ -173,7 +182,7 @@ typedef struct wsap_editor_view {
     size_t popup_filtered_count;
     size_t popup_selected;
     size_t popup_scroll;
-    float popup_scroll_remainder_px;
+    float popup_scroll_remainder_px; /* Shared by the list and the text popup. */
     size_t popup_hover_idx;
     bool popup_hover_valid;
     uint64_t popup_filter_anchor;
@@ -416,21 +425,23 @@ char *wsap_editor_view_copy_selection(const wsap_editor_view *view);
 /* Cuts the selected text, returning it as a newly allocated string. */
 char *wsap_editor_view_cut_selection(wsap_editor_view *view);
 
-/* Shows or hides an inline popup anchored near the primary caret. Passing NULL
- * for title or body stores an empty string. Clears any hover anchor and symbol
- * highlight, and cancels pending hover requests. No-op if view is NULL. */
+/* Shows or hides an inline popup anchored near the primary caret. Shows text as
+ * written, followed by rendered markdown. Any string can be NULL. Clears any
+ * hover anchor and symbol highlight, and cancels pending hover requests. No-op if
+ * view is NULL. */
 void wsap_editor_view_set_popup(wsap_editor_view *view,
                                 const char *title,
-                                const char *body,
+                                const char *text,
+                                const char *markdown,
                                 bool visible);
 
 /* Shows or hides a hover popup anchored at (line, col) with a soft highlight
- * covering [word_start, word_end). When visible is false or both title and body
+ * covering [word_start, word_end). When visible is false or both title and markdown
  * are empty, dismisses any active hover popup without disturbing non-hover
  * popups. Cancels pending hover requests. No-op if view is NULL. */
 void wsap_editor_view_set_hover_popup(wsap_editor_view *view,
                                       const char *title,
-                                      const char *body,
+                                      const char *markdown,
                                       uint32_t line,
                                       uint32_t col,
                                       uint64_t word_start,

@@ -118,6 +118,11 @@ struct wsap_syntax;
  * matches. */
 enum wsap_lang wsap_lang_detect(const char *path, const char *first_line);
 
+/* Returns the language for the len-byte identifier id, such as a Markdown code
+ * fence tag or an LSP languageId ("py", "typescript"). Ignores ASCII case.
+ * Returns WSAP_LANG_PLAIN when id is unknown. */
+enum wsap_lang wsap_lang_from_id(const char *id, size_t len);
+
 /* Returns the human-readable display name of lang. */
 const char *wsap_lang_name(enum wsap_lang lang);
 

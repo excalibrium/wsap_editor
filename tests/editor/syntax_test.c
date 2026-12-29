@@ -70,6 +70,11 @@ static void test_lang_detect_and_meta(void)
     assert(wsap_lang_detect("doc.txt", NULL) == WSAP_LANG_PLAIN);
 
     assert(strcmp(wsap_lang_name(WSAP_LANG_RUST), "Rust") == 0);
+    assert(wsap_lang_from_id("Python", 6u) == WSAP_LANG_PYTHON);
+    assert(wsap_lang_from_id("rust,no_run", 4u) == WSAP_LANG_RUST);
+    assert(wsap_lang_from_id("pyth", 4u) == WSAP_LANG_PLAIN);
+    assert(wsap_lang_from_id("", 0u) == WSAP_LANG_PLAIN);
+    assert(wsap_lang_from_id(NULL, 0u) == WSAP_LANG_PLAIN);
     assert(strcmp(wsap_lang_comment_line(WSAP_LANG_C), "//") == 0);
     assert(strcmp(wsap_lang_comment_line(WSAP_LANG_PYTHON), "#") == 0);
     assert(strcmp(wsap_lang_comment_line(WSAP_LANG_LUA), "--") == 0);

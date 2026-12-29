@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <md4c.h>
+
 #ifdef WSAP_HAS_LIBPNG
 #include <png.h>
 #endif
@@ -76,207 +78,30 @@ static bool sb_push(strbuf *sb, const char *src, size_t len)
     return true;
 }
 
-static bool parse_inline_md(const char *src, size_t len, wsap_md_block *blk)
-{
-    strbuf out = { 0 };
-    wsap_md_span *spans = NULL;
-    size_t count = 0;
-    size_t cap = 0;
+#define MD_MAX_LIST_DEPTH 32u
 
-    size_t i = 0;
-    while (i < len) {
-        /* Inline code span. */
-        if (src[i] == '`') {
-            size_t end = i + 1;
-            while (end < len && src[end] != '`')
-                end++;
-            if (end < len) {
-                size_t start = out.len;
-                size_t slen = end - (i + 1);
-                if (!sb_push(&out, src + i + 1, slen))
-                    goto oom;
-                if (count == cap) {
-                    size_t ncap = cap ? cap * 2 : 4;
-                    wsap_md_span *next = realloc(spans, ncap * sizeof(*next));
-                    if (!next) goto oom;
-                    spans = next;
-                    cap = ncap;
-                }
-                spans[count++] = (wsap_md_span){
-                    .kind = WSAP_MD_SPAN_CODE,
-                    .start = start,
-                    .length = slen,
-                    .url = NULL,
-                };
-                i = end + 1;
-                continue;
-            }
-        }
-
-        /* Bold span (**...**). */
-        if (i + 1 < len && src[i] == '*' && src[i + 1] == '*') {
-            size_t end = i + 2;
-            while (end + 1 < len && !(src[end] == '*' && src[end + 1] == '*'))
-                end++;
-            if (end + 1 < len && end > i + 2) {
-                size_t start = out.len;
-                size_t slen = end - (i + 2);
-                if (!sb_push(&out, src + i + 2, slen))
-                    goto oom;
-                if (count == cap) {
-                    size_t ncap = cap ? cap * 2 : 4;
-                    wsap_md_span *next = realloc(spans, ncap * sizeof(*next));
-                    if (!next) goto oom;
-                    spans = next;
-                    cap = ncap;
-                }
-                spans[count++] = (wsap_md_span){
-                    .kind = WSAP_MD_SPAN_BOLD,
-                    .start = start,
-                    .length = slen,
-                    .url = NULL,
-                };
-                i = end + 2;
-                continue;
-            }
-        }
-
-        /* Italic span (*...* or _..._). */
-        if (src[i] == '*' || src[i] == '_') {
-            char marker = src[i];
-            size_t end = i + 1;
-            while (end < len && src[end] != marker)
-                end++;
-            if (end < len && end > i + 1) {
-                size_t start = out.len;
-                size_t slen = end - (i + 1);
-                if (!sb_push(&out, src + i + 1, slen))
-                    goto oom;
-                if (count == cap) {
-                    size_t ncap = cap ? cap * 2 : 4;
-                    wsap_md_span *next = realloc(spans, ncap * sizeof(*next));
-                    if (!next) goto oom;
-                    spans = next;
-                    cap = ncap;
-                }
-                spans[count++] = (wsap_md_span){
-                    .kind = WSAP_MD_SPAN_ITALIC,
-                    .start = start,
-                    .length = slen,
-                    .url = NULL,
-                };
-                i = end + 1;
-                continue;
-            }
-        }
-
-        /* Inline link [label](url). */
-        if (src[i] == '[') {
-            size_t close_br = i + 1;
-            while (close_br < len && src[close_br] != ']')
-                close_br++;
-            if (close_br + 1 < len && src[close_br + 1] == '(') {
-                size_t close_par = close_br + 2;
-                while (close_par < len && src[close_par] != ')')
-                    close_par++;
-                if (close_par < len) {
-                    size_t start = out.len;
-                    size_t slen = close_br - (i + 1);
-                    if (!sb_push(&out, src + i + 1, slen))
-                        goto oom;
-                    char *url = dup_mem(src + close_br + 2,
-                                        close_par - (close_br + 2));
-                    if (!url) goto oom;
-                    if (count == cap) {
-                        size_t ncap = cap ? cap * 2 : 4;
-                        wsap_md_span *next = realloc(spans, ncap * sizeof(*next));
-                        if (!next) { free(url); goto oom; }
-                        spans = next;
-                        cap = ncap;
-                    }
-                    spans[count++] = (wsap_md_span){
-                        .kind = WSAP_MD_SPAN_LINK,
-                        .start = start,
-                        .length = slen,
-                        .url = url,
-                    };
-                    i = close_par + 1;
-                    continue;
-                }
-            }
-        }
-
-        if (!sb_push(&out, src + i, 1))
-            goto oom;
-        i++;
-    }
-
-    blk->text = out.data ? out.data : dup_mem("", 0);
-    blk->spans = spans;
-    blk->span_count = count;
-    return blk->text != NULL;
-
-oom:
-    for (size_t k = 0; k < count; k++)
-        free(spans[k].url);
-    free(spans);
-    sb_free(&out);
-    return false;
-}
-
-static bool is_blank_line(const char *s, size_t len)
-{
-    for (size_t i = 0; i < len; i++) {
-        if (s[i] != ' ' && s[i] != '\t' && s[i] != '\r')
-            return false;
-    }
-    return true;
-}
-
-static bool is_rule_line(const char *s, size_t len)
-{
-    size_t i = 0;
-    while (i < len && s[i] == ' ')
-        i++;
-    if (i >= len || (s[i] != '-' && s[i] != '*' && s[i] != '_'))
-        return false;
-    char ch = s[i];
-    size_t count = 0;
-    for (; i < len; i++) {
-        if (s[i] == ch)
-            count++;
-        else if (s[i] != ' ' && s[i] != '\t')
-            return false;
-    }
-    return count >= 3;
-}
-
-static bool is_table_sep_line(const char *s, size_t len)
-{
-    bool has_dash = false;
-    for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        if (c == '-')
-            has_dash = true;
-        else if (c != '|' && c != ':' && c != ' ' && c != '\t')
-            return false;
-    }
-    return has_dash;
-}
-
-static bool md_push_block(wsap_md_doc *doc, size_t *cap, wsap_md_block *blk)
-{
-    if (doc->block_count == *cap) {
-        size_t ncap = *cap ? *cap * 2 : 16;
-        wsap_md_block *next = realloc(doc->blocks, ncap * sizeof(*next));
-        if (!next)
-            return false;
-        doc->blocks = next;
-        *cap = ncap;
-    }
-    doc->blocks[doc->block_count++] = *blk;
-    return true;
-}
+/* Converts md4c callbacks into flat blocks. blk and text describe the block
+ * under construction while open is true. */
+typedef struct md_builder {
+    wsap_md_doc *doc;
+    size_t block_cap;
+    wsap_md_block blk;
+    strbuf text;
+    size_t span_cap;
+    bool open;
+    bool first_cell;
+    /* A list item owns the next paragraph, or an empty block if none follows. */
+    bool item_pending;
+    size_t quote_depth;
+    size_t list_depth;
+    struct {
+        bool ordered;
+        uint32_t next;
+    } lists[MD_MAX_LIST_DEPTH];
+    /* Nesting counts, because CommonMark allows emphasis inside emphasis. */
+    size_t bold, italic, code, link;
+    char *url;
+} md_builder;
 
 static void free_md_block(wsap_md_block *b)
 {
@@ -297,6 +122,336 @@ void wsap_md_free(wsap_md_doc *doc)
     memset(doc, 0, sizeof(*doc));
 }
 
+static bool md_close(md_builder *b)
+{
+    if (!b->open)
+        return true;
+    if (b->doc->block_count == b->block_cap) {
+        size_t cap = b->block_cap ? b->block_cap * 2 : 16;
+        wsap_md_block *next = realloc(b->doc->blocks, cap * sizeof(*next));
+        if (!next)
+            return false;
+        b->doc->blocks = next;
+        b->block_cap = cap;
+    }
+    b->blk.text = b->text.data ? b->text.data : dup_mem("", 0);
+    b->text = (strbuf){ 0 };
+    if (!b->blk.text)
+        return false;
+    b->doc->blocks[b->doc->block_count++] = b->blk;
+    b->blk = (wsap_md_block){ 0 };
+    b->open = false;
+    return true;
+}
+
+static void md_open(md_builder *b, wsap_md_block_kind kind)
+{
+    b->blk = (wsap_md_block){ .kind = kind };
+    b->span_cap = 0;
+    b->open = true;
+    if (kind != WSAP_MD_LIST_ITEM)
+        return;
+    b->item_pending = false;
+    if (b->list_depth == 0)
+        return;
+    size_t level = b->list_depth - 1;
+    size_t slot = level < MD_MAX_LIST_DEPTH ? level : MD_MAX_LIST_DEPTH - 1;
+    b->blk.level = (uint8_t)(level < UINT8_MAX ? level : UINT8_MAX);
+    b->blk.ordered = b->lists[slot].ordered;
+    b->blk.ordinal = b->lists[slot].next++;
+}
+
+static void md_open_text(md_builder *b)
+{
+    md_open(b, b->item_pending ? WSAP_MD_LIST_ITEM
+             : b->quote_depth  ? WSAP_MD_QUOTE
+                               : WSAP_MD_PARAGRAPH);
+}
+
+/* Finishes the open block and emits a pending item that has no text of its own,
+ * so that a list marker is not lost before a nested block. */
+static bool md_flush(md_builder *b)
+{
+    if (!md_close(b))
+        return false;
+    if (!b->item_pending)
+        return true;
+    md_open(b, WSAP_MD_LIST_ITEM);
+    return md_close(b);
+}
+
+static bool md_append(md_builder *b, const char *src, size_t len)
+{
+    /* md4c omits the paragraph block around the text of tight list items. */
+    if (!b->open)
+        md_open_text(b);
+    size_t start = b->text.len;
+    if (!sb_push(&b->text, src, len))
+        return false;
+    unsigned styles = (b->bold ? WSAP_MD_SPAN_BOLD : 0u) |
+                      (b->italic ? WSAP_MD_SPAN_ITALIC : 0u) |
+                      (b->code ? WSAP_MD_SPAN_CODE : 0u) |
+                      (b->link ? WSAP_MD_SPAN_LINK : 0u);
+    if (!styles || len == 0)
+        return true;
+
+    wsap_md_block *blk = &b->blk;
+    if (blk->span_count > 0) {
+        wsap_md_span *last = &blk->spans[blk->span_count - 1];
+        if (last->start + last->length == start && last->styles == styles &&
+            (!b->link || strcmp(last->url, b->url) == 0)) {
+            last->length += len;
+            return true;
+        }
+    }
+    if (blk->span_count == b->span_cap) {
+        size_t cap = b->span_cap ? b->span_cap * 2 : 4;
+        wsap_md_span *next = realloc(blk->spans, cap * sizeof(*next));
+        if (!next)
+            return false;
+        blk->spans = next;
+        b->span_cap = cap;
+    }
+    char *url = b->link ? dup_mem(b->url, strlen(b->url)) : NULL;
+    if (b->link && !url)
+        return false;
+    blk->spans[blk->span_count++] = (wsap_md_span){
+        .styles = styles, .start = start, .length = len, .url = url,
+    };
+    return true;
+}
+
+static size_t utf8_encode(uint32_t cp, char out[4])
+{
+    if (cp == 0 || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))
+        cp = 0xFFFDu;
+    if (cp < 0x80u) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800u) {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp < 0x10000u) {
+        out[0] = (char)(0xE0u | (cp >> 12));
+        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (cp >> 18));
+    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+/* Appends the character for an entity such as "&lt;" or "&#x41;". md4c reports
+ * any well-formed name, so an unknown name stays as written. */
+static bool md_append_entity(md_builder *b, const char *src, size_t len)
+{
+    static const struct {
+        const char *name;
+        uint32_t cp;
+    } names[] = {
+        { "amp", '&' },        { "lt", '<' },         { "gt", '>' },
+        { "quot", '"' },       { "apos", '\'' },      { "nbsp", 0xA0 },
+        { "ensp", 0x2002 },    { "emsp", 0x2003 },    { "thinsp", 0x2009 },
+        { "ndash", 0x2013 },   { "mdash", 0x2014 },   { "hellip", 0x2026 },
+        { "lsquo", 0x2018 },   { "rsquo", 0x2019 },   { "ldquo", 0x201C },
+        { "rdquo", 0x201D },   { "laquo", 0xAB },     { "raquo", 0xBB },
+        { "bull", 0x2022 },    { "middot", 0xB7 },    { "deg", 0xB0 },
+        { "times", 0xD7 },     { "divide", 0xF7 },    { "plusmn", 0xB1 },
+        { "ne", 0x2260 },      { "le", 0x2264 },      { "ge", 0x2265 },
+        { "larr", 0x2190 },    { "rarr", 0x2192 },    { "uarr", 0x2191 },
+        { "darr", 0x2193 },    { "copy", 0xA9 },      { "reg", 0xAE },
+        { "trade", 0x2122 },   { "sect", 0xA7 },      { "para", 0xB6 },
+    };
+    char utf8[4];
+    if (len > 3 && src[1] == '#') {
+        bool hex = src[2] == 'x' || src[2] == 'X';
+        uint32_t cp = 0;
+        /* md4c limits numeric entities to seven digits, so cp cannot overflow. */
+        for (size_t i = hex ? 3 : 2; i < len && src[i] != ';'; i++) {
+            char c = src[i];
+            uint32_t digit = c <= '9' ? (uint32_t)(c - '0')
+                                      : (uint32_t)((c | 0x20) - 'a') + 10u;
+            cp = cp * (hex ? 16u : 10u) + digit;
+        }
+        return md_append(b, utf8, utf8_encode(cp, utf8));
+    }
+    for (size_t i = 0; len > 2 && i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strlen(names[i].name) == len - 2 &&
+            memcmp(names[i].name, src + 1, len - 2) == 0)
+            return md_append(b, utf8, utf8_encode(names[i].cp, utf8));
+    }
+    return md_append(b, src, len);
+}
+
+static int md_enter_block(MD_BLOCKTYPE type, void *detail, void *ud)
+{
+    md_builder *b = ud;
+    switch (type) {
+    case MD_BLOCK_DOC:
+    case MD_BLOCK_THEAD:
+    case MD_BLOCK_TBODY:
+        return 0;
+    case MD_BLOCK_TH:
+    case MD_BLOCK_TD: {
+        bool first = b->first_cell;
+        b->first_cell = false;
+        return first || sb_push(&b->text, "\n", 1) ? 0 : -1;
+    }
+    case MD_BLOCK_P:
+        if (!md_close(b))
+            return -1;
+        md_open_text(b);
+        return 0;
+    default:
+        break;
+    }
+
+    if (!md_flush(b))
+        return -1;
+    switch (type) {
+    case MD_BLOCK_QUOTE:
+        b->quote_depth++;
+        break;
+    case MD_BLOCK_UL:
+    case MD_BLOCK_OL: {
+        size_t slot = b->list_depth < MD_MAX_LIST_DEPTH ? b->list_depth
+                                                        : MD_MAX_LIST_DEPTH - 1;
+        b->lists[slot].ordered = type == MD_BLOCK_OL;
+        b->lists[slot].next = type == MD_BLOCK_OL
+            ? ((const MD_BLOCK_OL_DETAIL *)detail)->start : 0u;
+        b->list_depth++;
+        break;
+    }
+    case MD_BLOCK_LI:
+        b->item_pending = true;
+        break;
+    case MD_BLOCK_HR:
+        md_open(b, WSAP_MD_RULE);
+        break;
+    case MD_BLOCK_H:
+        md_open(b, WSAP_MD_HEADING);
+        b->blk.level = (uint8_t)((const MD_BLOCK_H_DETAIL *)detail)->level;
+        break;
+    case MD_BLOCK_CODE: {
+        const MD_ATTRIBUTE *lang = &((const MD_BLOCK_CODE_DETAIL *)detail)->lang;
+        md_open(b, WSAP_MD_CODE_BLOCK);
+        b->blk.lang = dup_mem(lang->text, lang->size);
+        return b->blk.lang ? 0 : -1;
+    }
+    case MD_BLOCK_TR:
+        md_open(b, WSAP_MD_TABLE_ROW);
+        b->first_cell = true;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int md_leave_block(MD_BLOCKTYPE type, void *detail, void *ud)
+{
+    (void)detail;
+    md_builder *b = ud;
+    if (type == MD_BLOCK_TH || type == MD_BLOCK_TD)
+        return 0;
+    if (!md_close(b))
+        return -1;
+    switch (type) {
+    case MD_BLOCK_QUOTE:
+        b->quote_depth--;
+        break;
+    case MD_BLOCK_UL:
+    case MD_BLOCK_OL:
+        b->list_depth--;
+        break;
+    case MD_BLOCK_LI:
+        return md_flush(b) ? 0 : -1;
+    case MD_BLOCK_THEAD:
+        md_open(b, WSAP_MD_TABLE_ROW);
+        b->blk.is_table_separator = true;
+        return md_close(b) ? 0 : -1;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int md_enter_span(MD_SPANTYPE type, void *detail, void *ud)
+{
+    md_builder *b = ud;
+    switch (type) {
+    case MD_SPAN_STRONG: b->bold++; break;
+    case MD_SPAN_EM: b->italic++; break;
+    case MD_SPAN_CODE: b->code++; break;
+    case MD_SPAN_A:
+    case MD_SPAN_IMG: {
+        /* An image inside a link keeps the target of the link. */
+        if (b->link++ > 0)
+            break;
+        const MD_ATTRIBUTE *url = type == MD_SPAN_A
+            ? &((const MD_SPAN_A_DETAIL *)detail)->href
+            : &((const MD_SPAN_IMG_DETAIL *)detail)->src;
+        b->url = dup_mem(url->text, url->size);
+        if (!b->url)
+            return -1;
+        break;
+    }
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int md_leave_span(MD_SPANTYPE type, void *detail, void *ud)
+{
+    (void)detail;
+    md_builder *b = ud;
+    switch (type) {
+    case MD_SPAN_STRONG: b->bold--; break;
+    case MD_SPAN_EM: b->italic--; break;
+    case MD_SPAN_CODE: b->code--; break;
+    case MD_SPAN_A:
+    case MD_SPAN_IMG:
+        if (--b->link == 0) {
+            free(b->url);
+            b->url = NULL;
+        }
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+static int md_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size, void *ud)
+{
+    static const char replacement[] = "\xEF\xBF\xBD";
+    md_builder *b = ud;
+    switch (type) {
+    case MD_TEXT_NULLCHAR: return md_append(b, replacement, 3) ? 0 : -1;
+    case MD_TEXT_BR: return md_append(b, "\n", 1) ? 0 : -1;
+    case MD_TEXT_SOFTBR: return md_append(b, " ", 1) ? 0 : -1;
+    case MD_TEXT_ENTITY: return md_append_entity(b, text, size) ? 0 : -1;
+    default: break;
+    }
+    /* md4c leaves NUL bytes in code, where they would end the block text early. */
+    const char *nul;
+    while ((nul = memchr(text, '\0', size))) {
+        size_t len = (size_t)(nul - text);
+        if (!md_append(b, text, len) || !md_append(b, replacement, 3))
+            return -1;
+        text += len + 1;
+        size -= (MD_SIZE)len + 1;
+    }
+    return md_append(b, text, size) ? 0 : -1;
+}
+
 bool wsap_md_parse(const char *src, size_t len, wsap_md_doc *doc)
 {
     if (!doc)
@@ -304,272 +459,27 @@ bool wsap_md_parse(const char *src, size_t len, wsap_md_doc *doc)
     memset(doc, 0, sizeof(*doc));
     if (!src || len == 0)
         return true;
+    if (len > UINT_MAX)
+        return false;
 
-    size_t cap = 0;
-    size_t pos = 0;
-    strbuf para = { 0 };
-    bool in_fence = false;
-    char fence_ch = 0;
-    size_t fence_len = 0;
-    strbuf code_sb = { 0 };
-    char *code_lang = NULL;
-
-    while (pos <= len) {
-        const char *line = src + pos;
-        size_t line_end = pos;
-        while (line_end < len && src[line_end] != '\n')
-            line_end++;
-        size_t llen = line_end - pos;
-        if (llen > 0 && line[llen - 1] == '\r')
-            llen--;
-        bool at_eof = (pos >= len);
-        pos = line_end + 1;
-        if (at_eof && llen == 0)
-            break;
-
-        if (in_fence) {
-            size_t run = 0;
-            while (run < llen && line[run] == fence_ch)
-                run++;
-            if (run >= fence_len && is_blank_line(line + run, llen - run)) {
-                wsap_md_block blk = {
-                    .kind = WSAP_MD_CODE_BLOCK,
-                    .lang = code_lang ? code_lang : dup_mem("", 0),
-                    .text = code_sb.data ? code_sb.data : dup_mem("", 0),
-                };
-                code_lang = NULL;
-                code_sb = (strbuf){ 0 };
-                in_fence = false;
-                if (!blk.lang || !blk.text || !md_push_block(doc, &cap, &blk)) {
-                    free_md_block(&blk);
-                    goto fail;
-                }
-            } else {
-                if (!sb_push(&code_sb, line, llen) || !sb_push(&code_sb, "\n", 1))
-                    goto fail;
-            }
-            continue;
-        }
-
-        if (is_blank_line(line, llen)) {
-            if (para.len > 0) {
-                wsap_md_block blk = { .kind = WSAP_MD_PARAGRAPH };
-                if (!parse_inline_md(para.data, para.len, &blk) ||
-                    !md_push_block(doc, &cap, &blk)) {
-                    free_md_block(&blk);
-                    goto fail;
-                }
-                para.len = 0;
-            }
-            continue;
-        }
-
-        /* Opening fenced code block. */
-        if (llen >= 3 && (line[0] == '`' || line[0] == '~')) {
-            char ch = line[0];
-            size_t run = 0;
-            while (run < llen && line[run] == ch)
-                run++;
-            if (run >= 3) {
-                if (para.len > 0) {
-                    wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-                    if (!parse_inline_md(para.data, para.len, &pblk) ||
-                        !md_push_block(doc, &cap, &pblk)) {
-                        free_md_block(&pblk);
-                        goto fail;
-                    }
-                    para.len = 0;
-                }
-                in_fence = true;
-                fence_ch = ch;
-                fence_len = run;
-                size_t ls = run;
-                while (ls < llen && line[ls] == ' ')
-                    ls++;
-                size_t le = llen;
-                while (le > ls && line[le - 1] == ' ')
-                    le--;
-                code_lang = dup_mem(line + ls, le - ls);
-                if (!code_lang)
-                    goto fail;
-                continue;
-            }
-        }
-
-        /* ATX heading. */
-        if (line[0] == '#') {
-            size_t lvl = 0;
-            while (lvl < llen && lvl < 6 && line[lvl] == '#')
-                lvl++;
-            if (lvl >= 1 && (lvl == llen || line[lvl] == ' ' || line[lvl] == '\t')) {
-                if (para.len > 0) {
-                    wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-                    if (!parse_inline_md(para.data, para.len, &pblk) ||
-                        !md_push_block(doc, &cap, &pblk)) {
-                        free_md_block(&pblk);
-                        goto fail;
-                    }
-                    para.len = 0;
-                }
-                size_t ts = lvl;
-                while (ts < llen && (line[ts] == ' ' || line[ts] == '\t'))
-                    ts++;
-                size_t te = llen;
-                while (te > ts && (line[te - 1] == ' ' || line[te - 1] == '\t'))
-                    te--;
-                wsap_md_block blk = { .kind = WSAP_MD_HEADING, .level = (uint8_t)lvl };
-                if (!parse_inline_md(line + ts, te - ts, &blk) ||
-                    !md_push_block(doc, &cap, &blk)) {
-                    free_md_block(&blk);
-                    goto fail;
-                }
-                continue;
-            }
-        }
-
-        /* Thematic break. */
-        if (is_rule_line(line, llen)) {
-            if (para.len > 0) {
-                wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-                if (!parse_inline_md(para.data, para.len, &pblk) ||
-                    !md_push_block(doc, &cap, &pblk)) {
-                    free_md_block(&pblk);
-                    goto fail;
-                }
-                para.len = 0;
-            }
-            wsap_md_block blk = { .kind = WSAP_MD_RULE, .text = dup_mem("", 0) };
-            if (!blk.text || !md_push_block(doc, &cap, &blk)) {
-                free_md_block(&blk);
-                goto fail;
-            }
-            continue;
-        }
-
-        /* Block quote. */
-        if (line[0] == '>') {
-            if (para.len > 0) {
-                wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-                if (!parse_inline_md(para.data, para.len, &pblk) ||
-                    !md_push_block(doc, &cap, &pblk)) {
-                    free_md_block(&pblk);
-                    goto fail;
-                }
-                para.len = 0;
-            }
-            size_t ts = 1;
-            if (ts < llen && line[ts] == ' ')
-                ts++;
-            wsap_md_block blk = { .kind = WSAP_MD_QUOTE };
-            if (!parse_inline_md(line + ts, llen - ts, &blk) ||
-                !md_push_block(doc, &cap, &blk)) {
-                free_md_block(&blk);
-                goto fail;
-            }
-            continue;
-        }
-
-        /* List item (unordered or ordered). */
-        size_t indent = 0;
-        while (indent < llen && line[indent] == ' ')
-            indent++;
-        bool is_ul = (indent + 1 < llen &&
-                      (line[indent] == '-' || line[indent] == '*' || line[indent] == '+') &&
-                      (line[indent + 1] == ' ' || line[indent + 1] == '\t'));
-        size_t ol_pos = indent;
-        while (ol_pos < llen && isdigit((unsigned char)line[ol_pos]))
-            ol_pos++;
-        bool is_ol = (ol_pos > indent && ol_pos + 1 < llen &&
-                      (line[ol_pos] == '.' || line[ol_pos] == ')') &&
-                      (line[ol_pos + 1] == ' ' || line[ol_pos + 1] == '\t'));
-        if (is_ul || is_ol) {
-            if (para.len > 0) {
-                wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-                if (!parse_inline_md(para.data, para.len, &pblk) ||
-                    !md_push_block(doc, &cap, &pblk)) {
-                    free_md_block(&pblk);
-                    goto fail;
-                }
-                para.len = 0;
-            }
-            size_t ts = is_ul ? indent + 2 : ol_pos + 2;
-            while (ts < llen && (line[ts] == ' ' || line[ts] == '\t'))
-                ts++;
-            wsap_md_block blk = {
-                .kind = WSAP_MD_LIST_ITEM,
-                .level = (uint8_t)(indent / 2),
-                .ordered = is_ol,
-            };
-            if (!parse_inline_md(line + ts, llen - ts, &blk) ||
-                !md_push_block(doc, &cap, &blk)) {
-                free_md_block(&blk);
-                goto fail;
-            }
-            continue;
-        }
-
-        /* Pipe table row. */
-        if (memchr(line, '|', llen) && llen >= 2 && line[0] == '|') {
-            if (para.len > 0) {
-                wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-                if (!parse_inline_md(para.data, para.len, &pblk) ||
-                    !md_push_block(doc, &cap, &pblk)) {
-                    free_md_block(&pblk);
-                    goto fail;
-                }
-                para.len = 0;
-            }
-            wsap_md_block blk = {
-                .kind = WSAP_MD_TABLE_ROW,
-                .is_table_separator = is_table_sep_line(line, llen),
-            };
-            if (!parse_inline_md(line, llen, &blk) ||
-                !md_push_block(doc, &cap, &blk)) {
-                free_md_block(&blk);
-                goto fail;
-            }
-            continue;
-        }
-
-        /* Accumulate paragraph line. */
-        if (para.len > 0 && !sb_push(&para, " ", 1))
-            goto fail;
-        if (!sb_push(&para, line, llen))
-            goto fail;
-    }
-
-    if (in_fence) {
-        wsap_md_block blk = {
-            .kind = WSAP_MD_CODE_BLOCK,
-            .lang = code_lang ? code_lang : dup_mem("", 0),
-            .text = code_sb.data ? code_sb.data : dup_mem("", 0),
-        };
-        code_lang = NULL;
-        code_sb = (strbuf){ 0 };
-        if (!blk.lang || !blk.text || !md_push_block(doc, &cap, &blk)) {
-            free_md_block(&blk);
-            goto fail;
-        }
-    } else if (para.len > 0) {
-        wsap_md_block pblk = { .kind = WSAP_MD_PARAGRAPH };
-        if (!parse_inline_md(para.data, para.len, &pblk) ||
-            !md_push_block(doc, &cap, &pblk)) {
-            free_md_block(&pblk);
-            goto fail;
-        }
-    }
-
-    sb_free(&para);
-    sb_free(&code_sb);
-    free(code_lang);
-    return true;
-
-fail:
-    sb_free(&para);
-    sb_free(&code_sb);
-    free(code_lang);
-    wsap_md_free(doc);
-    return false;
+    /* Raw HTML has no renderer here, so it stays visible as text. */
+    const MD_PARSER parser = {
+        .flags = MD_FLAG_TABLES | MD_FLAG_NOHTML,
+        .enter_block = md_enter_block,
+        .leave_block = md_leave_block,
+        .enter_span = md_enter_span,
+        .leave_span = md_leave_span,
+        .text = md_text,
+    };
+    md_builder b = { .doc = doc };
+    bool ok = md_parse(src, (MD_SIZE)len, &parser, &b) == 0;
+    /* A failed parse can stop inside a block or link. */
+    free_md_block(&b.blk);
+    sb_free(&b.text);
+    free(b.url);
+    if (!ok)
+        wsap_md_free(doc);
+    return ok;
 }
 
 static char detect_delimiter(const char *src, size_t len)

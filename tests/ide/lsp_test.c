@@ -72,6 +72,23 @@ static long long json_request_id(const char *body)
     return strtoll(p + 5, NULL, 10);
 }
 
+/* Server content and the Markdown that the client must report for it. */
+static const struct {
+    const char *json;
+    const char *hover;
+    const char *documentation;
+} MARKUP[] = {
+    { "{\"kind\":\"markdown\",\"value\":\"a\\\\_b\"}", "a\\_b", "a\\_b" },
+    { "{\"kind\":\"plaintext\",\"value\":\"# a_b\"}", "```\n# a_b\n```", "```\n# a_b\n```" },
+    { "{\"kind\":\"plaintext\",\"value\":\"x ```` y\"}", "`````\nx ```` y\n`````",
+      "`````\nx ```` y\n`````" },
+    /* A bare string is Markdown in a hover, but plain text in documentation. */
+    { "\"*s*\"", "*s*", "```\n*s*\n```" },
+    { "[{\"language\":\"c\",\"value\":\"int x;\"},\"*s*\"]", "```c\nint x;\n```\n\n*s*", NULL },
+    { "{\"kind\":\"plaintext\",\"value\":\"\"}", "", "" },
+};
+#define MARKUP_CASES (sizeof(MARKUP) / sizeof(MARKUP[0]))
+
 static int fake_lsp_server(int argc, char **argv)
 {
     const char *log_path = argc > 2 ? argv[2] : NULL;
@@ -129,6 +146,19 @@ static int fake_lsp_server(int argc, char **argv)
                          "\"end\":{\"line\":1,\"character\":3}},\"kind\":2}]}",
                          id);
             }
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/hover") ||
+                   json_method_is(body, "textDocument/signatureHelp")) {
+            bool hover = json_method_is(body, "textDocument/hover");
+            const char *at = strstr(body, "\"character\":");
+            size_t index = at ? strtoul(at + 12, NULL, 10) : 0u;
+            assert(index < MARKUP_CASES);
+            char reply[768];
+            snprintf(reply, sizeof(reply),
+                     hover ? "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"contents\":%s}}"
+                           : "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"signatures\":"
+                             "[{\"label\":\"f()\",\"documentation\":%s}]}}",
+                     json_request_id(body), MARKUP[index].json);
             write_frame(stdout, reply);
         } else if (json_method_is(body, "shutdown")) {
             long long id = json_request_id(body);
@@ -293,6 +323,48 @@ static void test_document_highlight_request(const char *self_exe, const char *ro
     wsap_lsp_destroy(client);
 }
 
+struct markup_result {
+    int calls;
+    char text[128];
+};
+
+static void on_markup(const wsap_lsp_response *resp, void *ud)
+{
+    struct markup_result *res = ud;
+    assert(resp && !resp->has_error);
+    const char *text = resp->hover.markdown;
+    if (resp->kind == WSAP_LSP_REQ_SIGNATURE_HELP) {
+        assert(resp->signature_help.signature_count == 1u);
+        text = resp->signature_help.signatures[0].documentation;
+    }
+    assert(text && strlen(text) < sizeof(res->text));
+    strcpy(res->text, text);
+    res->calls++;
+}
+
+static void test_markup_contents(const char *self_exe, const char *root)
+{
+    wsap_lsp_client *client = NULL;
+    const char *args[] = { "--fake-lsp" };
+    assert(wsap_lsp_start(self_exe, args, 1u, root, NULL, &client));
+    int init_calls = 0;
+    assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
+    pump_until(client, &init_calls);
+    for (size_t i = 0u; i < MARKUP_CASES; i++) {
+        wsap_lsp_position pos = { 0, (uint32_t)i };
+        struct markup_result res = { 0 };
+        assert(wsap_lsp_hover(client, "file:///x.c", pos, on_markup, &res) > 0);
+        pump_until(client, &res.calls);
+        assert(strcmp(res.text, MARKUP[i].hover) == 0);
+        if (!MARKUP[i].documentation) continue;
+        res = (struct markup_result){ 0 };
+        assert(wsap_lsp_signature_help(client, "file:///x.c", pos, on_markup, &res) > 0);
+        pump_until(client, &res.calls);
+        assert(strcmp(res.text, MARKUP[i].documentation) == 0);
+    }
+    wsap_lsp_destroy(client);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
@@ -310,6 +382,7 @@ int main(int argc, char **argv)
     test_uri_conversion();
     test_document_highlight_request(self_exe, root, change_log, true);
     test_document_highlight_request(self_exe, root, change_log, false);
+    test_markup_contents(self_exe, root);
     test_temp_dir_remove(root);
     return 0;
 }

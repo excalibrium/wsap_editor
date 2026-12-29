@@ -468,23 +468,56 @@ static wsap_lsp_range parse_range(yyjson_val *v)
     return r;
 }
 
-static char *parse_markup_or_string(yyjson_val *v)
+/* Wraps text in a code fence, which Markdown shows as written. The fence is
+ * longer than any backtick run in text. */
+static char *fence_text(const char *lang, const char *text)
 {
-    if (!v)
+    size_t fence = 3;
+    for (const char *p = text; *p;) {
+        size_t run = strspn(p, "`");
+        if (run >= fence)
+            fence = run + 1;
+        p += run ? run : strcspn(p, "`");
+    }
+    bytebuf bb = { 0 };
+    bool ok = true;
+    for (size_t i = 0; ok && i < fence; i++)
+        ok = bb_append(&bb, "`", 1);
+    ok = ok && bb_append(&bb, lang, strlen(lang)) && bb_append(&bb, "\n", 1) &&
+         bb_append(&bb, text, strlen(text)) && bb_append(&bb, "\n", 1);
+    for (size_t i = 0; ok && i < fence; i++)
+        ok = bb_append(&bb, "`", 1);
+    if (!ok) {
+        free(bb.data);
         return NULL;
-    if (yyjson_is_str(v))
-        return dup_str(yyjson_get_str(v));
+    }
+    return bb.data;
+}
+
+/* Returns MarkupContent, MarkedString, or an array of MarkedString as Markdown.
+ * A bare string is Markdown in hover contents but plain text in documentation. */
+static char *parse_markup(yyjson_val *v, bool string_is_markdown)
+{
+    if (yyjson_is_str(v)) {
+        const char *text = yyjson_get_str(v);
+        return string_is_markdown || !text[0] ? dup_str(text) : fence_text("", text);
+    }
     if (yyjson_is_obj(v)) {
-        yyjson_val *val = yyjson_obj_get(v, "value");
-        if (yyjson_is_str(val))
-            return dup_str(yyjson_get_str(val));
+        const char *text = yyjson_get_str(yyjson_obj_get(v, "value"));
+        const char *lang = yyjson_get_str(yyjson_obj_get(v, "language"));
+        const char *kind = yyjson_get_str(yyjson_obj_get(v, "kind"));
+        if (!text || !text[0])
+            return text ? dup_str(text) : NULL;
+        if (lang)
+            return fence_text(lang, text);
+        return kind && strcmp(kind, "plaintext") == 0 ? fence_text("", text) : dup_str(text);
     }
     if (yyjson_is_arr(v)) {
         bytebuf bb = { 0 };
         size_t i, max;
         yyjson_val *el;
         yyjson_arr_foreach(v, i, max, el) {
-            char *part = parse_markup_or_string(el);
+            char *part = parse_markup(el, string_is_markdown);
             if (!part)
                 continue;
             if (bb.len > 0)
@@ -813,7 +846,7 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
     }
     case WSAP_LSP_REQ_HOVER:
         if (yyjson_is_obj(res)) {
-            resp->hover.markdown = parse_markup_or_string(yyjson_obj_get(res, "contents"));
+            resp->hover.markdown = parse_markup(yyjson_obj_get(res, "contents"), true);
             yyjson_val *rng = yyjson_obj_get(res, "range");
             if (yyjson_is_obj(rng)) {
                 resp->hover.has_range = true;
@@ -842,7 +875,7 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
                         wsap_lsp_signature_info *si =
                             &resp->signature_help.signatures[resp->signature_help.signature_count++];
                         si->label = dup_json_str(yyjson_obj_get(sv, "label"));
-                        si->documentation = parse_markup_or_string(yyjson_obj_get(sv, "documentation"));
+                        si->documentation = parse_markup(yyjson_obj_get(sv, "documentation"), false);
                     }
                 }
             }

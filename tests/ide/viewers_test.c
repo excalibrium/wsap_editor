@@ -46,16 +46,16 @@ static void test_markdown(void)
     assert(strcmp(doc.blocks[1].text,
                   "Hello bold and italic with code and link. Wrapped line.") == 0);
     assert(doc.blocks[1].span_count == 4);
-    assert(doc.blocks[1].spans[0].kind == WSAP_MD_SPAN_BOLD);
+    assert(doc.blocks[1].spans[0].styles == WSAP_MD_SPAN_BOLD);
     assert(strncmp(doc.blocks[1].text + doc.blocks[1].spans[0].start,
                    "bold", doc.blocks[1].spans[0].length) == 0);
-    assert(doc.blocks[1].spans[1].kind == WSAP_MD_SPAN_ITALIC);
+    assert(doc.blocks[1].spans[1].styles == WSAP_MD_SPAN_ITALIC);
     assert(strncmp(doc.blocks[1].text + doc.blocks[1].spans[1].start,
                    "italic", doc.blocks[1].spans[1].length) == 0);
-    assert(doc.blocks[1].spans[2].kind == WSAP_MD_SPAN_CODE);
+    assert(doc.blocks[1].spans[2].styles == WSAP_MD_SPAN_CODE);
     assert(strncmp(doc.blocks[1].text + doc.blocks[1].spans[2].start,
                    "code", doc.blocks[1].spans[2].length) == 0);
-    assert(doc.blocks[1].spans[3].kind == WSAP_MD_SPAN_LINK);
+    assert(doc.blocks[1].spans[3].styles == WSAP_MD_SPAN_LINK);
     assert(strncmp(doc.blocks[1].text + doc.blocks[1].spans[3].start,
                    "link", doc.blocks[1].spans[3].length) == 0);
     assert(strcmp(doc.blocks[1].spans[3].url, "https://example.com") == 0);
@@ -71,6 +71,60 @@ static void test_markdown(void)
     assert(doc.blocks[7].kind == WSAP_MD_TABLE_ROW && !doc.blocks[7].is_table_separator);
     assert(doc.blocks[8].kind == WSAP_MD_TABLE_ROW && doc.blocks[8].is_table_separator);
 
+    wsap_md_free(&doc);
+}
+
+static void test_markdown_nesting(void)
+{
+    static const char md[] =
+        "snake_case_name \\_kept\\_ **b *bi* b** [l `c`](u) &lt;&#x41;&amp;&nosuch;  \n"
+        "hard <b>raw</b>\n"
+        "\n"
+        "3. three\n"
+        "   - nested\n"
+        "4. ```py\n"
+        "   x\n"
+        "   ```\n"
+        "\n"
+        "| a\\|b | c |\n"
+        "|---|---|\n"
+        "| 1 | |\n";
+    wsap_md_doc doc;
+    assert(wsap_md_parse(md, strlen(md), &doc));
+    assert(doc.block_count == 8);
+
+    const wsap_md_block *b = doc.blocks;
+    assert(b[0].kind == WSAP_MD_PARAGRAPH);
+    assert(strcmp(b[0].text, "snake_case_name _kept_ b bi b l c <A&&nosuch;\nhard <b>raw</b>") == 0);
+    static const struct { const char *text; unsigned styles; } spans[] = {
+        { "b ", WSAP_MD_SPAN_BOLD },
+        { "bi", WSAP_MD_SPAN_BOLD | WSAP_MD_SPAN_ITALIC },
+        { " b", WSAP_MD_SPAN_BOLD },
+        { "l ", WSAP_MD_SPAN_LINK },
+        { "c", WSAP_MD_SPAN_LINK | WSAP_MD_SPAN_CODE },
+    };
+    assert(b[0].span_count == sizeof(spans) / sizeof(spans[0]));
+    for (size_t i = 0; i < b[0].span_count; i++) {
+        const wsap_md_span *s = &b[0].spans[i];
+        assert(s->styles == spans[i].styles && s->length == strlen(spans[i].text));
+        assert(memcmp(b[0].text + s->start, spans[i].text, s->length) == 0);
+        assert(s->styles & WSAP_MD_SPAN_LINK ? strcmp(s->url, "u") == 0 : !s->url);
+    }
+
+    assert(b[1].kind == WSAP_MD_LIST_ITEM && b[1].ordered && b[1].ordinal == 3 && b[1].level == 0);
+    assert(b[2].kind == WSAP_MD_LIST_ITEM && !b[2].ordered && b[2].level == 1);
+    /* An item that starts with a code block keeps its number. */
+    assert(b[3].kind == WSAP_MD_LIST_ITEM && b[3].ordinal == 4 && !b[3].text[0]);
+    assert(b[4].kind == WSAP_MD_CODE_BLOCK && !strcmp(b[4].lang, "py") && !strcmp(b[4].text, "x\n"));
+    assert(b[5].kind == WSAP_MD_TABLE_ROW && strcmp(b[5].text, "a|b\nc") == 0);
+    assert(b[6].kind == WSAP_MD_TABLE_ROW && b[6].is_table_separator);
+    assert(b[7].kind == WSAP_MD_TABLE_ROW && strcmp(b[7].text, "1\n") == 0);
+    wsap_md_free(&doc);
+
+    static const char nul[] = "a\0 `b\0c`";
+    assert(wsap_md_parse(nul, sizeof(nul) - 1, &doc));
+    assert(strcmp(doc.blocks[0].text, "a\xEF\xBF\xBD b\xEF\xBF\xBD" "c") == 0);
+    assert(doc.blocks[0].span_count == 1 && doc.blocks[0].spans[0].length == 5);
     wsap_md_free(&doc);
 }
 
@@ -224,6 +278,7 @@ static void test_images_and_svg(void)
 int main(void)
 {
     test_markdown();
+    test_markdown_nesting();
     test_table();
     test_images_and_svg();
     printf("PASS: viewers tests\n");

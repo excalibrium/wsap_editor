@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifdef WSAP_HAS_TREE_SITTER
 #include <tree_sitter/api.h>
@@ -178,6 +179,48 @@ static void emit_tok(struct wsap_tok *out, size_t max_out, size_t *count,
 }
 
 /* --- Language detection and metadata --- */
+
+enum wsap_lang wsap_lang_from_id(const char *id, size_t len)
+{
+    static const struct {
+        const char *id;
+        enum wsap_lang lang;
+    } ids[] = {
+        { "c", WSAP_LANG_C },
+        { "cpp", WSAP_LANG_CPP }, { "c++", WSAP_LANG_CPP },
+        { "cc", WSAP_LANG_CPP }, { "cxx", WSAP_LANG_CPP },
+        { "rust", WSAP_LANG_RUST },
+        { "python", WSAP_LANG_PYTHON }, { "py", WSAP_LANG_PYTHON },
+        { "javascript", WSAP_LANG_JS }, { "javascriptreact", WSAP_LANG_JS },
+        { "js", WSAP_LANG_JS }, { "jsx", WSAP_LANG_JS },
+        { "typescript", WSAP_LANG_TS }, { "typescriptreact", WSAP_LANG_TS },
+        { "ts", WSAP_LANG_TS }, { "tsx", WSAP_LANG_TS },
+        { "json", WSAP_LANG_JSON }, { "jsonc", WSAP_LANG_JSON },
+        { "toml", WSAP_LANG_TOML },
+        { "yaml", WSAP_LANG_YAML }, { "yml", WSAP_LANG_YAML },
+        { "shellscript", WSAP_LANG_SHELL }, { "shell", WSAP_LANG_SHELL },
+        { "sh", WSAP_LANG_SHELL }, { "bash", WSAP_LANG_SHELL },
+        { "zsh", WSAP_LANG_SHELL },
+        { "html", WSAP_LANG_HTML }, { "xml", WSAP_LANG_HTML },
+        { "css", WSAP_LANG_CSS }, { "scss", WSAP_LANG_CSS },
+        { "less", WSAP_LANG_CSS },
+        { "go", WSAP_LANG_GO },
+        { "zig", WSAP_LANG_ZIG },
+        { "sql", WSAP_LANG_SQL },
+        { "makefile", WSAP_LANG_MAKEFILE }, { "make", WSAP_LANG_MAKEFILE },
+        { "diff", WSAP_LANG_DIFF }, { "patch", WSAP_LANG_DIFF },
+        { "lua", WSAP_LANG_LUA },
+        { "markdown", WSAP_LANG_MARKDOWN }, { "md", WSAP_LANG_MARKDOWN },
+        { "query", WSAP_LANG_QUERY }, { "scheme", WSAP_LANG_QUERY },
+        { "scm", WSAP_LANG_QUERY },
+        { "vimdoc", WSAP_LANG_VIMDOC },
+    };
+    for (size_t i = 0; id && i < sizeof(ids) / sizeof(ids[0]); i++) {
+        if (strlen(ids[i].id) == len && strncasecmp(ids[i].id, id, len) == 0)
+            return ids[i].lang;
+    }
+    return WSAP_LANG_PLAIN;
+}
 
 enum wsap_lang wsap_lang_detect(const char *path, const char *first_line)
 {

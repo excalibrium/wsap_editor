@@ -284,29 +284,27 @@ static md_run_style md_base_style(const wsap_theme *th,
 
 static md_run_style md_span_style(const wsap_theme *th,
                                   md_run_style base,
-                                  wsap_md_span_kind kind)
+                                  unsigned styles)
 {
     md_run_style st = base;
-    switch (kind) {
-    case WSAP_MD_SPAN_BOLD:
+    if (styles & WSAP_MD_SPAN_BOLD) {
         st.role = WUI_TK_FONT_BOLD;
         st.weight = 700u;
         st.color = th->fg;
-        break;
-    case WSAP_MD_SPAN_ITALIC:
+    }
+    if (styles & WSAP_MD_SPAN_ITALIC) {
         st.italic = true;
-        break;
-    case WSAP_MD_SPAN_CODE:
+    }
+    if (styles & WSAP_MD_SPAN_CODE) {
         st.role = WUI_TK_FONT_MONO;
         st.weight = 400u;
         st.italic = false;
         st.color = th->tok[4].a ? th->tok[4] : th->accent;
         st.is_code = true;
-        break;
-    case WSAP_MD_SPAN_LINK:
+    }
+    if (styles & WSAP_MD_SPAN_LINK) {
         st.color = th->accent;
         st.is_link = true;
-        break;
     }
     return st;
 }
@@ -441,7 +439,7 @@ static int flow_md_block_inline(wui_tk_canvas *paint,
             pos = sstart;
         }
         if (sstart == pos && slen > 0u) {
-            md_run_style sst = md_span_style(th, base, sp->kind);
+            md_run_style sst = md_span_style(th, base, sp->styles);
             flow_md_segment(paint, widget, th, blk->text + sstart, slen,
                             sst, size_px, line_h, x0, max_w, &cur_x, &cur_y,
                             clip_y0, clip_y1);
@@ -456,36 +454,15 @@ static int flow_md_block_inline(wui_tk_canvas *paint,
     return (cur_y - y0) + line_h;
 }
 
-static size_t split_md_table_cells(const char *line, const char **starts, size_t *lens, size_t max_cols)
+static size_t split_md_table_cells(const char *row, const char **starts, size_t *lens, size_t max_cols)
 {
-    if (!line || max_cols == 0u) {
-        return 0u;
-    }
-    size_t len = strlen(line);
-    size_t i = 0u;
-    if (i < len && line[i] == '|') {
-        i++;
-    }
-    if (len > i && line[len - 1u] == '|') {
-        len--;
-    }
     size_t cols = 0u;
-    while (i <= len && cols < max_cols) {
-        size_t start = i;
-        while (i < len && line[i] != '|') {
-            i++;
-        }
-        size_t cs = start;
-        size_t ce = i;
-        while (cs < ce && (line[cs] == ' ' || line[cs] == '\t')) cs++;
-        while (ce > cs && (line[ce - 1u] == ' ' || line[ce - 1u] == '\t')) ce--;
-        starts[cols] = line + cs;
-        lens[cols] = ce - cs;
+    while (row && cols < max_cols) {
+        const char *end = strchr(row, '\n');
+        starts[cols] = row;
+        lens[cols] = end ? (size_t)(end - row) : strlen(row);
         cols++;
-        if (i >= len) {
-            break;
-        }
-        i++;
+        row = end ? end + 1 : NULL;
     }
     return cols;
 }
@@ -509,7 +486,6 @@ static int layout_md_doc(wui_tk_canvas *paint,
     float base_px = (float)(base_font_px > 0 ? base_font_px : 14);
     int base_lh = (int)ceilf(base_px * 1.55f);
     int y = y_origin;
-    int ol_counts[WSAP_MAX_MD_LIST_DEPTH] = { 0 };
     bool prev_was_quote = false;
     bool prev_was_list = false;
 
@@ -520,7 +496,6 @@ static int layout_md_doc(wui_tk_canvas *paint,
         const wsap_md_block *blk = &doc->blocks[i];
 
         if (blk->kind != WSAP_MD_LIST_ITEM) {
-            memset(ol_counts, 0, sizeof(ol_counts));
             prev_was_list = false;
         }
         if (blk->kind != WSAP_MD_QUOTE) {
@@ -622,17 +597,13 @@ static int layout_md_doc(wui_tk_canvas *paint,
         }
         case WSAP_MD_LIST_ITEM: {
             int depth = clamp_i32((int)blk->level, 0, WSAP_MAX_MD_LIST_DEPTH - 1);
-            for (int d = depth + 1; d < WSAP_MAX_MD_LIST_DEPTH; d++) {
-                ol_counts[d] = 0;
-            }
             int indent = 22 + depth * 20;
             if (!prev_was_list) {
                 y += 2;
             }
             if (blk->ordered) {
-                ol_counts[depth]++;
                 char num[24];
-                int nn = snprintf(num, sizeof(num), "%d.", ol_counts[depth]);
+                int nn = snprintf(num, sizeof(num), "%u.", (unsigned)blk->ordinal);
                 if (paint && nn > 0 && y + base_lh >= clip_y0 && y <= clip_y1) {
                     float nw = measure_text_w(widget, WUI_TK_FONT_REGULAR, 400u, false,
                                               base_px, num, (size_t)nn);
@@ -644,7 +615,6 @@ static int layout_md_doc(wui_tk_canvas *paint,
                               base_px, th->fg_muted);
                 }
             } else {
-                ol_counts[depth] = 0;
                 if (paint && paint->pixels->scene && y + base_lh >= clip_y0 && y <= clip_y1) {
                     wui_tk_vec2f dot = { x0 + indent - 11, y + base_lh / 2 };
                     int r = (depth == 0) ? 3 : 2;

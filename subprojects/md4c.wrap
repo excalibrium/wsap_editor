@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/mity/md4c.git
+revision = 7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4
+depth = 1
+patch_directory = md4c
+
+[provide]
+dependency_names = md4c

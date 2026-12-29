@@ -87,14 +87,16 @@ typedef struct wsap_lsp_completion_item {
     wsap_lsp_range replace_range;
 } wsap_lsp_completion_item;
 
-/* Hover markdown text and optional target range. */
+/* Hover text and optional target range. Plain text and language-tagged strings
+ * from the server arrive as Markdown code fences. */
 typedef struct wsap_lsp_hover_info {
     char *markdown;
     bool has_range;
     wsap_lsp_range range;
 } wsap_lsp_hover_info;
 
-/* One function signature entry from textDocument/signatureHelp. */
+/* One function signature entry from textDocument/signatureHelp. label is plain
+ * text. documentation is Markdown, or NULL. */
 typedef struct wsap_lsp_signature_info {
     char *label;
     char *documentation;

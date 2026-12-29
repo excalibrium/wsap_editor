@@ -16,28 +16,33 @@ typedef enum wsap_md_block_kind {
     WSAP_MD_TABLE_ROW,
 } wsap_md_block_kind;
 
-/* Inline formatting classification inside a Markdown block's plain text. */
-typedef enum wsap_md_span_kind {
-    WSAP_MD_SPAN_BOLD = 0,
-    WSAP_MD_SPAN_ITALIC,
-    WSAP_MD_SPAN_CODE,
-    WSAP_MD_SPAN_LINK,
-} wsap_md_span_kind;
+/* Inline formatting bits. Nested Markdown formatting combines them. */
+enum wsap_md_span_style {
+    WSAP_MD_SPAN_BOLD = 1u << 0,
+    WSAP_MD_SPAN_ITALIC = 1u << 1,
+    WSAP_MD_SPAN_CODE = 1u << 2,
+    WSAP_MD_SPAN_LINK = 1u << 3,
+};
 
 /* Inline formatting span referencing byte range [start, start + length) in the
- * enclosing block's text buffer. */
+ * enclosing block's text buffer. styles combines wsap_md_span_style bits. url is
+ * NULL unless WSAP_MD_SPAN_LINK is set. */
 typedef struct wsap_md_span {
-    wsap_md_span_kind kind;
+    unsigned styles;
     size_t start;
     size_t length;
     char *url;
 } wsap_md_span;
 
-/* One parsed Markdown block with stripped plain text and inline spans. */
+/* One parsed Markdown block with stripped plain text and inline spans. Spans are
+ * sorted and do not overlap. A newline in text is a hard line break, except in a
+ * table row, where it separates cells. level is the heading level (1 to 6) or the
+ * 0-based nesting depth of a list item. ordinal numbers an ordered list item. */
 typedef struct wsap_md_block {
     wsap_md_block_kind kind;
     uint8_t level;
     bool ordered;
+    uint32_t ordinal;
     bool is_table_separator;
     char *lang;
     char *text;
@@ -97,8 +102,9 @@ typedef struct wsap_image_view {
     double max_zoom;
 } wsap_image_view;
 
-/* Parses UTF-8 Markdown source (length bytes) into blocks and inline spans.
- * Release doc with wsap_md_free. Returns true on success. */
+/* Parses len bytes of UTF-8 CommonMark, including pipe tables, into blocks and
+ * inline spans. Raw HTML stays in the text as written. Release doc with
+ * wsap_md_free. Returns false and leaves doc empty on allocation failure. */
 bool wsap_md_parse(const char *src, size_t len, wsap_md_doc *doc);
 
 /* Releases all memory owned by doc and zeros doc. Safe to call with NULL. */

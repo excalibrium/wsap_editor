@@ -23,6 +23,7 @@ mkdir -p subprojects
 test -e subprojects/wui_tk || ln -s ../../wui_tk subprojects/wui_tk
 test -e subprojects/yasl || ln -s wui_tk/subprojects/yasl subprojects/yasl
 test -e subprojects/wsap_vtcore || ln -s ../../wsap_term/subprojects/term subprojects/wsap_vtcore
+meson subprojects download md4c # Skip this if md4c is installed.
 meson setup build --wrap-mode=nodownload -Dbuildtype=debugoptimized
 meson compile -C build
 meson test -C build --print-errorlogs
@@ -34,6 +35,7 @@ On macOS, if a build directory was configured before `wsap_vtcore` LTO was disab
 |---|---|
 | Meson 1.6 or newer, Ninja, a C23 compiler, Python 3.10 or newer, `yyjson` | Build tools, embedded assets, and JSON parsing |
 | `wui_tk`, its vendored YASL, and `wsap_vtcore` | Required subprojects. Install Git for wrap downloads and the toolkit's font and desktop backend dependencies. |
+| `md4c` | Markdown parsing for previews, notebooks, and language server popups. Meson uses the installed library if it finds one, or downloads [a pinned release](subprojects/md4c.wrap). |
 | Vulkan, Metal | Optional GPU rendering. Set `-Denabled_renderers=cpu` for a CPU-only build. |
 | `libarchive` | Optional local VSIX snippet import |
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |

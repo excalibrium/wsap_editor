@@ -46,6 +46,7 @@ dl_dep = cc.find_library('dl', required: system == 'linux')
 util_dep = cc.find_library('util', required: false)
 thread_dep = dependency('threads')
 yyjson_dep = dependency('yyjson')
+md4c_dep = dependency('md4c')
 archive_dep = dependency('libarchive', required: false)
 pcre2_dep = dependency('libpcre2-8', required: get_option('pcre2'))
 git2_dep = dependency('libgit2', required: get_option('git'))
@@ -62,7 +63,7 @@ ts_md_dep = dependency('tree-sitter-markdown', required: false)
 ts_query_dep = dependency('tree-sitter-query', required: false)
 ts_vimdoc_dep = dependency('tree-sitter-vimdoc', required: false)
 
-feature_deps = [m_dep, dl_dep, thread_dep, yyjson_dep]
+feature_deps = [m_dep, dl_dep, thread_dep, yyjson_dep, md4c_dep]
 feature_defines = []
 
 if pcre2_dep.found()
@@ -205,6 +206,7 @@ summary({
     'Vulkan': has_vulkan,
     'wsap_vtcore': true,
     'yyjson': yyjson_dep.found(),
+    'md4c': md4c_dep.found(),
     'libarchive': archive_dep.found(),
     'PCRE2': pcre2_dep.found(),
     'libgit2': git2_dep.found(),
