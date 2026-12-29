@@ -571,6 +571,11 @@ typedef struct dispatch_lsp_cache {
     wsap_editor_view *ca_ev;
     const struct editor_document *ca_doc;
     uint64_t ca_rev;
+    /* Unanswered requests, one per server. An id of 0 marks a free entry. */
+    struct {
+        uint64_t session_id;
+        int64_t id;
+    } ca_pending[2];
     /* Cached signature help entries for next/previous cycling without re-requesting. */
     char **sig_labels;
     char **sig_docs;
@@ -673,6 +678,7 @@ static void clear_code_action_cache(dispatch_lsp_cache *slot)
     slot->ca_ev = NULL;
     slot->ca_doc = NULL;
     slot->ca_rev = 0u;
+    memset(slot->ca_pending, 0, sizeof(slot->ca_pending));
 }
 
 static void clear_signature_cache(dispatch_lsp_cache *slot)
@@ -1544,43 +1550,98 @@ static void lsp_format_cb(const wsap_lsp_response *resp, void *ud)
     wsap_ide_show_toast(ide, resp->edit_count > 0u ? "Formatted buffer" : "Already formatted", NULL);
 }
 
-static void lsp_code_action_cb(const wsap_lsp_response *resp, void *ud)
+/* Adds the actions of one response to the menu, below those of the server that
+ * answered first, and keeps the user's selection. */
+static void append_code_actions(wsap_ide *ide, dispatch_lsp_cache *slot, wsap_editor_view *ev,
+                                const wsap_lsp_response *resp)
 {
-    wsap_ide *ide = ud;
-    wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    dispatch_lsp_cache *slot = dispatch_cache_for(ide);
-    if (!ev || !ev->doc || !resp || !slot) {
-        return;
-    }
-    if (resp->has_error || resp->code_action_count == 0u) {
-        clear_code_action_cache(slot);
-        wsap_ide_show_toast(ide, "No code actions available", NULL);
-        return;
-    }
-    clear_code_action_cache(slot);
-    size_t count = resp->code_action_count;
-    slot->ca_edits = calloc(count, sizeof(*slot->ca_edits));
+    size_t old = slot->ca_count;
+    size_t count = old + resp->code_action_count;
+    size_t selected = old > 0u ? ev->popup_selected : 0u;
+    size_t scroll = old > 0u ? ev->popup_scroll : 0u;
     struct wsap_popup_item *items = calloc(count, sizeof(*items));
-    if (!slot->ca_edits || !items) {
-        clear_code_action_cache(slot);
+    wsap_lsp_workspace_edit *edits = realloc(slot->ca_edits, count * sizeof(*edits));
+    if (edits) slot->ca_edits = edits;
+    if (!items || !edits) {
         free(items);
         return;
     }
+    if (old > 0u) memcpy(items, ev->popup_items, old * sizeof(*items));
+    memset(edits + old, 0, (count - old) * sizeof(*edits));
+    for (size_t i = old; i < count; i++) {
+        const wsap_lsp_code_action_info *ca = &resp->code_actions[i - old];
+        copy_str_trunc(items[i].label, sizeof(items[i].label),
+                       (ca->title && ca->title[0]) ? ca->title : "Action");
+        items[i].user_index = (int32_t)i;
+        clone_workspace_edit(&ca->edit, &edits[i]);
+    }
     slot->ca_count = count;
+    wsap_editor_view_show_items(ev, WSAP_POPUP_CODE_ACTIONS, items, count, popup_accept_cb, ide);
+    ev->popup_selected = selected;
+    ev->popup_scroll = scroll;
+    free(items);
+}
+
+static void lsp_code_action_cb(const wsap_lsp_response *resp, void *ud)
+{
+    wsap_ide *ide = ud;
+    dispatch_lsp_cache *slot = dispatch_cache_for(ide);
+    if (!resp || !slot) {
+        return;
+    }
+    bool expected = false, waiting = false;
+    for (size_t i = 0u; i < 2u; i++) {
+        if (slot->ca_pending[i].id > 0 && slot->ca_pending[i].id == resp->id &&
+            slot->ca_pending[i].session_id == resp->session_id) {
+            slot->ca_pending[i].id = 0;
+            expected = true;
+        }
+        waiting = waiting || slot->ca_pending[i].id > 0;
+    }
+    if (!expected) {
+        return;
+    }
+    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    bool dismissed = slot->ca_count > 0u && ev &&
+                     (!ev->popup_visible || ev->popup_mode != WSAP_POPUP_CODE_ACTIONS ||
+                      ev->popup_item_count != slot->ca_count);
+    if (!ev || ev != slot->ca_ev || ev->doc != slot->ca_doc || dismissed ||
+        editor_document_revision(ev->doc) != slot->ca_rev) {
+        clear_code_action_cache(slot);
+        return;
+    }
+    if (!resp->has_error && resp->code_action_count > 0u) {
+        append_code_actions(ide, slot, ev, resp);
+    } else if (!waiting && slot->ca_count == 0u) {
+        clear_code_action_cache(slot);
+        wsap_ide_show_toast(ide, "No code actions available", NULL);
+    }
+}
+
+/* Asks every running server for the actions at the primary selection. */
+static void request_code_actions(wsap_ide *ide, wsap_editor_view *ev)
+{
+    wsap_lsp_client *aux = ide->lsp_aux_initialized && wsap_lsp_is_alive(ide->lsp_aux)
+        ? ide->lsp_aux : NULL;
+    dispatch_lsp_cache *slot = dispatch_cache_for(ide);
+    char *uri = NULL;
+    wsap_lsp_range range = { 0 };
+    if (!slot || (!aux && !lsp_ready_or_toast(ide, ev)) || !active_lsp_range(ev, &uri, &range)) {
+        return;
+    }
+    clear_code_action_cache(slot);
     slot->ca_ev = ev;
     slot->ca_doc = ev->doc;
     slot->ca_rev = editor_document_revision(ev->doc);
-    for (size_t i = 0u; i < count; i++) {
-        const wsap_lsp_code_action_info *ca = &resp->code_actions[i];
-        copy_str_trunc(items[i].label, sizeof(items[i].label),
-                       (ca->title && ca->title[0]) ? ca->title : "Action");
-        copy_str_trunc(items[i].detail, sizeof(items[i].detail), ca->kind);
-        items[i].user_index = (int32_t)i;
-        clone_workspace_edit(&ca->edit, &slot->ca_edits[i]);
+    wsap_lsp_client *clients[2] = { wsap_lsp_is_alive(ide->lsp) ? ide->lsp : NULL, aux };
+    for (size_t i = 0u; i < 2u; i++) {
+        if (clients[i]) {
+            slot->ca_pending[i].session_id = wsap_lsp_client_session_id(clients[i]);
+            slot->ca_pending[i].id =
+                wsap_lsp_code_action(clients[i], uri, range, lsp_code_action_cb, ide);
+        }
     }
-    wsap_editor_view_show_items(ev, WSAP_POPUP_CODE_ACTIONS, items, count,
-                                popup_accept_cb, ide);
-    free(items);
+    free(uri);
 }
 
 static void open_rename_prompt_with_selection(wsap_ide *ide, wsap_editor_view *ev)
@@ -4125,13 +4186,8 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_TOGGLE_CODE_ACTIONS: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && lsp_ready_or_toast(ide, ev)) {
-            char *uri = NULL;
-            wsap_lsp_range range = { 0 };
-            if (active_lsp_range(ev, &uri, &range)) {
-                wsap_lsp_code_action(ide->lsp, uri, range, lsp_code_action_cb, ide);
-                free(uri);
-            }
+        if (ev) {
+            request_code_actions(ide, ev);
         }
         return true;
     }

@@ -540,6 +540,50 @@ static void test_concurrent_ides_panel_state_isolation(void)
     }
 }
 
+/* Presses the button of the row called label that contains text, or has it as a tooltip,
+ * on a new settings page. */
+static void press_setting(wsap_ide *ide, const char *label, const char *text)
+{
+    ide->settings_nav_index = 1u;
+    wui_tk_widget *root = wsap_panels_build_settings_view(ide);
+    wui_tk_widget *row = find_widget_containing(root, label);
+    assert(row);
+    row = row->parent->parent;
+    wui_tk_widget *button = find_widget_with_tooltip(row, text);
+    if (!button) button = find_widget_containing(row, text);
+    assert(button);
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1);
+    while (button != row && !wui_tk_widget_event(button, &key)) button = button->parent;
+    assert(button != row);
+    key.data.key.action = WUI_TK_UI_KEY_RELEASE;
+    assert(wui_tk_widget_event(button, &key));
+    wui_tk_widget_destroy(root);
+}
+
+static void test_guide_and_whitespace_settings(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    const wsap_indent_guides *guides = &ide.settings.indent_guides;
+    press_setting(&ide, "Show Whitespaces", "Trailing");
+    assert(ide.settings.show_whitespaces == WSAP_SHOW_WHITESPACES_TRAILING);
+    press_setting(&ide, "Show Whitespaces", "Selection");
+    assert(ide.settings.show_whitespaces == WSAP_SHOW_WHITESPACES_SELECTION);
+    press_setting(&ide, "Background Coloring", "Indent Aware");
+    assert(guides->background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
+    press_setting(&ide, "Line Numbers", "Relative");
+    assert(ide.settings.line_numbers == 2u);
+
+    press_setting(&ide, "Active Line Width", "Decrease");
+    assert(guides->active_line_width == 1u);
+    for (int i = 0; i < 12; i++) press_setting(&ide, "Active Line Width", "Increase");
+    assert(guides->active_line_width == WSAP_GUIDE_MAX_WIDTH && guides->line_width == 1u);
+    wsap_panels_cleanup(&ide);
+    wsap_ide_destroy(&ide);
+}
+
 int main(void)
 {
     char root[512];
@@ -552,6 +596,7 @@ int main(void)
     test_outline_panel_selected_entry_expand_collapse(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
     test_settings_resize();
+    test_guide_and_whitespace_settings();
     test_settings_switch_callback_without_action_handler();
     test_bottom_dock_height_stepper();
     test_concurrent_ides_panel_state_isolation();

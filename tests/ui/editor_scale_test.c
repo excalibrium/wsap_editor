@@ -402,6 +402,7 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(wsap_editor_view_init(&view, doc, true, wsap_theme_at(0), fonts, 13));
     wsap_editor_view_set_lang(&view, WSAP_LANG_C);
     view.scroll_y_lines = 40;
+    view.show_whitespaces = WSAP_SHOW_WHITESPACES_BOUNDARY;
     assert(wui_tk_surface_set_root(&surface, &view.widget));
     wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f });
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1200, 700));

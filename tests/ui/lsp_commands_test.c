@@ -33,6 +33,33 @@ static const char SAMPLE_SOURCE[] =
     "    return add(1, 2);\n"
     "}\n";
 
+/* Answers each code action request with one action titled name, or none when name is
+ * "none". */
+static int fake_action_server(const char *name)
+{
+    char header[128];
+    while (fgets(header, sizeof(header), stdin)) {
+        size_t len = 0u;
+        if (sscanf(header, "Content-Length: %zu", &len) != 1) continue;
+        assert(fgets(header, sizeof(header), stdin));
+        char *body = calloc(1u, len + 1u);
+        assert(body && fread(body, 1u, len, stdin) == len);
+        const char *id = strstr(body, "\"id\":");
+        if (id && strstr(body, "\"textDocument/codeAction\"")) {
+            char reply[256], action[128] = "";
+            if (strcmp(name, "none") != 0) {
+                snprintf(action, sizeof(action), "{\"title\":\"%s\",\"kind\":\"quickfix\"}", name);
+            }
+            int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[%s]}",
+                             strtoll(id + 5, NULL, 10), action);
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
+        }
+        free(body);
+    }
+    return 0;
+}
+
 static int fake_lsp_server(const char *log_path)
 {
     FILE *log = (log_path && log_path[0]) ? fopen(log_path, "wb") : NULL;
@@ -413,8 +440,68 @@ static void test_rename_uses_typed_args(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void pump(wsap_lsp_client *client)
+{
+    for (int i = 0; i < 60; i++) {
+        assert(wsap_lsp_poll(client) >= 0);
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+    }
+}
+
+/* Runs the code action command against two servers, and delivers the primary's
+ * response last. */
+static void test_code_actions_of_both_servers(const char *root, const char *self_exe,
+                                              const char *primary, const char *aux)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "actions.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_ide_open_file(&ide, path, 1u, 1u));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+
+    wsap_lsp_client *clients[2] = { NULL, NULL };
+    const char *names[2] = { primary, aux };
+    for (size_t i = 0u; i < 2u; i++) {
+        const char *args[] = { "--fake-actions", names[i] };
+        assert(wsap_lsp_start(self_exe, args, 2u, root, NULL, &clients[i]));
+    }
+    install_pool_client(&ide, clients[0], root);
+    ide.lsp_pool[0].aux = ide.lsp_aux = clients[1];
+    ide.lsp_pool[0].aux_initialized = ide.lsp_aux_initialized = true;
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+
+    bool has_primary = strcmp(primary, "none") != 0, has_aux = strcmp(aux, "none") != 0;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_TOGGLE_CODE_ACTIONS, NULL));
+    pump(clients[1]);
+    assert(ev->popup_visible == has_aux && !ide.toast_text[0]);
+    pump(clients[0]);
+    assert(ev->popup_visible == (has_primary || has_aux));
+    assert((strstr(ide.toast_text, "No code actions") != NULL) == !ev->popup_visible);
+    assert(ev->popup_item_count == (size_t)has_primary + (size_t)has_aux || !ev->popup_visible);
+    if (has_primary && has_aux) {
+        assert(ev->popup_mode == WSAP_POPUP_CODE_ACTIONS && ev->popup_selected == 0u);
+        assert(strcmp(ev->popup_items[0].label, aux) == 0);
+        assert(strcmp(ev->popup_items[1].label, primary) == 0);
+
+        /* A response that arrives after the menu closed does not reopen it. */
+        assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_TOGGLE_CODE_ACTIONS, NULL));
+        pump(clients[1]);
+        assert(ev->popup_visible);
+        wsap_editor_view_popup_dismiss(ev);
+        pump(clients[0]);
+        assert(!ev->popup_visible);
+    }
+    wsap_ide_destroy(&ide);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 3 && strcmp(argv[1], "--fake-actions") == 0) {
+        return fake_action_server(argv[2]);
+    }
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
         return fake_lsp_server(argc >= 3 ? argv[2] : NULL);
     }
@@ -431,6 +518,9 @@ int main(int argc, char **argv)
     test_restart_clears_pool(root, self_exe);
     test_edit_notifications(root, self_exe);
     test_rename_uses_typed_args(root, self_exe);
+    test_code_actions_of_both_servers(root, self_exe, "Organize", "Fix");
+    test_code_actions_of_both_servers(root, self_exe, "none", "Fix");
+    test_code_actions_of_both_servers(root, self_exe, "none", "none");
 
     test_temp_dir_remove(root);
     printf("ui_lsp_commands_test: PASS\n");

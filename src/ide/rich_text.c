@@ -1,5 +1,6 @@
 #include "ide/rich_text.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,12 +29,14 @@ static bool push_bytes(struct wsap_rich_text *rt, const char *src, size_t len)
     return true;
 }
 
-static bool push_run(struct wsap_rich_text *rt, size_t start, unsigned styles, uint8_t tok)
+static bool push_run(struct wsap_rich_text *rt, size_t start, unsigned styles, uint8_t tok,
+                     const char *url, size_t url_len)
 {
     if (!styles || rt->len == start) return true;
     if (rt->run_count > 0u) {
         struct wsap_rich_run *last = &rt->runs[rt->run_count - 1u];
-        if (last->start + last->len == start && last->styles == styles && last->tok == tok) {
+        if (last->start + last->len == start && last->styles == styles && last->tok == tok &&
+            (!url || (strlen(last->url) == url_len && memcmp(last->url, url, url_len) == 0))) {
             last->len = rt->len - last->start;
             return true;
         }
@@ -45,14 +48,21 @@ static bool push_run(struct wsap_rich_text *rt, size_t start, unsigned styles, u
         rt->runs = next;
         rt->run_cap = cap;
     }
+    char *target = url ? malloc(url_len + 1u) : NULL;
+    if (url && !target) return false;
+    if (url) {
+        memcpy(target, url, url_len);
+        target[url_len] = '\0';
+    }
     rt->runs[rt->run_count++] = (struct wsap_rich_run){
-        .start = start, .len = rt->len - start, .styles = styles, .tok = tok,
+        .start = start, .len = rt->len - start, .url = target, .styles = styles, .tok = tok,
     };
     return true;
 }
 
-static bool push_text(struct wsap_rich_text *rt, const char *src, size_t len,
-                      unsigned styles, uint8_t tok)
+/* styles must include WSAP_RICH_LINK exactly when url is not NULL. */
+static bool push_linked(struct wsap_rich_text *rt, const char *src, size_t len,
+                        unsigned styles, uint8_t tok, const char *url, size_t url_len)
 {
     size_t start = rt->len;
     size_t from = 0u;
@@ -67,7 +77,62 @@ static bool push_text(struct wsap_rich_text *rt, const char *src, size_t len,
         i += nbsp ? 1u : 0u;
         from = i + 1u;
     }
-    return push_bytes(rt, src + from, len - from) && push_run(rt, start, styles, tok);
+    return push_bytes(rt, src + from, len - from) &&
+           push_run(rt, start, styles, tok, url, url_len);
+}
+
+static bool push_text(struct wsap_rich_text *rt, const char *src, size_t len,
+                      unsigned styles, uint8_t tok)
+{
+    return push_linked(rt, src, len, styles, tok, NULL, 0u);
+}
+
+/* Returns the length of the URL at the start of text, or 0. As in GitHub Flavored
+ * Markdown, the URL excludes trailing punctuation and unbalanced brackets. */
+static size_t url_length(const char *text, size_t len)
+{
+    size_t scheme = len > 8u && memcmp(text, "https://", 8u) == 0 ? 8u
+                  : len > 7u && memcmp(text, "http://", 7u) == 0 ? 7u : 0u;
+    if (!scheme || !isalnum((unsigned char)text[scheme])) return 0u;
+    size_t end = scheme;
+    int parens = 0, squares = 0;
+    for (; end < len; end++) {
+        unsigned char c = (unsigned char)text[end];
+        bool nbsp = c == 0xC2u && end + 1u < len && text[end + 1u] == '\xA0';
+        if (c <= 0x20u || c == 0x7Fu || nbsp || strchr("<>\"`", c)) break;
+        parens += (c == '(') - (c == ')');
+        squares += (c == '[') - (c == ']');
+    }
+    while (end > scheme) {
+        char c = text[end - 1u];
+        if (c == ')' && parens < 0) parens++;
+        else if (c == ']' && squares < 0) squares++;
+        else if (!strchr("?!.,:;*_~'", c)) break;
+        end--;
+    }
+    return end;
+}
+
+/* Appends text whose URLs become links. */
+static bool push_prose(struct wsap_rich_text *rt, const char *src, size_t len, unsigned styles)
+{
+    size_t from = 0u;
+    for (size_t i = 0u; i < len;) {
+        bool boundary = i == 0u || !isalnum((unsigned char)src[i - 1u]);
+        size_t url = src[i] == 'h' && boundary ? url_length(src + i, len - i) : 0u;
+        if (!url) {
+            i++;
+            continue;
+        }
+        if (!push_text(rt, src + from, i - from, styles, WSAP_TOK_DEFAULT) ||
+            !push_linked(rt, src + i, url, styles | WSAP_RICH_LINK, WSAP_TOK_DEFAULT,
+                         src + i, url)) {
+            return false;
+        }
+        i += url;
+        from = i;
+    }
+    return push_text(rt, src + from, len - from, styles, WSAP_TOK_DEFAULT);
 }
 
 static bool push_spaces(struct wsap_rich_text *rt, size_t count)
@@ -88,8 +153,14 @@ static bool begin_line(struct wsap_rich_text *rt)
 bool wsap_rich_text_append(struct wsap_rich_text *rt, const char *utf8, size_t len,
                            unsigned styles)
 {
-    if (!rt || !utf8) return false;
-    return push_text(rt, utf8, len, styles, WSAP_TOK_DEFAULT);
+    return rt && utf8 && push_prose(rt, utf8, len, styles);
+}
+
+bool wsap_rich_text_append_link(struct wsap_rich_text *rt, const char *utf8, size_t len,
+                                const char *url)
+{
+    return rt && utf8 && url &&
+           push_linked(rt, utf8, len, WSAP_RICH_LINK, WSAP_TOK_DEFAULT, url, strlen(url));
 }
 
 bool wsap_rich_text_append_rule(struct wsap_rich_text *rt)
@@ -117,6 +188,7 @@ void wsap_rich_text_free(struct wsap_rich_text *rt)
 {
     if (!rt) return;
     free(rt->text);
+    for (size_t i = 0u; i < rt->run_count; i++) free(rt->runs[i].url);
     free(rt->runs);
     *rt = (struct wsap_rich_text){ 0 };
 }
@@ -143,10 +215,13 @@ static bool push_inline(struct wsap_rich_text *rt, const wsap_md_block *blk,
         if (end > to) end = to;
         const char *nl = memchr(blk->text + from, '\n', end - from);
         if (nl) end = (size_t)(nl - blk->text);
-        if (!push_text(rt, blk->text + from, end - from,
-                       base | (inside ? span_styles(span) : 0u), WSAP_TOK_DEFAULT)) {
-            return false;
-        }
+        unsigned styles = base | (inside ? span_styles(span) : 0u);
+        const char *at = blk->text + from;
+        const char *url = inside ? span->url : NULL;
+        bool ok = url ? push_linked(rt, at, end - from, styles, WSAP_TOK_DEFAULT, url, strlen(url))
+                : styles & WSAP_RICH_CODE ? push_text(rt, at, end - from, styles, WSAP_TOK_DEFAULT)
+                : push_prose(rt, at, end - from, styles);
+        if (!ok) return false;
         from = end;
         if (nl) {
             if (!push_bytes(rt, "\n", 1u) || !push_spaces(rt, indent)) return false;
@@ -171,6 +246,13 @@ static bool push_list_item(struct wsap_rich_text *rt, const wsap_md_block *blk)
            push_inline(rt, blk, 0u, strlen(blk->text), 0u, indent);
 }
 
+/* ty tags the display form of a type, such as "<class 'int'>", as XML. Real markup
+ * has a closing tag, an empty-element tag, or a declaration. */
+static bool has_markup(const char *code)
+{
+    return strstr(code, "</") || strstr(code, "/>") || strstr(code, "<?") || strstr(code, "<!");
+}
+
 static bool push_code(struct wsap_rich_text *rt, const wsap_md_block *blk)
 {
     const char *code = blk->text;
@@ -180,6 +262,7 @@ static bool push_code(struct wsap_rich_text *rt, const wsap_md_block *blk)
     /* A tag can carry attributes, as in "rust,no_run". */
     const char *tag = blk->lang ? blk->lang : "";
     enum wsap_lang lang = wsap_lang_from_id(tag, strcspn(tag, ", "));
+    if (strcmp(tag, "xml") == 0 && !has_markup(code)) lang = WSAP_LANG_PLAIN;
     struct wsap_syntax *syn = lang != WSAP_LANG_PLAIN ? wsap_syntax_create(lang) : NULL;
     bool parsed = syn && wsap_syntax_parse(syn, code, len);
     /* An untagged fence usually holds prose or program output. */
@@ -205,7 +288,8 @@ static bool push_code(struct wsap_rich_text *rt, const wsap_md_block *blk)
                  push_text(rt, code + start + ts, te - ts, style, toks[i].kind);
             at = te;
         }
-        ok = ok && push_text(rt, code + start + at, line_len - at, style, WSAP_TOK_DEFAULT) &&
+        ok = ok && (style ? push_text(rt, code + start + at, line_len - at, style, WSAP_TOK_DEFAULT)
+                          : push_prose(rt, code + start, line_len, 0u)) &&
              (!nl || push_bytes(rt, "\n", 1u));
         start += line_len + 1u;
     }

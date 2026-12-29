@@ -1,14 +1,11 @@
 #include "ui/terminal_view.h"
 
 #include <ctype.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <wui_tk/cell_font.h>
@@ -17,6 +14,8 @@
 #include <wui_tk/scene.h>
 #include <wui_tk/str.h>
 #include <wui_tk/unicode.h>
+
+#include "ide/project.h"
 
 #define TERM_SEARCH_MAX_MATCHES 4096u
 #define TERM_AUTOSCROLL_MS 45u
@@ -1940,43 +1939,6 @@ static void term_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
     wsap_terminal_view_sync_size(view);
 }
 
-static void open_url_safe(const char *url)
-{
-    if (!url || !url[0]) {
-        return;
-    }
-    if (strncmp(url, "http://", 7) != 0 &&
-        strncmp(url, "https://", 8) != 0 &&
-        strncmp(url, "file://", 7) != 0) {
-        return;
-    }
-    /* Double-fork so init reaps xdg-open and the editor never accumulates zombies. */
-    pid_t pid = fork();
-    if (pid == 0) {
-        (void)setsid();
-        pid_t pid2 = fork();
-        if (pid2 == 0) {
-            int devnull = open("/dev/null", O_RDWR);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDIN_FILENO);
-                (void)dup2(devnull, STDOUT_FILENO);
-                (void)dup2(devnull, STDERR_FILENO);
-                if (devnull > STDERR_FILENO) {
-                    close(devnull);
-                }
-            }
-            char *const args[] = { "xdg-open", (char *)url, NULL };
-            execvp("xdg-open", args);
-            _exit(127);
-        }
-        _exit(pid2 < 0 ? 127 : 0);
-    } else if (pid > 0) {
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-        }
-    }
-}
-
 static bool is_url_char(unsigned char c)
 {
     return c > 0x20u && c < 0x7fu && strchr("<>\"'`(){}[]", (int)c) == NULL;
@@ -2488,7 +2450,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     if (detect_link_at(view, col, row, &is_url, &ls, &le,
                                        target, sizeof(target), &ln, &cl)) {
                         if (is_url) {
-                            open_url_safe(target);
+                            (void)wsap_project_open_url(target);
                         } else if (view->on_open_file) {
                             view->on_open_file(view->on_open_file_ud, target, ln, cl);
                         }

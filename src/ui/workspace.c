@@ -19,6 +19,7 @@
 #include "editor/document.h"
 #include "editor/position.h"
 #include "editor/text.h"
+#include "ide/project.h"
 #include "ide/watcher.h"
 #include <wui_tk/custom.h>
 #include <wui_tk/file_dialog.h>
@@ -2011,6 +2012,15 @@ static char *git_show_commit_patch(const char *workdir, const char *hash, size_t
     return buf;
 }
 
+static void editor_on_open_url_cb(void *ud, wsap_editor_view *ev, const char *url)
+{
+    (void)ev;
+    wsap_ide *ide = ud;
+    if (ide && !wsap_project_open_url(url)) {
+        wsap_ide_show_toast(ide, "Could not open the link", NULL);
+    }
+}
+
 static void editor_on_open_commit_diff_cb(void *ud, wsap_editor_view *ev, const char *hash)
 {
     (void)ev;
@@ -2134,6 +2144,7 @@ static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
     ev->on_hover_request = editor_on_hover_request_cb;
     ev->on_goto_def = editor_on_goto_def_cb;
     ev->on_open_commit_diff = editor_on_open_commit_diff_cb;
+    ev->on_open_url = editor_on_open_url_cb;
     ev->on_caret_line_changed = editor_on_caret_line_cb;
     ev->cb_ud = ide;
     ev->caret.window_inactive = &ide->window_inactive;
@@ -2146,6 +2157,8 @@ static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
     ev->soft_wrap = ide->settings.soft_wrap;
     ev->line_numbers = ide->settings.line_numbers;
     ev->show_inlay_hints = ide->settings.inlay_hints;
+    ev->show_whitespaces = ide->settings.show_whitespaces;
+    ev->indent_guides = ide->settings.indent_guides;
     wsap_editor_view_set_show_minimap(ev, ide->settings.show_minimap);
 }
 
@@ -4239,47 +4252,8 @@ static void lsp_merge_diagnostics(struct editor_diagnostics *dest,
 {
     if (!dest || !text) return;
     const char *tag = (source_tag && source_tag[0]) ? source_tag : "lsp";
-    size_t prev_n = editor_diagnostics_count(dest);
-    struct editor_diagnostic *kept = NULL;
-    size_t kept_n = 0u;
-    if (prev_n > 0u) {
-        kept = calloc(prev_n, sizeof(*kept));
-        if (!kept) return;
-        for (size_t i = 0u; i < prev_n; i++) {
-            struct editor_diagnostic cur;
-            if (!editor_diagnostics_get(dest, i, &cur)) continue;
-            /* Compare case-insensitively because servers like ruff emit "Ruff". */
-            if (cur.source && cur.source[0] && strcasecmp(cur.source, tag) == 0) {
-                continue;
-            }
-            char *src_copy = cur.source ? strdup(cur.source) : NULL;
-            char *msg_copy = cur.message ? strdup(cur.message) : NULL;
-            if ((cur.source && !src_copy) || (cur.message && !msg_copy)) {
-                free(src_copy);
-                free(msg_copy);
-                for (size_t j = 0u; j < kept_n; j++) {
-                    free((char *)kept[j].source);
-                    free((char *)kept[j].message);
-                }
-                free(kept);
-                return;
-            }
-            kept[kept_n++] = (struct editor_diagnostic){
-                .range = cur.range,
-                .severity = cur.severity,
-                .source = src_copy,
-                .message = msg_copy,
-            };
-        }
-    }
-    editor_diagnostics_clear(dest);
-    for (size_t i = 0u; i < kept_n; i++) {
-        editor_diagnostics_add(dest, &kept[i]);
-        free((char *)kept[i].source);
-        free((char *)kept[i].message);
-    }
-    free(kept);
-
+    /* The comparison ignores case because servers like ruff emit "Ruff". */
+    editor_diagnostics_remove_source(dest, tag);
     for (size_t i = 0u; i < count; i++) {
         uint64_t start = lsp_pos_to_offset(text, diags[i].range.start);
         uint64_t end = lsp_pos_to_offset(text, diags[i].range.end);
@@ -4293,6 +4267,8 @@ static void lsp_merge_diagnostics(struct editor_diagnostics *dest,
             .severity = sev,
             .source = (diags[i].source && diags[i].source[0]) ? diags[i].source : tag,
             .message = diags[i].message,
+            .code = diags[i].code,
+            .code_url = diags[i].code_url,
         };
         editor_diagnostics_add(dest, &d);
     }

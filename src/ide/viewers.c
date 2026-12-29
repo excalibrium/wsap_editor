@@ -247,9 +247,9 @@ static size_t utf8_encode(uint32_t cp, char out[4])
     return 4;
 }
 
-/* Appends the character for an entity such as "&lt;" or "&#x41;". md4c reports
- * any well-formed name, so an unknown name stays as written. */
-static bool md_append_entity(md_builder *b, const char *src, size_t len)
+/* Encodes the character for an entity such as "&lt;" or "&#x41;" and returns its
+ * length, or 0 for an unknown name. */
+static size_t decode_entity(const char *src, size_t len, char out[4])
 {
     static const struct {
         const char *name;
@@ -268,7 +268,6 @@ static bool md_append_entity(md_builder *b, const char *src, size_t len)
         { "darr", 0x2193 },    { "copy", 0xA9 },      { "reg", 0xAE },
         { "trade", 0x2122 },   { "sect", 0xA7 },      { "para", 0xB6 },
     };
-    char utf8[4];
     if (len > 3 && src[1] == '#') {
         bool hex = src[2] == 'x' || src[2] == 'X';
         uint32_t cp = 0;
@@ -279,14 +278,39 @@ static bool md_append_entity(md_builder *b, const char *src, size_t len)
                                       : (uint32_t)((c | 0x20) - 'a') + 10u;
             cp = cp * (hex ? 16u : 10u) + digit;
         }
-        return md_append(b, utf8, utf8_encode(cp, utf8));
+        return utf8_encode(cp, out);
     }
     for (size_t i = 0; len > 2 && i < sizeof(names) / sizeof(names[0]); i++) {
         if (strlen(names[i].name) == len - 2 &&
             memcmp(names[i].name, src + 1, len - 2) == 0)
-            return md_append(b, utf8, utf8_encode(names[i].cp, utf8));
+            return utf8_encode(names[i].cp, out);
     }
-    return md_append(b, src, len);
+    return 0;
+}
+
+/* md4c reports any well-formed name, so an unknown entity stays as written. */
+static bool md_append_entity(md_builder *b, const char *src, size_t len)
+{
+    char utf8[4];
+    size_t n = decode_entity(src, len, utf8);
+    return n ? md_append(b, utf8, n) : md_append(b, src, len);
+}
+
+/* Returns the text of attr with its entities decoded, or NULL on failure. */
+static char *dup_attribute(const MD_ATTRIBUTE *attr)
+{
+    strbuf out = { 0 };
+    bool ok = sb_push(&out, "", 0);
+    for (size_t i = 0; ok && attr->size > 0 && attr->substr_offsets[i] < attr->size; i++) {
+        const char *part = attr->text + attr->substr_offsets[i];
+        size_t len = attr->substr_offsets[i + 1] - attr->substr_offsets[i];
+        char utf8[4];
+        size_t n = attr->substr_types[i] == MD_TEXT_ENTITY ? decode_entity(part, len, utf8) : 0;
+        ok = n ? sb_push(&out, utf8, n) : sb_push(&out, part, len);
+    }
+    if (!ok)
+        sb_free(&out);
+    return out.data;
 }
 
 static int md_enter_block(MD_BLOCKTYPE type, void *detail, void *ud)
@@ -397,7 +421,7 @@ static int md_enter_span(MD_SPANTYPE type, void *detail, void *ud)
         const MD_ATTRIBUTE *url = type == MD_SPAN_A
             ? &((const MD_SPAN_A_DETAIL *)detail)->href
             : &((const MD_SPAN_IMG_DETAIL *)detail)->src;
-        b->url = dup_mem(url->text, url->size);
+        b->url = dup_attribute(url);
         if (!b->url)
             return -1;
         break;

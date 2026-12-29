@@ -155,6 +155,8 @@ void wsap_settings_init_defaults(wsap_settings *s)
     s->line_numbers = 1u;
     s->inlay_hints = true;
     s->show_minimap = true;
+    s->indent_guides = WSAP_INDENT_GUIDES_DEFAULT;
+    s->show_whitespaces = WSAP_SHOW_WHITESPACES_SELECTION;
     s->format_on_save = false;
     s->autosave_ms = 0u;
     s->left_dock_width = 280.0f;
@@ -265,6 +267,36 @@ static void load_string_array(yyjson_val *obj, const char *key, char ***arr, siz
     free_string_array(*arr, *count);
     *arr = out;
     *count = kept;
+}
+
+/* Indexed by enum wsap_guide_coloring. */
+static const char *const GUIDE_COLORING_NAMES[] = { "disabled", "fixed", "indent_aware" };
+/* Indexed by enum wsap_show_whitespaces. */
+static const char *const SHOW_WHITESPACES_NAMES[] = {
+    "selection", "none", "all", "boundary", "trailing",
+};
+
+/* Returns the index of the string obj[key] in names, or fallback for any other value. */
+static unsigned load_choice(yyjson_val *obj, const char *key, const char *const *names,
+                            size_t count, unsigned fallback)
+{
+    const char *name = yyjson_get_str(yyjson_obj_get(obj, key));
+    for (size_t i = 0u; name && i < count; i++) {
+        if (strcmp(name, names[i]) == 0) return (unsigned)i;
+    }
+    return fallback;
+}
+
+static void load_indent_guides(yyjson_val *root, wsap_indent_guides *guides)
+{
+    yyjson_val *obj = yyjson_obj_get(root, "indent_guides");
+    load_bool_field(obj, "enabled", &guides->enabled);
+    load_u32_field(obj, "line_width", &guides->line_width, 1u, WSAP_GUIDE_MAX_WIDTH);
+    load_u32_field(obj, "active_line_width", &guides->active_line_width, 1u, WSAP_GUIDE_MAX_WIDTH);
+    guides->coloring = load_choice(obj, "coloring", GUIDE_COLORING_NAMES, 3u, guides->coloring);
+    unsigned background = load_choice(obj, "background_coloring", GUIDE_COLORING_NAMES, 3u,
+                                      guides->background_coloring);
+    if (background != WSAP_GUIDE_COLORING_FIXED) guides->background_coloring = background;
 }
 
 static void load_profiles(yyjson_val *obj, wsap_settings *s)
@@ -380,6 +412,9 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     s->line_numbers = (uint8_t)ln;
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
     load_bool_field(root, "show_minimap", &s->show_minimap);
+    load_indent_guides(root, &s->indent_guides);
+    s->show_whitespaces = load_choice(root, "show_whitespaces", SHOW_WHITESPACES_NAMES, 5u,
+                                      s->show_whitespaces);
     load_bool_field(root, "server_side_decorations", &s->server_side_decorations);
     load_bool_field(root, "format_on_save", &s->format_on_save);
     load_u32_field(root, "autosave_ms", &s->autosave_ms, 0u, 3600000u);
@@ -443,6 +478,16 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     yyjson_mut_obj_add_uint(mdoc, root, "line_numbers", s->line_numbers);
     yyjson_mut_obj_add_bool(mdoc, root, "inlay_hints", s->inlay_hints);
     yyjson_mut_obj_add_bool(mdoc, root, "show_minimap", s->show_minimap);
+    yyjson_mut_obj_add_str(mdoc, root, "show_whitespaces",
+                           SHOW_WHITESPACES_NAMES[s->show_whitespaces]);
+    yyjson_mut_val *guides = yyjson_mut_obj_add_obj(mdoc, root, "indent_guides");
+    yyjson_mut_obj_add_bool(mdoc, guides, "enabled", s->indent_guides.enabled);
+    yyjson_mut_obj_add_uint(mdoc, guides, "line_width", s->indent_guides.line_width);
+    yyjson_mut_obj_add_uint(mdoc, guides, "active_line_width", s->indent_guides.active_line_width);
+    yyjson_mut_obj_add_str(mdoc, guides, "coloring",
+                           GUIDE_COLORING_NAMES[s->indent_guides.coloring]);
+    yyjson_mut_obj_add_str(mdoc, guides, "background_coloring",
+                           GUIDE_COLORING_NAMES[s->indent_guides.background_coloring]);
     yyjson_mut_obj_add_bool(mdoc, root, "server_side_decorations", s->server_side_decorations);
     yyjson_mut_obj_add_bool(mdoc, root, "format_on_save", s->format_on_save);
     yyjson_mut_obj_add_uint(mdoc, root, "autosave_ms", s->autosave_ms);

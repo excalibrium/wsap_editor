@@ -13,6 +13,7 @@
 #include "editor/syntax.h"
 #include "ide/rich_text.h"
 #include "ide/search.h"
+#include "ide/settings.h"
 #include "ui/caret.h"
 #include "ui/mono.h"
 #include "ui/theme.h"
@@ -22,6 +23,26 @@ enum wsap_popup_mode {
     WSAP_POPUP_TEXT = 0,
     WSAP_POPUP_COMPLETIONS = 1,
     WSAP_POPUP_CODE_ACTIONS = 2,
+};
+
+/* Boxes of a text popup. The diagnostics are next to the anchor, and the body with
+ * the title and documentation is behind them. */
+enum wsap_popup_card_id {
+    WSAP_POPUP_CARD_DIAG = 0,
+    WSAP_POPUP_CARD_BODY = 1,
+    WSAP_POPUP_CARD_COUNT,
+};
+
+/* One box of a text popup, with its own range of wrapped rows and scroll offset.
+ * Rectangles are widget-local. */
+struct wsap_popup_card {
+    size_t first_row;
+    size_t row_count;
+    float rows_w;        /* Width of the widest row. */
+    wui_tk_rect2i rect;  /* Empty while the card is absent. */
+    wui_tk_rect2i body;  /* Viewport of the rows. */
+    int scroll_px;
+    int scroll_max;      /* 0 when every row fits. */
 };
 
 /* One selectable entry displayed in an interactive editor popup list. */
@@ -145,19 +166,15 @@ typedef struct wsap_editor_view {
 
     /* Inline popup overlays (completion, hover, diagnostics, and rename). */
     char popup_title[128];
-    char popup_diag[1024];
     uint8_t popup_diag_severity;
-    struct wsap_rich_text popup_text; /* Diagnostics, a rule, then the body. */
+    struct wsap_rich_text popup_text; /* Diagnostics, then the body on a new line. */
     size_t popup_diag_end;
     struct wsap_popup_row *popup_rows; /* popup_text wrapped to popup_wrap_w. */
     size_t popup_row_count;
     size_t popup_row_cap;
     float popup_wrap_w;
-    float popup_rows_w; /* Width of the widest row. */
     bool popup_rows_valid;
-    wui_tk_rect2i popup_body_rect; /* Viewport of the rows, widget-local. */
-    int popup_text_scroll_px;
-    int popup_text_scroll_max; /* 0 when every row fits. */
+    struct wsap_popup_card popup_cards[WSAP_POPUP_CARD_COUNT];
     bool popup_visible;
     bool popup_is_hover;
     uint32_t popup_anchor_line;
@@ -173,6 +190,7 @@ typedef struct wsap_editor_view {
     bool popup_rect_valid;
     bool popup_has_sel;
     wui_tk_text_select popup_sel;
+    enum wsap_popup_card_id popup_sel_card; /* Card in which the last press started. */
 
     /* Interactive completion and code-action popup list state. */
     enum wsap_popup_mode popup_mode;
@@ -302,6 +320,10 @@ typedef struct wsap_editor_view {
     float minimap_cache_scale;
     uint32_t minimap_cache_tab_sz;
 
+    /* The owner sets both fields. A change needs a repaint. */
+    wsap_indent_guides indent_guides;
+    enum wsap_show_whitespaces show_whitespaces;
+
     /* Cached leading whitespace space-dot strip bitmap (premultiplied ARGB32). */
     uint32_t *ws_dot_pixels;
     int ws_dot_tex_w;
@@ -344,6 +366,9 @@ typedef struct wsap_editor_view {
                                   uint32_t line);
     void (*on_open_commit_diff)(void *ud, struct wsap_editor_view *ev,
                                 const char *hash);
+    /* Runs when the user clicks a popup link. url is valid until the callback
+     * returns or changes the popup. */
+    void (*on_open_url)(void *ud, struct wsap_editor_view *ev, const char *url);
     void *cb_ud;
 } wsap_editor_view;
 

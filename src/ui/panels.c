@@ -1302,7 +1302,10 @@ static void sync_editor_settings_tree(const wsap_ide *ide, wsap_pane_node *node)
                 t->editor->soft_wrap = ide->settings.soft_wrap;
                 t->editor->line_numbers = ide->settings.line_numbers;
                 t->editor->show_inlay_hints = ide->settings.inlay_hints;
+                t->editor->show_whitespaces = ide->settings.show_whitespaces;
+                t->editor->indent_guides = ide->settings.indent_guides;
                 wsap_editor_view_set_font_size(t->editor, (int)ide->settings.buffer_font_size);
+                wui_tk_widget_invalidate_flags(&t->editor->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             }
             if (t->term_view) {
                 wsap_terminal_view_set_font_size(t->term_view, (int)ide->settings.buffer_font_size);
@@ -7068,6 +7071,33 @@ static void settings_line_num_cb(wui_tk_button *btn, void *ud)
     refresh_settings_view(ide);
 }
 
+static void settings_guide_coloring_cb(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    ide->settings.indent_guides.coloring =
+        (enum wsap_guide_coloring)(uintptr_t)wui_tk_button_widget(btn)->userdata;
+    sync_all_settings(ide);
+    refresh_settings_view(ide);
+}
+
+static void settings_guide_background_cb(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    ide->settings.indent_guides.background_coloring =
+        (enum wsap_guide_coloring)(uintptr_t)wui_tk_button_widget(btn)->userdata;
+    sync_all_settings(ide);
+    refresh_settings_view(ide);
+}
+
+static void settings_whitespace_cb(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    ide->settings.show_whitespaces =
+        (enum wsap_show_whitespaces)(uintptr_t)wui_tk_button_widget(btn)->userdata;
+    sync_all_settings(ide);
+    refresh_settings_view(ide);
+}
+
 static void settings_toggle_cb(wui_tk_toggle *toggle, bool checked, void *ud)
 {
     if (!toggle || !ud) {
@@ -7105,6 +7135,7 @@ static void settings_toggle_cb(wui_tk_toggle *toggle, bool checked, void *ud)
         wsap_ide_apply_minimap_setting(ide);
         break;
     case 13: ide->settings.server_side_decorations = checked; break;
+    case 14: ide->settings.indent_guides.enabled = checked; break;
     default:
         return;
     }
@@ -7147,6 +7178,24 @@ static void settings_step_cb(wui_tk_button *btn, void *ud)
         break;
     case 11: wsap_ide_resize_bottom_dock(ide, -20, false); break;
     case 12: wsap_ide_resize_bottom_dock(ide, 20, false); break;
+    case 13:
+        if (ide->settings.indent_guides.line_width > 1u) ide->settings.indent_guides.line_width--;
+        break;
+    case 14:
+        if (ide->settings.indent_guides.line_width < WSAP_GUIDE_MAX_WIDTH) {
+            ide->settings.indent_guides.line_width++;
+        }
+        break;
+    case 15:
+        if (ide->settings.indent_guides.active_line_width > 1u) {
+            ide->settings.indent_guides.active_line_width--;
+        }
+        break;
+    case 16:
+        if (ide->settings.indent_guides.active_line_width < WSAP_GUIDE_MAX_WIDTH) {
+            ide->settings.indent_guides.active_line_width++;
+        }
+        break;
     default:
         break;
     }
@@ -7484,6 +7533,61 @@ static void add_settings_stepper(wui_tk_widget *parent, const char *label,
                 "Increase", settings_step_cb, ide, (uintptr_t)inc_id);
 }
 
+struct settings_choice {
+    const char *label;
+    unsigned value;
+};
+
+/* Adds a row of buttons, one per choice. on_click finds the value in the button's
+ * userdata. */
+static void add_settings_choice(wui_tk_widget *parent, const char *label, const char *desc,
+                                const struct settings_choice *choices, size_t count,
+                                unsigned value, void (*on_click)(wui_tk_button *, void *),
+                                wsap_ide *ide)
+{
+    wui_tk_widget *seg = wui_tk_row_new(add_settings_row(parent, label, desc));
+    if (!seg) {
+        return;
+    }
+    wui_tk_widget_set_class(seg, "ide-seg-group");
+    for (size_t i = 0u; i < count; i++) {
+        add_btn(seg, choices[i].label,
+                choices[i].value == value ? "ide-seg-btn active" : "ide-seg-btn",
+                on_click, ide, (uintptr_t)choices[i].value);
+    }
+}
+
+static void add_settings_indent_guides(wui_tk_widget *body, wsap_ide *ide)
+{
+    static const struct settings_choice colorings[] = {
+        { "Disabled", WSAP_GUIDE_COLORING_DISABLED },
+        { "Fixed", WSAP_GUIDE_COLORING_FIXED },
+        { "Indent Aware", WSAP_GUIDE_COLORING_INDENT_AWARE },
+    };
+    static const struct settings_choice backgrounds[] = {
+        { "Disabled", WSAP_GUIDE_COLORING_DISABLED },
+        { "Indent Aware", WSAP_GUIDE_COLORING_INDENT_AWARE },
+    };
+    const wsap_indent_guides *guides = &ide->settings.indent_guides;
+    char val[16];
+    add_settings_section(body, "Indent Guides");
+    add_settings_toggle(body, "Enabled", "Display indent guides in the editor",
+                        guides->enabled, 14, ide);
+    snprintf(val, sizeof(val), "%u", guides->line_width);
+    add_settings_stepper(body, "Line Width",
+                         "Width of the indent guides in pixels, between 1 and 10", val, 13, 14, ide);
+    snprintf(val, sizeof(val), "%u", guides->active_line_width);
+    add_settings_stepper(body, "Active Line Width",
+                         "Width of the active indent guide in pixels, between 1 and 10",
+                         val, 15, 16, ide);
+    add_settings_choice(body, "Coloring", "How indent guides are colored",
+                        colorings, 3u, guides->coloring, settings_guide_coloring_cb, ide);
+    add_settings_choice(body, "Background Coloring",
+                        "How the backgrounds of indent guides are colored",
+                        backgrounds, 2u, guides->background_coloring,
+                        settings_guide_background_cb, ide);
+}
+
 static void settings_focus_bar_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     const wsap_ide *ide = widget->userdata;
@@ -7641,18 +7745,12 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
         add_settings_toggle(body, "Soft Wrap",
                             "Wrap long lines to fit inside the editor viewport",
                             ide->settings.soft_wrap, 2, ide);
-        wui_tk_widget *lctrl = add_settings_row(
-            body, "Line Numbers", "Gutter numbering style shown beside buffer lines");
-        wui_tk_widget *seg = wui_tk_row_new(lctrl);
-        if (seg) {
-            static const char *const ln_labels[3] = { "Off", "Absolute", "Relative" };
-            wui_tk_widget_set_class(seg, "ide-seg-group");
-            for (uint8_t m = 0u; m < 3u; m++) {
-                const char *scls = (ide->settings.line_numbers == m)
-                    ? "ide-seg-btn active" : "ide-seg-btn";
-                add_btn(seg, ln_labels[m], scls, settings_line_num_cb, ide, (uintptr_t)m);
-            }
-        }
+        static const struct settings_choice numberings[] = {
+            { "Off", 0u }, { "Absolute", 1u }, { "Relative", 2u },
+        };
+        add_settings_choice(body, "Line Numbers",
+                            "Gutter numbering style shown beside buffer lines",
+                            numberings, 3u, ide->settings.line_numbers, settings_line_num_cb, ide);
         add_settings_toggle(body, "Inlay Hints",
                             "Show inline type and parameter annotations from LSP",
                             ide->settings.inlay_hints, 3, ide);
@@ -7665,6 +7763,18 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
         add_settings_toggle(body, "Vim Mode",
                             "Enable modal normal, insert, and visual editing keys",
                             ide->settings.vim_mode, 11, ide);
+        static const struct settings_choice whitespaces[] = {
+            { "Selection", WSAP_SHOW_WHITESPACES_SELECTION },
+            { "None", WSAP_SHOW_WHITESPACES_NONE },
+            { "All", WSAP_SHOW_WHITESPACES_ALL },
+            { "Boundary", WSAP_SHOW_WHITESPACES_BOUNDARY },
+            { "Trailing", WSAP_SHOW_WHITESPACES_TRAILING },
+        };
+        add_settings_choice(body, "Show Whitespaces",
+                            "Whether to show tabs and spaces in the editor",
+                            whitespaces, 5u, ide->settings.show_whitespaces,
+                            settings_whitespace_cb, ide);
+        add_settings_indent_guides(body, ide);
         break;
     }
     case 2:

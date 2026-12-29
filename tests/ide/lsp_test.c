@@ -129,6 +129,22 @@ static int fake_lsp_server(int argc, char **argv)
                         "\"diagnostics\":[{\"message\":\"stale\"}]}}");
             write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
                         "\"params\":{\"uri\":\"file:///project/example.c\",\"diagnostics\":[]}}");
+        } else if (json_method_is(body, "textDocument/didSave")) {
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                        "\"params\":{\"uri\":\"file:///project/fix.c\",\"diagnostics\":["
+                        "{\"range\":{\"start\":{\"line\":2,\"character\":4},"
+                        "\"end\":{\"line\":2,\"character\":8}},\"message\":\"a\",\"code\":\"UP032\","
+                        "\"codeDescription\":{\"href\":\"https://x.io/up032\"},\"data\":{\"fix\":7}},"
+                        "{\"range\":{\"start\":{\"line\":3,\"character\":0},"
+                        "\"end\":{\"line\":3,\"character\":1}},\"message\":\"b\"}]}}");
+        } else if (json_method_is(body, "textDocument/codeAction")) {
+            /* The title reports which of the published diagnostics came back intact. */
+            char reply[256];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"title\":\"%s%s\"}]}",
+                     json_request_id(body), strstr(body, "\"data\":{\"fix\":7}") ? "a" : "",
+                     strstr(body, "\"message\":\"b\"") ? "b" : "");
+            write_frame(stdout, reply);
         } else if (json_method_is(body, "textDocument/documentHighlight")) {
             long long id = json_request_id(body);
             char reply[768];
@@ -365,6 +381,67 @@ static void test_markup_contents(const char *self_exe, const char *root)
     wsap_lsp_destroy(client);
 }
 
+static void on_fix_diagnostics(const char *uri, const wsap_lsp_diagnostic *diags,
+                               size_t count, void *ud)
+{
+    if (strcmp(uri, "file:///project/fix.c") != 0) return;
+    assert(count == 2u);
+    assert(strcmp(diags[0].code, "UP032") == 0);
+    assert(strcmp(diags[0].code_url, "https://x.io/up032") == 0);
+    assert(!diags[1].code && !diags[1].code_url);
+    (*(int *)ud)++;
+}
+
+static void on_action(const wsap_lsp_response *resp, void *ud)
+{
+    struct markup_result *res = ud;
+    assert(!resp->has_error && resp->code_action_count == 1u);
+    snprintf(res->text, sizeof(res->text), "%s", resp->code_actions[0].title);
+    res->calls++;
+}
+
+static void test_code_action_context(const char *self_exe, const char *root)
+{
+    int reports = 0, init_calls = 0;
+    wsap_lsp_callbacks callbacks = { .on_diagnostics = on_fix_diagnostics, .user_data = &reports };
+    wsap_lsp_client *client = NULL;
+    const char *args[] = { "--fake-lsp" };
+    assert(wsap_lsp_start(self_exe, args, 1u, root, &callbacks, &client));
+    assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
+    pump_until(client, &init_calls);
+    const char *uri = "file:///project/fix.c";
+    static const struct {
+        wsap_lsp_range range;
+        const char *returned;
+    } cases[] = {
+        { { { 2, 4 }, { 2, 4 } }, "a" }, /* A caret at either edge touches the range. */
+        { { { 2, 8 }, { 2, 8 } }, "a" },
+        { { { 2, 9 }, { 2, 9 } }, "" },
+        { { { 2, 8 }, { 3, 0 } }, "" },
+        { { { 0, 0 }, { 9, 0 } }, "ab" },
+    };
+    assert(wsap_lsp_did_open(client, uri, "c", "x\n"));
+    /* The second report replaces the first. */
+    for (int i = 0; i < 2; i++) {
+        reports = 0;
+        assert(wsap_lsp_did_save(client, uri, NULL));
+        pump_until(client, &reports);
+    }
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct markup_result res = { 0 };
+        assert(wsap_lsp_code_action(client, uri, cases[i].range, on_action, &res) > 0);
+        pump_until(client, &res.calls);
+        assert(strcmp(res.text, cases[i].returned) == 0);
+    }
+    /* Fixes for the previous text could edit the wrong place. */
+    assert(wsap_lsp_did_change(client, uri, "xy\n"));
+    struct markup_result res = { 0 };
+    assert(wsap_lsp_code_action(client, uri, cases[4].range, on_action, &res) > 0);
+    pump_until(client, &res.calls);
+    assert(!res.text[0]);
+    wsap_lsp_destroy(client);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
@@ -383,6 +460,7 @@ int main(int argc, char **argv)
     test_document_highlight_request(self_exe, root, change_log, true);
     test_document_highlight_request(self_exe, root, change_log, false);
     test_markup_contents(self_exe, root);
+    test_code_action_context(self_exe, root);
     test_temp_dir_remove(root);
     return 0;
 }

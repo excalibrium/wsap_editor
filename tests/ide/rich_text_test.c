@@ -111,12 +111,52 @@ static void test_literal_text(void)
     assert(!rt.text && !rt.runs);
 }
 
+static void check_link(const struct wsap_rich_text *rt, const char *needle, const char *url)
+{
+    check_run(rt, needle, WSAP_RICH_LINK, WSAP_TOK_DEFAULT);
+    const struct wsap_rich_run *run =
+        wsap_rich_text_run_at(rt, (size_t)(strstr(rt->text, needle) - rt->text));
+    assert(run->url && strcmp(run->url, url) == 0);
+}
+
+static void test_links(void)
+{
+    /* Captured from ty: the class name is not markup, and names in URLs are escaped. */
+    struct wsap_rich_text rt = render(
+        "```xml\n<class 'XProvider'>\n```\n---\nOAuth 1.0  \n"
+        "&nbsp;https://x.com/get\\_users.py  \n(see http://a.io/b_(c)), xhttp://no http://");
+    assert(strcmp(rt.text, "<class 'XProvider'>\n---\nOAuth 1.0\n"
+                           " https://x.com/get_users.py\n"
+                           "(see http://a.io/b_(c)), xhttp://no http://") == 0);
+    check_link(&rt, "https://x.com/get_users.py", "https://x.com/get_users.py");
+    check_link(&rt, "http://a.io/b_(c)", "http://a.io/b_(c)");
+    check_run(&rt, "<class 'XProvider'>", WSAP_RICH_CODE_BLOCK, WSAP_TOK_DEFAULT);
+    assert(rt.run_count == 4u);
+    wsap_rich_text_free(&rt);
+
+    rt = render("[a](http://x?a&amp;b)[b](http://y) `http://code`\n\n```xml\n<a>1</a>\n```");
+    check_link(&rt, "a", "http://x?a&b");
+    check_link(&rt, "b", "http://y");
+    check_run(&rt, "http://code", WSAP_RICH_CODE, WSAP_TOK_DEFAULT);
+    const struct wsap_rich_run *markup =
+        wsap_rich_text_run_at(&rt, (size_t)(strstr(rt.text, "<a>") - rt.text));
+    assert(markup && markup->styles == WSAP_RICH_CODE_BLOCK);
+    wsap_rich_text_free(&rt);
+
+    assert(wsap_rich_text_append(&rt, "go to https://x.io/a.", 21u, 0u));
+    assert(wsap_rich_text_append_link(&rt, "UP032", 5u, "https://x.io/b"));
+    check_link(&rt, "https://x.io/a", "https://x.io/a");
+    check_link(&rt, "UP032", "https://x.io/b");
+    wsap_rich_text_free(&rt);
+}
+
 int main(void)
 {
     test_ty_hover();
     test_basedpyright_hover();
     test_blocks();
     test_literal_text();
+    test_links();
     printf("rich text tests passed\n");
     return 0;
 }

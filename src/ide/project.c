@@ -1602,6 +1602,8 @@ static bool spawn_detached_exec(char *const argv[])
         if (grand > 0) {
             _exit(0);
         }
+        /* The new process must outlive the terminal that started the editor. */
+        (void)setsid();
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDIN_FILENO);
@@ -1628,17 +1630,32 @@ static bool spawn_detached_exec(char *const argv[])
     return n == 0;
 }
 
-bool wsap_project_open_with_system(const char *path)
+static bool open_with_system(const char *target)
 {
-    if (!path || !path[0] || !path_exists(path)) {
-        return false;
-    }
 #if defined(__APPLE__)
-    char *argv[] = { "open", (char *)(uintptr_t)path, NULL };
+    char *argv[] = { "open", (char *)(uintptr_t)target, NULL };
 #else
-    char *argv[] = { "xdg-open", (char *)(uintptr_t)path, NULL };
+    char *argv[] = { "xdg-open", (char *)(uintptr_t)target, NULL };
 #endif
     return spawn_detached_exec(argv);
+}
+
+bool wsap_project_open_with_system(const char *path)
+{
+    return path && path[0] && path_exists(path) && open_with_system(path);
+}
+
+bool wsap_project_open_url(const char *url)
+{
+    if (!url) {
+        return false;
+    }
+    bool allowed = strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0;
+#if !defined(__APPLE__)
+    /* open(1) on macOS would run an application that a link points to. */
+    allowed = allowed || strncmp(url, "file://", 7) == 0;
+#endif
+    return allowed && open_with_system(url);
 }
 
 bool wsap_project_reveal_in_file_manager(const char *path)

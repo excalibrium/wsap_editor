@@ -44,6 +44,39 @@ typedef struct wsap_settings_profile {
     uint8_t line_numbers;
 } wsap_settings_profile;
 
+/* Spaces and tabs that get a visible marker. */
+enum wsap_show_whitespaces {
+    WSAP_SHOW_WHITESPACES_SELECTION = 0,
+    WSAP_SHOW_WHITESPACES_NONE,
+    WSAP_SHOW_WHITESPACES_ALL,
+    WSAP_SHOW_WHITESPACES_BOUNDARY, /* All except single spaces between words. */
+    WSAP_SHOW_WHITESPACES_TRAILING,
+};
+
+/* How indent guides or their backgrounds pick a color. */
+enum wsap_guide_coloring {
+    WSAP_GUIDE_COLORING_DISABLED = 0,
+    WSAP_GUIDE_COLORING_FIXED,        /* One color for every depth. */
+    WSAP_GUIDE_COLORING_INDENT_AWARE, /* A color per depth. */
+};
+
+#define WSAP_GUIDE_MAX_WIDTH 10u
+
+/* Vertical lines that mark indentation levels. Widths are in logical pixels, from 1 to
+ * WSAP_GUIDE_MAX_WIDTH. The active guide is the one of the block with the caret. */
+typedef struct wsap_indent_guides {
+    bool enabled;
+    uint32_t line_width;
+    uint32_t active_line_width;
+    enum wsap_guide_coloring coloring;
+    enum wsap_guide_coloring background_coloring; /* Never WSAP_GUIDE_COLORING_FIXED. */
+} wsap_indent_guides;
+
+#define WSAP_INDENT_GUIDES_DEFAULT ((wsap_indent_guides){ \
+    .enabled = true, .line_width = 1u, .active_line_width = 1u, \
+    .coloring = WSAP_GUIDE_COLORING_INDENT_AWARE, \
+    .background_coloring = WSAP_GUIDE_COLORING_DISABLED })
+
 /* Bottom dock heights in logical pixels, including the sash and tab bars. */
 #define WSAP_BOTTOM_DOCK_MIN_HEIGHT 120.0f
 #define WSAP_BOTTOM_DOCK_DEFAULT_HEIGHT 220.0f
@@ -63,6 +96,8 @@ typedef struct wsap_settings {
     uint8_t line_numbers;
     bool inlay_hints;
     bool show_minimap;
+    wsap_indent_guides indent_guides;
+    enum wsap_show_whitespaces show_whitespaces;
     bool server_side_decorations;
     bool format_on_save;
     uint32_t autosave_ms;

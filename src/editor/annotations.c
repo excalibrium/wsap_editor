@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 struct editor_diagnostics {
     struct editor_diagnostic *items;
@@ -32,8 +33,12 @@ static void diagnostic_free(struct editor_diagnostic *diagnostic)
 {
     free((char *)diagnostic->source);
     free((char *)diagnostic->message);
+    free((char *)diagnostic->code);
+    free((char *)diagnostic->code_url);
     diagnostic->source = NULL;
     diagnostic->message = NULL;
+    diagnostic->code = NULL;
+    diagnostic->code_url = NULL;
 }
 
 void editor_diagnostics_clear(struct editor_diagnostics *diagnostics)
@@ -43,6 +48,22 @@ void editor_diagnostics_clear(struct editor_diagnostics *diagnostics)
     for (size_t i = 0; i < diagnostics->count; i++)
         diagnostic_free(&diagnostics->items[i]);
     diagnostics->count = 0;
+}
+
+void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
+                                      const char *source)
+{
+    if (!diagnostics || !source)
+        return;
+    size_t kept = 0;
+    for (size_t i = 0; i < diagnostics->count; i++) {
+        struct editor_diagnostic *item = &diagnostics->items[i];
+        if (item->source && strcasecmp(item->source, source) == 0)
+            diagnostic_free(item);
+        else
+            diagnostics->items[kept++] = *item;
+    }
+    diagnostics->count = kept;
 }
 
 void editor_diagnostics_destroy(struct editor_diagnostics *diagnostics)
@@ -70,11 +91,12 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
     }
     struct editor_diagnostic copy = *diagnostic;
     copy.source = string_copy(diagnostic->source);
-    if (diagnostic->source && !copy.source)
-        return false;
     copy.message = string_copy(diagnostic->message);
-    if (diagnostic->message && !copy.message) {
-        free((char *)copy.source);
+    copy.code = string_copy(diagnostic->code);
+    copy.code_url = string_copy(diagnostic->code_url);
+    if ((diagnostic->source && !copy.source) || (diagnostic->message && !copy.message) ||
+        (diagnostic->code && !copy.code) || (diagnostic->code_url && !copy.code_url)) {
+        diagnostic_free(&copy);
         return false;
     }
     diagnostics->items[diagnostics->count++] = copy;

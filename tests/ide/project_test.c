@@ -37,6 +37,14 @@ static void test_settings_roundtrip(const char *root)
     assert(wsap_settings_is_path_trusted(&s, "/work/a/sub"));
     assert(!wsap_settings_is_path_trusted(&s, "/work/ab"));
 
+    assert(s.show_whitespaces == WSAP_SHOW_WHITESPACES_SELECTION);
+    assert(s.indent_guides.enabled && s.indent_guides.line_width == 1u);
+    s.show_whitespaces = WSAP_SHOW_WHITESPACES_TRAILING;
+    s.indent_guides = (wsap_indent_guides){
+        .line_width = 3u, .active_line_width = 10u, .coloring = WSAP_GUIDE_COLORING_FIXED,
+        .background_coloring = WSAP_GUIDE_COLORING_INDENT_AWARE,
+    };
+
     char expected_cfg[PATH_MAX];
     test_path_join(expected_cfg, sizeof(expected_cfg), root,
                    "config/wsap_editor/settings.json");
@@ -50,6 +58,24 @@ static void test_settings_roundtrip(const char *root)
     assert(!s2.dark_mode);
     assert(s2.recent_project_count == 2u);
     assert(wsap_settings_is_path_trusted(&s2, "/work/a"));
+    assert(s2.show_whitespaces == WSAP_SHOW_WHITESPACES_TRAILING);
+    assert(!s2.indent_guides.enabled && s2.indent_guides.line_width == 3u);
+    assert(s2.indent_guides.active_line_width == 10u);
+    assert(s2.indent_guides.coloring == WSAP_GUIDE_COLORING_FIXED);
+    assert(s2.indent_guides.background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
+
+    /* Values that are out of range or unknown leave a usable setting. */
+    char odd[PATH_MAX];
+    test_path_join(odd, sizeof(odd), root, "odd.json");
+    test_write_string(odd, "{ \"show_whitespaces\": \"some\", \"indent_guides\": {"
+                           "\"enabled\": true, \"line_width\": 99, \"active_line_width\": 0,"
+                           "\"coloring\": 7, \"background_coloring\": \"fixed\" } }");
+    assert(wsap_settings_load_file(&s2, odd));
+    assert(s2.show_whitespaces == WSAP_SHOW_WHITESPACES_TRAILING);
+    assert(s2.indent_guides.enabled && s2.indent_guides.line_width == 10u);
+    assert(s2.indent_guides.active_line_width == 1u);
+    assert(s2.indent_guides.coloring == WSAP_GUIDE_COLORING_FIXED);
+    assert(s2.indent_guides.background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
 
     wsap_settings_clear(&s);
     wsap_settings_clear(&s2);
@@ -154,6 +180,8 @@ static void test_project_tree_and_ops(const char *root)
     assert(wsap_project_remove_root(p, 1u));
     assert(wsap_project_root_count(p) == 1u);
     assert(!wsap_project_open_with_system(missing));
+    assert(!wsap_project_open_url(NULL) && !wsap_project_open_url("mailto:a"));
+    assert(!wsap_project_open_url("-a Calculator") && !wsap_project_open_url("javascript:1"));
     assert(!wsap_project_reveal_in_file_manager(missing));
 
     wsap_project_destroy(p);

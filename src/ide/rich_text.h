@@ -18,10 +18,12 @@ enum wsap_rich_style {
 };
 
 /* Styled byte range [start, start + len). styles combines wsap_rich_style bits.
- * tok is an enum wsap_tok_kind value. */
+ * tok is an enum wsap_tok_kind value. url is the link target, or NULL without
+ * WSAP_RICH_LINK. The text owns it. */
 struct wsap_rich_run {
     size_t start;
     size_t len;
+    char *url;
     unsigned styles;
     uint8_t tok;
 };
@@ -39,10 +41,16 @@ struct wsap_rich_text {
 };
 
 /* Appends len bytes of UTF-8 as literal text with the given styles. Replaces each
- * tab with four spaces and each no-break space with a space. Returns false on
- * allocation failure, after which rt remains valid but can hold part of the text. */
+ * tab with four spaces and each no-break space with a space, and links http and
+ * https URLs. Returns false on allocation failure, after which rt remains valid but
+ * can hold part of the text. */
 bool wsap_rich_text_append(struct wsap_rich_text *rt, const char *utf8, size_t len,
                            unsigned styles);
+
+/* Appends len bytes of UTF-8 as a link to url, which the call copies. Failure
+ * behaves as in wsap_rich_text_append(). */
+bool wsap_rich_text_append_link(struct wsap_rich_text *rt, const char *utf8, size_t len,
+                                const char *url);
 
 /* Appends a horizontal rule on a line of its own. Failure behaves as in
  * wsap_rich_text_append(). */

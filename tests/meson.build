@@ -77,6 +77,7 @@ ui_test_src = files(
     'ui/lsp_commands_test.c',
     'ui/modals_test.c',
     'ui/panels_test.c',
+    'ui/indent_guide_test.c',
     'ui/popup_test.c',
     'ui/save_test.c',
     'ui/snippet_test.c',

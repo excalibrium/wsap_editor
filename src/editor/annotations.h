@@ -26,6 +26,10 @@ struct editor_diagnostic {
     /* The source of the message, such as "clang". It can be NULL. */
     const char *source;
     const char *message;
+    /* The rule or error code, such as "E0308", and the URL of its description.
+     * Either can be NULL. */
+    const char *code;
+    const char *code_url;
 };
 
 /* A set of diagnostics. The set copies the strings that it is given. */
@@ -36,6 +40,9 @@ void editor_diagnostics_destroy(struct editor_diagnostics *diagnostics);
 
 /* Removes all diagnostics. */
 void editor_diagnostics_clear(struct editor_diagnostics *diagnostics);
+/* Removes the diagnostics whose source equals `source`, ignoring ASCII case. */
+void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
+                                      const char *source);
 /* Adds one diagnostic. Returns false on failure. */
 bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
                             const struct editor_diagnostic *diagnostic);

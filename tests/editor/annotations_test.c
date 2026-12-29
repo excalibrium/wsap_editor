@@ -22,6 +22,8 @@ static void test_diagnostics(void)
                                       .severity = EDITOR_SEVERITY_WARNING,
                                       .source = "clang",
                                       .message = message,
+                                      .code = "W1",
+                                      .code_url = "https://x.io/w1",
                                   }));
     /* The set copies the message. */
     message[0] = 'X';
@@ -39,6 +41,7 @@ static void test_diagnostics(void)
     assert(editor_diagnostics_get(diagnostics, 0, &found));
     assert(strcmp(found.message, "unused variable") == 0);
     assert(strcmp(found.source, "clang") == 0);
+    assert(strcmp(found.code, "W1") == 0 && strcmp(found.code_url, "https://x.io/w1") == 0);
     assert(!editor_diagnostics_get(diagnostics, 2, &found));
 
     /* A lookup by offset finds the range that holds it. */
@@ -46,6 +49,10 @@ static void test_diagnostics(void)
     assert(found.severity == EDITOR_SEVERITY_WARNING);
     assert(!editor_diagnostics_at(diagnostics, 6, &found));
 
+    editor_diagnostics_remove_source(diagnostics, "Clang");
+    assert(editor_diagnostics_count(diagnostics) == 1);
+    assert(editor_diagnostics_get(diagnostics, 0, &found));
+    assert(strcmp(found.message, "syntax error") == 0 && !found.code);
     editor_diagnostics_clear(diagnostics);
     assert(editor_diagnostics_count(diagnostics) == 0);
     editor_diagnostics_destroy(diagnostics);

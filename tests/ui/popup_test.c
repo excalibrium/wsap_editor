@@ -49,14 +49,20 @@ static void pointer(wui_tk_surface *surface, wui_tk_pointer_kind kind, int x, in
     wui_tk_surface_dispatch(surface, &ev);
 }
 
-/* Scrolls by dy pixels with the pointer over the popup. */
-static void scroll(wui_tk_surface *surface, const wsap_editor_view *view, float dy)
+/* Scrolls by dy pixels with the pointer over a card of the popup. */
+static void scroll_card(wui_tk_surface *surface, const wsap_editor_view *view,
+                        enum wsap_popup_card_id card, float dy)
 {
     wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_SCROLL, .scroll_y = -dy,
-        .pos = { view->popup_body_rect.x + 5, view->popup_body_rect.y + 5 },
+        .pos = { view->popup_cards[card].body.x + 5, view->popup_cards[card].body.y + 5 },
     }, time_ms += 1000u);
     assert(wui_tk_surface_dispatch(surface, &ev));
+}
+
+static void scroll(wui_tk_surface *surface, const wsap_editor_view *view, float dy)
+{
+    scroll_card(surface, view, WSAP_POPUP_CARD_BODY, dy);
 }
 
 static void check_copy(wui_tk_surface *surface, const wsap_editor_view *view,
@@ -156,8 +162,8 @@ static void check_scrolling(wsap_editor_view *view, wui_tk_surface *surface, int
     wui_tk_scene scene = { 0 };
     wsap_editor_view_set_hover_popup(view, NULL, md, 0u, 0u, 0u, 4u, true);
     build(surface, &scene);
-    const wui_tk_rect2i body = view->popup_body_rect;
-    assert(body.height == 16 * lh && view->popup_text_scroll_max == 24 * lh);
+    const wui_tk_rect2i body = view->popup_cards[WSAP_POPUP_CARD_BODY].body;
+    assert(body.height == 16 * lh && view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_max == 24 * lh);
     assert(run_bounds(&scene, "row 00").y == body.y);
     assert(find_run(&scene, "row 15") && !find_run(&scene, "row 16"));
 
@@ -166,14 +172,14 @@ static void check_scrolling(wsap_editor_view *view, wui_tk_surface *surface, int
     build(surface, &scene);
     assert(!find_run(&scene, "row 01") && find_run(&scene, "row 18"));
     assert(run_bounds(&scene, "row 02").y == body.y - 3);
-    assert(view->popup_body_rect.y == body.y && view->popup_body_rect.height == body.height);
+    assert(view->popup_cards[WSAP_POPUP_CARD_BODY].body.y == body.y && view->popup_cards[WSAP_POPUP_CARD_BODY].body.height == body.height);
 
     /* A refresh with the same content keeps the position, and other content resets it. */
     wsap_editor_view_set_hover_popup(view, NULL, md, 0u, 0u, 0u, 4u, true);
-    assert(view->popup_text_scroll_px == 2 * lh + 3);
+    assert(view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_px == 2 * lh + 3);
     wsap_editor_view_set_hover_popup(view, NULL, "short", 0u, 0u, 0u, 4u, true);
     build(surface, &scene);
-    assert(view->popup_text_scroll_px == 0 && view->popup_text_scroll_max == 0);
+    assert(view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_px == 0 && view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_max == 0);
     wsap_editor_view_set_hover_popup(view, NULL, md, 0u, 0u, 0u, 4u, true);
     build(surface, &scene);
 
@@ -190,13 +196,13 @@ static void check_scrolling(wsap_editor_view *view, wui_tk_surface *surface, int
     wsap_editor_view_dismiss_hover(view);
     wsap_editor_view_set_hover_popup(view, NULL, md, 0u, 0u, 0u, 4u, true);
     build(surface, &scene);
-    assert(view->popup_text_scroll_px == 0);
+    assert(view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_px == 0);
 
     /* Dragging below the popup scrolls until the selection reaches the last row. */
     pointer(surface, WUI_TK_POINTER_PRESS, body.x, body.y + lh / 2);
     pointer(surface, WUI_TK_POINTER_MOTION, body.x + body.width, body.y + body.height + 30);
     for (int i = 0; i < 40; i++) wui_tk_surface_tick(surface, time_ms += 100u);
-    assert(view->popup_text_scroll_px == view->popup_text_scroll_max);
+    assert(view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_px == view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_max);
     pointer(surface, WUI_TK_POINTER_RELEASE, body.x + body.width, body.y + body.height + 30);
     char *copied = wsap_editor_view_copy_selection(view);
     assert(copied && strcmp(copied, view->popup_text.text) == 0);
@@ -205,12 +211,156 @@ static void check_scrolling(wsap_editor_view *view, wui_tk_surface *surface, int
     /* Every row stays reachable when the window has no room for 16 rows. */
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(width, 10 * lh));
     build(surface, &scene);
-    int room = view->popup_body_rect.height;
-    assert(room > lh && room < 10 * lh && view->popup_text_scroll_max == 40 * lh - room);
+    int room = view->popup_cards[WSAP_POPUP_CARD_BODY].body.height;
+    assert(room > lh && room < 10 * lh && view->popup_cards[WSAP_POPUP_CARD_BODY].scroll_max == 40 * lh - room);
     scroll(surface, view, 1e6f);
     build(surface, &scene);
-    assert(run_bounds(&scene, "row 39").y + lh == view->popup_body_rect.y + room);
+    assert(run_bounds(&scene, "row 39").y + lh == view->popup_cards[WSAP_POPUP_CARD_BODY].body.y + room);
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(width, height));
+    wsap_editor_view_dismiss_hover(view);
+    wui_tk_scene_destroy(&scene);
+}
+
+static char opened_url[256];
+
+static void on_open_url(void *ud, wsap_editor_view *ev, const char *url)
+{
+    (void)ud;
+    (void)ev;
+    snprintf(opened_url, sizeof(opened_url), "%s", url);
+}
+
+static void click(wui_tk_surface *surface, wui_tk_rect2i rect)
+{
+    int x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+    opened_url[0] = '\0';
+    pointer(surface, WUI_TK_POINTER_MOTION, x, y);
+    pointer(surface, WUI_TK_POINTER_PRESS, x, y);
+    pointer(surface, WUI_TK_POINTER_RELEASE, x, y);
+}
+
+static void check_links(wsap_editor_view *view, wui_tk_surface *surface)
+{
+    static const char url[] =
+        "https://docs.example.com/x-api/authentication/guides/obtaining-access-tokens/"
+        "with/a/path/that-is-longer-than-one-row-of-the-popup-at-its-maximum-width/index";
+    char md[512];
+    snprintf(md, sizeof(md), "See [the guide](http://example.com/a?b&amp;c)\n\n%s", url);
+    wsap_editor_view_set_hover_popup(view, NULL, md, 0u, 0u, 0u, 4u, true);
+    wui_tk_scene scene = { 0 };
+    build(surface, &scene);
+
+    wui_tk_rect2i link = run_bounds(&scene, "the guide");
+    click(surface, link);
+    assert(strcmp(opened_url, "http://example.com/a?b&c") == 0);
+    assert(wui_tk_surface_cursor(surface) == WUI_TK_CURSOR_HAND);
+    click(surface, run_bounds(&scene, "See "));
+    assert(!opened_url[0] && wui_tk_surface_cursor(surface) == WUI_TK_CURSOR_TEXT_INPUT);
+
+    /* A drag selects the link text and does not open it. */
+    int mid = link.y + link.height / 2;
+    check_copy(surface, view, (wui_tk_vec2i){ link.x, mid },
+               (wui_tk_vec2i){ link.x + link.width, mid }, "the guide");
+    assert(!opened_url[0]);
+
+    /* Each row of a wrapped URL ends after punctuation and opens the whole URL. */
+    size_t covered = 0u, rows = 0u;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_TEXT_RUN || op->bounds_px.y <= link.y) continue;
+        wui_tk_str run = wui_tk_scene_op_text(&scene, op);
+        assert(run.len <= strlen(url + covered) && !memcmp(run.data, url + covered, run.len));
+        covered += run.len;
+        rows++;
+        assert(!url[covered] || strchr("/-", url[covered - 1u]));
+        click(surface, op->bounds_px);
+        assert(strcmp(opened_url, url) == 0);
+    }
+    assert(rows > 1u && !url[covered]);
+    wsap_editor_view_dismiss_hover(view);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void check_diagnostics(wsap_editor_view *view, wui_tk_surface *surface, int height)
+{
+    editor_diagnostics_clear(view->diagnostics);
+    assert(editor_diagnostics_add(view->diagnostics, &(struct editor_diagnostic){
+        .range = { 0u, 4u }, .severity = EDITOR_SEVERITY_WARNING, .source = "Ruff",
+        .message = "Use f-string instead of `format` call\n\nhelp: Convert to f-string",
+        .code = "UP032", .code_url = "https://docs.example.com/str-format",
+    }));
+    wsap_editor_view_set_hover_popup(view, NULL, "body", 0u, 0u, 0u, 4u, true);
+    wui_tk_scene scene = { 0 };
+    build(surface, &scene);
+    const struct wsap_popup_card *diag = &view->popup_cards[WSAP_POPUP_CARD_DIAG];
+    const struct wsap_popup_card *body = &view->popup_cards[WSAP_POPUP_CARD_BODY];
+    assert(strcmp(view->popup_text.text,
+                  "Use f-string instead of `format` call\n"
+                  "help: Convert to f-string (Ruff UP032)\nbody") == 0);
+
+    /* The diagnostics are in a card of their own, between the code and the body. */
+    wui_tk_rect2i word = view->popup_anchor_rect;
+    assert(diag->rect.y >= word.y + word.height);
+    assert(body->rect.y > diag->rect.y + diag->rect.height);
+    assert(run_bounds(&scene, "body").y == body->body.y);
+    click(surface, run_bounds(&scene, "UP032"));
+    assert(strcmp(opened_url, "https://docs.example.com/str-format") == 0);
+
+    /* A selection stays in its card. */
+    wui_tk_rect2i first = run_bounds(&scene, "Use f-string instead of `format` call");
+    check_copy(surface, view, (wui_tk_vec2i){ first.x, first.y + 2 },
+               (wui_tk_vec2i){ first.x + first.width + 50, body->rect.y + body->rect.height },
+               "Use f-string instead of `format` call\nhelp: Convert to f-string (Ruff UP032)");
+
+    /* Long cards share a window without room for both, and scroll separately. */
+    char md[1024] = "```\n", message[1024] = "";
+    for (int i = 0; i < 40; i++) {
+        snprintf(md + strlen(md), sizeof(md) - strlen(md), "row %02d\n", i);
+        snprintf(message + strlen(message), sizeof(message) - strlen(message), "why %02d\n", i);
+    }
+    editor_diagnostics_clear(view->diagnostics);
+    assert(editor_diagnostics_add(view->diagnostics, &(struct editor_diagnostic){
+        .range = { 0u, 4u }, .severity = EDITOR_SEVERITY_ERROR, .message = message,
+    }));
+    wsap_editor_view_set_hover_popup(view, NULL, md, 0u, 0u, 0u, 4u, true);
+    build(surface, &scene);
+    assert(diag->scroll_max > 0 && body->scroll_max > 0);
+    assert(diag->rect.y >= 0 && body->rect.y + body->rect.height <= height);
+    assert(body->body.height >= view->line_h);
+    scroll_card(surface, view, WSAP_POPUP_CARD_DIAG, 1e6f);
+    build(surface, &scene);
+    assert(diag->scroll_px == diag->scroll_max && body->scroll_px == 0);
+    assert(find_run(&scene, "why 39") && find_run(&scene, "row 00"));
+
+    /* On the last line, the popup opens above and the cards swap places. */
+    editor_diagnostics_clear(view->diagnostics);
+    char lines[64];
+    memset(lines, '\n', sizeof(lines));
+    uint64_t end = editor_text_length(editor_document_text(view->doc));
+    int count = height / view->line_h - 2;
+    assert(count > 2 && count < (int)sizeof(lines));
+    assert(editor_document_replace(view->doc, end, 0u, lines, (size_t)count));
+    uint64_t off = end + (uint64_t)count;
+    assert(editor_document_replace(view->doc, off, 0u, "last", 4u));
+    assert(editor_diagnostics_add(view->diagnostics, &(struct editor_diagnostic){
+        .range = { off, 4u }, .severity = EDITOR_SEVERITY_ERROR, .message = "wrong",
+    }));
+    wsap_editor_view_set_hover_popup(view, NULL, "body", (uint32_t)count + 1u, off, off, off + 4u, true);
+    build(surface, &scene);
+    assert(view->popup_rect_valid && diag->rect.y > body->rect.y + body->rect.height);
+    assert(diag->rect.y + diag->rect.height <= view->popup_anchor_rect.y);
+
+    /* Diagnostics alone take one card, which opens without a server response. */
+    wui_tk_rect2i word_rect = view->popup_anchor_rect;
+    wsap_editor_view_dismiss_hover(view);
+    build(surface, &scene);
+    pointer(surface, WUI_TK_POINTER_MOTION, word_rect.x + 2, word_rect.y + word_rect.height / 2);
+    for (int i = 0; i < 2; i++) wui_tk_surface_tick(surface, time_ms += 1000u);
+    build(surface, &scene);
+    assert(view->popup_visible && strcmp(view->popup_text.text, "wrong") == 0);
+    assert(diag->rect.height > 0 && body->rect.height == 0);
+    assert(diag->rect.height == view->popup_rect.height);
+    editor_diagnostics_clear(view->diagnostics);
     wsap_editor_view_dismiss_hover(view);
     wui_tk_scene_destroy(&scene);
 }
@@ -236,6 +386,9 @@ int main(void)
         check_markdown_hover(&view, &surface);
         check_literal_popups(&view, &surface);
         check_scrolling(&view, &surface, width, height);
+        view.on_open_url = on_open_url;
+        check_links(&view, &surface);
+        check_diagnostics(&view, &surface, height);
         wui_tk_surface_destroy(&surface);
         wsap_editor_view_destroy(&view);
     }

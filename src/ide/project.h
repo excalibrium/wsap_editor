@@ -154,6 +154,11 @@ void wsap_project_free_file_list(char **paths, size_t count);
  * invoking a shell. Returns false if path does not exist or exec fails. */
 bool wsap_project_open_with_system(const char *path);
 
+/* Opens an http or https URL, or a file URL except on macOS, in the platform
+ * default application without invoking a shell. Returns false for any other URL
+ * or if exec fails. */
+bool wsap_project_open_url(const char *url);
+
 /* Opens the file manager at path's parent directory (or reveals path on macOS)
  * using fork and execvp without invoking a shell. Returns false on failure. */
 bool wsap_project_reveal_in_file_manager(const char *path);

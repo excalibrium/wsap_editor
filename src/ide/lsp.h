@@ -58,6 +58,7 @@ typedef struct wsap_lsp_diagnostic {
     wsap_lsp_range range;
     int severity;
     char *code;
+    char *code_url; /* Description of code, or NULL. */
     char *source;
     char *message;
 } wsap_lsp_diagnostic;
@@ -452,7 +453,8 @@ int64_t wsap_lsp_rename(wsap_lsp_client *client, const char *uri,
                         wsap_lsp_position pos, const char *new_name,
                         wsap_lsp_response_cb cb, void *user_data);
 
-/* Sends textDocument/codeAction for range. Returns request ID or -1. */
+/* Sends textDocument/codeAction for range, with the diagnostics that the server
+ * published for it since the last change. Returns request ID or -1. */
 int64_t wsap_lsp_code_action(wsap_lsp_client *client, const char *uri,
                              wsap_lsp_range range, wsap_lsp_response_cb cb,
                              void *user_data);

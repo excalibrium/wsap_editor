@@ -52,6 +52,10 @@ typedef struct open_doc {
     char *uri;
     int32_t version;
     char *text;
+    /* The last publishDiagnostics message, or NULL if the text changed after it. Code
+     * action requests return its diagnostics as received, because servers find fixes by
+     * private fields. Those can hold edits that would land in the wrong place later. */
+    yyjson_doc *diagnostics;
 } open_doc;
 
 struct wsap_lsp_client {
@@ -1200,6 +1204,8 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                         snprintf(buf, sizeof(buf), "%lld", (long long)yyjson_get_sint(code));
                         d->code = dup_str(buf);
                     }
+                    d->code_url = dup_json_str(yyjson_obj_get(
+                        yyjson_obj_get(dv, "codeDescription"), "href"));
                     d->source = dup_json_str(yyjson_obj_get(dv, "source"));
                     d->message = dup_json_str(yyjson_obj_get(dv, "message"));
                 }
@@ -1209,10 +1215,18 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                                                  client->callbacks.user_data);
             for (size_t i = 0; i < count; i++) {
                 free(diags[i].code);
+                free(diags[i].code_url);
                 free(diags[i].source);
                 free(diags[i].message);
             }
             free(diags);
+            /* The callback can open or close documents, so look up the document now. */
+            open_doc *published = uri ? doc_find(client, uri) : NULL;
+            if (published) {
+                yyjson_doc_free(published->diagnostics);
+                published->diagnostics = doc;
+                return;
+            }
         } else if ((strcmp(method, "window/logMessage") == 0 ||
                     strcmp(method, "window/showMessage") == 0) &&
                    client->callbacks.on_message && yyjson_is_obj(params)) {
@@ -1710,6 +1724,7 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
     for (size_t i = 0; i < client->doc_count; i++) {
         free(client->docs[i].uri);
         free(client->docs[i].text);
+        yyjson_doc_free(client->docs[i].diagnostics);
     }
     free(client->docs);
     free(client);
@@ -1833,6 +1848,7 @@ static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,
     client->docs[client->doc_count].uri = dup_str(uri);
     client->docs[client->doc_count].version = version;
     client->docs[client->doc_count].text = NULL;
+    client->docs[client->doc_count].diagnostics = NULL;
     client->doc_count++;
     return version;
 }
@@ -1891,8 +1907,11 @@ static void advance_utf16_pos(const char *s, size_t len,
 static int32_t doc_bump_version(wsap_lsp_client *client, const char *uri)
 {
     open_doc *d = doc_find(client, uri);
-    if (d)
+    if (d) {
+        yyjson_doc_free(d->diagnostics);
+        d->diagnostics = NULL;
         return ++d->version;
+    }
     return doc_set_version(client, uri, 2);
 }
 
@@ -1902,6 +1921,7 @@ static void doc_remove(wsap_lsp_client *client, const char *uri)
         if (strcmp(client->docs[i].uri, uri) == 0) {
             free(client->docs[i].uri);
             free(client->docs[i].text);
+            yyjson_doc_free(client->docs[i].diagnostics);
             client->docs[i] = client->docs[--client->doc_count];
             return;
         }
@@ -1952,6 +1972,22 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_arr_add_str(mdoc, cf, "plaintext");
     yyjson_mut_obj_add_val(mdoc, hv, "contentFormat", cf);
     yyjson_mut_obj_add_val(mdoc, td, "hover", hv);
+    yyjson_mut_val *pd = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, pd, "codeDescriptionSupport", true);
+    yyjson_mut_obj_add_bool(mdoc, pd, "dataSupport", true);
+    yyjson_mut_obj_add_val(mdoc, td, "publishDiagnostics", pd);
+    /* Without literal support, servers answer with commands that carry no edit. */
+    yyjson_mut_val *kinds = yyjson_mut_arr(mdoc);
+    yyjson_mut_arr_add_str(mdoc, kinds, "quickfix");
+    yyjson_mut_arr_add_str(mdoc, kinds, "refactor");
+    yyjson_mut_arr_add_str(mdoc, kinds, "source");
+    yyjson_mut_val *ck = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, ck, "valueSet", kinds);
+    yyjson_mut_val *cl = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, cl, "codeActionKind", ck);
+    yyjson_mut_val *ca = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, ca, "codeActionLiteralSupport", cl);
+    yyjson_mut_obj_add_val(mdoc, td, "codeAction", ca);
     yyjson_mut_obj_add_val(mdoc, caps, "textDocument", td);
     yyjson_mut_obj_add_val(mdoc, params, "capabilities", caps);
 
@@ -2222,6 +2258,39 @@ int64_t wsap_lsp_rename(wsap_lsp_client *client, const char *uri,
                         WSAP_LSP_REQ_RENAME, mdoc, params, cb, user_data);
 }
 
+static int compare_positions(wsap_lsp_position a, wsap_lsp_position b)
+{
+    if (a.line != b.line)
+        return a.line < b.line ? -1 : 1;
+    return (a.character > b.character) - (a.character < b.character);
+}
+
+/* An empty range overlaps the ranges that it touches. */
+static bool ranges_overlap(wsap_lsp_range a, wsap_lsp_range b)
+{
+    int before = compare_positions(a.start, b.end);
+    int after = compare_positions(b.start, a.end);
+    bool empty = compare_positions(a.start, a.end) == 0 ||
+                 compare_positions(b.start, b.end) == 0;
+    return empty ? before <= 0 && after <= 0 : before < 0 && after < 0;
+}
+
+static yyjson_mut_val *copy_diagnostics_in(wsap_lsp_client *client, yyjson_mut_doc *mdoc,
+                                           const char *uri, wsap_lsp_range range)
+{
+    yyjson_mut_val *out = yyjson_mut_arr(mdoc);
+    const open_doc *d = doc_find(client, uri);
+    yyjson_val *params = d && d->diagnostics
+        ? yyjson_obj_get(yyjson_doc_get_root(d->diagnostics), "params") : NULL;
+    size_t i, max;
+    yyjson_val *dv;
+    yyjson_arr_foreach(yyjson_obj_get(params, "diagnostics"), i, max, dv) {
+        if (yyjson_is_obj(dv) && ranges_overlap(parse_range(yyjson_obj_get(dv, "range")), range))
+            yyjson_mut_arr_add_val(out, yyjson_val_mut_copy(mdoc, dv));
+    }
+    return out;
+}
+
 static int64_t send_code_action_req(wsap_lsp_client *client, const char *uri,
                                     wsap_lsp_range range, const char *only_kind,
                                     wsap_lsp_request_kind kind,
@@ -2236,7 +2305,8 @@ static int64_t send_code_action_req(wsap_lsp_client *client, const char *uri,
     add_text_doc_id(mdoc, params, uri);
     add_range(mdoc, params, "range", range);
     yyjson_mut_val *ctx = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_val(mdoc, ctx, "diagnostics", yyjson_mut_arr(mdoc));
+    yyjson_mut_obj_add_val(mdoc, ctx, "diagnostics",
+                           copy_diagnostics_in(client, mdoc, uri, range));
     if (only_kind) {
         yyjson_mut_val *only = yyjson_mut_arr(mdoc);
         yyjson_mut_arr_add_strcpy(mdoc, only, only_kind);
