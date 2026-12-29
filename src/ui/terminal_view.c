@@ -16,6 +16,7 @@
 #include <wui_tk/unicode.h>
 
 #include "ide/project.h"
+#include "ui/icons.h"
 
 #define TERM_SEARCH_MAX_MATCHES 4096u
 #define TERM_AUTOSCROLL_MS 45u
@@ -1059,10 +1060,10 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
     view->search_next_rect = (wui_tk_rect2i){ next_x, btn_y, btn_w, btn_h };
     view->search_close_rect = (wui_tk_rect2i){ close_x, btn_y, btn_w, btn_h };
 
-    const struct { int id; wui_tk_rect2i r; const char *lbl; } btns[3] = {
-        { 1, view->search_prev_rect, "\xe2\x86\x91" },
-        { 2, view->search_next_rect, "\xe2\x86\x93" },
-        { 3, view->search_close_rect, "\xc3\x97" },
+    const struct { int id; wui_tk_rect2i r; wsap_icon_id icon; const char *lbl; } btns[3] = {
+        { 1, view->search_prev_rect, WSAP_ICON_ARROW_UP, "\xe2\x86\x91" },
+        { 2, view->search_next_rect, WSAP_ICON_ARROW_DOWN, "\xe2\x86\x93" },
+        { 3, view->search_close_rect, WSAP_ICON_CLOSE, "\xc3\x97" },
     };
     int ui_sz = wui_tk_max_i32(12, view->font_size_px - 1);
     wui_tk_font_text_style ui_font = wsap_mono_font(&view->mono, &view->widget, ui_sz, false, false);
@@ -1074,8 +1075,9 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
         wui_tk_rect2i tr = { btns[i].r.x + text_pad, btns[i].r.y + (btn_h - ch) / 2,
                              btn_w - text_pad, ch };
         wui_tk_color bfg = view->search_hover_btn == btns[i].id ? th->fg : th->fg_muted;
-        wsap_mono_paint(paint, tr, wui_tk_cstr(btns[i].lbl), wui_tk_color_scale_alpha(bfg, alpha),
-                        view->fonts, ui_font, cw);
+        bfg = wui_tk_color_scale_alpha(bfg, alpha);
+        if (!wsap_icon_paint(view->icon_cache, paint, btns[i].icon, btns[i].r, bfg))
+            wsap_mono_paint(paint, tr, wui_tk_cstr(btns[i].lbl), bfg, view->fonts, ui_font, cw);
     }
 
     char count_buf[48];

@@ -207,12 +207,15 @@ if system == 'darwin'
     ui_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreGraphics'])]
 endif
 
+subdir('assets/icons')
 subdir('src')
 if get_option('tests')
     subdir('tests')
 endif
 
 install_subdir('assets/keymaps', install_dir: get_option('datadir') / 'wsap_editor')
+install_data('assets/icons/LICENSE', 'assets/icons/NOTICE.md',
+             install_dir: get_option('datadir') / 'wsap_editor' / 'icons')
 
 summary({
     'wui_tk': true,

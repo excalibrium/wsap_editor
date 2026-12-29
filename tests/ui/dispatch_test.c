@@ -226,8 +226,10 @@ static void test_caret_navigation(const char *root)
     type_keys(ev, "y");
     assert(!strcmp(ev->vim->yank_buf, "foo bar\nbaz\n"));
     type_keys(ev, "v");
+    assert(pc->anchor == 0 && pc->head == 1 && wsap_editor_view_caret_offset(ev) == 0);
     press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
-    assert(ev->vim->mode == WSAP_VIM_VISUAL && pc->anchor == 0 && pc->head == 1);
+    assert(ev->vim->mode == WSAP_VIM_VISUAL && pc->anchor == 0 && pc->head == 2);
+    assert(wsap_editor_view_caret_offset(ev) == 1);
     press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
     type_keys(ev, "i");
 
@@ -252,6 +254,73 @@ static void test_caret_navigation(const char *root)
     wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_DOWN, NULL));
     assert(!ev->popup_visible);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_vim_key_delivery(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "key-delivery.txt");
+    test_write_string(path, "one\ntwo\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    wsap_editor_view *ev = wsap_ide_open_file(&ide, path, 1, 1)->editor;
+
+    /* A key with no accompanying text commit acts immediately. */
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'V', WUI_TK_UI_MOD_SHIFT);
+    assert(ev->vim->mode == WSAP_VIM_VISUAL_LINE);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'y', 0);
+    assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->yank_buf, "one\n"));
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'p', 0);
+    check_editor(ev, "one\none\ntwo\n", 4);
+
+    /* The native text path delivers both events for the same keystroke. */
+    const char *keys = "jVp";
+    for (size_t i = 0; keys[i]; ++i) {
+        char text[] = {keys[i], 0};
+        wui_tk_ui_event key = make_key_press(WUI_TK_UI_KEY_CHAR, keys[i], 0);
+        key.data.key.text_deferred = true;
+        assert(!wui_tk_widget_event(&ev->widget, &key));
+        type_keys(ev, text);
+    }
+    assert(ev->vim->mode == WSAP_VIM_NORMAL);
+    check_editor(ev, "one\none\none\n", 8);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'v', 0);
+    press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'y', 0);
+    assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->yank_buf, "on"));
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'p', 0);
+    check_editor(ev, "one\none\noonne\n", 10);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_vim_append_to_lines(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "append-lines.txt");
+    test_write_string(path, "é\r\n\r\nabc\r\nend");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    wsap_editor_view *ev = wsap_ide_open_file(&ide, path, 1, 1)->editor;
+    type_keys(ev, "V2jg");
+    press_key(ev, WUI_TK_UI_KEY_CHAR, 'A', WUI_TK_UI_MOD_SHIFT);
+    assert(ev->vim->mode == WSAP_VIM_INSERT && ev->cursors.count == 3);
+    assert(ev->cursors.primary == 2 && ev->cursors.items[0].head == 2 &&
+           ev->cursors.items[1].head == 4 && ev->cursors.items[2].head == 9);
+    type_keys(ev, "!");
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    check_editor(ev, "é!\r\n!\r\nabc!\r\nend", 11);
+    /* A reversed character selection uses the same inclusive line span.
+     * The first inserted character can arrive in the command's commit. */
+    type_keys(ev, "GvkgA?");
+    assert(ev->vim->mode == WSAP_VIM_INSERT && ev->cursors.count == 2);
+    assert(ev->cursors.primary == 0);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    check_editor(ev, "é!\r\n!\r\nabc!?\r\nend?", 12);
     wsap_ide_destroy(&ide);
 }
 
@@ -714,6 +783,8 @@ int main(void)
     test_vim_shortcuts(root);
     test_search_shortcuts(root);
     test_caret_navigation(root);
+    test_vim_key_delivery(root);
+    test_vim_append_to_lines(root);
     test_tab_focus(root);
     test_empty_splits();
     test_bottom_dock_focus();

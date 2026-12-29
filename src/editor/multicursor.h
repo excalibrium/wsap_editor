@@ -170,6 +170,11 @@ void wsap_cursors_clear(struct wsap_cursors *cursors);
 void wsap_cursors_set(struct wsap_cursors *cursors, uint64_t anchor,
                       uint64_t head);
 
+/* Place one caret before each line terminator between the two inclusive
+ * offsets. The line containing head keeps the primary caret. */
+bool wsap_cursors_set_line_ends(struct wsap_cursors *cursors, const struct editor_document *doc,
+                                uint64_t anchor, uint64_t head);
+
 /* Appends cursor, marks it primary, and normalizes the cursor set against doc
  * when doc is non-NULL. Returns false on allocation failure. */
 bool wsap_cursors_add(struct wsap_cursors *cursors, struct wsap_cursor cursor,

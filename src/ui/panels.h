@@ -38,6 +38,11 @@ void wsap_panels_cleanup(wsap_ide *ide);
  * is inactive or the selected index does not name a status entry. */
 void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded);
 
+/* Navigate or open the current Git History row. */
+bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action);
+/* Highlight the corresponding History row without taking editor focus. */
+void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash);
+
 /* Collapses or expands the selected outline symbol when it has visible child
  * symbols and rebuilds the dock hosting the Outline panel. Does nothing when
  * no outline symbol is selected or the selected symbol has no children. */

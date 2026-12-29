@@ -242,8 +242,8 @@ static void test_insert_visual_and_ex_commands(void)
     free(s);
     send_str(&v, doc, &sel, "dd");
 
-    /* Visual character delete. */
-    send_str(&v, doc, &sel, "gg0vw");
+    /* Visual character delete includes the space under the block. */
+    send_str(&v, doc, &sel, "gg0v3l");
     assert(v.mode == WSAP_VIM_VISUAL);
     assert(strcmp(wsap_vim_status_label(&v), "VISUAL") == 0);
     send_str(&v, doc, &sel, "d");
@@ -311,6 +311,39 @@ static void test_insert_visual_and_ex_commands(void)
     editor_document_destroy(doc);
 }
 
+static void test_pending_arguments(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    set_doc(doc, &sel, "top\nabc2def\nend");
+    send_str(&v, doc, &sel, "jvf2y");
+    assert(!strcmp(v.yank_buf, "abc2") && sel.head == 4);
+    send_str(&v, doc, &sel, "yt2");
+    assert(!strcmp(v.yank_buf, "abc") && sel.head == 4);
+    send_str(&v, doc, &sel, "dg");
+    assert(v.pending_op == 'd' && v.pending_argument == 'g');
+    send_str(&v, doc, &sel, "g");
+    assert(!v.pending_op && !v.pending_argument);
+    char *s = dup_doc(doc);
+    assert(!strcmp(s, "end"));
+    free(s);
+    /* A replacement count can exceed the temporary UTF-8 buffer. */
+    char line[301];
+    memset(line, 'a', sizeof(line) - 1u);
+    line[300] = 0;
+    set_doc(doc, &sel, line);
+    send_str(&v, doc, &sel, "300r");
+    send_key(&v, doc, &sel, 0xe9, WSAP_VIM_KEY_NONE, false);
+    s = dup_doc(doc);
+    assert(strlen(s) == 600 && sel.head == 598 && !strcmp(s + sel.head, "é"));
+    free(s);
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
 static void test_navigation_and_pairs(void)
 {
     struct wsap_vim_state v;
@@ -324,6 +357,8 @@ static void test_navigation_and_pairs(void)
     assert(send_str(&v, doc, &sel, "gi").action == WSAP_VIM_ACT_IMPLEMENTATION);
     assert(send_str(&v, doc, &sel, "gy").action == WSAP_VIM_ACT_TYPE_DEFINITION);
     assert(send_str(&v, doc, &sel, "gr").action == WSAP_VIM_ACT_REFERENCES);
+    assert(send_str(&v, doc, &sel, "gA").action == WSAP_VIM_ACT_REFERENCES);
+    assert(send_str(&v, doc, &sel, "ga").action == WSAP_VIM_ACT_NONE);
     assert(send_str(&v, doc, &sel, "K").action == WSAP_VIM_ACT_HOVER);
     assert(send_str(&v, doc, &sel, "G").action == WSAP_VIM_ACT_JUMP);
     assert(send_str(&v, doc, &sel, "gg").action == WSAP_VIM_ACT_JUMP && sel.head == 0);
@@ -366,6 +401,65 @@ static void capture_yank(void *ud, const char *text)
     *copy = malloc(strlen(text) + 1u);
     assert(*copy);
     strcpy(*copy, text);
+}
+
+static void test_visual_yank_and_put(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    char *copy = NULL;
+    v.on_yank = capture_yank;
+    v.yank_ud = &copy;
+    set_doc(doc, &sel, "éab\nxzy\n");
+    send_str(&v, doc, &sel, "vy");
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(copy, "é"));
+    send_str(&v, doc, &sel, "lvhy");
+    assert(!strcmp(copy, "éa") && sel.head == 0 && !v.pending_op);
+    send_str(&v, doc, &sel, "jvlp");
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(v.yank_buf, "xz"));
+    assert(!strcmp(copy, "éa"));
+    char *s = dup_doc(doc);
+    assert(!strcmp(s, "éab\néay\n"));
+    free(s);
+    send_str(&v, doc, &sel, "u");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "éab\nxzy\n"));
+    free(s);
+    send_str(&v, doc, &sel, "ggviwy");
+    assert(!strcmp(copy, "éab"));
+    send_str(&v, doc, &sel, "jVP");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "éab\néab\n") && !strcmp(v.yank_buf, "éab"));
+    free(s);
+    set_doc(doc, &sel, "first\r\nsecond\r\nthird");
+    send_str(&v, doc, &sel, "GVYggVp");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "third\r\nsecond\r\nthird"));
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(copy, "third"));
+    free(s);
+    set_doc(doc, &sel, "first\r\nlast");
+    send_str(&v, doc, &sel, "VyGp");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "first\r\nlast\r\nfirst") && sel.head == 13);
+    free(s);
+    send_str(&v, doc, &sel, "u");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "first\r\nlast"));
+    free(s);
+    send_str(&v, doc, &sel, "GVyp");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "first\r\nlast\r\nlast") && sel.head == 13);
+    free(s);
+    send_str(&v, doc, &sel, "ggVyGVp");
+    s = dup_doc(doc);
+    assert(!strcmp(s, "first\r\nlast\r\nfirst") && !strcmp(v.yank_buf, "last"));
+    free(s);
+    free(copy);
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
 }
 
 static void test_yank_clipboard(void)
@@ -453,11 +547,13 @@ static void test_word_search(void)
 int main(void)
 {
     test_yank_clipboard();
+    test_visual_yank_and_put();
     test_word_search();
     test_navigation_and_pairs();
     test_disabled_and_null_safety();
     test_motions_and_counts();
     test_operators_text_objects_and_undo();
+    test_pending_arguments();
     test_insert_visual_and_ex_commands();
     printf("PASS: vim tests\n");
     return 0;

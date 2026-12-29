@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef WSAP_HAS_LIBGIT2
@@ -919,11 +920,8 @@ static wsap_git_err open_file_diff(wsap_git *repo, const char *path, bool staged
     if (staged) {
         git_tree *head_tree = NULL;
         (void)get_head_tree(repo->repo, &head_tree);
-        git_index *index = NULL;
-        rc = git_repository_index(&index, repo->repo);
-        if (rc == 0)
-            rc = git_diff_tree_to_index(&diff, repo->repo, head_tree, index, &opts);
-        git_index_free(index);
+        /* Passing NULL lets libgit2 refresh an externally changed index. */
+        rc = git_diff_tree_to_index(&diff, repo->repo, head_tree, NULL, &opts);
         git_tree_free(head_tree);
     } else {
         rc = git_diff_index_to_workdir(&diff, repo->repo, NULL, &opts);
@@ -1050,12 +1048,26 @@ wsap_git_err wsap_git_diff_file(wsap_git *repo, const char *path, bool staged,
     return WSAP_GIT_OK;
 }
 
+/* Another client can replace .git/index while the repository is open.
+ * Start writes and commits from its current contents, never a cached copy. */
+static int open_current_index(wsap_git *repo, git_index **out)
+{
+    int rc = git_repository_index(out, repo->repo);
+    if (rc) return rc;
+    rc = git_index_read(*out, 1);
+    if (rc) {
+        git_index_free(*out);
+        *out = NULL;
+    }
+    return rc;
+}
+
 wsap_git_err wsap_git_stage_file(wsap_git *repo, const char *path)
 {
     if (!repo || !path || !repo->workdir)
         return WSAP_GIT_ERR_INVALID;
     git_index *index = NULL;
-    int rc = git_repository_index(&index, repo->repo);
+    int rc = open_current_index(repo, &index);
     if (rc != 0)
         return git2_err(repo, rc);
 
@@ -1087,9 +1099,16 @@ wsap_git_err wsap_git_unstage_file(wsap_git *repo, const char *path)
     if (!repo || !path)
         return WSAP_GIT_ERR_INVALID;
 
+    git_index *index = NULL;
+    int rc = open_current_index(repo, &index);
+    if (rc != 0)
+        return git2_err(repo, rc);
+
     git_object *head = NULL;
-    int rc = git_revparse_single(&head, repo->repo, "HEAD");
+    rc = git_revparse_single(&head, repo->repo, "HEAD");
     if (rc == 0) {
+        /* git_reset_default uses the repository's shared index. */
+        git_index_free(index);
         char *path_copy = dup_str(path);
         if (!path_copy) {
             git_object_free(head);
@@ -1107,10 +1126,6 @@ wsap_git_err wsap_git_unstage_file(wsap_git *repo, const char *path)
     }
 
     /* Unborn branch: remove the entry directly from the index. */
-    git_index *index = NULL;
-    rc = git_repository_index(&index, repo->repo);
-    if (rc != 0)
-        return git2_err(repo, rc);
     rc = git_index_remove_bypath(index, path);
     if (rc == 0)
         rc = git_index_write(index);
@@ -1126,7 +1141,7 @@ wsap_git_err wsap_git_stage_all(wsap_git *repo)
     if (!repo)
         return WSAP_GIT_ERR_INVALID;
     git_index *index = NULL;
-    int rc = git_repository_index(&index, repo->repo);
+    int rc = open_current_index(repo, &index);
     if (rc != 0)
         return git2_err(repo, rc);
     char dot[] = ".";
@@ -1150,7 +1165,7 @@ wsap_git_err wsap_git_unstage_all(wsap_git *repo)
         return WSAP_GIT_ERR_INVALID;
     git_tree *head_tree = NULL;
     git_index *index = NULL;
-    int rc = git_repository_index(&index, repo->repo);
+    int rc = open_current_index(repo, &index);
     if (rc != 0)
         return git2_err(repo, rc);
 
@@ -1172,9 +1187,7 @@ wsap_git_err wsap_git_unstage_all(wsap_git *repo)
 static void refresh_repo_index(wsap_git *repo)
 {
     git_index *index = NULL;
-    if (repo && repo->repo && git_repository_index(&index, repo->repo) == 0 && index) {
-        /* Force reload because external `git apply --cached` updates .git/index outside libgit2. */
-        (void)git_index_read(index, 1);
+    if (repo && repo->repo && open_current_index(repo, &index) == 0) {
         git_index_free(index);
     }
 }
@@ -1562,7 +1575,7 @@ wsap_git_err wsap_git_commit(wsap_git *repo, const char *message, bool amend,
         return git2_err(repo, rc);
 
     git_index *index = NULL;
-    rc = git_repository_index(&index, repo->repo);
+    rc = open_current_index(repo, &index);
     if (rc != 0) {
         git_signature_free(sig);
         return git2_err(repo, rc);
@@ -2016,6 +2029,170 @@ wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
     return WSAP_GIT_OK;
 }
 
+wsap_git_err wsap_git_resolve_commit(wsap_git *repo, const char *hash, char full[41])
+{
+    if (!repo || !hash || !full)
+        return WSAP_GIT_ERR_INVALID;
+    size_t n = strlen(hash);
+    git_oid id;
+    if (n < 4 || n > 40 || git_oid_fromstrn(&id, hash, n) || git_oid_is_zero(&id))
+        return WSAP_GIT_ERR_INVALID;
+    git_commit *commit = NULL;
+    int rc = git_commit_lookup_prefix(&commit, repo->repo, &id, n);
+    if (rc) return git2_err(repo, rc);
+    git_oid_tostr(full, 41, git_commit_id(commit));
+    git_commit_free(commit);
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+static const char preview_notice[] = "\n[Commit preview truncated at 2 MiB]\n";
+enum {
+    COMMIT_PATCH_TRUNCATED = 1,
+    COMMIT_PREVIEW_LIMIT = 2 * 1024 * 1024 - sizeof(preview_notice),
+};
+
+static bool append_commit_header(strbuf *out, const git_commit *commit, const char *hash,
+                                 bool *truncated)
+{
+    const git_signature *author = git_commit_author(commit);
+    if (!sb_append_fmt(out, "commit %s\n", hash)) return false;
+    unsigned parents = git_commit_parentcount(commit);
+    if (parents > 1) {
+        if (!sb_append_str(out, "Merge:")) return false;
+        for (unsigned i = 0; i < parents; ++i) {
+            char parent[13];
+            git_oid_tostr(parent, sizeof(parent), git_commit_parent_id(commit, i));
+            if (!sb_append_fmt(out, " %s", parent)) return false;
+        }
+        if (!sb_append_str(out, " (diff against first parent)\n")) return false;
+    }
+    if (author) {
+        int offset = author->when.offset;
+        if (offset < -24 * 60 || offset > 24 * 60) offset = 0;
+        struct tm tm;
+        char date[48] = "unknown";
+        int64_t stamp = author->when.time;
+        if (stamp > INT64_MIN + 86400 && stamp < INT64_MAX - 86400) {
+            time_t local = (time_t)(stamp + offset * 60);
+            if (gmtime_r(&local, &tm))
+                strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &tm);
+        }
+        if (!sb_append_fmt(out, "Author: %s <%s>\nDate:   %s %c%02d%02d\n",
+                           author->name, author->email, date, offset < 0 ? '-' : '+',
+                           abs(offset) / 60, abs(offset) % 60)) return false;
+    }
+    const char *msg = git_commit_message(commit);
+    if (!sb_append_str(out, "\n")) return false;
+    while (msg && *msg) {
+        size_t len = strcspn(msg, "\n");
+        if (out->len + 6 > COMMIT_PREVIEW_LIMIT || len > COMMIT_PREVIEW_LIMIT - out->len - 6) {
+            *truncated = true;
+            return true;
+        }
+        if (!sb_append_str(out, "    ") || !sb_append_mem(out, msg, len) ||
+            !sb_append_str(out, "\n")) return false;
+        msg += len;
+        if (*msg) ++msg;
+    }
+    return sb_append_str(out, "\n");
+}
+
+/* Keep the preview bounded without abandoning the whole commit when its
+ * patch exceeds the limit. Stop on a line boundary, including for UTF-8. */
+static int append_commit_line(const git_diff_delta *delta, const git_diff_hunk *hunk,
+                              const git_diff_line *line, void *payload)
+{
+    (void)delta;
+    (void)hunk;
+    strbuf *out = payload;
+    if (out->len >= COMMIT_PREVIEW_LIMIT || line->content_len >= COMMIT_PREVIEW_LIMIT - out->len)
+        return COMMIT_PATCH_TRUNCATED;
+    if (line->origin == GIT_DIFF_LINE_CONTEXT || line->origin == GIT_DIFF_LINE_ADDITION ||
+        line->origin == GIT_DIFF_LINE_DELETION) {
+        if (!sb_append_mem(out, &line->origin, 1)) return -1;
+    }
+    return sb_append_mem(out, line->content, line->content_len) ? 0 : -1;
+}
+
+wsap_git_err wsap_git_commit_details(wsap_git *repo, const char *full_hash,
+                                     char **text, size_t *length)
+{
+    if (!text || !length) return WSAP_GIT_ERR_INVALID;
+    *text = NULL;
+    *length = 0;
+    git_oid id;
+    if (!repo || !full_hash || strlen(full_hash) != 40 || git_oid_fromstr(&id, full_hash))
+        return WSAP_GIT_ERR_INVALID;
+
+    git_commit *commit = NULL, *parent = NULL;
+    git_tree *tree = NULL, *base = NULL;
+    git_diff *diff = NULL;
+    git_diff_stats *stats = NULL;
+    git_buf summary = GIT_BUF_INIT;
+    strbuf out = {0};
+    bool truncated = false;
+    wsap_git_err err = WSAP_GIT_OK;
+    int rc = git_commit_lookup(&commit, repo->repo, &id);
+    if (rc) goto failed;
+    if (!append_commit_header(&out, commit, full_hash, &truncated)) goto nomem;
+    if (out.len >= COMMIT_PREVIEW_LIMIT) truncated = true;
+    if (truncated) goto done;
+    if (git_commit_parentcount(commit)) {
+        rc = git_commit_parent(&parent, commit, 0);
+        if (rc == GIT_ENOTFOUND) {
+            if (!sb_append_str(&out, "Parent commit unavailable locally. No diff to display.\n"))
+                goto nomem;
+            goto done;
+        }
+        if (rc || (rc = git_commit_tree(&base, parent))) goto failed;
+    }
+    if ((rc = git_commit_tree(&tree, commit)) ||
+        (rc = git_diff_tree_to_tree(&diff, repo->repo, base, tree, NULL)) ||
+        (rc = git_diff_find_similar(diff, NULL)) ||
+        (rc = git_diff_get_stats(&stats, diff)) ||
+        (rc = git_diff_stats_to_buf(&summary, stats, GIT_DIFF_STATS_FULL, 88))) goto failed;
+    if (summary.size >= COMMIT_PREVIEW_LIMIT - out.len) {
+        size_t fit = COMMIT_PREVIEW_LIMIT - out.len;
+        while (fit && summary.ptr[fit - 1] != '\n') --fit;
+        if (!sb_append_mem(&out, summary.ptr, fit)) goto nomem;
+        truncated = true;
+        goto done;
+    }
+    if (!sb_append_mem(&out, summary.ptr, summary.size) || !sb_append_str(&out, "\n"))
+        goto nomem;
+    rc = git_diff_print(diff, GIT_DIFF_FORMAT_PATCH, append_commit_line, &out);
+    if (rc == COMMIT_PATCH_TRUNCATED) truncated = true;
+    else if (rc) goto failed;
+done:
+    if (out.len > COMMIT_PREVIEW_LIMIT) {
+        out.len = COMMIT_PREVIEW_LIMIT;
+        while (out.len && out.data[out.len - 1] != '\n') --out.len;
+        truncated = true;
+    }
+    if (truncated && !sb_append_str(&out, preview_notice)) goto nomem;
+    set_err(repo, NULL);
+    *text = out.data;
+    *length = out.len;
+    goto cleanup;
+nomem:
+    err = WSAP_GIT_ERR_NOMEM;
+    set_err(repo, "Not enough memory for commit details");
+    goto cleanup;
+failed:
+    err = git2_err(repo, rc);
+cleanup:
+    if (err != WSAP_GIT_OK) sb_free(&out);
+    git_buf_dispose(&summary);
+    git_diff_stats_free(stats);
+    git_diff_free(diff);
+    git_tree_free(base);
+    git_tree_free(tree);
+    git_commit_free(parent);
+    git_commit_free(commit);
+    return err;
+}
+
 typedef struct stash_collect_ctx {
     wsap_git_stash *items;
     size_t count;
@@ -2291,6 +2468,10 @@ wsap_git_err wsap_git_delete_branch(wsap_git *r, const char *n, bool f)
 { (void)r; (void)n; (void)f; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_list_commits(wsap_git *r, size_t m, wsap_git_commit_info **o, size_t *c)
 { (void)r; (void)m; if (o) *o = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_resolve_commit(wsap_git *r, const char *h, char f[41])
+{ (void)r; (void)h; if (f) f[0] = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_commit_details(wsap_git *r, const char *h, char **t, size_t *n)
+{ (void)r; (void)h; if (t) *t = NULL; if (n) *n = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_list_stashes(wsap_git *r, wsap_git_stash **s, size_t *c)
 { (void)r; if (s) *s = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_stash_save(wsap_git *r, const char *m, bool u)

@@ -402,6 +402,31 @@ void wsap_cursors_set(struct wsap_cursors *cursors, uint64_t anchor,
     cursors->primary = 0;
 }
 
+bool wsap_cursors_set_line_ends(struct wsap_cursors *cursors, const struct editor_document *doc,
+                                uint64_t anchor, uint64_t head)
+{
+    if (!cursors || !doc) return false;
+    const struct editor_text *text = editor_document_text(doc);
+    uint32_t a, h;
+    if (!editor_text_locate(text, anchor, &a, NULL) ||
+        !editor_text_locate(text, head, &h, NULL)) return false;
+    uint32_t first = a < h ? a : h;
+    size_t count = (size_t)(a < h ? h : a) - first + 1u;
+    /* These carets are already sorted and distinct. Build them in one pass
+     * to avoid sorting the entire set after adding each line. */
+    if (!grow_array((void **)&cursors->items, &cursors->capacity, count,
+                    sizeof(*cursors->items))) return false;
+    for (size_t i = 0; i < count; ++i) {
+        struct editor_line line;
+        if (!editor_text_line(text, first + (uint32_t)i, &line)) return false;
+        uint64_t end = line.start + line.length;
+        cursors->items[i] = (struct wsap_cursor){ .anchor = end, .head = end };
+    }
+    cursors->count = count;
+    cursors->primary = h - first;
+    return true;
+}
+
 struct wsap_cursor *wsap_cursors_primary(struct wsap_cursors *cursors)
 {
     return &cursors->items[cursors->primary < cursors->count ? cursors->primary : 0];

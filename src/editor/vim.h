@@ -37,6 +37,7 @@ enum wsap_vim_action_kind {
     WSAP_VIM_ACT_IMPLEMENTATION,
     WSAP_VIM_ACT_TYPE_DEFINITION,
     WSAP_VIM_ACT_REFERENCES,
+    WSAP_VIM_ACT_INSERT_LINE_ENDS, /* Place carets across the visual range for insertion. */
     WSAP_VIM_ACT_HOVER,
 };
 
@@ -62,8 +63,8 @@ struct wsap_vim_state {
     bool any_delimiters; /* b and q select the nearest bracket or quote pair. */
     enum wsap_vim_mode mode;
     uint32_t pending_count;
-    char pending_op;          /* 0, 'd', 'c', 'y', '>', '<', 'g', 'f', 'F', 't', 'T', 'r', 'Z' */
-    char pending_textobj;     /* i/a objects, f/F/t/T motions, s/b/q surround */
+    char pending_op;         /* Operator waiting for a range: d/c/y/>/<. */
+    char pending_argument;   /* Key waiting for another character, e.g. g, f, i in yiw. */
     char last_find_char;
     bool last_find_fwd;
     bool last_find_till;
@@ -79,8 +80,18 @@ struct wsap_vim_state {
     size_t yank_len;
     bool yank_linewise;
     uint64_t visual_anchor;
-    uint64_t visual_head; /* Logical caret within the selected whole lines. */
+    uint64_t visual_head; /* Character under the block, independent of selection direction. */
 };
+
+static inline bool wsap_vim_is_visual(const struct wsap_vim_state *v)
+{
+    return v && v->enabled && (v->mode == WSAP_VIM_VISUAL || v->mode == WSAP_VIM_VISUAL_LINE);
+}
+
+static inline bool wsap_vim_is_normal(const struct wsap_vim_state *v)
+{
+    return v && v->enabled && v->mode == WSAP_VIM_NORMAL;
+}
 
 /* Initializes v to a disabled Normal-mode state. Accepts NULL safely. */
 void wsap_vim_init(struct wsap_vim_state *v);

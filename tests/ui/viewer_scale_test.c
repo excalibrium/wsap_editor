@@ -24,6 +24,12 @@ static wui_tk_rect2i text_bounds(const wui_tk_scene *scene, const char *label, f
     return (wui_tk_rect2i){0};
 }
 
+static void record_open_commit(void *userdata, const char *hash)
+{
+    const char **opened = userdata;
+    *opened = hash;
+}
+
 static void click(wui_tk_surface *surface, int x, int y)
 {
     wui_tk_pointer_event p = {
@@ -179,14 +185,17 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     };
     wsap_git_graph_view_init(&graph, NULL, fonts, 13);
     wsap_git_graph_view_set_commits(&graph, commits, 3);
+    const char *opened = NULL;
+    graph.on_open_commit = record_open_commit;
+    graph.open_commit_ud = &opened;
     assert(wui_tk_surface_set_root(surface, &graph.widget));
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
     wui_tk_rect2i summary = text_bounds(&scene, "second", 13 * scale);
     assert(summary.y == wui_tk_snap_px(scale, 26 + 26 + 6));
     click(surface, summary.x, edge - 1);
-    assert(graph.selected == 1);
+    assert(graph.selected == 1 && opened == graph.commits[1].hash);
     click(surface, summary.x, edge);
-    assert(graph.selected == 2);
+    assert(graph.selected == 2 && opened == graph.commits[2].hash);
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(viewport.x, wui_tk_snap_px(scale, 84)));
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
@@ -196,7 +205,7 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
     assert(text_bounds(&scene, "second", 13 * scale).y == wui_tk_snap_px(scale, 26 + 26 + 6 - 8));
     click(surface, summary.x, wui_tk_snap_px(scale, 26 + 26 - 8));
-    assert(graph.selected == 1);
+    assert(graph.selected == 1 && opened == graph.commits[1].hash);
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_resize(surface, viewport);
 

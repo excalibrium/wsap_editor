@@ -109,6 +109,23 @@ int main(void)
     jump_and_return(&ide, &surface, main_py, strstr(main_src, "message.render") + 9 - main_src,
                     child, strstr(child_src, "render") - child_src);
 
+    /* g followed by uppercase A opens references for the class across files. */
+    uint64_t at = strstr(main_src, "Message()") - main_src;
+    wsap_cursors_set(&wsap_ide_active_editor(&ide)->cursors, at, at);
+    for (const char *key = "gA"; *key; ++key) {
+        wui_tk_ui_event event = wui_tk_ui_event_text(key, 1, 0);
+        assert(wui_tk_surface_dispatch(&surface, &event));
+    }
+    for (int i = 0; i < 1000 && ide.modal_kind != WSAP_MODAL_REFERENCES; ++i) poll_server(&ide);
+    assert(ide.modal_kind == WSAP_MODAL_REFERENCES);
+    bool definition = false, call = false;
+    for (size_t i = 0; i < ide.picker_count; ++i) {
+        const char *row = ide.picker_items[i].label;
+        if (strstr(row, "message.py:3:")) definition = true;
+        if (strstr(row, "main.py:7:")) call = true;
+    }
+    assert(definition && call);
+
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);

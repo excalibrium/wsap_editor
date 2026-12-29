@@ -14,6 +14,9 @@ struct editor_document;
 struct wsap_snippets;
 
 struct editor_document *editor_document_create(void);
+/* Copies the contents of an in-memory view into a clean, pathless document
+ * with no undo history. The caller retains the original buffer. */
+struct editor_document *editor_document_create_snapshot(const char *text, size_t length);
 void editor_document_destroy(struct editor_document *document);
 
 /* Loads the file at `path`. A missing file gives an empty document. A NULL

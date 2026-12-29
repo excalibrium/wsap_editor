@@ -511,6 +511,15 @@ static void test_picker_and_non_picker_transitions(wui_tk_font_session *fonts)
     ide.fonts = fonts;
     wsap_modals_build_overlays(&ide);
 
+    /* A pin is a separate icon and must not change the searchable title. */
+    wsap_tab *tab = wsap_ide_open_new_file(&ide);
+    assert(tab && tab->title);
+    tab->pinned = true;
+    wsap_modals_open(&ide, WSAP_MODAL_TAB_SWITCHER);
+    assert(ide.picker_count == 1 && ide.picker_items[0].pinned);
+    assert(!strcmp(ide.picker_items[0].label, tab->title));
+    wsap_modals_close(&ide);
+
     /* Open picker -> switch to New Process -> switch tabs with zero tab-row churn -> switch to Confirm -> back to picker. */
     wsap_modals_open(&ide, WSAP_MODAL_COMMAND_PALETTE);
     assert(wui_tk_widget_child_count(ide.modal_list) == 2u);

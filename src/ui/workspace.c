@@ -10,7 +10,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <yyjson.h>
@@ -139,6 +138,7 @@ static void tab_destroy(wsap_tab *tab)
     tab->dirty_dot = NULL;
     free(tab->title);
     free(tab->path);
+    free(tab->untitled_root);
     free(tab);
 }
 
@@ -1589,6 +1589,42 @@ void wsap_ide_sync_vim_statusbar(wsap_ide *ide)
     }
 }
 
+/* Keep separators and counts readable on builds without SVG support. */
+static void add_inline_icon(wsap_ide *ide, wui_tk_widget *parent, wsap_icon_id id,
+                            wui_tk_color color, uint32_t size, const char *cls,
+                            const char *fallback)
+{
+    wui_tk_image_ref image;
+    if (wsap_icon_cache_get(ide->icon_cache, id, color, size, &image)) {
+        wsap_icon_add_widget(ide->icon_cache, parent, id, color, size, cls);
+    } else if (fallback) {
+        wui_tk_label_new(parent, fallback);
+    }
+}
+
+static void build_status_left(wsap_ide *ide)
+{
+    wui_tk_widget *row = ide->status_left;
+    if (!row) return;
+    wsap_ui_clear_children(row);
+    wui_tk_color color = ide->theme->fg_muted;
+    add_inline_icon(ide, row, WSAP_ICON_FILE_GIT, color, 16, "ide-status-icon", NULL);
+    ide->status_branch = wui_tk_label_new(row, "");
+    add_inline_icon(ide, row, WSAP_ICON_PROBLEMS, color, 16, "ide-status-icon", "E:");
+    ide->status_errors = wui_tk_label_new(row, "");
+    add_inline_icon(ide, row, WSAP_ICON_DIAGNOSTICS, color, 16, "ide-status-icon", "W:");
+    ide->status_warnings = wui_tk_label_new(row, "");
+    ide->status_message = wui_tk_label_new(row, "");
+    wui_tk_widget_set_class(wui_tk_label_widget(ide->status_branch), "ide-status-branch");
+    wui_tk_widget_set_class(wui_tk_label_widget(ide->status_errors), "ide-status-count");
+    wui_tk_widget_set_class(wui_tk_label_widget(ide->status_warnings), "ide-status-count");
+    wui_tk_widget_set_class(wui_tk_label_widget(ide->status_message), "ide-status-message");
+    wui_tk_label_set_wrap(ide->status_branch, WUI_TK_LABEL_ELLIPSIS);
+    wui_tk_label_set_wrap(ide->status_errors, WUI_TK_LABEL_CLIP);
+    wui_tk_label_set_wrap(ide->status_warnings, WUI_TK_LABEL_CLIP);
+    wui_tk_label_set_wrap(ide->status_message, WUI_TK_LABEL_ELLIPSIS);
+}
+
 void wsap_ide_update_statusbar(wsap_ide *ide)
 {
     if (!ide) return;
@@ -1614,17 +1650,16 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         }
     }
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    char left[512];
-    if (ide->last_status_msg[0]) {
-        snprintf(left, sizeof(left), "%s  E:%zu W:%zu  %s",
-                 branch, errs, warns, ide->last_status_msg);
-    } else {
-        snprintf(left, sizeof(left), "%s  E:%zu W:%zu", branch, errs, warns);
-    }
-    wui_tk_label_set_text(ide->status_left, left);
-    char left_tip[192];
-    snprintf(left_tip, sizeof(left_tip), "Branch: %s — Open Diagnostics", branch);
-    wui_tk_widget_set_tooltip(wui_tk_label_widget(ide->status_left), left_tip);
+    wui_tk_label_set_text(ide->status_branch, branch);
+    wui_tk_label_set_textf(ide->status_errors, "%zu", errs);
+    wui_tk_label_set_textf(ide->status_warnings, "%zu", warns);
+    wui_tk_label_set_text(ide->status_message, ide->last_status_msg);
+    wui_tk_widget_set_hidden(wui_tk_label_widget(ide->status_message), !ide->last_status_msg[0]);
+    char left_tip[512];
+    snprintf(left_tip, sizeof(left_tip), "Branch: %s • Errors: %zu • Warnings: %zu — Open Diagnostics%s%s",
+             branch, errs, warns, ide->last_status_msg[0] ? "\n" : "", ide->last_status_msg);
+    wui_tk_widget_set_tooltip(ide->status_left, left_tip);
+    wui_tk_widget_set_accessible_name(ide->status_left, left_tip);
 
     char right[256];
     if (ev && ev->doc) {
@@ -1941,91 +1976,6 @@ static void editor_on_caret_line_cb(void *ud, wsap_editor_view *ev, uint32_t lin
     wsap_ide_update_statusbar((wsap_ide *)ud);
 }
 
-static bool is_valid_commit_hash(const char *hash, size_t *out_len)
-{
-    if (!hash || !hash[0]) return false;
-    size_t n = strlen(hash);
-    if (n < 4u || n > 40u) return false;
-    bool nonzero = false;
-    for (size_t i = 0u; i < n; i++) {
-        char c = hash[i];
-        bool hex = (c >= '0' && c <= '9') ||
-                   (c >= 'a' && c <= 'f') ||
-                   (c >= 'A' && c <= 'F');
-        if (!hex) return false;
-        if (c != '0') nonzero = true;
-    }
-    if (!nonzero) return false;
-    if (out_len) *out_len = n;
-    return true;
-}
-
-static char *git_show_commit_patch(const char *workdir, const char *hash, size_t *out_len)
-{
-    if (!workdir || !workdir[0] || !hash || !hash[0]) return NULL;
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return NULL;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return NULL;
-    }
-    if (pid == 0) {
-        close(pipefd[0]);
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
-        close(pipefd[1]);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            (void)dup2(devnull, STDIN_FILENO);
-            (void)dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
-        }
-        char *argv[] = {
-            "git", "-C", (char *)workdir, "show",
-            "--no-color", "--stat", "--patch", (char *)hash, NULL
-        };
-        execvp("git", argv);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    const size_t max_bytes = 2u * 1024u * 1024u;
-    size_t cap = 4096u;
-    size_t len = 0u;
-    char *buf = malloc(cap);
-    if (buf) {
-        for (;;) {
-            if (len + 1u >= cap) {
-                if (cap >= max_bytes) break;
-                size_t ncap = cap * 2u;
-                if (ncap > max_bytes) ncap = max_bytes;
-                char *nb = realloc(buf, ncap);
-                if (!nb) break;
-                buf = nb;
-                cap = ncap;
-            }
-            ssize_t r = read(pipefd[0], buf + len, cap - len - 1u);
-            if (r > 0) {
-                len += (size_t)r;
-            } else if (r == 0) {
-                break;
-            } else if (errno != EINTR) {
-                break;
-            }
-        }
-        buf[len] = '\0';
-    }
-    close(pipefd[0]);
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!buf || len == 0u || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        free(buf);
-        return NULL;
-    }
-    if (out_len) *out_len = len;
-    return buf;
-}
-
 static void editor_on_open_url_cb(void *ud, wsap_editor_view *ev, const char *url)
 {
     (void)ev;
@@ -2038,53 +1988,12 @@ static void editor_on_open_url_cb(void *ud, wsap_editor_view *ev, const char *ur
 static void editor_on_open_commit_diff_cb(void *ud, wsap_editor_view *ev, const char *hash)
 {
     (void)ev;
-    wsap_ide *ide = ud;
-    if (!ide) return;
-    size_t hlen = 0u;
-    if (!is_valid_commit_hash(hash, &hlen)) {
-        wsap_ide_show_toast(ide, "No commit diff for uncommitted changes", NULL);
-        return;
-    }
-    const char *wd = ide->git ? wsap_git_workdir(ide->git) : NULL;
-    if (!wd || !wd[0]) {
-        wsap_ide_show_toast(ide, "No git repository open", NULL);
-        return;
-    }
-    char short_hash[16];
-    size_t slen = hlen < 8u ? hlen : 8u;
-    memcpy(short_hash, hash, slen);
-    short_hash[slen] = '\0';
-    char title[64];
-    snprintf(title, sizeof(title), "commit %s", short_hash);
+    wsap_ide_open_commit(ud, hash);
+}
 
-    wsap_pane *panes[32];
-    size_t pcount = 0u;
-    collect_panes(ide->pane_root, panes, 32u, &pcount);
-    for (size_t pi = 0u; pi < pcount; pi++) {
-        for (size_t ti = 0u; ti < panes[pi]->tab_count; ti++) {
-            wsap_tab *t = panes[pi]->tabs[ti];
-            if (t && t->kind == WSAP_ITEM_DIFF && t->title && strcmp(t->title, title) == 0) {
-                wsap_ide_activate_tab(ide, panes[pi], ti);
-                return;
-            }
-        }
-    }
-
-    size_t patch_len = 0u;
-    char *patch = git_show_commit_patch(wd, hash, &patch_len);
-    if (!patch) {
-        wsap_ide_show_toast(ide, "Failed to load commit diff", NULL);
-        return;
-    }
-    wsap_tab *tab = wsap_ide_open_special_tab(ide, WSAP_ITEM_DIFF, title, NULL);
-    if (tab && tab->editor && tab->editor->doc) {
-        tab->editor->read_only = false;
-        editor_document_insert(tab->editor->doc, 0u, patch, patch_len);
-        tab->editor->read_only = true;
-        wsap_editor_view_reparse(tab->editor, true);
-        wui_tk_widget_invalidate_flags(&tab->editor->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    }
-    free(patch);
+static void graph_on_open_commit_cb(void *ud, const char *hash)
+{
+    wsap_ide_open_commit(ud, hash);
 }
 
 static void editor_on_completion_trigger_cb(void *ud, char trigger_char, bool explicit_req)
@@ -2188,6 +2097,7 @@ static void editor_on_vim_cmd_cb(void *ud, enum wsap_vim_action_kind action, uin
 static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
 {
     wsap_editor_view_set_font(ev, ide->settings.buffer_font_family, (int)ide->settings.buffer_font_size);
+    ev->icon_cache = ide->icon_cache;
     ev->on_key = editor_on_key_cb;
     ev->on_change = editor_on_change_cb;
     ev->on_context_menu = editor_on_ctx_cb;
@@ -2322,6 +2232,12 @@ void wsap_ide_open_lsp_location(wsap_ide *ide, const char *path, wsap_lsp_positi
     open_file_at(ide, path, 0, 0, &pos, true);
 }
 
+static const char *selected_project_root(const wsap_ide *ide)
+{
+    const wsap_project_entry *entry = wsap_project_entry_get(ide->project, ide->project_selected);
+    return wsap_project_root_path(ide->project, entry ? entry->root_index : 0u);
+}
+
 wsap_tab *wsap_ide_open_new_file(wsap_ide *ide)
 {
     if (!ide || !ide->active_pane) return NULL;
@@ -2329,6 +2245,9 @@ wsap_tab *wsap_ide_open_new_file(wsap_ide *ide)
     if (!tab) return NULL;
     tab->kind = WSAP_ITEM_EDITOR;
     tab->title = strdup("Untitled");
+    /* Save All can prompt long after the user has switched projects. */
+    const char *root = selected_project_root(ide);
+    if (root) tab->untitled_root = strdup(root);
     tab->editor = calloc(1u, sizeof(*tab->editor));
     if (!tab->editor || !wsap_editor_view_init(tab->editor, NULL, true, ide->theme,
                                                ide->fonts, (int)ide->settings.buffer_font_size)) {
@@ -2510,6 +2429,7 @@ static void init_terminal_view(wsap_ide *ide, wsap_terminal_view *view, struct w
     sync_terminal_family(ide);
     int size = (int)ide->settings.terminal_font_size;
     wsap_terminal_view_init(view, term, ide->theme, ide->fonts, size);
+    view->icon_cache = ide->icon_cache;
     wsap_terminal_view_set_font(view, ide->settings.terminal_font_family, size);
     view->on_key = term_on_key_cb;
     view->on_context_menu = term_on_context_menu_cb;
@@ -2601,6 +2521,7 @@ void wsap_ide_focus_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id)
     case WSAP_PANEL_GIT:
         ide->focus_part = WSAP_FOCUS_GIT_PANEL;
         if (ide->dock_commit_input) target = wui_tk_input_widget(ide->dock_commit_input);
+        else if (ide->dock_git_commit) target = ide->dock_git_commit;
         break;
     case WSAP_PANEL_PROBLEMS:
     case WSAP_PANEL_DIAGNOSTICS: ide->focus_part = WSAP_FOCUS_DIAGNOSTICS; break;
@@ -2852,8 +2773,39 @@ void wsap_ide_toggle_bottom_terminal(wsap_ide *ide)
     }
 }
 
-wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
-                                    const char *title, const char *path)
+static void refresh_git_graph(wsap_ide *ide, wsap_git_graph_view *graph)
+{
+    wsap_git_commit_info *commits = NULL;
+    size_t count = 0;
+    if (ide->git) wsap_git_list_commits(ide->git, 200, &commits, &count);
+    wsap_git_graph_view_set_commits(graph, commits, count);
+    wsap_git_commits_free(commits, count);
+    for (size_t i = 0; i < graph->commit_count; ++i) {
+        if (!strcmp(graph->commits[i].hash, ide->git_history_selected)) {
+            graph->selected = i;
+            graph->scroll_row = i > 2 ? (int)i - 2 : 0;
+            break;
+        }
+    }
+}
+
+void wsap_ide_open_git_graph(wsap_ide *ide)
+{
+    if (!ide || !ide->active_pane) return;
+    wsap_pane *pane = ide->active_pane;
+    for (size_t i = 0; i < pane->tab_count; i++) {
+        if (pane->tabs[i]->graph_view) {
+            refresh_git_graph(ide, pane->tabs[i]->graph_view);
+            ide->focus_part = WSAP_FOCUS_GIT_GRAPH;
+            wsap_ide_activate_tab(ide, pane, i);
+            return;
+        }
+    }
+    wsap_ide_open_special_tab(ide, WSAP_ITEM_GIT_GRAPH, "Git History", NULL);
+}
+
+static wsap_tab *open_special_tab(wsap_ide *ide, wsap_item_kind kind, const char *title,
+                                  const char *path, const char *src, size_t len)
 {
     if (!ide || !ide->active_pane) return NULL;
     wsap_tab *tab = calloc(1u, sizeof(*tab));
@@ -2861,9 +2813,6 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
     tab->kind = kind;
     tab->title = strdup(title ? title : "View");
     tab->path = path ? strdup(path) : NULL;
-
-    size_t len = 0u;
-    char *src = path ? read_file_all(path, &len) : NULL;
 
     switch (kind) {
     case WSAP_ITEM_MARKDOWN:
@@ -2888,33 +2837,36 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
         break;
     case WSAP_ITEM_GIT_GRAPH:
         tab->graph_view = calloc(1u, sizeof(*tab->graph_view));
-        if (tab->graph_view) {
-            wsap_git_graph_view_init(tab->graph_view, ide->theme, ide->fonts,
-                                     (int)ide->settings.buffer_font_size);
-            if (ide->git) {
-                wsap_git_commit_info *cs = NULL;
-                size_t nc = 0u;
-                if (wsap_git_list_commits(ide->git, 200u, &cs, &nc) == WSAP_GIT_OK) {
-                    wsap_git_graph_view_set_commits(tab->graph_view, cs, nc);
-                    wsap_git_commits_free(cs, nc);
-                }
-            }
+        if (!tab->graph_view) {
+            tab_destroy(tab);
+            return NULL;
         }
+        wsap_git_graph_view_init(tab->graph_view, ide->theme, ide->fonts,
+                                 (int)ide->settings.buffer_font_size);
+        tab->graph_view->on_open_commit = graph_on_open_commit_cb;
+        tab->graph_view->open_commit_ud = ide;
+        wui_tk_widget_set_tooltip(&tab->graph_view->widget,
+                                  "Click a commit or press Enter to open its details");
+        refresh_git_graph(ide, tab->graph_view);
         break;
-    case WSAP_ITEM_DIFF:
-        tab->editor = calloc(1u, sizeof(*tab->editor));
-        if (tab->editor) {
-            struct editor_document *doc = editor_document_create();
-            if (doc && src) editor_document_insert(doc, 0u, src, len);
-            wsap_editor_view_init(tab->editor, doc, true, ide->theme, ide->fonts,
+    case WSAP_ITEM_DIFF: {
+        wsap_editor_view *view = calloc(1u, sizeof(*view));
+        struct editor_document *doc = view ? editor_document_create_snapshot(src, len) : NULL;
+        if (!doc || !wsap_editor_view_init(view, doc, true, ide->theme, ide->fonts,
+                                            (int)ide->settings.buffer_font_size)) {
+            free(view);
+            tab_destroy(tab);
+            return NULL;
+        }
+        tab->editor = view;
+        view->read_only = true;
+        view->icon_cache = ide->icon_cache;
+        view->caret.window_inactive = &ide->window_inactive;
+        wsap_editor_view_set_font(view, ide->settings.buffer_font_family,
                                   (int)ide->settings.buffer_font_size);
-            wsap_editor_view_set_font(tab->editor, ide->settings.buffer_font_family,
-                                      (int)ide->settings.buffer_font_size);
-            tab->editor->read_only = true;
-            tab->editor->caret.window_inactive = &ide->window_inactive;
-            wsap_editor_view_set_lang(tab->editor, WSAP_LANG_DIFF);
-        }
+        wsap_editor_view_set_lang(view, WSAP_LANG_DIFF);
         break;
+    }
     case WSAP_ITEM_SETTINGS:
         tab->custom_root = wsap_panels_build_settings_view(ide);
         break;
@@ -2925,15 +2877,100 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
         tab->custom_root = wsap_panels_build_diagnostics_view(ide);
         break;
     default:
-        free(src);
         tab_destroy(tab);
         return NULL;
     }
-    free(src);
-    pane_add_tab(ide->active_pane, tab);
+    if (!pane_add_tab(ide->active_pane, tab)) {
+        tab_destroy(tab);
+        return NULL;
+    }
+    if (kind == WSAP_ITEM_DIFF) ide->focus_part = WSAP_FOCUS_EDITOR;
+    if (kind == WSAP_ITEM_GIT_GRAPH) ide->focus_part = WSAP_FOCUS_GIT_GRAPH;
     wsap_ide_rebuild_panes(ide);
     wsap_ide_update_title(ide);
     wsap_ide_update_statusbar(ide);
+    return tab;
+}
+
+wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
+                                    const char *title, const char *path)
+{
+    if (!ide || !ide->active_pane) return NULL;
+    size_t len = 0;
+    char *src = path ? read_file_all(path, &len) : NULL;
+    wsap_tab *tab = open_special_tab(ide, kind, title, path, src, len);
+    free(src);
+    return tab;
+}
+
+wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged)
+{
+    if (!ide || !ide->git || !rel_path || !*rel_path) return NULL;
+    wsap_git_diff diff = { 0 };
+    wsap_git_err err = wsap_git_diff_file(ide->git, rel_path, staged, &diff);
+    wsap_tab *tab = NULL;
+    if (err != WSAP_GIT_OK) {
+        const char *detail = wsap_git_last_error(ide->git);
+        wsap_ide_show_toast(ide, detail && *detail ? detail : "Git diff failed", NULL);
+    } else if (!diff.patch || !diff.patch[0]) {
+        wsap_ide_show_toast(ide, "No diff output", NULL);
+    } else {
+        char title[160];
+        snprintf(title, sizeof(title), "%s: %s", staged ? "Staged" : "Diff", basename_of(rel_path));
+        tab = open_special_tab(ide, WSAP_ITEM_DIFF, title, NULL, diff.patch, strlen(diff.patch));
+        if (!tab) wsap_ide_show_toast(ide, "Could not open Git diff", NULL);
+    }
+    wsap_git_diff_free(&diff);
+    return tab;
+}
+
+wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash)
+{
+    if (!ide) return NULL;
+    if (!ide->git) {
+        wsap_ide_show_toast(ide, "No Git repository open", NULL);
+        return NULL;
+    }
+    char full[41];
+    wsap_git_err err = wsap_git_resolve_commit(ide->git, hash, full);
+    if (err != WSAP_GIT_OK) {
+        wsap_ide_show_toast(ide, err == WSAP_GIT_ERR_INVALID
+            ? "No commit diff for uncommitted changes" : "Could not find this commit", NULL);
+        return NULL;
+    }
+
+    /* A tab's shortened title is only for display. Blame and History may
+     * supply different prefix lengths for the same commit. */
+    wsap_pane *panes[32];
+    size_t pcount = 0u;
+    collect_panes(ide->pane_root, panes, 32u, &pcount);
+    for (size_t pi = 0; pi < pcount; ++pi) {
+        for (size_t ti = 0; ti < panes[pi]->tab_count; ++ti) {
+            wsap_tab *tab = panes[pi]->tabs[ti];
+            if (tab && tab->kind == WSAP_ITEM_DIFF && !strcmp(tab->commit_hash, full)) {
+                ide->focus_part = WSAP_FOCUS_EDITOR;
+                wsap_ide_activate_tab(ide, panes[pi], ti);
+                return tab;
+            }
+        }
+    }
+
+    char *details = NULL;
+    size_t len = 0;
+    if (wsap_git_commit_details(ide->git, full, &details, &len) != WSAP_GIT_OK) {
+        wsap_ide_show_toast(ide, "Could not load commit details", NULL);
+        return NULL;
+    }
+    char title[32];
+    snprintf(title, sizeof(title), "commit %.8s", full);
+    wsap_tab *tab = open_special_tab(ide, WSAP_ITEM_DIFF, title, NULL, details, len);
+    free(details);
+    if (tab) {
+        memcpy(tab->commit_hash, full, sizeof(full));
+        wsap_panels_git_reveal_commit(ide, full);
+    } else {
+        wsap_ide_show_toast(ide, "Could not open commit details", NULL);
+    }
     return tab;
 }
 
@@ -3022,13 +3059,27 @@ static void lsp_send_did_save_for_tab(wsap_ide *ide, wsap_tab *tab, const char *
     free(uri);
 }
 
+static const char *untitled_save_root(const wsap_ide *ide, const wsap_tab *tab)
+{
+    if (tab->untitled_root) {
+        for (size_t i = 0; i < wsap_project_root_count(ide->project); ++i) {
+            const char *root = wsap_project_root_path(ide->project, i);
+            if (!strcmp(root, tab->untitled_root)) return root;
+        }
+    }
+    return selected_project_root(ide);
+}
+
 static void open_save_as_prompt_for(wsap_ide *ide, wsap_tab *tab, bool from_save_all)
 {
     if (!ide) return;
     ide->save_as_target = tab;
     ide->save_as_target_lost = false;
     ide->save_as_from_save_all = from_save_all;
-    wsap_modals_open_prompt(ide, WSAP_PROMPT_SAVE_AS, "Save As", "");
+    const char *root = untitled_save_root(ide, tab);
+    char title[sizeof(ide->modal_title)] = "Save As";
+    if (root) snprintf(title, sizeof(title), "Save As — %s", basename_of(root));
+    wsap_modals_open_prompt(ide, WSAP_PROMPT_SAVE_AS, title, "");
 }
 
 static bool reload_external_tab(wsap_ide *ide, wsap_tab *tab)
@@ -3378,6 +3429,10 @@ bool wsap_ide_save_all(wsap_ide *ide)
     return save_all_continue(ide);
 }
 
+static bool path_join_name(const char *dir, const char *name, char *out, size_t cap);
+static const char *match_project_root(const wsap_ide *ide, const char *path,
+                                      size_t *out_len, size_t *out_count);
+
 bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path)
 {
     if (!ide) return false;
@@ -3412,6 +3467,19 @@ bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path)
         return false;
     }
     const char *current = editor_document_path(target->editor->doc);
+    bool untitled = !current || !*current;
+    char resolved[PATH_MAX];
+    if (untitled && path[0] != '/') {
+        const char *root = untitled_save_root(ide, target);
+        if (root) {
+            if (!path_join_name(root, path, resolved, sizeof(resolved))) {
+                wsap_ide_show_toast(ide, "Save path is too long", NULL);
+                if (from_save_all) save_all_report(ide, false, false);
+                return false;
+            }
+            path = resolved;
+        }
+    }
     if (current && !strcmp(current, path)) {
         bool saved = save_tab_write_now(ide, target, !from_save_all);
         if (from_save_all) {
@@ -3429,6 +3497,8 @@ bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path)
         return false;
     }
     target->disk_conflict = false;
+    free(target->untitled_root);
+    target->untitled_root = NULL;
     free(target->path);
     free(target->title);
     target->path = strdup(path);
@@ -3441,6 +3511,12 @@ bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path)
     }
     wsap_editor_view_set_lang(target->editor, wsap_lang_detect(path, first));
     wsap_modals_invalidate_file_cache(ide);
+    if (untitled && match_project_root(ide, path, NULL, NULL) && wsap_project_refresh(ide->project)) {
+        if (target == wsap_ide_active_tab(ide)) wsap_ide_reveal_path_in_tree(ide, path, false);
+        int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);
+        if (dock >= 0 && ide->dock_active_panel[dock] == WSAP_PANEL_FILES)
+            rebuild_dock_slot(ide, dock);
+    }
     if (ide->sym_index) {
         char norm[PATH_MAX];
         wsap_symbol_index_invalidate_path(ide->sym_index,
@@ -3916,6 +3992,7 @@ void wsap_ide_activate_tab(wsap_ide *ide, wsap_pane *pane, size_t index)
     ide->active_pane = pane;
     pane->active_index = index;
     wsap_tab *tab = pane->tabs[index];
+    if (tab && tab->commit_hash[0]) wsap_panels_git_reveal_commit(ide, tab->commit_hash);
     wsap_ide_request_blame(ide);
     wsap_ide_rebuild_panes(ide);
     if (tab && tab->path && tab->path[0]) {
@@ -4125,6 +4202,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             break;
         case WSAP_FOCUS_GIT_PANEL:
             flags_buf[nf++] = "GitPanel";
+            if (ide->dock_git_commit) flags_buf[nf++] = "HistoryList";
             break;
         case WSAP_FOCUS_OUTLINE_PANEL:
             flags_buf[nf++] = "OutlinePanel";
@@ -5328,6 +5406,7 @@ void wsap_ide_apply_theme(wsap_ide *ide, const char *theme_name)
 
     wsap_ide_refresh_style(ide);
 
+    build_status_left(ide);
     for (size_t i = 0u; i < ide->dock_term_count; i++) {
         if (ide->dock_terms[i].view) {
             wsap_terminal_view_set_theme(ide->dock_terms[i].view, ide->theme);
@@ -6628,9 +6707,6 @@ typedef struct pane_tab_ctx {
     size_t t_idx;
 } pane_tab_ctx;
 
-static void tab_icon_for_item(const wsap_theme *th, const wsap_tab *t,
-                              wsap_icon_id *out_id, wui_tk_color *out_color);
-
 static bool rect_contains_pt(wui_tk_rect2i r, wui_tk_vec2i pt)
 {
     return r.width > 0 && r.height > 0 &&
@@ -7480,10 +7556,7 @@ static bool pane_tab_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, 
             }
             pl.src_pane_idx = ctx->p_idx;
             pl.src_tab_idx = ctx->t_idx;
-            wsap_icon_id tid = WSAP_ICON_FILE;
-            wui_tk_color tcol = { 0 };
-            tab_icon_for_item(ide->theme, t, &tid, &tcol);
-            pl.icon_id = tid;
+            if (t) pl.icon_id = wsap_special_tab_icon(ide->theme, t->kind, NULL);
             pl.origin_rect = wui_tk_widget_bounds(widget);
             wsap_dnd_begin_candidate(ide->dnd, &pl, p->pos, pl.origin_rect);
             wui_tk_widget_capture_pointer(widget);
@@ -7541,8 +7614,9 @@ static void add_crumb_segment(wsap_ide *ide, wui_tk_widget *bar,
                               bool is_file, bool first)
 {
     if (!first) {
-        wui_tk_label *sep = wui_tk_label_new(bar, "\xe2\x80\xba");
-        if (sep) wui_tk_widget_set_class(wui_tk_label_widget(sep), "ide-crumb-sep");
+        add_inline_icon(ide, bar, WSAP_ICON_CHEVRON_RIGHT_SMALL,
+                        wui_tk_color_scale_alpha(ide->theme->fg_muted, 0.65f),
+                        12u, "ide-crumb-sep", "›");
     }
     wui_tk_widget *seg = wui_tk_row_new(bar);
     if (!seg) return;
@@ -7722,37 +7796,23 @@ static void pane_tab_close_click(wui_tk_button *btn, void *ud)
     }
 }
 
-static void tab_icon_for_item(const wsap_theme *th, const wsap_tab *t,
-                              wsap_icon_id *out_id, wui_tk_color *out_color)
+wsap_icon_id wsap_special_tab_icon(const wsap_theme *theme, wsap_item_kind kind,
+                                    wui_tk_color *tint)
 {
-    wsap_icon_id id = WSAP_ICON_FILE;
-    wui_tk_color col = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
-    if (t) {
-        switch (t->kind) {
-        case WSAP_ITEM_TERMINAL:
-            id = WSAP_ICON_FILE_TERMINAL;
-            if (th) col = th->git_added;
-            break;
-        case WSAP_ITEM_SETTINGS:
-        case WSAP_ITEM_KEYMAP:
-            id = WSAP_ICON_FILE_CONFIG;
-            if (th) col = th->fg_muted;
-            break;
-        case WSAP_ITEM_DIAGNOSTICS:
-            id = WSAP_ICON_DIAGNOSTICS;
-            if (th) col = th->warning;
-            break;
-        case WSAP_ITEM_GIT_GRAPH:
-            id = WSAP_ICON_FILE_GIT;
-            if (th) col = th->tok[5];
-            break;
-        default:
-            wsap_icon_for_file(th, t->path ? t->path : (t->title ? t->title : ""), &id, &col);
-            break;
-        }
+    const wsap_theme *th = theme ? theme : wsap_theme_at(0);
+    wui_tk_color color = th->fg_muted;
+    wsap_icon_id icon;
+    switch (kind) {
+    case WSAP_ITEM_TERMINAL:    icon = WSAP_ICON_FILE_TERMINAL; color = th->git_added; break;
+    case WSAP_ITEM_SETTINGS:    icon = WSAP_ICON_FILE_GEAR; break;
+    case WSAP_ITEM_KEYMAP:      icon = WSAP_ICON_KEYMAP; break;
+    case WSAP_ITEM_DIAGNOSTICS: icon = WSAP_ICON_DIAGNOSTICS; color = th->warning; break;
+    case WSAP_ITEM_GIT_GRAPH:   icon = WSAP_ICON_FILE_GIT; color = th->tok[5]; break;
+    case WSAP_ITEM_DIFF:        icon = WSAP_ICON_DIFF; color = th->accent; break;
+    default:                    return WSAP_ICON_NONE;
     }
-    *out_id = id;
-    *out_color = col;
+    if (tint) *tint = color;
+    return icon;
 }
 
 typedef struct pane_search_ctx {
@@ -7783,8 +7843,8 @@ static void sync_search_opt_classes(const wsap_ide *ide, const wsap_pane *pane)
                                 ide->search_opts.regex ? "ide-search-opt active" : "ide-search-opt");
     }
     if (pane->search_replace_toggle_btn) {
-        wui_tk_button_set_icon(pane->search_replace_toggle_btn,
-                               pane->buffer_replace_open ? WUI_TK_SVG_CHEVRON_DOWN : WUI_TK_SVG_CHEVRON_RIGHT);
+        wsap_icon_set_button(ide->icon_cache, pane->search_replace_toggle_btn,
+                             pane->buffer_replace_open ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT);
         wui_tk_widget_set_class(wui_tk_button_widget(pane->search_replace_toggle_btn),
                                 pane->buffer_replace_open ? "ide-icon-btn active" : "ide-icon-btn");
     }
@@ -8159,14 +8219,15 @@ static void pane_search_btn_cb(wui_tk_button *button, void *ud)
 
 static wui_tk_button *add_search_btn(wsap_ide *ide, wsap_pane *pane, wui_tk_widget *row,
                                      const char *label, const char *tip, int action,
-                                     wui_tk_svg_icon_id icon)
+                                     wsap_icon_id icon)
 {
     wui_tk_button *button = wui_tk_button_new(row, label);
     if (!button) return NULL;
     wui_tk_widget *widget = wui_tk_button_widget(button);
-    const char *cls = icon ? "ide-icon-btn" : (action >= 8 ? "ide-btn-compact" : "ide-search-opt");
+    const char *cls = action >= 2 && action <= 4 ? "ide-search-opt" :
+                      icon != WSAP_ICON_NONE ? "ide-icon-btn" : "ide-btn-compact";
     wui_tk_widget_set_class(widget, cls);
-    wui_tk_button_set_icon(button, icon);
+    wsap_icon_set_button(ide->icon_cache, button, icon);
     if (tip) wui_tk_widget_set_tooltip(widget, tip);
     pane_search_ctx *ctx = malloc(sizeof(*ctx));
     if (!ctx) {
@@ -8190,7 +8251,7 @@ static void build_pane_search_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget 
     wui_tk_widget *find_row = wui_tk_row_new(bar);
     wui_tk_widget_set_class(find_row, "ide-search-row");
     pane->search_replace_toggle_btn = add_search_btn(
-        ide, pane, find_row, "Toggle Replace", NULL, 1, WUI_TK_SVG_CHEVRON_RIGHT);
+        ide, pane, find_row, "Toggle Replace", NULL, 1, WSAP_ICON_CHEVRON_RIGHT);
 
     wui_tk_input *sin = wui_tk_input_new(find_row, ide->buffer_search_query);
     pane->search_input = sin;
@@ -8207,17 +8268,17 @@ static void build_pane_search_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget 
         }
     }
 
-    pane->search_case_btn = add_search_btn(ide, pane, find_row, "Aa", "Match Case", 2, WUI_TK_SVG_NONE);
-    pane->search_word_btn = add_search_btn(ide, pane, find_row, "ab", "Whole Word", 3, WUI_TK_SVG_NONE);
-    pane->search_regex_btn = add_search_btn(ide, pane, find_row, ".*", "Use Regular Expression", 4, WUI_TK_SVG_NONE);
+    pane->search_case_btn = add_search_btn(ide, pane, find_row, "Aa", "Match Case", 2, WSAP_ICON_CASE_SENSITIVE);
+    pane->search_word_btn = add_search_btn(ide, pane, find_row, "ab", "Whole Word", 3, WSAP_ICON_WHOLE_WORD);
+    pane->search_regex_btn = add_search_btn(ide, pane, find_row, ".*", "Use Regular Expression", 4, WSAP_ICON_REGEX);
 
     pane->search_count_lbl = wui_tk_label_new(find_row, "");
     if (pane->search_count_lbl) {
         wui_tk_widget_set_class(wui_tk_label_widget(pane->search_count_lbl), "ide-search-count");
     }
-    add_search_btn(ide, pane, find_row, "Previous Match (Shift+Enter)", NULL, 5, WUI_TK_SVG_ARROW_UP);
-    add_search_btn(ide, pane, find_row, "Next Match (Enter)", NULL, 6, WUI_TK_SVG_ARROW_DOWN);
-    add_search_btn(ide, pane, find_row, "Close (Escape)", NULL, 7, WUI_TK_SVG_CLOSE);
+    add_search_btn(ide, pane, find_row, "Previous Match (Shift+Enter)", NULL, 5, WSAP_ICON_ARROW_UP);
+    add_search_btn(ide, pane, find_row, "Next Match (Enter)", NULL, 6, WSAP_ICON_ARROW_DOWN);
+    add_search_btn(ide, pane, find_row, "Close (Escape)", NULL, 7, WSAP_ICON_CLOSE);
 
     wui_tk_widget *rep_row = wui_tk_row_new(bar);
     wui_tk_widget_set_class(rep_row, "ide-search-row");
@@ -8238,8 +8299,8 @@ static void build_pane_search_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget 
             wui_tk_widget_set_destroy_observer(wui_tk_input_widget(rin), free_widget_context, rctx);
         }
     }
-    add_search_btn(ide, pane, rep_row, "Replace", "Replace Match", 8, WUI_TK_SVG_NONE);
-    add_search_btn(ide, pane, rep_row, "Replace All", "Replace All Matches", 9, WUI_TK_SVG_NONE);
+    add_search_btn(ide, pane, rep_row, "Replace", "Replace Match", 8, WSAP_ICON_NONE);
+    add_search_btn(ide, pane, rep_row, "Replace All", "Replace All Matches", 9, WSAP_ICON_NONE);
     sync_search_opt_classes(ide, pane);
 }
 
@@ -8347,25 +8408,23 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
             wui_tk_widget_set_event_handler(chip, pane_tab_event_cb, ctx);
             wui_tk_widget_set_destroy_observer(chip, free_widget_context, ctx);
         }
-        wsap_icon_id tid = WSAP_ICON_FILE;
-        wui_tk_color tcol = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(140, 148, 160);
-        if (t->kind == WSAP_ITEM_TERMINAL || t->kind == WSAP_ITEM_SETTINGS ||
-            t->kind == WSAP_ITEM_KEYMAP || t->kind == WSAP_ITEM_DIAGNOSTICS ||
-            t->kind == WSAP_ITEM_GIT_GRAPH) {
-            tab_icon_for_item(ide->theme, t, &tid, &tcol);
+        wui_tk_color tcol;
+        wsap_icon_id tid = wsap_special_tab_icon(ide->theme, t->kind, &tcol);
+        if (tid != WSAP_ICON_NONE) {
             wsap_icon_add_widget(ide->icon_cache, chip, tid, tcol, 16u, "ide-tab-icon");
         } else {
             wsap_icon_add_file(ide->icon_cache, ide->theme, chip,
                                t->path ? t->path : (t->title ? t->title : ""),
                                16u, "ide-tab-icon");
         }
-        char label[128];
-        bool dirty = tab_is_dirty(t);
-        snprintf(label, sizeof(label), "%s%s",
-                 t->pinned ? "[P] " : "",
-                 t->title ? t->title : "Untitled");
-        wui_tk_label_new(chip, label);
+        if (t->pinned) {
+            add_inline_icon(ide, chip, WSAP_ICON_PINNED, ide->theme->fg_muted,
+                            16u, "ide-tab-icon", "[P]");
+            wui_tk_widget_set_accessible_description(chip, "Pinned tab");
+        }
+        wui_tk_label_new(chip, t->title ? t->title : "Untitled");
 
+        bool dirty = tab_is_dirty(t);
         wui_tk_widget *dot = dirty_dot_new(ide, chip);
         if (dot) {
             wui_tk_widget_set_tooltip(dot, "Unsaved changes");
@@ -8377,7 +8436,7 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
         if (!ctx) continue;
         wui_tk_button *cb = wui_tk_button_new(chip, "Close Tab");
         if (!cb) continue;
-        wui_tk_button_set_icon(cb, WUI_TK_SVG_CLOSE);
+        wsap_icon_set_button(ide->icon_cache, cb, WSAP_ICON_CLOSE);
         wui_tk_widget_set_class(wui_tk_button_widget(cb), "ide-tab-close");
         /* The parent owns ctx and receives unhandled middle and secondary presses. */
         wui_tk_button_on_click(cb, pane_tab_close_click, ctx);
@@ -9123,12 +9182,12 @@ void wsap_ide_build_ui(wsap_ide *ide)
     /* Compact single-row status bar. */
     ide->statusbar = wui_tk_row_new(root);
     wui_tk_widget_set_class(ide->statusbar, "ide-statusbar");
-    ide->status_left = wui_tk_label_new(ide->statusbar, "Ready");
-    wui_tk_widget_set_class(wui_tk_label_widget(ide->status_left), "ide-status-left");
-    wui_tk_widget_set_event_handler(wui_tk_label_widget(ide->status_left),
-                                    status_left_event_cb, ide);
+    ide->status_left = wui_tk_row_new(ide->statusbar);
+    wui_tk_widget_set_class(ide->status_left, "ide-status-left");
+    wui_tk_widget_set_event_handler(ide->status_left, status_left_event_cb, ide);
+    build_status_left(ide);
     wui_tk_button *term = wui_tk_button_new(ide->statusbar, "Toggle Terminal Panel");
-    wui_tk_button_set_icon(term, WUI_TK_SVG_TERMINAL);
+    wsap_icon_set_button(ide->icon_cache, term, WSAP_ICON_FILE_TERMINAL);
     wui_tk_button_set_action_id(term, WSAP_ACT_TERMINAL_PANEL_TOGGLE);
     ide->status_term_btn = wui_tk_button_widget(term);
     wui_tk_widget *sp = wui_tk_row_new(ide->statusbar);

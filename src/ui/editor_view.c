@@ -15,7 +15,8 @@
 #include "editor/edit.h"
 #include "editor/position.h"
 #include "editor/text.h"
-#include "editor/vim.h"
+#include "ui/editor_vim.h"
+#include "ui/icons.h"
 
 static int editor_px(const wsap_editor_view *view, int logical_px)
 {
@@ -845,9 +846,14 @@ static void editor_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
     view->gutter_w = compute_gutter_layout(view).gutter_w;
 }
 
-static void draw_fold_chevron(wui_tk_paint_context *paint, int cx, int cy,
-                              float scale, bool collapsed, wui_tk_color color)
+static void draw_fold_chevron(wui_tk_paint_context *paint, const wsap_editor_view *view,
+                              int cx, int cy, bool collapsed, wui_tk_color color)
 {
+    int side = editor_px(view, 12);
+    wsap_icon_id id = collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL : WSAP_ICON_CHEVRON_DOWN_SMALL;
+    wui_tk_rect2i box = { cx - side / 2, cy - side / 2, side, side };
+    if (wsap_icon_paint(view->icon_cache, paint, id, box, color)) return;
+    float scale = view->mono.scale;
     wui_tk_vec2f pts[3];
     if (collapsed) {
         pts[0] = (wui_tk_vec2f){ (float)cx - 1.5f * scale, (float)cy - 3.5f * scale };
@@ -1905,6 +1911,18 @@ static wui_tk_color diff_color(const wsap_theme *th, uint8_t kind)
     return th->diff_deleted.a ? th->diff_deleted : th->git_deleted;
 }
 
+/* The diff lexer reuses syntax categories. Imported string and error colors
+ * can look nearly identical, so use the theme's Git foregrounds here. */
+static wui_tk_color token_color(const wsap_theme *th, enum wsap_lang lang, size_t kind)
+{
+    if (lang == WSAP_LANG_DIFF) {
+        if (kind == WSAP_TOK_STRING) return th->git_added;
+        if (kind == WSAP_TOK_ERROR) return th->git_deleted;
+        if (kind == WSAP_TOK_HEADING) return th->fg;
+    }
+    return th->tok[kind];
+}
+
 static void draw_overview_ruler(wui_tk_paint_context *paint,
                                 const wsap_editor_view *view,
                                 const wsap_theme *th,
@@ -2356,8 +2374,10 @@ static void draw_minimap(wui_tk_paint_context *paint,
               view->minimap_cache_start == start_line &&
               view->minimap_cache_lines == draw_rows)) {
             uint32_t tok_argb[20];
+            enum wsap_lang lang = wsap_syntax_lang(view->syntax);
             for (size_t k = 0u; k < 20u; k++) {
-                tok_argb[k] = color_to_premul_argb32(wui_tk_color_scale_alpha(th->tok[k], 0.48f));
+                wui_tk_color tc = token_color(th, lang, k);
+                tok_argb[k] = color_to_premul_argb32(wui_tk_color_scale_alpha(tc, 0.48f));
             }
             float column_w = 0.85f * view->mono.scale;
             int min_band_w = wui_tk_max_i32(1, editor_px(view, 1));
@@ -3191,42 +3211,9 @@ static void rebuild_popup_text(wsap_editor_view *view, uint64_t diag_off,
     view->popup_text = next;
 }
 
-static bool vim_normal(const wsap_editor_view *view)
-{
-    return view->vim && view->vim->enabled && view->vim->mode == WSAP_VIM_NORMAL;
-}
-
 static bool editor_block_caret(const wsap_editor_view *view)
 {
     return view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT;
-}
-
-/* Editor actions, session restore and reload can all supply insertion
- * positions. Leave half-open selections and preferred columns intact. */
-void wsap_editor_view_normalize_carets(wsap_editor_view *view)
-{
-    if (!view || !view->doc || !vim_normal(view)) return;
-    const struct editor_text *text = editor_document_text(view->doc);
-    bool changed = false;
-    for (size_t i = 0u; i < view->cursors.count; ++i) {
-        struct wsap_cursor *c = &view->cursors.items[i];
-        if (c->anchor != c->head) continue;
-        uint64_t off = wsap_vim_normal_offset(text, c->head);
-        if (off != c->head) {
-            c->anchor = c->head = off;
-            changed = true;
-        }
-    }
-    if (changed && view->cursors.count > 1u)
-        wsap_cursors_normalize(&view->cursors, view->doc);
-}
-
-uint64_t wsap_editor_view_caret_offset(const wsap_editor_view *view)
-{
-    if (!view || !view->cursors.count) return 0u;
-    if (view->vim && view->vim->enabled && view->vim->mode == WSAP_VIM_VISUAL_LINE)
-        return view->vim->visual_head;
-    return wsap_cursors_primary_const(&view->cursors)->head;
 }
 
 static void notify_caret_line_if_changed(wsap_editor_view *view)
@@ -3239,11 +3226,18 @@ static void notify_caret_line_if_changed(wsap_editor_view *view)
                             &primary_line, NULL)) {
         return;
     }
-    if (!view->last_blame_line_valid || primary_line != view->last_blame_line) {
-        view->last_blame_line = primary_line;
-        view->last_blame_line_valid = true;
+    if (!view->last_caret_line_valid || primary_line != view->last_caret_line) {
+        view->last_caret_line = primary_line;
+        view->last_caret_line_valid = true;
         view->on_caret_line_changed(view->cb_ud, view, primary_line);
     }
+}
+
+void wsap_editor_view_refresh_caret(wsap_editor_view *view)
+{
+    wsap_editor_view_scroll_to_caret(view);
+    notify_caret_line_if_changed(view);
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
 static void format_relative_time(int64_t ts, char *out, size_t cap)
@@ -4882,6 +4876,7 @@ static void draw_lightbulb_icon(wui_tk_paint_context *paint, const wsap_editor_v
                                   wui_tk_color_scale_alpha(th->warning, 0.18f));
     }
     wui_tk_color col = hover ? th->warning : wui_tk_color_scale_alpha(th->warning, 0.88f);
+    if (wsap_icon_paint(view->icon_cache, paint, WSAP_ICON_LIGHTBULB, rect, col)) return;
     int unit = editor_px(view, 1);
     wui_tk_scene_add_circle_px(paint->scene, (wui_tk_vec2i){ cx, cy - unit },
                                editor_px(view, 4), col, col.a);
@@ -5370,7 +5365,7 @@ static void paint_sticky_scroll(wui_tk_paint_context *paint,
                     seg_start = seg_end;
                     continue;
                 }
-                wui_tk_color tc = th->tok[tkind];
+                wui_tk_color tc = token_color(th, wsap_syntax_lang(view->syntax), tkind);
                 bool italic = (tkind == WSAP_TOK_COMMENT || tkind == WSAP_TOK_EMPHASIS);
                 bool bold = (tkind == WSAP_TOK_HEADING);
                 int sidx = (bold ? 1 : 0) | (italic ? 2 : 0);
@@ -5426,58 +5421,6 @@ static void paint_sticky_scroll(wui_tk_paint_context *paint,
         if (bytes_heap) free(bytes);
     }
     wui_tk_paint_pop_clip(paint);
-}
-
-static void ensure_vim_state(wsap_editor_view *view)
-{
-    if (!view || view->vim) {
-        return;
-    }
-    view->vim = calloc(1u, sizeof(*view->vim));
-    if (view->vim) {
-        wsap_vim_init(view->vim);
-    }
-}
-
-static bool dispatch_vim_key(wsap_editor_view *view, uint32_t cp,
-                             enum wsap_vim_special_key special, bool ctrl, bool alt)
-{
-    if (!view || !view->vim || !view->vim->enabled || !view->doc || view->read_only) {
-        return false;
-    }
-    struct wsap_cursor *pc = wsap_cursors_primary(&view->cursors);
-    if (!pc) {
-        return false;
-    }
-    uint64_t origin = wsap_editor_view_caret_offset(view);
-    struct wsap_cursor sel = *pc;
-    struct wsap_vim_result res = wsap_vim_handle_key(view->vim, view->doc, &sel,
-                                                     cp, special, ctrl, alt);
-    if (!res.consumed) {
-        return false;
-    }
-    uint64_t doc_len = editor_text_length(editor_document_text(view->doc));
-    if (sel.anchor > doc_len) sel.anchor = doc_len;
-    if (sel.head > doc_len) sel.head = doc_len;
-    view->cursors.items[0] = sel;
-    if (view->cursors.count > 1u) {
-        view->cursors.count = 1u;
-    }
-    wsap_editor_view_notify_change(view);
-    /* Undo and redo have already run in the Vim engine. */
-    if (view->on_vim_cmd && res.action != WSAP_VIM_ACT_NONE &&
-        res.action != WSAP_VIM_ACT_UNDO && res.action != WSAP_VIM_ACT_REDO) {
-        view->on_vim_cmd(view->vim_cmd_ud, res.action, origin);
-        if (wui_tk_widget_is_destroyed(&view->widget)) return true;
-    }
-    wsap_editor_view_scroll_to_caret(view);
-    /* Vim motions bypass the editor actions that normally refresh the
-     * status bar, including movement within the same line. */
-    if (origin != wsap_editor_view_caret_offset(view))
-        view->last_blame_line_valid = false;
-    notify_caret_line_if_changed(view);
-    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    return true;
 }
 
 static void draw_vim_command_bar(wui_tk_paint_context *paint,
@@ -6528,7 +6471,7 @@ measure_viewport:
                         }
                         const char *tab_p = memchr(rbytes + seg_start, '\t', run_end - seg_start);
                         size_t seg_end = tab_p ? (size_t)(tab_p - rbytes) : run_end;
-                        wui_tk_color tc = th->tok[tkind];
+                        wui_tk_color tc = token_color(th, cur_lang, tkind);
                         bool italic = (tkind == WSAP_TOK_COMMENT || tkind == WSAP_TOK_EMPHASIS);
                         bool bold = (tkind == WSAP_TOK_HEADING);
 
@@ -6822,7 +6765,7 @@ measure_viewport:
     }
     for (size_t i = 0u; i < pcache->gutter_chev_count; i++) {
         const struct pc_fold_chev_op *ch = &pcache->gutter_chevs[i];
-        draw_fold_chevron(paint, ch->cx, ch->cy + shift.y, view->mono.scale, ch->collapsed, ch->color);
+        draw_fold_chevron(paint, view, ch->cx, ch->cy + shift.y, ch->collapsed, ch->color);
     }
     if (pcache->gutter_num_count > 0u) {
         wui_tk_font_text_style num_font_reg = wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false);
@@ -7279,13 +7222,8 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return true;
             }
 
-            if (view->vim && view->vim->enabled &&
-                (view->vim->mode == WSAP_VIM_VISUAL || view->vim->mode == WSAP_VIM_VISUAL_LINE) &&
-                !(p->mods & WUI_TK_UI_MOD_SHIFT)) {
-                wsap_vim_handle_key(view->vim, view->doc, wsap_cursors_primary(&view->cursors),
-                                    0u, WSAP_VIM_KEY_ESC, false, false);
-            }
-            bool on_cell = vim_normal(view) && !(p->mods & WUI_TK_UI_MOD_SHIFT);
+            if (!(p->mods & WUI_TK_UI_MOD_SHIFT)) wsap_editor_vim_cancel_visual(view);
+            bool on_cell = wsap_vim_is_normal(view->vim) && !(p->mods & WUI_TK_UI_MOD_SHIFT);
             uint64_t off = offset_from_pos(view, p->pos, on_cell);
             if (ev->time_ms - view->click_at_ms < 400u &&
                 abs(p->pos.x - view->last_click_pos.x) < editor_px(view, 6) &&
@@ -7298,7 +7236,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             view->last_click_pos = p->pos;
             /* Focus updates the status bar before this click places the caret.
              * Report the new column even when the line stays the same. */
-            view->last_blame_line_valid = false;
+            view->last_caret_line_valid = false;
             wsap_caret_reset(&view->caret);
             view->hover_pending = false;
             view->hover_has_sent = false;
@@ -7697,9 +7635,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                         } else {
                             wsap_editor_view_popup_dismiss(view);
                         }
-                        wsap_editor_view_scroll_to_caret(view);
-                        notify_caret_line_if_changed(view);
-                        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+                        wsap_editor_view_refresh_caret(view);
                         return true;
                     }
                 }
@@ -7736,99 +7672,32 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             wsap_editor_view_dismiss_hover(view);
         }
-        if (view->vim && view->vim->enabled && !view->read_only) {
-            if (!accel && !alt && (view->vim->mode == WSAP_VIM_VISUAL ||
-                                    view->vim->mode == WSAP_VIM_VISUAL_LINE)) {
-                char motion = k->key == WUI_TK_UI_KEY_LEFT ? 'h' :
-                              k->key == WUI_TK_UI_KEY_DOWN ? 'j' :
-                              k->key == WUI_TK_UI_KEY_UP ? 'k' :
-                              k->key == WUI_TK_UI_KEY_RIGHT ? 'l' : 0;
-                if (motion)
-                    return dispatch_vim_key(view, motion, WSAP_VIM_KEY_NONE, false, false);
-            }
-            enum wsap_vim_special_key vkey = WSAP_VIM_KEY_NONE;
-            if (k->key == WUI_TK_UI_KEY_ESCAPE) vkey = WSAP_VIM_KEY_ESC;
-            else if (k->key == WUI_TK_UI_KEY_ENTER) vkey = WSAP_VIM_KEY_ENTER;
-            else if (k->key == WUI_TK_UI_KEY_BACKSPACE) vkey = WSAP_VIM_KEY_BACKSPACE;
-            uint32_t vcp = k->text;
-            if (vcp < 0x20u && k->keycode >= 0x20u && k->keycode <= 0x10FFFFu) {
-                vcp = k->keycode;
-            }
-            if (accel && vcp >= 1u && vcp <= 26u) {
-                vcp = vcp - 1u + 'a';
-            }
-            if (vkey != WSAP_VIM_KEY_NONE || (accel && vcp != 0u)) {
-                if (dispatch_vim_key(view, vcp, vkey, accel, alt)) {
-                    return true;
-                }
-            }
-        }
+        if (wsap_editor_vim_key(view, k)) return true;
         if (!view->read_only && !accel && !alt && k->key == WUI_TK_UI_KEY_ENTER) {
             if (apply_smart_enter(view)) {
                 wsap_editor_view_popup_dismiss(view);
                 wsap_editor_view_notify_change(view);
-                wsap_editor_view_scroll_to_caret(view);
-                notify_caret_line_if_changed(view);
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+                wsap_editor_view_refresh_caret(view);
                 return true;
             }
         }
         if (!view->read_only && !accel && !alt && k->key == WUI_TK_UI_KEY_BACKSPACE) {
             if (apply_backspace_pair(view)) {
                 wsap_editor_view_notify_change(view);
-                wsap_editor_view_scroll_to_caret(view);
-                notify_caret_line_if_changed(view);
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+                wsap_editor_view_refresh_caret(view);
                 return true;
             }
         }
         if (view->on_key && view->on_key(view->cb_ud, view, k)) {
             if (wui_tk_widget_is_destroyed(widget)) return true;
-            wsap_editor_view_scroll_to_caret(view);
-            notify_caret_line_if_changed(view);
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            wsap_editor_view_refresh_caret(view);
             return true;
         }
         return false;
     }
     case WUI_TK_EVENT_TEXT:
         wsap_caret_reset(&view->caret);
-        if (view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT &&
-            !view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
-            if (ev->data.text.len == 1u && (unsigned char)ev->data.text.data[0] < 0x20u) {
-                return false;
-            }
-            const unsigned char *s = (const unsigned char *)ev->data.text.data;
-            size_t len = ev->data.text.len;
-            size_t i = 0u;
-            while (i < len && view->vim->mode != WSAP_VIM_INSERT) {
-                uint32_t cp = s[i];
-                size_t step = 1u;
-                if ((cp & 0xE0u) == 0xC0u && i + 1u < len) {
-                    cp = ((cp & 0x1Fu) << 6) | (s[i + 1u] & 0x3Fu);
-                    step = 2u;
-                } else if ((cp & 0xF0u) == 0xE0u && i + 2u < len) {
-                    cp = ((cp & 0x0Fu) << 12) | ((s[i + 1u] & 0x3Fu) << 6) | (s[i + 2u] & 0x3Fu);
-                    step = 3u;
-                } else if ((cp & 0xF8u) == 0xF0u && i + 3u < len) {
-                    cp = ((cp & 0x07u) << 18) | ((s[i + 1u] & 0x3Fu) << 12) |
-                         ((s[i + 2u] & 0x3Fu) << 6) | (s[i + 3u] & 0x3Fu);
-                    step = 4u;
-                }
-                dispatch_vim_key(view, cp, WSAP_VIM_KEY_NONE, false, false);
-                if (wui_tk_widget_is_destroyed(widget)) return true;
-                i += step;
-            }
-            if (i < len && view->vim->mode == WSAP_VIM_INSERT) {
-                wsap_edit_insert(&view->cursors, view->doc,
-                                 ev->data.text.data + i, len - i);
-                wsap_editor_view_notify_change(view);
-                wsap_editor_view_scroll_to_caret(view);
-                notify_caret_line_if_changed(view);
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
-            return true;
-        }
+        if (wsap_editor_vim_text(view, ev->data.text.data, ev->data.text.len)) return true;
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
             /* Ignore ASCII control characters delivered alongside Ctrl combos. */
             if (ev->data.text.len == 1u && (unsigned char)ev->data.text.data[0] < 0x20u) {
@@ -7858,9 +7727,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             } else if (view->popup_mode != WSAP_POPUP_COMPLETIONS) {
                 wsap_editor_view_popup_dismiss(view);
             }
-            wsap_editor_view_scroll_to_caret(view);
-            notify_caret_line_if_changed(view);
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            wsap_editor_view_refresh_caret(view);
             return true;
         }
         return false;
@@ -8821,40 +8688,6 @@ bool wsap_editor_view_show_minimap(const struct wsap_editor_view *ev)
     return ev ? ev->show_minimap : false;
 }
 
-void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled)
-{
-    if (!ev) return;
-    bool was_enabled = ev->vim && ev->vim->enabled;
-    if (was_enabled == enabled) {
-        return;
-    }
-    if (enabled) {
-        ensure_vim_state(ev);
-        wsap_vim_set_enabled(ev->vim, true);
-        wsap_editor_view_normalize_carets(ev);
-    } else if (ev->vim) {
-        wsap_vim_set_enabled(ev->vim, false);
-    }
-    wsap_caret_reset(&ev->caret);
-    wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-}
-
-void wsap_editor_view_set_vim_cmd_cb(struct wsap_editor_view *ev,
-                                     wsap_vim_cmd_cb cb, void *ud)
-{
-    if (!ev) return;
-    ev->on_vim_cmd = cb;
-    ev->vim_cmd_ud = ud;
-}
-
-const char *wsap_editor_view_vim_status(const struct wsap_editor_view *ev)
-{
-    if (!ev || !ev->vim) {
-        return "";
-    }
-    return wsap_vim_status_label(ev->vim);
-}
-
 void wsap_editor_view_insert_text(struct wsap_editor_view *ev,
                                   const char *utf8, size_t len)
 {
@@ -8873,9 +8706,7 @@ void wsap_editor_view_insert_text(struct wsap_editor_view *ev,
     editor_document_break_undo(ev->doc);
     wsap_edit_insert(&ev->cursors, ev->doc, utf8, len);
     wsap_editor_view_notify_change(ev);
-    wsap_editor_view_scroll_to_caret(ev);
-    notify_caret_line_if_changed(ev);
-    wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wsap_editor_view_refresh_caret(ev);
 }
 
 void wsap_editor_view_show_debug_hover(struct wsap_editor_view *ev,

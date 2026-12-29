@@ -2699,15 +2699,14 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
                 if (!t) continue;
                 bool dirty = t->editor && t->editor->doc && editor_document_modified(t->editor->doc);
                 char label[160];
-                snprintf(label, sizeof(label), "%s%s%s",
-                         t->pinned ? "[P] " : "",
-                         t->title ? t->title : "Untitled",
+                snprintf(label, sizeof(label), "%s%s", t->title ? t->title : "Untitled",
                          dirty ? " *" : "");
                 const char *detail = t->path ? relative_to_root(ide, t->path) :
                                      (i == ide->active_pane->active_index ? "active" : "");
                 char payload[32];
                 snprintf(payload, sizeof(payload), "%zu", i);
-                picker_push(&items, &count, &cap, label, detail, payload, (int)i);
+                if (picker_push(&items, &count, &cap, label, detail, payload, (int)i))
+                    items[count - 1u].pinned = t->pinned;
             }
         }
         break;
@@ -2869,8 +2868,8 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
     case WSAP_MODAL_ICON_PACKS: {
         snprintf(ide->modal_title, sizeof(ide->modal_title), "Icon Packs");
         bool is_builtin = (!ide->settings.icon_pack || !ide->settings.icon_pack[0]);
-        picker_push(&items, &count, &cap, "Built-in",
-                    is_builtin ? "Default stroke icons  (active)" : "Default stroke icons",
+        picker_push(&items, &count, &cap, "Codicons (built-in)",
+                    is_builtin ? "File and folder icons  (active)" : "File and folder icons",
                     "__builtin__", 0);
 
         wsap_icon_pack_info *packs = NULL;
@@ -5838,21 +5837,10 @@ static bool picker_resolve_row_icon(const wsap_ide *ide,
         (size_t)e->index < ide->active_pane->tab_count) {
         const wsap_tab *t = ide->active_pane->tabs[e->index];
         if (!t) return false;
-        if (t->kind == WSAP_ITEM_TERMINAL) {
-            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_FILE_TERMINAL,
-                                       th->git_added, icon_px, out_ref);
-        }
-        if (t->kind == WSAP_ITEM_SETTINGS || t->kind == WSAP_ITEM_KEYMAP) {
-            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_FILE_CONFIG,
-                                       th->fg_muted, icon_px, out_ref);
-        }
-        if (t->kind == WSAP_ITEM_DIAGNOSTICS) {
-            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_DIAGNOSTICS,
-                                       th->warning, icon_px, out_ref);
-        }
-        if (t->kind == WSAP_ITEM_GIT_GRAPH) {
-            return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_FILE_GIT,
-                                       th->tok[5], icon_px, out_ref);
+        wui_tk_color tint;
+        wsap_icon_id id = wsap_special_tab_icon(th, t->kind, &tint);
+        if (id != WSAP_ICON_NONE) {
+            return wsap_icon_cache_get(ide->icon_cache, id, tint, icon_px, out_ref);
         }
         return picker_resolve_file_icon(ide, t->path ? t->path : t->title, icon_px, out_ref);
     }
@@ -6008,6 +5996,15 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
                 wui_tk_canvas_image(canvas, ir, &img_ref, img_alpha);
             }
             x += 16.0f + 10.0f;
+        }
+        if (e->pinned) {
+            wui_tk_image_ref pin;
+            wui_tk_rect2f ir = { x, ry + (row_h - 16.0f) * 0.5f, 16.0f, 16.0f };
+            if (wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_PINNED, th->fg_muted, icon_px, &pin))
+                wui_tk_canvas_image(canvas, ir, &pin, img_alpha);
+            else
+                wui_tk_canvas_text(canvas, ir, WUI_TK_LIT("P"), col_muted, reg_spec);
+            x += 20.0f;
         }
 
         /* Snap label start X to an exact device pixel so fractional DPI scales
@@ -6570,7 +6567,7 @@ void wsap_modals_refresh(wsap_ide *ide)
             wui_tk_widget_set_class(ic_row, "ide-picker-row");
             const char *pname = ide->icon_pack ? wsap_icon_pack_name(ide->icon_pack) : NULL;
             wui_tk_label *pl = wui_tk_label_new(
-                ic_row, (pname && pname[0]) ? pname : "Built-in Stroke Icons");
+                ic_row, (pname && pname[0]) ? pname : "Codicons (built-in)");
             if (pl) wui_tk_widget_set_class(wui_tk_label_widget(pl), "ide-picker-label");
             wui_tk_button *sbtn = wui_tk_button_new(ic_row, "Switch Icon Pack...");
             if (sbtn) {

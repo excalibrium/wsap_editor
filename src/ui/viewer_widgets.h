@@ -77,6 +77,8 @@ typedef struct wsap_git_graph_view {
     wsap_git_commit_info *commits;
     size_t commit_count;
     size_t selected;
+    void (*on_open_commit)(void *ud, const char *hash);
+    void *open_commit_ud;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
     int font_size_px;

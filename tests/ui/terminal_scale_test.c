@@ -13,6 +13,7 @@
 #include <wui_tk/scene.h>
 #include <wui_tk/widgets.h>
 
+#include "ui/icons.h"
 #include "ui/terminal_view.h"
 
 static double now_sec(void)
@@ -79,6 +80,24 @@ static void check_scale(wsap_terminal_view *view, wui_tk_surface *surface,
     assert(found && cursor);
     assert(view->search_bar_rect.width == wui_tk_px(scale, 340));
     assert(view->search_close_rect.width == wui_tk_px(scale, 22));
+    /* Search buttons follow display scale independently of terminal font size. */
+    int side = wui_tk_px(scale, 16);
+    wui_tk_image_ref close;
+    if (wsap_icon_cache_get(view->icon_cache, WSAP_ICON_CLOSE, wui_tk_rgb(255, 255, 255),
+                            side, &close)) {
+        bool painted = false;
+        for (uint32_t i = 0; i < scene.op_count; ++i) {
+            const wui_tk_scene_op *op = &scene.ops[i];
+            const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(&scene, op);
+            if (!img || img->pixels != close.pixels) continue;
+            wui_tk_rect2i box = view->search_close_rect;
+            assert(op->bounds_px.width == side && op->bounds_px.height == side);
+            assert(abs(2 * (op->bounds_px.x - box.x) + side - box.width) <= 1);
+            assert(abs(2 * (op->bounds_px.y - box.y) + side - box.height) <= 1);
+            painted = true;
+        }
+        assert(painted);
+    }
     wui_tk_scene_destroy(&scene);
 
     /* Drag from the first pixel of b through the last pixel of c. */
@@ -890,6 +909,9 @@ int main(void)
     wui_tk_surface_set_fonts(&surface, fonts);
     wsap_terminal_view view;
     wsap_terminal_view_init(&view, &term, NULL, fonts, 14);
+    wsap_icon_cache *cache = wsap_icon_cache_create();
+    assert(cache);
+    view.icon_cache = cache;
     view.search_open = true;
     assert(wui_tk_surface_set_root(&surface, &view.widget));
     wui_tk_widget_focus(&view.widget);
@@ -902,6 +924,7 @@ int main(void)
     check_scroll(&view, &surface);
     wui_tk_surface_destroy(&surface);
     wsap_terminal_view_destroy(&view);
+    wsap_icon_cache_destroy(cache);
     wsap_vtcore_snapshot_free(term.snapshot);
     wsap_vtcore_free(term.core);
     free(term.write_buf);

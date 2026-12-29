@@ -130,6 +130,27 @@ int main(void)
 
     /* Modify and inspect diff + hunks. */
     test_write_string(f1, "line1\nline2_mod\nline3\nline4_add\n");
+    /* Blame uses a short ID. A root commit has no parent and its patch must
+     * come from the committed tree even with local modifications present. */
+    char full[41], prefix[8];
+    snprintf(prefix, sizeof(prefix), "%.7s", h1);
+    assert(wsap_git_resolve_commit(repo, prefix, full) == WSAP_GIT_OK);
+    assert(!strcmp(full, h1));
+    char *details = NULL;
+    size_t length = 0;
+    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
+    assert(length == strlen(details) && strstr(details, h1));
+    assert(strstr(details, "Author: Test User <test@example.com>"));
+    assert(strstr(details, "Date:") && strstr(details, "Initial commit"));
+    assert(strstr(details, "1 file changed") && strstr(details, "hello.txt"));
+    assert(strstr(details, "+line1\n+line2\n+line3\n") && !strstr(details, "line2_mod"));
+    free(details);
+    assert(wsap_git_resolve_commit(repo, "0000000", full) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_resolve_commit(repo, "bad!", full) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_resolve_commit(repo, "HEAD", full) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_commit_details(repo, prefix, &details, &length) == WSAP_GIT_ERR_INVALID);
+    assert(!details && length == 0);
+
     wsap_git_diff diff = { 0 };
     assert(wsap_git_diff_file(repo, "hello.txt", false, &diff) == WSAP_GIT_OK);
     assert(diff.patch && strstr(diff.patch, "+line2_mod") != NULL);
@@ -166,8 +187,12 @@ int main(void)
     char h2[41] = { 0 };
     assert(wsap_git_commit(repo, "Second draft", false, h2) == WSAP_GIT_OK);
     char h2_amend[41] = { 0 };
-    assert(wsap_git_commit(repo, "Second commit", true, h2_amend) == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Second commit\n\nMore detail — café", true, h2_amend) == WSAP_GIT_OK);
     assert(strcmp(h2, h2_amend) != 0);
+    assert(wsap_git_commit_details(repo, h2_amend, &details, &length) == WSAP_GIT_OK);
+    assert(strstr(details, "Second commit") && strstr(details, "More detail — café"));
+    assert(strstr(details, " line1\n-line2\n+line2_v2\n line3\n"));
+    free(details);
 
     wsap_git_commit_info *commits = NULL;
     size_t ccount = 0;
@@ -252,6 +277,77 @@ int main(void)
     wsap_git_sync_result_free(&sres);
     assert(wsap_git_force_push(repo, "origin", "main", &sres) == WSAP_GIT_OK);
     wsap_git_sync_result_free(&sres);
+
+    assert(wsap_git_create_branch(repo, "to-merge", true) == WSAP_GIT_OK);
+    test_write_string(f2, "from feature\n");
+    assert(wsap_git_stage_file(repo, "scratch.tmp") == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Feature", false, full) == WSAP_GIT_OK);
+    assert(wsap_git_checkout_branch(repo, "main") == WSAP_GIT_OK);
+    run_git(workdir, (const char *const[]){ "git", "merge", "--no-ff", "to-merge",
+                                             "-m", "Merge feature", NULL });
+    assert(wsap_git_list_commits(repo, 1, &commits, &ccount) == WSAP_GIT_OK && ccount == 1);
+    assert(commits[0].parent_count == 2);
+    assert(wsap_git_commit_details(repo, commits[0].hash, &details, &length) == WSAP_GIT_OK);
+    assert(strstr(details, "Merge:") && strstr(details, "diff against first parent"));
+    assert(strstr(details, "+from feature"));
+    free(details);
+    wsap_git_commits_free(commits, ccount);
+
+    /* The merge and rename replaced the on-disk index outside the editor. */
+    run_git(workdir, (const char *const[]){ "git", "mv", "hello.txt", "renamed.txt", NULL });
+    assert(wsap_git_commit(repo, "Rename a file", false, full) == WSAP_GIT_OK);
+    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
+    assert(strstr(details, "rename from hello.txt") && strstr(details, "rename to renamed.txt"));
+    assert(!strstr(details, "scratch.tmp"));
+    free(details);
+
+    test_write_string(f2, "external addition\n");
+    run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
+    assert(wsap_git_diff_file(repo, "scratch.tmp", true, &diff) == WSAP_GIT_OK);
+    assert(diff.patch && strstr(diff.patch, "+external addition"));
+    wsap_git_diff_free(&diff);
+
+    test_write_string(f2, "another external addition\n");
+    run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
+    test_write_string(f1, "new file\n");
+    assert(wsap_git_stage_file(repo, "hello.txt") == WSAP_GIT_OK);
+    assert(wsap_git_diff_file(repo, "scratch.tmp", true, &diff) == WSAP_GIT_OK);
+    assert(diff.patch && strstr(diff.patch, "+another external addition"));
+    wsap_git_diff_free(&diff);
+
+    test_write_string(f2, "keep this staged\n");
+    run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
+    assert(wsap_git_unstage_file(repo, "hello.txt") == WSAP_GIT_OK);
+    assert(wsap_git_diff_file(repo, "scratch.tmp", true, &diff) == WSAP_GIT_OK);
+    assert(diff.patch && strstr(diff.patch, "+keep this staged"));
+    wsap_git_diff_free(&diff);
+
+    /* Oversize patches should preserve the metadata and indicate truncation. */
+    size_t limit = 2u * 1024u * 1024u;
+    char *large = malloc(limit + 1);
+    assert(large);
+    memset(large, 'x', limit);
+    large[limit] = '\0';
+    test_write_string(f2, large);
+    free(large);
+    assert(wsap_git_stage_file(repo, "scratch.tmp") == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Large change", false, full) == WSAP_GIT_OK);
+    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
+    assert(strstr(details, "Large change") && strstr(details, "preview truncated"));
+    assert(strlen(details) == length && length < limit);
+    free(details);
+
+    char *message = malloc(limit + 1);
+    assert(message);
+    memset(message, 'm', limit);
+    memcpy(message, "Long message\n\n", 14);
+    message[limit] = '\0';
+    assert(wsap_git_commit(repo, message, true, full) == WSAP_GIT_OK);
+    free(message);
+    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
+    assert(strstr(details, "Long message") && strstr(details, "preview truncated"));
+    assert(strlen(details) == length && length < limit);
+    free(details);
 
     wsap_git_close(repo);
     wsap_git_shutdown();

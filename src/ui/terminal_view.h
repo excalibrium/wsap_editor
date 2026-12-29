@@ -59,6 +59,7 @@ typedef struct wsap_terminal_view {
     wui_tk_widget widget;
     struct wsap_term *term;
     const wsap_theme *theme;
+    struct wsap_icon_cache *icon_cache; /* Borrowed from the workspace. */
     wui_tk_font_session *fonts;
     int font_size_px; /* Logical pixels. */
     wsap_mono_metrics mono;

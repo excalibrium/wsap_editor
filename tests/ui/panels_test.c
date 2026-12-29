@@ -145,6 +145,7 @@ static void test_search_list_direct_scroll(void)
     destroy_ide(&ide, body);
 }
 
+#ifdef WSAP_HAS_LIBGIT2
 static void run_git(const char *cwd, const char *const *argv)
 {
     pid_t pid = fork();
@@ -160,6 +161,7 @@ static void run_git(const char *cwd, const char *const *argv)
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+#endif
 
 static void test_dock_tabs_svg_icons_tooltips_and_dnd(void)
 {
@@ -332,6 +334,150 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
 #endif
 }
 
+#ifdef WSAP_HAS_LIBGIT2
+static void git_click(wui_tk_surface *surface, wui_tk_widget *widget)
+{
+    assert(widget);
+    wui_tk_surface_prepare(surface);
+    wui_tk_rect2i r = widget->bounds;
+    assert(r.width > 0 && r.height > 0);
+    wui_tk_pointer_event p = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = { r.x + r.width / 2, r.y + r.height / 2 },
+    };
+    wui_tk_ui_event event = wui_tk_ui_event_pointer(p, 1);
+    assert(wui_tk_surface_dispatch(surface, &event));
+    p.kind = WUI_TK_POINTER_RELEASE;
+    event = wui_tk_ui_event_pointer(p, 2);
+    assert(wui_tk_surface_dispatch(surface, &event));
+}
+
+static void git_key(wui_tk_surface *surface, wui_tk_ui_key key)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = key, .pressed = true,
+    }, 3);
+    assert(wui_tk_surface_dispatch(surface, &event));
+}
+
+static wsap_tab *check_clean_diff(wsap_ide *ide, const char *expected)
+{
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    assert(tab && tab->kind == WSAP_ITEM_DIFF && tab->editor && tab->editor->read_only);
+    assert(!tab->shown_dirty && !editor_document_modified(tab->editor->doc));
+    assert(!editor_document_can_undo(tab->editor->doc));
+    char *text = editor_text_dup(editor_document_text(tab->editor->doc), NULL);
+    assert(text && strstr(text, expected));
+    free(text);
+    return tab;
+}
+
+static void test_git_history_and_close(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX];
+    test_path_join(repo, sizeof(repo), root, "history");
+    test_mkdir_p(repo);
+    run_git(repo, (const char *const[]){ "git", "init", "-b", "main", NULL });
+    run_git(repo, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
+    run_git(repo, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+    test_path_join(file, sizeof(file), repo, "example.txt");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    ide.session_disabled = true;
+    wsap_ide_build_ui(&ide);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1152, 720));
+    wsap_ide_open_folder(&ide, repo);
+    assert(ide.git);
+    char first[41], last[41], short_id[8];
+    test_write_string(file, "one\n");
+    assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
+    assert(wsap_git_commit(ide.git, "First revision", false, first) == WSAP_GIT_OK);
+    test_write_string(file, "one\ntwo\n");
+    assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
+    assert(wsap_git_commit(ide.git, "Second revision\n\nBody of message", false, last) == WSAP_GIT_OK);
+    test_write_string(file, "one\ntwo\nworking copy\n");
+    wsap_tab *file_tab = wsap_ide_open_file(&ide, file, 1, 1);
+    assert(file_tab);
+    wsap_pane *pane = ide.active_pane;
+    size_t start_count = pane->tab_count;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_DIFF, NULL));
+    check_clean_diff(&ide, "+working copy");
+    assert(!wsap_ide_has_dirty_tabs(&ide) && wsap_ide_save_all(&ide));
+    wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
+
+    assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
+    git_click(&surface, find_widget_containing(ide.dock_left_body, "example.txt"));
+    wsap_tab *staged = check_clean_diff(&ide, "+working copy");
+    assert(strstr(staged->title, "Staged"));
+    wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
+    git_click(&surface, find_widget_containing(ide.dock_left_body, "History"));
+    assert(ide.git_tab == 1 && wui_tk_widget_has_focus(ide.dock_git_commit));
+    assert(!strcmp(ide.git_history_selected, last));
+    wui_tk_surface_prepare(&surface);
+    wui_tk_widget *subject = find_widget_containing(ide.dock_git_commit, "Second revision");
+    wui_tk_widget *author = find_widget_containing(ide.dock_git_commit, "Test User");
+    assert(subject && author && wui_tk_rect2i_end(subject->bounds).y <= author->bounds.y);
+    git_key(&surface, WUI_TK_UI_KEY_DOWN);
+    assert(!strcmp(ide.git_history_selected, first));
+    wsap_panels_rebuild_left(&ide);
+    assert(wui_tk_widget_has_focus(ide.dock_git_commit));
+    git_key(&surface, WUI_TK_UI_KEY_ENTER);
+    wsap_tab *commit = check_clean_diff(&ide, "+one");
+    assert(!strcmp(commit->commit_hash, first) && !wsap_ide_has_dirty_tabs(&ide));
+    snprintf(short_id, sizeof(short_id), "%.7s", first);
+    assert(wsap_ide_open_commit(&ide, short_id) == commit);
+    assert(pane->tab_count == start_count + 1);
+    wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
+
+    assert(editor_document_insert(file_tab->editor->doc, 0, "local", 5));
+    git_click(&surface, find_widget_containing(ide.dock_left_body, "Second revision"));
+    commit = check_clean_diff(&ide, "Body of message");
+    assert(!strcmp(commit->commit_hash, last) && wsap_ide_has_dirty_tabs(&ide));
+    git_click(&surface, find_widget_with_tooltip(ide.dock_left_body, "Open Commit Graph in Tab"));
+    wsap_tab *graph = wsap_ide_active_tab(&ide);
+    assert(graph && graph->graph_view && graph->graph_view->commit_count == 2);
+    wui_tk_surface_prepare(&surface);
+    assert(graph->graph_view->widget.bounds.height == pane->content_host->bounds.height);
+    assert(graph->graph_view->widget.bounds.height > 100);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB, NULL));
+    assert(wsap_ide_active_tab(&ide) == graph && pane->tab_count == start_count + 2);
+    git_key(&surface, WUI_TK_UI_KEY_ENTER);
+    assert(wsap_ide_active_tab(&ide) == commit && pane->tab_count == start_count + 2);
+    wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    assert(!ide.dirty_prompt_active && pane->tab_count == start_count + 1);
+    assert(wsap_ide_active_tab(&ide) == graph);
+    git_key(&surface, WUI_TK_UI_KEY_DOWN);
+    git_key(&surface, WUI_TK_UI_KEY_ENTER);
+    check_clean_diff(&ide, "First revision");
+    assert(!strcmp(ide.git_history_selected, first));
+    wsap_ide_open_git_graph(&ide);
+    assert(wsap_ide_active_tab(&ide) == graph && graph->graph_view->selected == 1);
+    wsap_ide_close_tab(&ide, pane, 0, false);
+    assert(ide.dirty_prompt_active && ide.pending_close_tab == file_tab);
+    wsap_modals_close(&ide);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+}
+#endif
+
 static void test_outline_panel_selected_entry_expand_collapse(const char *root)
 {
     char lua_path[PATH_MAX];
@@ -410,6 +556,38 @@ static void test_settings_nav_collapse_expand_and_state_cleanup(void)
 
     wsap_panels_cleanup(&ide);
     wsap_ide_destroy(&ide);
+}
+
+static void test_status_icons_after_theme_change(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wsap_ide_build_ui(&ide);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_ide_apply_theme(&ide, "One Light");
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(620, 380));
+    int height = ide.statusbar->bounds.height;
+    assert(height > 0 && height <= 32);
+
+    /* A long message in a narrow window must not wrap the branch vertically. */
+    memset(ide.last_status_msg, 'a', sizeof(ide.last_status_msg) - 1);
+    ide.last_status_msg[sizeof(ide.last_status_msg) - 1] = 0;
+    wsap_ide_update_statusbar(&ide);
+    wui_tk_surface_prepare(&surface);
+    assert(ide.statusbar->bounds.height == height);
+    assert(strstr(wui_tk_widget_tooltip(ide.status_left), ide.last_status_msg));
+    assert(!strcmp(wui_tk_label_text(ide.status_errors), "0"));
+    assert(!strcmp(wui_tk_label_text(ide.status_warnings), "0"));
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
 }
 
 static void test_settings_resize(void)
@@ -758,8 +936,12 @@ int main(void)
     test_search_list_direct_scroll();
     test_dock_tabs_svg_icons_tooltips_and_dnd();
     test_git_panel_selected_entry_expand_collapse(root);
+#ifdef WSAP_HAS_LIBGIT2
+    test_git_history_and_close(root);
+#endif
     test_outline_panel_selected_entry_expand_collapse(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
+    test_status_icons_after_theme_change();
     test_settings_resize();
     test_font_controls();
     test_guide_and_whitespace_settings();

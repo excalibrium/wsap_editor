@@ -18,6 +18,7 @@
 #endif
 
 #include "editor/document.h"
+#include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -401,6 +402,73 @@ static void test_save_all_named_and_clean_external(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_new_file_save_location(const char *root)
+{
+    char cwd[PATH_MAX], project[PATH_MAX], second[PATH_MAX], sub[PATH_MAX], expected[PATH_MAX];
+    assert(getcwd(cwd, sizeof(cwd)));
+    assert(chdir(root) == 0);
+    test_write_string("test.py", "launch directory\n");
+    test_path_join(project, sizeof(project), root, "my project");
+    test_path_join(second, sizeof(second), root, "second");
+    test_path_join(sub, sizeof(sub), second, "src");
+    assert(mkdir(project, 0755) == 0 && mkdir(second, 0755) == 0 && mkdir(sub, 0755) == 0);
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_project_add_root(ide.project, project));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_NEW_FILE, NULL));
+    wsap_tab *draft = wsap_ide_active_tab(&ide);
+    edit_append(draft, "print(42)\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SAVE, NULL));
+    assert(ide.save_as_target == draft && strstr(ide.modal_title, "my project"));
+    set_modal_query(&ide, "test.py");
+    assert(wsap_modals_confirm(&ide, false));
+    test_path_join(expected, sizeof(expected), project, "test.py");
+    assert(!strcmp(draft->path, expected));
+    assert(!strcmp(editor_document_path(draft->editor->doc), expected));
+    assert(wsap_project_find_entry(ide.project, expected) >= 0);
+    edit_append(draft, "# saved twice\n");
+    assert(wsap_ide_save_tab(&ide, draft, false));
+    char *contents = read_text(expected);
+    assert(!strcmp(contents, "print(42)\n# saved twice\n"));
+    free(contents);
+    contents = read_text("test.py");
+    assert(!strcmp(contents, "launch directory\n"));
+    free(contents);
+
+    /* Save All uses the draft's original root even after changing folders. */
+    assert(wsap_project_add_root(ide.project, second));
+    assert(wsap_ide_reveal_path_in_tree(&ide, sub, false));
+    draft = wsap_ide_open_new_file(&ide);
+    edit_append(draft, "nested\n");
+    assert(wsap_ide_reveal_path_in_tree(&ide, project, false));
+    assert(!wsap_ide_save_all(&ide) && ide.save_as_target == draft);
+    set_modal_query(&ide, "src/nested.txt");
+    assert(wsap_modals_confirm(&ide, false));
+    test_path_join(expected, sizeof(expected), sub, "nested.txt");
+    assert(!strcmp(draft->path, expected) && access(expected, F_OK) == 0);
+
+    draft = wsap_ide_open_new_file(&ide);
+    edit_append(draft, "explicit\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SAVE_AS, NULL));
+    assert(ide.save_as_target == draft);
+    test_path_join(expected, sizeof(expected), root, "outside.txt");
+    set_modal_query(&ide, expected);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(draft->path, expected) && access(expected, F_OK) == 0);
+    wsap_ide_destroy(&ide);
+
+    assert(wsap_ide_init(&ide, true));
+    draft = wsap_ide_open_new_file(&ide);
+    edit_append(draft, "no folder\n");
+    assert(!wsap_ide_save_tab(&ide, draft, false));
+    set_modal_query(&ide, "local.txt");
+    assert(wsap_modals_confirm(&ide, false) && access("local.txt", F_OK) == 0);
+    wsap_ide_destroy(&ide);
+    assert(chdir(cwd) == 0);
+}
+
 static void test_save_all_untitled_prompt_target_and_cancel(const char *root)
 {
     char anchor_path[PATH_MAX], out0[PATH_MAX], out1[PATH_MAX];
@@ -696,6 +764,7 @@ int main(int argc, char **argv)
 #endif
     test_external_save_conflict(root);
     test_save_all_named_and_clean_external(root);
+    test_new_file_save_location(root);
     test_save_all_untitled_prompt_target_and_cancel(root);
     test_save_all_failures(root);
     test_save_all_format_background_lsp(root, self_exe);

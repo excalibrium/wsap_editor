@@ -1,18 +1,22 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <stdlib.h>
+#include <string.h>
 #include <wui_tk/widgets.h>
 
 #include "ide/icon_pack.h"
 #include "ui/icons.h"
+#include "ui/theme.h"
 #include "../test_support.h"
 
-static void test_tree_icons(wsap_icon_cache *cache, uint32_t scale)
+static void test_builtin_icons(wsap_icon_cache *cache, uint32_t scale)
 {
     wui_tk_color tint = wui_tk_rgba(231, 112, 29, 192);
     for (int id = 0; id < WSAP_ICON_COUNT; ++id) {
-        bool chevron = id == WSAP_ICON_CHEVRON_DOWN || id == WSAP_ICON_CHEVRON_RIGHT;
-        uint32_t size = (chevron ? 12u : 16u) * scale;
+        bool compact = id == WSAP_ICON_CHEVRON_DOWN_SMALL || id == WSAP_ICON_CHEVRON_RIGHT_SMALL ||
+                       id == WSAP_ICON_LIGHTBULB;
+        uint32_t size = (compact ? 12u : 16u) * scale;
         wui_tk_image_ref image = {0};
         assert(wsap_icon_cache_get(cache, id, tint, size, &image));
         assert(image.pixels && image.size.x == (int32_t)size && image.size.y == (int32_t)size);
@@ -29,6 +33,99 @@ static void test_tree_icons(wsap_icon_cache *cache, uint32_t scale)
         assert(wsap_icon_cache_get(cache, id, tint, size, &hit));
         assert(hit.pixels == image.pixels && hit.gen == image.gen);
     }
+}
+
+static void count_click(wui_tk_button *button, void *userdata)
+{
+    (void)button;
+    ++*(int *)userdata;
+}
+
+static void test_file_types(void)
+{
+    static const struct { const char *path; wsap_icon_id id; } cases[] = {
+        { "src/provider.py", WSAP_ICON_FILE_PYTHON },
+        { "project/README.MD", WSAP_ICON_FILE_MARKDOWN },
+        { "notes.ipynb", WSAP_ICON_FILE_NOTEBOOK },
+        { "data.csv", WSAP_ICON_FILE_TABLE },
+        { "data.tsv", WSAP_ICON_FILE_TABLE },
+        { "raw.parquet", WSAP_ICON_FILE_TABLE },
+        { "unknown", WSAP_ICON_FILE },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        wsap_icon_id id;
+        wsap_icon_for_file(NULL, cases[i].path, &id, NULL);
+        assert(id == cases[i].id);
+    }
+}
+
+static void test_button(wsap_icon_cache *cache)
+{
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(wsap_theme_at(0), "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_widget *root = wui_tk_row_new(NULL);
+    wui_tk_button *button = wui_tk_button_new(root, "Search");
+    wui_tk_widget *widget = wui_tk_button_widget(button);
+    wui_tk_widget_set_class(widget, "ide-icon-btn");
+    int clicks = 0;
+    wui_tk_button_on_click(button, count_click, &clicks);
+    wsap_icon_set_button(cache, button, WSAP_ICON_SEARCH);
+    assert(strcmp(wui_tk_widget_tooltip(widget), "Search") == 0);
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(128, 128));
+
+    const float scales[] = {1, 1.25f, 1.5f, 2, 1};
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scales[i] });
+        wui_tk_scene scene = {0};
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        assert(scene.cpu_image_count == 1);
+        int size = wui_tk_px(scales[i], 16);
+        wui_tk_image_ref mask;
+        assert(wsap_icon_cache_get(cache, WSAP_ICON_SEARCH, wui_tk_rgb(255, 255, 255), size, &mask));
+        assert(scene.cpu_images[0].pixels == mask.pixels && scene.cpu_images[0].gen == mask.gen);
+        wui_tk_rect2i box = wui_tk_widget_bounds(widget);
+        bool painted = false;
+        for (uint32_t j = 0; j < scene.op_count; ++j) {
+            const wui_tk_scene_op *op = &scene.ops[j];
+            if (!wui_tk_scene_op_cpu_image(&scene, op)) continue;
+            assert(!(op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR));
+            assert(wui_tk_color_to_argb32(op->color0) == wui_tk_color_to_argb32(widget->style.text_color));
+            assert(op->bounds_px.width == size && op->bounds_px.height == size);
+            assert(abs(2 * (op->bounds_px.x - box.x) + size - box.width) <= 1);
+            assert(abs(2 * (op->bounds_px.y - box.y) + size - box.height) <= 1);
+            painted = true;
+        }
+        assert(painted);
+        wui_tk_scene_destroy(&scene);
+    }
+
+    /* Changing the image keeps the original button's label, tooltip and bindings. */
+    wui_tk_widget_set_tooltip(widget, "Find in project");
+    wsap_icon_set_button(cache, button, WSAP_ICON_CHEVRON_RIGHT);
+    assert(strcmp(wui_tk_button_text(button), "Search") == 0);
+    assert(strcmp(wui_tk_widget_tooltip(widget), "Find in project") == 0);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_image_ref chevron;
+    assert(wsap_icon_cache_get(cache, WSAP_ICON_CHEVRON_RIGHT, wui_tk_rgb(255, 255, 255), 16, &chevron));
+    assert(scene.cpu_image_count == 1 && scene.cpu_images[0].pixels == chevron.pixels);
+    wui_tk_widget_focus(widget);
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1);
+    assert(wui_tk_surface_dispatch(&surface, &enter));
+    assert(clicks == 1);
+    wsap_icon_set_button(cache, button, WSAP_ICON_NONE);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene.cpu_image_count == 0);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_widget_destroy(root);
+    wui_tk_css_sheet_destroy(&sheet);
 }
 
 static void test_slot_scale(wsap_icon_cache *cache, const char *pack_path)
@@ -106,11 +203,15 @@ int main(void)
 {
     wsap_icon_cache *cache = wsap_icon_cache_create();
     assert(cache);
-    test_tree_icons(cache, 1);
-    test_tree_icons(cache, 2);
+    test_builtin_icons(cache, 1);
+    test_builtin_icons(cache, 2);
+    test_file_types();
+    test_button(cache);
     test_slot_scale(cache, NULL);
     wui_tk_image_ref image = {0};
     wui_tk_color tint = wui_tk_rgba(255, 0, 0, 0);
+    assert(!wsap_icon_cache_get(cache, WSAP_ICON_NONE, tint, 16, &image));
+    assert(!wsap_icon_cache_get(cache, WSAP_ICON_COUNT, tint, 16, &image));
     assert(wsap_icon_cache_get(cache, WSAP_ICON_FILE, tint, 16, &image));
     for (size_t i = 0; i < 16 * 16; ++i) assert(image.pixels[i] == 0);
     assert(!wsap_icon_cache_get(cache, WSAP_ICON_FILE, tint, 4097, &image));

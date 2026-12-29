@@ -9,11 +9,11 @@ const char *const wsap_app_menu_names[WSAP_APP_MENU_COUNT] = {
     "File", "Edit", "Selection", "View", "Go", "Debug", "Terminal", "Help"
 };
 
-static wui_tk_button *icon_button(wui_tk_widget *parent, const char *label,
-                                  wui_tk_svg_icon_id icon, wsap_action_id action)
+static wui_tk_button *icon_button(wsap_ide *ide, wui_tk_widget *parent, const char *label,
+                                  wsap_icon_id icon, wsap_action_id action)
 {
     wui_tk_button *button = wui_tk_button_new(parent, label);
-    wui_tk_button_set_icon(button, icon);
+    wsap_icon_set_button(ide->icon_cache, button, icon);
     wui_tk_button_set_action_id(button, (int32_t)action);
     wui_tk_widget_set_class(wui_tk_button_widget(button), "ide-icon-btn");
     return button;
@@ -41,14 +41,14 @@ static void build_controls(wsap_ide *ide, const wui_tk_window_decoration_layout 
     for (int i = 0; i < 3; ++i) {
         switch (layout->order[i]) {
         case WUI_TK_WIN_CTRL_MINIMIZE:
-            icon_button(row, "Minimize", WUI_TK_SVG_MINIMIZE, WSAP_ACT_ZED_MINIMIZE);
+            icon_button(ide, row, "Minimize", WSAP_ICON_MINIMIZE, WSAP_ACT_ZED_MINIMIZE);
             break;
         case WUI_TK_WIN_CTRL_MAXIMIZE:
-            ide->maximize_btn = icon_button(row, "Maximize", WUI_TK_SVG_MAXIMIZE, WSAP_ACT_NONE);
+            ide->maximize_btn = icon_button(ide, row, "Maximize", WSAP_ICON_MAXIMIZE, WSAP_ACT_NONE);
             wui_tk_button_on_click(ide->maximize_btn, toggle_maximize, ide);
             break;
         case WUI_TK_WIN_CTRL_CLOSE: {
-            wui_tk_button *close = icon_button(row, "Close Window", WUI_TK_SVG_CLOSE, WSAP_ACT_ZED_QUIT);
+            wui_tk_button *close = icon_button(ide, row, "Close Window", WSAP_ICON_CLOSE, WSAP_ACT_ZED_QUIT);
             wui_tk_widget_set_class(wui_tk_button_widget(close), "ide-icon-btn ide-window-close");
             break;
         }
@@ -103,9 +103,9 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
     wui_tk_widget_set_class(bar, "ide-titlebar");
     wui_tk_window_decoration_layout layout = wui_tk_chrome_detect_layout();
     if (layout.on_left) build_controls(ide, &layout);
-    ide->title_sidebar_btn = wui_tk_button_widget(icon_button(
-        bar, "Toggle Sidebar", WUI_TK_SVG_SIDEBAR, WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK));
-    wui_tk_button *menu = icon_button(bar, "Application Menu", WUI_TK_SVG_MENU, WSAP_ACT_NONE);
+    ide->title_sidebar_btn = icon_button(ide, bar, "Toggle Sidebar", WSAP_ICON_SIDEBAR,
+                                         WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK);
+    wui_tk_button *menu = icon_button(ide, bar, "Application Menu", WSAP_ICON_MENU, WSAP_ACT_NONE);
     wui_tk_button_on_click(menu, open_menu, ide);
     ide->menu_toggle = wui_tk_button_widget(menu);
     wui_tk_widget_set_hidden(ide->menu_toggle, true);
@@ -123,10 +123,10 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
     }
     ide->title_label = wui_tk_label_new(bar, "wsap_editor");
     wui_tk_widget_set_class(wui_tk_label_widget(ide->title_label), "ide-title-crumb");
-    ide->title_term_btn = wui_tk_button_widget(icon_button(
-        bar, "Toggle Terminal Panel", WUI_TK_SVG_TERMINAL, WSAP_ACT_TERMINAL_PANEL_TOGGLE));
-    icon_button(bar, "Command Palette", WUI_TK_SVG_PALETTE, WSAP_ACT_COMMAND_PALETTE_TOGGLE);
-    icon_button(bar, "Settings", WUI_TK_SVG_SETTINGS, WSAP_ACT_ZED_OPEN_SETTINGS);
+    ide->title_term_btn = wui_tk_button_widget(icon_button(ide,
+        bar, "Toggle Terminal Panel", WSAP_ICON_FILE_TERMINAL, WSAP_ACT_TERMINAL_PANEL_TOGGLE));
+    icon_button(ide, bar, "Command Palette", WSAP_ICON_PALETTE, WSAP_ACT_COMMAND_PALETTE_TOGGLE);
+    icon_button(ide, bar, "Settings", WSAP_ICON_FILE_GEAR, WSAP_ACT_ZED_OPEN_SETTINGS);
     if (!layout.on_left) build_controls(ide, &layout);
     ide->chrome_cache_valid = false;
 }
@@ -166,7 +166,9 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
         wui_tk_widget_set_class(ide->ui_root, rounded ? "ide-root floating" : "ide-root");
     }
     if (!ide->chrome_cache_valid || ide->chrome_left_dock_open != left_open) {
-        wui_tk_widget_set_class(ide->title_sidebar_btn, left_open
+        wsap_icon_set_button(ide->icon_cache, ide->title_sidebar_btn,
+                             left_open ? WSAP_ICON_SIDEBAR : WSAP_ICON_SIDEBAR_OFF);
+        wui_tk_widget_set_class(wui_tk_button_widget(ide->title_sidebar_btn), left_open
                                  ? "ide-icon-btn active" : "ide-icon-btn");
     }
     if (!ide->chrome_cache_valid || ide->chrome_controls_hidden != controls_hidden) {
@@ -181,7 +183,8 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
     }
     if (ide->maximize_btn && (!ide->chrome_cache_valid || ide->chrome_maximized != maximized)) {
         wui_tk_button_set_text(ide->maximize_btn, maximized ? "Restore" : "Maximize");
-        wui_tk_button_set_icon(ide->maximize_btn, maximized ? WUI_TK_SVG_RESTORE : WUI_TK_SVG_MAXIMIZE);
+        wsap_icon_set_button(ide->icon_cache, ide->maximize_btn,
+                             maximized ? WSAP_ICON_RESTORE : WSAP_ICON_MAXIMIZE);
     }
     if (!ide->chrome_cache_valid || ide->chrome_compact != compact) {
         wui_tk_widget_set_hidden(ide->menu_strip, ide->native_menu || compact);

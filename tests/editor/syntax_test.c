@@ -88,6 +88,24 @@ static void test_lang_detect_and_meta(void)
     assert(!wsap_lang_comment_block(WSAP_LANG_JSON, &o, &c));
 }
 
+static void test_diff_file_headers_and_changes(void)
+{
+    const char *patch = "--- a/file\n+++ b/file\n---counter\n+++counter\n";
+    const uint8_t kinds[] = { WSAP_TOK_HEADING, WSAP_TOK_HEADING,
+                              WSAP_TOK_ERROR, WSAP_TOK_STRING };
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_DIFF);
+    assert(syn && wsap_syntax_parse(syn, patch, strlen(patch)));
+    const char *line = patch;
+    for (uint32_t i = 0; i < 4; ++i) {
+        uint32_t len = (uint32_t)strcspn(line, "\n");
+        struct wsap_tok tok[2];
+        size_t n = wsap_syntax_tokens_for_line(syn, i, (uint32_t)(line - patch), len, line, tok, 2);
+        assert(n == 1 && has_tok_kind(tok, n, kinds[i]));
+        line += len + 1;
+    }
+    wsap_syntax_destroy(syn);
+}
+
 static void test_c_parse_folds_symbols_and_ast(void)
 {
     const char *src =
@@ -922,6 +940,7 @@ static void test_edits_match_new_parse(void)
 int main(void)
 {
     test_lang_detect_and_meta();
+    test_diff_file_headers_and_changes();
     test_c_parse_folds_symbols_and_ast();
     test_fallback_languages_and_other_ts();
     test_lua_nested_symbols_and_blocks();

@@ -180,6 +180,8 @@ typedef struct wsap_tab {
     wsap_item_kind kind;
     char *title;
     char *path;
+    char *untitled_root; /* Project folder associated with a new buffer until its first save. */
+    char commit_hash[41]; /* Full object ID for a commit view. Empty for other tabs. */
     bool pinned;
     wsap_editor_view *editor;
     struct wsap_blame_job *blame_cache;
@@ -242,6 +244,7 @@ typedef struct wsap_picker_entry {
     /* Project symbol rows keep the name, path and source location separate. */
     uint32_t line, col;
     uint8_t symbol_kind, symbol_lang;
+    bool pinned; /* Tab switcher marker, separate from the searchable title. */
 } wsap_picker_entry;
 
 /* Pending text-prompt action callback kind. */
@@ -472,6 +475,7 @@ typedef struct wsap_ide {
     size_t project_selected;
     size_t git_selected;
     int git_tab; /* 0=changes, 1=history */
+    char git_history_selected[41];
     char git_commit_msg[512];
     bool git_commit_expanded;
     size_t outline_selected;
@@ -620,9 +624,13 @@ typedef struct wsap_ide {
     wui_tk_widget *menu_toggle;
     wui_tk_widget *window_controls;
     wui_tk_button *maximize_btn;
-    wui_tk_widget *title_sidebar_btn;
+    wui_tk_button *title_sidebar_btn;
     wui_tk_widget *title_term_btn;
-    wui_tk_label *status_left;
+    wui_tk_widget *status_left;
+    wui_tk_label *status_branch;
+    wui_tk_label *status_errors;
+    wui_tk_label *status_warnings;
+    wui_tk_label *status_message;
     wui_tk_widget *status_term_btn;
     wui_tk_widget *status_pos_btn;
     wui_tk_label *status_pos_lbl;
@@ -648,6 +656,7 @@ typedef struct wsap_ide {
     wui_tk_widget *modal_list;
     wui_tk_input *dock_search_input;
     wui_tk_input *dock_commit_input;
+    wui_tk_widget *dock_git_commit; /* Selected History row, owned by its dock. */
     wui_tk_input *dock_watch_input;
     /* Cached chrome inputs for wsap_ide_sync_chrome() early-return. */
     bool chrome_cache_valid;
@@ -694,6 +703,8 @@ void wsap_ide_show_toast(wsap_ide *ide, const char *msg, const char *action_name
 
 /* Active item and pane helpers. */
 wsap_tab *wsap_ide_active_tab(const wsap_ide *ide);
+/* Returns WSAP_ICON_NONE for tabs whose icon comes from the file pack. */
+wsap_icon_id wsap_special_tab_icon(const wsap_theme *theme, wsap_item_kind kind, wui_tk_color *tint);
 wsap_editor_view *wsap_ide_active_editor(const wsap_ide *ide);
 struct wsap_term *wsap_ide_active_term(const wsap_ide *ide);
 wsap_terminal_view *wsap_ide_active_term_view(const wsap_ide *ide);
@@ -738,6 +749,12 @@ void wsap_ide_focus_dock_terminal_side(wsap_ide *ide, size_t index, uint8_t side
  * when already open on WSAP_BOTTOM_TERMINAL. No-op when ide is NULL. */
 void wsap_ide_toggle_bottom_terminal(wsap_ide *ide);
 wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind, const char *title, const char *path);
+/* Open a clean, read-only diff for a repository-relative path. */
+wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged);
+/* Open or focus the details and patch for a commit in the current repository. */
+wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash);
+/* Show the current repository's graph, refreshing an existing graph in this pane. */
+void wsap_ide_open_git_graph(wsap_ide *ide);
 /* Saves tab, formatting it first through an existing LSP client when
  * format_first and format_on_save are enabled. Prompts for a path when the tab
  * is untitled. Returns false when the tab is untitled or writing the file
@@ -749,7 +766,8 @@ bool wsap_ide_save_tab(wsap_ide *ide, wsap_tab *tab, bool format_first);
  * waiting for confirmation, or the sequence was cancelled. */
 bool wsap_ide_save_all(wsap_ide *ide);
 /* Completes the pending Save As prompt for its captured target tab, or for the
- * active tab when no target was captured. Returns false when the path is empty,
+ * active tab when no target was captured. A new buffer resolves relative paths
+ * in its project folder when available. Returns false when the path is empty,
  * the target is no longer open, or writing the file fails. */
 bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path);
 /* Cancels the pending Save As prompt target and stops any active Save All

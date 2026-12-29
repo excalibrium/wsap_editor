@@ -74,17 +74,20 @@ The editor requests client-side decorations by default. To change the next launc
 |---|---|
 | Use the macOS menu bar | File, Edit, Selection, View, Go, Debug, Terminal, and Help appear in the system menu bar. The application and Window menus retain their macOS commands. |
 | Find text | Command+F focuses Find in the current buffer. Command+Shift+F opens Search in the left sidebar and selects the current project query. The two searches have independent options. |
+| Inspect a commit | In **Git → History**, click a commit or use ↑/↓ and Enter. The button beside the branch opens the commit graph. Both views open the message, changed files, and patch in a read-only tab. Merge patches compare against the first parent. Large previews stop at 2 MiB and show a truncation notice. |
 | Configure VSync | **Settings → Appearance → VSync** synchronizes frames with the display refresh rate by default. Save settings and relaunch to apply a change. The launch flags `--vsync` and `--no-vsync` override this setting. |
 | Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
 | Close a split | Closing or moving its last tab removes the split. When no tabs remain, the workspace stays blank if a folder is open. Otherwise, it shows Welcome. |
 | Toggle the bottom panel | Press Command+J on macOS or Ctrl+J on Linux and Windows to focus the selected panel. Press it again to return to the active pane. Drag the divider up to use the full workspace height. |
 | Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
+| Save a new file | Command+N creates an untitled tab. Command+S saves a relative filename under the project root shown in **Save As**. The tab remembers the project selected when you created it. Absolute paths work anywhere. With no project open, relative paths use the launch directory. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
 | Work alongside an external editor or agent | Open files without unsaved edits reload automatically. Project folders use FSEvents on macOS and inotify on Linux. Periodic checks also cover standalone files. If you have unsaved edits, the editor keeps them and pauses autosave for that file. Use **Save As** to keep both versions or **Save** to review the overwrite prompt. |
 | Search project symbols | Press Command+T on macOS or Ctrl+T on Linux and Windows. Use the arrow keys to select a declaration. Toggle **Preview** with Command+Option+P or Ctrl+Alt+P. Press Enter to jump to the declaration or Escape to cancel. |
 | Find references | See [Find All References](docs/find-references-behavior.md) for result navigation. |
 | Choose fonts | In **Settings → Appearance → Fonts**, click the UI, buffer, or terminal font name to search installed families and compare samples. Each has its own size. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
 | Install a color theme | Open **Theme Selector → Search Themes on Web...** or run **Search Themes on Web...** in the Command Palette. See [theme downloads](#theme-downloads). |
+| Change file and folder icons | **Settings → Appearance → Icon Pack** lets you install a pack or switch back to **Codicons (built-in)**. The controls keep the bundled [Microsoft Codicons](assets/icons/NOTICE.md) and follow the active color theme. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
 | Change keyboard shortcuts | Edit the user keymap in `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the keymap editor. Settings use `settings.json` in the same directory. The default configuration root is `~/.config`. |
 
@@ -96,17 +99,20 @@ The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keyma
 
 Turn on **Settings → Editor → Vim Mode** and click **Save Settings**. Press Escape for normal mode. Type sequences such as `gd` one key at a time. In insert mode, these characters enter text.
 
-| Normal mode | Action |
+| Keys | Action |
 |---|---|
 | `gd`, `gD` | Go to definition or declaration. |
-| `gi`, `gy`, `gr`, `K` | Go to implementation or type definition, find references, or show hover information. |
+| `gi`, `gy`, `K` | Go to implementation or type definition, or show hover information. |
+| Normal `gA`, `gr` | Find all references to the symbol under the cursor. For `gA`, press `g` then Shift+A. |
 | Ctrl+O, Ctrl+I | Go back or forward through jumps, including jumps within a file. The editor can reopen a closed file. |
 | `*`, `#` | Show the word under the cursor in Find and jump forward or backward. Matching is case-sensitive. Use `g*` or `g#` to include partial matches. Press Escape to close Find and clear highlights. |
 | `n`, `N` | Repeat the search in the same or opposite direction. Counts work with search motions, including `2*`. |
-| `v`, `V` | Select characters or whole lines. Arrow keys move the active end of the selection. |
+| `v`, `V` | Select characters or whole lines. The selection includes the character under the block cursor. Arrow keys move the active end. |
+| Visual `gA` | Enter Insert mode with a cursor at the end of each selected line. For example, `VjgA` lets you append to two lines at once. |
 | `yiw`, `yy`, visual `y` | Copy the inner word, line, or selection to the system clipboard and Vim register. Use `p` or `P` to paste the register. Deletes and changes leave the system clipboard alone. |
+| Visual `p`, `P` | Replace the selection. Lowercase `p` keeps the displaced text in the register. Uppercase `P` preserves the original register for repeated pastes. |
 
-Code navigation and hover depend on the active language server. For Python, wsap_editor starts `ty server` when `ty` is on the search path. If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks definition jumps and returns across Python classes and methods.
+Code navigation and hover depend on the active language server. For Python, wsap_editor starts `ty server` when `ty` is on the search path. If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks references, definition jumps and returns across Python classes and methods.
 
 **Settings → Editor → Zed Shortcuts** is a separate, optional preset. It adds Command+Shift+H/J/K/L for the pane to the left, below, above, or right, Ctrl+Tab and Ctrl+Shift+Tab for tab switching, and Shift+Enter in the terminal to send Escape followed by carriage return.
 

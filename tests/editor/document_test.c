@@ -53,6 +53,29 @@ static void expect_document(const struct editor_document *document,
     free(copy);
 }
 
+static void test_snapshot(void)
+{
+    assert(!editor_document_create_snapshot(NULL, 1));
+    struct editor_document *doc = editor_document_create_snapshot(NULL, 0);
+    assert(doc && !editor_document_modified(doc));
+    expect_document(doc, "");
+    editor_document_destroy(doc);
+
+    char content[] = "commit details\n+hello\n";
+    doc = editor_document_create_snapshot(content, strlen(content));
+    content[0] = 'X';
+    assert(doc && !editor_document_path(doc));
+    expect_document(doc, "commit details\n+hello\n");
+    assert(!editor_document_modified(doc));
+    assert(!editor_document_can_undo(doc) && !editor_document_can_redo(doc));
+    assert(editor_document_insert(doc, 0, "a", 1));
+    assert(editor_document_modified(doc));
+    assert(editor_document_undo(doc, NULL));
+    assert(!editor_document_modified(doc));
+    expect_document(doc, "commit details\n+hello\n");
+    editor_document_destroy(doc);
+}
+
 static void test_save_and_reload(const char *directory)
 {
     char path[PATH_MAX];
@@ -656,6 +679,7 @@ int main(void)
 {
     char directory[PATH_MAX];
     test_temp_dir_create(directory, sizeof(directory), "editor-document");
+    test_snapshot();
     test_save_and_reload(directory);
     test_crlf_round_trip(directory);
     test_save_breaks_undo_group(directory);

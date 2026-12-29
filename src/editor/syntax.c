@@ -984,10 +984,9 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
     if (lang == WSAP_LANG_DIFF) {
         uint8_t k = WSAP_TOK_DEFAULT;
         if (len > 0) {
-            if (strncmp(line, "diff ", 5) == 0 ||
-                strncmp(line, "index ", 6) == 0 ||
-                strncmp(line, "---", 3) == 0 ||
-                strncmp(line, "+++", 3) == 0) {
+            if ((len >= 5 && !memcmp(line, "diff ", 5)) ||
+                (len >= 6 && !memcmp(line, "index ", 6)) ||
+                (len >= 4 && (!memcmp(line, "--- ", 4) || !memcmp(line, "+++ ", 4)))) {
                 k = WSAP_TOK_HEADING;
             } else if (strncmp(line, "@@", 2) == 0) {
                 k = WSAP_TOK_PREPROC;

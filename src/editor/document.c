@@ -135,6 +135,23 @@ struct editor_document *editor_document_create(void)
     return document;
 }
 
+struct editor_document *editor_document_create_snapshot(const char *text, size_t length)
+{
+    if (!text && length)
+        return NULL;
+    struct editor_document *document = editor_document_create();
+    if (!document || !length)
+        return document;
+    if (!editor_text_set(document->text, text, length)) {
+        editor_document_destroy(document);
+        return NULL;
+    }
+    document->base_hash_pending = true;
+    document->base_length = length;
+    document->revision++;
+    return document;
+}
+
 void editor_document_destroy(struct editor_document *document)
 {
     if (!document)

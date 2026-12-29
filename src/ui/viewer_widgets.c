@@ -2424,6 +2424,33 @@ static int git_row_h(const wsap_git_graph_view *v)
     return rh < 26 ? 26 : rh;
 }
 
+/* Fit at grapheme boundaries so long subjects and author names don't run
+ * together or end in half a glyph at the column edge. */
+static void git_cell_text(wui_tk_canvas *canvas, wui_tk_rect2f box, const char *text,
+                          float size, bool bold, wui_tk_color color)
+{
+    const wui_tk_widget *widget = canvas->pixels->widget;
+    wui_tk_text_spec spec = { .role = bold ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
+                              .weight = bold ? 600u : 400u, .size = size };
+    wui_tk_str str = wui_tk_cstr(text);
+    wui_tk_font_session *fonts = wui_tk_surface_fonts(wui_tk_widget_surface(widget));
+    if (fonts && wui_tk_widget_measure_text(widget, spec, str).x > box.width) {
+        wui_tk_str dots = wui_tk_cstr("…");
+        float space = box.width - wui_tk_widget_measure_text(widget, spec, dots).x;
+        wui_tk_font_text_style font = wui_tk_widget_text_font(widget, spec);
+        float scale = wui_tk_widget_scale(widget), width = 0;
+        size_t fit = 0;
+        if (wui_tk_font_fit_text(fonts, &font, str, space * scale, &fit, &width) == WUI_TK_OK) {
+            str.len = fit;
+            wui_tk_rect2f tail = box;
+            tail.x += width / scale;
+            tail.width -= width / scale;
+            wui_tk_canvas_text(canvas, tail, dots, color, spec);
+        }
+    }
+    if (str.len) wui_tk_canvas_text(canvas, box, str, color, spec);
+}
+
 static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_git_graph_view *v = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_git_graph_view, widget);
@@ -2457,6 +2484,7 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     int lane_step = 14;
     int graph_x = 18;
     int graph_w = (int)lane_count * lane_step + 14;
+    if (graph_w < 40) graph_w = 40;
     if (graph_w > bounds.width / 3 && bounds.width > 300) {
         graph_w = (int)bounds.width / 3;
     }
@@ -2465,7 +2493,7 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     int hash_w = (int)ceilf(mono_adv * 8.5f);
     int msg_x = hash_x + hash_w + 14;
     int author_w = bounds.width > 640 ? 160 : (bounds.width > 420 ? 110 : 0);
-    float msg_w = bounds.width - msg_x - author_w - 16;
+    float msg_w = bounds.width - msg_x - author_w - 26;
     if (msg_w < 60) {
         author_w = 0;
         msg_w = bounds.width - msg_x - 12;
@@ -2572,25 +2600,20 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
         }
         draw_text(canvas, (wui_tk_rect2f){ hash_x, ty + 1, hash_w, fsize + 1 },
                   sh, sh_len, WUI_TK_FONT_MONO, 400u, false,
-                  (float)(fsize - 1), th->accent);
+                  (float)(fsize - 1), is_sel ? th->fg : th->accent);
 
         if (c->summary && c->summary[0] && msg_w > 0) {
             wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ msg_x, y, msg_w, rh });
-            draw_text(canvas, (wui_tk_rect2f){ msg_x, ty, msg_w, fsize + 2 },
-                      c->summary, strlen(c->summary),
-                      is_sel ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
-                      is_sel ? 600u : 400u, false,
-                      (float)fsize, th->fg);
+            git_cell_text(canvas, (wui_tk_rect2f){ msg_x, ty, msg_w, fsize + 2 },
+                          c->summary, (float)fsize, is_sel, th->fg);
             wui_tk_canvas_pop_clip(canvas);
         }
 
         if (c->author && c->author[0] && author_w > 0) {
             float ax = bounds.width - author_w - 12;
             wui_tk_canvas_push_clip(canvas, (wui_tk_rect2f){ ax, y, author_w, rh });
-            draw_text(canvas, (wui_tk_rect2f){ ax, ty + 1, author_w, fsize + 1 },
-                      c->author, strlen(c->author),
-                      WUI_TK_FONT_REGULAR, 400u, false,
-                      (float)(fsize - 1), th->fg_muted);
+            git_cell_text(canvas, (wui_tk_rect2f){ ax, ty + 1, author_w, fsize + 1 },
+                          c->author, (float)(fsize - 1), false, th->fg_muted);
             wui_tk_canvas_pop_clip(canvas);
         }
 
@@ -2631,23 +2654,38 @@ static bool git_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
             }
             return true;
         }
-        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+        if ((p->kind == WUI_TK_POINTER_PRESS || p->kind == WUI_TK_POINTER_RELEASE) &&
+            p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
             wui_tk_rect2f list = { 0, hdr_h, bounds.width, bounds.height - hdr_h };
+            size_t idx = SIZE_MAX;
             if (wui_tk_custom_contains(widget, list, event->pos)) {
                 int row = grid_index(widget, event->pos.y, hdr_h - v->scroll_in_row, rh);
-                size_t idx = (size_t)(v->scroll_row + row);
-                if (idx < v->commit_count) {
-                    v->selected = idx;
-                    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-                    return true;
-                }
+                idx = (size_t)(v->scroll_row + row);
             }
+            if (p->kind == WUI_TK_POINTER_RELEASE) {
+                if (!wui_tk_widget_is_captured(widget)) return false;
+                wui_tk_widget_release_pointer(widget);
+                if (idx == v->selected && idx < v->commit_count && v->on_open_commit)
+                    v->on_open_commit(v->open_commit_ud, v->commits[idx].hash);
+                return true;
+            }
+            if (idx >= v->commit_count) return false;
+            v->selected = idx;
+            wui_tk_widget_focus(widget);
+            if (v->on_open_commit) wui_tk_widget_capture_pointer(widget);
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            return true;
         }
         return false;
     }
 
     if (ev->kind == WUI_TK_EVENT_KEY && ev->data.key.pressed) {
         switch ((wui_tk_ui_key)ev->data.key.key) {
+        case WUI_TK_UI_KEY_ENTER:
+        case WUI_TK_UI_KEY_KP_ENTER:
+            if (!v->on_open_commit || v->selected >= v->commit_count) return false;
+            v->on_open_commit(v->open_commit_ud, v->commits[v->selected].hash);
+            return true;
         case WUI_TK_UI_KEY_UP:
             if (v->selected > 0u) v->selected--;
             break;

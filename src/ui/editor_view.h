@@ -123,6 +123,7 @@ typedef struct wsap_editor_view {
     uint64_t doc_hl_gen;
     uint64_t fold_cand_gen;
     const wsap_theme *theme;
+    struct wsap_icon_cache *icon_cache; /* Borrowed from the workspace. */
     wui_tk_font_session *fonts;
     int font_size_px; /* Logical pixels, independent of the display scale. */
     wsap_mono_metrics mono;
@@ -153,6 +154,8 @@ typedef struct wsap_editor_view {
     bool show_inlay_hints;
     bool read_only;
     wsap_caret caret;
+    uint32_t last_caret_line;
+    bool last_caret_line_valid;
     bool dragging;
     uint8_t drag_mode; /* 0=char, 1=word, 2=line */
     uint64_t drag_anchor_start;
@@ -244,8 +247,6 @@ typedef struct wsap_editor_view {
 
     /* Inline end-of-line git blame state and interactive hover card tracking. */
     bool inline_blame_enabled;
-    uint32_t last_blame_line;
-    bool last_blame_line_valid;
     wui_tk_rect2i blame_inline_rect;
     uint32_t blame_inline_line;
     bool blame_inline_valid;
@@ -428,8 +429,11 @@ void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
 /* Apply Vim's normal-mode bounds after restoring insertion positions. */
 void wsap_editor_view_normalize_carets(wsap_editor_view *view);
 
-/* The primary caret can be inside a whole-line selection. */
+/* The primary caret can be inside a Vim selection. */
 uint64_t wsap_editor_view_caret_offset(const wsap_editor_view *view);
+
+/* Reveal the primary caret, notify the host and repaint after an edit or motion. */
+void wsap_editor_view_refresh_caret(wsap_editor_view *view);
 
 /* Scrolls the viewport minimally so the primary caret stays visible. */
 void wsap_editor_view_scroll_to_caret(wsap_editor_view *view);

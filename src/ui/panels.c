@@ -12,6 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <wui_tk/custom.h>
 #include "ui/icons.h"
@@ -236,6 +237,9 @@ static void clear_stale_dock_refs(wsap_ide *ide, const wui_tk_widget *scope)
     if (ide->dock_commit_input &&
         is_descendant(scope, wui_tk_input_widget(ide->dock_commit_input))) {
         ide->dock_commit_input = NULL;
+    }
+    if (ide->dock_git_commit && is_descendant(scope, ide->dock_git_commit)) {
+        ide->dock_git_commit = NULL;
     }
     if (ide->dock_watch_input &&
         is_descendant(scope, wui_tk_input_widget(ide->dock_watch_input))) {
@@ -880,35 +884,17 @@ static wsap_icon_id dock_panel_icon(wsap_dock_panel_id panel_id)
 {
     switch (panel_id) {
     case WSAP_PANEL_FILES:          return WSAP_ICON_FOLDER;
-    case WSAP_PANEL_SEARCH:         return WSAP_ICON_FILE_TEXT;
+    case WSAP_PANEL_SEARCH:         return WSAP_ICON_SEARCH;
     case WSAP_PANEL_GIT:            return WSAP_ICON_FILE_GIT;
-    case WSAP_PANEL_OUTLINE:        return WSAP_ICON_FILE_BRACES;
-    case WSAP_PANEL_ROOTS:          return WSAP_ICON_FOLDER_OPEN;
-    case WSAP_PANEL_PROBLEMS:       return WSAP_ICON_DIAGNOSTICS;
+    case WSAP_PANEL_OUTLINE:        return WSAP_ICON_OUTLINE;
+    case WSAP_PANEL_ROOTS:          return WSAP_ICON_ROOTS;
+    case WSAP_PANEL_PROBLEMS:       return WSAP_ICON_PROBLEMS;
     case WSAP_PANEL_TERMINAL:       return WSAP_ICON_FILE_TERMINAL;
-    case WSAP_PANEL_DEBUG:          return WSAP_ICON_FILE_GEAR;
-    case WSAP_PANEL_CONSOLE:        return WSAP_ICON_FILE_TERMINAL;
+    case WSAP_PANEL_DEBUG:          return WSAP_ICON_DEBUG;
+    case WSAP_PANEL_CONSOLE:        return WSAP_ICON_CONSOLE;
     case WSAP_PANEL_DIAGNOSTICS:    return WSAP_ICON_DIAGNOSTICS;
-    case WSAP_PANEL_CALL_HIERARCHY: return WSAP_ICON_FILE_CODE;
-    default:                        return WSAP_ICON_FILE;
-    }
-}
-
-static wui_tk_svg_icon_id dock_panel_svg_icon(wsap_dock_panel_id panel_id)
-{
-    switch (panel_id) {
-    case WSAP_PANEL_FILES:          return WUI_TK_SVG_FOLDER;
-    case WSAP_PANEL_SEARCH:         return WUI_TK_SVG_SEARCH;
-    case WSAP_PANEL_GIT:            return WUI_TK_SVG_GIT;
-    case WSAP_PANEL_OUTLINE:        return WUI_TK_SVG_OUTLINE;
-    case WSAP_PANEL_ROOTS:          return WUI_TK_SVG_SIDEBAR;
-    case WSAP_PANEL_PROBLEMS:       return WUI_TK_SVG_WARNING;
-    case WSAP_PANEL_TERMINAL:       return WUI_TK_SVG_TERMINAL;
-    case WSAP_PANEL_DEBUG:          return WUI_TK_SVG_DEBUG;
-    case WSAP_PANEL_CONSOLE:        return WUI_TK_SVG_TERMINAL;
-    case WSAP_PANEL_DIAGNOSTICS:    return WUI_TK_SVG_WARNING;
-    case WSAP_PANEL_CALL_HIERARCHY: return WUI_TK_SVG_OUTLINE;
-    default:                        return WUI_TK_SVG_NONE;
+    case WSAP_PANEL_CALL_HIERARCHY: return WSAP_ICON_CALL_HIERARCHY;
+    default:                        return WSAP_ICON_NONE;
     }
 }
 
@@ -1185,8 +1171,8 @@ static wui_tk_button *add_btn(wui_tk_widget *parent, const char *text,
     return b;
 }
 
-static wui_tk_button *add_svg_btn(wui_tk_widget *parent, const char *label,
-                                  wui_tk_svg_icon_id icon, const char *cls,
+static wui_tk_button *add_svg_btn(wsap_ide *ide, wui_tk_widget *parent, const char *label,
+                                  wsap_icon_id icon, const char *cls,
                                   const char *tooltip, wui_tk_button_click_fn fn,
                                   void *ud, uintptr_t tag)
 {
@@ -1195,19 +1181,19 @@ static wui_tk_button *add_svg_btn(wui_tk_widget *parent, const char *label,
     if (!b) {
         return NULL;
     }
-    wui_tk_button_set_icon(b, icon);
+    wsap_icon_set_button(ide->icon_cache, b, icon);
     if (tooltip && tooltip[0] && (!label || strcmp(tooltip, label))) {
         wui_tk_widget_set_tooltip(wui_tk_button_widget(b), tooltip);
     }
     return b;
 }
 
-static void add_dock_tab_icon(wui_tk_widget *parent, wui_tk_svg_icon_id icon,
+static void add_dock_tab_icon(wsap_ide *ide, wui_tk_widget *parent, wsap_icon_id icon,
                               const char *label, bool active)
 {
     const char *cls = active ? "ide-icon-btn ide-dock-tab-icon active"
                              : "ide-icon-btn ide-dock-tab-icon";
-    wui_tk_button *b = add_svg_btn(parent, label, icon, cls, NULL, NULL, NULL, 0u);
+    wui_tk_button *b = add_svg_btn(ide, parent, label, icon, cls, NULL, NULL, NULL, 0u);
     if (b) wui_tk_widget_set_pointer_transparent(wui_tk_button_widget(b), true);
 }
 
@@ -1427,7 +1413,7 @@ static void panel_action_btn_cb(wui_tk_button *btn, void *ud)
 }
 
 static wui_tk_button *add_panel_action_btn(wui_tk_widget *parent, const char *label,
-                                           wui_tk_svg_icon_id icon, const char *cls,
+                                           wsap_icon_id icon, const char *cls,
                                            const char *tooltip, void (*run)(wsap_ide *ide),
                                            wsap_ide *ide)
 {
@@ -1440,7 +1426,7 @@ static wui_tk_button *add_panel_action_btn(wui_tk_widget *parent, const char *la
     }
     ctx->ide = ide;
     ctx->run = run;
-    wui_tk_button *b = add_svg_btn(parent, label, icon, cls, tooltip,
+    wui_tk_button *b = add_svg_btn(ide, parent, label, icon, cls, tooltip,
                                    panel_action_btn_cb, ctx, 0u);
     if (!b) {
         free(ctx);
@@ -1963,21 +1949,21 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         if (ml) {
             wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-tree-badge-mod");
         }
-        add_panel_action_btn(hdr, "Clear Marks", WUI_TK_SVG_CLOSE, "ide-icon-btn",
+        add_panel_action_btn(hdr, "Clear Marks", WSAP_ICON_CLOSE, "ide-icon-btn",
                              "Clear Marks", project_clear_marks_action, ide);
     }
-    add_svg_btn(hdr, "New File", WUI_TK_SVG_FILE_PLUS, "ide-icon-btn", "New File",
+    add_svg_btn(ide, hdr, "New File", WSAP_ICON_FILE_PLUS, "ide-icon-btn", "New File",
                 dispatch_btn_cb, ide,
                 (uintptr_t)WSAP_ACT_PROJECT_PANEL_NEW_FILE);
-    add_svg_btn(hdr, "New Directory", WUI_TK_SVG_FOLDER_PLUS, "ide-icon-btn",
+    add_svg_btn(ide, hdr, "New Directory", WSAP_ICON_FOLDER_PLUS, "ide-icon-btn",
                 "New Directory", dispatch_btn_cb, ide,
                 (uintptr_t)WSAP_ACT_PROJECT_PANEL_NEW_DIRECTORY);
-    add_panel_action_btn(hdr, "Refresh", WUI_TK_SVG_REFRESH, "ide-icon-btn",
+    add_panel_action_btn(hdr, "Refresh", WSAP_ICON_REFRESH, "ide-icon-btn",
                          "Refresh Explorer", project_refresh_action, ide);
-    add_panel_action_btn(hdr, "Collapse All", WUI_TK_SVG_COLLAPSE, "ide-icon-btn",
+    add_panel_action_btn(hdr, "Collapse All", WSAP_ICON_COLLAPSE, "ide-icon-btn",
                          "Collapse Folders", project_collapse_all_action, ide);
     if (ide->project && wsap_project_root_count(ide->project) > 0u) {
-        add_panel_action_btn(hdr, "Close Folder", WUI_TK_SVG_FOLDER_MINUS,
+        add_panel_action_btn(hdr, "Close Folder", WSAP_ICON_FOLDER_MINUS,
                              "ide-icon-btn", "Close Folder",
                              project_close_folder_action, ide);
     }
@@ -2071,7 +2057,7 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         if (e->is_dir) {
             wui_tk_color chev_col = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(130, 136, 148);
             wsap_icon_add_widget(ide->icon_cache, row,
-                                 e->is_expanded ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
+                                 e->is_expanded ? WSAP_ICON_CHEVRON_DOWN_SMALL : WSAP_ICON_CHEVRON_RIGHT_SMALL,
                                  chev_col, 12u, "ide-tree-chev");
             wsap_icon_add_folder(ide->icon_cache, ide->theme, row,
                                  e->name, e->is_expanded, dir_tint,
@@ -2594,7 +2580,7 @@ static void search_opt_click_cb(wui_tk_button *btn, void *ud)
 }
 
 static wui_tk_button *add_search_opt_btn(wui_tk_widget *parent, const char *label,
-                                         bool as_icon, wui_tk_svg_icon_id icon,
+                                         wsap_icon_id icon,
                                          bool active, const char *tooltip,
                                          void (*toggle)(wsap_ide *ide, panel_extra_state *ps),
                                          wsap_ide *ide)
@@ -2605,7 +2591,7 @@ static wui_tk_button *add_search_opt_btn(wui_tk_widget *parent, const char *labe
     }
     ctx->ide = ide;
     ctx->toggle = toggle;
-    const char *cls = as_icon
+    const char *cls = icon != WSAP_ICON_NONE
         ? (active ? "ide-icon-btn active" : "ide-icon-btn")
         : (active ? "ide-btn-accent" : "ide-btn-compact");
     wui_tk_button *b = add_btn(parent, label, cls, search_opt_click_cb, ctx, 0u);
@@ -2614,8 +2600,8 @@ static wui_tk_button *add_search_opt_btn(wui_tk_widget *parent, const char *labe
         return NULL;
     }
     wui_tk_widget *bw = wui_tk_button_widget(b);
-    if (as_icon) {
-        wui_tk_button_set_icon(b, icon);
+    if (icon != WSAP_ICON_NONE) {
+        wsap_icon_set_button(ide->icon_cache, b, icon);
     }
     if (tooltip && tooltip[0]) {
         wui_tk_widget_set_tooltip(bw, tooltip);
@@ -2804,7 +2790,7 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
                               ps->search_group_collapsed[r.group_idx] != 0u);
             float x = 8.0f;
             panel_draw_icon(canvas, widget, ide,
-                            collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
+                            collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL : WSAP_ICON_CHEVRON_DOWN_SMALL,
                             chev_col, NULL,
                             (wui_tk_rect2f){ x + 1.0f, y + (rh - 12.0f) * 0.5f, 12.0f, 12.0f });
             x += 16.0f;
@@ -3227,11 +3213,11 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
     wui_tk_input_on_change(in, search_input_change_cb, ide);
     wui_tk_input_on_submit(in, search_input_submit_cb, ide);
     ide->dock_search_input = in;
-    add_svg_btn(row, "Search", WUI_TK_SVG_SEARCH, "ide-icon-btn", "Search",
+    add_svg_btn(ide, row, "Search", WSAP_ICON_SEARCH, "ide-icon-btn", "Search",
                 search_go_cb, ide, 0u);
     if (ps->search_running) {
-        add_svg_btn(row, ps->search_cancelling ? "Cancelling Search" : "Cancel Search",
-                    WUI_TK_SVG_CLOSE, "ide-icon-btn", "Cancel Search",
+        add_svg_btn(ide, row, ps->search_cancelling ? "Cancelling Search" : "Cancel Search",
+                    WSAP_ICON_CLOSE, "ide-icon-btn", "Cancel Search",
                     search_cancel_cb, ide, 0u);
     }
 
@@ -3245,28 +3231,27 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
 
     wui_tk_widget *opts = wui_tk_row_new(parent);
     wui_tk_widget_set_class(opts, "ide-dock-header");
-    add_search_opt_btn(opts, "Aa", false, WUI_TK_SVG_NONE,
+    add_search_opt_btn(opts, "Aa", WSAP_ICON_CASE_SENSITIVE,
                        ide->project_search_opts.case_sensitive, "Case Sensitive",
                        search_toggle_case, ide);
-    add_search_opt_btn(opts, "W", false, WUI_TK_SVG_NONE,
+    add_search_opt_btn(opts, "W", WSAP_ICON_WHOLE_WORD,
                        ide->project_search_opts.whole_word, "Whole Word",
                        search_toggle_word, ide);
-    add_search_opt_btn(opts, ".*", false, WUI_TK_SVG_NONE,
+    add_search_opt_btn(opts, ".*", WSAP_ICON_REGEX,
                        ide->project_search_opts.regex, "Regular Expression",
                        search_toggle_regex, ide);
-    add_search_opt_btn(opts, "Ignored", false, WUI_TK_SVG_NONE,
+    add_search_opt_btn(opts, "Ignored", WSAP_ICON_NONE,
                        ide->project_search_opts.include_ignored, "Include Ignored Files",
                        search_toggle_ignored, ide);
 
     wui_tk_widget *view_opts = wui_tk_row_new(parent);
     wui_tk_widget_set_class(view_opts, "ide-dock-header");
-    add_search_opt_btn(view_opts, "Filters", true, WUI_TK_SVG_FILTER,
+    add_search_opt_btn(view_opts, "Filters", WSAP_ICON_FILTER,
                        ide->project_search_show_filters, "Show Include/Exclude Globs",
                        search_toggle_filters, ide);
     add_search_opt_btn(view_opts,
                        ps->search_groups_expanded ? "Collapse All" : "Expand All",
-                       true,
-                       ps->search_groups_expanded ? WUI_TK_SVG_COLLAPSE : WUI_TK_SVG_EXPAND,
+                       ps->search_groups_expanded ? WSAP_ICON_COLLAPSE : WSAP_ICON_EXPAND,
                        false, "Toggle File Groups", search_toggle_groups, ide);
 
     if (ide->project_search_show_filters) {
@@ -3355,6 +3340,7 @@ static void git_tab_cb(wui_tk_button *btn, void *ud)
     wsap_ide *ide = ud;
     ide->git_tab = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    if (ide->dock_git_commit) wui_tk_widget_focus(ide->dock_git_commit);
 }
 
 static void git_commit_change_cb(wui_tk_input *in, void *ud)
@@ -3561,33 +3547,6 @@ static void git_stage_toggle_cb(wui_tk_button *btn, void *ud)
     git_refresh_panel_and_status(ide);
 }
 
-static void git_open_diff_path(wsap_ide *ide, size_t idx, const char *rel_path, bool staged)
-{
-    if (!ide || !ide->git || !rel_path || !rel_path[0]) {
-        return;
-    }
-    ide->git_selected = idx;
-    wsap_git_diff diff = { 0 };
-    wsap_git_err err = wsap_git_diff_file(ide->git, rel_path, staged, &diff);
-    char title[160];
-    snprintf(title, sizeof(title), "%s: %.116s",
-             staged ? "Staged" : "Diff", basename_of(rel_path));
-    if (err == WSAP_GIT_OK && diff.patch && diff.patch[0]) {
-        wsap_tab *tab = wsap_ide_open_special_tab(ide, WSAP_ITEM_DIFF, title, NULL);
-        if (tab && tab->editor && tab->editor->doc) {
-            tab->editor->read_only = false;
-            editor_document_insert(tab->editor->doc, 0u, diff.patch, strlen(diff.patch));
-            tab->editor->read_only = true;
-            wsap_editor_view_reparse(tab->editor, true);
-            wui_tk_widget_invalidate_flags(&tab->editor->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        }
-    } else {
-        wsap_ide_show_toast(ide, err == WSAP_GIT_OK ? "No diff output" : wsap_git_last_error(ide->git), NULL);
-    }
-    wsap_git_diff_free(&diff);
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
-}
-
 typedef struct git_row_ctx {
     wsap_ide *ide;
     size_t idx;
@@ -3658,7 +3617,9 @@ static bool git_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, v
         return false;
     }
     if (clicked && ctx->rel_path) {
-        git_open_diff_path(ide, idx, ctx->rel_path, ctx->staged);
+        ide->git_selected = idx;
+        wsap_ide_open_git_diff(ide, ctx->rel_path, ctx->staged);
+        rebuild_panel_dock(ide, WSAP_PANEL_GIT);
     }
     return true;
 }
@@ -4014,9 +3975,9 @@ static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
         ectx->staged = staged;
         ectx->untracked = untracked;
         const char *hunks_label = expanded ? "Hide Hunks" : "Show Hunks";
-        wui_tk_button *chev = add_svg_btn(
+        wui_tk_button *chev = add_svg_btn(ide,
             row, hunks_label,
-            expanded ? WUI_TK_SVG_CHEVRON_DOWN : WUI_TK_SVG_CHEVRON_RIGHT,
+            expanded ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
             "ide-icon-btn", hunks_label, git_expand_btn_cb, ectx, 0u);
         if (chev) {
             wui_tk_widget_set_destroy_observer(wui_tk_button_widget(chev),
@@ -4045,11 +4006,163 @@ static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
                                            git_stage_toggle_cb, ide, path,
                                            staged, untracked, 0u, stage_label);
     if (stage_btn) {
-        wui_tk_button_set_icon(stage_btn, staged ? WUI_TK_SVG_MINUS : WUI_TK_SVG_PLUS);
+        wsap_icon_set_button(ide->icon_cache, stage_btn, staged ? WSAP_ICON_MINUS : WSAP_ICON_PLUS);
     }
     if (expanded && path[0]) {
         add_git_hunk_preview(ide, list, path, staged, untracked);
     }
+}
+
+/* Keep one tab stop in History. The hash survives refreshes and new commits
+ * arriving above the selection. Each row owns its copy of the full ID. */
+typedef struct {
+    wsap_ide *ide;
+    char hash[41];
+} git_commit_ctx;
+
+static const char *git_row_hash(const wui_tk_widget *row)
+{
+    /* The box owns widget->userdata. The row's event context carries its ID. */
+    const git_commit_ctx *ctx = row->impl.event_userdata;
+    return ctx->hash;
+}
+
+static void select_git_commit(wsap_ide *ide, wui_tk_widget *row)
+{
+    if (!row || row == ide->dock_git_commit) return;
+    if (ide->dock_git_commit) {
+        wui_tk_widget_set_class(ide->dock_git_commit, "ide-git-commit");
+        wui_tk_widget_set_focusable(ide->dock_git_commit, false);
+    }
+    ide->dock_git_commit = row;
+    copy_str(ide->git_history_selected, sizeof(ide->git_history_selected), git_row_hash(row));
+    wui_tk_widget_set_class(row, "ide-git-commit active");
+    wui_tk_widget_set_focusable(row, true);
+}
+
+void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash)
+{
+    if (!ide || !hash || !*hash || !strcmp(hash, ide->git_history_selected)) return;
+    if (!ide->dock_git_commit) {
+        copy_str(ide->git_history_selected, sizeof(ide->git_history_selected), hash);
+        return;
+    }
+    wui_tk_widget *list = ide->dock_git_commit->parent;
+    for (wui_tk_widget *row = list->first_child; row; row = row->next_sibling) {
+        if (!strcmp(hash, git_row_hash(row))) {
+            select_git_commit(ide, row);
+            wui_tk_widget_scroll_into_view(row);
+            return;
+        }
+    }
+}
+
+bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action)
+{
+    wui_tk_widget *row = ide ? ide->dock_git_commit : NULL;
+    if (!row || !wui_tk_widget_has_focus(row)) return false;
+    switch (action) {
+    case WSAP_ACT_MENU_SELECT_FIRST:
+    case WSAP_ACT_GIT_PANEL_FIRST_ENTRY: row = row->parent->first_child; break;
+    case WSAP_ACT_MENU_SELECT_LAST:
+    case WSAP_ACT_GIT_PANEL_LAST_ENTRY: row = row->parent->last_child; break;
+    case WSAP_ACT_MENU_SELECT_NEXT:
+    case WSAP_ACT_GIT_PANEL_NEXT_ENTRY: row = row->next_sibling; break;
+    case WSAP_ACT_MENU_SELECT_PREVIOUS:
+    case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY: row = row->prev_sibling; break;
+    case WSAP_ACT_MENU_CONFIRM:
+        wsap_ide_open_commit(ide, ide->git_history_selected);
+        return true;
+    default: return false;
+    }
+    if (row) {
+        select_git_commit(ide, row);
+        wui_tk_widget_focus(row);
+    }
+    return true;
+}
+
+static bool git_commit_event(wui_tk_widget *row, const wui_tk_ui_event *ev, void *ud)
+{
+    git_commit_ctx *ctx = ud;
+    wsap_ide *ide = ctx->ide;
+    if (ev->kind == WUI_TK_EVENT_FOCUS_IN) {
+        ide->focus_part = WSAP_FOCUS_GIT_PANEL;
+    } else if (ev->kind == WUI_TK_EVENT_KEY && ev->data.key.pressed) {
+        wsap_action_id action;
+        switch (ev->data.key.key) {
+        case WUI_TK_UI_KEY_UP: action = WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY; break;
+        case WUI_TK_UI_KEY_DOWN: action = WSAP_ACT_GIT_PANEL_NEXT_ENTRY; break;
+        case WUI_TK_UI_KEY_HOME: action = WSAP_ACT_GIT_PANEL_FIRST_ENTRY; break;
+        case WUI_TK_UI_KEY_END: action = WSAP_ACT_GIT_PANEL_LAST_ENTRY; break;
+        case WUI_TK_UI_KEY_ENTER:
+        case WUI_TK_UI_KEY_KP_ENTER: action = WSAP_ACT_MENU_CONFIRM; break;
+        default: return false;
+        }
+        return wsap_panels_git_history_action(ide, action);
+    } else if (ev->kind == WUI_TK_EVENT_POINTER) {
+        const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->button != WUI_TK_POINTER_BUTTON_PRIMARY) return false;
+        if (p->kind == WUI_TK_POINTER_PRESS) {
+            select_git_commit(ide, row);
+            wui_tk_widget_focus(row);
+            wui_tk_widget_capture_pointer(row);
+            return true;
+        }
+        if (p->kind == WUI_TK_POINTER_RELEASE && wui_tk_widget_is_captured(row)) {
+            wui_tk_widget_release_pointer(row);
+            if (wui_tk_rect2i_contains(row->bounds, p->pos))
+                wsap_ide_open_commit(ide, ctx->hash);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void git_commit_label(wui_tk_widget *parent, const char *text, const char *cls)
+{
+    wui_tk_label *label = wui_tk_label_new(parent, text);
+    if (!label) return;
+    wui_tk_label_set_wrap(label, WUI_TK_LABEL_ELLIPSIS);
+    wui_tk_widget_set_class(wui_tk_label_widget(label), cls);
+    wui_tk_widget_set_pointer_transparent(wui_tk_label_widget(label), true);
+}
+
+static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
+                                         const wsap_git_commit_info *commit)
+{
+    git_commit_ctx *ctx = malloc(sizeof(*ctx));
+    if (!ctx) return NULL;
+    ctx->ide = ide;
+    copy_str(ctx->hash, sizeof(ctx->hash), commit->hash);
+    wui_tk_widget *row = wui_tk_column_new(list);
+    if (!row) {
+        free(ctx);
+        return NULL;
+    }
+    wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
+    wui_tk_widget_set_event_handler(row, git_commit_event, ctx);
+    wui_tk_widget_set_class(row, "ide-git-commit");
+    const char *subject = commit->summary && *commit->summary ? commit->summary : "(no message)";
+    const char *author = commit->author ? commit->author : "";
+    char date[24] = "";
+    struct tm tm;
+    time_t when = (time_t)commit->timestamp;
+    if (localtime_r(&when, &tm)) strftime(date, sizeof(date), "%Y-%m-%d", &tm);
+    char tip[1024];
+    snprintf(tip, sizeof(tip), "%s  ·  %s  ·  %s\n%s", commit->short_hash, author, date, subject);
+    wui_tk_widget_set_tooltip(row, tip);
+    wui_tk_widget_set_accessible_name(row, tip);
+    git_commit_label(row, subject, "ide-git-subject");
+    wui_tk_widget *meta = wui_tk_row_new(row);
+    if (meta) {
+        wui_tk_widget_set_class(meta, "ide-git-meta");
+        wui_tk_widget_set_pointer_transparent(meta, true);
+        git_commit_label(meta, commit->short_hash, "ide-git-hash");
+        git_commit_label(meta, author, "ide-git-author");
+        git_commit_label(meta, date, "ide-git-date");
+    }
+    return row;
 }
 
 static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
@@ -4069,14 +4182,18 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
 
     wui_tk_widget *tabs = wui_tk_row_new(parent);
     wui_tk_widget_set_class(tabs, "ide-dock-header");
-    add_btn(tabs, "Changes", ide->git_tab == 0 ? "ide-dock-tab active" : "ide-dock-tab",
+    add_btn(tabs, "Changes", ide->git_tab == 0 ? "ide-dock-tab ide-git-tab active" : "ide-dock-tab",
             git_tab_cb, ide, 0u);
-    add_btn(tabs, "History", ide->git_tab == 1 ? "ide-dock-tab active" : "ide-dock-tab",
+    add_btn(tabs, "History", ide->git_tab == 1 ? "ide-dock-tab ide-git-tab active" : "ide-dock-tab",
             git_tab_cb, ide, 1u);
 
     wui_tk_widget *tsp = wui_tk_row_new(tabs);
     if (tsp) {
         wui_tk_widget_set_class(tsp, "ide-spacer");
+    }
+    if (ide->git_tab == 1) {
+        add_panel_action_btn(tabs, "Open Commit Graph", WSAP_ICON_OPEN_IN_TAB, "ide-icon-btn",
+                             "Open Commit Graph in Tab", wsap_ide_open_git_graph, ide);
     }
     char branch_name[64] = { 0 };
     const char *branch_lbl = "Branches";
@@ -4170,7 +4287,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
                     wui_tk_widget_set_destroy_observer(hdr, free_ud_cb, sctx);
                 }
                 wsap_icon_add_widget(ide->icon_cache, hdr,
-                                     collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
+                                     collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL : WSAP_ICON_CHEVRON_DOWN_SMALL,
                                      chev_col, 12u, "ide-tree-chev");
                 wui_tk_label *sl = wui_tk_label_new(hdr, sec_names[sec]);
                 if (sl) {
@@ -4235,17 +4352,12 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
             add_empty_state(list, "No commit history");
             return;
         }
+        wui_tk_widget *selected = NULL;
         for (size_t i = 0u; i < count; i++) {
-            char line[320];
-            snprintf(line, sizeof(line), "%.8s  %.140s  (%.48s)",
-                     commits[i].short_hash,
-                     commits[i].summary ? commits[i].summary : "",
-                     commits[i].author ? commits[i].author : "");
-            wui_tk_label *lbl = wui_tk_label_new(list, line);
-            if (lbl) {
-                wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-row");
-            }
+            wui_tk_widget *row = add_git_commit_row(ide, list, &commits[i]);
+            if (row && !strcmp(commits[i].hash, ide->git_history_selected)) selected = row;
         }
+        select_git_commit(ide, selected ? selected : list->first_child);
         wsap_git_commits_free(commits, count);
     }
 }
@@ -4628,9 +4740,9 @@ static void build_left_outline(wsap_ide *ide, wui_tk_widget *parent)
                 cctx->ide = ide;
                 cctx->idx = i;
                 const char *chev_label = collapsed ? "Expand" : "Collapse";
-                wui_tk_button *chev = add_svg_btn(
+                wui_tk_button *chev = add_svg_btn(ide,
                     row, chev_label,
-                    collapsed ? WUI_TK_SVG_CHEVRON_RIGHT : WUI_TK_SVG_CHEVRON_DOWN,
+                    collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
                     "ide-icon-btn", chev_label, outline_chev_btn_cb, cctx, 0u);
                 if (chev) {
                     wui_tk_widget_set_destroy_observer(wui_tk_button_widget(chev),
@@ -5493,12 +5605,12 @@ static void build_bottom_term_tabs(wsap_ide *ide, wui_tk_widget *parent)
                  (dt->term && dt->term->exited) ? " (exited)" : "");
         wui_tk_label_new(chip, label);
 
-        add_svg_btn(chip, "Close Terminal", WUI_TK_SVG_CLOSE,
+        add_svg_btn(ide, chip, "Close Terminal", WSAP_ICON_CLOSE,
                     "ide-term-tab-close", "Close Terminal",
                     dock_term_tab_close_click, ide, (uintptr_t)i);
     }
 
-    add_svg_btn(strip, "New Terminal", WUI_TK_SVG_PLUS, "ide-icon-btn",
+    add_svg_btn(ide, strip, "New Terminal", WSAP_ICON_PLUS, "ide-icon-btn",
                 "New Terminal", new_dock_term_cb, ide, 0u);
 }
 
@@ -6161,21 +6273,21 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
 {
     wui_tk_widget *bar = wui_tk_row_new(parent);
     wui_tk_widget_set_class(bar, "ide-dock-header");
-    add_svg_btn(bar, "Start", WUI_TK_SVG_PLAY, "ide-icon-btn", "Start Debugging",
+    add_svg_btn(ide, bar, "Start", WSAP_ICON_PLAY, "ide-icon-btn", "Start Debugging",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_START);
-    add_svg_btn(bar, "Continue", WUI_TK_SVG_CONTINUE, "ide-icon-btn", "Continue",
+    add_svg_btn(ide, bar, "Continue", WSAP_ICON_CONTINUE, "ide-icon-btn", "Continue",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_CONTINUE);
-    add_svg_btn(bar, "Pause", WUI_TK_SVG_PAUSE, "ide-icon-btn", "Pause",
+    add_svg_btn(ide, bar, "Pause", WSAP_ICON_PAUSE, "ide-icon-btn", "Pause",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_PAUSE);
-    add_svg_btn(bar, "Step Over", WUI_TK_SVG_STEP_OVER, "ide-icon-btn", "Step Over",
+    add_svg_btn(ide, bar, "Step Over", WSAP_ICON_STEP_OVER, "ide-icon-btn", "Step Over",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_STEP_OVER);
-    add_svg_btn(bar, "Step Into", WUI_TK_SVG_STEP_INTO, "ide-icon-btn", "Step Into",
+    add_svg_btn(ide, bar, "Step Into", WSAP_ICON_STEP_INTO, "ide-icon-btn", "Step Into",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_STEP_INTO);
-    add_svg_btn(bar, "Step Out", WUI_TK_SVG_STEP_OUT, "ide-icon-btn", "Step Out",
+    add_svg_btn(ide, bar, "Step Out", WSAP_ICON_STEP_OUT, "ide-icon-btn", "Step Out",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_STEP_OUT);
-    add_svg_btn(bar, "Stop", WUI_TK_SVG_STOP, "ide-icon-btn", "Stop",
+    add_svg_btn(ide, bar, "Stop", WSAP_ICON_STOP, "ide-icon-btn", "Stop",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_STOP);
-    add_svg_btn(bar, "Rerun", WUI_TK_SVG_RESTART, "ide-icon-btn", "Rerun",
+    add_svg_btn(ide, bar, "Rerun", WSAP_ICON_RESTART, "ide-icon-btn", "Rerun",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_RERUN);
 
     wui_tk_widget *list = wui_tk_column_new(parent);
@@ -6262,14 +6374,14 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
             wui_tk_widget_set_event_handler(vhdr, debug_vars_sec_event_cb, ide);
             wsap_icon_add_widget(ide->icon_cache, vhdr,
                                  vars_collapsed
-                                     ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
+                                     ? WSAP_ICON_CHEVRON_RIGHT_SMALL : WSAP_ICON_CHEVRON_DOWN_SMALL,
                                  chev_col, 12u, "ide-tree-chev");
             wui_tk_label *vl = wui_tk_label_new(vhdr, "Variables");
             if (vl) {
                 wui_tk_widget_set_class(wui_tk_label_widget(vl), "ide-tree-dir");
             }
             if (has_parent) {
-                add_svg_btn(vhdr, "Up", WUI_TK_SVG_ARROW_UP, "ide-icon-btn",
+                add_svg_btn(ide, vhdr, "Up", WSAP_ICON_ARROW_UP, "ide-icon-btn",
                             "Up One Level", debug_vars_up_cb, ide, 0u);
             }
         }
@@ -6298,8 +6410,8 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
                 if (vars[i].variables_ref > 0) {
                     bool collapsed = debug_ref_is_collapsed(ps, vars[i].variables_ref);
                     wsap_icon_add_widget(ide->icon_cache, vrow,
-                                         collapsed ? WSAP_ICON_CHEVRON_RIGHT
-                                                   : WSAP_ICON_CHEVRON_DOWN,
+                                         collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL
+                                                   : WSAP_ICON_CHEVRON_DOWN_SMALL,
                                          chev_col, 12u, "ide-tree-chev");
                 } else {
                     wui_tk_widget *sp = wui_tk_row_new(vrow);
@@ -6333,7 +6445,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     wui_tk_input_set_placeholder(win, "Add watch expression...");
     wui_tk_input_on_submit(win, watch_submit_cb, ide);
     ide->dock_watch_input = win;
-    add_svg_btn(wrow, "Add Watch", WUI_TK_SVG_PLUS, "ide-icon-btn",
+    add_svg_btn(ide, wrow, "Add Watch", WSAP_ICON_PLUS, "ide-icon-btn",
                 "Add Watch", watch_add_btn_cb, ide, 0u);
 
     size_t wc = wsap_dap_watch_count(ide->dap);
@@ -6341,7 +6453,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_widget *row = wui_tk_row_new(list);
         wui_tk_widget_set_class(row, "ide-row");
         wui_tk_label_new(row, wsap_dap_watch_get(ide->dap, i));
-        add_svg_btn(row, "Remove Watch", WUI_TK_SVG_TRASH, "ide-icon-btn",
+        add_svg_btn(ide, row, "Remove Watch", WSAP_ICON_TRASH, "ide-icon-btn",
                     "Remove Watch", watch_remove_cb, ide, (uintptr_t)i);
     }
 }
@@ -6839,6 +6951,8 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
                            wui_tk_widget_has_focus(body->last_child);
     bool refocus_terminal = active_panel == WSAP_PANEL_TERMINAL && ide->dock_term_view &&
                             wui_tk_widget_has_focus(&ide->dock_term_view->widget);
+    bool refocus_history = active_panel == WSAP_PANEL_GIT &&
+                           wui_tk_widget_has_focus(ide->dock_git_commit);
     detach_dock_terms_in(ide, body);
     clear_stale_dock_refs(ide, body);
     wsap_ui_clear_children(body);
@@ -6887,9 +7001,9 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
         }
         const char *shown_title = title ? title : "Panel";
         wui_tk_widget_set_tooltip(tab, shown_title);
-        wui_tk_svg_icon_id svg_icon = dock_panel_svg_icon(pid);
-        if (svg_icon != WUI_TK_SVG_NONE) {
-            add_dock_tab_icon(tab, svg_icon, shown_title, is_active);
+        wsap_icon_id svg_icon = dock_panel_icon(pid);
+        if (svg_icon != WSAP_ICON_NONE) {
+            add_dock_tab_icon(ide, tab, svg_icon, shown_title, is_active);
         } else {
             wui_tk_label_new(tab, shown_title);
         }
@@ -6904,20 +7018,20 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
             size_t active_idx = ide->dock_term_active < ide->dock_term_count
                 ? ide->dock_term_active : 0u;
             bool has_split = (ide->dock_terms[active_idx].split_view != NULL);
-            add_svg_btn(hdr, has_split ? "Close Split Terminal" : "Split Terminal",
-                        WUI_TK_SVG_SPLIT,
+            add_svg_btn(ide, hdr, has_split ? "Close Split Terminal" : "Split Terminal",
+                        WSAP_ICON_SPLIT,
                         has_split ? "ide-icon-btn active" : "ide-icon-btn",
                         has_split ? "Close Split Terminal"
                                   : "Split Terminal Side by Side",
                         dock_term_split_cb, ide, 0u);
         }
-        add_svg_btn(hdr, "New Terminal", WUI_TK_SVG_PLUS, "ide-icon-btn",
+        add_svg_btn(ide, hdr, "New Terminal", WSAP_ICON_PLUS, "ide-icon-btn",
                     "New Terminal", new_dock_term_cb, ide, 0u);
-        add_svg_btn(hdr, "Open Terminal in Editor Tab", WUI_TK_SVG_EXPAND,
+        add_svg_btn(ide, hdr, "Open Terminal in Editor Tab", WSAP_ICON_OPEN_IN_TAB,
                     "ide-icon-btn", "Open Terminal in Editor Tab",
                     popout_dock_term_cb, ide, 0u);
     } else if (active_panel == WSAP_PANEL_PROBLEMS) {
-        add_svg_btn(hdr, "Open Problems in Editor Tab", WUI_TK_SVG_EXPAND,
+        add_svg_btn(ide, hdr, "Open Problems in Editor Tab", WSAP_ICON_OPEN_IN_TAB,
                     "ide-icon-btn", "Open Problems in Editor Tab",
                     open_problems_tab_cb, ide, 0u);
     }
@@ -6927,8 +7041,8 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
         if (cctx) {
             cctx->ide = ide;
             cctx->dock = (int)dock;
-            wui_tk_button *close_btn = add_svg_btn(
-                hdr, "Close Panel", WUI_TK_SVG_CLOSE, "ide-icon-btn",
+            wui_tk_button *close_btn = add_svg_btn(ide,
+                hdr, "Close Panel", WSAP_ICON_CLOSE, "ide-icon-btn",
                 "Close Panel", close_dock_btn_cb, cctx, 0u);
             if (close_btn) {
                 wui_tk_widget_set_destroy_observer(wui_tk_button_widget(close_btn),
@@ -6970,6 +7084,7 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
     }
 
     if (refocus_terminal) wui_tk_widget_focus(&ide->dock_term_view->widget);
+    else if (refocus_history && ide->dock_git_commit) wui_tk_widget_focus(ide->dock_git_commit);
     else if (refocus_content) wui_tk_widget_focus(content);
     if (dock == WSAP_DOCK_LEFT && ide->window && ide->modal_kind == WSAP_MODAL_NONE) {
         wui_tk_surface *surf = wui_tk_yasl_ui_surface(ide->window);
@@ -7391,7 +7506,7 @@ static void add_settings_fps_overlay(wui_tk_widget *parent, wsap_ide *ide)
             wui_tk_color chev_col = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(130, 136, 148);
             wsap_icon_add_widget(ide->icon_cache, head,
                                  fps_expanded
-                                     ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
+                                     ? WSAP_ICON_CHEVRON_DOWN_SMALL : WSAP_ICON_CHEVRON_RIGHT_SMALL,
                                  chev_col, 12u, "ide-tree-chev");
             wui_tk_label *lbl = wui_tk_label_new(head, "Performance Overlay");
             if (lbl) {
@@ -7525,14 +7640,14 @@ static void add_stepper_controls(wui_tk_widget *ctrl, const char *value_text,
         return;
     }
     wui_tk_widget_set_class(grp, "ide-stepper");
-    add_svg_btn(grp, "Decrease", WUI_TK_SVG_MINUS, "ide-stepper-btn",
+    add_svg_btn(ide, grp, "Decrease", WSAP_ICON_MINUS, "ide-stepper-btn",
                 "Decrease", settings_step_cb, ide, (uintptr_t)dec_id);
     wui_tk_widget *val_box = wui_tk_row_new(grp);
     if (val_box) {
         wui_tk_widget_set_class(val_box, "ide-stepper-val");
         wui_tk_label_new(val_box, value_text);
     }
-    add_svg_btn(grp, "Increase", WUI_TK_SVG_PLUS, "ide-stepper-btn",
+    add_svg_btn(ide, grp, "Increase", WSAP_ICON_PLUS, "ide-stepper-btn",
                 "Increase", settings_step_cb, ide, (uintptr_t)inc_id);
 }
 
@@ -7745,7 +7860,7 @@ static void rebuild_settings_root(wsap_ide *ide, wui_tk_widget *root)
         wui_tk_widget *ictrl = add_settings_row(
             body, "Icon Pack", "File and folder icon theme displayed in tabs and sidebar");
         const char *ipname = (ide->icon_pack && wsap_icon_pack_name(ide->icon_pack))
-            ? wsap_icon_pack_name(ide->icon_pack) : "Built-in";
+            ? wsap_icon_pack_name(ide->icon_pack) : "Codicons (built-in)";
         add_btn(ictrl, ipname, "ide-btn-compact", open_icon_pack_picker_cb, ide, 0u);
         add_settings_toggle(body, "Dark Mode",
                             "Switch between dark and light variants of the active theme",
@@ -8090,9 +8205,9 @@ static void refresh_keymap_list(wsap_ide *ide, wui_tk_widget *list)
         if (al) {
             wui_tk_widget_set_class(wui_tk_label_widget(al), "ide-km-action");
         }
-        add_svg_btn(row, "Edit Binding", WUI_TK_SVG_EDIT, "ide-icon-btn",
+        add_svg_btn(ide, row, "Edit Binding", WSAP_ICON_EDIT, "ide-icon-btn",
                     "Edit Binding", keymap_edit_cb, ide, (uintptr_t)bidx);
-        add_svg_btn(row, "Delete Binding", WUI_TK_SVG_TRASH, "ide-icon-btn",
+        add_svg_btn(ide, row, "Delete Binding", WSAP_ICON_TRASH, "ide-icon-btn",
                     "Delete Binding", keymap_delete_cb, ide, (uintptr_t)bidx);
     }
 }
@@ -8153,7 +8268,7 @@ wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide)
              wrn_total, wrn_total == 1u ? "" : "s");
     wui_tk_label *title = wui_tk_label_new(hdr, summary);
     if (title) wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-tree-title");
-    add_svg_btn(hdr, "Refresh", WUI_TK_SVG_REFRESH, "ide-icon-btn",
+    add_svg_btn(ide, hdr, "Refresh", WSAP_ICON_REFRESH, "ide-icon-btn",
                 "Refresh", diag_tab_refresh_cb, ide, 0u);
 
     wui_tk_widget *list = wui_tk_column_new(root);

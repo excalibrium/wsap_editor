@@ -7,12 +7,15 @@
 #include <wui_tk/scene.h>
 
 struct wui_tk_widget;
+struct wui_tk_button;
+struct wui_tk_paint_context;
 struct wsap_theme;
 struct wsap_icon_pack;
 
-/* Built-in stroke icons cached by icon ID, tint color, and pixel size. */
+/* Built-in icons shared by the toolbar, tabs, panels and editor. */
 typedef enum wsap_icon_id {
-    WSAP_ICON_CHEVRON_RIGHT = 0,
+    WSAP_ICON_NONE = -1,
+    WSAP_ICON_CHEVRON_RIGHT,
     WSAP_ICON_CHEVRON_DOWN,
     WSAP_ICON_FOLDER,
     WSAP_ICON_FOLDER_OPEN,
@@ -28,16 +31,61 @@ typedef enum wsap_icon_id {
     WSAP_ICON_FILE_IMAGE,
     WSAP_ICON_FILE_DB,
     WSAP_ICON_FILE_GIT,
+    WSAP_ICON_DIFF,
     WSAP_ICON_FILE_LOCK,
     WSAP_ICON_FILE_CONFIG,
     WSAP_ICON_FILE_ARCHIVE,
     WSAP_ICON_FILE_GEAR,
+    WSAP_ICON_FILE_MARKDOWN,
+    WSAP_ICON_FILE_NOTEBOOK,
+    WSAP_ICON_FILE_TABLE,
     WSAP_ICON_DIAGNOSTICS,
     WSAP_ICON_FILE_PLUS,
     WSAP_ICON_FOLDER_PLUS,
     WSAP_ICON_FOLDER_MINUS,
     WSAP_ICON_REFRESH,
     WSAP_ICON_COLLAPSE,
+    WSAP_ICON_EXPAND,
+    WSAP_ICON_CLOSE,
+    WSAP_ICON_PLUS,
+    WSAP_ICON_MINUS,
+    WSAP_ICON_SIDEBAR,
+    WSAP_ICON_SIDEBAR_OFF,
+    WSAP_ICON_KEYMAP,
+    WSAP_ICON_PINNED,
+    WSAP_ICON_PALETTE,
+    WSAP_ICON_MINIMIZE,
+    WSAP_ICON_MAXIMIZE,
+    WSAP_ICON_RESTORE,
+    WSAP_ICON_ARROW_UP,
+    WSAP_ICON_ARROW_DOWN,
+    WSAP_ICON_DEBUG,
+    WSAP_ICON_PLAY,
+    WSAP_ICON_CONTINUE,
+    WSAP_ICON_PAUSE,
+    WSAP_ICON_STOP,
+    WSAP_ICON_STEP_OVER,
+    WSAP_ICON_STEP_INTO,
+    WSAP_ICON_STEP_OUT,
+    WSAP_ICON_RESTART,
+    WSAP_ICON_SEARCH,
+    WSAP_ICON_FILTER,
+    WSAP_ICON_EDIT,
+    WSAP_ICON_TRASH,
+    WSAP_ICON_SPLIT,
+    WSAP_ICON_OUTLINE,
+    WSAP_ICON_MENU,
+    WSAP_ICON_ROOTS,
+    WSAP_ICON_CONSOLE,
+    WSAP_ICON_PROBLEMS,
+    WSAP_ICON_CALL_HIERARCHY,
+    WSAP_ICON_OPEN_IN_TAB,
+    WSAP_ICON_CASE_SENSITIVE,
+    WSAP_ICON_WHOLE_WORD,
+    WSAP_ICON_REGEX,
+    WSAP_ICON_LIGHTBULB,
+    WSAP_ICON_CHEVRON_RIGHT_SMALL,
+    WSAP_ICON_CHEVRON_DOWN_SMALL,
     WSAP_ICON_COUNT,
 } wsap_icon_id;
 
@@ -59,6 +107,17 @@ bool wsap_icon_cache_get(wsap_icon_cache *cache,
                          wui_tk_color color,
                          uint32_t size_px,
                          wui_tk_image_ref *out_ref);
+
+/* Draws an icon at the center of box in widget-local device pixels.
+ * Returns false if the icon is unavailable so the caller can draw a fallback. */
+bool wsap_icon_paint(wsap_icon_cache *cache, struct wui_tk_paint_context *paint,
+                     wsap_icon_id id, wui_tk_rect2i box, wui_tk_color color);
+
+/* Sets a centered 16 logical pixel icon on a button. Keeps the button's text,
+ * tooltip and input behavior. The button borrows cache until destruction.
+ * Pass WSAP_ICON_NONE to restore the text, or NULL for cache to use the
+ * toolkit's fallback icon. */
+void wsap_icon_set_button(wsap_icon_cache *cache, struct wui_tk_button *button, wsap_icon_id id);
 
 /* Maps a filename or path to a semantic file icon and theme-tinted color.
  * Strips directory prefixes before matching extensions and exact names. */

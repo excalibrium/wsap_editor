@@ -13,14 +13,17 @@
 #include <librsvg/rsvg.h>
 #endif
 
+#include <wui_tk/dpi.h>
 #include <wui_tk/widgets.h>
+
+#include "codicons.h"
 
 #include "ide/icon_pack.h"
 #include "ide/viewers.h"
 #include "ui/theme.h"
 
 typedef struct icon_cache_entry {
-    wsap_icon_id id;
+    struct icon_cache_entry *next;
     uint32_t argb_key;
     uint32_t size_px;
     uint32_t *pixels;
@@ -35,10 +38,18 @@ typedef struct icon_path_entry {
     uint64_t gen;
 } icon_path_entry;
 
+/* Buttons using the same icon share their paint callback and cache binding.
+ * Keep widget userdata and destroy observers available for click handlers. */
+typedef struct icon_button {
+    wui_tk_widget_ops ops;
+    const wui_tk_widget_ops *base;
+    wsap_icon_cache *cache;
+    wsap_icon_id id;
+} icon_button;
+
 struct wsap_icon_cache {
-    icon_cache_entry *entries;
-    size_t count;
-    size_t cap;
+    icon_cache_entry *entries[WSAP_ICON_COUNT];
+    icon_button buttons[WSAP_ICON_COUNT];
     icon_path_entry *path_entries;
     size_t path_count;
     size_t path_cap;
@@ -46,110 +57,84 @@ struct wsap_icon_cache {
     uint64_t next_gen;
 };
 
-static const char *icon_svg_body(wsap_icon_id id)
-{
-    /* Authored on a 16x16 grid with half-pixel stroke centers so horizontal and
-     * vertical edges align cleanly at 16 px without blurring across pixels. */
-    switch (id) {
-    case WSAP_ICON_CHEVRON_RIGHT:
-        return "<path d=\"m6 3.5 4.5 4.5L6 12.5\"/>";
-    case WSAP_ICON_CHEVRON_DOWN:
-        return "<path d=\"m3.5 6 4.5 4.5L12.5 6\"/>";
-    case WSAP_ICON_FOLDER:
-        return "<path d=\"M1.5 3.5a1 1 0 0 1 1-1h3.2l1.3 2h6.5a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z\"/>";
-    case WSAP_ICON_FOLDER_OPEN:
-        return "<path d=\"M1.5 13.5v-10a1 1 0 0 1 1-1h3.2l1.3 2h5.5a1 1 0 0 1 1 1v2\"/>"
-               "<path d=\"M1.5 13.5 3.1 8.2a1 1 0 0 1 1-.7h9.7a.7.7 0 0 1 .67.9l-1.47 4.4a1 1 0 0 1-.95.7Z\"/>";
-    case WSAP_ICON_FILE:
-        return "<path d=\"M9.5 1.5h-5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-8Z\"/>"
-               "<path d=\"M9.5 1.5v4h4\"/>";
-    case WSAP_ICON_FILE_CODE:
-        return "<path d=\"M9.5 1.5h-6a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-8Z\"/>"
-               "<path d=\"M9.5 1.5v4h4\"/>"
-               "<path d=\"m6.6 8.3-1.6 1.7 1.6 1.7\"/>"
-               "<path d=\"m9.4 11.7 1.6-1.7-1.6-1.7\"/>";
-    case WSAP_ICON_FILE_PYTHON:
-        return "<path d=\"M8 1.5c-2 0-2 1-2 2v1.5h4V3.5c0-1-.4-2-2-2Z\"/>"
-               "<path d=\"M6 5H4a1.5 1.5 0 0 0-1.5 1.5v2A1.5 1.5 0 0 0 4 10h1.5V8.5A1.5 1.5 0 0 1 7 7h3\"/>"
-               "<path d=\"M8 14.5c2 0 2-1 2-2V11H6v1.5c0 1 .4 2 2 2Z\"/>"
-               "<path d=\"M10 11h2a1.5 1.5 0 0 0 1.5-1.5v-2A1.5 1.5 0 0 0 12 6h-1.5\"/>";
-    case WSAP_ICON_FILE_BRACKETS:
-        return "<path d=\"M6 2.5H3.5v11H6\"/>"
-               "<path d=\"M10 2.5h2.5v11H10\"/>"
-               "<path d=\"M6.5 8h3\"/>";
-    case WSAP_ICON_FILE_HTML:
-        return "<path d=\"m5 4.5-3.5 3.5L5 11.5\"/>"
-               "<path d=\"m11 4.5 3.5 3.5L11 11.5\"/>"
-               "<path d=\"m9.3 2.5-2.6 11\"/>";
-    case WSAP_ICON_FILE_HASH:
-        return "<path d=\"M2.5 5.5h11\"/>"
-               "<path d=\"M2.5 10.5h11\"/>"
-               "<path d=\"m6.8 2.5-1.6 11\"/>"
-               "<path d=\"m10.8 2.5-1.6 11\"/>";
-    case WSAP_ICON_FILE_TERMINAL:
-        return "<path d=\"m2.5 4.5 4 3.5-4 3.5\"/>"
-               "<path d=\"M7.5 12.5h6\"/>";
-    case WSAP_ICON_FILE_TEXT:
-        return "<path d=\"M9.5 1.5h-6a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-8Z\"/>"
-               "<path d=\"M9.5 1.5v4h4\"/>"
-               "<path d=\"M5 6.5h2.5\"/><path d=\"M5 9.5h6\"/><path d=\"M5 11.5h6\"/>";
-    case WSAP_ICON_FILE_BRACES:
-        return "<path d=\"M6 2.5h-.8a1.2 1.2 0 0 0-1.2 1.2v2.6c0 .9-.6 1.7-1.5 1.7.9 0 1.5.8 1.5 1.7v2.6a1.2 1.2 0 0 0 1.2 1.2H6\"/>"
-               "<path d=\"M10 2.5h.8a1.2 1.2 0 0 1 1.2 1.2v2.6c0 .9.6 1.7 1.5 1.7-.9 0-1.5.8-1.5 1.7v2.6a1.2 1.2 0 0 1-1.2 1.2H10\"/>";
-    case WSAP_ICON_FILE_IMAGE:
-        return "<rect x=\"1.5\" y=\"2.5\" width=\"13\" height=\"11\" rx=\"1.5\"/>"
-               "<circle cx=\"5.5\" cy=\"6\" r=\"1.2\"/>"
-               "<path d=\"m14.5 10.5-3-3-6.5 6\"/>";
-    case WSAP_ICON_FILE_DB:
-        return "<ellipse cx=\"8\" cy=\"4\" rx=\"5.5\" ry=\"2\"/>"
-               "<path d=\"M2.5 4v8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2V4\"/>"
-               "<path d=\"M2.5 8c0 1.1 2.46 2 5.5 2s5.5-.9 5.5-2\"/>";
-    case WSAP_ICON_FILE_GIT:
-        return "<path d=\"M4.5 4.5v7\"/>"
-               "<circle cx=\"11.5\" cy=\"4.5\" r=\"2\"/>"
-               "<circle cx=\"4.5\" cy=\"11.5\" r=\"2\"/>"
-               "<path d=\"M11.5 6.5a5 5 0 0 1-5 5\"/>";
-    case WSAP_ICON_FILE_LOCK:
-        return "<rect x=\"2.5\" y=\"6.5\" width=\"11\" height=\"7\" rx=\"1.2\"/>"
-               "<path d=\"M5.5 6.5v-2a2.5 2.5 0 0 1 5 0v2\"/>";
-    case WSAP_ICON_FILE_CONFIG:
-        return "<path d=\"M2 2.5h6.5\"/><path d=\"M12.5 2.5H14\"/><circle cx=\"10.5\" cy=\"2.5\" r=\"1.5\"/>"
-               "<path d=\"M2 7.5h2\"/><path d=\"M8 7.5h6\"/><circle cx=\"6\" cy=\"7.5\" r=\"1.5\"/>"
-               "<path d=\"M2 12.5h6.5\"/><path d=\"M12.5 12.5H14\"/><circle cx=\"10.5\" cy=\"12.5\" r=\"1.5\"/>";
-    case WSAP_ICON_FILE_ARCHIVE:
-        return "<rect x=\"1.5\" y=\"2.5\" width=\"13\" height=\"3\" rx=\".7\"/>"
-               "<path d=\"M2.5 5.5v7a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-7\"/>"
-               "<path d=\"M6.5 9h3\"/>";
-    case WSAP_ICON_FILE_GEAR:
-        return "<circle cx=\"8\" cy=\"8\" r=\"2.8\"/>"
-               "<path d=\"M8 1.5v2\"/><path d=\"M8 12.5v2\"/>"
-               "<path d=\"M1.5 8h2\"/><path d=\"M12.5 8h2\"/>"
-               "<path d=\"m3.4 3.4 1.4 1.4\"/><path d=\"m11.2 11.2 1.4 1.4\"/>"
-               "<path d=\"m3.4 12.6 1.4-1.4\"/><path d=\"m11.2 4.8 1.4-1.4\"/>";
-    case WSAP_ICON_DIAGNOSTICS:
-        return "<path d=\"M7.65 2.4 1.9 12.2a1 1 0 0 0 .87 1.3h11.46a1 1 0 0 0 .87-1.3L9.35 2.4a1 1 0 0 0-1.7 0Z\"/>"
-               "<path d=\"M8.5 6.2v3\"/><path d=\"M8.5 11.2v.1\"/>";
-    case WSAP_ICON_FILE_PLUS:
-        return "<path d=\"M9.5 1.5h-5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-8Z\"/>"
-               "<path d=\"M9.5 1.5v4h4\"/>"
-               "<path d=\"M6 9.5h5\"/><path d=\"M8.5 7v5\"/>";
-    case WSAP_ICON_FOLDER_PLUS:
-        return "<path d=\"M1.5 3.5a1 1 0 0 1 1-1h3.2l1.3 2h6.5a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z\"/>"
-               "<path d=\"M5.5 9.5h5\"/><path d=\"M8 7v5\"/>";
-    case WSAP_ICON_FOLDER_MINUS:
-        return "<path d=\"M1.5 3.5a1 1 0 0 1 1-1h3.2l1.3 2h6.5a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1Z\"/>"
-               "<path d=\"M5.5 9.5h5\"/>";
-    case WSAP_ICON_REFRESH:
-        return "<path d=\"M13.3 8.5a5.5 5.5 0 1 1-1.6-4.4L13.5 6\"/>"
-               "<path d=\"M13.5 2.5V6H10\"/>";
-    case WSAP_ICON_COLLAPSE:
-        return "<path d=\"m5.5 1.5 2.5 2.5 2.5-2.5\"/>"
-               "<path d=\"M2.5 7.5h11\"/>"
-               "<path d=\"m5.5 13.5 2.5-2.5 2.5 2.5\"/>";
-    default:
-        return NULL;
-    }
-}
+/* The toolkit icon supplies the automatic tooltip and serves as the
+ * fallback on systems without an SVG renderer. */
+static const struct {
+    const char *svg;
+    wui_tk_svg_icon_id fallback;
+} icons[WSAP_ICON_COUNT] = {
+    [WSAP_ICON_CHEVRON_RIGHT] = { svg_chevron_right, WUI_TK_SVG_CHEVRON_RIGHT },
+    [WSAP_ICON_CHEVRON_DOWN] = { svg_chevron_down, WUI_TK_SVG_CHEVRON_DOWN },
+    [WSAP_ICON_FOLDER] = { svg_folder, WUI_TK_SVG_FOLDER },
+    [WSAP_ICON_FOLDER_OPEN] = { svg_folder_opened, WUI_TK_SVG_FOLDER },
+    [WSAP_ICON_FILE] = { svg_file, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_CODE] = { svg_file_code, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_PYTHON] = { svg_python, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_BRACKETS] = { svg_symbol_array, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_HTML] = { svg_code, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_HASH] = { svg_symbol_numeric, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_TERMINAL] = { svg_terminal, WUI_TK_SVG_TERMINAL },
+    [WSAP_ICON_FILE_TEXT] = { svg_file_text, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_BRACES] = { svg_json, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_IMAGE] = { svg_file_media, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_DB] = { svg_database, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_GIT] = { svg_git_branch, WUI_TK_SVG_GIT },
+    [WSAP_ICON_DIFF] = { svg_diff, WUI_TK_SVG_GIT },
+    [WSAP_ICON_FILE_LOCK] = { svg_lock, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_CONFIG] = { svg_settings, WUI_TK_SVG_SETTINGS },
+    [WSAP_ICON_FILE_ARCHIVE] = { svg_file_zip, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_GEAR] = { svg_gear, WUI_TK_SVG_SETTINGS },
+    [WSAP_ICON_FILE_MARKDOWN] = { svg_markdown, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_NOTEBOOK] = { svg_notebook, WUI_TK_SVG_FILE },
+    [WSAP_ICON_FILE_TABLE] = { svg_table, WUI_TK_SVG_FILE },
+    [WSAP_ICON_DIAGNOSTICS] = { svg_warning, WUI_TK_SVG_WARNING },
+    [WSAP_ICON_FILE_PLUS] = { svg_new_file, WUI_TK_SVG_FILE_PLUS },
+    [WSAP_ICON_FOLDER_PLUS] = { svg_new_folder, WUI_TK_SVG_FOLDER_PLUS },
+    [WSAP_ICON_FOLDER_MINUS] = { svg_close_folder, WUI_TK_SVG_FOLDER_MINUS },
+    [WSAP_ICON_REFRESH] = { svg_refresh, WUI_TK_SVG_REFRESH },
+    [WSAP_ICON_COLLAPSE] = { svg_collapse_all, WUI_TK_SVG_COLLAPSE },
+    [WSAP_ICON_EXPAND] = { svg_expand_all, WUI_TK_SVG_EXPAND },
+    [WSAP_ICON_CLOSE] = { svg_close, WUI_TK_SVG_CLOSE },
+    [WSAP_ICON_PLUS] = { svg_add, WUI_TK_SVG_PLUS },
+    [WSAP_ICON_MINUS] = { svg_remove, WUI_TK_SVG_MINUS },
+    [WSAP_ICON_SIDEBAR] = { svg_layout_sidebar_left, WUI_TK_SVG_SIDEBAR },
+    [WSAP_ICON_SIDEBAR_OFF] = { svg_layout_sidebar_left_off, WUI_TK_SVG_SIDEBAR },
+    [WSAP_ICON_KEYMAP] = { svg_record_keys, WUI_TK_SVG_SETTINGS },
+    [WSAP_ICON_PINNED] = { svg_pinned, WUI_TK_SVG_NONE },
+    [WSAP_ICON_PALETTE] = { svg_list_selection, WUI_TK_SVG_PALETTE },
+    [WSAP_ICON_MINIMIZE] = { svg_chrome_minimize, WUI_TK_SVG_MINIMIZE },
+    [WSAP_ICON_MAXIMIZE] = { svg_chrome_maximize, WUI_TK_SVG_MAXIMIZE },
+    [WSAP_ICON_RESTORE] = { svg_chrome_restore, WUI_TK_SVG_RESTORE },
+    [WSAP_ICON_ARROW_UP] = { svg_arrow_up, WUI_TK_SVG_ARROW_UP },
+    [WSAP_ICON_ARROW_DOWN] = { svg_arrow_down, WUI_TK_SVG_ARROW_DOWN },
+    [WSAP_ICON_DEBUG] = { svg_bug, WUI_TK_SVG_DEBUG },
+    [WSAP_ICON_PLAY] = { svg_play, WUI_TK_SVG_PLAY },
+    [WSAP_ICON_CONTINUE] = { svg_debug_continue, WUI_TK_SVG_CONTINUE },
+    [WSAP_ICON_PAUSE] = { svg_debug_pause, WUI_TK_SVG_PAUSE },
+    [WSAP_ICON_STOP] = { svg_debug_stop, WUI_TK_SVG_STOP },
+    [WSAP_ICON_STEP_OVER] = { svg_debug_step_over, WUI_TK_SVG_STEP_OVER },
+    [WSAP_ICON_STEP_INTO] = { svg_debug_step_into, WUI_TK_SVG_STEP_INTO },
+    [WSAP_ICON_STEP_OUT] = { svg_debug_step_out, WUI_TK_SVG_STEP_OUT },
+    [WSAP_ICON_RESTART] = { svg_debug_restart, WUI_TK_SVG_RESTART },
+    [WSAP_ICON_SEARCH] = { svg_search, WUI_TK_SVG_SEARCH },
+    [WSAP_ICON_FILTER] = { svg_filter, WUI_TK_SVG_FILTER },
+    [WSAP_ICON_EDIT] = { svg_edit, WUI_TK_SVG_EDIT },
+    [WSAP_ICON_TRASH] = { svg_trash, WUI_TK_SVG_TRASH },
+    [WSAP_ICON_SPLIT] = { svg_split_horizontal, WUI_TK_SVG_SPLIT },
+    [WSAP_ICON_OUTLINE] = { svg_list_tree, WUI_TK_SVG_OUTLINE },
+    [WSAP_ICON_MENU] = { svg_menu, WUI_TK_SVG_MENU },
+    [WSAP_ICON_ROOTS] = { svg_root_folder, WUI_TK_SVG_FOLDER },
+    [WSAP_ICON_CONSOLE] = { svg_debug_console, WUI_TK_SVG_TERMINAL },
+    [WSAP_ICON_PROBLEMS] = { svg_error, WUI_TK_SVG_WARNING },
+    [WSAP_ICON_CALL_HIERARCHY] = { svg_type_hierarchy, WUI_TK_SVG_OUTLINE },
+    [WSAP_ICON_OPEN_IN_TAB] = { svg_open_in_window, WUI_TK_SVG_EXPAND },
+    [WSAP_ICON_CASE_SENSITIVE] = { svg_case_sensitive, WUI_TK_SVG_NONE },
+    [WSAP_ICON_WHOLE_WORD] = { svg_whole_word, WUI_TK_SVG_NONE },
+    [WSAP_ICON_REGEX] = { svg_regex, WUI_TK_SVG_NONE },
+    [WSAP_ICON_LIGHTBULB] = { svg_lightbulb_compact, WUI_TK_SVG_NONE },
+    [WSAP_ICON_CHEVRON_RIGHT_SMALL] = { svg_chevron_right_compact, WUI_TK_SVG_CHEVRON_RIGHT },
+    [WSAP_ICON_CHEVRON_DOWN_SMALL] = { svg_chevron_down_compact, WUI_TK_SVG_CHEVRON_DOWN },
+};
 
 wsap_icon_cache *wsap_icon_cache_create(void)
 {
@@ -188,12 +173,42 @@ void wsap_icon_cache_destroy(wsap_icon_cache *cache)
     if (!cache) {
         return;
     }
-    for (size_t i = 0u; i < cache->count; i++) {
-        free(cache->entries[i].pixels);
+    for (size_t i = 0u; i < WSAP_ICON_COUNT; i++) {
+        icon_cache_entry *e = cache->entries[i];
+        while (e) {
+            icon_cache_entry *next = e->next;
+            free(e->pixels);
+            free(e);
+            e = next;
+        }
     }
-    free(cache->entries);
     clear_path_entries(cache);
     free(cache);
+}
+
+static uint32_t *render_icon(wsap_icon_cache *cache, wsap_icon_id id, wui_tk_color color,
+                             uint32_t size_px)
+{
+    const char *svg = icons[id].svg;
+    if (wui_tk_color_to_argb32(color) == 0xffffffffu)
+        return wsap_icon_rasterize_svg((const uint8_t *)svg, strlen(svg), size_px);
+
+    /* The same shape appears in many tints. Rasterize it once at each
+     * physical size and cache premultiplied copies for static file icons. */
+    wui_tk_image_ref mask;
+    if (!wsap_icon_cache_get(cache, id, wui_tk_rgb(255, 255, 255), size_px, &mask))
+        return NULL;
+    size_t count = (size_t)size_px * size_px;
+    uint32_t *pixels = malloc(count * sizeof(*pixels));
+    if (!pixels) return NULL;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t a = ((mask.pixels[i] >> 24) * color.a + 127u) / 255u;
+        uint32_t r = (color.r * a + 127u) / 255u;
+        uint32_t g = (color.g * a + 127u) / 255u;
+        uint32_t b = (color.b * a + 127u) / 255u;
+        pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    return pixels;
 }
 
 bool wsap_icon_cache_get(wsap_icon_cache *cache,
@@ -202,78 +217,109 @@ bool wsap_icon_cache_get(wsap_icon_cache *cache,
                          uint32_t size_px,
                          wui_tk_image_ref *out_ref)
 {
-    if (!cache || !out_ref || id < 0 || id >= WSAP_ICON_COUNT || size_px == 0u) {
-        return false;
-    }
+    if (!cache || !out_ref || id < 0 || id >= WSAP_ICON_COUNT || !icons[id].svg ||
+        !size_px || size_px > 4096u) return false;
+
     uint32_t key = wui_tk_color_to_argb32(color);
-    for (size_t i = 0u; i < cache->count; i++) {
-        const icon_cache_entry *e = &cache->entries[i];
-        if (e->id == id && e->argb_key == key && e->size_px == size_px) {
-            *out_ref = (wui_tk_image_ref){
-                .pixels = e->pixels,
-                .size = { (int32_t)size_px, (int32_t)size_px },
-                .gen = e->gen,
-            };
-            return true;
-        }
-    }
-
-    const char *body = icon_svg_body(id);
-    if (!body) {
-        return false;
-    }
-    char stroke[8];
-    snprintf(stroke, sizeof(stroke), "#%02x%02x%02x", color.r, color.g, color.b);
-    float opacity = (float)color.a / 255.0f;
-    /* Scale stroke width inversely with output size so lines stay near 1 px
-     * across 12-16 px icons instead of thinning into faint gray fuzz. */
-    double stroke_w = 16.0 / (double)size_px;
-    if (stroke_w < 1.05) {
-        stroke_w = 1.05;
-    } else if (stroke_w > 1.55) {
-        stroke_w = 1.55;
-    }
-    char svg[1024];
-    int n = snprintf(
-        svg, sizeof(svg),
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\" "
-        "width=\"%u\" height=\"%u\" fill=\"none\" stroke=\"%s\" "
-        "stroke-opacity=\"%.3f\" stroke-width=\"%.2f\" "
-        "stroke-linecap=\"round\" stroke-linejoin=\"round\">%s</svg>",
-        size_px, size_px, stroke, (double)opacity, stroke_w, body);
-    if (n <= 0 || (size_t)n >= sizeof(svg)) {
-        return false;
-    }
-
-    uint32_t *argb = wsap_icon_rasterize_svg((const uint8_t *)svg, (size_t)n, size_px);
-    if (!argb) {
-        return false;
-    }
-
-    if (cache->count == cache->cap) {
-        size_t ncap = cache->cap ? cache->cap * 2u : 16u;
-        icon_cache_entry *grown = realloc(cache->entries, ncap * sizeof(*grown));
-        if (!grown) {
-            free(argb);
+    icon_cache_entry *e = cache->entries[id];
+    while (e && (e->argb_key != key || e->size_px != size_px)) e = e->next;
+    if (!e) {
+        uint32_t *pixels = render_icon(cache, id, color, size_px);
+        if (!pixels) return false;
+        e = malloc(sizeof(*e));
+        if (!e) {
+            free(pixels);
             return false;
         }
-        cache->entries = grown;
-        cache->cap = ncap;
+        *e = (icon_cache_entry){
+            .next = cache->entries[id], .argb_key = key, .size_px = size_px,
+            .pixels = pixels, .gen = cache->next_gen++,
+        };
+        cache->entries[id] = e;
     }
-    uint64_t gen = cache->next_gen++;
-    cache->entries[cache->count++] = (icon_cache_entry){
-        .id = id,
-        .argb_key = key,
-        .size_px = size_px,
-        .pixels = argb,
-        .gen = gen,
-    };
     *out_ref = (wui_tk_image_ref){
-        .pixels = argb,
+        .pixels = e->pixels,
         .size = { (int32_t)size_px, (int32_t)size_px },
-        .gen = gen,
+        .gen = e->gen,
     };
     return true;
+}
+
+static wui_tk_rect2i centered_icon(wui_tk_rect2i box, int32_t size)
+{
+    int32_t side = wui_tk_min_i32(size, wui_tk_min_i32(box.width, box.height));
+    return (wui_tk_rect2i){
+        box.x + (box.width - side + 1) / 2, box.y + (box.height - side + 1) / 2, side, side,
+    };
+}
+
+bool wsap_icon_paint(wsap_icon_cache *cache, wui_tk_paint_context *paint,
+                     wsap_icon_id id, wui_tk_rect2i box, wui_tk_color color)
+{
+    if (!paint || !cache || wui_tk_rect2i_is_empty(box)) return false;
+    if (!color.a) return true;
+    bool compact = id == WSAP_ICON_CHEVRON_DOWN_SMALL || id == WSAP_ICON_CHEVRON_RIGHT_SMALL ||
+                   id == WSAP_ICON_LIGHTBULB;
+    wui_tk_rect2i dst = centered_icon(box, wui_tk_widget_px(paint->widget, compact ? 12 : 16));
+    wui_tk_image_ref mask;
+    if (!wsap_icon_cache_get(cache, id, wui_tk_rgb(255, 255, 255), dst.width, &mask)) return false;
+    wui_tk_cpu_image_options opt = { .tint = color };
+    return wui_tk_scene_add_cpu_image_rect_px(paint->scene, dst, &mask, &opt) == WUI_TK_OK;
+}
+
+static void paint_icon_button(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+{
+    const icon_button *icon = WUI_TK_CONTAINER_OF(widget->ops, const icon_button, ops);
+    wui_tk_rect2i box = wui_tk_paint_bounds(paint);
+    wui_tk_rect2i dst = centered_icon(box, wui_tk_widget_px(widget, 16));
+    if (dst.width <= 0) return;
+    wui_tk_image_ref mask;
+    if (!wsap_icon_cache_get(icon->cache, icon->id, wui_tk_rgb(255, 255, 255), dst.width, &mask)) {
+        icon->base->paint_px(widget, paint);
+        return;
+    }
+
+    wui_tk_paint_box_style style = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
+    if (!wui_tk_paint_box(paint, box, &style, NULL)) return;
+    wui_tk_color fg = widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR
+        ? widget->style.text_color : wui_tk_rgb(255, 255, 255);
+    fg = wui_tk_color_opacity(fg, wui_tk_css_effective_opacity(&widget->style));
+    if (!fg.a) return;
+    if ((!style.border_width || !style.border_color.a) &&
+        (wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE)) {
+        wui_tk_paint_rect_stroke(paint, box, wui_tk_max_i32(1, wui_tk_widget_px(widget, 1)), fg);
+    }
+
+    /* Keep one texel per device pixel. Tint at draw time so a hover
+     * transition never allocates a bitmap for each intermediate color. */
+    wui_tk_cpu_image_options options = { .tint = fg };
+    wui_tk_scene_add_cpu_image_rect_px(paint->scene, dst, &mask, &options);
+}
+
+void wsap_icon_set_button(wsap_icon_cache *cache, wui_tk_button *button, wsap_icon_id id)
+{
+    wui_tk_widget *widget = wui_tk_button_widget(button);
+    if (!widget || wui_tk_widget_is_destroyed(widget)) return;
+    bool valid = id >= 0 && id < WSAP_ICON_COUNT;
+    wui_tk_button_set_icon(button, valid ? icons[id].fallback : WUI_TK_SVG_NONE);
+    const wui_tk_widget_ops *base = widget->ops;
+    if (base->paint_px == paint_icon_button)
+        base = WUI_TK_CONTAINER_OF(base, const icon_button, ops)->base;
+    const wui_tk_widget_ops *ops = base;
+    if (valid && cache) {
+        icon_button *icon = &cache->buttons[id];
+        if (!icon->base) {
+            /* Keep the toolkit's sizing, keyboard handling, accessibility
+             * and action callbacks. Only the icon presentation changes. */
+            *icon = (icon_button){ .ops = *base, .base = base, .cache = cache, .id = id };
+            icon->ops.paint_px = paint_icon_button;
+        }
+        ops = &icon->ops;
+    }
+    if (widget->ops != ops) {
+        widget->ops = ops;
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
 }
 
 static bool name_has_ext_ci(const char *name, const char *ext)
@@ -310,8 +356,10 @@ void wsap_icon_for_file(const wsap_theme *th,
                    strcasecmp(name, "meson.options") == 0) {
             id = WSAP_ICON_FILE_CONFIG;
             if (th) col = th->info;
-        } else if (name_has_ext_ci(name, ".py") || name_has_ext_ci(name, ".pyi") ||
-                   name_has_ext_ci(name, ".ipynb")) {
+        } else if (name_has_ext_ci(name, ".ipynb")) {
+            id = WSAP_ICON_FILE_NOTEBOOK;
+            if (th) col = th->git_modified;
+        } else if (name_has_ext_ci(name, ".py") || name_has_ext_ci(name, ".pyi")) {
             id = WSAP_ICON_FILE_PYTHON;
             if (th) col = th->git_modified;
         } else if (name_has_ext_ci(name, ".rs")) {
@@ -370,17 +418,21 @@ void wsap_icon_for_file(const wsap_theme *th,
             id = WSAP_ICON_FILE_BRACES;
             if (th) col = th->git_added;
         } else if (name_has_ext_ci(name, ".sql") || name_has_ext_ci(name, ".db") ||
-                   name_has_ext_ci(name, ".sqlite") || name_has_ext_ci(name, ".sqlite3") ||
-                   name_has_ext_ci(name, ".csv") || name_has_ext_ci(name, ".tsv") ||
-                   name_has_ext_ci(name, ".parquet")) {
+                   name_has_ext_ci(name, ".sqlite") || name_has_ext_ci(name, ".sqlite3")) {
             id = WSAP_ICON_FILE_DB;
             if (th) col = th->hint;
-        } else if (name_has_ext_ci(name, ".md") || name_has_ext_ci(name, ".markdown") ||
-                   name_has_ext_ci(name, ".rst") || name_has_ext_ci(name, ".txt") ||
+        } else if (name_has_ext_ci(name, ".csv") || name_has_ext_ci(name, ".tsv") ||
+                   name_has_ext_ci(name, ".parquet")) {
+            id = WSAP_ICON_FILE_TABLE;
+            if (th) col = th->hint;
+        } else if (name_has_ext_ci(name, ".md") || name_has_ext_ci(name, ".markdown")) {
+            id = WSAP_ICON_FILE_MARKDOWN;
+            if (th) col = th->info;
+        } else if (name_has_ext_ci(name, ".rst") || name_has_ext_ci(name, ".txt") ||
                    name_has_ext_ci(name, ".log") || strcasecmp(name, "LICENSE") == 0 ||
                    strncasecmp(name, "README", 6) == 0) {
             id = WSAP_ICON_FILE_TEXT;
-            if (th) col = name_has_ext_ci(name, ".md") ? th->info : th->fg_muted;
+            if (th) col = th->fg_muted;
         } else if (name_has_ext_ci(name, ".png") || name_has_ext_ci(name, ".jpg") ||
                    name_has_ext_ci(name, ".jpeg") || name_has_ext_ci(name, ".gif") ||
                    name_has_ext_ci(name, ".bmp") || name_has_ext_ci(name, ".svg") ||

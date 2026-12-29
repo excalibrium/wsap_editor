@@ -88,7 +88,7 @@
 .ide-crumb.active { color: var(--fg); }
 .ide-crumb.active:hover { background: var(--control-hover-bg); color: var(--fg); }
 .ide-crumb.active:active { background: var(--control-active-bg); color: var(--fg); }
-.ide-crumb-sep { color: var(--muted); opacity: 0.65; padding: 0 1px; }
+.ide-crumb-sep { width: 12px; height: 12px; align-items: center; justify-content: center; flex-shrink: 0; }
 .ide-pane-content { flex-direction: column; width: grow; height: grow; align-items: stretch; background: var(--editor-bg); }
 .wsap-editor { width: grow; height: grow; }
 .wsap-terminal { width: grow; height: grow; }
@@ -96,12 +96,12 @@
 .wsap-img-view { width: grow; height: grow; }
 .wsap-table-view { width: grow; height: grow; }
 .wsap-notebook-view { width: grow; height: grow; }
-.wsap-git-graph { width: grow; height: grow; }
+.wsap-git-graph-view { width: grow; height: grow; }
 .ide-search-bar { flex-direction: row; align-items: center; width: grow; padding: 4px 8px; gap: 4px; background: var(--surface); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
 .ide-buffer-search { flex-direction: column; align-items: stretch; }
 .ide-search-row { flex-direction: row; align-items: center; width: grow; gap: 4px; flex-shrink: 0; }
 .ide-search-bar .text-input { min-width: 0; width: grow; }
-.ide-search-opt { flex-direction: row; align-items: center; justify-content: center; height: 22px; padding: 0 6px; background: transparent; border-width: 1px; border-color: transparent; color: var(--muted); border-radius: 3px; cursor: hand; flex-shrink: 0; transition-duration: 120ms; }
+.ide-search-opt { width: 24px; height: 22px; padding: 0; background: transparent; border-width: 1px; border-color: transparent; color: var(--muted); border-radius: 3px; cursor: hand; flex-shrink: 0; transition-duration: 120ms; }
 .ide-search-opt:hover { background: var(--control-hover-bg); color: var(--fg); }
 .ide-search-opt:active { background: var(--control-active-bg); color: var(--fg); }
 .ide-search-opt.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--accent); }
@@ -160,7 +160,11 @@
 .ide-prob-loc { color: var(--muted); padding-right: 4px; }
 .ide-diag-code { color: var(--muted); background: var(--panel); padding: 4px 8px; border-radius: 4px; font-family: var(--buffer-family); }
 .ide-statusbar { flex-direction: row; align-items: center; width: grow; min-height: 24px; padding: 0 6px; gap: 4px; background: var(--panel); border-color: var(--border); border-top-width: 1px; color: var(--muted); overflow: hidden; }
-.ide-status-left { color: var(--muted); flex-shrink: 0; padding: 0 2px; }
+.ide-status-left { flex-direction: row; align-items: center; gap: 4px; color: var(--muted); padding: 0 2px; cursor: hand; min-width: 120px; }
+.ide-status-branch { min-width: 36px; max-width: 200px; }
+.ide-status-message { min-width: 0; flex-shrink: 1; }
+.ide-status-count { flex-shrink: 0; }
+.ide-status-icon { width: 16px; height: 16px; flex-shrink: 0; }
 .ide-status-spacer { width: grow; min-width: 0; }
 .ide-status-item { flex-direction: row; align-items: center; gap: 4px; background: transparent; border-width: 0; color: var(--muted); padding: 0 5px; min-height: 20px; border-radius: 3px; cursor: hand; flex-shrink: 0; transition-duration: 120ms; }
 .ide-status-item:hover { color: var(--fg); background: var(--control-hover-bg); }
@@ -190,6 +194,16 @@
 .ide-km-key { width: 170px; color: var(--accent); }
 .ide-km-action { width: grow; color: var(--fg); }
 .ide-git-badge { width: 18px; color: var(--accent); }
+.ide-git-tab.active { border-width: 0; border-bottom-width: 2px; border-color: var(--accent); }
+.ide-git-commit { flex-direction: column; align-items: stretch; width: grow; flex-shrink: 0; gap: 3px; padding: 6px 10px; border-left-width: 2px; border-color: transparent; background: transparent; cursor: hand; }
+.ide-git-commit:hover { background: var(--control-hover-bg); }
+.ide-git-commit.active { background: var(--control-active-bg); border-color: var(--accent); }
+.ide-git-subject { width: grow; min-width: 0; color: var(--fg); }
+.ide-git-meta { flex-direction: row; width: grow; align-items: center; gap: 8px; }
+.ide-git-hash { color: var(--accent); font-family: var(--buffer-family); font-size: 12px; flex-shrink: 0; }
+.ide-git-commit.active .ide-git-hash { color: var(--fg); }
+.ide-git-author { color: var(--muted); font-size: 12px; width: grow; min-width: 0; }
+.ide-git-date { color: var(--muted); font-size: 12px; flex-shrink: 0; }
 .ide-btn-compact { padding: 2px 6px; border-radius: 4px; border-width: 1px; border-color: var(--border); background: var(--control-bg); color: var(--fg); transition-duration: 120ms; }
 .ide-btn-compact:hover { background: var(--control-hover-bg); }
 .ide-btn-compact:active { background: var(--control-active-bg); }

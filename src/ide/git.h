@@ -285,6 +285,14 @@ wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
 /* Releases an array of commits returned by wsap_git_list_commits. */
 void wsap_git_commits_free(wsap_git_commit_info *commits, size_t count);
 
+/* Resolve a full or unambiguous abbreviated commit ID to its full hex form. */
+wsap_git_err wsap_git_resolve_commit(wsap_git *repo, const char *hash, char full[41]);
+
+/* Format metadata, message, changed files and a unified diff against the
+ * first parent (empty tree for a root). Free *text with free(). */
+wsap_git_err wsap_git_commit_details(wsap_git *repo, const char *full_hash,
+                                     char **text, size_t *length);
+
 /* Lists all stash entries in newest-first order. Release *out_stashes with
  * wsap_git_stashes_free. */
 wsap_git_err wsap_git_list_stashes(wsap_git *repo,

@@ -1813,29 +1813,6 @@ static void git_toast_err(wsap_ide *ide, const char *prefix, wsap_git_err err)
     wsap_ide_show_toast(ide, msg, NULL);
 }
 
-static void git_open_diff_tab(wsap_ide *ide, const char *rel_path, bool staged)
-{
-    if (!ide || !ide->git || !rel_path || !rel_path[0]) {
-        return;
-    }
-    wsap_git_diff diff = { 0 };
-    wsap_git_err err = wsap_git_diff_file(ide->git, rel_path, staged, &diff);
-    if (err != WSAP_GIT_OK) {
-        git_toast_err(ide, "Git diff failed", err);
-        return;
-    }
-    char title[160];
-    snprintf(title, sizeof(title), "diff: %s", basename_of_path(rel_path));
-    wsap_tab *tab = wsap_ide_open_special_tab(ide, WSAP_ITEM_DIFF, title, NULL);
-    if (tab && tab->editor && tab->editor->doc && diff.patch && diff.patch[0]) {
-        tab->editor->read_only = false;
-        editor_document_insert(tab->editor->doc, 0u, diff.patch, strlen(diff.patch));
-        tab->editor->read_only = true;
-        wsap_editor_view_reparse(tab->editor, true);
-    }
-    wsap_git_diff_free(&diff);
-}
-
 static void git_after_change(wsap_ide *ide)
 {
     wsap_panels_rebuild_left(ide);
@@ -2813,6 +2790,11 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return false;
     }
 
+    if (ide->focus_part == WSAP_FOCUS_GIT_PANEL && ide->modal_kind == WSAP_MODAL_NONE &&
+        wsap_panels_git_history_action(ide, id)) {
+        return true;
+    }
+
     wsap_search_options *options = ide->focus_part == WSAP_FOCUS_SEARCH_PANEL
         ? &ide->project_search_opts : &ide->search_opts;
     switch (id) {
@@ -3727,7 +3709,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_TOGGLE_SELECTED_DIFF_HUNKS: {
         char rel[1024];
         if (git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
-            git_open_diff_tab(ide, rel, false);
+            wsap_ide_open_git_diff(ide, rel, false);
         } else {
             wsap_ide_show_toast(ide, "No diff hunks for active buffer", NULL);
         }
@@ -3749,7 +3731,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             ev->blaming_hover = ev->inline_blame_enabled;
             if (ev->inline_blame_enabled) {
                 wsap_ide_request_blame(ide);
-                ev->last_blame_line_valid = false;
+                ev->last_caret_line_valid = false;
                 if (ev->on_caret_line_changed && ev->doc) {
                     ev->on_caret_line_changed(ev->cb_ud, ev, cursor_line(ev));
                 }
@@ -4348,7 +4330,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_GIT_REVIEW_DIFF: {
         char rel[1024];
         if (git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
-            git_open_diff_tab(ide, rel, false);
+            wsap_ide_open_git_diff(ide, rel, false);
         } else {
             wsap_ide_show_toast(ide, "No Git diff target", NULL);
         }
@@ -4578,7 +4560,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB:
         ide->git_tab = 1;
         wsap_panels_rebuild_left(ide);
-        wsap_ide_open_special_tab(ide, WSAP_ITEM_GIT_GRAPH, "Git History", NULL);
+        wsap_ide_open_git_graph(ide);
         return true;
     case WSAP_ACT_GIT_PANEL_COLLAPSE_SELECTED_ENTRY:
         wsap_panels_git_set_selected_expanded(ide, false);
@@ -5891,7 +5873,8 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_WORKSPACE_SAVE_AS: {
         const char *path = active_file_path(ide);
-        wsap_modals_open_prompt(ide, WSAP_PROMPT_SAVE_AS, "Save As", path ? path : "");
+        if (!path) wsap_ide_save_tab(ide, wsap_ide_active_tab(ide), false);
+        else wsap_modals_open_prompt(ide, WSAP_PROMPT_SAVE_AS, "Save As", path);
         return true;
     }
     case WSAP_ACT_WORKSPACE_SAVE_WITHOUT_FORMAT: {

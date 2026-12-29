@@ -4,6 +4,7 @@ ui_src = files(
     'dispatch.c',
     'dnd.c',
     'editor_view.c',
+    'editor_vim.c',
     'git_blame.c',
     'icons.c',
     'modals.c',
@@ -34,9 +35,16 @@ editor_css_header = custom_target(
     command: embed_text + ['WSAP_IDE_CSS_RULES', '@INPUT@', '@OUTPUT@'],
 )
 
+codicon_header = custom_target(
+    'wsap-editor-codicons',
+    input: codicon_files,
+    output: 'codicons.h',
+    command: [wui_tk_sub.get_variable('python'), files('../../tools/embed_icons.py'), '@OUTPUT@', '@INPUT@'],
+)
+
 ui_lib = static_library(
     'wsap-editor-ui',
-    ui_src + [editor_css_header],
+    ui_src + [editor_css_header, codicon_header],
     include_directories: inc,
     dependencies: ui_deps,
     link_with: [editor_lib, ide_lib, terminal_lib],
