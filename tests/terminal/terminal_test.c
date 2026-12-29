@@ -725,8 +725,15 @@ static void test_wake_fd_and_echo_latency(void)
 
     _Atomic int wake_hits = 0;
     wsap_term_set_wake_cb(t, on_test_wake_cb, &wake_hits);
-    assert(wait_wake_until_text(t, "READY", 3000));
+    /* The reader publishes the text and signals the fd before calling the
+     * host. Check both notifications before poll_events drains the fd. */
+    int64_t deadline = now_ms() + 3000;
+    struct pollfd ready = { .fd = wsap_term_wake_fd(t), .events = POLLIN };
+    assert(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
+    while (atomic_load_explicit(&wake_hits, memory_order_relaxed) == 0 && now_ms() < deadline)
+        sleep_ms(1);
     assert(atomic_load_explicit(&wake_hits, memory_order_relaxed) > 0);
+    assert(wait_wake_until_text(t, "READY", 3000));
 
     double samples_ms[20];
     for (int i = 0; i < 20; i++) {
