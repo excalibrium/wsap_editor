@@ -97,6 +97,20 @@ static bool ensure_cpu_shadow(wsap_app_ctx *ctx, size_t total)
     return ctx->cpu_shadow != NULL;
 }
 
+/* Copies the damaged pixels of src to dst. Both canvases have the given size. */
+static void copy_damage(uint32_t *dst, const uint32_t *src, wui_tk_vec2i size,
+                        const wui_tk_damage *damage)
+{
+    for (int32_t i = 0; i < damage->count; i++) {
+        wui_tk_rect2i r = damage->rects[i];
+        if (!wui_tk_rect2i_clip(&r, size)) continue;
+        for (int32_t y = r.y; y < r.y + r.height; y++) {
+            size_t at = (size_t)y * (size_t)size.x + (size_t)r.x;
+            memcpy(dst + at, src + at, (size_t)r.width * sizeof(*dst));
+        }
+    }
+}
+
 static void obs_on_key_input(void *ud)
 {
     wsap_app_ctx *ctx = ud;
@@ -410,46 +424,44 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
                 .grid_slots = grids.count ? grids.views : NULL,
                 .grid_slot_count = grids.count,
             };
-            if (frame->target.fresh) {
-                /* Wayland CPU buffers do not preserve prior frame pixels; keep a
-                 * persistent shadow canvas and history so both ui.damage clipping
-                 * and embedded grid row-key scrolling remain incremental. */
-                if (ensure_cpu_shadow(ctx, total)) {
-                    bool shadow_fresh = !ctx->cpu_shadow_valid ||
-                                        !wui_tk_vec2i_eq(ctx->cpu_shadow_size, sz) ||
-                                        ctx->cpu_shadow_bg != ui.background;
-                    gf.repaint = ui.repaint || shadow_fresh;
-                    wui_tk_framebuffer shadow_fb = {
-                        .pixels = ctx->cpu_shadow,
-                        .size = sz,
-                        .fresh = gf.repaint,
-                        .history = &ctx->cpu_history,
-                    };
-                    wui_tk_grid_result res =
-                        wui_tk_renderer_draw_grid(ctx->renderer, &shadow_fb, &gf);
-                    ctx->cpu_shadow_size = sz;
-                    ctx->cpu_shadow_bg = ui.background;
-                    ctx->cpu_shadow_valid = true;
+            /* A window buffer contains the previous frame only when target.fresh is false, and
+             * that can change at each frame. The shadow canvas receives every frame, so
+             * ui.damage clipping and embedded grid row-key scrolling remain incremental. */
+            if (ensure_cpu_shadow(ctx, total)) {
+                bool shadow_fresh = !ctx->cpu_shadow_valid ||
+                                    !wui_tk_vec2i_eq(ctx->cpu_shadow_size, sz) ||
+                                    ctx->cpu_shadow_bg != ui.background;
+                gf.repaint = ui.repaint || shadow_fresh;
+                wui_tk_framebuffer shadow_fb = {
+                    .pixels = ctx->cpu_shadow,
+                    .size = sz,
+                    .fresh = gf.repaint,
+                    .history = &ctx->cpu_history,
+                };
+                wui_tk_grid_result res =
+                    wui_tk_renderer_draw_grid(ctx->renderer, &shadow_fb, &gf);
+                ctx->cpu_shadow_size = sz;
+                ctx->cpu_shadow_bg = ui.background;
+                ctx->cpu_shadow_valid = true;
+                dmg = res.damage;
+                if (frame->target.fresh || gf.repaint || wui_tk_damage_is_all(&dmg)) {
                     memcpy(pixels, ctx->cpu_shadow, total * sizeof(*pixels));
-                    dmg = res.damage;
                 } else {
-                    wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
-                    wui_tk_framebuffer direct_fb = {
-                        .pixels = pixels,
-                        .size = sz,
-                        .fresh = true,
-                    };
-                    gf.repaint = true;
-                    gf.ui_damage = NULL;
-                    wui_tk_grid_result res =
-                        wui_tk_renderer_draw_grid(ctx->renderer, &direct_fb, &gf);
-                    dmg = res.damage;
-                    if (wui_tk_damage_is_empty(&dmg)) wui_tk_damage_add(&dmg, full);
+                    copy_damage(pixels, ctx->cpu_shadow, sz, &dmg);
                 }
             } else {
+                wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
+                wui_tk_framebuffer direct_fb = {
+                    .pixels = pixels,
+                    .size = sz,
+                    .fresh = true,
+                };
+                gf.repaint = true;
+                gf.ui_damage = NULL;
                 wui_tk_grid_result res =
-                    wui_tk_renderer_draw_grid(ctx->renderer, &frame->target, &gf);
+                    wui_tk_renderer_draw_grid(ctx->renderer, &direct_fb, &gf);
                 dmg = res.damage;
+                if (wui_tk_damage_is_empty(&dmg)) wui_tk_damage_add(&dmg, full);
             }
             if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
         } else {
