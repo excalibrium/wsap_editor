@@ -2,6 +2,23 @@
 
 `wsap_editor` is a local code editor with project search, Git, terminals, language servers, debugging, tasks, and Vim bindings. It uses `wui_tk` for the interface and rendering, YASL for desktop windows, and `wsap_vtcore` for terminal emulation. Editing does not require an account or a cloud service.
 
+## Install the Linux build
+
+Download `wsap_editor-0.1.0-beta-linux-x86_64.zip` from [Releases](https://github.com/wenekar/wsap_editor/releases), then run the following commands from the download directory.
+
+```sh
+unzip wsap_editor-0.1.0-beta-linux-x86_64.zip
+wsap_editor-0.1.0-beta-linux-x86_64/bin/wsap_editor
+```
+
+| Requirement | Detail |
+|---|---|
+| System | x86-64 Linux with glibc 2.38 or newer, such as Ubuntu 24.04, Debian 13, or Fedora 39, and a Wayland or X11 session |
+| Libraries | FreeType, HarfBuzz, Fontconfig, libxkbcommon, Wayland client, PCRE2, libpng, zlib, GLib, Cairo, and librsvg |
+| GPU | Optional Vulkan 1.3 driver. The editor uses the CPU renderer without one. |
+
+Git network commands, theme downloads, and language features run the `git`, `curl`, and language server executables from your search path.
+
 ## Build from the workspace
 
 For a fresh checkout, run the following commands from `wsap_editor`. Meson fetches [the toolkit](subprojects/wui_tk.wrap) and [the terminal sources](subprojects/wsap_vtcore.wrap) at pinned revisions. The build uses the toolkit's vendored YASL and only the standalone core from `wsap_term`.

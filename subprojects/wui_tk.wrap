@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/wenekar/wui_tk.git
-revision = 54d48bee44b7e57840a16f8a92605da3ac324eb6
+revision = 54b7d9a634fd6ae8ae6a3fde1c5ab0b0270d45f4
 depth = 1
 diff_files = wui_tk-coretext-stems.patch
 
