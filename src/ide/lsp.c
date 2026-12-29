@@ -1,13 +1,20 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _XOPEN_SOURCE 700
+#endif
 
 #include "ide/lsp.h"
+#include "ide/proc_internal.h"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,9 +24,12 @@
 #include <unistd.h>
 #include <yyjson.h>
 
+#define WSAP_LSP_MAX_MSG_BYTES (64u * 1024u * 1024u)
+#define WSAP_LSP_MAX_RECURSION 64
+
 static const char *const k_stdio_args[] = { "--stdio" };
 static const char *const k_server_args[] = { "server" };
-static uint64_t g_client_session_counter;
+static _Atomic uint64_t g_client_session_counter;
 
 static const wsap_lsp_server_spec k_lsp_servers[] = {
     { "c", "clangd", NULL, 0 },
@@ -103,7 +113,7 @@ static bool bb_append(bytebuf *bb, const char *src, size_t len)
 {
     if (len == 0)
         return true;
-    if (len > SIZE_MAX - bb->len - 1)
+    if (bb->len >= SIZE_MAX - 1u || len > SIZE_MAX - 1u - bb->len)
         return false;
     size_t need = bb->len + len + 1;
     if (need > bb->cap) {
@@ -282,13 +292,6 @@ static bool set_nonblock(int fd)
     if (flags < 0)
         return false;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
-static void set_cloexec(int fd)
-{
-    int flags = fcntl(fd, F_GETFD, 0);
-    if (flags >= 0)
-        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
 static void flush_out(wsap_lsp_client *client)
@@ -500,8 +503,10 @@ static char *fence_text(const char *lang, const char *text)
 
 /* Returns MarkupContent, MarkedString, or an array of MarkedString as Markdown.
  * A bare string is Markdown in hover contents but plain text in documentation. */
-static char *parse_markup(yyjson_val *v, bool string_is_markdown)
+static char *parse_markup_depth(yyjson_val *v, bool string_is_markdown, int depth)
 {
+    if (depth > WSAP_LSP_MAX_RECURSION)
+        return NULL;
     if (yyjson_is_str(v)) {
         const char *text = yyjson_get_str(v);
         return string_is_markdown || !text[0] ? dup_str(text) : fence_text("", text);
@@ -521,7 +526,7 @@ static char *parse_markup(yyjson_val *v, bool string_is_markdown)
         size_t i, max;
         yyjson_val *el;
         yyjson_arr_foreach(v, i, max, el) {
-            char *part = parse_markup(el, string_is_markdown);
+            char *part = parse_markup_depth(el, string_is_markdown, depth + 1);
             if (!part)
                 continue;
             if (bb.len > 0)
@@ -532,6 +537,11 @@ static char *parse_markup(yyjson_val *v, bool string_is_markdown)
         return bb.data;
     }
     return NULL;
+}
+
+static char *parse_markup(yyjson_val *v, bool string_is_markdown)
+{
+    return parse_markup_depth(v, string_is_markdown, 0);
 }
 
 static void free_text_edits(wsap_lsp_text_edit *edits, size_t count)
@@ -670,10 +680,11 @@ static void parse_locations(yyjson_val *v, wsap_lsp_location **out,
     *out_count = count;
 }
 
-static void collect_symbols(yyjson_val *arr, const char *parent_name,
-                            wsap_lsp_symbol **out, size_t *count, size_t *cap)
+static void collect_symbols_depth(yyjson_val *arr, const char *parent_name,
+                                  wsap_lsp_symbol **out, size_t *count, size_t *cap,
+                                  int depth)
 {
-    if (!yyjson_is_arr(arr))
+    if (!yyjson_is_arr(arr) || depth > WSAP_LSP_MAX_RECURSION)
         return;
     size_t i, max;
     yyjson_val *sv;
@@ -714,9 +725,15 @@ static void collect_symbols(yyjson_val *arr, const char *parent_name,
         yyjson_val *children = yyjson_obj_get(sv, "children");
         if (yyjson_is_arr(children)) {
             const char *pname = sym->name;
-            collect_symbols(children, pname, out, count, cap);
+            collect_symbols_depth(children, pname, out, count, cap, depth + 1);
         }
     }
+}
+
+static void collect_symbols(yyjson_val *arr, const char *parent_name,
+                            wsap_lsp_symbol **out, size_t *count, size_t *cap)
+{
+    collect_symbols_depth(arr, parent_name, out, count, cap, 0);
 }
 
 static void parse_call_item(yyjson_val *v, wsap_lsp_call_hierarchy_item *item)
@@ -1563,13 +1580,11 @@ static bool lsp_start_impl(const char *command, const char *const *args,
 
     int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+    if (!wsap_ide_pipe_cloexec(in_pipe) || !wsap_ide_pipe_cloexec(out_pipe)) {
         if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         return false;
     }
-    set_cloexec(in_pipe[1]);
-    set_cloexec(out_pipe[0]);
 
     char **argv = calloc(arg_count + 2, sizeof(*argv));
     if (!argv) {
@@ -1582,50 +1597,67 @@ static bool lsp_start_impl(const char *command, const char *const *args,
         argv[i + 1] = (char *)args[i];
     argv[arg_count + 1] = NULL;
 
-    char *child_path = NULL;
+    char *child_venv_entry = NULL;
+    char *child_path_entry = NULL;
+    char **child_env = NULL;
     if (python_venv && python_venv[0]) {
+        size_t vneed = sizeof("VIRTUAL_ENV=") + strlen(python_venv);
+        child_venv_entry = malloc(vneed);
+        if (child_venv_entry)
+            snprintf(child_venv_entry, vneed, "VIRTUAL_ENV=%s", python_venv);
         const char *orig_path = getenv("PATH");
-        size_t need = strlen(python_venv) + sizeof("/bin:") +
-                      (orig_path ? strlen(orig_path) : 0u) + 1u;
-        child_path = malloc(need);
-        if (child_path) {
+        size_t pneed = sizeof("PATH=") + strlen(python_venv) + sizeof("/bin:") +
+                       (orig_path ? strlen(orig_path) : 0u);
+        child_path_entry = malloc(pneed);
+        if (child_path_entry) {
             if (orig_path && orig_path[0])
-                snprintf(child_path, need, "%s/bin:%s", python_venv, orig_path);
+                snprintf(child_path_entry, pneed, "PATH=%s/bin:%s", python_venv, orig_path);
             else
-                snprintf(child_path, need, "%s/bin", python_venv);
+                snprintf(child_path_entry, pneed, "PATH=%s/bin", python_venv);
         }
+        const char *overrides[2] = { child_venv_entry, child_path_entry };
+        child_env = wsap_ide_build_child_env(overrides, 2u);
     }
 
     pid_t pid = fork();
     if (pid < 0) {
-        free(child_path);
+        free(child_env);
+        free(child_path_entry);
+        free(child_venv_entry);
         free(argv);
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         return false;
     }
     if (pid == 0) {
-        (void)dup2(in_pipe[0], STDIN_FILENO);
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
+            !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
+            !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
+            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO)) {
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
-            (void)dup2(devnull, STDERR_FILENO);
-            close(devnull);
+            if (devnull != STDERR_FILENO)
+                (void)wsap_ide_dup2_retry(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO)
+                close(devnull);
         }
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        if (python_venv && python_venv[0]) {
-            (void)setenv("VIRTUAL_ENV", python_venv, 1);
-            if (child_path)
-                (void)setenv("PATH", child_path, 1);
-        }
+        if (child_env)
+            environ = child_env;
         if (root_path && root_path[0])
             (void)chdir(root_path);
         execvp(command, argv);
         _exit(127);
     }
 
-    free(child_path);
+    free(child_env);
+    free(child_path_entry);
+    free(child_venv_entry);
     free(argv);
     close(in_pipe[0]);
     close(out_pipe[1]);
@@ -1637,10 +1669,11 @@ static bool lsp_start_impl(const char *command, const char *const *args,
         close(in_pipe[1]);
         close(out_pipe[0]);
         kill(pid, SIGTERM);
-        waitpid(pid, NULL, 0);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         return false;
     }
-    client->session_id = ++g_client_session_counter;
+    client->session_id = atomic_fetch_add_explicit(&g_client_session_counter, 1u,
+                                                   memory_order_relaxed) + 1u;
     client->pid = pid;
     client->stdin_fd = in_pipe[1];
     client->stdout_fd = out_pipe[0];
@@ -1759,13 +1792,25 @@ static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_le
         size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
         if (line_len > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
             const char *vp = p + 15;
-            while (vp < p + line_len && (*vp == ' ' || *vp == '\t'))
+            const char *line_end = p + line_len;
+            while (vp < line_end && (*vp == ' ' || *vp == '\t'))
                 vp++;
-            char *num_end = NULL;
-            unsigned long val = strtoul(vp, &num_end, 10);
-            if (num_end != vp) {
-                *out_len = (size_t)val;
-                return true;
+            if (vp < line_end && isdigit((unsigned char)*vp)) {
+                size_t val = 0u;
+                bool overflow = false;
+                while (vp < line_end && isdigit((unsigned char)*vp)) {
+                    unsigned digit = (unsigned)(*vp - '0');
+                    if (val > (WSAP_LSP_MAX_MSG_BYTES - digit) / 10u) {
+                        overflow = true;
+                        break;
+                    }
+                    val = val * 10u + digit;
+                    vp++;
+                }
+                if (!overflow) {
+                    *out_len = val;
+                    return true;
+                }
             }
         }
         if (!eol)
@@ -1773,6 +1818,19 @@ static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_le
         p = eol + 1;
     }
     return false;
+}
+
+static const char *find_header_sep(const char *buf, size_t len)
+{
+    if (len < 4u)
+        return NULL;
+    for (size_t i = 0u; i + 4u <= len; i++) {
+        if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
+            buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+            return buf + i;
+        }
+    }
+    return NULL;
 }
 
 int wsap_lsp_poll(wsap_lsp_client *client)
@@ -1805,20 +1863,20 @@ int wsap_lsp_poll(wsap_lsp_client *client)
 
     int dispatched = 0;
     while (client->in_buf.len > 0) {
-        const char *sep = strstr(client->in_buf.data, "\r\n\r\n");
+        const char *sep = find_header_sep(client->in_buf.data, client->in_buf.len);
         if (!sep)
             break;
         size_t hdr_len = (size_t)(sep - client->in_buf.data);
         size_t content_len = 0;
         if (!parse_content_length(client->in_buf.data, hdr_len, &content_len)) {
-            bb_consume(&client->in_buf, hdr_len + 4);
+            bb_consume(&client->in_buf, hdr_len + 4u);
             continue;
         }
-        size_t frame_len = hdr_len + 4 + content_len;
-        if (client->in_buf.len < frame_len)
+        size_t body_avail = client->in_buf.len - (hdr_len + 4u);
+        if (body_avail < content_len)
             break;
-        dispatch_message(client, client->in_buf.data + hdr_len + 4, content_len);
-        bb_consume(&client->in_buf, frame_len);
+        dispatch_message(client, client->in_buf.data + hdr_len + 4u, content_len);
+        bb_consume(&client->in_buf, hdr_len + 4u + content_len);
         dispatched++;
     }
 
@@ -1845,7 +1903,10 @@ static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,
         client->docs = next;
         client->doc_cap = ncap;
     }
-    client->docs[client->doc_count].uri = dup_str(uri);
+    char *uri_copy = dup_str(uri);
+    if (!uri_copy)
+        return version;
+    client->docs[client->doc_count].uri = uri_copy;
     client->docs[client->doc_count].version = version;
     client->docs[client->doc_count].text = NULL;
     client->docs[client->doc_count].diagnostics = NULL;
@@ -1910,7 +1971,9 @@ static int32_t doc_bump_version(wsap_lsp_client *client, const char *uri)
     if (d) {
         yyjson_doc_free(d->diagnostics);
         d->diagnostics = NULL;
-        return ++d->version;
+        if (d->version < INT32_MAX)
+            d->version++;
+        return d->version;
     }
     return doc_set_version(client, uri, 2);
 }

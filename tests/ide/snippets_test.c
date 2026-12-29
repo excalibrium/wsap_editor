@@ -224,7 +224,8 @@ static void test_install_and_load(const char *root)
     wsap_vsix_report report;
     assert(wsap_vsix_install_local(vsix, store, &report));
     assert(report.ok);
-    assert(report.snippet_count == 3u);
+    /* "Log" defines prefix array ["log", "clg"] -> 2 entries + "If block" + "Main guard" = 4. */
+    assert(report.snippet_count == 4u);
     assert(strstr(report.summary, "Acme.demo-snippets") != NULL);
     assert(report.diagnostic_count >= 1u);
     assert(strstr(report.diagnostics[0], "unsafe") != NULL);
@@ -239,28 +240,36 @@ static void test_install_and_load(const char *root)
     wsap_snippet_list list;
     char err[128] = { 0 };
     assert(wsap_snippets_load_file(store_file, &list, err, sizeof(err)));
-    assert(list.count == 3u);
+    assert(list.count == 4u);
 
     const wsap_snippet *log = NULL;
+    const wsap_snippet *clg = NULL;
     const wsap_snippet *guard = NULL;
     const wsap_snippet *iff = NULL;
     for (size_t i = 0u; i < list.count; i++) {
-        if (strcmp(list.items[i].name, "Log") == 0) log = &list.items[i];
+        if (strcmp(list.items[i].name, "Log") == 0) {
+            if (strcmp(list.items[i].prefix, "log") == 0) log = &list.items[i];
+            if (strcmp(list.items[i].prefix, "clg") == 0) clg = &list.items[i];
+        }
         if (strcmp(list.items[i].name, "Main guard") == 0) guard = &list.items[i];
         if (strcmp(list.items[i].name, "If block") == 0) iff = &list.items[i];
         assert(strcmp(list.items[i].extension_id, "Acme.demo-snippets") == 0);
         assert(strcmp(list.items[i].extension_name, "Acme Snippets") == 0);
     }
-    assert(log && guard && iff);
+    assert(log && clg && guard && iff);
     assert(strcmp(log->language, "javascript") == 0);
     assert(strcmp(log->prefix, "log") == 0);
     assert(strcmp(log->description, "Log a value") == 0);
+    assert(strcmp(clg->language, "javascript") == 0);
+    assert(strcmp(clg->prefix, "clg") == 0);
+    assert(strcmp(clg->body, log->body) == 0);
     assert(strcmp(guard->language, "python") == 0);
     assert(strstr(guard->body, "\\n") != NULL || strchr(guard->body, '\n') != NULL);
 
     assert(wsap_snippet_matches_language(log, WSAP_LANG_JS));
     assert(wsap_snippet_matches_language(log, WSAP_LANG_PLAIN));
     assert(!wsap_snippet_matches_language(log, WSAP_LANG_PYTHON));
+    assert(wsap_snippet_matches_language(clg, WSAP_LANG_JS));
     assert(wsap_snippet_matches_language(iff, WSAP_LANG_JS));
     assert(wsap_snippet_matches_language(iff, WSAP_LANG_TS));
     assert(!wsap_snippet_matches_language(iff, WSAP_LANG_GO));
@@ -269,10 +278,10 @@ static void test_install_and_load(const char *root)
 
     /* Reinstall replaces entries for the same extension ID. */
     assert(wsap_vsix_install_local(vsix, store, &report));
-    assert(report.snippet_count == 3u);
+    assert(report.snippet_count == 4u);
     wsap_snippet_list_free(&list);
     assert(wsap_snippets_load_file(store_file, &list, err, sizeof(err)));
-    assert(list.count == 3u);
+    assert(list.count == 4u);
     wsap_snippet_list_free(&list);
 
     char no_snips[PATH_MAX];
@@ -305,12 +314,12 @@ static void test_xdg_default_store(const char *root)
     test_path_join(vsix, sizeof(vsix), root, "demo.vsix");
     wsap_vsix_report report;
     assert(wsap_vsix_install_local(vsix, NULL, &report));
-    assert(report.snippet_count == 3u);
+    assert(report.snippet_count == 4u);
 
     wsap_snippet_list list;
     char err[128] = { 0 };
     assert(wsap_snippets_load(&list, err, sizeof(err)));
-    assert(list.count == 3u);
+    assert(list.count == 4u);
     wsap_snippet_list_free(&list);
 
     char store_file[PATH_MAX];
@@ -380,9 +389,49 @@ static void test_expansion(void)
 
     assert(wsap_snippet_expand("$TM_FILENAME ${TM_LINE_NUMBER}:${TM_LINE_INDEX} $TM_SELECTED_TEXT",
                                NULL, &ctx, &exp, err, sizeof(err)));
-    assert(strcmp(exp.text, "main.c 3:5 sel") == 0);
+    assert(strcmp(exp.text, "main.c 3:2 sel") == 0);
     assert(exp.stop_count == 1u);
     assert(exp.stops[0].index == 0u && exp.stops[0].start == strlen(exp.text));
+    wsap_snippet_expansion_free(&exp);
+
+    /* TM_LINE_INDEX edge cases (line 1 -> 0, line 0 -> 0, NULL context -> 0). */
+    wsap_snippet_context edge_ctx = ctx;
+    edge_ctx.line_number = 1u;
+    edge_ctx.column_index = 99u;
+    assert(wsap_snippet_expand("${TM_LINE_INDEX}", NULL, &edge_ctx, &exp, err, sizeof(err)));
+    assert(strcmp(exp.text, "0") == 0);
+    wsap_snippet_expansion_free(&exp);
+
+    edge_ctx.line_number = 0u;
+    assert(wsap_snippet_expand("${TM_LINE_INDEX}", NULL, &edge_ctx, &exp, err, sizeof(err)));
+    assert(strcmp(exp.text, "0") == 0);
+    wsap_snippet_expansion_free(&exp);
+
+    assert(wsap_snippet_expand("${TM_LINE_INDEX}", NULL, NULL, &exp, err, sizeof(err)));
+    assert(strcmp(exp.text, "0") == 0);
+    wsap_snippet_expansion_free(&exp);
+
+    /* ${VAR:fallback} must emit fallback when the variable is known-but-empty. */
+    wsap_snippet_context empty_ctx = {
+        .filename = "",
+        .selected_text = "",
+        .line_number = 1u,
+    };
+    assert(wsap_snippet_expand("${TM_SELECTED_TEXT:fallback} ${TM_FILENAME:untitled.txt}",
+                               NULL, &empty_ctx, &exp, err, sizeof(err)));
+    assert(strcmp(exp.text, "fallback untitled.txt") == 0);
+    wsap_snippet_expansion_free(&exp);
+
+    assert(wsap_snippet_expand("${TM_SELECTED_TEXT:fallback}",
+                               NULL, &ctx, &exp, err, sizeof(err)));
+    assert(strcmp(exp.text, "sel") == 0);
+    wsap_snippet_expansion_free(&exp);
+
+    /* Long TM_FILENAME_BASE (> 31 chars) must not truncate. */
+    wsap_snippet_context long_ctx = ctx;
+    long_ctx.filename = "very_long_module_implementation_file_name.c";
+    assert(wsap_snippet_expand("$TM_FILENAME_BASE", NULL, &long_ctx, &exp, err, sizeof(err)));
+    assert(strcmp(exp.text, "very_long_module_implementation_file_name") == 0);
     wsap_snippet_expansion_free(&exp);
 
     assert(wsap_snippet_expand("\\$1 \\${2:x} ${UNKNOWN}", NULL, &ctx,
@@ -507,6 +556,60 @@ static void test_store_limit_preserves_old_data(const char *root)
     free(before);
 }
 
+static void test_jsonc_and_prefix_aliases(const char *root)
+{
+    static const char *const names[] = {
+        "extension/package.json",
+        "extension/snippets/c.code-snippets",
+    };
+    static const char *const contents[] = {
+        "{\n"
+        "  \"publisher\": \"Acme\",\n"
+        "  \"name\": \"jsonc-pack\",\n"
+        "  \"displayName\": \"JSONC Pack\",\n"
+        "  \"contributes\": {\n"
+        "    \"snippets\": [\n"
+        "      { \"language\": \"c\", \"path\": \"./snippets/c.code-snippets\" }\n"
+        "    ]\n"
+        "  }\n"
+        "}\n",
+        "\xEF\xBB\xBF{\n"
+        "  // Line comment in VS Code JSONC snippet file\n"
+        "  \"Guard\": {\n"
+        "    /* Block comment */\n"
+        "    \"prefix\": [\"hdr\", \"\", \"guard\", \"hdr\", \"incg\",],\n"
+        "    \"body\": [\"#pragma once\",],\n"
+        "    \"description\": \"Header guard\",\n"
+        "  },\n"
+        "}\n",
+    };
+    char vsix[PATH_MAX];
+    test_path_join(vsix, sizeof(vsix), root, "jsonc.vsix");
+    write_zip(vsix, names, contents, 2u);
+
+    char store[PATH_MAX];
+    test_path_join(store, sizeof(store), root, "jsonc-store");
+    wsap_vsix_report report;
+    assert(wsap_vsix_install_local(vsix, store, &report));
+    assert(report.ok);
+    assert(report.snippet_count == 3u);
+
+    char store_file[PATH_MAX];
+    test_path_join(store_file, sizeof(store_file), store, "installed.json");
+    wsap_snippet_list list;
+    char err[128] = { 0 };
+    assert(wsap_snippets_load_file(store_file, &list, err, sizeof(err)));
+    assert(list.count == 3u);
+    bool seen_hdr = false, seen_guard = false, seen_incg = false;
+    for (size_t i = 0u; i < list.count; i++) {
+        if (strcmp(list.items[i].prefix, "hdr") == 0) seen_hdr = true;
+        if (strcmp(list.items[i].prefix, "guard") == 0) seen_guard = true;
+        if (strcmp(list.items[i].prefix, "incg") == 0) seen_incg = true;
+    }
+    assert(seen_hdr && seen_guard && seen_incg);
+    wsap_snippet_list_free(&list);
+}
+
 #endif /* WSAP_HAS_LIBARCHIVE */
 
 int main(void)
@@ -523,6 +626,7 @@ int main(void)
     test_invalid_store_preserved(root);
     test_archive_entry_limit(root);
     test_store_limit_preserves_old_data(root);
+    test_jsonc_and_prefix_aliases(root);
 #else
     wsap_vsix_report report;
     assert(!wsap_vsix_install_local("missing.vsix", NULL, &report));

@@ -130,8 +130,7 @@ static void term_wake_main(struct wsap_term *t)
     if (!t || !t->sync_init)
         return;
     /* Establish seq_cst ordering between prior release writes (feed_seq,
-     * host_mailbox_dirty, worker_eof) and wake_pending on weak memory models. */
-    atomic_thread_fence(memory_order_seq_cst);
+     * host_mailbox_dirty, worker_eof) and wake_pending via seq_cst RMW. */
     if (atomic_exchange_explicit(&t->wake_pending, 1, memory_order_seq_cst) != 0)
         return;
     signal_wakeup_fd(t->wake_wr);
@@ -1108,9 +1107,12 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
     sync_scroll_offset(t);
 
     t->worker_fd = t->pty.master_fd;
-    if (pthread_create(&t->worker_thread, NULL, term_reader_worker, t) != 0)
-        goto fail;
+    /* Set worker_active before thread creation so on_vt_reply reads it without racing. */
     t->worker_active = true;
+    if (pthread_create(&t->worker_thread, NULL, term_reader_worker, t) != 0) {
+        t->worker_active = false;
+        goto fail;
+    }
     return t;
 
 fail:
@@ -1232,8 +1234,7 @@ static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
     if (t->worker_active) {
         if (atomic_load_explicit(&t->wake_pending, memory_order_relaxed) != 0)
             drain_wakeup_fd(t->wake_fd);
-        atomic_store_explicit(&t->wake_pending, 0, memory_order_seq_cst);
-        atomic_thread_fence(memory_order_seq_cst);
+        (void)atomic_exchange_explicit(&t->wake_pending, 0, memory_order_seq_cst);
 
         event_changed = term_drain_host_mailbox(t);
 
@@ -2298,8 +2299,15 @@ static bool hist_cache_fetch_range(struct wsap_term_search_cache *c,
         return true;
     if ((size_t)row_count > c->wrap_scratch_cap) {
         size_t next = c->wrap_scratch_cap ? c->wrap_scratch_cap : 256u;
-        while (next < (size_t)row_count)
+        while (next < (size_t)row_count) {
+            if (next > SIZE_MAX / 2u / sizeof(*c->wrap_scratch)) {
+                next = (size_t)row_count;
+                break;
+            }
             next *= 2u;
+        }
+        if (next > SIZE_MAX / sizeof(*c->wrap_scratch))
+            return false;
         bool *grown = realloc(c->wrap_scratch, next * sizeof(*grown));
         if (!grown)
             return false;
@@ -2463,6 +2471,8 @@ static bool live_lines_push(struct wsap_term_search_cache *c,
                             struct term_live_line ln)
 {
     if (c->live_line_count == c->live_line_cap) {
+        if (c->live_line_cap > SIZE_MAX / 2u / sizeof(*c->live_lines))
+            return false;
         size_t next = c->live_line_cap ? c->live_line_cap * 2u : 64u;
         struct term_live_line *grown =
             realloc(c->live_lines, next * sizeof(*c->live_lines));
@@ -2560,10 +2570,12 @@ static bool search_cache_sync_live(struct wsap_term_search_cache *c,
         if (y == 0 && has_open) {
             const struct term_search_line *open_ln =
                 &c->hist_lines[c->hist_line_count - 1u];
-            const char *open_ptr = c->hist_text + (open_ln->text_off - c->text_origin);
-            if (!live_text_append(c, open_ptr, open_ln->text_len)) {
-                c->live_valid = false;
-                return false;
+            if (open_ln->text_len > 0u) {
+                const char *open_ptr = c->hist_text + (open_ln->text_off - c->text_origin);
+                if (!live_text_append(c, open_ptr, open_ln->text_len)) {
+                    c->live_valid = false;
+                    return false;
+                }
             }
             start_hr = (int)(open_ln->row_count - 1u) + rows;
         } else {
@@ -2592,7 +2604,8 @@ static bool search_cache_sync_live(struct wsap_term_search_cache *c,
             .text_off = line_off,
             .text_len = (uint32_t)(line_len > UINT32_MAX ? UINT32_MAX : line_len),
             .start_hist_row = start_hr,
-            .is_ascii = (uint8_t)(is_ascii_span(c->live_text + line_off, line_len) ? 1u : 0u),
+            .is_ascii = (uint8_t)((line_len == 0u ||
+                is_ascii_span(c->live_text + line_off, line_len)) ? 1u : 0u),
         };
         if (!live_lines_push(c, ln)) {
             c->live_valid = false;
@@ -2845,6 +2858,10 @@ static bool record_match_line(struct search_scan_ctx *ctx, uint32_t line_idx,
     if (ctx->rec_oom)
         return false;
     if (ctx->rec_count == ctx->rec_cap) {
+        if (ctx->rec_cap > SIZE_MAX / 2u / sizeof(*ctx->rec_lines)) {
+            ctx->rec_oom = true;
+            return false;
+        }
         size_t next = ctx->rec_cap ? ctx->rec_cap * 2u : 128u;
         struct term_prev_match_line *grown =
             realloc(ctx->rec_lines, next * sizeof(*ctx->rec_lines));
@@ -3165,8 +3182,13 @@ size_t wsap_term_search_scrollback(struct wsap_term *t, const char *query,
     bool prev_saved = !ctx.rec_oom;
     if (qlen > c->prev_query_cap) {
         size_t next = c->prev_query_cap ? c->prev_query_cap : 64u;
-        while (next < qlen)
+        while (next < qlen) {
+            if (next > SIZE_MAX / 2u) {
+                next = qlen;
+                break;
+            }
             next *= 2u;
+        }
         char *grown = realloc(c->prev_query, next);
         if (grown) {
             c->prev_query = grown;
@@ -3177,10 +3199,15 @@ size_t wsap_term_search_scrollback(struct wsap_term *t, const char *query,
     }
     if (prev_saved && ctx.count > c->prev_match_cap) {
         size_t next = c->prev_match_cap ? c->prev_match_cap : 256u;
-        while (next < ctx.count)
+        while (next < ctx.count) {
+            if (next > SIZE_MAX / 2u / sizeof(*c->prev_matches)) {
+                next = ctx.count;
+                break;
+            }
             next *= 2u;
-        struct wsap_term_match *grown =
-            realloc(c->prev_matches, next * sizeof(*grown));
+        }
+        struct wsap_term_match *grown = (next <= SIZE_MAX / sizeof(*grown))
+            ? realloc(c->prev_matches, next * sizeof(*grown)) : NULL;
         if (grown) {
             c->prev_matches = grown;
             c->prev_match_cap = next;

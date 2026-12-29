@@ -110,6 +110,12 @@ static void test_settings_roundtrip(const char *root)
     assert(s2.indent_guides.coloring == WSAP_GUIDE_COLORING_FIXED);
     assert(s2.indent_guides.background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
 
+    /* Huge float/64-bit integer JSON fields must clamp cleanly without overflow or truncation. */
+    test_write_string(odd, "{ \"bottom_dock_height\": 1e30, \"indent_guides\": { \"line_width\": 4294967296 } }");
+    assert(wsap_settings_load_file(&s2, odd));
+    assert(s2.bottom_dock_height <= 16384.0f && s2.bottom_dock_height >= 80.0f);
+    assert(s2.indent_guides.line_width == 10u);
+
     wsap_settings_clear(&s);
     wsap_settings_clear(&s2);
     free(cfg);
@@ -188,6 +194,17 @@ static void test_project_tree_and_ops(const char *root)
     assert(wsap_project_undo(p));
     assert(exists(dup) && !exists(moved));
     free(moved);
+
+    /* Pasting a directory into itself or a descendant must fail instead of recursing infinitely. */
+    char sub_child[PATH_MAX];
+    test_path_join(sub_child, sizeof(sub_child), sub_dir, "nested");
+    test_mkdir_p(sub_child);
+    assert(wsap_project_clipboard_copy(p, sub_dir));
+    char *self_out = NULL;
+    assert(!wsap_project_clipboard_paste(p, sub_dir, &self_out));
+    assert(self_out == NULL);
+    assert(!wsap_project_clipboard_paste(p, sub_child, &self_out));
+    assert(self_out == NULL);
 
     assert(wsap_project_trash(p, dup));
     assert(!exists(dup));

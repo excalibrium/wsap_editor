@@ -181,9 +181,20 @@ static void test_replace_and_undo(void)
 
     /* A failed edit leaves the text and the history alone. */
     assert(!editor_undo_replace(undo, text, EDITOR_EDIT_TYPING, 100, 0, "x", 1));
+    assert(!editor_undo_replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, NULL, 3));
     expect_text(text, "abXYf");
     assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abcdef");
+
+    /* Long UTF-8 preview truncation must not leave an orphan UTF-8 lead byte. */
+    const char *wide = "1234567890123456789012\xE2\x82\xAC";
+    assert(editor_undo_replace(undo, text, EDITOR_EDIT_COMMAND, 0, 0, wide, strlen(wide)));
+    struct editor_undo_node_info info;
+    assert(editor_undo_get_node(undo, editor_undo_current_node(undo), &info));
+    assert(strstr(info.label, "1234567890123456789012") != NULL);
+    for (size_t i = 0; info.label[i] != '\0'; i++) {
+        assert((unsigned char)info.label[i] < 0x80u);
+    }
     editor_undo_destroy(undo);
     editor_text_destroy(text);
 }

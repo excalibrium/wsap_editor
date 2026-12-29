@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,8 @@
 #include <yyjson.h>
 
 #define WSAP_MAX_RECENT_PROJECTS 20u
+#define WSAP_SETTINGS_MAX_FILE_BYTES (16u * 1024u * 1024u)
+#define WSAP_BOTTOM_DOCK_MAX_HEIGHT 16384.0f
 
 static char *dup_str(const char *s)
 {
@@ -39,7 +42,7 @@ static bool set_str(char **slot, const char *val)
 
 static float clamp_f(float v, float lo, float hi)
 {
-    if (v < lo) {
+    if (!isfinite(v) || v < lo) {
         return lo;
     }
     if (v > hi) {
@@ -226,7 +229,16 @@ static void load_float_field(yyjson_val *obj, const char *key, float *slot, floa
 {
     yyjson_val *v = yyjson_obj_get(obj, key);
     if (v && yyjson_is_num(v)) {
-        *slot = clamp_f((float)yyjson_get_num(v), lo, hi);
+        double d = yyjson_get_num(v);
+        if (isfinite(d)) {
+            if (d < (double)lo) {
+                *slot = lo;
+            } else if (d > (double)hi) {
+                *slot = hi;
+            } else {
+                *slot = clamp_f((float)d, lo, hi);
+            }
+        }
     }
 }
 
@@ -234,11 +246,25 @@ static void load_u32_field(yyjson_val *obj, const char *key, uint32_t *slot, uin
 {
     yyjson_val *v = yyjson_obj_get(obj, key);
     if (v && yyjson_is_int(v)) {
-        int64_t n = yyjson_get_sint(v);
-        if (n < 0) {
-            n = 0;
+        if (yyjson_is_sint(v)) {
+            int64_t n = yyjson_get_sint(v);
+            if (n <= (int64_t)lo) {
+                *slot = lo;
+            } else if (n >= (int64_t)hi) {
+                *slot = hi;
+            } else {
+                *slot = clamp_u32((uint32_t)n, lo, hi);
+            }
+        } else {
+            uint64_t n = yyjson_get_uint(v);
+            if (n <= (uint64_t)lo) {
+                *slot = lo;
+            } else if (n >= (uint64_t)hi) {
+                *slot = hi;
+            } else {
+                *slot = clamp_u32((uint32_t)n, lo, hi);
+            }
         }
-        *slot = clamp_u32((uint32_t)n, lo, hi);
     }
 }
 
@@ -362,16 +388,13 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     if (!fp) {
         return false;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)WSAP_SETTINGS_MAX_FILE_BYTES) {
         fclose(fp);
         return false;
     }
-    long sz = ftell(fp);
-    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return false;
-    }
-    size_t len = (size_t)sz;
+    size_t len = (size_t)st.st_size;
     char *buf = malloc(len + 1u);
     if (!buf) {
         fclose(fp);
@@ -427,7 +450,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_float_field(root, "left_dock_width", &s->left_dock_width, 120.0f, 1200.0f);
     load_float_field(root, "right_dock_width", &s->right_dock_width, 120.0f, 1200.0f);
     load_float_field(root, "bottom_dock_height", &s->bottom_dock_height,
-                     WSAP_BOTTOM_DOCK_MIN_HEIGHT, (float)INT32_MAX);
+                     WSAP_BOTTOM_DOCK_MIN_HEIGHT, WSAP_BOTTOM_DOCK_MAX_HEIGHT);
     load_bool_field(root, "left_dock_open", &s->left_dock_open);
     load_bool_field(root, "right_dock_open", &s->right_dock_open);
     load_bool_field(root, "bottom_dock_open", &s->bottom_dock_open);
@@ -488,16 +511,23 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     yyjson_mut_obj_add_uint(mdoc, root, "line_numbers", s->line_numbers);
     yyjson_mut_obj_add_bool(mdoc, root, "inlay_hints", s->inlay_hints);
     yyjson_mut_obj_add_bool(mdoc, root, "show_minimap", s->show_minimap);
+    unsigned ws_idx = (unsigned)s->show_whitespaces < 5u ? (unsigned)s->show_whitespaces : 0u;
+    unsigned gc_idx = (unsigned)s->indent_guides.coloring < 3u
+        ? (unsigned)s->indent_guides.coloring : 0u;
+    unsigned bg_idx = (unsigned)s->indent_guides.background_coloring < 3u
+        ? (unsigned)s->indent_guides.background_coloring : 0u;
     yyjson_mut_obj_add_str(mdoc, root, "show_whitespaces",
-                           SHOW_WHITESPACES_NAMES[s->show_whitespaces]);
+                           SHOW_WHITESPACES_NAMES[ws_idx]);
     yyjson_mut_val *guides = yyjson_mut_obj_add_obj(mdoc, root, "indent_guides");
-    yyjson_mut_obj_add_bool(mdoc, guides, "enabled", s->indent_guides.enabled);
-    yyjson_mut_obj_add_uint(mdoc, guides, "line_width", s->indent_guides.line_width);
-    yyjson_mut_obj_add_uint(mdoc, guides, "active_line_width", s->indent_guides.active_line_width);
-    yyjson_mut_obj_add_str(mdoc, guides, "coloring",
-                           GUIDE_COLORING_NAMES[s->indent_guides.coloring]);
-    yyjson_mut_obj_add_str(mdoc, guides, "background_coloring",
-                           GUIDE_COLORING_NAMES[s->indent_guides.background_coloring]);
+    if (guides) {
+        yyjson_mut_obj_add_bool(mdoc, guides, "enabled", s->indent_guides.enabled);
+        yyjson_mut_obj_add_uint(mdoc, guides, "line_width", s->indent_guides.line_width);
+        yyjson_mut_obj_add_uint(mdoc, guides, "active_line_width", s->indent_guides.active_line_width);
+        yyjson_mut_obj_add_str(mdoc, guides, "coloring",
+                               GUIDE_COLORING_NAMES[gc_idx]);
+        yyjson_mut_obj_add_str(mdoc, guides, "background_coloring",
+                               GUIDE_COLORING_NAMES[bg_idx]);
+    }
     yyjson_mut_obj_add_bool(mdoc, root, "server_side_decorations", s->server_side_decorations);
     yyjson_mut_obj_add_bool(mdoc, root, "format_on_save", s->format_on_save);
     yyjson_mut_obj_add_uint(mdoc, root, "autosave_ms", s->autosave_ms);

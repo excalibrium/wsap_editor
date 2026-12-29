@@ -14,7 +14,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <wui_tk/platform.h>
 #include <yyjson.h>
+
+extern char **environ;
 
 #include "editor/annotations.h"
 #include "editor/document.h"
@@ -81,10 +84,18 @@ static int64_t arg_int(const char *arg_json, const char *key, int64_t fallback)
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *val = key && yyjson_is_obj(root) ? yyjson_obj_get(root, key) : root;
     int64_t result = fallback;
-    if (val && yyjson_is_int(val)) {
+    if (val && yyjson_is_sint(val)) {
         result = yyjson_get_sint(val);
-    } else if (val && yyjson_is_num(val)) {
-        result = (int64_t)yyjson_get_num(val);
+    } else if (val && yyjson_is_uint(val)) {
+        uint64_t u = yyjson_get_uint(val);
+        if (u <= (uint64_t)INT64_MAX) {
+            result = (int64_t)u;
+        }
+    } else if (val && yyjson_is_real(val)) {
+        double d = yyjson_get_real(val);
+        if (isfinite(d) && d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+            result = (int64_t)d;
+        }
     }
     yyjson_doc_free(doc);
     return result;
@@ -683,22 +694,52 @@ static void clear_signature_cache(dispatch_lsp_cache *slot)
     slot->sig_rev = 0u;
 }
 
+static void reset_dispatch_slot(dispatch_lsp_cache *slot, bool destroy_ticker)
+{
+    if (!slot) {
+        return;
+    }
+    clear_code_action_cache(slot);
+    clear_signature_cache(slot);
+    if (slot->git_ticker) {
+        wui_tk_widget *tw = slot->git_ticker;
+        slot->git_ticker = NULL;
+        if (destroy_ticker) {
+            tw->userdata = NULL;
+            if (tw->impl.surface) {
+                wui_tk_surface_remove_overlay(tw->impl.surface, tw);
+            }
+            wui_tk_widget_destroy(tw);
+        }
+    }
+    if (slot->git_job) {
+        wsap_git_async_destroy(slot->git_job);
+        slot->git_job = NULL;
+    }
+    slot->ide = NULL;
+    slot->mut_ide = NULL;
+    slot->comp_in_flight = false;
+    slot->prep_in_flight = false;
+    slot->log_bp_ev = NULL;
+    slot->log_bp_doc = NULL;
+}
+
 static void cleanup_dispatch_lsp_caches(void)
 {
     for (size_t i = 0u; i < WSAP_DISPATCH_CACHE_SLOTS; i++) {
-        clear_code_action_cache(&g_lsp_caches[i]);
-        clear_signature_cache(&g_lsp_caches[i]);
-        if (g_lsp_caches[i].git_job) {
-            wsap_git_async_destroy(g_lsp_caches[i].git_job);
-            g_lsp_caches[i].git_job = NULL;
+        reset_dispatch_slot(&g_lsp_caches[i], false);
+    }
+}
+
+void wsap_dispatch_cleanup_ide(const wsap_ide *ide)
+{
+    if (!ide) {
+        return;
+    }
+    for (size_t i = 0u; i < WSAP_DISPATCH_CACHE_SLOTS; i++) {
+        if (g_lsp_caches[i].ide == ide) {
+            reset_dispatch_slot(&g_lsp_caches[i], true);
         }
-        g_lsp_caches[i].git_ticker = NULL;
-        g_lsp_caches[i].ide = NULL;
-        g_lsp_caches[i].mut_ide = NULL;
-        g_lsp_caches[i].comp_in_flight = false;
-        g_lsp_caches[i].prep_in_flight = false;
-        g_lsp_caches[i].log_bp_ev = NULL;
-        g_lsp_caches[i].log_bp_doc = NULL;
     }
 }
 
@@ -722,17 +763,7 @@ static dispatch_lsp_cache *dispatch_cache_for(const wsap_ide *ide)
     }
     if (!empty) {
         empty = &g_lsp_caches[0];
-        clear_code_action_cache(empty);
-        clear_signature_cache(empty);
-        if (empty->git_job) {
-            wsap_git_async_destroy(empty->git_job);
-            empty->git_job = NULL;
-        }
-        empty->mut_ide = NULL;
-        empty->comp_in_flight = false;
-        empty->prep_in_flight = false;
-        empty->log_bp_ev = NULL;
-        empty->log_bp_doc = NULL;
+        reset_dispatch_slot(empty, true);
     }
     empty->ide = ide;
     return empty;
@@ -2176,17 +2207,56 @@ static void deploy_buffer_search(wsap_ide *ide, bool with_replace,
     wsap_ide_pane_set_search_open(ide, ide->active_pane, true, with_replace, false);
 }
 
+static char **build_no_session_env(void)
+{
+    static char no_session[] = "WSAP_NO_SESSION=1";
+    size_t count = 0u;
+    if (environ) {
+        while (environ[count]) {
+            count++;
+        }
+    }
+    char **envp = malloc((count + 2u) * sizeof(*envp));
+    if (!envp) {
+        return NULL;
+    }
+    size_t out = 0u;
+    bool replaced = false;
+    for (size_t i = 0u; i < count; i++) {
+        if (strncmp(environ[i], "WSAP_NO_SESSION=", 16u) == 0) {
+            if (!replaced) {
+                envp[out++] = no_session;
+                replaced = true;
+            }
+        } else {
+            envp[out++] = environ[i];
+        }
+    }
+    if (!replaced) {
+        envp[out++] = no_session;
+    }
+    envp[out] = NULL;
+    return envp;
+}
+
 static bool launch_new_window(void)
 {
     char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
-    if (n <= 0) {
+    if (wui_tk_platform_exe_path(exe, sizeof(exe)) != 0 || !exe[0]) {
         return false;
     }
-    exe[n] = '\0';
+    char **child_env = build_no_session_env();
+    if (!child_env) {
+        return false;
+    }
+    /* Compute the descriptor upper bound before fork so the child runs only
+     * async-signal-safe calls between fork and execve. */
+    long open_max = sysconf(_SC_OPEN_MAX);
+    int max_fd = (open_max > 3L && open_max <= 65536L) ? (int)open_max : 4096;
 
     pid_t pid = fork();
     if (pid < 0) {
+        free(child_env);
         return false;
     }
     if (pid == 0) {
@@ -2209,13 +2279,16 @@ static bool launch_new_window(void)
                 close(devnull);
             }
         }
-        (void)setenv("WSAP_NO_SESSION", "1", 1);
+        for (int fd = 3; fd < max_fd; fd++) {
+            close(fd);
+        }
         char *const argv[] = { exe, NULL };
-        execv(exe, argv);
+        execve(exe, argv, child_env);
         _exit(127);
     }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    free(child_env);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
@@ -2563,20 +2636,52 @@ static void toggle_branch_filter(wsap_ide *ide)
     wsap_ide_show_toast(ide, label, NULL);
 }
 
+static const wsap_picker_entry *selected_visible_picker_entry(const wsap_ide *ide)
+{
+    if (!ide || ide->picker_selected >= ide->picker_count) {
+        return NULL;
+    }
+    const wsap_picker_entry *entry = &ide->picker_items[ide->picker_selected];
+    return entry->score >= 0 ? entry : NULL;
+}
+
+static bool resolve_stash_index(const wsap_ide *ide, size_t *out_idx)
+{
+    if (!ide || !out_idx) {
+        return false;
+    }
+    if (ide->modal_kind != WSAP_MODAL_STASHES) {
+        *out_idx = 0u;
+        return true;
+    }
+    const wsap_picker_entry *entry = selected_visible_picker_entry(ide);
+    if (!entry || !entry->payload || !isdigit((unsigned char)entry->payload[0])) {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(entry->payload, &end, 10);
+    if (errno != 0 || end == entry->payload || *end != '\0' || parsed > SIZE_MAX) {
+        return false;
+    }
+    *out_idx = (size_t)parsed;
+    return true;
+}
+
 static void delete_selected_branch(wsap_ide *ide, bool force)
 {
     if (!ide->git) {
         wsap_ide_show_toast(ide, "No Git repository open", NULL);
         return;
     }
-    if (ide->modal_kind == WSAP_MODAL_BRANCHES &&
-        ide->picker_selected < ide->picker_count &&
-        ide->picker_items[ide->picker_selected].payload) {
-        const char *name = ide->picker_items[ide->picker_selected].payload;
+    const wsap_picker_entry *entry = ide->modal_kind == WSAP_MODAL_BRANCHES
+        ? selected_visible_picker_entry(ide) : NULL;
+    if (entry && entry->payload && entry->payload[0]) {
+        const char *name = entry->payload;
         wsap_git_err err = wsap_git_delete_branch(ide->git, name, force);
         if (err == WSAP_GIT_OK) {
             wsap_ide_show_toast(ide, "Deleted branch", NULL);
-            wsap_modals_refresh(ide);
+            wsap_modals_open(ide, WSAP_MODAL_BRANCHES);
         } else {
             git_toast_err(ide, "Delete branch failed", err);
         }
@@ -2591,14 +2696,15 @@ static void delete_selected_worktree(wsap_ide *ide, bool force)
         wsap_ide_show_toast(ide, "No Git repository open", NULL);
         return;
     }
-    if (ide->modal_kind == WSAP_MODAL_WORKTREES &&
-        ide->picker_selected < ide->picker_count &&
-        ide->picker_items[ide->picker_selected].payload) {
-        const char *name = ide->picker_items[ide->picker_selected].payload;
+    const wsap_picker_entry *entry = ide->modal_kind == WSAP_MODAL_WORKTREES
+        ? selected_visible_picker_entry(ide) : NULL;
+    /* Worktree entries store the worktree name in label and its path in payload. */
+    if (entry && entry->label && entry->label[0]) {
+        const char *name = entry->label;
         wsap_git_err err = wsap_git_remove_worktree(ide->git, name, force);
         if (err == WSAP_GIT_OK) {
             wsap_ide_show_toast(ide, "Removed worktree", NULL);
-            wsap_modals_refresh(ide);
+            wsap_modals_open(ide, WSAP_MODAL_WORKTREES);
         } else {
             git_toast_err(ide, "Remove worktree failed", err);
         }
@@ -4624,7 +4730,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_GIT_APPLY_CURRENT_STASH:
         if (ide->git) {
-            size_t idx = ide->modal_kind == WSAP_MODAL_STASHES ? ide->picker_selected : 0u;
+            size_t idx = 0u;
+            if (!resolve_stash_index(ide, &idx)) {
+                return true;
+            }
             wsap_git_err err = wsap_git_stash_apply(ide->git, idx);
             if (err == WSAP_GIT_OK) git_after_change(ide);
             else git_toast_err(ide, "Apply stash failed", err);
@@ -4632,18 +4741,34 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_GIT_POP_CURRENT_STASH:
         if (ide->git) {
-            size_t idx = ide->modal_kind == WSAP_MODAL_STASHES ? ide->picker_selected : 0u;
+            size_t idx = 0u;
+            if (!resolve_stash_index(ide, &idx)) {
+                return true;
+            }
+            bool reopen = ide->modal_kind == WSAP_MODAL_STASHES;
             wsap_git_err err = wsap_git_stash_pop(ide->git, idx);
-            if (err == WSAP_GIT_OK) git_after_change(ide);
-            else git_toast_err(ide, "Pop stash failed", err);
+            if (err == WSAP_GIT_OK) {
+                git_after_change(ide);
+                if (reopen) wsap_modals_open(ide, WSAP_MODAL_STASHES);
+            } else {
+                git_toast_err(ide, "Pop stash failed", err);
+            }
         }
         return true;
     case WSAP_ACT_GIT_DROP_CURRENT_STASH:
         if (ide->git) {
-            size_t idx = ide->modal_kind == WSAP_MODAL_STASHES ? ide->picker_selected : 0u;
+            size_t idx = 0u;
+            if (!resolve_stash_index(ide, &idx)) {
+                return true;
+            }
+            bool reopen = ide->modal_kind == WSAP_MODAL_STASHES;
             wsap_git_err err = wsap_git_stash_drop(ide->git, idx);
-            if (err == WSAP_GIT_OK) git_after_change(ide);
-            else git_toast_err(ide, "Drop stash failed", err);
+            if (err == WSAP_GIT_OK) {
+                git_after_change(ide);
+                if (reopen) wsap_modals_open(ide, WSAP_MODAL_STASHES);
+            } else {
+                git_toast_err(ide, "Drop stash failed", err);
+            }
         }
         return true;
     case WSAP_ACT_GIT_WORKTREE:
@@ -5345,15 +5470,16 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_PROJECTS_OPEN_RECENT:
         wsap_modals_open(ide, WSAP_MODAL_RECENT_PROJECTS);
         return true;
-    case WSAP_ACT_RECENT_PROJECTS_ADD_TO_WORKSPACE:
-        if (ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS &&
-            ide->picker_selected < ide->picker_count &&
-            ide->picker_items[ide->picker_selected].payload) {
-            wsap_ide_open_folder(ide, ide->picker_items[ide->picker_selected].payload);
+    case WSAP_ACT_RECENT_PROJECTS_ADD_TO_WORKSPACE: {
+        const wsap_picker_entry *entry = ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS
+            ? selected_visible_picker_entry(ide) : NULL;
+        if (entry && entry->payload && entry->payload[0]) {
+            wsap_ide_open_folder(ide, entry->payload);
         } else {
             wsap_modals_open(ide, WSAP_MODAL_RECENT_PROJECTS);
         }
         return true;
+    }
     case WSAP_ACT_RECENT_PROJECTS_REMOVE_SELECTED:
         wsap_modals_remove_selected(ide);
         return true;
@@ -5518,9 +5644,18 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     /* --- Stash picker --- */
     case WSAP_ACT_STASH_PICKER_DROP_STASH_ITEM:
         if (ide->git) {
-            size_t idx = ide->modal_kind == WSAP_MODAL_STASHES ? ide->picker_selected : 0u;
-            wsap_git_stash_drop(ide->git, idx);
-            wsap_modals_refresh(ide);
+            size_t idx = 0u;
+            if (!resolve_stash_index(ide, &idx)) {
+                return true;
+            }
+            bool reopen = ide->modal_kind == WSAP_MODAL_STASHES;
+            wsap_git_err err = wsap_git_stash_drop(ide->git, idx);
+            if (err == WSAP_GIT_OK) {
+                git_after_change(ide);
+                if (reopen) wsap_modals_open(ide, WSAP_MODAL_STASHES);
+            } else {
+                git_toast_err(ide, "Drop stash failed", err);
+            }
         }
         return true;
     case WSAP_ACT_STASH_PICKER_SHOW_STASH_ITEM:

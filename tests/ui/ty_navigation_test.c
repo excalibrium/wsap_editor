@@ -53,9 +53,13 @@ static void jump_and_return(wsap_ide *ide, wui_tk_surface *surface,
 
 int main(void)
 {
-    char root[PATH_MAX], base[PATH_MAX], child[PATH_MAX], main_py[PATH_MAX];
+    char root[PATH_MAX], base[PATH_MAX], child[PATH_MAX], main_py[PATH_MAX], ty_toml[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "ty-navigation");
     test_env_isolate(root);
+    /* In-tree build directories fall under the repository's .gitignore, so ty
+     * ignores temp workspaces created under build/ unless ignore files are off. */
+    test_path_join(ty_toml, sizeof(ty_toml), root, "ty.toml");
+    test_write_string(ty_toml, "[src]\nrespect-ignore-files = false\n");
     test_path_join(base, sizeof(base), root, "base.py");
     test_path_join(child, sizeof(child), root, "message.py");
     test_path_join(main_py, sizeof(main_py), root, "main.py");

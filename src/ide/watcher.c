@@ -234,6 +234,9 @@ static bool path_join_buf(const char *dir, const char *name, char *out, size_t o
 
 static bool wd_map_grow(struct wsap_watcher *w, size_t new_cap)
 {
+    if (new_cap == 0u || new_cap > SIZE_MAX / sizeof(int)) {
+        return false;
+    }
     int *keys = malloc(new_cap * sizeof(*keys));
     int *vals = malloc(new_cap * sizeof(*vals));
     if (!keys || !vals) {
@@ -287,7 +290,13 @@ static ptrdiff_t wd_map_find(const struct wsap_watcher *w, int wd)
 
 static bool wd_map_set(struct wsap_watcher *w, int wd, int watch_idx)
 {
-    if (w->wd_map_cap == 0u || (w->wd_map_used + 1u) * 10u >= w->wd_map_cap * 7u) {
+    if (w->wd_map_cap == 0u ||
+        w->wd_map_cap > SIZE_MAX / 10u ||
+        w->wd_map_used >= SIZE_MAX / 10u ||
+        (w->wd_map_used + 1u) * 10u >= w->wd_map_cap * 7u) {
+        if (w->wd_map_cap > SIZE_MAX / 2u) {
+            return false;
+        }
         size_t new_cap = w->wd_map_cap ? w->wd_map_cap * 2u : 64u;
         if (w->watch_count * 2u < w->wd_map_cap && w->wd_map_cap >= 64u) {
             /* Rehash at the same capacity to clear tombstones without growing. */
@@ -342,6 +351,26 @@ static void wd_map_remove(struct wsap_watcher *w, int wd)
     }
 }
 
+static void wd_map_update_existing(struct wsap_watcher *w, int wd, int watch_idx)
+{
+    if (wd < 0 || w->wd_map_cap == 0u) {
+        return;
+    }
+    size_t mask = w->wd_map_cap - 1u;
+    size_t slot = hash_int(wd) & mask;
+    for (size_t probes = 0u; probes < w->wd_map_cap; probes++) {
+        int key = w->wd_keys[slot];
+        if (key == wd) {
+            w->wd_vals[slot] = watch_idx;
+            return;
+        }
+        if (key == WATCH_EMPTY_SLOT) {
+            return;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
 static void remove_watch_index(struct wsap_watcher *w, size_t idx, bool rm_kernel)
 {
     if (idx >= w->watch_count) {
@@ -356,7 +385,7 @@ static void remove_watch_index(struct wsap_watcher *w, size_t idx, bool rm_kerne
     size_t last = w->watch_count - 1u;
     if (idx != last) {
         w->watches[idx] = w->watches[last];
-        (void)wd_map_set(w, w->watches[idx].wd, (int)idx);
+        wd_map_update_existing(w, w->watches[idx].wd, (int)idx);
     }
     w->watch_count = last;
 }
@@ -405,7 +434,15 @@ static bool add_watch_one(struct wsap_watcher *w, const char *dir_path)
         }
         return true;
     }
+    if (w->watch_count >= (size_t)INT_MAX) {
+        (void)inotify_rm_watch(w->fd, wd);
+        return false;
+    }
     if (w->watch_count == w->watch_cap) {
+        if (w->watch_cap > SIZE_MAX / (2u * sizeof(*w->watches))) {
+            (void)inotify_rm_watch(w->fd, wd);
+            return false;
+        }
         size_t new_cap = w->watch_cap ? w->watch_cap * 2u : 64u;
         struct watch_entry *grown = realloc(w->watches, new_cap * sizeof(*grown));
         if (!grown) {
@@ -442,6 +479,9 @@ static bool add_dir_recursive(struct wsap_watcher *w, const char *root_dir)
         return false;
     }
     bool added_root = add_watch_one(w, root_dir);
+    if (!added_root) {
+        return false;
+    }
 
     /* Walk iteratively with a heap stack so deep directory trees cannot overflow the C stack. */
     char **stack = malloc(16u * sizeof(*stack));
@@ -684,7 +724,7 @@ bool wsap_watcher_add_root(struct wsap_watcher *w, const char *root_path)
         w->roots = grown;
         w->root_cap = new_cap;
     }
-    if (!add_dir_recursive(w, norm) && !w->watch_limit_hit) {
+    if (!add_dir_recursive(w, norm)) {
         free(norm);
         return false;
     }
@@ -744,24 +784,27 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
         }
         size_t off = 0u;
         while (off + sizeof(struct inotify_event) <= (size_t)n) {
-            const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
-            off += sizeof(struct inotify_event) + ev->len;
-            if (off > (size_t)n) {
+            struct inotify_event ev;
+            memcpy(&ev, buf + off, sizeof(ev));
+            const char *ev_name = (const char *)(buf + off + sizeof(ev));
+            size_t avail = (size_t)n - off - sizeof(ev);
+            if (ev.len > avail) {
                 break;
             }
-            if (ev->mask & IN_Q_OVERFLOW) {
+            off += sizeof(ev) + ev.len;
+            if (ev.mask & IN_Q_OVERFLOW) {
                 w->rescan = true;
                 continue;
             }
-            if (ev->mask & IN_IGNORED) {
-                ptrdiff_t idx = wd_map_find(w, ev->wd);
+            if (ev.mask & IN_IGNORED) {
+                ptrdiff_t idx = wd_map_find(w, ev.wd);
                 if (idx >= 0) {
                     remove_watch_index(w, (size_t)idx, false);
                     w->watch_limit_hit = false;
                 }
                 continue;
             }
-            ptrdiff_t idx = wd_map_find(w, ev->wd);
+            ptrdiff_t idx = wd_map_find(w, ev.wd);
             if (idx < 0) {
                 continue;
             }
@@ -775,12 +818,22 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
             memcpy(base_path, w->watches[idx].path, base_len + 1u);
 
             char full_path[PATH_MAX];
-            bool has_name = (ev->len > 0u && ev->name[0] != '\0');
-            if (has_name) {
-                if (is_skipped_dir_name(base_path, ev->name)) {
+            char name_buf[NAME_MAX + 1];
+            bool has_name = false;
+            if (ev.len > 0u && ev_name[0] != '\0') {
+                size_t nlen = strnlen(ev_name, ev.len);
+                if (nlen == 0u || nlen >= sizeof(name_buf)) {
                     continue;
                 }
-                if (!path_join_buf(base_path, ev->name, full_path, sizeof(full_path))) {
+                memcpy(name_buf, ev_name, nlen);
+                name_buf[nlen] = '\0';
+                has_name = true;
+            }
+            if (has_name) {
+                if (is_skipped_dir_name(base_path, name_buf)) {
+                    continue;
+                }
+                if (!path_join_buf(base_path, name_buf, full_path, sizeof(full_path))) {
                     continue;
                 }
             } else {
@@ -791,14 +844,14 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
                 continue;
             }
 
-            if ((ev->mask & IN_ISDIR) != 0u && has_name) {
-                if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) != 0u) {
+            if ((ev.mask & IN_ISDIR) != 0u && has_name) {
+                if ((ev.mask & (IN_CREATE | IN_MOVED_TO)) != 0u) {
                     (void)add_dir_recursive(w, full_path);
-                } else if ((ev->mask & (IN_DELETE | IN_MOVED_FROM)) != 0u) {
+                } else if ((ev.mask & (IN_DELETE | IN_MOVED_FROM)) != 0u) {
                     remove_watches_under(w, full_path);
                     w->watch_limit_hit = false;
                 }
-            } else if ((ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0u) {
+            } else if ((ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF)) != 0u) {
                 /* Only emit self events for watched roots; parent watches already report
                    descendant removals and renames. */
                 bool is_root = false;
@@ -813,7 +866,7 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
                 }
             }
 
-            uint32_t kind = map_event_kind(ev->mask);
+            uint32_t kind = map_event_kind(ev.mask);
             if (kind != 0u) {
                 queue_event_coalesced(w, full_path, kind);
             }
@@ -990,7 +1043,12 @@ void wsap_watcher_clear(struct wsap_watcher *w)
     if (!w) return;
     while (w->roots) stop_root(w, &w->roots);
     char buf[64];
-    while (read(w->fd, buf, sizeof(buf)) > 0) {}
+    for (;;) {
+        ssize_t n = read(w->fd, buf, sizeof(buf));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
 }
 
 void wsap_watcher_destroy(struct wsap_watcher *w)
@@ -1024,7 +1082,17 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
 {
     if (!w || !out || !max_events) return 0;
     char buf[64];
-    if (read(w->fd, buf, sizeof(buf)) <= 0) return 0;
+    bool drained = false;
+    for (;;) {
+        ssize_t n = read(w->fd, buf, sizeof(buf));
+        if (n > 0) {
+            drained = true;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    if (!drained) return 0;
     struct mac_batch batch = { w, out, max_events, 0 };
     dispatch_sync_f(w->queue, &batch, take_batch);
     return batch.count;

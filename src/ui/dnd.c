@@ -829,7 +829,7 @@ static void paint_guides(wsap_dnd *dnd, wui_tk_scene *scene, uint32_t now_ms, fl
                          wui_tk_color panel, wui_tk_color fg, wui_tk_color accent)
 {
     if (dnd->payload.kind != WSAP_DND_DOCK_PANEL || dnd->payload.suppress_snap ||
-        !dnd->payload.dock_area.width) return;
+        wui_tk_rect2i_is_empty(dnd->payload.dock_area)) return;
     float opacity = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_opacity, now_ms), 0, 1);
     int radius = wui_tk_snap_px(scale, 6);
     int stroke = wui_tk_snap_px(scale, 1);
@@ -837,6 +837,7 @@ static void paint_guides(wsap_dnd *dnd, wui_tk_scene *scene, uint32_t now_ms, fl
         bool outer = i >= 5;
         int edge = outer ? i - 5 : i;
         wui_tk_rect2i r = wsap_dnd_guide_rect(dnd->payload.dock_area, edge, outer, scale);
+        if (wui_tk_rect2i_is_empty(r)) continue;
         bool hot = edge == 4 ? dnd->target.kind == WSAP_DND_TARGET_FLOAT :
             dnd->target.kind == WSAP_DND_TARGET_DOCK_HEADER && dnd->target.dst_dock == edge;
         wui_tk_color ink = with_alpha(hot ? accent : fg, scale_alpha(255, opacity));

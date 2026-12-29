@@ -921,6 +921,85 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     wui_tk_css_sheet_destroy(&sheet);
 }
 
+static void test_modal_input_and_rename_regressions(const char *root)
+{
+    char dir[PATH_MAX], old_file[PATH_MAX], new_file[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "rename_proj");
+    test_mkdir_p(dir);
+    test_path_join(old_file, sizeof(old_file), dir, "alpha.txt");
+    test_path_join(new_file, sizeof(new_file), dir, "beta.txt");
+    test_write_string(old_file, "first line\nsecond line\nthird line\n");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_open_folder(&ide, dir);
+    wsap_tab *tab_a = wsap_ide_open_file(&ide, old_file, 1u, 1u);
+    assert(tab_a != NULL);
+
+    /* Go-to-line rejects negative/overflow lines and columns, and accepts valid line:col. */
+    wsap_modals_open(&ide, WSAP_MODAL_GO_TO_LINE);
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "-1");
+    assert(!wsap_modals_confirm(&ide, false));
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "999999999999");
+    assert(!wsap_modals_confirm(&ide, false));
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "1:-5");
+    assert(!wsap_modals_confirm(&ide, false));
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "1:999999999999");
+    assert(!wsap_modals_confirm(&ide, false));
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "2:3");
+    assert(wsap_modals_confirm(&ide, false));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    assert(ev && wsap_cursors_primary_const(&ev->cursors)->head == strlen("first line\n") + 2u);
+
+    /* New-process attach rejects negative and >INT_MAX PIDs. */
+    wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
+    ide.new_process_tab = 1;
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "-42");
+    assert(!wsap_modals_confirm(&ide, false));
+    wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
+    ide.new_process_tab = 1;
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "9999999999999");
+    assert(!wsap_modals_confirm(&ide, false));
+
+    /* Selecting __custom__ in Python Venv and Icon Pack modals must not leak payload. */
+    wsap_modals_open(&ide, WSAP_MODAL_PYTHON_VENVS);
+    for (size_t i = 0u; i < ide.picker_count; i++) {
+        if (ide.picker_items[i].payload && strcmp(ide.picker_items[i].payload, "__custom__") == 0) {
+            ide.picker_selected = i;
+            assert(wsap_modals_confirm(&ide, false));
+            assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+            wsap_modals_close(&ide);
+            break;
+        }
+    }
+    wsap_modals_open(&ide, WSAP_MODAL_ICON_PACKS);
+    for (size_t i = 0u; i < ide.picker_count; i++) {
+        if (ide.picker_items[i].payload && strcmp(ide.picker_items[i].payload, "__custom__") == 0) {
+            ide.picker_selected = i;
+            assert(wsap_modals_confirm(&ide, false));
+            assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+            wsap_modals_close(&ide);
+            break;
+        }
+    }
+
+    /* Renaming a file via prompt updates tabs across ALL panes and their document paths. */
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *tab_b = wsap_ide_open_file(&ide, old_file, 1u, 1u);
+    assert(tab_b != NULL && tab_b != tab_a);
+    ide.project_selected = SIZE_MAX;
+    wsap_modals_open_prompt(&ide, WSAP_PROMPT_RENAME_FILE, "Rename", "beta.txt");
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "beta.txt");
+    assert(wsap_modals_confirm(&ide, false));
+    assert(strcmp(tab_a->path, new_file) == 0);
+    assert(strcmp(tab_b->path, new_file) == 0);
+    assert(strcmp(editor_document_path(tab_a->editor->doc), new_file) == 0);
+    assert(strcmp(editor_document_path(tab_b->editor->doc), new_file) == 0);
+
+    wsap_ide_destroy(&ide);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -935,6 +1014,7 @@ int main(void)
     test_file_finder_cache_freshness(root);
     test_picker_and_non_picker_transitions(fonts);
     test_project_symbols(fonts, root);
+    test_modal_input_and_rename_regressions(root);
     bench_16k_picker(fonts);
 
     wui_tk_font_done_session(fonts);

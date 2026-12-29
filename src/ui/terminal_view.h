@@ -133,6 +133,7 @@ typedef struct wsap_terminal_view {
     uint64_t render_cache_rotations;
     /* Embedded wui_tk_grid_frame slot state (WSAP_TERM_GRID_SLOT_NONE disables). */
     bool grid_enabled;
+    bool grid_metrics_valid;
     uint32_t grid_slot;
     uint32_t last_margin_bg;
     wui_tk_grid_font grid_font;

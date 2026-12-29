@@ -58,6 +58,8 @@ uint64_t editor_column_units(const char *bytes, uint64_t length,
 {
     uint64_t index = 0;
     uint64_t units = 0;
+    if (!bytes || length == 0)
+        return 0;
     if (column == EDITOR_COLUMN_UTF8)
         return length;
     while (index < length) {
@@ -171,7 +173,7 @@ bool editor_text_offset_at(const struct editor_text *text,
         uint64_t width;
         uint32_t code_point = utf8_decode(bytes + index, line.length - index, &width);
         uint32_t count = code_point_units(code_point, column);
-        if (units + count > position.character) {
+        if (count > position.character - units) {
             free(bytes);
             return false;
         }

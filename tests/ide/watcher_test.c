@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "ide/watcher.h"
@@ -192,6 +193,49 @@ static void test_watcher_lifecycle_and_coalescing(const char *root)
     assert(wsap_watcher_poll(NULL, events, 64u) == 0u);
 }
 
+#ifdef __linux__
+static void test_root_watch_failure_contract(const char *root)
+{
+    struct wsap_watcher *w = wsap_watcher_create();
+    assert(w != NULL);
+
+    /* Non-directory root must fail without registering. */
+    char regular_file[PATH_MAX];
+    test_path_join(regular_file, sizeof(regular_file), root, "not_a_dir.txt");
+    test_write_string(regular_file, "file");
+    assert(!wsap_watcher_add_root(w, regular_file));
+
+    /* When inotify_add_watch fails on the root directory itself (e.g. EACCES on
+     * a 0000 directory for non-root users), add_root must return false and must
+     * NOT record the root as watched. */
+    if (geteuid() != 0) {
+        char blocked[PATH_MAX];
+        test_path_join(blocked, sizeof(blocked), root, "blocked_root");
+        test_mkdir_p(blocked);
+        assert(chmod(blocked, 0000) == 0);
+        assert(!wsap_watcher_add_root(w, blocked));
+
+        /* Restore permissions: since add_root failed, no watch should exist yet,
+         * and a subsequent add_root must now install the watch and emit events. */
+        assert(chmod(blocked, 0700) == 0);
+        struct wsap_watch_event events[16];
+        char before_file[PATH_MAX];
+        test_path_join(before_file, sizeof(before_file), blocked, "before.txt");
+        test_write_string(before_file, "x");
+        assert(wsap_watcher_poll(w, events, 16u) == 0u);
+
+        assert(wsap_watcher_add_root(w, blocked));
+        char after_file[PATH_MAX];
+        test_path_join(after_file, sizeof(after_file), blocked, "after.txt");
+        test_write_string(after_file, "y");
+        size_t n = read_changes(w, events, 16u);
+        assert(find_event(events, n, after_file) != NULL);
+    }
+
+    wsap_watcher_destroy(w);
+}
+#endif
+
 int main(void)
 {
 #if defined(__linux__) || defined(__APPLE__)
@@ -199,6 +243,9 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "watcher");
     test_env_isolate(root);
     test_watcher_lifecycle_and_coalescing(root);
+#ifdef __linux__
+    test_root_watch_failure_contract(root);
+#endif
     test_temp_dir_remove(root);
     printf("PASS: watcher tests\n");
 #else

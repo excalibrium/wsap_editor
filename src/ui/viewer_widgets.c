@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <wui_tk/color.h>
 #include <wui_tk/custom.h>
@@ -56,6 +57,7 @@ static int clamp_i32(int v, int lo, int hi)
 
 static uint8_t *read_file_bytes(const char *path, size_t *out_len)
 {
+    static const size_t MAX_VIEWER_FILE_BYTES = 64u * 1024u * 1024u;
     if (out_len) {
         *out_len = 0u;
     }
@@ -66,22 +68,25 @@ static uint8_t *read_file_bytes(const char *path, size_t *out_len)
     if (!fp) {
         return NULL;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || (uint64_t)st.st_size > MAX_VIEWER_FILE_BYTES) {
         fclose(fp);
         return NULL;
     }
-    long sz = ftell(fp);
-    if (sz <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    uint8_t *buf = malloc((size_t)sz + 1u);
+    size_t sz = (size_t)st.st_size;
+    uint8_t *buf = malloc(sz + 1u);
     if (!buf) {
         fclose(fp);
         return NULL;
     }
-    size_t got = fread(buf, 1u, (size_t)sz, fp);
+    size_t got = fread(buf, 1u, sz, fp);
+    bool err = ferror(fp) != 0;
     fclose(fp);
+    if (err || got != sz) {
+        free(buf);
+        return NULL;
+    }
     buf[got] = '\0';
     if (out_len) {
         *out_len = got;
@@ -1080,12 +1085,19 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_canvas *ui)
 
     wui_tk_paint_push_clip(paint, canvas);
     if (has_pixels) {
-        int dw = (int)lround((double)entry->width * v->view_state.zoom);
-        int dh = (int)lround((double)entry->height * v->view_state.zoom);
-        if (dw < 1) dw = 1;
-        if (dh < 1) dh = 1;
-        int dx = (canvas.width - dw) / 2 + (int)lroundf(v->pan_x);
-        int dy = (canvas.height - dh) / 2 + (int)lroundf(v->pan_y);
+        double dw_d = (double)entry->width * v->view_state.zoom;
+        double dh_d = (double)entry->height * v->view_state.zoom;
+        int dw = (isfinite(dw_d) && dw_d >= 1.0)
+            ? (dw_d > (double)(INT32_MAX / 2) ? (INT32_MAX / 2) : (int)llround(dw_d))
+            : 1;
+        int dh = (isfinite(dh_d) && dh_d >= 1.0)
+            ? (dh_d > (double)(INT32_MAX / 2) ? (INT32_MAX / 2) : (int)llround(dh_d))
+            : 1;
+        const float pan_lim = (float)(INT32_MAX / 2);
+        double px_d = isfinite(v->pan_x) ? wui_tk_clamp_f(v->pan_x, -pan_lim, pan_lim) : 0.0;
+        double py_d = isfinite(v->pan_y) ? wui_tk_clamp_f(v->pan_y, -pan_lim, pan_lim) : 0.0;
+        int dx = wui_tk_sat_i32(((int64_t)canvas.width - dw) / 2 + llround(px_d));
+        int dy = wui_tk_sat_i32(((int64_t)canvas.height - dh) / 2 + llround(py_d));
         wui_tk_rect2i dst = { dx, dy, dw, dh };
         if (entry->has_transparency) {
             draw_checkerboard(paint, wui_tk_rect2i_intersect(dst, canvas), th);
@@ -1185,12 +1197,23 @@ static void img_paint(const wui_tk_widget *widget, wui_tk_canvas *ui)
     }
 }
 
+static void img_clamp_pan(wsap_img_view *v)
+{
+    const float limit = (float)(INT32_MAX / 2);
+    v->pan_x = isfinite(v->pan_x) ? wui_tk_clamp_f(v->pan_x, -limit, limit) : 0.0f;
+    v->pan_y = isfinite(v->pan_y) ? wui_tk_clamp_f(v->pan_y, -limit, limit) : 0.0f;
+}
+
 static bool img_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
     const wui_tk_ui_event *ev = event ? event->raw : NULL;
     wsap_img_view *v = WUI_TK_CONTAINER_OF(widget, wsap_img_view, widget);
     if (!ev) {
         return false;
+    }
+    if (ev->kind == WUI_TK_EVENT_CAPTURE_LOST) {
+        v->dragging = false;
+        return true;
     }
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
@@ -1204,9 +1227,9 @@ static bool img_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
                 double next = view->zoom * pow(1.25, -delta.y / step);
                 view->zoom = fmin(view->max_zoom, fmax(view->min_zoom, next));
             } else {
-                const float limit = (float)(INT32_MAX / 2);
-                v->pan_x = wui_tk_clamp_f(v->pan_x - delta.x, -limit, limit);
-                v->pan_y = wui_tk_clamp_f(v->pan_y - delta.y, -limit, limit);
+                v->pan_x -= delta.x;
+                v->pan_y -= delta.y;
+                img_clamp_pan(v);
             }
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
@@ -1218,8 +1241,9 @@ static bool img_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
             return true;
         }
         if (p->kind == WUI_TK_POINTER_MOTION && v->dragging) {
-            v->pan_x += p->pos.x - v->drag_last.x;
-            v->pan_y += p->pos.y - v->drag_last.y;
+            v->pan_x += (float)((int64_t)p->pos.x - (int64_t)v->drag_last.x);
+            v->pan_y += (float)((int64_t)p->pos.y - (int64_t)v->drag_last.y);
+            img_clamp_pan(v);
             v->drag_last = p->pos;
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
@@ -1255,12 +1279,16 @@ static bool img_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
             }
         } else if (k->key == WUI_TK_UI_KEY_LEFT) {
             v->pan_x += 32;
+            img_clamp_pan(v);
         } else if (k->key == WUI_TK_UI_KEY_RIGHT) {
             v->pan_x -= 32;
+            img_clamp_pan(v);
         } else if (k->key == WUI_TK_UI_KEY_UP) {
             v->pan_y += 32;
+            img_clamp_pan(v);
         } else if (k->key == WUI_TK_UI_KEY_DOWN) {
             v->pan_y -= 32;
+            img_clamp_pan(v);
         } else {
             return false;
         }
@@ -1556,21 +1584,32 @@ static void table_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 
     /* Selection bounding box and focused cell outline. */
     if (multi_sel) {
-        wui_tk_rect2f sbox = {
-            origin_x + ((int)sc0 - v->scroll_col) * cw,
-            origin_y + ((int)sr0 - v->scroll_row) * rh,
-            ((int)(sc1 - sc0) + 1) * cw,
-            ((int)(sr1 - sr0) + 1) * rh,
-        };
-        wui_tk_canvas_stroke(canvas, sbox, 0, 1, wui_tk_color_scale_alpha(th->accent, 0.85f));
+        double sx0 = (double)origin_x + (double)((int64_t)sc0 - (int64_t)v->scroll_col) * (double)cw;
+        double sy0 = (double)origin_y + (double)((int64_t)sr0 - (int64_t)v->scroll_row) * (double)rh;
+        double sx1 = sx0 + (double)((uint64_t)(sc1 - sc0) + 1u) * (double)cw;
+        double sy1 = sy0 + (double)((uint64_t)(sr1 - sr0) + 1u) * (double)rh;
+        double clip_x0 = (double)grid_x - 2.0;
+        double clip_y0 = (double)grid_y - 2.0;
+        double clip_x1 = (double)grid_x + (double)grid_w + 2.0;
+        double clip_y1 = (double)grid_y + (double)grid_h + 2.0;
+        if (sx1 > clip_x0 && sx0 < clip_x1 && sy1 > clip_y0 && sy0 < clip_y1) {
+            if (sx0 < clip_x0) sx0 = clip_x0;
+            if (sy0 < clip_y0) sy0 = clip_y0;
+            if (sx1 > clip_x1) sx1 = clip_x1;
+            if (sy1 > clip_y1) sy1 = clip_y1;
+            wui_tk_rect2f sbox = {
+                (float)sx0, (float)sy0, (float)(sx1 - sx0), (float)(sy1 - sy0),
+            };
+            wui_tk_canvas_stroke(canvas, sbox, 0, 1, wui_tk_color_scale_alpha(th->accent, 0.85f));
+        }
     }
-    if ((int)v->doc.focus_row >= v->scroll_row && (int)v->doc.focus_row < end_r &&
-        (int)v->doc.focus_col >= v->scroll_col && (int)v->doc.focus_col < end_c) {
+    if ((int64_t)v->doc.focus_row >= (int64_t)v->scroll_row && (int64_t)v->doc.focus_row < (int64_t)end_r &&
+        (int64_t)v->doc.focus_col >= (int64_t)v->scroll_col && (int64_t)v->doc.focus_col < (int64_t)end_c) {
         wui_tk_rect2f fbox = {
-            origin_x + ((int)v->doc.focus_col - v->scroll_col) * cw,
-            origin_y + ((int)v->doc.focus_row - v->scroll_row) * rh,
-            cw,
-            rh,
+            (float)((double)origin_x + (double)((int64_t)v->doc.focus_col - (int64_t)v->scroll_col) * (double)cw),
+            (float)((double)origin_y + (double)((int64_t)v->doc.focus_row - (int64_t)v->scroll_row) * (double)rh),
+            (float)cw,
+            (float)rh,
         };
         wui_tk_canvas_stroke(canvas, fbox, 0, 2, th->accent);
     }
@@ -1817,6 +1856,131 @@ static bool nb_output_looks_error(const char *s, size_t len)
            (len >= 7u && strncmp(s, "STDERR:", 7u) == 0);
 }
 
+typedef struct wsap_nb_md_entry {
+    wsap_md_doc doc;
+    const char *src_ptr;
+    size_t src_len;
+    uint64_t src_hash;
+    bool parsed;
+} wsap_nb_md_entry;
+
+struct wsap_nb_layout_cache {
+    wsap_nb_md_entry *md_entries;
+    size_t md_count;
+    int *cell_heights;
+    size_t height_count;
+    int cached_content_w;
+    float cached_font_size;
+    float cached_scale;
+    uint64_t cached_layout_sig;
+    int cached_total_h;
+    bool heights_valid;
+};
+
+static uint64_t nb_hash_bytes(const char *s, size_t len)
+{
+    uint64_t h = UINT64_C(14695981039346656037) ^ (uint64_t)len;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static void nb_layout_cache_destroy(struct wsap_nb_layout_cache *c)
+{
+    if (!c) return;
+    for (size_t i = 0u; i < c->md_count; i++) {
+        if (c->md_entries[i].parsed) {
+            wsap_md_free(&c->md_entries[i].doc);
+        }
+    }
+    free(c->md_entries);
+    free(c->cell_heights);
+    free(c);
+}
+
+static struct wsap_nb_layout_cache *nb_sync_layout_cache(wsap_notebook_view *v,
+                                                         int content_w,
+                                                         bool *out_heights_valid)
+{
+    *out_heights_valid = false;
+    size_t n = v->nb.cell_count;
+    if (!v->layout_cache) {
+        v->layout_cache = calloc(1u, sizeof(*v->layout_cache));
+        if (!v->layout_cache) return NULL;
+    }
+    struct wsap_nb_layout_cache *c = v->layout_cache;
+    if (n != c->md_count) {
+        for (size_t i = 0u; i < c->md_count; i++) {
+            if (c->md_entries[i].parsed) {
+                wsap_md_free(&c->md_entries[i].doc);
+            }
+        }
+        free(c->md_entries);
+        free(c->cell_heights);
+        c->md_entries = n > 0u ? calloc(n, sizeof(*c->md_entries)) : NULL;
+        c->cell_heights = n > 0u ? calloc(n, sizeof(*c->cell_heights)) : NULL;
+        if (n > 0u && (!c->md_entries || !c->cell_heights)) {
+            free(c->md_entries);
+            free(c->cell_heights);
+            c->md_entries = NULL;
+            c->cell_heights = NULL;
+            c->md_count = 0u;
+            c->height_count = 0u;
+            c->heights_valid = false;
+            return NULL;
+        }
+        c->md_count = n;
+        c->height_count = n;
+        c->heights_valid = false;
+    }
+    uint64_t sig = UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)n;
+    for (size_t i = 0u; i < n; i++) {
+        const wsap_notebook_cell *cell = &v->nb.cells[i];
+        const char *src = cell->source ? cell->source : "";
+        size_t slen = strlen(src);
+        uint64_t sh = nb_hash_bytes(src, slen);
+        sig ^= ((uint64_t)cell->kind << 56) ^ sh;
+        sig *= UINT64_C(1099511628211);
+        if (cell->kind == WSAP_CELL_CODE) {
+            const char *out = cell->outputs_text ? cell->outputs_text : "";
+            size_t olen = strlen(out);
+            sig ^= nb_hash_bytes(out, olen);
+            sig *= UINT64_C(1099511628211);
+        } else {
+            wsap_nb_md_entry *me = &c->md_entries[i];
+            if (!me->parsed || me->src_ptr != src || me->src_len != slen || me->src_hash != sh) {
+                if (me->parsed) {
+                    wsap_md_free(&me->doc);
+                }
+                memset(&me->doc, 0, sizeof(me->doc));
+                wsap_md_parse(src, slen, &me->doc);
+                me->src_ptr = src;
+                me->src_len = slen;
+                me->src_hash = sh;
+                me->parsed = true;
+                c->heights_valid = false;
+            }
+        }
+    }
+    float scale = wui_tk_widget_scale(&v->widget);
+    if (c->heights_valid &&
+        c->cached_content_w == content_w &&
+        c->cached_font_size == v->font_size_px &&
+        c->cached_scale == scale &&
+        c->cached_layout_sig == sig) {
+        *out_heights_valid = true;
+    } else {
+        c->heights_valid = false;
+        c->cached_content_w = content_w;
+        c->cached_font_size = v->font_size_px;
+        c->cached_scale = scale;
+        c->cached_layout_sig = sig;
+    }
+    return c;
+}
+
 /* Lays out and optionally paints notebook cells. Hit testing uses local
  * coordinates. The active cell's vertical range uses document coordinates. */
 static int layout_notebook(wui_tk_canvas *paint,
@@ -1843,13 +2007,19 @@ static int layout_notebook(wui_tk_canvas *paint,
     float hit_width = hit_pos ? wui_tk_custom_bounds(&v->widget).width : 0;
     if (out_hit) *out_hit = SIZE_MAX;
 
+    bool heights_valid = false;
+    struct wsap_nb_layout_cache *cache = nb_sync_layout_cache(v, content_w, &heights_valid);
+
     for (size_t i = 0u; i < v->nb.cell_count; i++) {
         const wsap_notebook_cell *cell = &v->nb.cells[i];
         bool active = (i == v->nb.active_cell);
         int cell_top = y;
         int cell_h = 0;
 
-        if (cell->kind == WSAP_CELL_CODE) {
+        if (heights_valid && (!paint || cell_top + cache->cell_heights[i] < clip_y0 || cell_top > clip_y1)) {
+            /* Reuse cached cell height for measure-only passes and offscreen cells. */
+            cell_h = cache->cell_heights[i];
+        } else if (cell->kind == WSAP_CELL_CODE) {
             const char *src = cell->source ? cell->source : "";
             size_t slen = trim_trailing_newlines(src, strlen(src));
             int slines = count_text_lines(src, slen);
@@ -1911,14 +2081,23 @@ static int layout_notebook(wui_tk_canvas *paint,
                 }
             }
         } else {
-            const char *src = cell->source ? cell->source : "";
-            wsap_md_doc mdoc = { 0 };
-            wsap_md_parse(src, strlen(src), &mdoc);
-            int mh = layout_md_doc(paint, &v->widget, th, &mdoc, csz,
+            int mh = 0;
+            if (cache && i < cache->md_count && cache->md_entries[i].parsed) {
+                mh = layout_md_doc(paint, &v->widget, th, &cache->md_entries[i].doc, csz,
                                    body_x + 4, y + 4, body_w - 8, clip_y0, clip_y1);
-            wsap_md_free(&mdoc);
+            } else {
+                const char *src = cell->source ? cell->source : "";
+                wsap_md_doc mdoc = { 0 };
+                wsap_md_parse(src, strlen(src), &mdoc);
+                mh = layout_md_doc(paint, &v->widget, th, &mdoc, csz,
+                                   body_x + 4, y + 4, body_w - 8, clip_y0, clip_y1);
+                wsap_md_free(&mdoc);
+            }
             cell_h = mh + 8;
             if (cell_h < clh + 8) cell_h = clh + 8;
+        }
+        if (cache && i < cache->height_count) {
+            cache->cell_heights[i] = cell_h;
         }
 
         if (paint && active && cell_top + cell_h >= clip_y0 && cell_top <= clip_y1) {
@@ -1935,7 +2114,12 @@ static int layout_notebook(wui_tk_canvas *paint,
         }
         y += cell_h + 18;
     }
-    return y - y_origin;
+    int total = y - y_origin;
+    if (cache) {
+        cache->cached_total_h = total;
+        cache->heights_valid = true;
+    }
+    return total;
 }
 
 enum nb_toolbar_btn {
@@ -2001,6 +2185,11 @@ static int nb_measure_total(wsap_notebook_view *v)
 {
     int cw = 0;
     int x0 = nb_content_origin_x(wui_tk_custom_bounds(&v->widget), &cw);
+    bool heights_valid = false;
+    struct wsap_nb_layout_cache *cache = nb_sync_layout_cache(v, cw, &heights_valid);
+    if (heights_valid && cache) {
+        return cache->cached_total_h + 48;
+    }
     return layout_notebook(NULL, v, 0, x0, cw, 0, 0, NULL, NULL, NULL, NULL) + 48;
 }
 
@@ -2250,6 +2439,8 @@ static bool nb_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 static void nb_destroy_cb(wui_tk_widget *widget)
 {
     wsap_notebook_view *v = WUI_TK_CONTAINER_OF(widget, wsap_notebook_view, widget);
+    nb_layout_cache_destroy(v->layout_cache);
+    v->layout_cache = NULL;
     wsap_notebook_free(&v->nb);
     free(v->source_path);
     v->source_path = NULL;
@@ -2317,7 +2508,7 @@ void wsap_notebook_view_destroy(wsap_notebook_view *v)
  * 5. wsap_git_graph_view
  * ------------------------------------------------------------------------- */
 
-typedef struct git_lane_row {
+typedef struct wsap_git_lane_row {
     uint32_t in_mask;
     uint32_t out_mask;
     uint8_t col;
@@ -2528,16 +2719,11 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
         return;
     }
 
-    git_lane_row inline_rows[256];
-    git_lane_row *rows = inline_rows;
-    if (v->commit_count > 256u) {
-        rows = malloc(v->commit_count * sizeof(*rows));
-        if (!rows) {
-            return;
-        }
+    const git_lane_row *rows = v->lane_rows;
+    if (!rows) {
+        return;
     }
-    uint8_t lane_count = build_git_lanes(v->commits, v->commit_count, rows);
-    if (lane_count < 1u) lane_count = 1u;
+    uint8_t lane_count = v->lane_count >= 1u ? v->lane_count : 1u;
 
     int lane_step = 14;
     int graph_x = 18;
@@ -2714,10 +2900,6 @@ static void git_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
     wsap_scrollbar_vertical(&v->scrollbar, canvas, th, list_area, (float)v->commit_count * rh,
                             (float)v->scroll_row * rh + v->scroll_in_row);
     wui_tk_canvas_pop_clip(canvas);
-
-    if (rows != inline_rows) {
-        free(rows);
-    }
 }
 
 static bool git_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
@@ -2811,6 +2993,9 @@ static bool git_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 static void git_destroy_cb(wui_tk_widget *widget)
 {
     wsap_git_graph_view *v = WUI_TK_CONTAINER_OF(widget, wsap_git_graph_view, widget);
+    free(v->lane_rows);
+    v->lane_rows = NULL;
+    v->lane_count = 0u;
     wsap_git_commits_free(v->commits, v->commit_count);
     v->commits = NULL;
     v->commit_count = 0u;
@@ -2848,6 +3033,9 @@ void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
     if (!v) {
         return;
     }
+    free(v->lane_rows);
+    v->lane_rows = NULL;
+    v->lane_count = 0u;
     wsap_git_commits_free(v->commits, v->commit_count);
     v->commits = NULL;
     v->commit_count = 0u;
@@ -2855,9 +3043,10 @@ void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
     v->scroll_row = 0;
     v->scroll_in_row = 0.0f;
 
-    if (commits && count > 0u) {
+    if (commits && count > 0u && count <= SIZE_MAX / sizeof(*v->lane_rows)) {
         wsap_git_commit_info *copy = calloc(count, sizeof(*copy));
-        if (copy) {
+        git_lane_row *rows = malloc(count * sizeof(*rows));
+        if (copy && rows) {
             for (size_t i = 0u; i < count; i++) {
                 memcpy(copy[i].hash, commits[i].hash, sizeof(copy[i].hash));
                 memcpy(copy[i].short_hash, commits[i].short_hash, sizeof(copy[i].short_hash));
@@ -2871,6 +3060,11 @@ void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
             }
             v->commits = copy;
             v->commit_count = count;
+            v->lane_rows = rows;
+            v->lane_count = build_git_lanes(v->commits, v->commit_count, v->lane_rows);
+        } else {
+            free(copy);
+            free(rows);
         }
     }
     wui_tk_widget_invalidate_flags(&v->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);

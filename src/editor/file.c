@@ -33,7 +33,8 @@ static int64_t stat_mtime(const struct stat *st)
 #else
     struct timespec mtime = st->st_mtim;
 #endif
-    return (int64_t)mtime.tv_sec * 1000000000 + mtime.tv_nsec;
+    return (int64_t)((uint64_t)mtime.tv_sec * UINT64_C(1000000000) +
+                     (uint64_t)mtime.tv_nsec);
 }
 
 static struct editor_file_state file_state(const struct stat *st)

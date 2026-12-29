@@ -174,6 +174,7 @@ uint64_t wsap_vim_caret_offset(const struct wsap_vim_state *v, const struct edit
                                const struct wsap_cursor *cursor)
 {
     if (wsap_vim_is_visual(v)) return v->visual_head;
+    if (!cursor) return 0u;
     if (!v || !v->enabled || v->mode == WSAP_VIM_INSERT || cursor->head <= cursor->anchor)
         return cursor->head;
     /* Only the high end is exclusive. Normalize the final selected byte
@@ -712,7 +713,10 @@ static void change_surround(struct editor_document *doc, uint64_t off, char kind
         return;
     size_t length = 0u;
     char *span = copy_slice(editor_document_text(doc), start, end, &length);
-    if (!span) return;
+    if (!span || length < 2u) {
+        free(span);
+        return;
+    }
     span[0] = open;
     span[length - 1u] = close;
     editor_document_break_undo(doc);
@@ -753,10 +757,12 @@ static void indent_lines(struct editor_document *doc, struct wsap_cursor *sel,
     }
     editor_document_break_undo(doc);
     static const char SPACES[] = "    ";
-    for (uint32_t i = l1 + 1u; i > l0; i--) {
-        uint32_t idx = i - 1u;
+    for (uint32_t idx = l1;; idx--) {
         struct editor_line ln;
         if (!editor_text_line(editor_document_text(doc), idx, &ln)) {
+            if (idx == l0) {
+                break;
+            }
             continue;
         }
         if (shift_right) {
@@ -766,21 +772,23 @@ static void indent_lines(struct editor_document *doc, struct wsap_cursor *sel,
         } else {
             size_t len = 0u;
             char *s = copy_slice(editor_document_text(doc), ln.start, ln.start + ln.length, &len);
-            if (!s) {
-                continue;
-            }
-            size_t rm = 0u;
-            if (len > 0u && s[0] == '\t') {
-                rm = 1u;
-            } else {
-                while (rm < len && rm < VIM_SHIFT_WIDTH && s[rm] == ' ') {
-                    rm++;
+            if (s) {
+                size_t rm = 0u;
+                if (len > 0u && s[0] == '\t') {
+                    rm = 1u;
+                } else {
+                    while (rm < len && rm < VIM_SHIFT_WIDTH && s[rm] == ' ') {
+                        rm++;
+                    }
+                }
+                free(s);
+                if (rm > 0u) {
+                    (void)editor_document_delete(doc, ln.start, rm);
                 }
             }
-            free(s);
-            if (rm > 0u) {
-                (void)editor_document_delete(doc, ln.start, rm);
-            }
+        }
+        if (idx == l0) {
+            break;
         }
     }
     set_caret(sel, first_non_blank(editor_document_text(doc), l0), false);
@@ -1266,8 +1274,10 @@ static void line_op_count(struct wsap_vim_state *v, struct editor_document *doc,
     const struct editor_text *text = editor_document_text(doc);
     uint32_t line_idx = 0u;
     (void)editor_text_locate(text, sel->head, &line_idx, NULL);
+    uint32_t end_line = (count > 0u && count - 1u > UINT32_MAX - line_idx)
+        ? UINT32_MAX : line_idx + (count > 0u ? count - 1u : 0u);
     uint64_t rs = 0u, re = 0u;
-    if (line_range_offsets(text, line_idx, line_idx + count - 1u, &rs, &re)) {
+    if (line_range_offsets(text, line_idx, end_line, &rs, &re)) {
         apply_operator_range(v, doc, sel, op, rs, re, true);
     }
 }

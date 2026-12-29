@@ -448,19 +448,21 @@ void editor_document_accept_loss(struct editor_document *document)
 
 static bool valid_utf8(const struct editor_document *document, const char *text, size_t length)
 {
-    size_t start = document->utf8_prefix;
-    size_t end = length - document->utf8_suffix;
+    size_t start = document->utf8_prefix < length ? document->utf8_prefix : length;
+    size_t end = document->utf8_suffix <= length ? length - document->utf8_suffix : 0;
     if (start == length && !end)
         return true;
     /* Byte edits may split a character. Include the last character of the
      * prefix and any continuation bytes at the start of the suffix. */
     if (start) {
         start--;
-        while (start && (text[start] & 0xc0) == 0x80)
+        while (start && ((unsigned char)text[start] & 0xc0u) == 0x80u)
             start--;
     }
-    while (end < length && (text[end] & 0xc0) == 0x80)
+    while (end < length && ((unsigned char)text[end] & 0xc0u) == 0x80u)
         end++;
+    if (end <= start)
+        return true;
     return editor_encoding_utf8_valid(text + start, end - start);
 }
 

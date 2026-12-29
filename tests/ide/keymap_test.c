@@ -254,6 +254,19 @@ static void test_load_defaults(void)
     wsap_keymap_destroy(km);
 }
 
+static void test_deep_context_depth_limit(void)
+{
+    char deep[256];
+    size_t pos = 0u;
+    for (int i = 0; i < 80; i++) deep[pos++] = '(';
+    memcpy(deep + pos, "Editor", 6u);
+    pos += 6u;
+    for (int i = 0; i < 80; i++) deep[pos++] = ')';
+    deep[pos] = '\0';
+    char err[128] = { 0 };
+    assert(wsap_context_expr_parse(deep, err, sizeof(err)) == NULL);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -261,6 +274,7 @@ int main(void)
     test_env_isolate(root);
     test_keystroke_parse_and_format();
     test_context_expressions();
+    test_deep_context_depth_limit();
     test_resolve_unbind_hints_and_save(root);
     test_load_defaults();
     test_temp_dir_remove(root);

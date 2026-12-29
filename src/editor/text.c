@@ -384,7 +384,9 @@ static void copy_node(const struct editor_text *text, const struct editor_node *
 static bool buffer_append(struct editor_buffer *buffer, const char *bytes,
                           uint64_t length)
 {
-    if (length > UINT64_MAX - buffer->length)
+    if (length == 0)
+        return true;
+    if (!bytes || length > UINT64_MAX - buffer->length)
         return false;
     uint64_t need = buffer->length + length;
     if (need > buffer->capacity) {
@@ -446,6 +448,10 @@ bool editor_text_set(struct editor_text *text, const char *bytes, size_t length)
 
 const char *editor_text_original(const struct editor_text *text, size_t *length)
 {
+    if (!text) {
+        if (length) *length = 0;
+        return NULL;
+    }
     if (length) *length = (size_t)text->original.length;
     return text->original.bytes;
 }
@@ -513,12 +519,17 @@ bool editor_text_insert(struct editor_text *text, uint64_t offset, const char *b
     if (!buffer_append(&text->added, bytes, length))
         return false;
     struct editor_node *tree = tree_build(text, true, start, length);
-    if (!tree)
+    if (!tree) {
+        text->added.length = start;
         return false;
+    }
     struct editor_node *left;
     struct editor_node *right;
-    if (!node_split(text, text->root, offset, &left, &right))
+    if (!node_split(text, text->root, offset, &left, &right)) {
+        node_free(tree);
+        text->added.length = start;
         return false;
+    }
     text->root = node_merge(node_merge(left, tree), right);
     return true;
 }
@@ -559,9 +570,10 @@ bool editor_text_replace(struct editor_text *text, uint64_t offset, uint64_t rem
         return true;
     if (!editor_text_insert(text, offset, bytes, length))
         return false;
-    /* The remove range moves right by the inserted length. The range is
-     * inside the text, so the delete cannot fail. */
-    editor_text_delete(text, offset + length, remove);
+    if (remove > 0 && !editor_text_delete(text, offset + length, remove)) {
+        (void)editor_text_delete(text, offset, length);
+        return false;
+    }
     return true;
 }
 

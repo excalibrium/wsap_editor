@@ -116,6 +116,26 @@ static void test_notebook(const char *dir)
     assert(loaded.cells[1].execution_count == -1);
     assert(strcmp(loaded.cells[1].outputs_text, "") == 0);
     wsap_notebook_free(&loaded);
+
+    /* INT_MAX and > INT64_MAX execution_count values must clamp without wrapping or overflow. */
+    char max_ipynb[PATH_MAX];
+    test_path_join(max_ipynb, sizeof(max_ipynb), dir, "max_exec.ipynb");
+    test_write_string(max_ipynb,
+        "{\"nbformat\":4,\"nbformat_minor\":5,\"cells\":[{"
+        "\"cell_type\":\"code\",\"execution_count\":2147483647,"
+        "\"source\":[\"print(1)\\n\"],\"outputs\":[]},{"
+        "\"cell_type\":\"code\",\"execution_count\":18446744073709551615,"
+        "\"source\":[\"print(2)\\n\"],\"outputs\":[]}]}");
+    wsap_notebook max_nb;
+    wsap_notebook_init(&max_nb);
+    assert(wsap_notebook_load(&max_nb, max_ipynb));
+    assert(max_nb.cell_count == 2);
+    assert(max_nb.cells[0].execution_count == INT_MAX);
+    assert(max_nb.cells[1].execution_count == INT_MAX);
+    assert(max_nb.next_exec_count == INT_MAX);
+    assert(wsap_notebook_run_cell(&max_nb, 0, "python3") == 0);
+    assert(max_nb.next_exec_count == INT_MAX);
+    wsap_notebook_free(&max_nb);
 }
 
 int main(void)

@@ -1,5 +1,5 @@
 diff --git a/src/font/backend_coretext.m b/src/font/backend_coretext.m
-index e0b1f7c..15abdf4 100644
+index 350b439..9e0415c 100644
 --- a/src/font/backend_coretext.m
 +++ b/src/font/backend_coretext.m
 @@ -493,11 +493,57 @@ static void ct_trim_bitmap(wui_tk_raster_bitmap *bm, bool color) {
@@ -62,8 +62,8 @@ index e0b1f7c..15abdf4 100644
      wui_tk_ct_face *bf = (wui_tk_ct_face *)be_face;
      if (!bf || !bf->ct_font || glyph_index == 0u || !out_bm ||
          !(scale_x > 0.0f) || !(scale_y > 0.0f)) {
-@@ -542,6 +588,14 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
-     int32_t pad = 1 + (synth_bold ? (int32_t)ceil(stroke_w * 0.5) : 0);
+@@ -550,6 +596,14 @@ static bool ct_be_rasterize_glyph(wui_tk_font_system *sys, void *be_face, uint32
+     int32_t pad = (int32_t)pad_d;
 
      CGFloat subpx = (CGFloat)(phase & 3u) * 0.25;
 +    /* Leave joining forms, combining marks, icons and color glyphs alone.
@@ -74,6 +74,6 @@ index e0b1f7c..15abdf4 100644
 +        CGRectGetMinX(bbox) >= 0.5 && CGRectGetMaxX(bbox) <= adv.width - 0.5) {
 +        subpx = ct_align_stems(scaled_font, gid, subpx);
 +    }
-     int32_t left = (int32_t)floor(bbox.origin.x + subpx) - pad;
-     int32_t bottom = (int32_t)floor(bbox.origin.y) - pad;
-     int32_t right = (int32_t)ceil(bbox.origin.x + subpx + bbox.size.width) + pad;
+     double left_d = floor((double)bbox.origin.x + (double)subpx) - (double)pad;
+     double bottom_d = floor((double)bbox.origin.y) - (double)pad;
+     double right_d = ceil((double)bbox.origin.x + (double)subpx + (double)bbox.size.width) + (double)pad;

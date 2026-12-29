@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ide/search.h"
+#include "ide/glob_internal.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -464,10 +466,14 @@ bool wsap_search_buffer(const char *text,
 
 static bool buf_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n)
 {
-    if (*len + n + 1u > *cap) {
-        size_t ncap = *cap ? *cap * 2u : 128u;
-        while (ncap < *len + n + 1u) {
-            ncap *= 2u;
+    if (*len >= SIZE_MAX - 1u || n > SIZE_MAX - 1u - *len) {
+        return false;
+    }
+    size_t need = *len + n + 1u;
+    if (need > *cap) {
+        size_t ncap = *cap ? *cap : 128u;
+        while (ncap < need) {
+            ncap = (ncap > SIZE_MAX / 2u) ? need : (ncap * 2u);
         }
         char *nb = realloc(*buf, ncap);
         if (!nb) {
@@ -561,16 +567,23 @@ char *wsap_search_replace_one(const char *text,
         if (!ok) {
             return NULL;
         }
-        char *out = malloc(s + rep_len + (text_len - e) + 1u);
+        size_t tail = text_len - e;
+        if (s >= SIZE_MAX - 1u || rep_len > SIZE_MAX - 1u - s ||
+            tail > SIZE_MAX - 1u - (s + rep_len)) {
+            free(rep_slice);
+            set_err(err_buf, err_buf_size, "out of memory");
+            return NULL;
+        }
+        size_t total = s + rep_len + tail;
+        char *out = malloc(total + 1u);
         if (!out) {
             free(rep_slice);
             set_err(err_buf, err_buf_size, "out of memory");
             return NULL;
         }
-        memcpy(out, text, s);
-        memcpy(out + s, rep_slice, rep_len);
-        memcpy(out + s + rep_len, text + e, text_len - e);
-        size_t total = s + rep_len + (text_len - e);
+        if (s > 0u) memcpy(out, text, s);
+        if (rep_len > 0u) memcpy(out + s, rep_slice, rep_len);
+        if (tail > 0u) memcpy(out + s + rep_len, text + e, tail);
         out[total] = '\0';
         free(rep_slice);
         if (out_len) {
@@ -584,15 +597,21 @@ char *wsap_search_replace_one(const char *text,
 #endif
 
     size_t rlen = strlen(replacement);
-    size_t total = s + rlen + (text_len - e);
+    size_t tail = text_len - e;
+    if (s >= SIZE_MAX - 1u || rlen > SIZE_MAX - 1u - s ||
+        tail > SIZE_MAX - 1u - (s + rlen)) {
+        set_err(err_buf, err_buf_size, "out of memory");
+        return NULL;
+    }
+    size_t total = s + rlen + tail;
     char *out = malloc(total + 1u);
     if (!out) {
         set_err(err_buf, err_buf_size, "out of memory");
         return NULL;
     }
-    memcpy(out, text, s);
-    memcpy(out + s, replacement, rlen);
-    memcpy(out + s + rlen, text + e, text_len - e);
+    if (s > 0u) memcpy(out, text, s);
+    if (rlen > 0u) memcpy(out + s, replacement, rlen);
+    if (tail > 0u) memcpy(out + s + rlen, text + e, tail);
     out[total] = '\0';
     if (out_len) {
         *out_len = total;
@@ -843,51 +862,7 @@ static void gitignore_free(gitignore_stack *st)
 
 static bool glob_match(const char *pat, const char *str)
 {
-    while (*pat) {
-        if (pat[0] == '*' && pat[1] == '*') {
-            while (pat[0] == '*') {
-                pat++;
-            }
-            if (pat[0] == '/') {
-                pat++;
-            }
-            if (!*pat) {
-                return true;
-            }
-            for (const char *s = str; *s; s++) {
-                if (glob_match(pat, s)) {
-                    return true;
-                }
-            }
-            return glob_match(pat, "");
-        }
-        if (*pat == '*') {
-            pat++;
-            for (const char *s = str; ; s++) {
-                if (glob_match(pat, s)) {
-                    return true;
-                }
-                if (!*s || *s == '/') {
-                    break;
-                }
-            }
-            return false;
-        }
-        if (*pat == '?') {
-            if (!*str || *str == '/') {
-                return false;
-            }
-            pat++;
-            str++;
-            continue;
-        }
-        if (*pat != *str) {
-            return false;
-        }
-        pat++;
-        str++;
-    }
-    return *str == '\0';
+    return wsap_ide_gitignore_glob(pat, str);
 }
 
 static void gitignore_load_dir(gitignore_stack *st, const char *dir_path, size_t root_len)
@@ -1210,7 +1185,7 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
         }
         if (is_dir) {
             search_walk(ctx, full);
-        } else {
+        } else if (st.st_size > 0) {
             search_one_file(ctx, full, (size_t)st.st_size);
         }
         free(full);
@@ -1897,7 +1872,7 @@ static int fuzzy_score_matched(const char *query,
 greedy: {
     size_t qi = 0u;
     size_t stored = 0u;
-    int score = 0;
+    int64_t score = 0;
     size_t prev = 0u;
     bool have_prev = false;
     uint8_t target = ASCII_LOWER[(uint8_t)query[0]];
@@ -1908,9 +1883,9 @@ greedy: {
         if ((cc | mask) == target) {
             score += char_match_bonus_fast(candidate, gci, query[qi]);
             if (have_prev) {
-                score += (gci == prev + 1u) ? 12 : -(int)(gci - prev - 1u);
+                score += (gci == prev + 1u) ? 12 : -(int64_t)(gci - prev - 1u);
             } else {
-                score -= (int)(gci * 2u);
+                score -= (int64_t)gci * 2;
             }
             if (positions && stored < max_pos) {
                 positions[stored] = (uint32_t)gci;
@@ -1936,8 +1911,10 @@ greedy: {
     if (out_pos_count) {
         *out_pos_count = stored;
     }
-    score -= (int)(clen_full / 4u);
-    return score < 0 ? 0 : score;
+    score -= (int64_t)(clen_full / 4u);
+    if (score < 0) return 0;
+    if (score > INT_MAX) return INT_MAX;
+    return (int)score;
 }
 }
 

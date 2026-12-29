@@ -229,6 +229,10 @@ struct byte_buffer {
 
 static bool buffer_reserve(struct byte_buffer *buffer, size_t extra)
 {
+    if (extra >= SIZE_MAX - buffer->length) {
+        errno = ENOMEM;
+        return false;
+    }
     if (buffer->length + extra + 1 <= buffer->capacity)
         return true;
     size_t capacity = buffer->capacity ? buffer->capacity : 64;

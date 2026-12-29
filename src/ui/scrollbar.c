@@ -1,5 +1,6 @@
 #include "ui/scrollbar.h"
 
+#include <math.h>
 #include <wui_tk/dpi.h>
 
 void wsap_scrollbar_paint_thumb(wui_tk_paint_context *paint, const wsap_theme *theme,
@@ -29,7 +30,8 @@ void wsap_scrollbar_paint(wsap_scrollbar *bar, wui_tk_paint_context *paint,
     int pad = wui_tk_widget_px(paint->widget, WSAP_SCROLLBAR_PAD);
     int run = (horizontal ? viewport.width : viewport.height) - pad * 2;
     int cross = horizontal ? viewport.height : viewport.width;
-    if (content <= page || page <= 0 || run <= 0 || cross < lane) {
+    if (!isfinite(page) || !isfinite(content) || !isfinite(offset) ||
+        content <= page || page <= 0 || run <= 0 || cross < lane) {
         bar->track = (wui_tk_rect2i){0};
         bar->hover = false;
         bar->travel = 0;
@@ -40,10 +42,17 @@ void wsap_scrollbar_paint(wsap_scrollbar *bar, wui_tk_paint_context *paint,
     bar->maximum = content - page;
     bar->page = page;
     int minimum = wui_tk_widget_px(paint->widget, WSAP_SCROLLBAR_MIN);
-    int length = wui_tk_clamp_i32((int)(run * page / content), wui_tk_min_i32(minimum, run), run);
+    double thumb_ratio = (double)page / (double)content;
+    if (!isfinite(thumb_ratio)) thumb_ratio = 0.0;
+    if (thumb_ratio < 0.0) thumb_ratio = 0.0;
+    if (thumb_ratio > 1.0) thumb_ratio = 1.0;
+    int length = wui_tk_clamp_i32((int)((double)run * thumb_ratio), wui_tk_min_i32(minimum, run), run);
     bar->travel = run - length;
     bar->start = (horizontal ? viewport.x : viewport.y) + pad;
-    int at = bar->start + (int)(bar->travel * wui_tk_clamp_f(offset / bar->maximum, 0, 1));
+    double pos_ratio = bar->maximum > 0.0f ? (double)offset / (double)bar->maximum : 0.0;
+    if (!isfinite(pos_ratio) || pos_ratio < 0.0) pos_ratio = 0.0;
+    if (pos_ratio > 1.0) pos_ratio = 1.0;
+    int at = bar->start + (int)((double)bar->travel * pos_ratio);
     bar->track = viewport;
     if (horizontal) {
         bar->track.y += viewport.height - lane;

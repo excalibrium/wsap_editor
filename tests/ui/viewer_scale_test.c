@@ -389,6 +389,38 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     wsap_md_view_destroy(&md);
 }
 
+static void check_viewer_safety_regressions(wui_tk_surface *surface, wui_tk_font_session *fonts)
+{
+    char dir[PATH_MAX];
+    test_temp_dir_create(dir, sizeof(dir), "viewer_safety");
+
+    /* Opening a directory as an SVG must fail cleanly without reading a directory stream. */
+    wsap_img_view dir_img;
+    assert(!wsap_img_view_init(&dir_img, dir, true, wsap_theme_at(0), fonts));
+    wsap_img_view_destroy(&dir_img);
+
+    /* Capture-lost clears img dragging and extreme pan stays clamped within safe range. */
+    wsap_img_view img;
+    (void)wsap_img_view_init(&img, NULL, false, wsap_theme_at(0), fonts);
+    assert(wui_tk_surface_set_root(surface, &img.widget));
+    img.dragging = true;
+    img.pan_x = 1e20f;
+    img.pan_y = -1e20f;
+    wui_tk_ui_event lost = { .kind = WUI_TK_EVENT_CAPTURE_LOST };
+    assert(wui_tk_widget_event(&img.widget, &lost));
+    assert(!img.dragging);
+    wui_tk_ui_event left = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_LEFT, .pressed = true,
+    }, 0);
+    assert(wui_tk_widget_event(&img.widget, &left));
+    assert(isfinite(img.pan_x) && fabsf(img.pan_x) <= (float)(INT32_MAX / 2));
+    assert(isfinite(img.pan_y) && fabsf(img.pan_y) <= (float)(INT32_MAX / 2));
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_img_view_destroy(&img);
+
+    test_temp_dir_remove(dir);
+}
+
 int main(void)
 {
     wui_tk_font_session *fonts = NULL;
@@ -404,6 +436,7 @@ int main(void)
     check_viewers(&surface, fonts, 1.25f);
     check_viewers(&surface, fonts, 1.375f);
     check_viewers(&surface, fonts, 2.0f);
+    check_viewer_safety_regressions(&surface, fonts);
     wui_tk_surface_destroy(&surface);
     wui_tk_font_done_session(fonts);
     return 0;

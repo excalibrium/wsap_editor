@@ -212,6 +212,9 @@ static uint32_t utf8_decode_one(const char *s, size_t len, size_t *out_bytes)
 
 static size_t utf8_encode_one(uint32_t cp, char out[4])
 {
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        cp = 0xFFFDu;
+    }
     if (cp < 0x80u) {
         out[0] = (char)cp;
         return 1u;
@@ -593,6 +596,9 @@ typedef enum ctx_tok_kind {
     TOK_IDENT,
 } ctx_tok_kind;
 
+#define WSAP_CTX_MAX_DEPTH 64
+#define WSAP_KEYMAP_MAX_FILE_BYTES (16u * 1024u * 1024u)
+
 typedef struct ctx_parser {
     const char *src;
     size_t pos;
@@ -600,6 +606,7 @@ typedef struct ctx_parser {
     char *text;
     char *err_buf;
     size_t err_size;
+    int depth;
     bool failed;
 } ctx_parser;
 
@@ -835,8 +842,14 @@ static wsap_ctx_node *parse_primary(ctx_parser *p)
         return NULL;
     }
     if (p->tok == TOK_LPAREN) {
+        if (p->depth >= WSAP_CTX_MAX_DEPTH) {
+            ctx_fail(p, "context expression nesting limit exceeded");
+            return NULL;
+        }
+        p->depth++;
         ctx_next(p);
         wsap_ctx_node *inner = parse_or(p);
+        p->depth--;
         if (!inner) {
             return NULL;
         }
@@ -914,8 +927,14 @@ static wsap_ctx_node *parse_primary(ctx_parser *p)
 static wsap_ctx_node *parse_not(ctx_parser *p)
 {
     if (p->tok == TOK_NOT) {
+        if (p->depth >= WSAP_CTX_MAX_DEPTH) {
+            ctx_fail(p, "context expression nesting limit exceeded");
+            return NULL;
+        }
+        p->depth++;
         ctx_next(p);
         wsap_ctx_node *inner = parse_not(p);
+        p->depth--;
         if (!inner) {
             return NULL;
         }
@@ -1460,16 +1479,13 @@ static char *read_entire_file(const char *path, size_t *out_len)
     if (!fp) {
         return NULL;
     }
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)WSAP_KEYMAP_MAX_FILE_BYTES) {
         fclose(fp);
         return NULL;
     }
-    long sz = ftell(fp);
-    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t len = (size_t)sz;
+    size_t len = (size_t)st.st_size;
     char *buf = malloc(len + 1u);
     if (!buf) {
         fclose(fp);
@@ -1901,7 +1917,7 @@ bool wsap_keymap_edit_binding(wsap_keymap *km,
     free_km_entry(e);
     memcpy(e->binding.strokes, strokes, scount * sizeof(wsap_keystroke));
     e->binding.stroke_count = scount;
-    e->binding.action_id = is_unbind ? WSAP_ACT_NONE : wsap_action_find(action_name);
+    e->binding.action_id = is_unbind ? WSAP_ACT_NONE : wsap_action_find(new_action);
     e->binding.action_name = new_action;
     e->binding.arg_json = new_arg;
     e->binding.context = new_ctx;
@@ -1962,15 +1978,17 @@ bool wsap_keymap_save_user(const wsap_keymap *km, const char *path)
             if (group_count == group_cap) {
                 size_t ncap = group_cap ? group_cap * 2u : 8u;
                 const char **nc = realloc(contexts, ncap * sizeof(*nc));
+                if (nc) {
+                    contexts = nc;
+                }
                 yyjson_mut_val **nb = realloc(binding_objs, ncap * sizeof(*nb));
+                if (nb) {
+                    binding_objs = nb;
+                }
                 if (!nc || !nb) {
-                    free(nc);
-                    free(nb);
                     ok = false;
                     break;
                 }
-                contexts = nc;
-                binding_objs = nb;
                 group_cap = ncap;
             }
             yyjson_mut_val *group = yyjson_mut_obj(mdoc);
@@ -1995,14 +2013,18 @@ bool wsap_keymap_save_user(const wsap_keymap *km, const char *path)
             val = yyjson_mut_arr(mdoc);
             yyjson_mut_arr_add_strcpy(mdoc, val, b->action_name ? b->action_name : "");
             if (adoc) {
-                yyjson_mut_val *copied = yyjson_val_mut_copy(mdoc, yyjson_doc_get_root(adoc));
-                yyjson_mut_arr_append(val, copied);
                 yyjson_doc **nd = realloc(arg_docs, (arg_doc_count + 1u) * sizeof(*nd));
-                if (nd) {
-                    arg_docs = nd;
-                    arg_docs[arg_doc_count++] = adoc;
-                } else {
+                if (!nd) {
                     yyjson_doc_free(adoc);
+                    ok = false;
+                    break;
+                }
+                arg_docs = nd;
+                arg_docs[arg_doc_count++] = adoc;
+                yyjson_mut_val *copied = yyjson_val_mut_copy(mdoc, yyjson_doc_get_root(adoc));
+                if (!copied || !yyjson_mut_arr_append(val, copied)) {
+                    ok = false;
+                    break;
                 }
             }
         } else {

@@ -40,6 +40,12 @@ struct editor_largefile *editor_largefile_open(const char *path)
     }
     /* A zero-length file has no mapping. An empty mapping is an error. */
     if (st.st_size > 0) {
+        if ((uint64_t)st.st_size > SIZE_MAX) {
+            free(file);
+            close(fd);
+            errno = EFBIG;
+            return NULL;
+        }
         file->mapping = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (file->mapping == MAP_FAILED) {
             int error = errno;

@@ -3,13 +3,19 @@
 #include "ui/theme_import.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <yyjson.h>
+
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
 
 #define STORE_LIMIT (2u * 1024u * 1024u)
 #define THEME_LIMIT 512u
@@ -27,7 +33,8 @@ wsap_theme_entry *wsap_theme_entry_new(const wsap_theme *theme, const char *name
                                         const char *source)
 {
     wsap_theme_entry *entry;
-    if (!valid_text(name, sizeof(entry->name)) || !valid_text(source, sizeof(entry->source))) {
+    if (!theme || !valid_text(name, sizeof(entry->name)) ||
+        !valid_text(source, sizeof(entry->source))) {
         return NULL;
     }
     entry = calloc(1, sizeof(*entry));
@@ -85,8 +92,16 @@ static bool read_color(yyjson_val *v, wui_tk_color *out)
     return true;
 }
 
+static const char *read_string(yyjson_val *row, const char *key)
+{
+    yyjson_val *v = yyjson_obj_get(row, key);
+    const char *s = yyjson_get_str(v);
+    return s && strlen(s) == yyjson_get_len(v) ? s : NULL;
+}
+
 static wsap_theme_entry *decode(yyjson_val *row)
 {
+    if (!yyjson_is_obj(row)) return NULL;
     wsap_theme t = { 0 };
     yyjson_val *dark = yyjson_obj_get(row, "dark");
     if (!yyjson_is_bool(dark)) return NULL;
@@ -100,6 +115,7 @@ static wsap_theme_entry *decode(yyjson_val *row)
 #undef READ_DIFF
     yyjson_val *tok = yyjson_obj_get(row, "tok");
     yyjson_val *ansi = yyjson_obj_get(row, "ansi");
+    if (!yyjson_is_arr(tok) || !yyjson_is_arr(ansi)) return NULL;
     for (size_t i = 0; i < 20; i++) {
         if (!read_color(yyjson_arr_get(tok, i), &t.tok[i])) return NULL;
     }
@@ -108,8 +124,7 @@ static wsap_theme_entry *decode(yyjson_val *row)
         if (!yyjson_is_uint(v) || yyjson_get_uint(v) > UINT32_MAX) return NULL;
         t.ansi[i] = (uint32_t)yyjson_get_uint(v);
     }
-    return wsap_theme_entry_new(&t, yyjson_get_str(yyjson_obj_get(row, "name")),
-                                yyjson_get_str(yyjson_obj_get(row, "source")));
+    return wsap_theme_entry_new(&t, read_string(row, "name"), read_string(row, "source"));
 }
 
 static bool encode(yyjson_mut_doc *doc, yyjson_mut_val *array, const wsap_theme_entry *e)
@@ -127,6 +142,7 @@ static bool encode(yyjson_mut_doc *doc, yyjson_mut_val *array, const wsap_theme_
 #undef WRITE_FIELD
     yyjson_mut_val *tok = yyjson_mut_obj_add_arr(doc, row, "tok");
     yyjson_mut_val *ansi = yyjson_mut_obj_add_arr(doc, row, "ansi");
+    if (!tok || !ansi) return false;
     for (size_t i = 0; i < 20; i++) {
         if (!yyjson_mut_arr_add_uint(doc, tok, wui_tk_color_to_argb32(t->tok[i]))) return false;
     }
@@ -136,12 +152,84 @@ static bool encode(yyjson_mut_doc *doc, yyjson_mut_val *array, const wsap_theme_
     return true;
 }
 
+static bool read_store_file(const char *path, char **out_data, size_t *out_len, bool *missing)
+{
+    *out_data = NULL;
+    *out_len = 0u;
+    *missing = false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            *missing = true;
+            return true;
+        }
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > STORE_LIMIT) {
+        close(fd);
+        return false;
+    }
+    size_t cap = st.st_size > 0 ? (size_t)st.st_size : 4096u;
+    if (cap > STORE_LIMIT) cap = STORE_LIMIT;
+    char *buf = malloc(cap + 1u);
+    if (!buf) {
+        close(fd);
+        return false;
+    }
+    size_t got = 0u;
+    for (;;) {
+        if (got == cap) {
+            if (cap == STORE_LIMIT) {
+                char extra;
+                ssize_t n;
+                do {
+                    n = read(fd, &extra, 1u);
+                } while (n < 0 && errno == EINTR);
+                if (n != 0) {
+                    free(buf);
+                    close(fd);
+                    return false;
+                }
+                break;
+            }
+            size_t next = cap <= STORE_LIMIT / 2u ? cap * 2u : STORE_LIMIT;
+            char *grown = realloc(buf, next + 1u);
+            if (!grown) {
+                free(buf);
+                close(fd);
+                return false;
+            }
+            buf = grown;
+            cap = next;
+        }
+        ssize_t n = read(fd, buf + got, cap - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    buf[got] = '\0';
+    *out_data = buf;
+    *out_len = got;
+    return true;
+}
+
 static bool load_store(const char *path, wsap_theme_entry **list)
 {
-    struct stat st;
-    if (stat(path, &st) != 0) return errno == ENOENT;
-    if (!S_ISREG(st.st_mode) || st.st_size > STORE_LIMIT) return false;
-    yyjson_doc *doc = yyjson_read_file(path, 0, NULL, NULL);
+    char *data = NULL;
+    size_t len = 0u;
+    bool missing = false;
+    if (!read_store_file(path, &data, &len, &missing)) return false;
+    if (missing) return true;
+    yyjson_doc *doc = yyjson_read(data, len, 0);
+    free(data);
     yyjson_val *array = yyjson_doc_get_root(doc);
     bool ok = yyjson_is_arr(array) && yyjson_arr_size(array) <= THEME_LIMIT;
     wsap_theme_entry **tail = list;
@@ -173,22 +261,74 @@ wsap_theme_entry *wsap_theme_library_load(void)
     return list;
 }
 
+static void sync_parent_dir(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    char dir[PATH_MAX];
+    if (!slash) {
+        snprintf(dir, sizeof(dir), ".");
+    } else {
+        size_t n = slash == path ? 1u : (size_t)(slash - path);
+        if (n >= sizeof(dir)) return;
+        memcpy(dir, path, n);
+        dir[n] = '\0';
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return;
+    while (fsync(dfd) != 0 && errno == EINTR) {}
+    close(dfd);
+}
+
 static bool replace_file(char *path, const char *data, size_t len)
 {
+    if (!path || !path[0] || (!data && len > 0u)) return false;
     for (char *p = path + 1; *p; p++) {
         if (*p != '/') continue;
-        *p = 0;
+        *p = '\0';
         bool ok = mkdir(path, 0700) == 0 || errno == EEXIST;
         *p = '/';
         if (!ok) return false;
     }
-    char tmp[PATH_MAX + 8];
-    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-    int fd = mkstemp(tmp);
+    static atomic_uint tmp_seq = 0u;
+    char tmp[PATH_MAX + 64];
+    int fd = -1;
+    long pid = (long)getpid();
+    for (unsigned attempt = 0u; attempt < 64u; attempt++) {
+        unsigned seq = atomic_fetch_add_explicit(&tmp_seq, 1u, memory_order_relaxed);
+        int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path, pid, seq);
+        if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
     if (fd < 0) return false;
-    bool ok = write(fd, data, len) == (ssize_t)len;
+
+    size_t written = 0u;
+    bool ok = true;
+    while (written < len) {
+        ssize_t n = write(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            errno = EIO;
+            ok = false;
+            break;
+        }
+        written += (size_t)n;
+    }
+    while (ok && fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        ok = false;
+        break;
+    }
     if (close(fd) != 0) ok = false;
-    if (ok && rename(tmp, path) == 0) return true;
+    if (ok && rename(tmp, path) == 0) {
+        sync_parent_dir(path);
+        return true;
+    }
     unlink(tmp);
     return false;
 }
@@ -199,9 +339,9 @@ bool wsap_theme_install(wsap_theme_entry **library, const wsap_theme_entry *entr
     wsap_theme_entry *saved = NULL;
     if (!library || !entry || !store_path(path) || !load_store(path, &saved)) return false;
     wsap_theme_entry *copy = wsap_theme_entry_new(&entry->theme, entry->name, entry->source);
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *rows = yyjson_mut_arr(doc);
-    yyjson_mut_doc_set_root(doc, rows);
+    yyjson_mut_doc *doc = copy ? yyjson_mut_doc_new(NULL) : NULL;
+    yyjson_mut_val *rows = doc ? yyjson_mut_arr(doc) : NULL;
+    if (doc && rows) yyjson_mut_doc_set_root(doc, rows);
     bool ok = copy && rows && encode(doc, rows, entry);
     for (wsap_theme_entry *e = saved; ok && e; e = e->next) {
         if (strcmp(e->key, entry->key)) ok = encode(doc, rows, e);

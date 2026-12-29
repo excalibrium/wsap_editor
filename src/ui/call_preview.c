@@ -31,6 +31,7 @@ static void preview_release(struct wsap_call_preview *p)
 
 void wsap_call_preview_cancel(wsap_ide *ide, wui_tk_widget *row)
 {
+    if (!ide) return;
     struct wsap_call_preview *p = ide->call_preview;
     if (!p || (row && p->row != row)) return;
     ide->call_preview = NULL;
@@ -40,8 +41,9 @@ void wsap_call_preview_cancel(wsap_ide *ide, wui_tk_widget *row)
 void wsap_call_preview_start(wsap_ide *ide, wui_tk_widget *row,
                              const char *path, uint32_t line_0)
 {
+    if (!ide) return;
     wsap_call_preview_cancel(ide, NULL);
-    if (!path || !*path) return;
+    if (!row || !path || !*path) return;
     size_t len = strlen(path) + 1;
     struct wsap_call_preview *p = calloc(1, sizeof(*p) + len);
     if (!p) return;
@@ -97,6 +99,7 @@ static void *preview_worker(void *data)
 
 bool wsap_call_preview_poll(wsap_ide *ide, uint64_t now_ms)
 {
+    if (!ide) return false;
     struct wsap_call_preview *p = ide->call_preview;
     if (!p) return false;
     /* Debounce pointer travel over a long list before doing any file I/O. */

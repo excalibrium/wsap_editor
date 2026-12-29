@@ -980,6 +980,31 @@ static void benchmark_fuzzy_16k(void)
     free(paths);
 }
 
+static void test_pathological_glob_filter(const char *root)
+{
+    char dir[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "glob_filter");
+    test_mkdir_p(dir);
+    char gi[PATH_MAX];
+    test_path_join(gi, sizeof(gi), dir, ".gitignore");
+    test_write_string(gi,
+        "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b\n"
+        "**a**a**a**a**a**a**a**a**a**a**b\n");
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), dir, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt");
+    test_write_string(path, "findme\n");
+
+    wsap_search_options opts = { 0 };
+    wsap_project_search_hit *hits = NULL;
+    size_t count = 0u;
+    uint64_t t0 = now_ns();
+    assert(wsap_search_project(dir, "findme", &opts, 16u, NULL, &hits, &count, NULL, 0u));
+    uint64_t elapsed_ms = (now_ns() - t0) / 1000000u;
+    assert(count == 1u);
+    assert(elapsed_ms < 2000u);
+    wsap_search_project_hits_free(hits, count);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -992,6 +1017,7 @@ int main(void)
     test_dense_project_search(root);
     test_fuzzy_score();
     test_literal_search_edge_cases(root);
+    test_pathological_glob_filter(root);
     benchmark_fuzzy_16k();
     test_temp_dir_remove(root);
     printf("search_test: PASS\n");

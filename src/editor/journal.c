@@ -70,9 +70,9 @@ struct payload {
 
 static void payload_add(struct payload *payload, const void *bytes, size_t length)
 {
-    if (!payload->ok)
+    if (!payload->ok || length == 0)
         return;
-    if (length > SIZE_MAX - payload->length) {
+    if (!bytes || length > SIZE_MAX - payload->length) {
         payload->ok = false;
         return;
     }
@@ -133,6 +133,10 @@ static bool write_all(int fd, const void *bytes, size_t length)
         if (wrote < 0) {
             if (errno == EINTR)
                 continue;
+            return false;
+        }
+        if (wrote == 0) {
+            errno = EIO;
             return false;
         }
         done += (size_t)wrote;
@@ -201,7 +205,7 @@ struct editor_journal *editor_journal_create(const char *path,
         return NULL;
     }
     if (!write_all(journal->fd, EDITOR_JOURNAL_MAGIC, EDITOR_JOURNAL_MAGIC_SIZE) ||
-        !journal_session_record(journal, session) || fsync(journal->fd) < 0) {
+        !journal_session_record(journal, session) || !editor_journal_sync(journal)) {
         editor_journal_destroy(journal, true);
         return NULL;
     }

@@ -2,6 +2,7 @@
 
 #include "editor/annotations.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -10,6 +11,7 @@ struct editor_diagnostics {
     struct editor_diagnostic *items;
     size_t count;
     size_t capacity;
+    uint64_t generation;
 };
 
 static char *string_copy(const char *text)
@@ -45,9 +47,12 @@ void editor_diagnostics_clear(struct editor_diagnostics *diagnostics)
 {
     if (!diagnostics)
         return;
+    if (diagnostics->count == 0)
+        return;
     for (size_t i = 0; i < diagnostics->count; i++)
         diagnostic_free(&diagnostics->items[i]);
     diagnostics->count = 0;
+    diagnostics->generation++;
 }
 
 void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
@@ -63,7 +68,10 @@ void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
         else
             diagnostics->items[kept++] = *item;
     }
-    diagnostics->count = kept;
+    if (kept != diagnostics->count) {
+        diagnostics->count = kept;
+        diagnostics->generation++;
+    }
 }
 
 void editor_diagnostics_destroy(struct editor_diagnostics *diagnostics)
@@ -81,7 +89,9 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
     if (!diagnostics || !diagnostic)
         return false;
     if (diagnostics->count == diagnostics->capacity) {
-        size_t capacity = diagnostics->capacity ? diagnostics->capacity * 2 : 16;
+        if (diagnostics->capacity > SIZE_MAX / 2u / sizeof(*diagnostics->items))
+            return false;
+        size_t capacity = diagnostics->capacity ? diagnostics->capacity * 2u : 16u;
         struct editor_diagnostic *grown =
             realloc(diagnostics->items, capacity * sizeof(*grown));
         if (!grown)
@@ -100,7 +110,13 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
         return false;
     }
     diagnostics->items[diagnostics->count++] = copy;
+    diagnostics->generation++;
     return true;
+}
+
+uint64_t editor_diagnostics_generation(const struct editor_diagnostics *diagnostics)
+{
+    return diagnostics ? diagnostics->generation : 0u;
 }
 
 size_t editor_diagnostics_count(const struct editor_diagnostics *diagnostics)
@@ -183,7 +199,9 @@ bool editor_folds_add(struct editor_folds *folds, uint32_t start_line,
     if (!folds || start_line > end_line)
         return false;
     if (folds->count == folds->capacity) {
-        size_t capacity = folds->capacity ? folds->capacity * 2 : 16;
+        if (folds->capacity > SIZE_MAX / 2u / sizeof(*folds->items))
+            return false;
+        size_t capacity = folds->capacity ? folds->capacity * 2u : 16u;
         struct editor_fold_range *grown =
             realloc(folds->items, capacity * sizeof(*grown));
         if (!grown)
@@ -248,14 +266,9 @@ void editor_folds_normalize(struct editor_folds *folds)
     size_t kept = 0;
     for (size_t i = 0; i < folds->count; i++) {
         struct editor_fold_range *range = &folds->items[i];
-        bool contained = false;
-        for (size_t j = 0; j < kept; j++) {
-            if (range->end_line <= folds->items[j].end_line) {
-                contained = true;
-                break;
-            }
-        }
-        if (contained) {
+        /* Sorted by start ascending then end descending, so the last kept fold
+         * always has the largest end line seen so far. */
+        if (kept > 0 && range->end_line <= folds->items[kept - 1].end_line) {
             free((char *)range->label);
             continue;
         }

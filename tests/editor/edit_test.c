@@ -44,6 +44,31 @@ static void test_bracket_match_skips_quotes(void)
     size_t match = 0;
     assert(editor_bracket_match(text, length, &c_language, 1, &match));
     assert(match == 5);
+    assert(editor_bracket_match(text, length, &c_language, 5, &match));
+    assert(match == 1);
+
+    /* Escaped quotes and multi-line backward scan with nested pairs. */
+    const char multi[] = "a(\n  \"\\\"(\",\n  b(\")\"),\n  c(\")\")\n)";
+    size_t mlen = sizeof(multi) - 1;
+    assert(editor_bracket_match(multi, mlen, &c_language, 1, &match));
+    assert(match == mlen - 1);
+    assert(editor_bracket_match(multi, mlen, &c_language, mlen - 1, &match));
+    assert(match == 1);
+
+    /* Adjacent pairs on one line backward match the nearest opener. */
+    const char adj[] = "()(())";
+    assert(editor_bracket_match(adj, 6, &c_language, 5, &match));
+    assert(match == 2);
+    assert(editor_bracket_match(adj, 6, &c_language, 4, &match));
+    assert(match == 3);
+    assert(editor_bracket_match(adj, 6, &c_language, 1, &match));
+    assert(match == 0);
+
+    /* NUL character must not match as a quote delimiter in auto-close. */
+    struct editor_auto_close_result nul_res =
+        editor_auto_close("abc", 3, &c_language, 0, '\0');
+    assert(nul_res.action == EDITOR_AUTO_CLOSE_NONE);
+    assert(!editor_delimiter_pair('(', NULL, NULL));
 }
 
 static void test_bracket_kind(void)

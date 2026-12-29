@@ -3,12 +3,14 @@
 #include "ide/viewers.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <md4c.h>
 
@@ -30,6 +32,7 @@
 #endif
 
 #define WSAP_MAX_IMAGE_DIM 16384u
+#define WSAP_MAX_IMAGE_FILE_BYTES (64u * 1024u * 1024u)
 
 static char *dup_mem(const char *src, size_t len)
 {
@@ -58,7 +61,7 @@ static void sb_free(strbuf *sb)
 
 static bool sb_push(strbuf *sb, const char *src, size_t len)
 {
-    if (len > SIZE_MAX - sb->len - 1)
+    if (sb->len >= SIZE_MAX - 1u || len > SIZE_MAX - 1u - sb->len)
         return false;
     size_t need = sb->len + len + 1;
     if (need > sb->cap) {
@@ -271,12 +274,21 @@ static size_t decode_entity(const char *src, size_t len, char out[4])
     if (len > 3 && src[1] == '#') {
         bool hex = src[2] == 'x' || src[2] == 'X';
         uint32_t cp = 0;
-        /* md4c limits numeric entities to seven digits, so cp cannot overflow. */
         for (size_t i = hex ? 3 : 2; i < len && src[i] != ';'; i++) {
-            char c = src[i];
-            uint32_t digit = c <= '9' ? (uint32_t)(c - '0')
-                                      : (uint32_t)((c | 0x20) - 'a') + 10u;
-            cp = cp * (hex ? 16u : 10u) + digit;
+            unsigned char c = (unsigned char)src[i];
+            uint32_t digit;
+            if (c >= '0' && c <= '9') {
+                digit = (uint32_t)(c - '0');
+            } else if (hex && c >= 'a' && c <= 'f') {
+                digit = (uint32_t)(c - 'a') + 10u;
+            } else if (hex && c >= 'A' && c <= 'F') {
+                digit = (uint32_t)(c - 'A') + 10u;
+            } else {
+                return 0;
+            }
+            if (cp <= 0x10FFFFu) {
+                cp = cp * (hex ? 16u : 10u) + digit;
+            }
         }
         return utf8_encode(cp, out);
     }
@@ -465,6 +477,8 @@ static int md_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size, void *ud
     default: break;
     }
     /* md4c leaves NUL bytes in code, where they would end the block text early. */
+    if (!text || size == 0)
+        return 0;
     const char *nul;
     while ((nul = memchr(text, '\0', size))) {
         size_t len = (size_t)(nul - text);
@@ -663,13 +677,15 @@ static size_t clamp_delta(size_t cur, int64_t delta, size_t max_val)
 {
     if (max_val == 0)
         return 0;
-    int64_t last = (int64_t)(max_val - 1);
-    int64_t next = (int64_t)cur + delta;
-    if (next < 0)
-        return 0;
-    if (next > last)
-        return (size_t)last;
-    return (size_t)next;
+    size_t last = max_val - 1;
+    if (cur > last)
+        cur = last;
+    if (delta < 0) {
+        uint64_t mag = (uint64_t)(-(delta + 1)) + 1u;
+        return mag >= cur ? 0 : cur - (size_t)mag;
+    }
+    uint64_t add = (uint64_t)delta;
+    return add >= last - cur ? last : cur + (size_t)add;
 }
 
 void wsap_table_move_cell(wsap_table_doc *doc, int64_t drow, int64_t dcol)
@@ -771,6 +787,19 @@ static bool ppm_next_token(const uint8_t *data, size_t len, size_t *pos,
     return n > 0;
 }
 
+static bool parse_ppm_uint(const char *tok, uint32_t max_val, uint32_t *out)
+{
+    if (!tok || !isdigit((unsigned char)tok[0]))
+        return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long v = strtoul(tok, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v > max_val)
+        return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
 static bool decode_ppm(const uint8_t *data, size_t len, struct wsap_image *out)
 {
     if (len < 3 || data[0] != 'P' || (data[1] != '3' && data[1] != '6'))
@@ -778,19 +807,20 @@ static bool decode_ppm(const uint8_t *data, size_t len, struct wsap_image *out)
     bool binary = (data[1] == '6');
     size_t pos = 2;
     char tok[64];
-    if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)))
+    uint32_t w = 0, h = 0, maxval = 0;
+    if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)) ||
+        !parse_ppm_uint(tok, WSAP_MAX_IMAGE_DIM, &w))
         return false;
-    unsigned long w = strtoul(tok, NULL, 10);
-    if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)))
+    if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)) ||
+        !parse_ppm_uint(tok, WSAP_MAX_IMAGE_DIM, &h))
         return false;
-    unsigned long h = strtoul(tok, NULL, 10);
-    if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)))
+    if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)) ||
+        !parse_ppm_uint(tok, 65535u, &maxval))
         return false;
-    unsigned long maxval = strtoul(tok, NULL, 10);
-    if (w == 0 || h == 0 || maxval == 0 || maxval > 65535)
+    if (w == 0 || h == 0 || maxval == 0)
         return false;
 
-    if (!alloc_rgba(out, (uint32_t)w, (uint32_t)h))
+    if (!alloc_rgba(out, w, h))
         return false;
     size_t npix = (size_t)w * (size_t)h;
 
@@ -801,8 +831,7 @@ static bool decode_ppm(const uint8_t *data, size_t len, struct wsap_image *out)
         }
         pos++;
         size_t bps = maxval > 255 ? 2 : 1;
-        size_t need = npix * 3 * bps;
-        if (need > len - pos) {
+        if (npix > (len - pos) / (3u * bps)) {
             wsap_image_free(out);
             return false;
         }
@@ -815,8 +844,10 @@ static bool decode_ppm(const uint8_t *data, size_t len, struct wsap_image *out)
                     rgb[c] = ((uint32_t)data[pos] << 8) | data[pos + 1];
                     pos += 2;
                 }
+                if (rgb[c] > maxval)
+                    rgb[c] = maxval;
                 if (maxval != 255)
-                    rgb[c] = (rgb[c] * 255u) / (uint32_t)maxval;
+                    rgb[c] = (rgb[c] * 255u) / maxval;
             }
             out->rgba[i * 4 + 0] = (uint8_t)rgb[0];
             out->rgba[i * 4 + 1] = (uint8_t)rgb[1];
@@ -826,15 +857,16 @@ static bool decode_ppm(const uint8_t *data, size_t len, struct wsap_image *out)
     } else {
         for (size_t i = 0; i < npix; i++) {
             for (int c = 0; c < 3; c++) {
-                if (!ppm_next_token(data, len, &pos, tok, sizeof(tok))) {
+                uint32_t v = 0;
+                if (!ppm_next_token(data, len, &pos, tok, sizeof(tok)) ||
+                    !parse_ppm_uint(tok, 65535u, &v)) {
                     wsap_image_free(out);
                     return false;
                 }
-                unsigned long v = strtoul(tok, NULL, 10);
                 if (v > maxval)
                     v = maxval;
                 if (maxval != 255)
-                    v = (v * 255ul) / maxval;
+                    v = (v * 255u) / maxval;
                 out->rgba[i * 4 + c] = (uint8_t)v;
             }
             out->rgba[i * 4 + 3] = 255;
@@ -845,7 +877,7 @@ static bool decode_ppm(const uint8_t *data, size_t len, struct wsap_image *out)
 
 static uint16_t rd_u16le(const uint8_t *p)
 {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    return (uint16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
 }
 
 static uint32_t rd_u32le(const uint8_t *p)
@@ -879,6 +911,8 @@ static bool decode_bmp(const uint8_t *data, size_t len, struct wsap_image *out)
 
     bool top_down = (height_raw < 0);
     uint32_t height = (uint32_t)(top_down ? -height_raw : height_raw);
+    if ((uint32_t)width > WSAP_MAX_IMAGE_DIM || height > WSAP_MAX_IMAGE_DIM)
+        return false;
     size_t bpp_bytes = bpp / 8;
     size_t row_stride = ((size_t)width * bpp_bytes + 3u) & ~3u;
     if (row_stride > (len - pixel_offset) / (size_t)height)
@@ -930,60 +964,82 @@ struct wsap_jpeg_err {
     jmp_buf env;
 };
 
+/* Heap-allocated decoder state keeps all mutable objects out of automatic
+ * storage across setjmp/longjmp, satisfying ISO C17 7.13.2.1 without UB. */
+struct wsap_jpeg_state {
+    struct jpeg_decompress_struct cinfo;
+    struct wsap_jpeg_err jerr;
+    uint8_t *row;
+};
+
 static void wsap_jpeg_error_exit(j_common_ptr cinfo)
 {
     struct wsap_jpeg_err *jerr = (struct wsap_jpeg_err *)cinfo->err;
     longjmp(jerr->env, 1);
 }
 
+static void wsap_jpeg_output_message(j_common_ptr cinfo)
+{
+    (void)cinfo;
+}
+
 static bool decode_jpeg(const uint8_t *data, size_t len, struct wsap_image *out)
 {
-    struct jpeg_decompress_struct cinfo;
-    struct wsap_jpeg_err jerr;
-    uint8_t *row = NULL;
-    memset(&cinfo, 0, sizeof(cinfo));
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = wsap_jpeg_error_exit;
-    if (setjmp(jerr.env)) {
-        free(row);
-        jpeg_destroy_decompress(&cinfo);
+    if (len == 0 || len > ULONG_MAX)
+        return false;
+    struct wsap_jpeg_state *st = calloc(1, sizeof(*st));
+    if (!st)
+        return false;
+    st->cinfo.err = jpeg_std_error(&st->jerr.pub);
+    st->jerr.pub.error_exit = wsap_jpeg_error_exit;
+    st->jerr.pub.output_message = wsap_jpeg_output_message;
+    if (setjmp(st->jerr.env)) {
+        free(st->row);
+        jpeg_destroy_decompress(&st->cinfo);
+        free(st);
         wsap_image_free(out);
         return false;
     }
-    jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, data, (unsigned long)len);
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-        jpeg_destroy_decompress(&cinfo);
+    jpeg_create_decompress(&st->cinfo);
+    jpeg_mem_src(&st->cinfo, data, (unsigned long)len);
+    if (jpeg_read_header(&st->cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&st->cinfo);
+        free(st);
         return false;
     }
-    cinfo.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&cinfo);
-    if (!alloc_rgba(out, cinfo.output_width, cinfo.output_height)) {
-        jpeg_destroy_decompress(&cinfo);
+    st->cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&st->cinfo);
+    if (st->cinfo.output_components != 3 ||
+        !alloc_rgba(out, st->cinfo.output_width, st->cinfo.output_height)) {
+        jpeg_destroy_decompress(&st->cinfo);
+        free(st);
         return false;
     }
-    size_t row_bytes = (size_t)cinfo.output_width * 3;
-    row = malloc(row_bytes);
-    if (!row) {
-        jpeg_destroy_decompress(&cinfo);
+    size_t row_bytes = (size_t)st->cinfo.output_width * 3u;
+    st->row = malloc(row_bytes);
+    if (!st->row) {
+        jpeg_destroy_decompress(&st->cinfo);
+        free(st);
         wsap_image_free(out);
         return false;
     }
-    while (cinfo.output_scanline < cinfo.output_height) {
-        JDIMENSION y = cinfo.output_scanline;
-        JSAMPROW ptrs[1] = { row };
-        jpeg_read_scanlines(&cinfo, ptrs, 1);
-        uint8_t *dst = out->rgba + (size_t)y * (size_t)cinfo.output_width * 4;
-        for (JDIMENSION x = 0; x < cinfo.output_width; x++) {
-            dst[x * 4 + 0] = row[x * 3 + 0];
-            dst[x * 4 + 1] = row[x * 3 + 1];
-            dst[x * 4 + 2] = row[x * 3 + 2];
-            dst[x * 4 + 3] = 255;
+    while (st->cinfo.output_scanline < st->cinfo.output_height) {
+        JDIMENSION y = st->cinfo.output_scanline;
+        JSAMPROW ptrs[1] = { st->row };
+        jpeg_read_scanlines(&st->cinfo, ptrs, 1);
+        uint8_t *dst = out->rgba + (size_t)y * (size_t)st->cinfo.output_width * 4u;
+        for (JDIMENSION x = 0; x < st->cinfo.output_width; x++) {
+            dst[x * 4u + 0u] = st->row[x * 3u + 0u];
+            dst[x * 4u + 1u] = st->row[x * 3u + 1u];
+            dst[x * 4u + 2u] = st->row[x * 3u + 2u];
+            dst[x * 4u + 3u] = 255;
         }
     }
-    free(row);
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
+    free(st->row);
+    st->row = NULL;
+    jpeg_finish_decompress(&st->cinfo);
+    jpeg_destroy_decompress(&st->cinfo);
+    free(st);
     return true;
 }
 #endif
@@ -1070,7 +1126,7 @@ bool wsap_svg_parse_info(const char *svg, size_t len, wsap_svg_info *out)
     if (find_svg_attr(start, tag_len, "width", val, sizeof(val))) {
         char *end = NULL;
         double d = strtod(val, &end);
-        if (end != val && d > 0.0) {
+        if (end != val && isfinite(d) && d > 0.0) {
             out->width = d;
             out->has_width = true;
         }
@@ -1078,7 +1134,7 @@ bool wsap_svg_parse_info(const char *svg, size_t len, wsap_svg_info *out)
     if (find_svg_attr(start, tag_len, "height", val, sizeof(val))) {
         char *end = NULL;
         double d = strtod(val, &end);
-        if (end != val && d > 0.0) {
+        if (end != val && isfinite(d) && d > 0.0) {
             out->height = d;
             out->has_height = true;
         }
@@ -1089,7 +1145,9 @@ bool wsap_svg_parse_info(const char *svg, size_t len, wsap_svg_info *out)
             if (*p == ',')
                 *p = ' ';
         }
-        if (sscanf(val, "%lf %lf %lf %lf", &x, &y, &w, &h) == 4 && w > 0.0 && h > 0.0) {
+        if (sscanf(val, "%lf %lf %lf %lf", &x, &y, &w, &h) == 4 &&
+            isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) &&
+            w > 0.0 && h > 0.0) {
             out->viewbox_x = x;
             out->viewbox_y = y;
             out->viewbox_w = w;
@@ -1118,22 +1176,36 @@ bool wsap_svg_rasterize(const uint8_t *svg, size_t len, uint32_t width,
     if (width == 0 || height == 0) {
         double iw = 0.0, ih = 0.0;
         if (!rsvg_handle_get_intrinsic_size_in_pixels(handle, &iw, &ih) ||
-            iw <= 0.0 || ih <= 0.0) {
+            !isfinite(iw) || iw <= 0.0 || !isfinite(ih) || ih <= 0.0) {
             wsap_svg_info info;
             if (wsap_svg_parse_info((const char *)svg, len, &info)) {
-                if (iw <= 0.0)
+                if (!isfinite(iw) || iw <= 0.0)
                     iw = info.has_width ? info.width : (info.has_viewbox ? info.viewbox_w : 256.0);
-                if (ih <= 0.0)
+                if (!isfinite(ih) || ih <= 0.0)
                     ih = info.has_height ? info.height : (info.has_viewbox ? info.viewbox_h : 256.0);
             } else {
-                iw = 256.0;
-                ih = 256.0;
+                if (!isfinite(iw) || iw <= 0.0)
+                    iw = 256.0;
+                if (!isfinite(ih) || ih <= 0.0)
+                    ih = 256.0;
             }
         }
-        if (width == 0)
-            width = (uint32_t)ceil(iw);
-        if (height == 0)
-            height = (uint32_t)ceil(ih);
+        if (width == 0) {
+            double cw = ceil(iw);
+            if (!isfinite(cw) || cw <= 0.0 || cw > (double)WSAP_MAX_IMAGE_DIM) {
+                g_object_unref(handle);
+                return false;
+            }
+            width = (uint32_t)cw;
+        }
+        if (height == 0) {
+            double ch = ceil(ih);
+            if (!isfinite(ch) || ch <= 0.0 || ch > (double)WSAP_MAX_IMAGE_DIM) {
+                g_object_unref(handle);
+                return false;
+            }
+            height = (uint32_t)ch;
+        }
     }
 
     if (!alloc_rgba(out, width, height)) {
@@ -1170,12 +1242,18 @@ bool wsap_svg_rasterize(const uint8_t *svg, size_t len, uint32_t width,
     cairo_surface_flush(surface);
     const uint8_t *src_data = cairo_image_surface_get_data(surface);
     int stride = cairo_image_surface_get_stride(surface);
+    if (!src_data || stride < 0 || (size_t)stride < (size_t)width * 4u) {
+        cairo_surface_destroy(surface);
+        wsap_image_free(out);
+        return false;
+    }
     for (uint32_t y = 0; y < height; y++) {
-        const uint32_t *srow = (const uint32_t *)(src_data + (size_t)y * (size_t)stride);
-        uint8_t *drow = out->rgba + (size_t)y * (size_t)width * 4;
+        const uint8_t *srow = src_data + (size_t)y * (size_t)stride;
+        uint8_t *drow = out->rgba + (size_t)y * (size_t)width * 4u;
         for (uint32_t x = 0; x < width; x++) {
             /* Cairo ARGB32 uses native-endian premultiplied 32-bit pixels. */
-            uint32_t p = srow[x];
+            uint32_t p = 0;
+            memcpy(&p, srow + (size_t)x * 4u, sizeof(p));
             uint32_t a = (p >> 24) & 0xffu;
             uint32_t r = (p >> 16) & 0xffu;
             uint32_t g = (p >> 8) & 0xffu;
@@ -1233,34 +1311,84 @@ bool wsap_image_decode(const uint8_t *data, size_t len, struct wsap_image *out)
     return false;
 }
 
+static bool has_supported_image_header(const uint8_t *hdr, size_t hdr_len,
+                                       size_t full_len)
+{
+    if (full_len >= 3 && hdr_len >= 2 && hdr[0] == 'P' && (hdr[1] == '3' || hdr[1] == '6'))
+        return true;
+    if (full_len >= 54 && hdr_len >= 2 && hdr[0] == 'B' && hdr[1] == 'M')
+        return true;
+#ifdef WSAP_HAS_LIBPNG
+    if (full_len >= 8 && hdr_len >= 8 && memcmp(hdr, "\x89PNG\r\n\x1a\n", 8) == 0)
+        return true;
+#endif
+#ifdef WSAP_HAS_LIBJPEG
+    if (full_len >= 3 && hdr_len >= 3 && hdr[0] == 0xff && hdr[1] == 0xd8 && hdr[2] == 0xff)
+        return true;
+#endif
+#ifdef WSAP_HAS_LIBWEBP
+    if (full_len >= 12 && hdr_len >= 12 &&
+        memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WEBP", 4) == 0)
+        return true;
+#endif
+#ifdef WSAP_HAS_RSVG
+    size_t i = 0;
+    if (hdr_len >= 3 && hdr[0] == 0xef && hdr[1] == 0xbb && hdr[2] == 0xbf)
+        i = 3;
+    while (i < hdr_len && isspace((unsigned char)hdr[i]))
+        i++;
+    if (i < hdr_len && hdr[i] == '<')
+        return true;
+#endif
+    return false;
+}
+
 bool wsap_image_load_file(const char *path, struct wsap_image *out)
 {
     if (!path || !out)
         return false;
+    memset(out, 0, sizeof(*out));
     FILE *fp = fopen(path, "rb");
     if (!fp)
         return false;
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)WSAP_MAX_IMAGE_FILE_BYTES) {
+        fclose(fp);
+        return false;
+    }
     if (fseek(fp, 0, SEEK_END) != 0) {
         fclose(fp);
         return false;
     }
     long sz = ftell(fp);
-    if (sz <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
+    if (sz <= 0 || (uint64_t)sz > (uint64_t)WSAP_MAX_IMAGE_FILE_BYTES ||
+        fseek(fp, 0, SEEK_SET) != 0) {
         fclose(fp);
         return false;
     }
-    uint8_t *buf = malloc((size_t)sz);
+    size_t total = (size_t)sz;
+    uint8_t peek[512];
+    size_t peek_want = total < sizeof(peek) ? total : sizeof(peek);
+    size_t peek_got = fread(peek, 1, peek_want, fp);
+    if (peek_got != peek_want || !has_supported_image_header(peek, peek_got, total)) {
+        fclose(fp);
+        return false;
+    }
+    uint8_t *buf = malloc(total);
     if (!buf) {
         fclose(fp);
         return false;
     }
-    size_t got = fread(buf, 1, (size_t)sz, fp);
+    memcpy(buf, peek, peek_got);
+    size_t rem = total - peek_got;
+    size_t got_rem = rem > 0 ? fread(buf + peek_got, 1, rem, fp) : 0;
     fclose(fp);
-    if (got != (size_t)sz) {
+    if (got_rem != rem) {
         free(buf);
         return false;
     }
-    bool ok = wsap_image_decode(buf, got, out);
+    bool ok = wsap_image_decode(buf, total, out);
     free(buf);
     return ok;
 }

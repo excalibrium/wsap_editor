@@ -26,4 +26,8 @@ void wsap_dispatch_copy_text(void *ud, const char *text);
 void wsap_dispatch_trigger_completion(struct wsap_ide *ide, char trigger_char,
                                       bool explicit_req);
 
+/* Releases any dispatch-owned async jobs, overlay tickers, and LSP caches
+ * associated with ide. Safe to call with NULL. */
+void wsap_dispatch_cleanup_ide(const wsap_ide *ide);
+
 #endif /* WSAP_UI_DISPATCH_H */

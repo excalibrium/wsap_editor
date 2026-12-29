@@ -1477,11 +1477,11 @@ static void add_dock_commands(wsap_ide *ide, wsap_picker_entry **items, size_t *
 
 static bool parse_size_arg(const char *text, size_t *out)
 {
-    if (!text || !text[0] || !out) return false;
+    if (!text || !isdigit((unsigned char)text[0]) || !out) return false;
     errno = 0;
     char *end = NULL;
     unsigned long long v = strtoull(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0') return false;
+    if (errno != 0 || end == text || *end != '\0' || v > SIZE_MAX) return false;
     *out = (size_t)v;
     return true;
 }
@@ -2311,6 +2311,7 @@ static void install_variant(wsap_ide *ide, const wsap_theme_entry *entry)
 static bool poll_theme_picker(wsap_ide *ide)
 {
     wsap_modal_extra *ex = modal_extra_get(ide);
+    if (!ex) return false;
     const wsap_theme_response *response = wsap_theme_job_poll(ex->theme_job);
     if (!response) return false;
     ex->theme_response = response;
@@ -4509,10 +4510,14 @@ static bool confirm_go_to_line(wsap_ide *ide)
         wsap_modals_close(ide);
         return false;
     }
+    if (!isdigit((unsigned char)*p)) {
+        wsap_ide_show_toast(ide, "Invalid line number", NULL);
+        return false;
+    }
     errno = 0;
     char *end = NULL;
     unsigned long line = strtoul(p, &end, 10);
-    if (errno != 0 || end == p || line == 0u) {
+    if (errno != 0 || end == p || line == 0u || line > UINT32_MAX) {
         wsap_ide_show_toast(ide, "Invalid line number", NULL);
         return false;
     }
@@ -4520,8 +4525,21 @@ static bool confirm_go_to_line(wsap_ide *ide)
     while (*end && isspace((unsigned char)*end)) end++;
     if (*end == ':') {
         end++;
-        unsigned long parsed_col = strtoul(end, NULL, 10);
-        if (parsed_col > 0u) col = parsed_col;
+        while (*end && isspace((unsigned char)*end)) end++;
+        if (*end) {
+            if (!isdigit((unsigned char)*end)) {
+                wsap_ide_show_toast(ide, "Invalid column number", NULL);
+                return false;
+            }
+            errno = 0;
+            char *col_end = NULL;
+            unsigned long parsed_col = strtoul(end, &col_end, 10);
+            if (errno != 0 || col_end == end || parsed_col == 0u || parsed_col > UINT32_MAX) {
+                wsap_ide_show_toast(ide, "Invalid column number", NULL);
+                return false;
+            }
+            col = parsed_col;
+        }
     }
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
     wsap_modals_close(ide);
@@ -4644,19 +4662,12 @@ static bool confirm_prompt(wsap_ide *ide)
         }
         if (wsap_project_rename(ide->project, old_path, new_path)) {
             file_cache_invalidate(ide);
-            if (ide->active_pane) {
-                for (size_t i = 0u; i < ide->active_pane->tab_count; i++) {
-                    wsap_tab *t = ide->active_pane->tabs[i];
-                    if (t->path && strcmp(t->path, old_path) == 0) {
-                        free(t->path);
-                        free(t->title);
-                        t->path = strdup(new_path);
-                        t->title = strdup(basename_of(new_path));
-                    }
-                }
-            }
+            struct stat st;
+            bool moved_dir = stat(new_path, &st) == 0 && S_ISDIR(st.st_mode);
+            wsap_ide_update_open_tabs_after_move(ide, old_path, new_path, moved_dir);
             wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
             wsap_ide_rebuild_panes(ide);
+            wsap_ide_update_title(ide);
             wsap_ide_show_toast(ide, "Renamed file", NULL);
             return true;
         }
@@ -5159,7 +5170,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         }
         if (ide->new_process_tab == 1) {
             int64_t pid = 0;
-            bool ok = parse_int64_arg(ide->modal_query, &pid) && pid > 0;
+            bool ok = parse_int64_arg(ide->modal_query, &pid) && pid > 0 && pid <= INT_MAX;
             wsap_modals_close(ide);
             if (!ok || !ide->dap) {
                 wsap_ide_show_toast(ide, "Invalid PID", NULL);
@@ -5333,13 +5344,15 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_BUFFER_FONT:
     case WSAP_MODAL_TERMINAL_FONT: {
         char **family = font_setting(&ide->settings, kind);
-        free(*family);
-        *family = payload;
-        payload = NULL;
-        if (kind != WSAP_MODAL_TERMINAL_FONT) wsap_ide_refresh_style(ide);
-        wsap_ide_sync_fonts(ide);
-        wsap_panels_refresh_settings(ide);
-        ok = true;
+        if (family) {
+            free(*family);
+            *family = payload;
+            payload = NULL;
+            if (kind != WSAP_MODAL_TERMINAL_FONT) wsap_ide_refresh_style(ide);
+            wsap_ide_sync_fonts(ide);
+            wsap_panels_refresh_settings(ide);
+            ok = true;
+        }
         break;
     }
 
@@ -5370,6 +5383,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
             wsap_modals_open_prompt(ide, WSAP_PROMPT_PYTHON_VENV,
                                     "Python Venv or Interpreter Path",
                                     ide->settings.python_venv ? ide->settings.python_venv : "");
+            free(payload);
             return true;
         } else if (payload[0]) {
             wsap_ide_set_python_venv(ide, payload);
@@ -5385,6 +5399,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         } else if (strcmp(payload, "__custom__") == 0) {
             wsap_modals_open_prompt(ide, WSAP_PROMPT_INSTALL_ICON_PACK,
                                     "Install Icon Pack (VS Code / GitHub / Path)", "");
+            free(payload);
             return true;
         } else if (strncmp(payload, "__install__:", 12) == 0) {
             wsap_ide_install_icon_pack(ide, payload + 12);

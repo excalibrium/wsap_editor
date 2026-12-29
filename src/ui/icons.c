@@ -474,6 +474,9 @@ typedef struct icon_source {
 static bool resolve_icon_image(void *userdata, wui_tk_vec2i target_px, wui_tk_image_ref *out_image)
 {
     const icon_source *source = userdata;
+    if (!source || target_px.x <= 0 || target_px.y <= 0) {
+        return false;
+    }
     /* The fitted target is square. Limit the raster to the SVG renderer's maximum. */
     uint32_t size = (uint32_t)wui_tk_min_i32(target_px.x, 4096);
     if (source->path[0] &&
@@ -797,7 +800,7 @@ bool wsap_icon_cache_get_path(wsap_icon_cache *cache,
                               uint32_t size_px,
                               wui_tk_image_ref *out_ref)
 {
-    if (!cache || !svg_path || !svg_path[0] || !out_ref || size_px == 0u) {
+    if (!cache || !svg_path || !svg_path[0] || !out_ref || size_px == 0u || size_px > 4096u) {
         return false;
     }
     uint32_t key = wui_tk_color_to_argb32(color);

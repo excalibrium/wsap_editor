@@ -107,6 +107,9 @@ static void format_preview(const char *src, size_t len, char out[28])
     while (w > 0u && ((unsigned char)out[w - 1u] & 0xC0u) == 0x80u) {
         w--;
     }
+    if (w > 0u && (unsigned char)out[w - 1u] >= 0xC0u) {
+        w--;
+    }
     out[w] = '\0';
 }
 
@@ -156,6 +159,9 @@ static bool change_copy(struct editor_change *change, uint64_t offset,
                         const char *remove, size_t remove_length,
                         const char *insert, size_t insert_length)
 {
+    if ((!insert && insert_length > 0) || (!remove && remove_length > 0)) {
+        return false;
+    }
     *change = (struct editor_change){ .offset = offset };
     if (insert_length > 0) {
         change->insert = malloc(insert_length);
@@ -182,6 +188,9 @@ static bool group_add(struct editor_group *group, uint64_t offset,
                       const char *insert, size_t insert_length)
 {
     if (group->count == group->capacity) {
+        if (group->capacity > INT_MAX / 2) {
+            return false;
+        }
         int capacity = group->capacity ? group->capacity * 2 : 8;
         struct editor_change *grown =
             realloc(group->changes, (size_t)capacity * sizeof(*grown));
@@ -237,7 +246,13 @@ static void init_root_node(struct editor_undo_node *root)
 /* On success the new branch owns the group's changes. */
 static bool push_group(struct editor_undo *undo, struct editor_group group)
 {
+    if (undo->count >= (size_t)INT32_MAX) {
+        return false;
+    }
     if (undo->count == undo->capacity) {
+        if (undo->capacity > SIZE_MAX / 2u / sizeof(*undo->nodes)) {
+            return false;
+        }
         size_t capacity = undo->capacity ? undo->capacity * 2u : 16u;
         struct editor_undo_node *grown =
             realloc(undo->nodes, capacity * sizeof(*grown));
@@ -385,6 +400,9 @@ bool editor_undo_replace(struct editor_undo *undo, struct editor_text *text,
     }
     if (remove == 0 && insert_length == 0) {
         return true;
+    }
+    if ((!insert && insert_length > 0) || remove > SIZE_MAX) {
+        return false;
     }
     char *removed = NULL;
     if (remove > 0) {

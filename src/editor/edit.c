@@ -66,6 +66,7 @@ bool editor_bracket_closes(enum editor_bracket_kind kind, char c)
 
 bool editor_delimiter_pair(char typed, char *open, char *close)
 {
+    if (!open || !close) return false;
     if (typed == '"' || typed == '\'' || typed == '`') {
         *open = *close = typed;
         return true;
@@ -82,31 +83,25 @@ static bool is_opening(char c)
     return c == '(' || c == '[' || c == '{' || c == '<';
 }
 
-/* True when the byte at `offset` is inside a quoted string of the line. */
-static bool inside_quote(const char *text, const struct editor_language *language,
-                         size_t offset)
+static void quote_step(char c, const char *quotes, char *quote, bool *escaped)
 {
-    if (!language || !language->quotes || language->quotes[0] == '\0')
-        return false;
-    size_t start = offset;
-    while (start > 0 && text[start - 1] != '\n')
-        start--;
-    char quote = '\0';
-    for (size_t i = start; i < offset; i++) {
-        char c = text[i];
-        if (quote != '\0') {
-            if (c == '\\') {
-                i++;
-                continue;
-            }
-            if (c == quote)
-                quote = '\0';
-            continue;
-        }
-        if (strchr(language->quotes, c) != NULL)
-            quote = c;
+    if (c == '\n') {
+        *quote = '\0';
+        *escaped = false;
+        return;
     }
-    return quote != '\0';
+    if (*quote != '\0') {
+        if (*escaped) {
+            *escaped = false;
+        } else if (c == '\\') {
+            *escaped = true;
+        } else if (c == *quote) {
+            *quote = '\0';
+        }
+        return;
+    }
+    if (quotes && c != '\0' && strchr(quotes, c) != NULL)
+        *quote = c;
 }
 
 bool editor_bracket_match(const char *text, size_t length,
@@ -119,48 +114,113 @@ bool editor_bracket_match(const char *text, size_t length,
     enum editor_bracket_kind kind = editor_bracket_kind(target);
     if (kind == EDITOR_BRACKET_NONE)
         return false;
+    const char *quotes = (language && language->quotes && language->quotes[0] != '\0')
+        ? language->quotes : NULL;
     bool forward = is_opening(target);
     char want = forward ? editor_bracket_close(kind) : editor_bracket_open(kind);
     char skip = forward ? editor_bracket_open(kind) : editor_bracket_close(kind);
-    int depth = 0;
+
     if (forward) {
+        size_t line_start = offset;
+        while (line_start > 0 && text[line_start - 1] != '\n')
+            line_start--;
+        char quote = '\0';
+        bool escaped = false;
+        if (quotes) {
+            for (size_t k = line_start; k <= offset; k++)
+                quote_step(text[k], quotes, &quote, &escaped);
+        }
+        size_t depth = 0;
         for (size_t i = offset + 1; i < length; i++) {
-            if (inside_quote(text, language, i))
-                continue;
-            if (text[i] == skip)
-                depth++;
-            else if (text[i] == want) {
-                if (depth == 0) {
-                    if (match)
-                        *match = i;
-                    return true;
+            char c = text[i];
+            if (quote == '\0') {
+                if (c == skip) {
+                    depth++;
+                } else if (c == want) {
+                    if (depth == 0) {
+                        if (match)
+                            *match = i;
+                        return true;
+                    }
+                    depth--;
                 }
-                depth--;
             }
+            if (quotes)
+                quote_step(c, quotes, &quote, &escaped);
         }
         return false;
     }
-    for (size_t i = offset; i > 0;) {
-        i--;
-        if (inside_quote(text, language, i))
-            continue;
-        if (text[i] == skip)
-            depth++;
-        else if (text[i] == want) {
-            if (depth == 0) {
+
+    /* Scan backward line by line so quote state is computed forward once per
+     * line instead of rescanning from line start for every byte. */
+    int64_t depth = 0;
+    size_t scan_end = offset;
+    while (scan_end > 0) {
+        size_t line_start = scan_end;
+        while (line_start > 0 && text[line_start - 1] != '\n')
+            line_start--;
+        char quote = '\0';
+        bool escaped = false;
+        int64_t bal = 0;
+        bool has_want = false;
+        int64_t max_want_bal = 0;
+        for (size_t k = line_start; k < scan_end; k++) {
+            char c = text[k];
+            if (quote == '\0') {
+                if (c == skip) {
+                    bal++;
+                } else if (c == want) {
+                    if (!has_want || bal > max_want_bal) {
+                        max_want_bal = bal;
+                        has_want = true;
+                    }
+                    bal--;
+                }
+            }
+            if (quotes)
+                quote_step(c, quotes, &quote, &escaped);
+        }
+        int64_t total_bal = bal;
+        int64_t target_bal = depth + total_bal + 1;
+        if (has_want && max_want_bal >= target_bal) {
+            quote = '\0';
+            escaped = false;
+            bal = 0;
+            size_t found = 0;
+            bool hit = false;
+            for (size_t k = line_start; k < scan_end; k++) {
+                char c = text[k];
+                if (quote == '\0') {
+                    if (c == skip) {
+                        bal++;
+                    } else if (c == want) {
+                        if (bal == target_bal) {
+                            found = k;
+                            hit = true;
+                        }
+                        bal--;
+                    }
+                }
+                if (quotes)
+                    quote_step(c, quotes, &quote, &escaped);
+            }
+            if (hit) {
                 if (match)
-                    *match = i;
+                    *match = found;
                 return true;
             }
-            depth--;
         }
+        depth += total_bal;
+        if (line_start == 0)
+            break;
+        scan_end = line_start - 1;
     }
     return false;
 }
 
 static bool quotes_hold(const struct editor_language *language, char close)
 {
-    if (!language || !language->quotes)
+    if (!language || !language->quotes || close == '\0')
         return false;
     return strchr(language->quotes, close) != NULL;
 }
@@ -267,12 +327,15 @@ size_t editor_comment_start(const char *text, size_t length,
     size_t token_length = token ? strlen(token) : 0;
     if (token_length == 0)
         return end - start;
+    const char *quotes = (language && language->quotes && language->quotes[0] != '\0')
+        ? language->quotes : NULL;
+    char quote = '\0';
+    bool escaped = false;
     for (size_t i = start; i + token_length <= end; i++) {
-        if (memcmp(text + i, token, token_length) != 0)
-            continue;
-        if (inside_quote(text, language, i))
-            continue;
-        return i - start;
+        if (quote == '\0' && memcmp(text + i, token, token_length) == 0)
+            return i - start;
+        if (quotes)
+            quote_step(text[i], quotes, &quote, &escaped);
     }
     return end - start;
 }

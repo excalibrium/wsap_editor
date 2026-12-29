@@ -53,7 +53,8 @@ static void update_cell_metrics(wsap_terminal_view *view)
         };
         uint64_t epoch = 0u;
         (void)wui_tk_font_get_epoch(view->fonts, &epoch);
-        if (epoch == view->grid_font_epoch &&
+        if (view->grid_metrics_valid &&
+            epoch == view->grid_font_epoch &&
             want.size_pt == view->grid_font.size_pt &&
             want.scale_120 == view->grid_font.scale_120 &&
             view->cell_w > 0 && view->cell_h > 0) {
@@ -65,6 +66,7 @@ static void update_cell_metrics(wsap_terminal_view *view)
             if (m.cell_w != view->cell_w || m.cell_h != view->cell_h) {
                 view->scroll_remainder = (wui_tk_vec2f){0};
             }
+            view->grid_metrics_valid = true;
             view->grid_font = want;
             view->grid_font_epoch = epoch;
             view->mono.font_epoch = epoch;
@@ -79,6 +81,7 @@ static void update_cell_metrics(wsap_terminal_view *view)
             return;
         }
     }
+    view->grid_metrics_valid = false;
     if (!wsap_mono_sync(&view->mono, &view->widget, view->fonts, view->font_size_px)) return;
     view->scroll_remainder = (wui_tk_vec2f){0};
     float scale = view->mono.scale;
@@ -2999,7 +3002,9 @@ void wsap_terminal_view_collect_grids(wui_tk_widget *root,
             }
             continue;
         }
-        bool changed = !tv->grid_enabled || tv->grid_slot != slot;
+        bool was_enabled = tv->grid_enabled;
+        uint32_t prev_slot = tv->grid_slot;
+        bool changed = !was_enabled || prev_slot != slot;
         tv->grid_enabled = true;
         tv->grid_slot = slot;
         if (changed) {
@@ -3007,6 +3012,14 @@ void wsap_terminal_view_collect_grids(wui_tk_widget *root,
             wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         } else {
             update_cell_metrics(tv);
+        }
+        if (!tv->grid_metrics_valid) {
+            tv->grid_enabled = false;
+            tv->grid_slot = WSAP_TERM_GRID_SLOT_NONE;
+            if (was_enabled) {
+                wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            continue;
         }
         if (!tv->term || tv->widget.bounds.width <= 0 || tv->widget.bounds.height <= 0 ||
             tv->cell_w <= 0 || tv->cell_h <= 0) {

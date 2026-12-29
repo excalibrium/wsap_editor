@@ -23,7 +23,7 @@ static bool push_bytes(struct wsap_rich_text *rt, const char *src, size_t len)
         rt->text = next;
         rt->cap = cap;
     }
-    memcpy(rt->text + rt->len, src, len);
+    if (len > 0u) memcpy(rt->text + rt->len, src, len);
     rt->len += len;
     rt->text[rt->len] = '\0';
     return true;
@@ -36,7 +36,8 @@ static bool push_run(struct wsap_rich_text *rt, size_t start, unsigned styles, u
     if (rt->run_count > 0u) {
         struct wsap_rich_run *last = &rt->runs[rt->run_count - 1u];
         if (last->start + last->len == start && last->styles == styles && last->tok == tok &&
-            (!url || (strlen(last->url) == url_len && memcmp(last->url, url, url_len) == 0))) {
+            (!url || (last->url && strlen(last->url) == url_len &&
+                      (url_len == 0u || memcmp(last->url, url, url_len) == 0)))) {
             last->len = rt->len - last->start;
             return true;
         }
@@ -95,19 +96,19 @@ static size_t url_length(const char *text, size_t len)
                   : len > 7u && memcmp(text, "http://", 7u) == 0 ? 7u : 0u;
     if (!scheme || !isalnum((unsigned char)text[scheme])) return 0u;
     size_t end = scheme;
-    int parens = 0, squares = 0;
+    int64_t parens = 0, squares = 0;
     for (; end < len; end++) {
         unsigned char c = (unsigned char)text[end];
-        bool nbsp = c == 0xC2u && end + 1u < len && text[end + 1u] == '\xA0';
-        if (c <= 0x20u || c == 0x7Fu || nbsp || strchr("<>\"`", c)) break;
+        bool nbsp = c == 0xC2u && end + 1u < len && (unsigned char)text[end + 1u] == 0xA0u;
+        if (c <= 0x20u || c == 0x7Fu || nbsp || strchr("<>\"`", (int)c)) break;
         parens += (c == '(') - (c == ')');
         squares += (c == '[') - (c == ']');
     }
     while (end > scheme) {
-        char c = text[end - 1u];
+        unsigned char c = (unsigned char)text[end - 1u];
         if (c == ')' && parens < 0) parens++;
         else if (c == ']' && squares < 0) squares++;
-        else if (!strchr("?!.,:;*_~'", c)) break;
+        else if (!strchr("?!.,:;*_~'", (int)c)) break;
         end--;
     }
     return end;
@@ -291,6 +292,7 @@ static bool push_code(struct wsap_rich_text *rt, const wsap_md_block *blk)
         ok = ok && (style ? push_text(rt, code + start + at, line_len - at, style, WSAP_TOK_DEFAULT)
                           : push_prose(rt, code + start, line_len, 0u)) &&
              (!nl || push_bytes(rt, "\n", 1u));
+        if (!nl) break;
         start += line_len + 1u;
     }
     wsap_syntax_destroy(syn);

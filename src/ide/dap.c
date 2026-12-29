@@ -1,7 +1,13 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "ide/dap.h"
+#include "ide/proc_internal.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -10,11 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <yyjson.h>
 
 #define WSAP_DAP_CONSOLE_CAP 512u
+#define WSAP_DAP_MAX_CONFIG_BYTES (16u * 1024u * 1024u)
+#define WSAP_DAP_MAX_MSG_BYTES (64u * 1024u * 1024u)
 
 typedef struct bytebuf {
     char *data;
@@ -94,7 +103,7 @@ static bool bb_append(bytebuf *bb, const char *src, size_t len)
 {
     if (len == 0)
         return true;
-    if (len > SIZE_MAX - bb->len - 1)
+    if (bb->len >= SIZE_MAX - 1u || len > SIZE_MAX - 1u - bb->len)
         return false;
     size_t need = bb->len + len + 1;
     if (need > bb->cap) {
@@ -175,7 +184,9 @@ static bool clone_config(wsap_dap_config *dst, const wsap_dap_config *src)
     dst->program = dup_str(src->program ? src->program : "");
     dst->cwd = src->cwd ? dup_str(src->cwd) : NULL;
     dst->attach_pid = src->attach_pid;
-    if (!copy_str_list((const char *const *)src->adapter_args,
+    if (!dst->label || !dst->adapter || !dst->request || !dst->program ||
+        (src->cwd && !dst->cwd) ||
+        !copy_str_list((const char *const *)src->adapter_args,
                        src->adapter_arg_count,
                        &dst->adapter_args, &dst->adapter_arg_count) ||
         !copy_str_list((const char *const *)src->args,
@@ -260,13 +271,6 @@ static bool set_nonblock(int fd)
     if (flags < 0)
         return false;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
-static void set_cloexec(int fd)
-{
-    int flags = fcntl(fd, F_GETFD, 0);
-    if (flags >= 0)
-        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
 static void flush_out(wsap_dap_client *c)
@@ -394,23 +398,21 @@ static char *read_file_text(const char *path, size_t *out_len)
     FILE *fp = fopen(path, "rb");
     if (!fp)
         return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) {
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)WSAP_DAP_MAX_CONFIG_BYTES) {
         fclose(fp);
         return NULL;
     }
-    long sz = ftell(fp);
-    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-    char *buf = malloc((size_t)sz + 1);
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz + 1u);
     if (!buf) {
         fclose(fp);
         return NULL;
     }
-    size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, fp) : 0;
+    size_t got = sz > 0u ? fread(buf, 1, sz, fp) : 0u;
     fclose(fp);
-    if (got != (size_t)sz) {
+    if (got != sz) {
         free(buf);
         return NULL;
     }
@@ -435,8 +437,11 @@ static bool parse_json_str_array(yyjson_val *arr, char ***out_list, size_t *out_
     size_t i, max;
     yyjson_val *v;
     yyjson_arr_foreach(arr, i, max, v) {
-        if (yyjson_is_str(v))
-            list[(*out_count)++] = dup_str(yyjson_get_str(v));
+        if (yyjson_is_str(v)) {
+            char *copy = dup_str(yyjson_get_str(v));
+            if (copy)
+                list[(*out_count)++] = copy;
+        }
     }
     *out_list = list;
     return true;
@@ -481,6 +486,10 @@ bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
 
     size_t n = yyjson_arr_size(arr);
     wsap_dap_config *cfgs = n ? calloc(n, sizeof(*cfgs)) : NULL;
+    if (n > 0 && !cfgs) {
+        yyjson_doc_free(doc);
+        return false;
+    }
     size_t count = 0;
     if (cfgs) {
         size_t i, max;
@@ -788,13 +797,25 @@ static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_le
         size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
         if (line_len > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
             const char *vp = p + 15;
-            while (vp < p + line_len && (*vp == ' ' || *vp == '\t'))
+            const char *line_end = p + line_len;
+            while (vp < line_end && (*vp == ' ' || *vp == '\t'))
                 vp++;
-            char *num_end = NULL;
-            unsigned long val = strtoul(vp, &num_end, 10);
-            if (num_end != vp) {
-                *out_len = (size_t)val;
-                return true;
+            if (vp < line_end && isdigit((unsigned char)*vp)) {
+                size_t val = 0u;
+                bool overflow = false;
+                while (vp < line_end && isdigit((unsigned char)*vp)) {
+                    unsigned digit = (unsigned)(*vp - '0');
+                    if (val > (WSAP_DAP_MAX_MSG_BYTES - digit) / 10u) {
+                        overflow = true;
+                        break;
+                    }
+                    val = val * 10u + digit;
+                    vp++;
+                }
+                if (!overflow) {
+                    *out_len = val;
+                    return true;
+                }
             }
         }
         if (!eol)
@@ -802,6 +823,19 @@ static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_le
         p = eol + 1;
     }
     return false;
+}
+
+static const char *find_header_sep(const char *buf, size_t len)
+{
+    if (len < 4u)
+        return NULL;
+    for (size_t i = 0u; i + 4u <= len; i++) {
+        if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
+            buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+            return buf + i;
+        }
+    }
+    return NULL;
 }
 
 int wsap_dap_poll(wsap_dap_client *c)
@@ -833,20 +867,20 @@ int wsap_dap_poll(wsap_dap_client *c)
 
     int dispatched = 0;
     while (c->in_buf.len > 0) {
-        const char *sep = strstr(c->in_buf.data, "\r\n\r\n");
+        const char *sep = find_header_sep(c->in_buf.data, c->in_buf.len);
         if (!sep)
             break;
         size_t hdr_len = (size_t)(sep - c->in_buf.data);
         size_t content_len = 0;
         if (!parse_content_length(c->in_buf.data, hdr_len, &content_len)) {
-            bb_consume(&c->in_buf, hdr_len + 4);
+            bb_consume(&c->in_buf, hdr_len + 4u);
             continue;
         }
-        size_t frame_len = hdr_len + 4 + content_len;
-        if (c->in_buf.len < frame_len)
+        size_t body_avail = c->in_buf.len - (hdr_len + 4u);
+        if (body_avail < content_len)
             break;
-        dispatch_message(c, c->in_buf.data + hdr_len + 4, content_len);
-        bb_consume(&c->in_buf, frame_len);
+        dispatch_message(c, c->in_buf.data + hdr_len + 4u, content_len);
+        bb_consume(&c->in_buf, hdr_len + 4u + content_len);
         dispatched++;
     }
 
@@ -894,13 +928,11 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
 
     int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
+    if (!wsap_ide_pipe_cloexec(in_pipe) || !wsap_ide_pipe_cloexec(out_pipe)) {
         if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         return false;
     }
-    set_cloexec(in_pipe[1]);
-    set_cloexec(out_pipe[0]);
 
     char **argv = calloc(adapter_arg_count + 2, sizeof(*argv));
     if (!argv) {
@@ -921,10 +953,16 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
         return false;
     }
     if (pid == 0) {
-        (void)dup2(in_pipe[0], STDIN_FILENO);
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
+            !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
+            !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
+            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO)) {
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
         if (cwd && cwd[0])
             (void)chdir(cwd);
         execvp(adapter_cmd, argv);

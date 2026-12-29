@@ -17,9 +17,11 @@
 
 #define MAX_FILES 256u
 #define MAX_VARIANTS 128u
+#define MAX_ENTRIES 4096u
 #define MAX_PATH_BYTES 512u
 #define MAX_JSON_BYTES (2u * 1024u * 1024u)
 #define MAX_TOTAL_JSON (12u * 1024u * 1024u)
+#define MAX_EXPANDED_BYTES (64u * 1024u * 1024u)
 
 typedef struct theme_file {
     char path[MAX_PATH_BYTES];
@@ -238,9 +240,9 @@ static theme_file *lookup(theme_package *pkg, const char *path)
 
 static yyjson_val *json_root(theme_file *file)
 {
-    if (!file) return NULL;
+    if (!file || !file->data) return NULL;
     if (!file->doc) {
-        size_t skip = file->len >= 3 && !memcmp(file->data, "\xef\xbb\xbf", 3) ? 3 : 0;
+        size_t skip = file->len >= 3u && !memcmp(file->data, "\xef\xbb\xbf", 3u) ? 3u : 0u;
         file->doc = yyjson_read(file->data + skip, file->len - skip,
                                YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS);
     }
@@ -324,8 +326,10 @@ static void import_vscode(theme_package *pkg)
         if (name && name[0] == '%') {
             size_t len = strlen(name);
             yyjson_val *labels = json_root(relative_file(pkg, manifest, "package.nls.json"));
-            name = len > 2 && name[len - 1] == '%'
-                ? yyjson_get_str(yyjson_obj_getn(labels, name + 1, len - 2)) : NULL;
+            yyjson_val *mapped = len > 2u && name[len - 1u] == '%'
+                ? yyjson_obj_getn(labels, name + 1, len - 2u) : NULL;
+            const char *s = yyjson_get_str(mapped);
+            name = s && *s && strlen(s) == yyjson_get_len(mapped) ? s : NULL;
         }
         if (!name) name = string_field(row, "id");
         if (!name) name = string_field(json_root(file), "name");
@@ -337,40 +341,144 @@ static void import_vscode(theme_package *pkg)
     }
 }
 
+/* Reads one regular archive member in a loop with a strict upper bound,
+ * handling both declared sizes and streaming entries whose size is unset. */
+static bool read_entry_data(struct archive *ar, struct archive_entry *entry,
+                            size_t max_bytes, char **out_data, size_t *out_len)
+{
+    *out_data = NULL;
+    *out_len = 0u;
+    bool size_known = archive_entry_size_is_set(entry) != 0;
+    if (size_known) {
+        la_int64_t declared = archive_entry_size(entry);
+        if (declared < 0 || (uint64_t)declared > (uint64_t)max_bytes) return false;
+        size_t need = (size_t)declared;
+        char *buf = NULL;
+        if (need > 0u) {
+            buf = malloc(need + 1u);
+            if (!buf) return false;
+            size_t got = 0u;
+            while (got < need) {
+                la_ssize_t n = archive_read_data(ar, buf + got, need - got);
+                if (n == ARCHIVE_RETRY) continue;
+                if (n <= 0) {
+                    free(buf);
+                    return false;
+                }
+                got += (size_t)n;
+            }
+            buf[got] = '\0';
+        }
+        /* Reject entries whose decompressed stream exceeds the declared size. */
+        char extra;
+        la_ssize_t tail;
+        do {
+            tail = archive_read_data(ar, &extra, 1u);
+        } while (tail == ARCHIVE_RETRY);
+        if (tail != 0) {
+            free(buf);
+            return false;
+        }
+        *out_data = buf;
+        *out_len = need;
+        return true;
+    }
+
+    char *buf = NULL;
+    size_t got = 0u;
+    size_t cap = 0u;
+    char chunk[16384];
+    for (;;) {
+        la_ssize_t n = archive_read_data(ar, chunk, sizeof(chunk));
+        if (n == ARCHIVE_RETRY) continue;
+        if (n < 0) {
+            free(buf);
+            return false;
+        }
+        if (n == 0) break;
+        if ((size_t)n > max_bytes - got) {
+            free(buf);
+            return false;
+        }
+        size_t next_len = got + (size_t)n;
+        if (next_len > cap) {
+            size_t next_cap = cap ? cap : 4096u;
+            while (next_cap < next_len) {
+                next_cap = next_cap <= max_bytes / 2u ? next_cap * 2u : max_bytes;
+            }
+            if (next_cap > max_bytes) next_cap = max_bytes;
+            char *grown = realloc(buf, next_cap + 1u);
+            if (!grown) {
+                free(buf);
+                return false;
+            }
+            buf = grown;
+            cap = next_cap;
+        }
+        memcpy(buf + got, chunk, (size_t)n);
+        got = next_len;
+    }
+    if (got == 0u) {
+        free(buf);
+        return true;
+    }
+    buf[got] = '\0';
+    *out_data = buf;
+    *out_len = got;
+    return true;
+}
+
 static bool read_files(theme_package *pkg, struct archive *ar, bool zed)
 {
-    size_t entries = 0, total = 0, expanded = 0;
+    size_t entries = 0u, total = 0u, expanded = 0u;
     struct archive_entry *entry;
     int rc;
-    while ((rc = archive_read_next_header(ar, &entry)) == ARCHIVE_OK) {
-        if (++entries > 4096) return false;
+    while ((rc = archive_read_next_header(ar, &entry)) == ARCHIVE_OK || rc == ARCHIVE_RETRY) {
+        if (rc == ARCHIVE_RETRY) continue;
+        if (++entries > MAX_ENTRIES) return false;
         if (archive_entry_filetype(entry) != AE_IFREG || archive_entry_hardlink(entry) ||
             archive_entry_symlink(entry)) continue;
-        int64_t size = archive_entry_size(entry);
-        if (size < 0 || (uint64_t)size > 64u * 1024u * 1024u - expanded) return false;
-        expanded += (size_t)size;
         const char *path = archive_entry_pathname(entry);
-        if (!path) continue;
-        while (!strncmp(path, "./", 2)) path += 2;
-        if (!safe_path(path) || (zed && strncmp(path, "themes/", 7))) continue;
-        const char *ext = strrchr(path, '.');
-        if (!ext || (strcasecmp(ext, ".json") && strcasecmp(ext, ".jsonc"))) continue;
-        if (!size || strstr(path, "/node_modules/")) continue;
-        if (size > MAX_JSON_BYTES || (size_t)size > MAX_TOTAL_JSON - total ||
-            pkg->count == MAX_FILES || lookup(pkg, path)) return false;
-        total += (size_t)size;
+        bool want = false;
+        if (path) {
+            while (!strncmp(path, "./", 2)) path += 2;
+            const char *ext = strrchr(path, '.');
+            want = safe_path(path) && (!zed || !strncmp(path, "themes/", 7)) &&
+                   ext && (!strcasecmp(ext, ".json") || !strcasecmp(ext, ".jsonc")) &&
+                   !strstr(path, "/node_modules/");
+        }
+        if (!want) {
+            if (archive_entry_size_is_set(entry)) {
+                la_int64_t size = archive_entry_size(entry);
+                if (size < 0 || (uint64_t)size > MAX_EXPANDED_BYTES - expanded) return false;
+                expanded += (size_t)size;
+            }
+            continue;
+        }
+        if (pkg->count == MAX_FILES || lookup(pkg, path)) return false;
+        size_t limit = MAX_JSON_BYTES;
+        if (MAX_TOTAL_JSON - total < limit) limit = MAX_TOTAL_JSON - total;
+        if (MAX_EXPANDED_BYTES - expanded < limit) limit = MAX_EXPANDED_BYTES - expanded;
+        char *data = NULL;
+        size_t data_len = 0u;
+        if (!read_entry_data(ar, entry, limit, &data, &data_len)) return false;
+        expanded += data_len;
+        if (data_len == 0u) {
+            free(data);
+            continue;
+        }
+        total += data_len;
         theme_file *file = &pkg->files[pkg->count++];
         snprintf(file->path, sizeof(file->path), "%s", path);
-        file->len = (size_t)size;
-        file->data = malloc(file->len);
-        if (!file->data || archive_read_data(ar, file->data, file->len) != size) return false;
+        file->len = data_len;
+        file->data = data;
     }
     return rc == ARCHIVE_EOF;
 }
 
 wsap_theme_entry *wsap_theme_import(const char *data, size_t len, bool zed, const char *source)
 {
-    if (!data || !len || len > 32u * 1024u * 1024u) return NULL;
+    if (!data || !len || len > 32u * 1024u * 1024u || !source || !*source) return NULL;
     theme_package *pkg = calloc(1, sizeof(*pkg));
     if (!pkg) return NULL;
     pkg->tail = &pkg->head;

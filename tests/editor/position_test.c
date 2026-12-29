@@ -106,6 +106,10 @@ static void test_surrogate_pair(void)
     assert(editor_text_offset_at(text, (struct editor_position){ .line = 0, .character = 1 },
                                  EDITOR_COLUMN_UTF32, &offset));
     assert(offset == 1);
+    /* Huge character column must not wrap uint32_t addition on surrogate pairs. */
+    assert(!editor_text_offset_at(text, (struct editor_position){ .line = 0, .character = UINT32_MAX },
+                                  EDITOR_COLUMN_UTF16, &offset));
+    assert(editor_column_units(NULL, 0, EDITOR_COLUMN_UTF16) == 0);
     editor_text_destroy(text);
 }
 

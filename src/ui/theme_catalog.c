@@ -31,7 +31,8 @@ static char *fetch(const char *url, size_t limit, size_t *len)
         limit == CATALOG_LIMIT ? "12" : "45", "--", (char *)url, NULL
     };
     char *data = NULL;
-    int code;
+    int code = -1;
+    if (len) *len = 0u;
     if (!wsap_run_cmd(argv, &data, len, limit, &code) || code != 0 || !*len) {
         free(data);
         return NULL;
@@ -113,18 +114,26 @@ static yyjson_doc *fetch_json(const char *url)
     return doc;
 }
 
+static bool is_url_unreserved(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+}
+
 static bool search_catalog(wsap_theme_response *out, bool zed, const char *encoded)
 {
     char url[1024];
-    snprintf(url, sizeof(url), zed
+    int nurl = snprintf(url, sizeof(url), zed
              ? "https://api.zed.dev/extensions?max_schema_version=1&provides=themes&filter=%s"
              : "https://open-vsx.org/api/-/search?category=Themes&size=30&query=%s", encoded);
+    if (nurl < 0 || (size_t)nurl >= sizeof(url)) return false;
     yyjson_doc *doc = fetch_json(url);
     yyjson_val *rows = yyjson_obj_get(yyjson_doc_get_root(doc), zed ? "data" : "extensions");
     size_t i, n, start = out->count;
+    size_t max_results = sizeof(out->results) / sizeof(out->results[0]);
     yyjson_val *row;
     yyjson_arr_foreach(rows, i, n, row) {
-        if (out->count - start >= 30) break;
+        if (out->count >= max_results || out->count - start >= 30u) break;
         wsap_theme_result *item = &out->results[out->count];
         if (!parse_result(row, zed, item)) continue;
         /* Alternate providers while preserving each catalog's ranking. */
@@ -139,7 +148,7 @@ static bool search_catalog(wsap_theme_response *out, bool zed, const char *encod
 static int compare_rank(const void *a, const void *b)
 {
     const wsap_theme_result *x = a, *y = b;
-    return x->rank - y->rank;
+    return (x->rank > y->rank) - (x->rank < y->rank);
 }
 
 static void search(wsap_theme_job *job)
@@ -147,15 +156,17 @@ static void search(wsap_theme_job *job)
     char encoded[3 * sizeof(job->query)];
     size_t pos = 0;
     for (const unsigned char *p = (const unsigned char *)job->query; *p; p++) {
-        if (isalnum(*p) || strchr("-_.~", *p)) encoded[pos++] = (char)*p;
+        if (is_url_unreserved(*p)) encoded[pos++] = (char)*p;
         else pos += (size_t)snprintf(encoded + pos, 4, "%%%02X", *p);
     }
     encoded[pos] = 0;
     wsap_theme_response *out = &job->response;
     bool zed = search_catalog(out, true, encoded);
-    if (atomic_load(&job->refs) == 1) return;
+    if (atomic_load_explicit(&job->refs, memory_order_acquire) == 1u) return;
     bool vsx = search_catalog(out, false, encoded);
-    qsort(out->results, out->count, sizeof(out->results[0]), compare_rank);
+    if (out->count > 1u) {
+        qsort(out->results, out->count, sizeof(out->results[0]), compare_rank);
+    }
     const char *warning = !zed ? " · Zed unavailable" : !vsx ? " · Open VSX unavailable" : "";
     if (!zed && !vsx) {
         snprintf(out->status, sizeof(out->status), "Search failed. Check your connection and curl, then press Enter to retry.");
@@ -180,10 +191,15 @@ static void download(wsap_theme_job *job)
             return;
         }
     }
-    size_t len;
+    if (atomic_load_explicit(&job->refs, memory_order_acquire) == 1u) return;
+    size_t len = 0u;
     char *data = fetch(item->url, DOWNLOAD_LIMIT, &len);
     if (!data) {
         snprintf(out->status, sizeof(out->status), "Download failed. Check your connection or try a smaller package.");
+        return;
+    }
+    if (atomic_load_explicit(&job->refs, memory_order_acquire) == 1u) {
+        free(data);
         return;
     }
     out->variants = wsap_theme_import(data, len, item->zed, item->source);
@@ -194,7 +210,7 @@ static void download(wsap_theme_job *job)
 
 void wsap_theme_job_release(wsap_theme_job *job)
 {
-    if (job && atomic_fetch_sub(&job->refs, 1) == 1) {
+    if (job && atomic_fetch_sub_explicit(&job->refs, 1u, memory_order_acq_rel) == 1u) {
         wsap_theme_entries_free(job->response.variants);
         free(job);
     }
@@ -205,14 +221,14 @@ static void *worker(void *arg)
     wsap_theme_job *job = arg;
     if (job->query[0]) search(job);
     else download(job);
-    atomic_store(&job->done, true);
+    atomic_store_explicit(&job->done, true, memory_order_release);
     wsap_theme_job_release(job);
     return NULL;
 }
 
 static wsap_theme_job *start(wsap_theme_job *job)
 {
-    atomic_init(&job->refs, 2);
+    atomic_init(&job->refs, 2u);
     atomic_init(&job->done, false);
     pthread_t thread;
     if (pthread_create(&thread, NULL, worker, job) != 0) {
@@ -251,5 +267,5 @@ wsap_theme_job *wsap_theme_download_async(const wsap_theme_result *selection)
 
 const wsap_theme_response *wsap_theme_job_poll(const wsap_theme_job *job)
 {
-    return job && atomic_load(&job->done) ? &job->response : NULL;
+    return job && atomic_load_explicit(&job->done, memory_order_acquire) ? &job->response : NULL;
 }

@@ -988,7 +988,7 @@ static uint8_t lex_line_impl(enum wsap_lang lang, const char *line,
                 (len >= 6 && !memcmp(line, "index ", 6)) ||
                 (len >= 4 && (!memcmp(line, "--- ", 4) || !memcmp(line, "+++ ", 4)))) {
                 k = WSAP_TOK_HEADING;
-            } else if (strncmp(line, "@@", 2) == 0) {
+            } else if (len >= 2 && memcmp(line, "@@", 2) == 0) {
                 k = WSAP_TOK_PREPROC;
             } else if (line[0] == '+') {
                 k = WSAP_TOK_STRING;
@@ -1900,8 +1900,10 @@ static bool replace_text(struct wsap_syntax *syn, const char *text, size_t len,
                   sizeof(*syn->line_starts))) {
         return false;
     }
-    memmove(syn->buf + ch->new_end, syn->buf + ch->old_end,
-            syn->len - ch->old_end);
+    if (syn->len > ch->old_end) {
+        memmove(syn->buf + ch->new_end, syn->buf + ch->old_end,
+                syn->len - ch->old_end);
+    }
     if (ch->new_end > ch->start) {
         memcpy(syn->buf + ch->start, text + ch->start, ch->new_end - ch->start);
     }
@@ -1911,7 +1913,9 @@ static bool replace_text(struct wsap_syntax *syn, const char *text, size_t len,
     if (old_count == 0) {
         starts[0] = 0;
     }
-    memmove(starts + new_tail, starts + old_tail, tail * sizeof(*starts));
+    if (tail > 0) {
+        memmove(starts + new_tail, starts + old_tail, tail * sizeof(*starts));
+    }
     uint32_t delta = (uint32_t)len - (uint32_t)syn->len;
     if (delta != 0) {
         for (size_t i = new_tail; i < new_tail + tail; i++) {
@@ -1945,8 +1949,10 @@ static bool update_line_states(struct wsap_syntax *syn, struct line_change ch)
         return true;
     }
     if (syn->line_states_valid) {
-        memmove(syn->line_states + ch.new_tail, syn->line_states + ch.old_tail,
-                syn->line_count - ch.new_tail);
+        if (syn->line_count > ch.new_tail) {
+            memmove(syn->line_states + ch.new_tail, syn->line_states + ch.old_tail,
+                    syn->line_count - ch.new_tail);
+        }
     } else {
         ch.first = 0;
         ch.new_tail = syn->line_count;
@@ -4090,6 +4096,7 @@ void wsap_syntax_set_lang(struct wsap_syntax *syn, enum wsap_lang lang)
     syn->fold_count = 0;
     syn->sym_count = 0;
     syn->parsed = false;
+    syn->structure_valid = false;
     syn->line_states_valid = false;
 #ifdef WSAP_HAS_TREE_SITTER
     if (syn->tree) {
@@ -4116,7 +4123,7 @@ enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn)
 
 bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len)
 {
-    if (!syn) {
+    if (!syn || len >= UINT32_MAX) {
         return false;
     }
     if (!utf8 && len > 0) {
@@ -4187,10 +4194,8 @@ size_t wsap_syntax_tokens_for_line(const struct wsap_syntax *syn,
 #ifdef WSAP_HAS_TREE_SITTER
     if (syn->using_ts && syn->tree && line_start < syn->len) {
         size_t count = 0;
-        uint32_t line_end = line_start + line_len;
-        if (line_end > syn->len) {
-            line_end = (uint32_t)syn->len;
-        }
+        uint32_t rem = (uint32_t)syn->len - line_start;
+        uint32_t line_end = line_start + (line_len < rem ? line_len : rem);
         ts_emit_line_tokens(syn, ts_tree_root_node(syn->tree), line_start,
                             line_end, out_toks, max_toks, &count);
         return count;

@@ -238,6 +238,9 @@ static void test_pack_icon(wsap_icon_cache *cache)
     test_path_join(path, sizeof(path), dir, "bad.svg");
     test_write_string(path, "not an SVG");
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 16, &image));
+    /* Out-of-range sizes must be rejected immediately without caching or disk reads. */
+    assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 0, &image));
+    assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 4097, &image));
     test_temp_dir_remove(dir);
 }
 

@@ -999,6 +999,11 @@ bool wsap_ide_save_session(wsap_ide *ide);
  * session.json. Returns true when at least one tab was restored. */
 bool wsap_ide_restore_session(wsap_ide *ide);
 
+/* Updates open tab paths, titles, and clean document bindings across all panes
+ * after renaming or moving a file or directory. Safe to call with NULL args. */
+void wsap_ide_update_open_tabs_after_move(wsap_ide *ide, const char *old_path,
+                                          const char *new_path, bool moved_dir);
+
 /* Converts clipboard text into active view paste. */
 void wsap_ide_on_paste(wsap_ide *ide, const char *utf8, size_t len);
 

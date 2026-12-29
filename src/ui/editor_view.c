@@ -402,6 +402,18 @@ struct wsap_editor_paint_cache {
     size_t layer7_wave_count, layer7_wave_cap;
     struct pc_rect_op *layer7_rects;
     size_t layer7_rect_count, layer7_rect_cap;
+    /* Cached sorted diagnostic spans for O(log D) viewport queries. */
+    struct pc_diag_span {
+        uint64_t start;
+        uint64_t end;
+        enum editor_severity severity;
+    } *sorted_diags;
+    size_t sorted_diag_count;
+    size_t sorted_diag_cap;
+    uint64_t sorted_diag_gen;
+    uint64_t sorted_diag_max_len;
+    bool sorted_diag_valid;
+
     /* Carets of the visible cursors, kept out of layer7_rects because the batch is reused while
      * the caret blinks: painting emits them only in the visible phase. */
     struct pc_caret_op *carets;
@@ -475,8 +487,79 @@ static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
     free(pc->text_pool);
     free(pc->layer7_waves);
     free(pc->layer7_rects);
+    free(pc->sorted_diags);
     free(pc->carets);
     free(pc);
+}
+
+static int compare_pc_diag_spans(const void *a, const void *b)
+{
+    const struct pc_diag_span *x = a;
+    const struct pc_diag_span *y = b;
+    if (x->start != y->start) {
+        return x->start < y->start ? -1 : 1;
+    }
+    if (x->end != y->end) {
+        return x->end < y->end ? -1 : 1;
+    }
+    return 0;
+}
+
+static void ensure_sorted_diags_cached(struct wsap_editor_paint_cache *pc,
+                                       const struct editor_diagnostics *diagnostics,
+                                       size_t diag_count)
+{
+    if (!pc) return;
+    uint64_t gen = editor_diagnostics_generation(diagnostics);
+    if (pc->sorted_diag_valid && pc->sorted_diag_gen == gen &&
+        pc->sorted_diag_count == diag_count) {
+        return;
+    }
+    pc->sorted_diag_count = 0u;
+    pc->sorted_diag_max_len = 0u;
+    pc->sorted_diag_gen = gen;
+    pc->sorted_diag_valid = true;
+    if (!diagnostics || diag_count == 0u) {
+        return;
+    }
+    if (diag_count > pc->sorted_diag_cap) {
+        if (diag_count > SIZE_MAX / sizeof(*pc->sorted_diags)) {
+            pc->sorted_diag_valid = false;
+            return;
+        }
+        struct pc_diag_span *grown = realloc(pc->sorted_diags,
+                                             diag_count * sizeof(*pc->sorted_diags));
+        if (!grown) {
+            pc->sorted_diag_valid = false;
+            return;
+        }
+        pc->sorted_diags = grown;
+        pc->sorted_diag_cap = diag_count;
+    }
+    size_t out = 0u;
+    uint64_t max_len = 0u;
+    for (size_t i = 0u; i < diag_count; i++) {
+        struct editor_diagnostic d;
+        if (!editor_diagnostics_get(diagnostics, i, &d)) {
+            continue;
+        }
+        uint64_t len = d.range.length > 0u ? d.range.length : 1u;
+        uint64_t ds = d.range.start;
+        uint64_t de = (UINT64_MAX - ds >= len) ? (ds + len) : UINT64_MAX;
+        pc->sorted_diags[out++] = (struct pc_diag_span){
+            .start = ds,
+            .end = de,
+            .severity = d.severity,
+        };
+        if (len > max_len) {
+            max_len = len;
+        }
+    }
+    if (out > 1u) {
+        qsort(pc->sorted_diags, out, sizeof(*pc->sorted_diags), compare_pc_diag_spans);
+    }
+    pc->sorted_diag_count = out;
+    pc->sorted_diag_max_len = max_len;
 }
 
 static bool pc_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz)
@@ -1590,14 +1673,7 @@ static inline uint64_t hash_line_bytes(const char *s, size_t n)
 static uint64_t hash_inlay_hints(const wsap_editor_view *view)
 {
     if (!view->show_inlay_hints) return 0u;
-    uint64_t h = view->inlay_hints.count;
-    for (size_t i = 0u; i < view->inlay_hints.count; i++) {
-        const struct wsap_inlay_hint *ih = &view->inlay_hints.items[i];
-        h = mix_u64(h, ((uint64_t)ih->line << 32) | ih->byte_col);
-        h = mix_u64(h, ih->kind);
-        h = mix_u64(h, hash_line_bytes(ih->label, strlen(ih->label)));
-    }
-    return h;
+    return mix_u64(view->inlay_hints.generation ^ 1u, (uint64_t)view->inlay_hints.count);
 }
 
 static uint32_t visual_row_start(const struct visual_rows *rows, uint32_t line)
@@ -5448,10 +5524,6 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                                             bool *out_cacheable)
 {
     *out_cacheable = false;
-    if (diag_count > 64u || view->diff_hunks.count > 128u ||
-        view->inlay_hints.count > 64u || view->breakpoints.count > 64u) {
-        return 0u;
-    }
     uint32_t size_bits, scale_bits;
     memcpy(&size_bits, &view->font_size_px, sizeof(size_bits));
     memcpy(&scale_bits, &view->mono.scale, sizeof(scale_bits));
@@ -5514,20 +5586,10 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
         h = mix_u64(h, view->cursors.items[ci].anchor);
         h = mix_u64(h, view->cursors.items[ci].head);
     }
-    if (view->breakpoints.count > 0u) {
-        h = mix_u64(h, view->breakpoints.count);
-        for (size_t i = 0u; i < view->breakpoints.count; i++) {
-            h = mix_u64(h, ((uint64_t)view->breakpoints.items[i].line << 1) |
-                           (view->breakpoints.items[i].enabled ? 1u : 0u));
-        }
-    }
-    if (view->diff_hunks.count > 0u) {
-        h = mix_u64(h, view->diff_hunks.count);
-        for (size_t i = 0u; i < view->diff_hunks.count; i++) {
-            const struct wsap_diff_hunk *dh = &view->diff_hunks.items[i];
-            h = mix_u64(h, ((uint64_t)dh->start_line << 32) | ((uint64_t)dh->count << 8) | dh->kind);
-        }
-    }
+    h = mix_u64(h, view->breakpoints.generation);
+    h = mix_u64(h, (uint64_t)view->breakpoints.count);
+    h = mix_u64(h, view->diff_hunks.generation);
+    h = mix_u64(h, (uint64_t)view->diff_hunks.count);
     h = mix_u64(h, hash_inlay_hints(view));
     if (view->inline_blame_enabled) {
         const struct wsap_blame_line *bl = current_blame(view, primary_line);
@@ -5537,16 +5599,8 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
             h = mix_u64(h, hash_line_bytes(bl->summary, strlen(bl->summary)));
         }
     }
-    if (diag_count > 0u) {
-        h = mix_u64(h, diag_count);
-        for (size_t i = 0u; i < diag_count; i++) {
-            struct editor_diagnostic d;
-            if (editor_diagnostics_get(view->diagnostics, i, &d)) {
-                h = mix_u64(h, d.range.start);
-                h = mix_u64(h, (d.range.length << 4) | ((uint64_t)d.severity & 0xFu));
-            }
-        }
-    }
+    h = mix_u64(h, editor_diagnostics_generation(view->diagnostics));
+    h = mix_u64(h, (uint64_t)diag_count);
     *out_cacheable = true;
     return h;
 }
@@ -6011,6 +6065,30 @@ measure_viewport:
                     else hi = mid;
                 }
                 search_cursor = lo;
+            }
+        }
+
+        size_t diag_cursor = 0u;
+        bool use_sorted_diags = false;
+        if (diag_count > 0u) {
+            ensure_sorted_diags_cached(pcache, view->diagnostics, diag_count);
+            if (pcache->sorted_diag_valid) {
+                use_sorted_diags = true;
+                if (pcache->sorted_diag_count > 0u && line < total_lines) {
+                    struct editor_line first_li;
+                    if (editor_text_line(txt, line, &first_li)) {
+                        uint64_t target = first_li.start > pcache->sorted_diag_max_len
+                            ? first_li.start - pcache->sorted_diag_max_len
+                            : 0u;
+                        size_t lo = 0u, hi = pcache->sorted_diag_count;
+                        while (lo < hi) {
+                            size_t mid = lo + (hi - lo) / 2u;
+                            if (pcache->sorted_diags[mid].start < target) lo = mid + 1u;
+                            else hi = mid;
+                        }
+                        diag_cursor = lo;
+                    }
+                }
             }
         }
 
@@ -6591,33 +6669,69 @@ measure_viewport:
                 }
 
                 if (diag_count > 0u) {
-                    for (size_t di = 0u; di < diag_count; di++) {
-                        struct editor_diagnostic diag;
-                        if (!editor_diagnostics_get(view->diagnostics, di, &diag)) {
-                            continue;
+                    uint64_t row_end = is_last_wrap ? li.end : r_end;
+                    if (use_sorted_diags) {
+                        while (diag_cursor < pcache->sorted_diag_count &&
+                               pcache->sorted_diags[diag_cursor].end <= r_start) {
+                            diag_cursor++;
                         }
-                        uint64_t ds = diag.range.start;
-                        uint64_t de = ds + (diag.range.length > 0u ? diag.range.length : 1u);
-                        if (de <= r_start || ds >= (is_last_wrap ? li.end : r_end)) {
-                            continue;
+                        for (size_t di = diag_cursor; di < pcache->sorted_diag_count; di++) {
+                            uint64_t ds = pcache->sorted_diags[di].start;
+                            uint64_t de = pcache->sorted_diags[di].end;
+                            if (ds >= row_end) {
+                                break;
+                            }
+                            if (de <= r_start) {
+                                continue;
+                            }
+                            uint64_t cs = ds > r_start ? ds - r_start : 0u;
+                            uint64_t ce = de < r_end ? de - r_start : rlen;
+                            int ux = text_x0 - view->scroll_x_px +
+                                     line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
+                                                         cs, tab_sz, span_hints, nsh, true);
+                            int ex = text_x0 - view->scroll_x_px +
+                                     line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
+                                                         ce, tab_sz, span_hints, nsh, false);
+                            enum editor_severity sev = pcache->sorted_diags[di].severity;
+                            wui_tk_color dc = sev == EDITOR_SEVERITY_ERROR ? th->error
+                                            : sev == EDITOR_SEVERITY_WARNING ? th->warning
+                                            : sev == EDITOR_SEVERITY_INFO ? th->info
+                                            : th->hint;
+                            pc_push_rect(&pcache->layer7_waves, &pcache->layer7_wave_count,
+                                         &pcache->layer7_wave_cap,
+                                         (wui_tk_rect2i){ ux, py + lh - wave_h,
+                                                          wui_tk_max_i32(ex - ux, wave_period), wave_h },
+                                         dc);
                         }
-                        uint64_t cs = ds > r_start ? ds - r_start : 0u;
-                        uint64_t ce = de < r_end ? de - r_start : rlen;
-                        int ux = text_x0 - view->scroll_x_px +
-                                 line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
-                                                     cs, tab_sz, span_hints, nsh, true);
-                        int ex = text_x0 - view->scroll_x_px +
-                                 line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
-                                                     ce, tab_sz, span_hints, nsh, false);
-                        wui_tk_color dc = diag.severity == EDITOR_SEVERITY_ERROR ? th->error
-                                        : diag.severity == EDITOR_SEVERITY_WARNING ? th->warning
-                                        : diag.severity == EDITOR_SEVERITY_INFO ? th->info
-                                        : th->hint;
-                        pc_push_rect(&pcache->layer7_waves, &pcache->layer7_wave_count,
-                                     &pcache->layer7_wave_cap,
-                                     (wui_tk_rect2i){ ux, py + lh - wave_h,
-                                                      wui_tk_max_i32(ex - ux, wave_period), wave_h },
-                                     dc);
+                    } else {
+                        for (size_t di = 0u; di < diag_count; di++) {
+                            struct editor_diagnostic diag;
+                            if (!editor_diagnostics_get(view->diagnostics, di, &diag)) {
+                                continue;
+                            }
+                            uint64_t ds = diag.range.start;
+                            uint64_t de = ds + (diag.range.length > 0u ? diag.range.length : 1u);
+                            if (de <= r_start || ds >= row_end) {
+                                continue;
+                            }
+                            uint64_t cs = ds > r_start ? ds - r_start : 0u;
+                            uint64_t ce = de < r_end ? de - r_start : rlen;
+                            int ux = text_x0 - view->scroll_x_px +
+                                     line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
+                                                         cs, tab_sz, span_hints, nsh, true);
+                            int ex = text_x0 - view->scroll_x_px +
+                                     line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
+                                                         ce, tab_sz, span_hints, nsh, false);
+                            wui_tk_color dc = diag.severity == EDITOR_SEVERITY_ERROR ? th->error
+                                            : diag.severity == EDITOR_SEVERITY_WARNING ? th->warning
+                                            : diag.severity == EDITOR_SEVERITY_INFO ? th->info
+                                            : th->hint;
+                            pc_push_rect(&pcache->layer7_waves, &pcache->layer7_wave_count,
+                                         &pcache->layer7_wave_cap,
+                                         (wui_tk_rect2i){ ux, py + lh - wave_h,
+                                                          wui_tk_max_i32(ex - ux, wave_period), wave_h },
+                                         dc);
+                        }
                     }
                 }
 
@@ -6996,6 +7110,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             view->vbar_dragging = false;
             view->hbar_dragging = false;
             view->minimap_dragging = false;
+            wui_tk_widget_release_pointer(widget);
             view->vbar_hover = view->vbar_visible &&
                                wui_tk_rect2i_contains(view->vbar_track_rect, lpos);
             view->hbar_hover = view->hbar_visible &&
@@ -7072,6 +7187,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     view->vbar_dragging = true;
                     view->vbar_hover = true;
                     view->scrollbar_drag_offset = ly - view->vbar_thumb_rect.y;
+                    wui_tk_widget_capture_pointer(widget);
                 } else {
                     int64_t page = (int64_t)wsap_editor_view_page_lines(view) * view->line_h;
                     view->scroll_remainder_px.y = 0.0f;
@@ -7085,6 +7201,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     view->hbar_dragging = true;
                     view->hbar_hover = true;
                     view->scrollbar_drag_offset = lx - view->hbar_thumb_rect.x;
+                    wui_tk_widget_capture_pointer(widget);
                 } else {
                     struct gutter_layout gl = compute_gutter_layout(view);
                     int page_w = widget->bounds.width -
@@ -7103,6 +7220,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 wui_tk_widget_focus(widget);
                 view->minimap_dragging = true;
                 view->minimap_hover = true;
+                wui_tk_widget_capture_pointer(widget);
                 minimap_scroll_to_y(view, ly, widget->bounds.height);
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
                 return true;
@@ -7169,6 +7287,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                                          view->popup_text.len, &clk);
                 view->popup_has_sel = true;
                 view->hover_pending = false;
+                wui_tk_widget_capture_pointer(widget);
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
                 return true;
             }
@@ -7281,6 +7400,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             view->dragging = true;
             view->drag_last_pos = p->pos;
             view->drag_autoscroll_due_ms = 0u;
+            wui_tk_widget_capture_pointer(widget);
             notify_caret_line_if_changed(view);
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
@@ -7540,6 +7660,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             return true;
         }
         if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+            bool had_capture = view->dragging || view->popup_sel.pressed;
             view->dragging = false;
             view->drag_mode = 0u;
             view->drag_autoscroll_due_ms = 0u;
@@ -7549,6 +7670,9 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                               !wui_tk_text_select_range(&view->popup_sel, &sel_s, &sel_e)
                 ? popup_link_at(view, lpos) : NULL;
             wui_tk_text_select_release(&view->popup_sel);
+            if (had_capture) {
+                wui_tk_widget_release_pointer(widget);
+            }
             if (url && view->on_open_url) view->on_open_url(view->cb_ud, view, url);
             return true;
         }
@@ -7721,6 +7845,21 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             return true;
         }
         return false;
+    case WUI_TK_EVENT_CAPTURE_LOST: {
+        bool had_drag = view->vbar_dragging || view->hbar_dragging ||
+                        view->minimap_dragging || view->dragging || view->popup_sel.pressed;
+        view->vbar_dragging = false;
+        view->hbar_dragging = false;
+        view->minimap_dragging = false;
+        view->dragging = false;
+        view->drag_mode = 0u;
+        view->drag_autoscroll_due_ms = 0u;
+        wui_tk_text_select_end(&view->popup_sel);
+        if (had_drag) {
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        return had_drag;
+    }
     case WUI_TK_EVENT_PASTE:
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
             wsap_editor_view_insert_text(view, ev->data.text.data, ev->data.text.len);
@@ -7869,6 +8008,25 @@ static wui_tk_cursor editor_cursor_cb(const wui_tk_widget *widget, wui_tk_vec2i 
     return WUI_TK_CURSOR_TEXT_INPUT;
 }
 
+static void editor_cancel_interaction(wui_tk_widget *widget)
+{
+    if (!widget) return;
+    wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
+    bool had_drag = view->vbar_dragging || view->hbar_dragging ||
+                    view->minimap_dragging || view->dragging || view->popup_sel.pressed;
+    view->vbar_dragging = false;
+    view->hbar_dragging = false;
+    view->minimap_dragging = false;
+    view->dragging = false;
+    view->drag_mode = 0u;
+    view->drag_autoscroll_due_ms = 0u;
+    wui_tk_text_select_end(&view->popup_sel);
+    if (had_drag) {
+        wui_tk_widget_release_pointer(widget);
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+}
+
 static const wui_tk_widget_ops WSAP_EDITOR_VIEW_OPS = {
     .name = "wsap_editor_view",
     .layout_px = editor_layout,
@@ -7876,6 +8034,7 @@ static const wui_tk_widget_ops WSAP_EDITOR_VIEW_OPS = {
     .tick = editor_tick,
     .paint_px = editor_paint,
     .cursor_px = editor_cursor_cb,
+    .cancel_interaction = editor_cancel_interaction,
     .clip_children = true,
 };
 
@@ -7901,7 +8060,11 @@ bool wsap_editor_view_init(wsap_editor_view *view,
         view->owns_doc = true;
     }
     if (!wsap_cursors_init(&view->cursors)) {
-        if (view->owns_doc) editor_document_destroy(view->doc);
+        if (view->owns_doc) {
+            editor_document_destroy(view->doc);
+        }
+        view->doc = NULL;
+        view->owns_doc = false;
         return false;
     }
     view->folds = editor_folds_create();
@@ -8349,24 +8512,9 @@ void wsap_editor_view_unfold_all(wsap_editor_view *view)
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-char *wsap_editor_view_copy_selection(const wsap_editor_view *view)
+static char *copy_document_selection(const wsap_editor_view *view)
 {
-    if (!view) return NULL;
-    size_t ps = 0u, pe = 0u;
-    if (view->popup_visible && view->popup_has_sel &&
-        wui_tk_text_select_range(&view->popup_sel, &ps, &pe)) {
-        size_t plen = view->popup_text.len;
-        if (ps > plen) ps = plen;
-        if (pe > plen) pe = plen;
-        if (pe > ps) {
-            char *out = malloc(pe - ps + 1u);
-            if (!out) return NULL;
-            memcpy(out, view->popup_text.text + ps, pe - ps);
-            out[pe - ps] = '\0';
-            return out;
-        }
-    }
-    if (!view->doc) return NULL;
+    if (!view || !view->doc) return NULL;
     const struct editor_text *txt = editor_document_text(view->doc);
     size_t total = 0u;
     for (size_t i = 0u; i < view->cursors.count; i++) {
@@ -8392,10 +8540,36 @@ char *wsap_editor_view_copy_selection(const wsap_editor_view *view)
     return out;
 }
 
+char *wsap_editor_view_copy_selection(const wsap_editor_view *view)
+{
+    if (!view) return NULL;
+    size_t ps = 0u, pe = 0u;
+    if (view->popup_visible && view->popup_has_sel &&
+        wui_tk_text_select_range(&view->popup_sel, &ps, &pe)) {
+        size_t plen = view->popup_text.len;
+        if (ps > plen) ps = plen;
+        if (pe > plen) pe = plen;
+        if (pe > ps) {
+            char *out = malloc(pe - ps + 1u);
+            if (!out) return NULL;
+            memcpy(out, view->popup_text.text + ps, pe - ps);
+            out[pe - ps] = '\0';
+            return out;
+        }
+    }
+    return copy_document_selection(view);
+}
+
 char *wsap_editor_view_cut_selection(wsap_editor_view *view)
 {
     if (!view || !view->doc || view->read_only) return NULL;
-    char *copied = wsap_editor_view_copy_selection(view);
+    /* Popup text is read-only; refuse cut so document selection is not silently deleted. */
+    size_t ps = 0u, pe = 0u;
+    if (view->popup_visible && view->popup_has_sel &&
+        wui_tk_text_select_range(&view->popup_sel, &ps, &pe) && pe > ps) {
+        return NULL;
+    }
+    char *copied = copy_document_selection(view);
     if (!copied) return NULL;
     editor_document_break_undo(view->doc);
     wsap_edit_insert(&view->cursors, view->doc, "", 0u);
@@ -8619,6 +8793,19 @@ void wsap_editor_view_set_has_code_actions(struct wsap_editor_view *ev,
     }
 }
 
+static int compare_fold_candidates(const void *a, const void *b)
+{
+    const struct wsap_fold_candidate *x = a;
+    const struct wsap_fold_candidate *y = b;
+    if (x->start_line != y->start_line) {
+        return x->start_line < y->start_line ? -1 : 1;
+    }
+    if (x->end_line != y->end_line) {
+        return x->end_line > y->end_line ? -1 : 1;
+    }
+    return 0;
+}
+
 void wsap_editor_view_set_fold_candidates(struct wsap_editor_view *ev,
                                           const struct wsap_fold_candidate *cands,
                                           size_t count)
@@ -8628,39 +8815,26 @@ void wsap_editor_view_set_fold_candidates(struct wsap_editor_view *ev,
     ev->fold_candidates = NULL;
     ev->fold_candidate_count = 0u;
     ev->fold_cand_gen++;
-    if (cands && count > 0u) {
+    if (cands && count > 0u && count <= SIZE_MAX / sizeof(*cands)) {
         struct wsap_fold_candidate *copy = malloc(count * sizeof(*copy));
         if (copy) {
-            size_t out = 0u;
+            size_t valid = 0u;
             for (size_t i = 0u; i < count; i++) {
-                if (cands[i].end_line <= cands[i].start_line) {
-                    continue;
+                if (cands[i].end_line > cands[i].start_line) {
+                    copy[valid++] = cands[i];
                 }
-                bool dup = false;
-                for (size_t j = 0u; j < out; j++) {
-                    if (copy[j].start_line == cands[i].start_line) {
-                        if (cands[i].end_line > copy[j].end_line) {
-                            copy[j].end_line = cands[i].end_line;
-                        }
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    copy[out++] = cands[i];
+            }
+            if (valid > 1u) {
+                qsort(copy, valid, sizeof(*copy), compare_fold_candidates);
+            }
+            /* Deduplicate equal start_line keeping the longest range (first after sort). */
+            size_t out = 0u;
+            for (size_t i = 0u; i < valid; i++) {
+                if (out == 0u || copy[i].start_line != copy[out - 1u].start_line) {
+                    copy[out++] = copy[i];
                 }
             }
             if (out > 0u) {
-                /* Sort ascending by start_line so editor_paint can binary-search and advance O(1). */
-                for (size_t i = 1u; i < out; i++) {
-                    struct wsap_fold_candidate key = copy[i];
-                    size_t j = i;
-                    while (j > 0u && copy[j - 1u].start_line > key.start_line) {
-                        copy[j] = copy[j - 1u];
-                        j--;
-                    }
-                    copy[j] = key;
-                }
                 ev->fold_candidates = copy;
                 ev->fold_candidate_count = out;
             } else {

@@ -4,6 +4,7 @@
 #endif
 #include <assert.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,7 @@ static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
     });
     offset = wui_tk_widget_scroll_offset(tree);
     widest = tree->first_child;
+    assert(widest != NULL);
     for (wui_tk_widget *r = widest; r; r = r->next_sibling)
         if (r->bounds.width > widest->bounds.width) widest = r;
     assert(offset.x == widest->bounds.width - box.width && offset.y == 0);
@@ -151,6 +153,16 @@ static void check_preview(wui_tk_surface *surface, const wsap_theme *theme,
     pointer(surface, p);
     assert(!wui_tk_widget_is_captured(&md.widget));
     assert(wui_tk_surface_set_root(surface, NULL));
+    /* Non-finite scrollbar metrics must not trigger float-to-int UB. */
+    wui_tk_paint_context dummy_paint = { .widget = &md.widget };
+    wsap_scrollbar bad_bar = { 0 };
+    wui_tk_rect2i vp = wui_tk_rect2i_make(0, 0, 200, 200);
+    wsap_scrollbar_paint(&bad_bar, &dummy_paint, theme, vp, false, NAN, 100.0f, 0.0f);
+    assert(bad_bar.travel == 0);
+    wsap_scrollbar_paint(&bad_bar, &dummy_paint, theme, vp, false, 10.0f, INFINITY, 0.0f);
+    assert(bad_bar.travel == 0);
+    wsap_scrollbar_paint(&bad_bar, &dummy_paint, theme, vp, false, 10.0f, 100.0f, NAN);
+    assert(bad_bar.travel == 0);
     wsap_md_view_destroy(&md);
 }
 

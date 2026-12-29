@@ -8573,7 +8573,10 @@ static wsap_terminal_view *resolve_ctx_term_view(wsap_ide *ide)
 {
     if (!ide || !ide->ctx_term_view) return NULL;
     for (size_t i = 0u; i < ide->dock_term_count; i++) {
-        if (ide->dock_terms[i].view == ide->ctx_term_view) return ide->ctx_term_view;
+        if (ide->dock_terms[i].view == ide->ctx_term_view ||
+            ide->dock_terms[i].split_view == ide->ctx_term_view) {
+            return ide->ctx_term_view;
+        }
     }
     if (ide->dock_term_view == ide->ctx_term_view) return ide->dock_term_view;
     wsap_pane_node *stack[64];

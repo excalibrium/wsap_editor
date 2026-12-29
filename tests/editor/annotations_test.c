@@ -97,6 +97,20 @@ static void test_folds_normalize(void)
     assert(strcmp(range.label, "first") == 0);
     assert(editor_folds_get(folds, 1, &range));
     assert(strcmp(range.label, "outer") == 0);
+
+    /* Equal starts, overlapping spans, and nested folds normalize in O(N log N). */
+    editor_folds_clear(folds);
+    assert(editor_folds_add(folds, 10, 30, "a-outer"));
+    assert(editor_folds_add(folds, 10, 15, "a-same-start"));
+    assert(editor_folds_add(folds, 12, 25, "a-nested"));
+    assert(editor_folds_add(folds, 20, 40, "b-overlap"));
+    assert(editor_folds_add(folds, 25, 35, "b-nested"));
+    assert(editor_folds_add(folds, 45, 50, "c-disjoint"));
+    editor_folds_normalize(folds);
+    assert(editor_folds_count(folds) == 3);
+    assert(editor_folds_get(folds, 0, &range) && strcmp(range.label, "a-outer") == 0);
+    assert(editor_folds_get(folds, 1, &range) && strcmp(range.label, "b-overlap") == 0);
+    assert(editor_folds_get(folds, 2, &range) && strcmp(range.label, "c-disjoint") == 0);
     editor_folds_destroy(folds);
 }
 

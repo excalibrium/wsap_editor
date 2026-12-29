@@ -61,6 +61,9 @@ typedef struct wsap_table_view {
     int col_w;
 } wsap_table_view;
 
+struct wsap_nb_layout_cache;
+struct wsap_git_lane_row;
+
 /* Retained Jupyter notebook viewer/editor widget backed by wsap_notebook. */
 typedef struct wsap_notebook_view {
     wui_tk_widget widget;
@@ -72,6 +75,7 @@ typedef struct wsap_notebook_view {
     wsap_scrollbar scrollbar;
     int scroll_y_px;
     float scroll_remainder;
+    struct wsap_nb_layout_cache *layout_cache;
 } wsap_notebook_view;
 
 /* Retained Git commit graph viewer rendering topology lanes and summaries. */
@@ -79,6 +83,8 @@ typedef struct wsap_git_graph_view {
     wui_tk_widget widget;
     wsap_git_commit_info *commits;
     size_t commit_count;
+    struct wsap_git_lane_row *lane_rows;
+    uint8_t lane_count;
     size_t selected;
     void (*on_open_commit)(void *ud, const char *hash);
     void *open_commit_ud;

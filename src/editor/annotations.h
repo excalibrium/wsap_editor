@@ -57,6 +57,8 @@ bool editor_diagnostics_at(const struct editor_diagnostics *diagnostics, uint64_
 /* The number of diagnostics of one severity. */
 size_t editor_diagnostics_count_severity(const struct editor_diagnostics *diagnostics,
                                          enum editor_severity severity);
+/* Monotonic counter incremented whenever diagnostics are added or removed. */
+uint64_t editor_diagnostics_generation(const struct editor_diagnostics *diagnostics);
 
 /* One folded region. The first line stays and the lines inside it hide. */
 struct editor_fold_range {

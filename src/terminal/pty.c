@@ -11,10 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #ifdef __APPLE__
 #include <libproc.h>
@@ -114,44 +117,204 @@ static void reset_child_signals(void)
         sigaction(sigs[i], &sa, NULL);
 }
 
-static void close_extra_fds(void)
+static void close_extra_fds(long max_fd)
 {
 #if defined(__linux__) && defined(SYS_close_range)
     if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0)
         return;
 #endif
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 1024)
-        max_fd = 1024;
-    if (max_fd > 65536)
-        max_fd = 65536;
     for (int fd = 3; fd < (int)max_fd; fd++)
         close(fd);
 }
 
-static void apply_extra_env(const char *const *extra_env)
+struct child_env_list {
+    char **items;
+    size_t count;
+    size_t cap;
+};
+
+static void child_env_free(struct child_env_list *env)
 {
-    if (!extra_env)
+    if (!env->items)
         return;
-    for (size_t i = 0; extra_env[i]; i++) {
-        const char *entry = extra_env[i];
-        const char *eq = strchr(entry, '=');
-        if (!eq || eq == entry)
-            continue;
-        size_t key_len = (size_t)(eq - entry);
-        char stack_key[256];
-        char *key = key_len < sizeof(stack_key) ? stack_key : malloc(key_len + 1);
-        if (!key)
-            continue;
-        memcpy(key, entry, key_len);
-        key[key_len] = '\0';
-        setenv(key, eq + 1, 1);
-        if (key != stack_key)
-            free(key);
-    }
+    for (size_t i = 0; i < env->count; i++)
+        free(env->items[i]);
+    free(env->items);
+    *env = (struct child_env_list){ 0 };
 }
 
-static void exec_child(int master_fd, int slave_fd, const struct wsap_pty_spec *spec)
+static bool child_env_set(struct child_env_list *env, const char *key,
+                          size_t key_len, const char *val)
+{
+    if (!key || key_len == 0u || !val)
+        return true;
+    size_t val_len = strlen(val);
+    if (key_len > SIZE_MAX - val_len - 2u)
+        return false;
+    char *entry = malloc(key_len + 1u + val_len + 1u);
+    if (!entry)
+        return false;
+    memcpy(entry, key, key_len);
+    entry[key_len] = '=';
+    memcpy(entry + key_len + 1u, val, val_len + 1u);
+
+    for (size_t i = 0; i < env->count; i++) {
+        if (strncmp(env->items[i], key, key_len) == 0 &&
+            env->items[i][key_len] == '=') {
+            free(env->items[i]);
+            env->items[i] = entry;
+            return true;
+        }
+    }
+    if (env->count + 2u > env->cap) {
+        size_t next = env->cap ? env->cap * 2u : 32u;
+        while (next < env->count + 2u) {
+            if (next > SIZE_MAX / 2u / sizeof(*env->items)) {
+                free(entry);
+                return false;
+            }
+            next *= 2u;
+        }
+        char **grown = realloc(env->items, next * sizeof(*env->items));
+        if (!grown) {
+            free(entry);
+            return false;
+        }
+        env->items = grown;
+        env->cap = next;
+    }
+    env->items[env->count++] = entry;
+    env->items[env->count] = NULL;
+    return true;
+}
+
+/* Builds the child environment before fork() so the child never calls
+ * non-async-signal-safe malloc() or setenv() in a multithreaded process. */
+static bool build_child_env(struct child_env_list *env,
+                            const struct wsap_pty_spec *spec,
+                            const char *resolved_cwd)
+{
+    *env = (struct child_env_list){ 0 };
+    if (environ) {
+        for (size_t i = 0; environ[i]; i++) {
+            const char *eq = strchr(environ[i], '=');
+            if (!eq || eq == environ[i])
+                continue;
+            if (!child_env_set(env, environ[i], (size_t)(eq - environ[i]), eq + 1)) {
+                child_env_free(env);
+                return false;
+            }
+        }
+    }
+    if (resolved_cwd && resolved_cwd[0]) {
+        if (!child_env_set(env, "PWD", 3u, resolved_cwd)) {
+            child_env_free(env);
+            return false;
+        }
+    }
+    const char *term = (spec && spec->term_env && spec->term_env[0])
+        ? spec->term_env
+        : "xterm-256color";
+    if (!child_env_set(env, "TERM", 4u, term) ||
+        !child_env_set(env, "COLORTERM", 9u, "truecolor")) {
+        child_env_free(env);
+        return false;
+    }
+    if (spec && spec->extra_env) {
+        for (size_t i = 0; spec->extra_env[i]; i++) {
+            const char *entry = spec->extra_env[i];
+            const char *eq = strchr(entry, '=');
+            if (!eq || eq == entry)
+                continue;
+            if (!child_env_set(env, entry, (size_t)(eq - entry), eq + 1)) {
+                child_env_free(env);
+                return false;
+            }
+        }
+    }
+    return env->items != NULL;
+}
+
+static char *resolve_shell_path(const char *shell)
+{
+    if (!shell || !shell[0])
+        return strdup("/bin/sh");
+    if (strchr(shell, '/'))
+        return strdup(shell);
+    const char *path = getenv("PATH");
+    if (!path || !path[0])
+        return strdup("/bin/sh");
+    size_t slen = strlen(shell);
+    const char *p = path;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        char cand[PATH_MAX];
+        int n;
+        if (dlen == 0u) {
+            n = snprintf(cand, sizeof(cand), "./%s", shell);
+        } else if (dlen + 1u + slen < sizeof(cand)) {
+            n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, shell);
+        } else {
+            n = -1;
+        }
+        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, X_OK) == 0)
+            return strdup(cand);
+        if (!colon)
+            break;
+        p = colon + 1;
+    }
+    return strdup("/bin/sh");
+}
+
+static int open_pty_pair(int *master_out, int *slave_out, const struct winsize *ws)
+{
+#if defined(__linux__)
+    int master_fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master_fd < 0)
+        return -1;
+    char pts_name[128];
+    if (grantpt(master_fd) != 0 || unlockpt(master_fd) != 0 ||
+        ptsname_r(master_fd, pts_name, sizeof(pts_name)) != 0) {
+        close(master_fd);
+        return -1;
+    }
+    int slave_fd = open(pts_name, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (slave_fd < 0) {
+        close(master_fd);
+        return -1;
+    }
+    (void)ioctl(slave_fd, TIOCSWINSZ, ws);
+    *master_out = master_fd;
+    *slave_out = slave_fd;
+    return 0;
+#else
+    int master_fd = -1;
+    int slave_fd = -1;
+    struct winsize copy = *ws;
+    if (openpty(&master_fd, &slave_fd, NULL, NULL, &copy) < 0)
+        return -1;
+    if (fcntl(master_fd, F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(slave_fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(master_fd);
+        close(slave_fd);
+        return -1;
+    }
+    *master_out = master_fd;
+    *slave_out = slave_fd;
+    return 0;
+#endif
+}
+
+struct child_launch {
+    const char *cwd;
+    const char *exec_path;
+    const char *shell_or_cmd;
+    char *const *envp;
+    long max_fd;
+};
+
+static void exec_child(int master_fd, int slave_fd, const struct child_launch *launch)
 {
     reset_child_signals();
     close(master_fd);
@@ -169,43 +332,27 @@ static void exec_child(int master_fd, int slave_fd, const struct wsap_pty_spec *
         dup2(target, STDERR_FILENO) < 0) {
         _exit(126);
     }
-    close_extra_fds();
+    close_extra_fds(launch->max_fd);
 
-    if (spec && spec->cwd && spec->cwd[0]) {
-        if (chdir(spec->cwd) == 0) {
-            char cwd_buf[PATH_MAX];
-            if (getcwd(cwd_buf, sizeof(cwd_buf)))
-                setenv("PWD", cwd_buf, 1);
-        }
-    }
+    if (launch->cwd && launch->cwd[0])
+        (void)chdir(launch->cwd);
 
-    const char *term = (spec && spec->term_env && spec->term_env[0])
-        ? spec->term_env
-        : "xterm-256color";
-    setenv("TERM", term, 1);
-    setenv("COLORTERM", "truecolor", 1);
-    if (spec)
-        apply_extra_env(spec->extra_env);
-
-    if (spec && spec->shell_or_cmd && spec->shell_or_cmd[0]) {
+    if (launch->shell_or_cmd && launch->shell_or_cmd[0]) {
         char *const argv[] = {
             (char *)"/bin/sh",
             (char *)"-c",
-            (char *)spec->shell_or_cmd,
+            (char *)launch->shell_or_cmd,
             NULL,
         };
-        execvp("/bin/sh", argv);
+        execve("/bin/sh", argv, launch->envp);
         _exit(127);
     }
 
-    const char *shell = getenv("SHELL");
-    if (!shell || !shell[0])
-        shell = "/bin/sh";
-    char *const argv[] = { (char *)shell, NULL };
-    execvp(shell, argv);
+    char *const argv[] = { (char *)launch->exec_path, NULL };
+    execve(launch->exec_path, argv, launch->envp);
 
     char *const fallback_argv[] = { (char *)"/bin/sh", NULL };
-    execvp("/bin/sh", fallback_argv);
+    execve("/bin/sh", fallback_argv, launch->envp);
     _exit(127);
 }
 
@@ -253,26 +400,61 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
 
     int master_fd = -1;
     int slave_fd = -1;
-    if (openpty(&master_fd, &slave_fd, NULL, NULL, &ws) < 0)
+    if (open_pty_pair(&master_fd, &slave_fd, &ws) < 0)
         return -1;
 
-    if (fcntl(master_fd, F_SETFD, FD_CLOEXEC) < 0) {
+    char cwd_buf[PATH_MAX];
+    const char *resolved_cwd = NULL;
+    if (spec && spec->cwd && spec->cwd[0] && realpath(spec->cwd, cwd_buf)) {
+        struct stat st;
+        if (stat(cwd_buf, &st) == 0 && S_ISDIR(st.st_mode))
+            resolved_cwd = cwd_buf;
+    }
+
+    struct child_env_list child_env = { 0 };
+    if (!build_child_env(&child_env, spec, resolved_cwd)) {
         close(master_fd);
         close(slave_fd);
         return -1;
     }
-    if (slave_fd > STDERR_FILENO)
-        (void)fcntl(slave_fd, F_SETFD, FD_CLOEXEC);
+
+    const char *shell_or_cmd = (spec && spec->shell_or_cmd && spec->shell_or_cmd[0])
+        ? spec->shell_or_cmd : NULL;
+    char *exec_path = shell_or_cmd ? NULL : resolve_shell_path(getenv("SHELL"));
+    if (!shell_or_cmd && !exec_path) {
+        child_env_free(&child_env);
+        close(master_fd);
+        close(slave_fd);
+        return -1;
+    }
+
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 1024)
+        max_fd = 1024;
+    if (max_fd > 65536)
+        max_fd = 65536;
+
+    struct child_launch launch = {
+        .cwd = spec ? spec->cwd : NULL,
+        .exec_path = exec_path ? exec_path : "/bin/sh",
+        .shell_or_cmd = shell_or_cmd,
+        .envp = child_env.items,
+        .max_fd = max_fd,
+    };
 
     pid_t pid = fork();
     if (pid < 0) {
+        free(exec_path);
+        child_env_free(&child_env);
         close(master_fd);
         close(slave_fd);
         return -1;
     }
     if (pid == 0)
-        exec_child(master_fd, slave_fd, spec);
+        exec_child(master_fd, slave_fd, &launch);
 
+    free(exec_path);
+    child_env_free(&child_env);
     close(slave_fd);
 
     int flags = fcntl(master_fd, F_GETFL, 0);

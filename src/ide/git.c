@@ -1,6 +1,11 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "ide/git.h"
+#include "ide/proc_internal.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -49,7 +54,7 @@ static void sb_free(strbuf *sb)
 
 static bool sb_reserve(strbuf *sb, size_t extra)
 {
-    if (extra > SIZE_MAX - sb->len - 1)
+    if (sb->len >= SIZE_MAX - 1u || extra > SIZE_MAX - 1u - sb->len)
         return false;
     size_t needed = sb->len + extra + 1;
     if (needed <= sb->cap)
@@ -87,6 +92,9 @@ static bool sb_append_str(strbuf *sb, const char *src)
     return sb_append_mem(sb, src, strlen(src));
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
 static bool sb_append_fmt(strbuf *sb, const char *fmt, ...)
 {
     va_list ap;
@@ -136,13 +144,6 @@ static bool set_nonblock(int fd)
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-static void set_cloexec(int fd)
-{
-    int flags = fcntl(fd, F_GETFD, 0);
-    if (flags >= 0)
-        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-}
-
 static bool run_git_cli_workdir(const char *workdir,
                                 const char *const *args, size_t arg_count,
                                 const char *stdin_data, size_t stdin_len,
@@ -157,23 +158,18 @@ static bool run_git_cli_workdir(const char *workdir,
     int out_pipe[2] = { -1, -1 };
     int err_pipe[2] = { -1, -1 };
     int in_pipe[2] = { -1, -1 };
-    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    if (!wsap_ide_pipe_cloexec(out_pipe) || !wsap_ide_pipe_cloexec(err_pipe)) {
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
         if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
         return false;
     }
-    if (stdin_data && stdin_len > 0 && pipe(in_pipe) != 0) {
+    if (stdin_data && stdin_len > 0 && !wsap_ide_pipe_cloexec(in_pipe)) {
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
         if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
         return false;
     }
-
-    set_cloexec(out_pipe[0]);
-    set_cloexec(err_pipe[0]);
-    if (in_pipe[1] >= 0)
-        set_cloexec(in_pipe[1]);
 
     size_t extra = (workdir && workdir[0]) ? 3 : 1;
     char **argv = calloc(arg_count + extra + 1, sizeof(*argv));
@@ -194,8 +190,14 @@ static bool run_git_cli_workdir(const char *workdir,
         argv[k++] = (char *)args[i];
     argv[k] = NULL;
 
+    /* Prevent credential helpers from blocking on a terminal prompt without
+     * calling non-async-signal-safe setenv() after fork(). */
+    const char *env_overrides[1] = { "GIT_TERMINAL_PROMPT=0" };
+    char **child_env = wsap_ide_build_child_env(env_overrides, 1u);
+
     pid_t pid = fork();
     if (pid < 0) {
+        free(child_env);
         free(argv);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
@@ -204,27 +206,39 @@ static bool run_git_cli_workdir(const char *workdir,
         return false;
     }
     if (pid == 0) {
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
-        (void)dup2(err_pipe[1], STDERR_FILENO);
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
-        if (in_pipe[0] >= 0) {
-            (void)dup2(in_pipe[0], STDIN_FILENO);
-            close(in_pipe[0]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        if (in_pipe[1] >= 0)
             close(in_pipe[1]);
+        if (!wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
+            !wsap_ide_move_fd_above_stdio(&err_pipe[1]) ||
+            (in_pipe[0] >= 0 && !wsap_ide_move_fd_above_stdio(&in_pipe[0])) ||
+            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO) ||
+            !wsap_ide_dup2_retry(err_pipe[1], STDERR_FILENO)) {
+            _exit(127);
+        }
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        if (in_pipe[0] >= 0) {
+            if (!wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO))
+                _exit(127);
+            close(in_pipe[0]);
         } else {
             int devnull = open("/dev/null", O_RDONLY);
             if (devnull >= 0) {
-                (void)dup2(devnull, STDIN_FILENO);
-                close(devnull);
+                if (devnull != STDIN_FILENO)
+                    (void)wsap_ide_dup2_retry(devnull, STDIN_FILENO);
+                if (devnull > STDERR_FILENO)
+                    close(devnull);
             }
         }
-        /* Prevent credential helpers from blocking on a terminal prompt. */
-        (void)setenv("GIT_TERMINAL_PROMPT", "0", 1);
+        if (child_env)
+            environ = child_env;
         execvp("git", argv);
         _exit(127);
     }
 
+    free(child_env);
     free(argv);
     close(out_pipe[1]);
     close(err_pipe[1]);
@@ -1298,27 +1312,33 @@ wsap_git_err wsap_git_stage_range(wsap_git *repo, const char *path,
         sb_free(&body);
     }
 
-    if (!any_selected) {
+    if (!any_selected || !hunks_sb.data) {
         sb_free(&hunks_sb);
         git_patch_free(patch);
         git_diff_free(diff);
-        return WSAP_GIT_ERR_NOT_FOUND;
+        return any_selected ? WSAP_GIT_ERR_NOMEM : WSAP_GIT_ERR_NOT_FOUND;
     }
 
     bool is_new = (delta && (delta->status == GIT_DELTA_ADDED ||
                              delta->status == GIT_DELTA_UNTRACKED));
-    (void)sb_append_fmt(&full_patch, "diff --git a/%s b/%s\n", path, path);
+    bool patch_ok = sb_append_fmt(&full_patch, "diff --git a/%s b/%s\n", path, path);
     if (is_new) {
-        (void)sb_append_str(&full_patch, "new file mode 100644\n");
-        (void)sb_append_str(&full_patch, "--- /dev/null\n");
+        patch_ok = patch_ok &&
+                   sb_append_str(&full_patch, "new file mode 100644\n") &&
+                   sb_append_str(&full_patch, "--- /dev/null\n");
     } else {
-        (void)sb_append_fmt(&full_patch, "--- a/%s\n", path);
+        patch_ok = patch_ok && sb_append_fmt(&full_patch, "--- a/%s\n", path);
     }
-    (void)sb_append_fmt(&full_patch, "+++ b/%s\n", path);
-    (void)sb_append_mem(&full_patch, hunks_sb.data, hunks_sb.len);
+    patch_ok = patch_ok &&
+               sb_append_fmt(&full_patch, "+++ b/%s\n", path) &&
+               sb_append_mem(&full_patch, hunks_sb.data, hunks_sb.len);
     sb_free(&hunks_sb);
     git_patch_free(patch);
     git_diff_free(diff);
+    if (!patch_ok || !full_patch.data) {
+        sb_free(&full_patch);
+        return WSAP_GIT_ERR_NOMEM;
+    }
 
     git_diff *partial = NULL;
     rc = git_diff_from_buffer(&partial, full_patch.data, full_patch.len);
@@ -1808,14 +1828,20 @@ static int blame_change(const git_diff_delta *delta, const git_diff_hunk *hunk, 
 {
     (void)delta;
     struct blame_walk *walk = payload;
+    if (hunk->old_start < 0 || hunk->new_start < 0 ||
+        hunk->old_lines < 0 || hunk->new_lines < 0 ||
+        (hunk->old_lines > 0 && hunk->old_start == 0) ||
+        (hunk->new_lines > 0 && hunk->new_start == 0)) {
+        return -1;
+    }
     /* A zero-length side of a unified diff names the line before the gap. */
-    size_t old = (size_t)hunk->old_start - (hunk->old_lines > 0);
-    size_t now = (size_t)hunk->new_start - (hunk->new_lines > 0);
+    size_t old = (size_t)hunk->old_start - (size_t)(hunk->old_lines > 0);
+    size_t now = (size_t)hunk->new_start - (size_t)(hunk->new_lines > 0);
     if (old < walk->old_line || now < walk->new_line ||
         old - walk->old_line != now - walk->new_line) return -1;
     blame_unchanged(walk, old);
-    walk->old_line = old + hunk->old_lines;
-    walk->new_line = now + hunk->new_lines;
+    walk->old_line = old + (size_t)hunk->old_lines;
+    walk->new_line = now + (size_t)hunk->new_lines;
     return 0;
 }
 
@@ -2210,8 +2236,10 @@ static bool append_commit_header(strbuf *out, const git_commit *commit, const ch
     if (parents > 1) {
         if (!sb_append_str(out, "Merge:")) return false;
         for (unsigned i = 0; i < parents; ++i) {
+            const git_oid *poid = git_commit_parent_id(commit, i);
+            if (!poid) continue;
             char parent[13];
-            git_oid_tostr(parent, sizeof(parent), git_commit_parent_id(commit, i));
+            git_oid_tostr(parent, sizeof(parent), poid);
             if (!sb_append_fmt(out, " %s", parent)) return false;
         }
         if (!sb_append_str(out, " (diff against first parent)\n")) return false;
@@ -2223,12 +2251,14 @@ static bool append_commit_header(strbuf *out, const git_commit *commit, const ch
         char date[48] = "unknown";
         int64_t stamp = author->when.time;
         if (stamp > INT64_MIN + 86400 && stamp < INT64_MAX - 86400) {
-            time_t local = (time_t)(stamp + offset * 60);
+            time_t local = (time_t)(stamp + (int64_t)offset * 60);
             if (gmtime_r(&local, &tm))
                 strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &tm);
         }
         if (!sb_append_fmt(out, "Author: %s <%s>\nDate:   %s %c%02d%02d\n",
-                           author->name, author->email, date, offset < 0 ? '-' : '+',
+                           author->name ? author->name : "",
+                           author->email ? author->email : "",
+                           date, offset < 0 ? '-' : '+',
                            abs(offset) / 60, abs(offset) % 60)) return false;
     }
     const char *msg = git_commit_message(commit);

@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "editor/syntax.h"
@@ -103,6 +104,16 @@ static void test_diff_file_headers_and_changes(void)
         assert(n == 1 && has_tok_kind(tok, n, kinds[i]));
         line += len + 1;
     }
+
+    /* Exact 1-byte non-NUL-terminated '@' buffer must not read past len. */
+    char *at = malloc(1u);
+    assert(at != NULL);
+    at[0] = '@';
+    struct wsap_tok tok[2];
+    size_t n = wsap_syntax_tokens_for_line(syn, 0, 0, 1, at, tok, 2);
+    assert(n == 0);
+    free(at);
+
     wsap_syntax_destroy(syn);
 }
 

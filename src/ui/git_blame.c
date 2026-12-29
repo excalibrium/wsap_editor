@@ -249,7 +249,8 @@ wsap_git_err wsap_ide_blame_current_line(wsap_ide *ide, wsap_git_blame *out)
 
 void wsap_ide_request_blame(wsap_ide *ide)
 {
-    if (ide && ide->blame_status_line) wsap_ide_show_toast(ide, NULL, NULL);
+    if (!ide) return;
+    if (ide->blame_status_line) wsap_ide_show_toast(ide, NULL, NULL);
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (!tab || !tab->editor) return;
     const char *root = wsap_git_workdir(ide->git);
@@ -282,6 +283,7 @@ void wsap_ide_request_blame(wsap_ide *ide)
 
 bool wsap_ide_poll_blame(wsap_ide *ide, wsap_pane **panes, size_t count)
 {
+    if (!ide) return false;
     bool changed = poll_mappings(ide, panes, count);
     struct wsap_blame_job *job = ide->blame_job;
     if (!job || !atomic_load(&job->done)) return changed;

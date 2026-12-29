@@ -176,8 +176,10 @@ static uint32_t *rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_px,
             for (size_t i = 0; i < (size_t)width * height * 4; i += 4) {
                 unsigned a = rgba[i + 3];
                 if (a == 0 || a == 255) continue;
-                for (size_t c = 0; c < 3; c++)
-                    rgba[i + c] = (uint8_t)((rgba[i + c] * 255u + a / 2) / a);
+                for (size_t c = 0; c < 3; c++) {
+                    unsigned v = (rgba[i + c] * 255u + a / 2u) / a;
+                    rgba[i + c] = (uint8_t)(v > 255u ? 255u : v);
+                }
             }
             *preview = (struct wsap_image){ .width = width, .height = height, .rgba = rgba };
         }

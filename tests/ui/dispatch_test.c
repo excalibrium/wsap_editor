@@ -1204,6 +1204,65 @@ static void test_targeted_behavior(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_ub_and_shell_regressions(const char *root)
+{
+    char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX], p4[PATH_MAX];
+    test_path_join(p1, sizeof(p1), root, "tab1.txt");
+    test_path_join(p2, sizeof(p2), root, "tab2.txt");
+    test_path_join(p3, sizeof(p3), root, "tab3.txt");
+    test_path_join(p4, sizeof(p4), root, "tab4.txt");
+    test_write_string(p1, "one\n");
+    test_write_string(p2, "two\n");
+    test_write_string(p3, "three\n");
+    test_write_string(p4, "four\n");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_ide_open_file(&ide, p1, 1u, 1u));
+    assert(wsap_ide_open_file(&ide, p2, 1u, 1u));
+    assert(wsap_ide_open_file(&ide, p3, 1u, 1u));
+    assert(wsap_ide_open_file(&ide, p4, 1u, 1u));
+    assert(ide.active_pane->tab_count == 4u);
+
+    /* Out-of-range float and uint64 JSON arguments must not trigger UB in arg_int(). */
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_ITEM, "1e30"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_ITEM, "-1e30"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_ITEM, "18446744073709551615"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_INCREASE_ACTIVE_DOCK_SIZE, "{\"px\": 1e30}"));
+
+    /* Closing right-side tabs must skip pinned tabs instead of stopping at the first pinned tab. */
+    ide.active_pane->tabs[1]->pinned = true;
+    ide.active_pane->tabs[3]->pinned = true;
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0u);
+    wsap_ide_close_side_tabs(&ide, ide.active_pane, true);
+    assert(ide.active_pane->tab_count == 3u);
+    assert(strcmp(ide.active_pane->tabs[0]->path, p1) == 0);
+    assert(strcmp(ide.active_pane->tabs[1]->path, p2) == 0);
+    assert(strcmp(ide.active_pane->tabs[2]->path, p4) == 0);
+
+    /* Closing left-side tabs must also skip pinned tabs and close unpinned tabs past them. */
+    ide.active_pane->tabs[0]->pinned = false;
+    ide.active_pane->tabs[1]->pinned = true;
+    wsap_ide_activate_tab(&ide, ide.active_pane, 2u);
+    wsap_ide_close_side_tabs(&ide, ide.active_pane, false);
+    assert(ide.active_pane->tab_count == 2u);
+    assert(strcmp(ide.active_pane->tabs[0]->path, p2) == 0);
+    assert(strcmp(ide.active_pane->tabs[1]->path, p4) == 0);
+
+    wsap_ide_destroy(&ide);
+
+    /* Repeated create/destroy cycles past WSAP_DISPATCH_CACHE_SLOTS must clean up cleanly. */
+    for (int i = 0; i < 6; i++) {
+        wsap_ide tmp;
+        assert(wsap_ide_init(&tmp, true));
+        tmp.settings.lsp_enabled = false;
+        assert(wsap_ide_open_file(&tmp, p1, 1u, 1u));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SHOW_SIGNATURE_HELP, NULL));
+        wsap_ide_destroy(&tmp);
+    }
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1225,6 +1284,7 @@ int main(void)
     test_close_during_dispatch();
     test_all_actions_exhaustive(root);
     test_targeted_behavior(root);
+    test_ub_and_shell_regressions(root);
     test_temp_dir_remove(root);
     printf("dispatch_test: PASS (%zu actions verified)\n", wsap_action_count());
     return 0;

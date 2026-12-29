@@ -168,12 +168,11 @@ vtcore_options = [
     'default_library=static',
     'tests=false',
 ]
-if system == 'darwin'
-    # wsap_vtcore enables LTO by default. On macOS the C compiler (Apple
-    # clang) can differ from the clang/libLTO driving the link (for example
-    # Homebrew LLVM), and Apple clang's __chkstk_darwin bitcode is rejected
-    # by newer upstream libLTO. b_lto covers the direct symlink layout and
-    # term:b_lto the wrapped bridge; keep both native on Darwin.
+if system == 'darwin' or not get_option('b_lto')
+    # wsap_vtcore enables LTO by default. Keep it aligned when the parent
+    # build has b_lto=false (otherwise Clang emits LLVM bitcode into the
+    # static archive that a non-LTO linker rejects) and always disable it on
+    # macOS where Apple clang bitcode can clash with Homebrew libLTO.
     vtcore_options += ['b_lto=false', 'term:b_lto=false']
 endif
 vtcore_sub = subproject('wsap_vtcore', default_options: vtcore_options)
@@ -209,6 +208,30 @@ endif
 
 subdir('assets/icons')
 subdir('src')
+
+if not meson.is_subproject()
+    sanitizer_common = 'halt_on_error=1:abort_on_error=1:print_summary=1'
+    asan_options = sanitizer_common + ':detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:detect_invalid_pointer_pairs=2'
+    if system == 'linux'
+        asan_options += ':detect_leaks=1'
+    endif
+    add_test_setup(
+        'asan',
+        env: {
+            'ASAN_OPTIONS': asan_options,
+            'UBSAN_OPTIONS': sanitizer_common + ':print_stacktrace=1',
+            'LSAN_OPTIONS': 'report_objects=1',
+        },
+    )
+    tsan_options = sanitizer_common + ':history_size=7:second_deadlock_stack=1'
+    add_test_setup(
+        'tsan',
+        env: {
+            'TSAN_OPTIONS': tsan_options,
+        },
+    )
+endif
+
 if get_option('tests')
     subdir('tests')
 endif

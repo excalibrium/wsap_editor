@@ -365,6 +365,64 @@ static void check_diagnostics(wsap_editor_view *view, wui_tk_surface *surface, i
     wui_tk_scene_destroy(&scene);
 }
 
+static void check_popup_cut_capture_and_folds(wsap_editor_view *view, wui_tk_surface *surface)
+{
+    wui_tk_scene scene = { 0 };
+
+    /* Cutting while popup text is selected must NOT delete the document selection. */
+    wsap_cursors_set(&view->cursors, 0u, 4u);
+    wsap_editor_view_set_popup(view, "Info", "popup text", NULL, true);
+    build(surface, &scene);
+    assert(view->popup_visible);
+    view->popup_has_sel = true;
+    wui_tk_text_select_all(&view->popup_sel, view->popup_text.len);
+    char *copied = wsap_editor_view_copy_selection(view);
+    assert(copied && strcmp(copied, "popup text") == 0);
+    free(copied);
+    char *cut = wsap_editor_view_cut_selection(view);
+    assert(cut == NULL);
+    char *doc_text = editor_text_dup(editor_document_text(view->doc), NULL);
+    assert(doc_text && strncmp(doc_text, "word", 4u) == 0);
+    free(doc_text);
+
+    /* Capture-lost clears all active drag flags cleanly. */
+    view->dragging = true;
+    view->vbar_dragging = true;
+    view->hbar_dragging = true;
+    view->minimap_dragging = true;
+    wui_tk_ui_event lost = { .kind = WUI_TK_EVENT_CAPTURE_LOST };
+    assert(wui_tk_widget_event(&view->widget, &lost));
+    assert(!view->dragging && !view->vbar_dragging && !view->hbar_dragging && !view->minimap_dragging);
+
+    /* Fold candidates sort ascending by start_line and deduplicate keeping longest end_line. */
+    struct wsap_fold_candidate cands[] = {
+        { 10u, 15u },
+        { 2u, 5u },
+        { 2u, 9u },
+        { 5u, 5u }, /* degenerate: dropped */
+        { 10u, 12u },
+    };
+    wsap_editor_view_set_fold_candidates(view, cands, sizeof(cands) / sizeof(cands[0]));
+    assert(view->fold_candidate_count == 2u);
+    assert(view->fold_candidates[0].start_line == 2u && view->fold_candidates[0].end_line == 9u);
+    assert(view->fold_candidates[1].start_line == 10u && view->fold_candidates[1].end_line == 15u);
+
+    /* Stress >64 diagnostics to verify sorted diagnostic cache + batch caching under ASan+UBSan. */
+    for (uint32_t i = 0u; i < 80u; i++) {
+        assert(editor_diagnostics_add(view->diagnostics, &(struct editor_diagnostic){
+            .range = { (uint64_t)(i % 4u), 1u },
+            .severity = (i & 1u) ? EDITOR_SEVERITY_ERROR : EDITOR_SEVERITY_WARNING,
+            .message = "diag",
+        }));
+    }
+    build(surface, &scene);
+    build(surface, &scene);
+    editor_diagnostics_clear(view->diagnostics);
+    wsap_editor_view_set_fold_candidates(view, NULL, 0u);
+    wsap_editor_view_dismiss_hover(view);
+    wui_tk_scene_destroy(&scene);
+}
+
 int main(void)
 {
     wui_tk_font_session *fonts = NULL;
@@ -389,6 +447,7 @@ int main(void)
         view.on_open_url = on_open_url;
         check_links(&view, &surface);
         check_diagnostics(&view, &surface, height);
+        check_popup_cut_capture_and_folds(&view, &surface);
         wui_tk_surface_destroy(&surface);
         wsap_editor_view_destroy(&view);
     }

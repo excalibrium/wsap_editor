@@ -1,6 +1,12 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _XOPEN_SOURCE 700
+#endif
 
 #include "ide/project.h"
+#include "ide/glob_internal.h"
+#include "ide/proc_internal.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -337,11 +343,11 @@ static bool remove_recursive(const char *path)
 
 static bool copy_file_raw(const char *src, const char *dst, mode_t mode)
 {
-    int in_fd = open(src, O_RDONLY);
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
     if (in_fd < 0) {
         return false;
     }
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL, mode & 0777u);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode & 0777u);
     if (out_fd < 0) {
         close(in_fd);
         return false;
@@ -354,13 +360,23 @@ static bool copy_file_raw(const char *src, const char *dst, mode_t mode)
             break;
         }
         if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             ok = false;
             break;
         }
         ssize_t written = 0;
         while (written < n) {
             ssize_t w = write(out_fd, buf + written, (size_t)(n - written));
-            if (w <= 0) {
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if (w == 0) {
                 ok = false;
                 break;
             }
@@ -380,8 +396,13 @@ static bool copy_file_raw(const char *src, const char *dst, mode_t mode)
     return ok;
 }
 
-static bool copy_recursive(const char *src, const char *dst)
+#define WSAP_PROJECT_MAX_COPY_DEPTH 64
+
+static bool copy_recursive_depth(const char *src, const char *dst, int depth)
 {
+    if (depth > WSAP_PROJECT_MAX_COPY_DEPTH) {
+        return false;
+    }
     struct stat st;
     if (lstat(src, &st) != 0) {
         return false;
@@ -416,7 +437,7 @@ static bool copy_recursive(const char *src, const char *dst)
         }
         char *sc = path_join(src, ent->d_name);
         char *dc = path_join(dst, ent->d_name);
-        if (!sc || !dc || !copy_recursive(sc, dc)) {
+        if (!sc || !dc || !copy_recursive_depth(sc, dc, depth + 1)) {
             ok = false;
         }
         free(sc);
@@ -427,6 +448,33 @@ static bool copy_recursive(const char *src, const char *dst)
     }
     closedir(dir);
     return ok;
+}
+
+static bool copy_recursive(const char *src, const char *dst)
+{
+    return copy_recursive_depth(src, dst, 0);
+}
+
+static bool path_is_same_or_descendant(const char *cand, const char *ancestor)
+{
+    char *cand_real = realpath(cand, NULL);
+    char *anc_real = realpath(ancestor, NULL);
+    if (!cand_real || !anc_real) {
+        free(cand_real);
+        free(anc_real);
+        return false;
+    }
+    size_t alen = strlen(anc_real);
+    bool inside = false;
+    if (alen == 1u && anc_real[0] == '/') {
+        inside = cand_real[0] == '/';
+    } else if (strncmp(cand_real, anc_real, alen) == 0 &&
+               (cand_real[alen] == '\0' || cand_real[alen] == '/')) {
+        inside = true;
+    }
+    free(cand_real);
+    free(anc_real);
+    return inside;
 }
 
 static char *unique_copy_path(const char *src_path, const char *dest_dir)
@@ -870,7 +918,7 @@ bool wsap_project_new_file(wsap_project *proj, const char *path)
     if (!proj || !path || !path[0]) {
         return false;
     }
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) {
         return false;
     }
@@ -987,6 +1035,9 @@ static char *xdg_trash_root(void)
 static char *percent_encode_path(const char *path)
 {
     size_t len = strlen(path);
+    if (len > (SIZE_MAX - 1u) / 3u) {
+        return NULL;
+    }
     char *out = malloc(len * 3u + 1u);
     if (!out) {
         return NULL;
@@ -1043,7 +1094,7 @@ bool wsap_project_trash(wsap_project *proj, const char *path)
         dest_file = dest_name ? path_join(files_dir, dest_name) : NULL;
     }
     free(files_dir);
-    if (!dest_name || !dest_file) {
+    if (!dest_name || !dest_file || path_exists(dest_file)) {
         free(dest_name);
         free(dest_file);
         free(info_dir);
@@ -1070,9 +1121,12 @@ bool wsap_project_trash(wsap_project *proj, const char *path)
     char *enc = percent_encode_path(abs_path);
     time_t now = time(NULL);
     struct tm tm_buf;
-    localtime_r(&now, &tm_buf);
     char ts[32];
-    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm_buf);
+    if (localtime_r(&now, &tm_buf)) {
+        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm_buf);
+    } else {
+        snprintf(ts, sizeof(ts), "1970-01-01T00:00:00");
+    }
 
     FILE *fp = enc ? fopen(info_path, "wb") : NULL;
     bool info_ok = false;
@@ -1157,6 +1211,9 @@ bool wsap_project_clipboard_paste(wsap_project *proj,
         return false;
     }
     bool is_dir = path_is_dir(src);
+    if (is_dir && path_is_same_or_descendant(dest_dir, src)) {
+        return false;
+    }
     char *dst = NULL;
     if (proj->clipboard_is_cut) {
         dst = path_join(dest_dir, path_basename(src));
@@ -1251,7 +1308,7 @@ bool wsap_project_redo(wsap_project *proj)
     bool ok = false;
     switch (rec.kind) {
     case UNDO_CREATE_FILE: {
-        int fd = open(rec.dst, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        int fd = open(rec.dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (fd >= 0) {
             close(fd);
             ok = true;
@@ -1302,51 +1359,7 @@ typedef struct gi_list {
 
 static bool gi_glob(const char *pat, const char *str)
 {
-    while (*pat) {
-        if (pat[0] == '*' && pat[1] == '*') {
-            while (pat[0] == '*') {
-                pat++;
-            }
-            if (pat[0] == '/') {
-                pat++;
-            }
-            if (!*pat) {
-                return true;
-            }
-            for (const char *s = str; *s; s++) {
-                if (gi_glob(pat, s)) {
-                    return true;
-                }
-            }
-            return gi_glob(pat, "");
-        }
-        if (*pat == '*') {
-            pat++;
-            for (const char *s = str; ; s++) {
-                if (gi_glob(pat, s)) {
-                    return true;
-                }
-                if (!*s || *s == '/') {
-                    break;
-                }
-            }
-            return false;
-        }
-        if (*pat == '?') {
-            if (!*str || *str == '/') {
-                return false;
-            }
-            pat++;
-            str++;
-            continue;
-        }
-        if (*pat != *str) {
-            return false;
-        }
-        pat++;
-        str++;
-    }
-    return *str == '\0';
+    return wsap_ide_gitignore_glob(pat, str);
 }
 
 static void gi_load(gi_list *list, const char *dir_path, size_t root_len)
@@ -1573,14 +1586,8 @@ void wsap_project_free_file_list(char **paths, size_t count)
 
 static bool spawn_detached_exec(char *const argv[])
 {
-    int err_pipe[2];
-    if (pipe(err_pipe) != 0) {
-        return false;
-    }
-    if (fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC) != 0 ||
-        fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC) != 0) {
-        close(err_pipe[0]);
-        close(err_pipe[1]);
+    int err_pipe[2] = { -1, -1 };
+    if (!wsap_ide_pipe_cloexec(err_pipe)) {
         return false;
     }
 
@@ -1592,6 +1599,9 @@ static bool spawn_detached_exec(char *const argv[])
     }
     if (pid == 0) {
         close(err_pipe[0]);
+        if (!wsap_ide_move_fd_above_stdio(&err_pipe[1])) {
+            _exit(127);
+        }
         pid_t grand = fork();
         if (grand < 0) {
             int err = errno;
@@ -1606,9 +1616,15 @@ static bool spawn_detached_exec(char *const argv[])
         (void)setsid();
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
+            if (devnull != STDIN_FILENO) {
+                (void)wsap_ide_dup2_retry(devnull, STDIN_FILENO);
+            }
+            if (devnull != STDOUT_FILENO) {
+                (void)wsap_ide_dup2_retry(devnull, STDOUT_FILENO);
+            }
+            if (devnull != STDERR_FILENO) {
+                (void)wsap_ide_dup2_retry(devnull, STDERR_FILENO);
+            }
             if (devnull > STDERR_FILENO) {
                 close(devnull);
             }
@@ -1625,7 +1641,10 @@ static bool spawn_detached_exec(char *const argv[])
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     int child_err = 0;
-    ssize_t n = read(err_pipe[0], &child_err, sizeof(child_err));
+    ssize_t n;
+    do {
+        n = read(err_pipe[0], &child_err, sizeof(child_err));
+    } while (n < 0 && errno == EINTR);
     close(err_pipe[0]);
     return n == 0;
 }

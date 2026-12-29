@@ -33,6 +33,7 @@ static void history_release(struct wsap_history_job *job)
 
 void wsap_history_clear(wsap_ide *ide)
 {
+    if (!ide) return;
     history_release(ide->history_job);
     ide->history_job = NULL;
 }
@@ -58,6 +59,7 @@ static void *history_worker(void *data)
 
 void wsap_history_request(wsap_ide *ide, wsap_git_commit_info *commits, size_t count)
 {
+    if (!ide) return;
     const char *root = wsap_git_workdir(ide->git);
     if (!root || !count || !commits || count > WSAP_GRAPH_COMMIT_LIMIT) return;
     struct wsap_history_job *old = ide->history_job;
@@ -117,11 +119,12 @@ void wsap_history_request(wsap_ide *ide, wsap_git_commit_info *commits, size_t c
 
 bool wsap_history_pending(const wsap_ide *ide)
 {
-    return ide->history_job && ide->history_job->applied < ide->history_job->count;
+    return ide && ide->history_job && ide->history_job->applied < ide->history_job->count;
 }
 
 bool wsap_history_poll(wsap_ide *ide, wsap_pane **panes, size_t count)
 {
+    if (!ide) return false;
     struct wsap_history_job *job = ide->history_job;
     if (!job) return false;
     const char *root = wsap_git_workdir(ide->git);

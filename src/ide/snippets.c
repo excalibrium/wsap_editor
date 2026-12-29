@@ -139,6 +139,13 @@ static bool mkdir_p(const char *path)
 
 /* ---- Report diagnostics ---- */
 
+#if defined(__GNUC__) || defined(__clang__)
+#define WSAP_SNIPPET_PRINTF(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#define WSAP_SNIPPET_PRINTF(fmt_idx, arg_idx)
+#endif
+
+WSAP_SNIPPET_PRINTF(2, 3)
 static void report_diag(wsap_vsix_report *report, const char *fmt, ...)
 {
     if (!report || report->diagnostic_count >= WSAP_VSIX_MAX_DIAGNOSTICS) return;
@@ -152,6 +159,7 @@ static void report_diag(wsap_vsix_report *report, const char *fmt, ...)
 
 #ifdef WSAP_HAS_LIBARCHIVE
 
+WSAP_SNIPPET_PRINTF(2, 3)
 static void report_summary(wsap_vsix_report *report, const char *fmt, ...)
 {
     if (!report) return;
@@ -163,6 +171,7 @@ static void report_summary(wsap_vsix_report *report, const char *fmt, ...)
 
 #endif /* WSAP_HAS_LIBARCHIVE */
 
+WSAP_SNIPPET_PRINTF(2, 3)
 static void report_fail(wsap_vsix_report *report, const char *fmt, ...)
 {
     if (!report) return;
@@ -321,12 +330,14 @@ static bool read_regular_file(const char *path, size_t max_bytes,
 {
     *out_data = NULL;
     *out_len = 0u;
-    struct stat st;
-    if (stat(path, &st) != 0) return false;
-    if (!S_ISREG(st.st_mode)) return false;
-    if ((uint64_t)st.st_size > (uint64_t)max_bytes) return false;
     FILE *f = fopen(path, "rb");
     if (!f) return false;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        fclose(f);
+        return false;
+    }
     size_t size = (size_t)st.st_size;
     unsigned char *buf = malloc(size + 1u);
     if (!buf) {
@@ -546,7 +557,7 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
         if (err && err_cap) snprintf(err, err_cap, "Out of memory");
         return false;
     }
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
         if (err && err_cap) snprintf(err, err_cap, "Cannot create snippet store file: %s", strerror(errno));
         free(json);
@@ -565,7 +576,10 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
         }
         written += (size_t)n;
     }
-    if (write_ok && fsync(fd) != 0) write_ok = false;
+    while (write_ok && fsync(fd) != 0) {
+        if (errno == EINTR) continue;
+        write_ok = false;
+    }
     if (close(fd) != 0) write_ok = false;
     if (write_ok && rename(tmp_path, final_path) != 0) write_ok = false;
     if (!write_ok) {
@@ -596,6 +610,7 @@ typedef struct exp_buf {
     char err[WSAP_VSIX_DIAG_CAP];
 } exp_buf;
 
+WSAP_SNIPPET_PRINTF(2, 3)
 static void exp_fail(exp_buf *b, const char *fmt, ...)
 {
     if (b->err[0]) return;
@@ -607,7 +622,7 @@ static void exp_fail(exp_buf *b, const char *fmt, ...)
 
 static bool exp_reserve(exp_buf *b, size_t extra)
 {
-    if (b->len + extra > WSAP_SNIPPET_MAX_BODY) {
+    if (extra > WSAP_SNIPPET_MAX_BODY || b->len > WSAP_SNIPPET_MAX_BODY - extra) {
         exp_fail(b, "Snippet expansion exceeds %u bytes", (unsigned)WSAP_SNIPPET_MAX_BODY);
         return false;
     }
@@ -728,7 +743,9 @@ static bool resolve_variable(const exp_parser *p, const char *name,
         return true;
     }
     if (strcmp(name, "TM_LINE_INDEX") == 0) {
-        snprintf(buf, cap, "%u", ctx ? (unsigned)ctx->column_index : 0u);
+        unsigned line_idx = (ctx && ctx->line_number > 0u)
+            ? (unsigned)(ctx->line_number - 1u) : 0u;
+        snprintf(buf, cap, "%u", line_idx);
         *out = buf;
         return true;
     }
@@ -876,7 +893,7 @@ static bool parse_braced(exp_parser *p, const char *s, size_t len, size_t *pos,
     if (nlen >= sizeof(name)) nlen = sizeof(name) - 1u;
     memcpy(name, s + start_pos, nlen);
     name[nlen] = '\0';
-    char valbuf[32];
+    char valbuf[256];
     const char *val = NULL;
     bool known = resolve_variable(p, name, valbuf, sizeof(valbuf), &val);
     if (i < len && s[i] == '}') {
@@ -918,11 +935,11 @@ static bool parse_braced(exp_parser *p, const char *s, size_t len, size_t *pos,
             return false;
         }
         *pos = j + 1u;
-        if (known) {
+        if (known && val && val[0] != '\0') {
             if (!exp_flush_indent(b)) return false;
             return exp_emit_string(b, val, strlen(val));
         }
-        /* Unknown variable with default: insert the parsed default text. */
+        /* Unknown or empty variable with default: insert the parsed default text. */
         exp_parser subp = *p;
         if (!parse_fragment(&subp, s + i, j - i, depth + 1, true)) return false;
         p->selected_used = subp.selected_used;
@@ -992,7 +1009,7 @@ static bool parse_fragment(exp_parser *p, const char *s, size_t len,
                 if (nlen >= sizeof(name)) nlen = sizeof(name) - 1u;
                 memcpy(name, s + i + 1u, nlen);
                 name[nlen] = '\0';
-                char valbuf[32];
+                char valbuf[256];
                 const char *val = NULL;
                 if (resolve_variable(p, name, valbuf, sizeof(valbuf), &val)) {
                     if (!exp_emit_string(b, val, strlen(val))) return false;
@@ -1139,12 +1156,12 @@ static bool read_entry_bounded(struct archive *ar, struct archive_entry *entry,
             return false;
         }
         if (n == 0) break;
-        if (total + (size_t)n > cap) {
+        if ((size_t)n > cap - total) {
             report_diag(report, "Archive entry %s exceeds %zu bytes", label, max_entry);
             free(buf);
             return false;
         }
-        if (total + (size_t)n > budget[0]) {
+        if ((size_t)n > budget[0]) {
             report_diag(report, "Archive content exceeds %zu-byte read budget",
                         (size_t)WSAP_VSIX_MAX_READ_BUDGET);
             free(buf);
@@ -1334,8 +1351,9 @@ static bool json_text_or_lines(yyjson_val *v, char **out, size_t max_len)
     yyjson_arr_foreach(v, idx, max, line) {
         if (!yyjson_is_str(line)) return false;
         size_t len = strlen(yyjson_get_str(line));
-        if (total + len + 1u > max_len + 1u) return false;
-        total += len + (idx + 1u < max ? 1u : 0u);
+        size_t sep = (idx + 1u < max) ? 1u : 0u;
+        if (len > max_len || sep > max_len - len || total > max_len - len - sep) return false;
+        total += len + sep;
     }
     char *buf = malloc(total + 1u);
     if (!buf) return false;
@@ -1343,7 +1361,7 @@ static bool json_text_or_lines(yyjson_val *v, char **out, size_t max_len)
     yyjson_arr_foreach(v, idx, max, line) {
         const char *s = yyjson_get_str(line);
         size_t len = strlen(s);
-        memcpy(buf + off, s, len);
+        if (len > 0u) memcpy(buf + off, s, len);
         off += len;
         if (idx + 1u < max) buf[off++] = '\n';
     }
@@ -1352,16 +1370,37 @@ static bool json_text_or_lines(yyjson_val *v, char **out, size_t max_len)
     return true;
 }
 
-static bool json_first_prefix(yyjson_val *v, char **out)
+static void free_prefix_list(char **prefixes, size_t count)
 {
-    *out = NULL;
+    if (!prefixes) return;
+    for (size_t i = 0u; i < count; i++) free(prefixes[i]);
+    free(prefixes);
+}
+
+static bool json_collect_prefixes(yyjson_val *v, char ***out_prefixes, size_t *out_count)
+{
+    *out_prefixes = NULL;
+    *out_count = 0u;
     if (yyjson_is_str(v)) {
         const char *s = yyjson_get_str(v);
         if (!s || !s[0]) return false;
-        *out = strdup(s);
-        return *out != NULL;
+        char **list = malloc(sizeof(*list));
+        if (!list) return false;
+        list[0] = strdup(s);
+        if (!list[0]) {
+            free(list);
+            return false;
+        }
+        *out_prefixes = list;
+        *out_count = 1u;
+        return true;
     }
     if (!yyjson_is_arr(v)) return false;
+    size_t arr_len = yyjson_arr_size(v);
+    if (arr_len == 0u) return false;
+    char **list = calloc(arr_len, sizeof(*list));
+    if (!list) return false;
+    size_t count = 0u;
     size_t idx = 0u;
     size_t max = 0u;
     yyjson_val *item = NULL;
@@ -1369,10 +1408,28 @@ static bool json_first_prefix(yyjson_val *v, char **out)
         if (!yyjson_is_str(item)) continue;
         const char *s = yyjson_get_str(item);
         if (!s || !s[0]) continue;
-        *out = strdup(s);
-        return *out != NULL;
+        bool dup = false;
+        for (size_t k = 0u; k < count; k++) {
+            if (strcmp(list[k], s) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        list[count] = strdup(s);
+        if (!list[count]) {
+            free_prefix_list(list, count);
+            return false;
+        }
+        count++;
     }
-    return false;
+    if (count == 0u) {
+        free(list);
+        return false;
+    }
+    *out_prefixes = list;
+    *out_count = count;
+    return true;
 }
 
 static bool json_scope_string(yyjson_val *v, char *out, size_t cap)
@@ -1407,7 +1464,10 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
                                wsap_snippet_list *list,
                                wsap_vsix_report *report)
 {
-    yyjson_doc *doc = yyjson_read((const char *)data, len, 0);
+    yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS |
+                             YYJSON_READ_ALLOW_TRAILING_COMMAS |
+                             YYJSON_READ_ALLOW_BOM;
+    yyjson_doc *doc = yyjson_read((const char *)data, len, flags);
     if (!doc) {
         report_diag(report, "Skipped %s: invalid JSON", cf->archive_path);
         return false;
@@ -1421,7 +1481,8 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
     yyjson_obj_iter iter = yyjson_obj_iter_with(root);
     yyjson_val *key = NULL;
     size_t added = 0u;
-    while ((key = yyjson_obj_iter_next(&iter))) {
+    bool limit_hit = false;
+    while (!limit_hit && (key = yyjson_obj_iter_next(&iter))) {
         yyjson_val *val = yyjson_obj_iter_get_val(key);
         const char *key_name = yyjson_get_str(key);
         if (!key_name || !yyjson_is_obj(val)) {
@@ -1433,7 +1494,8 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
                         (unsigned)WSAP_VSIX_MAX_SNIPPETS);
             break;
         }
-        char *prefix = NULL;
+        char **prefixes = NULL;
+        size_t prefix_count = 0u;
         char *body = NULL;
         char *description = NULL;
         yyjson_val *v_prefix = yyjson_obj_get(val, "prefix");
@@ -1441,16 +1503,15 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
         yyjson_val *v_desc = yyjson_obj_get(val, "description");
         yyjson_val *v_scope = yyjson_obj_get(val, "scope");
         char scope[WSAP_VSIX_MAX_SCOPE];
-        if (!json_first_prefix(v_prefix, &prefix)) {
+        if (!json_collect_prefixes(v_prefix, &prefixes, &prefix_count)) {
             report_diag(report, "Skipped snippet '%s' in %s: missing prefix",
                         key_name, cf->archive_path);
-            free(prefix);
             continue;
         }
         if (!json_text_or_lines(v_body, &body, WSAP_SNIPPET_MAX_BODY) || !body[0]) {
             report_diag(report, "Skipped snippet '%s' in %s: invalid or oversized body",
                         key_name, cf->archive_path);
-            free(prefix);
+            free_prefix_list(prefixes, prefix_count);
             free(body);
             continue;
         }
@@ -1462,32 +1523,38 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
         if (!description || !json_scope_string(v_scope, scope, sizeof(scope))) {
             report_diag(report, "Skipped snippet '%s' in %s: invalid scope",
                         key_name, cf->archive_path);
-            free(prefix);
+            free_prefix_list(prefixes, prefix_count);
             free(body);
             free(description);
             continue;
         }
-        wsap_snippet s = {
-            .extension_id = (char *)ext_id,
-            .extension_name = (char *)ext_name,
-            .language = (char *)cf->language,
-            .scope = scope,
-            .name = (char *)key_name,
-            .prefix = prefix,
-            .description = description,
-            .body = body,
-        };
-        if (!snippet_list_push(list, &s)) {
-            report_diag(report, "Out of memory loading snippet '%s'", key_name);
-            free(prefix);
-            free(body);
-            free(description);
-            break;
+        for (size_t pi = 0u; pi < prefix_count; pi++) {
+            if (list->count >= WSAP_VSIX_MAX_SNIPPETS) {
+                report_diag(report, "Reached %u-snippet limit; remaining snippets ignored",
+                            (unsigned)WSAP_VSIX_MAX_SNIPPETS);
+                limit_hit = true;
+                break;
+            }
+            wsap_snippet s = {
+                .extension_id = (char *)ext_id,
+                .extension_name = (char *)ext_name,
+                .language = (char *)cf->language,
+                .scope = scope,
+                .name = (char *)key_name,
+                .prefix = prefixes[pi],
+                .description = description,
+                .body = body,
+            };
+            if (!snippet_list_push(list, &s)) {
+                report_diag(report, "Out of memory loading snippet '%s'", key_name);
+                limit_hit = true;
+                break;
+            }
+            added++;
         }
-        free(prefix);
+        free_prefix_list(prefixes, prefix_count);
         free(body);
         free(description);
-        added++;
     }
     yyjson_doc_free(doc);
     return added > 0u;
@@ -1609,7 +1676,8 @@ bool wsap_vsix_install_local(const char *vsix_path, const char *dest_dir,
         if (!report->summary[0]) report_summary(report, "VSIX package.json not found");
         return false;
     }
-    yyjson_doc *pkg_doc = yyjson_read((const char *)pkg_data, pkg_len, 0);
+    yyjson_doc *pkg_doc = yyjson_read((const char *)pkg_data, pkg_len,
+                                      YYJSON_READ_ALLOW_BOM);
     free(pkg_data);
     if (!pkg_doc) {
         report_fail(report, "VSIX package.json contains invalid JSON");

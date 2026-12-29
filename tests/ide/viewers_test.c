@@ -1,18 +1,27 @@
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 
 #include "ide/viewers.h"
+#include "../test_support.h"
 
 #include <assert.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef WSAP_HAS_LIBPNG
 #include <png.h>
+#endif
+#ifdef WSAP_HAS_LIBJPEG
+#include <jpeglib.h>
 #endif
 
 static void test_markdown(void)
@@ -275,12 +284,215 @@ static void test_images_and_svg(void)
     assert(view.zoom == 1.0);
 }
 
+static void test_table_extreme_deltas(void)
+{
+    const char *csv = "a,b\n1,2\n";
+    wsap_table_doc doc = { 0 };
+    assert(wsap_table_parse(csv, strlen(csv), 0, &doc));
+    wsap_table_move_cell(&doc, INT64_MAX, INT64_MAX);
+    assert(doc.focus_row == 1 && doc.focus_col == 1);
+    wsap_table_move_cell(&doc, INT64_MIN, INT64_MIN);
+    assert(doc.focus_row == 0 && doc.focus_col == 0);
+    wsap_table_free(&doc);
+}
+
+static void test_ppm_and_file_validation(void)
+{
+    struct wsap_image img = { 0 };
+
+    /* Reject 32-bit wraparound, negative dimensions, and truncated PPM data. */
+    const char *bad_wrap = "P6\n4294967297 1\n255\n\x01\x02\x03";
+    assert(!wsap_image_decode((const uint8_t *)bad_wrap, strlen(bad_wrap), &img));
+    assert(img.rgba == NULL);
+
+    const char *bad_neg = "P6\n-1 1\n255\n\x01\x02\x03";
+    assert(!wsap_image_decode((const uint8_t *)bad_neg, strlen(bad_neg), &img));
+
+    const char *bad_trunc = "P6\n2 2\n255\n\x01\x02";
+    assert(!wsap_image_decode((const uint8_t *)bad_trunc, strlen(bad_trunc), &img));
+
+    /* Samples above maxval clamp to 255 without UB. */
+    const uint8_t clamp_ppm[] = {
+        'P', '6', '\n', '1', ' ', '1', '\n', '1', '0', '\n', 255, 5, 0
+    };
+    assert(wsap_image_decode(clamp_ppm, sizeof(clamp_ppm), &img));
+    assert(img.width == 1 && img.height == 1);
+    assert(img.rgba[0] == 255 && img.rgba[1] == 127 && img.rgba[2] == 0 && img.rgba[3] == 255);
+    wsap_image_free(&img);
+
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "viewers");
+
+    /* Directory, empty file, bad-magic file, and oversized sparse file must all fail cleanly. */
+    assert(!wsap_image_load_file(root, &img));
+    assert(img.rgba == NULL);
+
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "empty.bin");
+    test_write_string(path, "");
+    assert(!wsap_image_load_file(path, &img));
+
+    test_path_join(path, sizeof(path), root, "not_image.txt");
+    test_write_string(path, "plain text is not an image format");
+    assert(!wsap_image_load_file(path, &img));
+
+    test_path_join(path, sizeof(path), root, "huge.bin");
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    assert(fd >= 0);
+    assert(ftruncate(fd, (off_t)(65u * 1024u * 1024u)) == 0);
+    close(fd);
+    assert(!wsap_image_load_file(path, &img));
+
+    test_path_join(path, sizeof(path), root, "valid.ppm");
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(clamp_ppm, 1, sizeof(clamp_ppm), fp) == sizeof(clamp_ppm));
+    assert(fclose(fp) == 0);
+    assert(wsap_image_load_file(path, &img));
+    assert(img.width == 1 && img.height == 1);
+    wsap_image_free(&img);
+
+    test_temp_dir_remove(root);
+}
+
+#ifdef WSAP_HAS_LIBJPEG
+#if defined(__SANITIZE_THREAD__)
+#define WSAP_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define WSAP_TEST_TSAN 1
+#else
+#define WSAP_TEST_TSAN 0
+#endif
+#else
+#define WSAP_TEST_TSAN 0
+#endif
+
+static void test_jpeg_setjmp_recovery(void)
+{
+    /* Compress a valid 4x4 RGB JPEG in memory so we can test both valid decoding
+     * and corruption/truncation triggering libjpeg's setjmp/longjmp error path. */
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    unsigned char *jbuf = NULL;
+    unsigned long jlen = 0;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, &jbuf, &jlen);
+    cinfo.image_width = 4;
+    cinfo.image_height = 4;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    jpeg_start_compress(&cinfo, TRUE);
+    unsigned char rgb_row[4 * 3];
+    for (size_t i = 0; i < sizeof(rgb_row); i += 3) {
+        rgb_row[i] = 200;
+        rgb_row[i + 1] = 100;
+        rgb_row[i + 2] = 50;
+    }
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row_ptr = rgb_row;
+        jpeg_write_scanlines(&cinfo, &row_ptr, 1);
+    }
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    assert(jbuf != NULL && jlen > 32);
+
+    struct wsap_image img = { 0 };
+    assert(wsap_image_decode(jbuf, (size_t)jlen, &img));
+    assert(img.width == 4 && img.height == 4 && img.rgba != NULL);
+    wsap_image_free(&img);
+
+#if !WSAP_TEST_TSAN
+    /* ThreadSanitizer on glibc 2.44 aborts inside libtsan's longjmp interceptor
+     * ("can't find longjmp buf") on any longjmp; run error-recovery cases in
+     * normal, ASan, and UBSan builds where setjmp/longjmp safety is checked. */
+
+    /* Corrupt header triggers longjmp before row allocation. */
+    static const uint8_t bad_hdr[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01 };
+    assert(!wsap_image_decode(bad_hdr, sizeof(bad_hdr), &img));
+    assert(img.rgba == NULL);
+
+    /* Corrupt SOF0 dimensions to 0xFFFF x 0xFFFF -> rejected cleanly without UB. */
+    unsigned char *mut = malloc(jlen);
+    assert(mut != NULL);
+    memcpy(mut, jbuf, jlen);
+    for (unsigned long i = 0; i + 8 < jlen; i++) {
+        if (mut[i] == 0xFF && mut[i + 1] == 0xC0) {
+            mut[i + 5] = 0xFF;
+            mut[i + 6] = 0xFF;
+            mut[i + 7] = 0xFF;
+            mut[i + 8] = 0xFF;
+            break;
+        }
+    }
+    assert(!wsap_image_decode(mut, (size_t)jlen, &img));
+    assert(img.rgba == NULL);
+
+    /* Corrupt SOF0 component sampling factor to 0x00 -> triggers longjmp in start_decompress. */
+    memcpy(mut, jbuf, jlen);
+    for (unsigned long i = 0; i + 12 < jlen; i++) {
+        if (mut[i] == 0xFF && mut[i + 1] == 0xC0) {
+            mut[i + 11] = 0x00;
+            break;
+        }
+    }
+    assert(!wsap_image_decode(mut, (size_t)jlen, &img));
+    assert(img.rgba == NULL);
+
+    /* Corrupt SOS segment length right before scan data to force longjmp cleanly. */
+    memcpy(mut, jbuf, jlen);
+    for (unsigned long i = 0; i + 4 < jlen; i++) {
+        if (mut[i] == 0xFF && mut[i + 1] == 0xDA) {
+            mut[i + 2] = 0x00;
+            mut[i + 3] = 0x01; /* invalid length < 2 triggers ERREXIT */
+            break;
+        }
+    }
+    assert(!wsap_image_decode(mut, (size_t)jlen, &img));
+    assert(img.rgba == NULL);
+
+    free(mut);
+#endif
+    free(jbuf);
+}
+#endif
+
+static void test_svg_extreme_dims(void)
+{
+    const char *nonfinite_svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"inf\" height=\"nan\"/>";
+    wsap_svg_info info;
+    assert(wsap_svg_parse_info(nonfinite_svg, strlen(nonfinite_svg), &info));
+    assert(!info.has_width && !info.has_height);
+
+#ifdef WSAP_HAS_RSVG
+    struct wsap_image img = { 0 };
+    const char *huge_svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1e30\" height=\"1e30\"/>";
+    assert(!wsap_svg_rasterize((const uint8_t *)huge_svg, strlen(huge_svg), 0, 0, &img));
+    assert(img.rgba == NULL);
+
+    const char *over_cap_svg =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100000\" height=\"100000\"/>";
+    assert(!wsap_svg_rasterize((const uint8_t *)over_cap_svg, strlen(over_cap_svg), 0, 0, &img));
+    assert(img.rgba == NULL);
+#endif
+}
+
 int main(void)
 {
     test_markdown();
     test_markdown_nesting();
     test_table();
+    test_table_extreme_deltas();
     test_images_and_svg();
+    test_ppm_and_file_validation();
+#ifdef WSAP_HAS_LIBJPEG
+    test_jpeg_setjmp_recovery();
+#endif
+    test_svg_extreme_dims();
     printf("PASS: viewers tests\n");
     return 0;
 }

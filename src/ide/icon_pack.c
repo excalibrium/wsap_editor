@@ -491,12 +491,12 @@ static bool rm_rf(const char *path)
 
 static bool copy_file_contents(const char *src, const char *dst, mode_t mode)
 {
-    int in_fd = open(src, O_RDONLY);
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
     if (in_fd < 0) {
         return false;
     }
     mode_t safe_mode = (mode & 0111) ? 0755 : 0644;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, safe_mode);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, safe_mode);
     if (out_fd < 0) {
         close(in_fd);
         return false;
@@ -582,7 +582,7 @@ static bool copy_tree_safe(const char *src_root_real,
         } else if (S_ISLNK(st.st_mode)) {
             char link_target[PATH_MAX];
             ssize_t ln = readlink(sp, link_target, sizeof(link_target) - 1u);
-            if (ln < 0) {
+            if (ln <= 0) {
                 snprintf(err, err_cap, "Failed to read symbolic link");
                 ok = false;
             } else {
@@ -651,7 +651,7 @@ static bool validate_extracted_tree_inner(const char *root_real,
             char link_target[PATH_MAX];
             ssize_t ln = readlink(p, link_target, sizeof(link_target) - 1u);
             char *resolved = realpath(p, NULL);
-            if (ln < 0 || link_target[0] == '/' || !resolved ||
+            if (ln <= 0 || link_target[0] == '/' || !resolved ||
                 !is_path_within(root_real, resolved)) {
                 snprintf(err, err_cap, "Archive rejected: unsafe symbolic link");
                 ok = false;
@@ -694,7 +694,7 @@ static char *read_file_all(const char *path, size_t max_bytes, size_t *out_len)
         fclose(f);
         return NULL;
     }
-    if ((uint64_t)st.st_size > max_bytes) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
         fclose(f);
         return NULL;
     }
@@ -724,7 +724,9 @@ static yyjson_doc *parse_json_file(const char *path)
     if (!buf) {
         return NULL;
     }
-    yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS;
+    yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS |
+                             YYJSON_READ_ALLOW_TRAILING_COMMAS |
+                             YYJSON_READ_ALLOW_BOM;
     yyjson_doc *doc = yyjson_read_opts(buf, len, flags, NULL, NULL);
     free(buf);
     return doc;

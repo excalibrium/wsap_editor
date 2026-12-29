@@ -64,6 +64,7 @@ struct wsap_breakpoints {
     struct wsap_breakpoint *items;
     size_t count;
     size_t capacity;
+    uint64_t generation;
 };
 
 /* Classification of an inline inlay hint annotation. */
@@ -86,6 +87,7 @@ struct wsap_inlay_hints {
     struct wsap_inlay_hint *items;
     size_t count;
     size_t capacity;
+    uint64_t generation;
 };
 
 /* Change category for a version-control diff hunk. */
@@ -107,6 +109,7 @@ struct wsap_diff_hunks {
     struct wsap_diff_hunk *items;
     size_t count;
     size_t capacity;
+    uint64_t generation;
 };
 
 /* Cached blame metadata for a single zero-based line index. */

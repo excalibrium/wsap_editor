@@ -456,6 +456,43 @@ int main(void)
     assert(snap.count == 1u && strcmp(snap.hits[0].name, "alpha_hidden") == 0);
     wsap_symbol_snapshot_free(&snap);
 
+    /* 13. Pathological multi-wildcard .gitignore patterns must stay linear/polynomial
+     *     and long queries (> 256 bytes) must use heap fallback cleanly. */
+    char root3[PATH_MAX];
+    test_temp_dir_create(root3, sizeof(root3), "symbol-index-glob");
+    snprintf(p, sizeof(p), "%s/.gitignore", root3);
+    test_write_string(p,
+        "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b\n"
+        "**a**a**a**a**a**a**a**a**a**a**b\n"
+        "a/**/secret.py\n");
+    snprintf(p, sizeof(p), "%s/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.py", root3);
+    test_write_string(p, "def PathologicalKeepSym():\n    pass\n");
+    snprintf(p, sizeof(p), "%s/a/x/y", root3);
+    test_mkdir_p(p);
+    snprintf(p, sizeof(p), "%s/a/secret.py", root3);
+    test_write_string(p, "def SecretZeroDirSym():\n    pass\n");
+    snprintf(p, sizeof(p), "%s/a/x/y/secret.py", root3);
+    test_write_string(p, "def SecretNestedDirSym():\n    pass\n");
+
+    const char *roots3[1] = { root3 };
+    wsap_symbol_index_set_roots(idx, roots3, 1u);
+    double glob_ms = query_timed_ms(idx, &seq, "PathologicalKeepSym", NULL, &snap);
+    assert(snap.count == 1u);
+    assert(strcmp(snap.hits[0].name, "PathologicalKeepSym") == 0);
+    assert(glob_ms < 2000.0);
+    wsap_symbol_snapshot_free(&snap);
+
+    (void)query_timed_ms(idx, &seq, "Secret", NULL, &snap);
+    assert(snap.count == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
+    char long_q[301];
+    memset(long_q, 'z', 300);
+    long_q[300] = '\0';
+    (void)query_timed_ms(idx, &seq, long_q, NULL, &snap);
+    assert(snap.count == 0u);
+    wsap_symbol_snapshot_free(&snap);
+
     /* Clearing roots produces empty results cleanly. */
     wsap_symbol_index_set_roots(idx, NULL, 0u);
     (void)query_timed_ms(idx, &seq, "alpha_only", NULL, &snap);
@@ -482,8 +519,10 @@ int main(void)
            narrow_ms, (double)narrow_worker_ns / 1e6);
     printf("  single-path save invalidation:   wall=%.2f ms  worker=%.3f ms\n",
            single_path_ms, (double)single_path_worker_ns / 1e6);
+    printf("  pathological gitignore glob:     wall=%.2f ms\n", glob_ms);
 
     wsap_symbol_index_destroy(idx);
+    test_temp_dir_remove(root3);
     test_temp_dir_remove(root2);
     test_temp_dir_remove(root);
     return 0;

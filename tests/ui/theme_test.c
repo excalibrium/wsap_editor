@@ -282,8 +282,97 @@ static void test_web_themes(void)
 
 #endif
 
+#ifdef WSAP_HAS_LIBARCHIVE
+
+static void test_import_streaming_and_limits(void)
+{
+    /* Streaming ZIP members omit size in local headers (data descriptors). */
+    char zip_buf[262144];
+    size_t zip_used = 0u;
+    struct archive *a = archive_write_new();
+    assert(a);
+    assert(archive_write_set_format_zip(a) == ARCHIVE_OK);
+    assert(archive_write_open_memory(a, zip_buf, sizeof(zip_buf), &zip_used) == ARCHIVE_OK);
+
+    const char *pkg_json =
+        "{\"contributes\":{\"themes\":["
+        "{\"label\":\"StreamDark\",\"uiTheme\":\"vs-dark\",\"path\":\"./theme.json\"}]}}";
+    struct archive_entry *e = archive_entry_new();
+    assert(e);
+    archive_entry_set_pathname(e, "extension/package.json");
+    archive_entry_set_filetype(e, AE_IFREG);
+    archive_entry_set_perm(e, 0644);
+    assert(archive_write_header(a, e) == ARCHIVE_OK);
+    assert(archive_write_data(a, pkg_json, strlen(pkg_json)) == (la_ssize_t)strlen(pkg_json));
+    archive_entry_free(e);
+
+    /* Pad theme JSON past 64 KiB so deflate decompression spans multiple reads. */
+    size_t pad_len = 70000u;
+    char *big_json = malloc(pad_len + 256u);
+    assert(big_json);
+    size_t head = (size_t)snprintf(big_json, 256u,
+        "{\"colors\":{\"editor.background\":\"#223344\",\"editor.foreground\":\"#eeddcc\"},"
+        "\"pad\":\"");
+    memset(big_json + head, 'x', pad_len);
+    size_t tail = (size_t)snprintf(big_json + head + pad_len, 32u, "\"}");
+    size_t total_len = head + pad_len + tail;
+
+    e = archive_entry_new();
+    assert(e);
+    archive_entry_set_pathname(e, "extension/theme.json");
+    archive_entry_set_filetype(e, AE_IFREG);
+    archive_entry_set_perm(e, 0644);
+    assert(archive_write_header(a, e) == ARCHIVE_OK);
+    assert(archive_write_data(a, big_json, total_len) == (la_ssize_t)total_len);
+    archive_entry_free(e);
+    assert(archive_write_free(a) == ARCHIVE_OK);
+    free(big_json);
+
+    wsap_theme_entry *imported = wsap_theme_import(zip_buf, zip_used, false, "Open VSX · stream");
+    assert(imported && !imported->next);
+    assert(strcmp(imported->name, "StreamDark") == 0);
+    assert(wui_tk_color_to_argb32(imported->theme.bg) == 0xff223344u);
+    wsap_theme_entries_free(imported);
+
+    /* Oversized single JSON (> 2 MiB) must be rejected cleanly. */
+    size_t huge_len = 2u * 1024u * 1024u + 64u;
+    char *huge_json = malloc(huge_len + 64u);
+    assert(huge_json);
+    size_t hprefix = (size_t)snprintf(huge_json, 64u, "{\"themes\":[{\"pad\":\"");
+    memset(huge_json + hprefix, 'a', huge_len);
+    size_t hsuffix = (size_t)snprintf(huge_json + hprefix + huge_len, 32u, "\"}]}");
+    size_t huge_total = hprefix + huge_len + hsuffix;
+
+    size_t gz_cap = 256u * 1024u;
+    char *gz_buf = malloc(gz_cap);
+    assert(gz_buf);
+    size_t gz_used = 0u;
+    a = archive_write_new();
+    assert(a);
+    assert(archive_write_set_format_pax_restricted(a) == ARCHIVE_OK);
+    assert(archive_write_add_filter_gzip(a) == ARCHIVE_OK);
+    assert(archive_write_open_memory(a, gz_buf, gz_cap, &gz_used) == ARCHIVE_OK);
+    e = archive_entry_new();
+    assert(e);
+    archive_entry_set_pathname(e, "themes/huge.json");
+    archive_entry_set_filetype(e, AE_IFREG);
+    archive_entry_set_perm(e, 0644);
+    archive_entry_set_size(e, (la_int64_t)huge_total);
+    assert(archive_write_header(a, e) == ARCHIVE_OK);
+    assert(archive_write_data(a, huge_json, huge_total) == (la_ssize_t)huge_total);
+    archive_entry_free(e);
+    assert(archive_write_free(a) == ARCHIVE_OK);
+    free(huge_json);
+
+    assert(wsap_theme_import(gz_buf, gz_used, true, "Zed · huge") == NULL);
+    free(gz_buf);
+}
+
+#endif
+
 static void test_library(void)
 {
+    assert(wsap_theme_entry_new(NULL, "Test", "Zed · test") == NULL);
     wsap_theme_entry *list = NULL;
     wsap_theme_entry *entry = wsap_theme_entry_new(wsap_theme_at(0), "Test", "Zed · test");
     assert(entry && wsap_theme_install(&list, entry));
@@ -318,7 +407,9 @@ int main(void)
 #endif
     test_library();
     assert(!wsap_theme_import("invalid", 7, true, "Zed"));
+    assert(!wsap_theme_import("invalid", 7, true, NULL));
 #ifdef WSAP_HAS_LIBARCHIVE
+    test_import_streaming_and_limits();
     test_web_themes();
 #else
     wsap_ide ide;

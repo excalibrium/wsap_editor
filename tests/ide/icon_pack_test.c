@@ -16,12 +16,16 @@
 #include <unistd.h>
 
 #include "ide/icon_pack.h"
+#include "ide/subprocess.h"
 #include "../test_support.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
 static void fmt_path(char *buf, size_t cap, const char *fmt, ...)
 {
     va_list ap;
@@ -550,6 +554,46 @@ int main(void)
     assert(ends_with(wsap_icon_pack_resolve_file(big, "x.E2199"), "/big_pack/item.svg"));
     assert(wsap_icon_pack_resolve_file(big, "x.missing") == NULL);
     wsap_icon_pack_destroy(big);
+
+    /* Subprocess regression checks: invalid args, SIZE_MAX cap, and closed stdio FDs
+     * where pipe_fds[1] lands directly on STDOUT_FILENO. */
+    {
+        char *out = NULL;
+        size_t out_len = 0u;
+        int exit_code = -1;
+        assert(!wsap_run_cmd(NULL, &out, &out_len, 1024u, &exit_code));
+
+        char *const ok_argv[] = { (char *)"/bin/sh", (char *)"-c",
+                                  (char *)"printf 'subproc-ok'", NULL };
+        assert(wsap_run_cmd(ok_argv, &out, &out_len, SIZE_MAX, &exit_code));
+        assert(exit_code == 0 && out != NULL && out_len == 10u && strcmp(out, "subproc-ok") == 0);
+        free(out);
+
+        /* Output reaching max_bytes must fail cleanly without leaking buffer. */
+        out = NULL;
+        out_len = 0u;
+        assert(!wsap_run_cmd(ok_argv, &out, &out_len, 4u, &exit_code));
+        assert(out == NULL && out_len == 0u);
+
+        /* Close STDIN and STDOUT temporarily so the child pipe gets FD 0 and FD 1. */
+        fflush(stdout);
+        int saved_in = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+        int saved_out = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+        assert(saved_in >= 3 && saved_out >= 3);
+        assert(close(STDIN_FILENO) == 0);
+        assert(close(STDOUT_FILENO) == 0);
+        out = NULL;
+        out_len = 0u;
+        exit_code = -1;
+        bool fd_ok = wsap_run_cmd(ok_argv, &out, &out_len, 1024u, &exit_code);
+        assert(dup2(saved_in, STDIN_FILENO) == STDIN_FILENO);
+        assert(dup2(saved_out, STDOUT_FILENO) == STDOUT_FILENO);
+        close(saved_in);
+        close(saved_out);
+        assert(fd_ok && exit_code == 0 && out != NULL &&
+               out_len == 10u && strcmp(out, "subproc-ok") == 0);
+        free(out);
+    }
 
     free(packs_dir);
     test_temp_dir_remove(root);

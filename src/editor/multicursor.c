@@ -2016,14 +2016,15 @@ size_t wsap_cursors_select_all_matches(struct wsap_cursors *cursors,
 /* --- Multi-cursor edit helpers --- */
 
 static void shift_cursors_after(struct wsap_cursors *cursors, size_t start_idx,
-                                int64_t delta)
+                                uint64_t ins_len, uint64_t remove)
 {
     for (size_t j = start_idx; j < cursors->count; j++) {
-        if (delta >= 0) {
-            cursors->items[j].anchor += (uint64_t)delta;
-            cursors->items[j].head += (uint64_t)delta;
+        if (ins_len >= remove) {
+            uint64_t add = ins_len - remove;
+            cursors->items[j].anchor += add;
+            cursors->items[j].head += add;
         } else {
-            uint64_t sub = (uint64_t)(-delta);
+            uint64_t sub = remove - ins_len;
             cursors->items[j].anchor =
                 cursors->items[j].anchor > sub ? cursors->items[j].anchor - sub : 0;
             cursors->items[j].head =
@@ -2049,11 +2050,10 @@ static bool apply_cursor_replace(struct wsap_cursors *cursors,
                                  ins_len)) {
         return false;
     }
-    int64_t delta = (int64_t)ins_len - (int64_t)remove;
     cursors->items[idx].anchor = new_anchor;
     cursors->items[idx].head = new_head;
     cursors->items[idx].has_preferred_col = false;
-    shift_cursors_after(cursors, idx + 1, delta);
+    shift_cursors_after(cursors, idx + 1, ins_len, remove);
     return true;
 }
 
@@ -3194,18 +3194,18 @@ bool wsap_edit_join_lines(struct wsap_cursors *cursors,
                 ok = false;
                 break;
             }
-            int64_t delta = (int64_t)rep_len - (int64_t)(rm_end - rm_start);
+            uint64_t rm_len = rm_end - rm_start;
             for (size_t c = 0; c < cursors->count; c++) {
                 struct wsap_cursor *cur_c = &cursors->items[c];
                 if (cur_c->anchor > rm_start) {
                     cur_c->anchor = cur_c->anchor <= rm_end
                                         ? rm_start
-                                        : (uint64_t)((int64_t)cur_c->anchor + delta);
+                                        : cur_c->anchor - rm_len + rep_len;
                 }
                 if (cur_c->head > rm_start) {
                     cur_c->head = cur_c->head <= rm_end
                                       ? rm_start
-                                      : (uint64_t)((int64_t)cur_c->head + delta);
+                                      : cur_c->head - rm_len + rep_len;
                 }
             }
         }
@@ -3862,8 +3862,9 @@ void wsap_breakpoints_free(struct wsap_breakpoints *bp)
 
 void wsap_breakpoints_clear(struct wsap_breakpoints *bp)
 {
-    if (bp) {
+    if (bp && bp->count > 0) {
         bp->count = 0;
+        bp->generation++;
     }
 }
 
@@ -3888,19 +3889,25 @@ bool wsap_breakpoints_toggle(struct wsap_breakpoints *bp, uint32_t line)
     }
     size_t idx = bp_lower_bound(bp, line);
     if (idx < bp->count && bp->items[idx].line == line) {
-        memmove(&bp->items[idx], &bp->items[idx + 1],
-                (bp->count - idx - 1) * sizeof(*bp->items));
+        if (idx + 1 < bp->count) {
+            memmove(&bp->items[idx], &bp->items[idx + 1],
+                    (bp->count - idx - 1) * sizeof(*bp->items));
+        }
         bp->count--;
+        bp->generation++;
         return false;
     }
     if (!grow_array((void **)&bp->items, &bp->capacity, bp->count + 1,
                     sizeof(*bp->items))) {
         return false;
     }
-    memmove(&bp->items[idx + 1], &bp->items[idx],
-            (bp->count - idx) * sizeof(*bp->items));
+    if (idx < bp->count) {
+        memmove(&bp->items[idx + 1], &bp->items[idx],
+                (bp->count - idx) * sizeof(*bp->items));
+    }
     bp->items[idx] = (struct wsap_breakpoint){.line = line, .enabled = true};
     bp->count++;
+    bp->generation++;
     return true;
 }
 
@@ -3914,7 +3921,10 @@ bool wsap_breakpoints_set_enabled(struct wsap_breakpoints *bp, uint32_t line,
     if (idx >= bp->count || bp->items[idx].line != line) {
         return false;
     }
-    bp->items[idx].enabled = enabled;
+    if (bp->items[idx].enabled != enabled) {
+        bp->items[idx].enabled = enabled;
+        bp->generation++;
+    }
     return true;
 }
 
@@ -3930,6 +3940,7 @@ bool wsap_breakpoints_set_log(struct wsap_breakpoints *bp, uint32_t line,
     }
     copy_bounded(bp->items[idx].log_message,
                  sizeof(bp->items[idx].log_message), msg);
+    bp->generation++;
     return true;
 }
 
@@ -4006,8 +4017,9 @@ void wsap_inlay_hints_free(struct wsap_inlay_hints *hints)
 
 void wsap_inlay_hints_clear(struct wsap_inlay_hints *hints)
 {
-    if (hints) {
+    if (hints && hints->count > 0) {
         hints->count = 0;
+        hints->generation++;
     }
 }
 
@@ -4037,6 +4049,7 @@ bool wsap_inlay_hints_add(struct wsap_inlay_hints *hints, uint32_t line,
     h->byte_col = byte_col;
     h->kind = (uint8_t)kind;
     copy_bounded(h->label, sizeof(h->label), label);
+    hints->generation++;
     return true;
 }
 
@@ -4080,8 +4093,9 @@ void wsap_diff_hunks_free(struct wsap_diff_hunks *hunks)
 
 void wsap_diff_hunks_clear(struct wsap_diff_hunks *hunks)
 {
-    if (hunks) {
+    if (hunks && hunks->count > 0) {
         hunks->count = 0;
+        hunks->generation++;
     }
 }
 
@@ -4106,6 +4120,7 @@ bool wsap_diff_hunks_add(struct wsap_diff_hunks *hunks, uint32_t start_line,
         .kind = (uint8_t)kind,
     };
     hunks->count++;
+    hunks->generation++;
     return true;
 }
 
@@ -4118,7 +4133,7 @@ bool wsap_diff_hunks_kind_for_line(const struct wsap_diff_hunks *hunks,
     for (size_t i = 0; i < hunks->count; i++) {
         const struct wsap_diff_hunk *h = &hunks->items[i];
         uint32_t span = h->count ? h->count : 1;
-        if (line >= h->start_line && line < h->start_line + span) {
+        if (line >= h->start_line && line - h->start_line < span) {
             if (out_kind) {
                 *out_kind = h->kind;
             }
@@ -4223,8 +4238,10 @@ bool wsap_blame_set(struct wsap_blame_info *blame,
                     sizeof(*blame->items))) {
         return false;
     }
-    memmove(&blame->items[idx + 1], &blame->items[idx],
-            (blame->count - idx) * sizeof(*blame->items));
+    if (idx < blame->count) {
+        memmove(&blame->items[idx + 1], &blame->items[idx],
+                (blame->count - idx) * sizeof(*blame->items));
+    }
     blame->items[idx] = *entry;
     blame->count++;
     return true;
@@ -4421,7 +4438,7 @@ size_t wsap_wrap_line(const char *utf8, size_t byte_len, uint32_t max_cols,
                 break;
             }
             uint32_t w = (cp == '\t') ? (tab_size - (col % tab_size)) : 1u;
-            if (seg_cols > 0 && seg_cols + w > max_cols) {
+            if (seg_cols > 0 && (uint64_t)seg_cols + w > max_cols) {
                 if (has_break && break_pos > seg_start) {
                     pos = break_pos;
                     seg_cols = break_cols;

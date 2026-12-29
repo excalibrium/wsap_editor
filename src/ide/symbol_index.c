@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "editor/syntax.h"
+#include "ide/glob_internal.h"
 #include "ide/search.h"
 
 #define WSAP_SYM_PUBLISH_NS          (25ULL * 1000000ULL)
@@ -229,6 +230,7 @@ static inline unsigned char fast_tolower(unsigned char c)
 static inline bool is_subseq_ci(const char *s, size_t slen,
                                 const unsigned char *qlower, size_t qlen)
 {
+    if (!qlower || qlen == 0u) return false;
     size_t qi = 0u;
     for (size_t i = 0u; i < slen; i++) {
         if (fast_tolower((unsigned char)s[i]) == qlower[qi]) {
@@ -350,35 +352,7 @@ static bool is_noisy_dir_name(const char *name)
 
 static bool gi_glob(const char *pat, const char *str)
 {
-    while (*pat) {
-        if (pat[0] == '*' && pat[1] == '*') {
-            while (pat[0] == '*') pat++;
-            if (pat[0] == '/') pat++;
-            if (!*pat) return true;
-            for (const char *s = str; *s; s++) {
-                if (gi_glob(pat, s)) return true;
-            }
-            return gi_glob(pat, "");
-        }
-        if (*pat == '*') {
-            pat++;
-            for (const char *s = str; ; s++) {
-                if (gi_glob(pat, s)) return true;
-                if (!*s || *s == '/') break;
-            }
-            return false;
-        }
-        if (*pat == '?') {
-            if (!*str || *str == '/') return false;
-            pat++;
-            str++;
-            continue;
-        }
-        if (*pat != *str) return false;
-        pat++;
-        str++;
-    }
-    return *str == '\0';
+    return wsap_ide_gitignore_glob(pat, str);
 }
 
 static char *join_path(const char *dir, const char *name)
@@ -656,7 +630,20 @@ static bool cache_prune_unseen(sym_cache *cache, uint64_t walk_gen)
     if (!pruned) return false;
 
     cache->file_count = write_idx;
-    (void)ht_rebuild(cache, 256u);
+    if (!ht_rebuild(cache, 256u) && cache->ht_slots && cache->ht_cap > 0u) {
+        /* Fallback: rehash into the existing slot table so indices stay in bounds. */
+        for (size_t i = 0u; i < cache->ht_cap; i++) {
+            cache->ht_slots[i] = -1;
+        }
+        size_t mask = cache->ht_cap - 1u;
+        for (size_t i = 0u; i < cache->file_count; i++) {
+            size_t pos = (size_t)(cache->files[i].path_hash & mask);
+            while (cache->ht_slots[pos] >= 0) {
+                pos = (pos + 1u) & mask;
+            }
+            cache->ht_slots[pos] = (int32_t)i;
+        }
+    }
     cache->cache_rev++;
     cache->prev_valid = false;
     return true;
@@ -745,8 +732,15 @@ static bool cache_ensure_read_buf(sym_cache *cache, size_t need)
 static bool cache_ensure_sym_scratch(sym_cache *cache, size_t need)
 {
     if (need <= cache->sym_scratch_cap) return true;
+    if (need > SIZE_MAX / sizeof(*cache->sym_scratch)) return false;
     size_t ncap = cache->sym_scratch_cap ? cache->sym_scratch_cap : 256u;
-    while (ncap < need) ncap *= 2u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / (2u * sizeof(*cache->sym_scratch))) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
+    }
     struct wsap_symbol *grown = realloc(cache->sym_scratch, ncap * sizeof(*grown));
     if (!grown) return false;
     cache->sym_scratch = grown;
@@ -1571,13 +1565,19 @@ static void *worker_main(void *arg)
         idx->dirty_cap = 0u;
         char **roots = NULL;
         size_t root_count = 0u;
+        bool roots_alloc_failed = false;
         if ((need_walk || dirty_count > 0u) && idx->root_count > 0u) {
             roots = calloc(idx->root_count, sizeof(*roots));
             if (roots) {
                 root_count = idx->root_count;
                 for (size_t i = 0u; i < root_count; i++) {
                     roots[i] = dup_str(idx->roots[i]);
+                    if (idx->roots[i] && !roots[i]) {
+                        roots_alloc_failed = true;
+                    }
                 }
+            } else {
+                roots_alloc_failed = true;
             }
         }
         pthread_mutex_unlock(&idx->mu);
@@ -1590,13 +1590,27 @@ static void *worker_main(void *arg)
         }
 
         size_t qlen = query ? strlen(query) : 0u;
-        unsigned char *qlower = qlen > 0u ? malloc(qlen) : NULL;
-        if (qlower) {
-            for (size_t i = 0u; i < qlen; i++) {
-                qlower[i] = fast_tolower((unsigned char)query[i]);
+        unsigned char qlower_stack[256];
+        unsigned char *qlower_heap = NULL;
+        unsigned char *qlower = NULL;
+        bool qlower_oom = false;
+        if (qlen > 0u) {
+            if (qlen <= sizeof(qlower_stack)) {
+                qlower = qlower_stack;
+            } else {
+                qlower_heap = malloc(qlen);
+                qlower = qlower_heap;
+                if (!qlower) {
+                    qlower_oom = true;
+                }
+            }
+            if (qlower) {
+                for (size_t i = 0u; i < qlen; i++) {
+                    qlower[i] = fast_tolower((unsigned char)query[i]);
+                }
             }
         }
-        uint64_t q_mask = qlen > 0u ? compute_char_mask(query, qlen) : 0u;
+        uint64_t q_mask = (qlen > 0u && !qlower_oom) ? compute_char_mask(query, qlen) : 0u;
         cache->curr_match_count = 0u;
 
         scan_job job = {
@@ -1613,7 +1627,7 @@ static void *worker_main(void *arg)
             .syn = syn,
             .max_hits = qlen == 0u ? WSAP_SYMBOL_INDEX_PREVIEW_LIMIT
                                    : WSAP_SYMBOL_INDEX_DEFAULT_MAX_HITS,
-            .collect_matches = (qlen > 0u),
+            .collect_matches = (qlen > 0u && !qlower_oom),
             .start_ns = start_ns,
             .last_publish_ns = start_ns,
         };
@@ -1634,9 +1648,11 @@ static void *worker_main(void *arg)
         bool completed_walk = false;
         bool full_completed = false;
 
-        if (need_walk) {
+        if (qlower_oom) {
+            /* Publish an empty completed snapshot instead of dereferencing NULL qlower. */
+        } else if (need_walk) {
             job.walk_gen = ++cache->walk_gen;
-            completed_walk = true;
+            completed_walk = !roots_alloc_failed;
             sym_gi_list gi = { 0 };
             for (size_t r = 0u; r < root_count && completed_walk; r++) {
                 if (!roots[r] || !roots[r][0]) continue;
@@ -1645,6 +1661,8 @@ static void *worker_main(void *arg)
                 if (rclean) {
                     (void)walk_and_scan(&job, &gi, rclean, rlen, &completed_walk);
                     free(rclean);
+                } else {
+                    completed_walk = false;
                 }
             }
             for (size_t g = 0u; g < gi.count; g++) free(gi.rules[g].pattern);
@@ -1680,7 +1698,7 @@ static void *worker_main(void *arg)
 
         for (size_t i = 0u; i < root_count; i++) free(roots[i]);
         free(roots);
-        free(qlower);
+        free(qlower_heap);
         free(exclude_path);
         free(query);
     }
