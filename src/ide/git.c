@@ -1620,7 +1620,7 @@ wsap_git_err wsap_git_blame_file(wsap_git *repo, const char *path, size_t line,
     if (rc != 0)
         return git2_err(repo, rc);
 
-    const git_blame_hunk *hunk = git_blame_hunk_byline(blame, line);
+    const git_blame_hunk *hunk = git_blame_get_hunk_byline(blame, line);
     if (!hunk) {
         git_blame_free(blame);
         return WSAP_GIT_ERR_NOT_FOUND;
