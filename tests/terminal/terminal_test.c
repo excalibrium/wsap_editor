@@ -152,9 +152,12 @@ static void test_send_text_and_selection(void)
 
 static void test_send_keystroke_and_key(void)
 {
+    /* A shell child that is still starting can swallow the interrupt. The shell
+     * runs the trap after that child ends, so each child is short. */
     struct wsap_term *t = wsap_term_create(
         80, 24, NULL,
-        "trap 'printf GOT_INT\\n; exit 42' INT; printf READY\\n; sleep 10",
+        "trap 'printf GOT_INT\\n; exit 42' INT; printf READY\\n; "
+        "i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done",
         NULL);
     assert(t != NULL);
     assert(pump_until_text(t, "READY", 3000, NULL, NULL));
@@ -840,7 +843,7 @@ static void test_flood_coalescing_preserves_dsr_and_exit(void)
         "stty raw -echo; "
         "yes 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef | head -n 4000; "
         "printf '\\033[5nFLOOD_TAIL_OK\\r\\n'; "
-        "read -r -n 4 reply; "
+        "reply=$(dd bs=1 count=4 2>/dev/null); "
         "case \"$reply\" in *'0n') printf 'DSR_OK\\r\\n'; exit 0;; *) exit 9;; esac",
         "Coalesce");
     assert(t != NULL);
@@ -951,7 +954,7 @@ static void test_flood_flag_clears_after_burst(void)
         "stty raw -echo; "
         "yes 0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef | head -n 4000; "
         "sleep 0.08; printf '\\033[5nPOST_IDLE\\r\\n'; "
-        "read -r -n 4 reply; "
+        "reply=$(dd bs=1 count=4 2>/dev/null); "
         "case \"$reply\" in *'0n') printf 'IDLE_DSR_OK\\r\\n'; exit 0;; *) exit 9;; esac",
         "FloodFlag");
     assert(t != NULL);
