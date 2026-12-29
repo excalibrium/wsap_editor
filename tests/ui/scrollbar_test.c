@@ -1,0 +1,206 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <assert.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <wui_tk/font.h>
+#include <wui_tk/scene.h>
+#include <wui_tk/widgets.h>
+
+#include "ui/panels.h"
+#include "ui/viewer_widgets.h"
+#include "ui/workspace.h"
+#include "../test_support.h"
+
+static void pointer(wui_tk_surface *surface, wui_tk_pointer_event pointer)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_pointer(pointer, 1u);
+    wui_tk_surface_dispatch(surface, &event);
+}
+
+/* Check the final pixels, not just CSS values. A toolkit part and a custom
+ * overlay should have the same radius, tint, opacity and edge inset. */
+static void check_thumb(wui_tk_surface *surface, const wsap_theme *theme, int scale,
+                        wui_tk_rect2i viewport, bool horizontal, bool hot)
+{
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    int thickness = scale * (hot ? 6 : 4);
+    int inset = scale * (hot ? 2 : 3);
+    wui_tk_color color = wui_tk_color_scale_alpha(theme->fg_muted, hot ? 0.65f : 0.35f);
+    bool found = false;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_RECT || !wui_tk_color_eq(op->color0, color)) continue;
+        wui_tk_rect2i b = op->bounds_px;
+        if (horizontal) {
+            if (b.height != thickness || b.width < 24 * scale ||
+                b.y + b.height != viewport.y + viewport.height - inset) continue;
+        } else {
+            if (b.width != thickness || b.height < 24 * scale ||
+                b.x + b.width != viewport.x + viewport.width - inset) continue;
+        }
+        assert(op->corner_radii[0] == thickness / 2);
+        found = true;
+        break;
+    }
+    assert(found);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
+{
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(172 * scale, 228 * scale));
+    wui_tk_surface_prepare(surface);
+    wui_tk_widget *tree = wsap_panels_project_tree(ide);
+    assert(tree && tree->first_child);
+    wui_tk_rect2i box = tree->bounds;
+    wui_tk_widget *row = tree->first_child;
+    assert(box.width == 172 * scale);
+    assert(box.height >= 138 * scale); /* Long project title remains a single line. */
+    wui_tk_widget *widest = row;
+    for (wui_tk_widget *r = row; r; r = r->next_sibling) {
+        assert(r->bounds.height == 24 * scale);
+        if (r->bounds.width > widest->bounds.width) widest = r;
+    }
+    assert(widest->bounds.width >= 420 * scale);
+    assert(tree->last_child->bounds.width == box.width);
+    check_thumb(surface, ide->theme, scale, box, true, false);
+    check_thumb(surface, ide->theme, scale, box, false, false);
+    int x = box.x + 20 * scale, y = box.y + 10 * scale;
+    pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {x, y}, .scroll_x = 13 * scale, .scroll_y = -7 * scale,
+    });
+    wui_tk_vec2i offset = wui_tk_widget_scroll_offset(tree);
+    assert(offset.x == 13 * scale && offset.y == 7 * scale);
+    assert(row->bounds.x == box.x - offset.x);
+    pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {x, y}, .scroll_y = -1, .notches = true,
+        .mods = WUI_TK_UI_MOD_SHIFT,
+    });
+    offset = wui_tk_widget_scroll_offset(tree);
+    assert(offset.x > 13 * scale && offset.y == 7 * scale);
+
+    wsap_panels_rebuild_left(ide);
+    wui_tk_surface_prepare(surface);
+    tree = wsap_panels_project_tree(ide);
+    assert(tree && wui_tk_vec2i_eq(wui_tk_widget_scroll_offset(tree), offset));
+    assert(tree->first_child->bounds.x == box.x - offset.x);
+
+    wsap_panels_reset_project_scroll(ide);
+    pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION, .pos = {x, box.y + box.height - 5 * scale},
+    });
+    check_thumb(surface, ide->theme, scale, box, true, true);
+    pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .pos = {x, box.y + box.height - 5 * scale},
+        .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+    });
+    int end = box.x + box.width;
+    pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION, .pos = {end, box.y + box.height - 5 * scale},
+    });
+    pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_RELEASE, .pos = {end, box.y + box.height - 5 * scale},
+        .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+    });
+    offset = wui_tk_widget_scroll_offset(tree);
+    widest = tree->first_child;
+    for (wui_tk_widget *r = widest; r; r = r->next_sibling)
+        if (r->bounds.width > widest->bounds.width) widest = r;
+    assert(offset.x == widest->bounds.width - box.width && offset.y == 0);
+    assert(wui_tk_rect2i_end(widest->bounds).x == end);
+
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(1200 * scale, 228 * scale));
+    wui_tk_surface_prepare(surface);
+    assert(wui_tk_widget_scroll_offset(tree).x == 0);
+    assert(tree->first_child->bounds.width == tree->bounds.width);
+}
+
+static void check_preview(wui_tk_surface *surface, const wsap_theme *theme,
+                          wui_tk_font_session *fonts, int scale)
+{
+    const char markdown[] = "preview\n\n```\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n```\n";
+    wsap_md_view md;
+    wsap_md_view_init(&md, NULL, markdown, sizeof(markdown) - 1, theme, fonts, 14);
+    assert(wui_tk_surface_set_root(surface, &md.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(420 * scale, 160 * scale));
+    wui_tk_surface_prepare(surface);
+    wui_tk_rect2i box = md.widget.bounds;
+    check_thumb(surface, theme, scale, box, false, false);
+    wui_tk_pointer_event p = {
+        .kind = WUI_TK_POINTER_MOTION, .pos = { box.width - 5 * scale, 10 * scale },
+    };
+    pointer(surface, p);
+    check_thumb(surface, theme, scale, box, false, true);
+    p.button = WUI_TK_POINTER_BUTTON_PRIMARY;
+    p.kind = WUI_TK_POINTER_PRESS;
+    pointer(surface, p);
+    assert(wui_tk_widget_is_captured(&md.widget));
+    p.kind = WUI_TK_POINTER_MOTION;
+    p.pos = wui_tk_vec2i_make(20 * scale, box.height - 1);
+    pointer(surface, p);
+    assert(md.scroll_y_px == md.content_h_px - 160);
+    p.kind = WUI_TK_POINTER_RELEASE;
+    pointer(surface, p);
+    assert(!wui_tk_widget_is_captured(&md.widget));
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_md_view_destroy(&md);
+}
+
+int main(void)
+{
+    char dir[PATH_MAX], subdir[PATH_MAX], path[PATH_MAX];
+    test_temp_dir_create(dir, sizeof(dir), "wsap-scroll");
+    test_path_join(subdir, sizeof(subdir), dir, "services/clients/billing");
+    test_mkdir_p(subdir);
+    test_path_join(path, sizeof(path), subdir, "a_very_long_filename_that_should_still_be_readable_when_the_dock_is_narrow.c");
+    test_write_string(path, "");
+    for (int i = 0; i < 24; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "sample%02d.c", i);
+        test_path_join(path, sizeof(path), dir, name);
+        test_write_string(path, "");
+    }
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    assert(wsap_project_add_root(ide.project, dir));
+    assert(wsap_project_expand_all(ide.project));
+    ide.dock_left_body = wui_tk_column_new(NULL);
+    wui_tk_widget_set_class(ide.dock_left_body, "ide-root");
+    ide.settings.left_dock_open = true;
+    ide.dock_active_panel[WSAP_DOCK_LEFT] = WSAP_PANEL_FILES;
+    wsap_panels_rebuild_left(&ide);
+
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    for (int scale = 1; scale <= 2; scale++) {
+        wui_tk_font_begin_frame(fonts, scale);
+        assert(wui_tk_surface_set_root(&surface, ide.dock_left_body));
+        check_files(&ide, &surface, scale);
+        assert(wui_tk_surface_set_root(&surface, NULL));
+        check_preview(&surface, ide.theme, fonts, scale);
+    }
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wui_tk_widget_destroy(ide.dock_left_body);
+    ide.dock_left_body = ide.dock_left_list = NULL;
+    wsap_panels_cleanup(&ide);
+    wsap_ide_destroy(&ide);
+    test_temp_dir_remove(dir);
+    return 0;
+}

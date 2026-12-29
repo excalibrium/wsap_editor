@@ -27,12 +27,17 @@ static void test_settings_roundtrip(const char *root)
     assert(!s.zed_shortcuts && !s.vim_mode);
     s.zed_shortcuts = true;
     assert(s.tab_size == 4u);
+    assert(s.ui_font_size == 16 && s.buffer_font_size == 15 && s.terminal_font_size == 14);
+    wsap_settings_zoom_ui(&s, -2);
+    assert(s.ui_font_size == 14 && s.buffer_font_size == 15);
+    wsap_settings_zoom_ui(&s, 0);
+    assert(s.ui_font_size == 16);
     wsap_settings_zoom_buffer(&s, 2.0f);
-    assert(s.buffer_font_size == 16.0f);
+    assert(s.buffer_font_size == 17.0f);
     wsap_settings_zoom_buffer(&s, 0.0f);
-    assert(s.buffer_font_size == 14.0f && s.terminal_font_size == 14.0f);
+    assert(s.buffer_font_size == 15.0f && s.terminal_font_size == 14.0f);
     wsap_settings_zoom_terminal(&s, 100.0f);
-    assert(s.terminal_font_size == 48 && s.buffer_font_size == 14);
+    assert(s.terminal_font_size == 48 && s.buffer_font_size == 15);
     wsap_settings_zoom_terminal(&s, 0);
     wsap_settings_zoom_terminal(&s, 3);
     free(s.terminal_font_family);
@@ -75,7 +80,7 @@ static void test_settings_roundtrip(const char *root)
     assert(!strcmp(s2.ui_font_family, "My Sans"));
     assert(!strcmp(s2.buffer_font_family, "Buffer Mono"));
     assert(!strcmp(s2.terminal_font_family, "Terminal Mono"));
-    assert(s2.terminal_font_size == 17 && s2.buffer_font_size == 14);
+    assert(s2.terminal_font_size == 17 && s2.buffer_font_size == 15 && s2.ui_font_size == 16);
     assert(s2.recent_project_count == 2u);
     assert(wsap_settings_is_path_trusted(&s2, "/work/a"));
     assert(s2.show_whitespaces == WSAP_SHOW_WHITESPACES_TRAILING);
@@ -87,6 +92,9 @@ static void test_settings_roundtrip(const char *root)
     /* Values that are out of range or unknown leave a usable setting. */
     char odd[PATH_MAX];
     test_path_join(odd, sizeof(odd), root, "odd.json");
+    test_write_string(odd, "{\"ui_font_size\":14,\"buffer_font_size\":14,\"terminal_font_size\":17}");
+    assert(wsap_settings_load_file(&s2, odd));
+    assert(s2.ui_font_size == 14 && s2.buffer_font_size == 14 && s2.terminal_font_size == 17);
     test_write_string(odd, "{ \"buffer_font_size\": 18 }");
     assert(wsap_settings_load_file(&s2, odd));
     assert(s2.terminal_font_size == 18);

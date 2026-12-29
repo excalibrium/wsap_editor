@@ -19,7 +19,9 @@
 #include "editor/document.h"
 #include "ide/actions.h"
 #include "ide/lsp.h"
+#include "ui/call_preview.h"
 #include "ui/dispatch.h"
+#include "ui/panels.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -51,6 +53,23 @@ static int fake_action_server(const char *name)
                 "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"uri\":\"%s\","
                 "\"range\":{\"start\":{\"line\":0,\"character\":6},"
                 "\"end\":{\"line\":0,\"character\":9}}}}", strtoll(id + 5, NULL, 10), name);
+            assert(n > 0 && (size_t)n < sizeof(reply));
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
+        } else if (id && (strstr(body, "prepareCallHierarchy") ||
+                          strstr(body, "callHierarchy/"))) {
+            bool prepare = strstr(body, "prepareCallHierarchy") != NULL;
+            bool incoming = strstr(body, "incomingCalls") != NULL;
+            char reply[PATH_MAX + 512];
+            int n = snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[%s"
+                "{\"name\":\"%s\",\"kind\":12,\"detail\":\"module\",\"uri\":\"%s\","
+                "\"selectionRange\":{\"start\":{\"line\":0,\"character\":4},"
+                "\"end\":{\"line\":0,\"character\":7}}}%s]}",
+                strtoll(id + 5, NULL, 10), prepare ? "" : incoming ? "{\"from\":" : "{\"to\":",
+                prepare ? "Root" : "Edge", name, prepare ? "" :
+                ",\"fromRanges\":[{\"start\":{\"line\":5,\"character\":11},"
+                "\"end\":{\"line\":5,\"character\":14}}]}");
             assert(n > 0 && (size_t)n < sizeof(reply));
             printf("Content-Length: %d\r\n\r\n%s", n, reply);
             fflush(stdout);
@@ -175,7 +194,9 @@ static void test_highlighted_command_scale(void)
     wui_tk_font_session *fonts = NULL;
     assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
     ide.fonts = fonts;
-    ide.settings.ui_font_size = 14.0f;
+    ide.settings.buffer_font_size = 14.0f;
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 16, &sheet));
     wsap_modals_build_overlays(&ide);
     wsap_modals_open(&ide, WSAP_MODAL_LSP_COMMANDS);
     snprintf(ide.modal_query, sizeof(ide.modal_query), "For");
@@ -184,37 +205,45 @@ static void test_highlighted_command_scale(void)
     wui_tk_surface surface;
     wui_tk_surface_init(&surface, NULL, NULL);
     wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
     assert(wui_tk_surface_set_root(&surface, ide.modal_backdrop));
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1600, 900));
-    const float scales[] = {1.25f, 2.0f};
+    const float scales[] = {1.0f, 1.25f, 2.0f};
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
         float scale = scales[i];
         wui_tk_font_begin_frame(fonts, scale);
         wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
         wui_tk_scene scene = {0};
         assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-        const wui_tk_scene_op *match = NULL, *suffix = NULL;
+        /* The match sits behind the original, unbroken command label. */
+        const wui_tk_scene_op *label = NULL, *match = NULL;
+        wui_tk_color bg = wui_tk_color_opacity(wui_tk_color_lerp(
+            ide.theme->tok[WSAP_TOK_KEYWORD], ide.theme->fg, 0.32f), 0.34f);
         for (uint32_t j = 0; j < scene.op_count; j++) {
             const wui_tk_scene_op *op = &scene.ops[j];
-            if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
-            wui_tk_str text = wui_tk_scene_op_text(&scene, op);
-            if (wui_tk_str_eq(text, WUI_TK_LIT("For"))) match = op;
-            if (wui_tk_str_eq(text, WUI_TK_LIT("mat"))) suffix = op;
+            if (op->kind == WUI_TK_OP_RECT &&
+                wui_tk_color_to_argb32(op->color0) == wui_tk_color_to_argb32(bg)) match = op;
+            if (op->kind == WUI_TK_OP_TEXT_RUN &&
+                wui_tk_str_eq(wui_tk_scene_op_text(&scene, op), WUI_TK_LIT("Format"))) {
+                label = op;
+                break;
+            }
         }
-        assert(match && suffix);
-        assert(match->font_role == WUI_TK_FONT_BOLD && suffix->font_role == WUI_TK_FONT_REGULAR);
-        wui_tk_font_text_style bold = {
-            .family = "sans-serif", .role = WUI_TK_FONT_BOLD, .weight = 700u,
-            .size_px = 14.0f * scale, .device_pixel_ratio = scale,
+        assert(match && label && label->font_role == WUI_TK_FONT_MONO);
+        wui_tk_font_text_style mono = {
+            .family = ide.settings.buffer_font_family, .role = WUI_TK_FONT_MONO, .weight = 400u,
+            .size_px = ide.settings.buffer_font_size * scale, .device_pixel_ratio = scale,
         };
-        assert(match->param0 == bold.size_px && suffix->param0 == bold.size_px);
+        assert(label->param0 == mono.size_px);
         wui_tk_font_text_extent extent;
-        assert(wui_tk_font_measure_text_px(fonts, &bold, WUI_TK_LIT("For"), 0, &extent) == WUI_TK_OK);
-        assert(suffix->bounds_px.x == match->bounds_px.x + (int)(extent.width_px + 0.5f));
+        assert(wui_tk_font_measure_text_px(fonts, &mono, WUI_TK_LIT("For"), 0, &extent) == WUI_TK_OK);
+        assert(match->bounds_px.x == label->bounds_px.x);
+        assert(match->bounds_px.width == (int)(extent.width_px + 0.5f));
         wui_tk_scene_destroy(&scene);
     }
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
     wui_tk_font_done_session(fonts);
 }
 
@@ -457,6 +486,86 @@ static void pump(wsap_lsp_client *client)
     }
 }
 
+static wui_tk_widget *hierarchy_row(wui_tk_widget *widget, const char *name)
+{
+    const char *tip = wui_tk_widget_tooltip(widget);
+    if (tip && !strncmp(tip, name, strlen(name))) return widget;
+    for (wui_tk_widget *child = widget->first_child; child; child = child->next_sibling) {
+        wui_tk_widget *row = hierarchy_row(child, name);
+        if (row) return row;
+    }
+    return NULL;
+}
+
+static void test_call_preview(const char *root, const char *self_exe, bool incoming)
+{
+    char path[PATH_MAX], source[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "call target.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    test_path_join(source, sizeof(source), root, "caller.c");
+    test_write_string(source, "int caller(void);\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    if (incoming) {
+        wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
+        const char *call = strstr(SAMPLE_SOURCE, "add(1");
+        assert(tab && editor_document_replace(tab->editor->doc,
+               (size_t)(call - SAMPLE_SOURCE), 3, "live", 4));
+    }
+    assert(wsap_ide_open_file(&ide, source, 1, 1));
+    char *uri = wsap_lsp_path_to_uri(path);
+    const char *args[] = { "--fake-actions", uri };
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    free(uri);
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    ide.dock_right_body = wui_tk_column_new(NULL);
+    ide.settings.right_dock_open = true;
+    ide.dock_active_panel[WSAP_DOCK_RIGHT] = WSAP_PANEL_CALL_HIERARCHY;
+    ide.call_hier_open = true;
+    ide.call_hier_incoming = incoming;
+    wsap_panels_rebuild_right(&ide);
+    pump(client);
+    wui_tk_widget *row = hierarchy_row(ide.dock_right_body, "Edge");
+    assert(row && hierarchy_row(ide.dock_right_body, "Root"));
+    row->bounds = wui_tk_rect2i_make(0, 0, 340, 28);
+    const char *tip = wui_tk_widget_tooltip(row);
+    assert(strstr(tip, path) && strstr(tip, incoming ? ":6:12" : ":1:5"));
+    wui_tk_ui_event hover = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION, .pos = {4, 4} }, 10);
+    wui_tk_widget_event(row, &hover);
+    assert(ide.call_preview && !wsap_call_preview_poll(&ide, 10));
+    for (int i = 0; i < 1000 && ide.call_preview; ++i) {
+        wsap_call_preview_poll(&ide, 200);
+        nanosleep(&(struct timespec){0, 1000000L}, NULL);
+    }
+    assert(!ide.call_preview);
+    tip = wui_tk_widget_tooltip(row);
+    assert(strstr(tip, incoming ? "› 6" : "› 1"));
+    assert(strstr(tip, incoming ? "return live(1, 2)" : "int add(int a, int b)"));
+    assert(!strcmp(editor_document_path(wsap_ide_active_editor(&ide)->doc), source));
+    hover.data.pointer.kind = WUI_TK_POINTER_LEAVE;
+    wui_tk_widget_event(row, &hover);
+    hover.data.pointer.kind = WUI_TK_POINTER_MOTION;
+    wui_tk_widget_event(row, &hover);
+    assert(ide.call_preview);
+    hover.data.pointer.kind = WUI_TK_POINTER_PRESS;
+    hover.data.pointer.button = WUI_TK_POINTER_BUTTON_PRIMARY;
+    assert(wui_tk_widget_event(row, &hover));
+    assert(!ide.call_preview);
+    hover.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_widget_event(row, &hover));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    assert(!strcmp(editor_document_path(ev->doc), path));
+    assert(wsap_cursors_primary_const(&ev->cursors)->head ==
+           (incoming ? (size_t)(strstr(SAMPLE_SOURCE, "add(1") - SAMPLE_SOURCE) : 4u));
+    wui_tk_widget_destroy(ide.dock_right_body);
+    ide.dock_right_body = NULL;
+    wsap_ide_destroy(&ide);
+}
+
 static void test_vim_definition(const char *root, const char *self_exe)
 {
     char path[PATH_MAX];
@@ -558,6 +667,8 @@ int main(int argc, char **argv)
     char self_exe[PATH_MAX];
     assert(realpath(argv[0], self_exe) != NULL);
 
+    test_call_preview(root, self_exe, true);
+    test_call_preview(root, self_exe, false);
     test_highlighted_command_scale();
     test_focus_state();
     test_workspace_symbols_uses_typed_args(root);

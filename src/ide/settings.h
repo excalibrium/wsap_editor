@@ -5,6 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Logical pixels, before display scaling. */
+#define WSAP_DEFAULT_UI_FONT_SIZE 16
+#define WSAP_DEFAULT_BUFFER_FONT_SIZE 15
+#define WSAP_DEFAULT_TERMINAL_FONT_SIZE 14
+
 /* Bitmask flags selecting individual metrics displayed in the FPS HUD overlay. */
 enum wsap_fps_metric {
     WSAP_FPS_METRIC_FPS            = 1u << 0,
@@ -162,15 +167,13 @@ bool wsap_settings_load(wsap_settings *s);
 /* Saves settings to wsap_settings_config_path(). Returns false on failure. */
 bool wsap_settings_save(const wsap_settings *s);
 
-/* Adjusts buffer_font_size by delta, clamped to [8.0, 48.0]. Passing 0.0
- * resets buffer_font_size to the default 14.0. */
+/* Adjusts the buffer size, clamped to [8, 48]. Zero restores the default. */
 void wsap_settings_zoom_buffer(wsap_settings *s, float delta);
 
-/* Adjusts the terminal size in logical pixels, clamped to [8, 48]. Zero restores 14. */
+/* Adjusts the terminal size, clamped to [8, 48]. Zero restores the default. */
 void wsap_settings_zoom_terminal(wsap_settings *s, float delta);
 
-/* Adjusts ui_font_size by delta, clamped to [8.0, 36.0]. Passing 0.0 resets
- * ui_font_size to the default 14.0. */
+/* Adjusts the UI size, clamped to [8, 36]. Zero restores the default. */
 void wsap_settings_zoom_ui(wsap_settings *s, float delta);
 
 /* Toggles dark_mode between light and dark themes. */

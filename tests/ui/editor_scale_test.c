@@ -10,7 +10,7 @@
 #include "ui/editor_view.h"
 
 static void check_scale(wsap_editor_view *view, wui_tk_surface *surface,
-                        float scale, int logical_size)
+                        float scale, float logical_size)
 {
     wui_tk_font_begin_frame(view->fonts, scale);
     wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
@@ -19,9 +19,9 @@ static void check_scale(wsap_editor_view *view, wui_tk_surface *surface,
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
     assert(view->font_size_px == logical_size);
-    int line_h = wui_tk_px(scale, logical_size + 6);
+    int line_h = wui_tk_snap_px(scale, logical_size + 6);
     assert(view->line_h == line_h);
-    assert(wsap_editor_view_page_lines(view) == 400u / (logical_size + 6));
+    assert(wsap_editor_view_page_lines(view) == (uint32_t)(wui_tk_px(scale, 400) / line_h));
     assert(view->minimap_visible && view->minimap_rect.width == wui_tk_px(scale, 72));
 
     wui_tk_font_text_style font = {
@@ -225,6 +225,27 @@ static wui_tk_rect2i check_vim_scene(wui_tk_surface *surface, wsap_editor_view *
     return text;
 }
 
+static void check_selection_block(wui_tk_surface *surface, wsap_editor_view *view,
+                                  bool forward, bool visible)
+{
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i selection = {0}, block = {0};
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_RECT || op->bounds_px.y != view->pad_y) continue;
+        if (wui_tk_color_eq(op->color0, view->theme->selection)) selection = op->bounds_px;
+        if (wui_tk_color_eq(op->color0, view->theme->caret)) block = op->bounds_px;
+    }
+    assert(selection.width > view->cell_w && visible == (block.width > 0));
+    if (visible) {
+        assert(block.y == selection.y && block.height == selection.height);
+        if (forward) assert(block.x + block.width == selection.x + selection.width);
+        else assert(block.x == selection.x);
+    }
+    wui_tk_scene_destroy(&scene);
+}
+
 static void check_vim_caret(wui_tk_font_session *fonts, float scale)
 {
     const char sample[] = "(auth)\r\nx \n\né";
@@ -251,9 +272,40 @@ static void check_vim_caret(wui_tk_font_session *fonts, float scale)
     wui_tk_surface_tick(&surface, 2060);
     check_vim_scene(&surface, &view, true);
 
+    /* Drag over "auth". The selection ends at ')', but the block must blink
+     * on 'h'. Moving the active endpoint to the left keeps it on 'a'. */
+    int y = text.y + text.height / 2;
+    wui_tk_pointer_event drag = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {text.x + (int)lroundf(1.25f * view.mono.advance), y},
+    };
+    assert(pointer(&surface, drag));
+    drag.kind = WUI_TK_POINTER_MOTION;
+    drag.pos.x = text.x + (int)lroundf(5 * view.mono.advance);
+    assert(pointer(&surface, drag));
+    drag.kind = WUI_TK_POINTER_RELEASE;
+    assert(pointer(&surface, drag));
+    assert(pc->anchor == 1 && pc->head == 5 && wsap_editor_view_caret_offset(&view) == 4);
+    wui_tk_surface_tick(&surface, 3000);
+    check_selection_block(&surface, &view, true, true);
+    wui_tk_surface_tick(&surface, 3530);
+    check_selection_block(&surface, &view, true, false);
+    wui_tk_surface_tick(&surface, 4060);
+    check_selection_block(&surface, &view, true, true);
+    /* Add a primary selection on line two. The original, now secondary,
+     * block on the first line must still match the same selection edge. */
+    assert(wsap_cursors_add(&view.cursors, (struct wsap_cursor){.anchor = 8, .head = 10}, doc));
+    wsap_editor_view_refresh_caret(&view);
+    assert(wsap_editor_view_caret_offset(&view) == 9);
+    check_selection_block(&surface, &view, true, true);
+    wsap_cursors_set(&view.cursors, 5, 1);
+    pc = wsap_cursors_primary_const(&view.cursors);
+    wsap_editor_view_refresh_caret(&view);
+    assert(wsap_editor_view_caret_offset(&view) == 1);
+    check_selection_block(&surface, &view, false, true);
+
     /* The right side of a glyph targets the glyph. A click beyond the
      * line targets its final character, including an actual space. */
-    int y = text.y + text.height / 2;
     click(&surface, text.x + view.cell_w - 2, y);
     assert(pc->head == 0);
     int past = text.x + text.width + 50;
@@ -270,10 +322,41 @@ static void check_vim_caret(wui_tk_font_session *fonts, float scale)
     assert(pc->head == 12 && pc->anchor == 12);
     wsap_cursors_set(&view.cursors, 0, 6);
     wsap_editor_view_scroll_to_caret(&view);
-    assert(pc->head == 6 && pc->anchor == 0);
+    assert(pc->head == 6 && pc->anchor == 0 && wsap_editor_view_caret_offset(&view) == 5);
+    wsap_cursors_set(&view.cursors, 0, 8);
+    assert(wsap_editor_view_caret_offset(&view) == 5);
+    wsap_cursors_set(&view.cursors, 12, 14);
+    assert(wsap_editor_view_caret_offset(&view) == 12);
     wsap_editor_view_set_vim_enabled(&view, false);
+    assert(wsap_editor_view_caret_offset(&view) == 14);
     click(&surface, past, y);
     assert(pc->head == 6);
+
+    /* With 16 px Menlo a boundary lands exactly on a half pixel after 64
+     * cells at 1x and 32 at 2x. Hit testing must match the painted block. */
+    char row[72];
+    memset(row, 'x', sizeof(row));
+    assert(editor_document_replace(doc, 0, sizeof(sample) - 1, row, sizeof(row)));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(wui_tk_px(scale, 1200), wui_tk_px(scale, 200)));
+    wsap_editor_view_set_font_size(&view, 16);
+    wsap_editor_view_set_vim_enabled(&view, true);
+    uint64_t col = scale == 1.0f ? 64 : 32;
+    wsap_cursors_set(&view.cursors, col, col);
+    wsap_editor_view_refresh_caret(&view);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i block = {0};
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT && wui_tk_color_eq(op->color0, view.theme->caret))
+            block = op->bounds_px;
+    }
+    assert(block.x > view.gutter_w && block.height == view.line_h);
+    click(&surface, block.x - 1, block.y + block.height / 2);
+    assert(wsap_cursors_primary_const(&view.cursors)->head == col - 1);
+    click(&surface, block.x, block.y + block.height / 2);
+    assert(wsap_cursors_primary_const(&view.cursors)->head == col);
+    wui_tk_scene_destroy(&scene);
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);
 }
@@ -665,6 +748,10 @@ int main(void)
     check_scale(&view, &surface, 1.0f, 14);
     check_scale(&view, &surface, 1.25f, 14);
     check_scale(&view, &surface, 2.0f, 14);
+    wsap_editor_view_set_font_size(&view, 15.75f);
+    check_scale(&view, &surface, 2.0f, 15.75f);
+    check_scale(&view, &surface, 1.25f, 15.75f);
+    check_scale(&view, &surface, 1.0f, 15.75f);
     wsap_editor_view_set_font_size(&view, 16);
     check_scale(&view, &surface, 2.0f, 16);
     check_scale(&view, &surface, 1.0f, 16);

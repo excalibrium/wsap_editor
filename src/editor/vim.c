@@ -170,6 +170,18 @@ uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off)
         ? clamp_line_normal(text, line_idx, off) : off;
 }
 
+uint64_t wsap_vim_caret_offset(const struct wsap_vim_state *v, const struct editor_text *text,
+                               const struct wsap_cursor *cursor)
+{
+    if (wsap_vim_is_visual(v)) return v->visual_head;
+    if (!v || !v->enabled || v->mode == WSAP_VIM_INSERT || cursor->head <= cursor->anchor)
+        return cursor->head;
+    /* Only the high end is exclusive. Normalize the final selected byte
+     * to its UTF-8 character and keep a selected line break on that line. */
+    uint64_t last = wsap_vim_normal_offset(text, cursor->head - 1u);
+    return last < cursor->anchor ? cursor->anchor : last;
+}
+
 static uint64_t clamp_off_for_mode(const struct wsap_vim_state *v,
                                    const struct editor_text *text, uint64_t off)
 {
@@ -1092,7 +1104,7 @@ static bool resolve_motion(struct wsap_vim_state *v, const struct editor_text *t
                            bool *out_linewise, bool *out_keep_col)
 {
     uint64_t total = editor_text_length(text);
-    uint64_t pos = wsap_vim_is_visual(v) ? v->visual_head : sel->head;
+    uint64_t pos = wsap_vim_caret_offset(v, text, sel);
     if (pos > total) pos = total;
     uint32_t line_idx = 0u;
     struct editor_line ln = { 0 };
@@ -1804,10 +1816,10 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
     if (special == WSAP_VIM_KEY_ESC) {
         if (wsap_vim_is_normal(v) && !v->pending_op && !v->pending_argument && !v->pending_count)
             res.action = WSAP_VIM_ACT_ESCAPE;
-        if (wsap_vim_is_visual(v)) sel->head = v->visual_head;
+        uint64_t head = wsap_vim_caret_offset(v, text, sel);
         v->mode = WSAP_VIM_NORMAL;
         reset_pending(v);
-        set_caret(sel, clamp_off_for_mode(v, text, sel->head), false);
+        set_caret(sel, clamp_off_for_mode(v, text, head), false);
         res.consumed = true;
         return res;
     }
@@ -1842,7 +1854,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
 
     res.consumed = true;
 
-    uint64_t caret = wsap_vim_is_visual(v) ? v->visual_head : sel->head;
+    uint64_t caret = wsap_vim_caret_offset(v, text, sel);
     if (caret > total) caret = total;
 
     if (v->pending_argument)
@@ -1876,6 +1888,11 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
         wrap_selection(v, doc, sel, open, close);
         return res;
     }
+
+    /* Normal commands act on the displayed character. Entering Insert mode
+     * with i keeps the range available for replacement or wrapping. */
+    if (wsap_vim_is_normal(v) && !wsap_cursor_empty(*sel) && cp != 'i')
+        set_caret(sel, caret, false);
 
     if (cp == 'G') {
         uint32_t line = jump_line(v, text, true);

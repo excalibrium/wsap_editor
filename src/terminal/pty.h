@@ -69,6 +69,9 @@ ssize_t wsap_pty_write(struct wsap_pty *pty, const char *data, size_t len);
  * has exited (or pty is NULL), and false while still running. */
 bool wsap_pty_poll_exit(struct wsap_pty *pty);
 
+/* Working directory of the foreground process or shell. Caller frees it. */
+char *wsap_pty_cwd(const struct wsap_pty *pty);
+
 /* Closes master_fd, terminates a still-running child session with SIGHUP and
  * SIGTERM (escalating to SIGKILL after short bounded waits), and reaps the
  * child without hanging indefinitely. Safe to call on NULL or an already

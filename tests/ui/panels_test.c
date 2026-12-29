@@ -20,6 +20,8 @@
 #include "editor/syntax.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
+#include "ui/docking.h"
+#include "ui/git_history.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/workspace.h"
@@ -162,6 +164,159 @@ static void run_git(const char *cwd, const char *const *argv)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 #endif
+
+static void test_floating_tools(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    int home[WSAP_PANEL_COUNT];
+    for (int p = 0; p < WSAP_PANEL_COUNT; p++) {
+        home[p] = wsap_ide_dock_of_panel(&ide, p);
+        assert(wsap_ide_toggle_float(&ide, p, false));
+        int slot = wsap_ide_dock_of_panel(&ide, p);
+        assert(wsap_is_float(slot) && ide.dock_panel_count[slot] == 1);
+        wsap_floating_dock *f = &ide.floating[slot - WSAP_DOCK_COUNT];
+        assert(f->home == home[p] && f->root && f->body && f->body->first_child);
+        assert(find_widget_with_tooltip(f->body, "Dock Group in Previous Position"));
+    }
+    assert(!ide.settings.left_dock_open && !ide.settings.right_dock_open &&
+           !ide.settings.bottom_dock_open && !ide.top_dock_open);
+    for (int p = WSAP_PANEL_COUNT - 1; p >= 0; p--) {
+        int slot = wsap_ide_dock_of_panel(&ide, p);
+        assert(wsap_is_float(slot));
+        /* The native close callback queues the return for the host service step. */
+        ide.floating[slot - WSAP_DOCK_COUNT].close_requested = true;
+        wsap_ide_service_floats(&ide);
+        assert(wsap_ide_dock_of_panel(&ide, p) == home[p]);
+        assert(!ide.floating[slot - WSAP_DOCK_COUNT].root);
+    }
+    assert(ide.dock_panels[WSAP_DOCK_LEFT][0] == WSAP_PANEL_FILES);
+    assert(ide.dock_panels[WSAP_DOCK_BOTTOM][1] == WSAP_PANEL_TERMINAL);
+    assert(ide.dock_panels[WSAP_DOCK_RIGHT][0] == WSAP_PANEL_DIAGNOSTICS);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_dock_tab_fade(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wsap_ide_activate_dock_panel(&ide, WSAP_PANEL_SEARCH);
+    wui_tk_widget *body = ide.dock_left_body;
+    wui_tk_widget *indicator = wui_tk_widget_child_at(body, 1);
+    wui_tk_widget *content = body->last_child;
+    assert(indicator && indicator->ops->tick && content != indicator);
+    content->bounds = (wui_tk_rect2i){0, 62, 280, 670};
+    content->style.opacity = 0.7f;
+    content->style.has_flags |= WUI_TK_CSS_HAS_OPACITY;
+    assert(indicator->ops->tick(indicator, 20));
+    assert(indicator->ops->tick(indicator, 49));
+    wui_tk_widget *host = ide.dock_anim_host;
+    wui_tk_scene scene = {0};
+    wui_tk_paint_context paint = { .scene = &scene, .size = {1200, 732} };
+    host->ops->paint_px(host, &paint);
+    assert(scene.op_count == 1);
+    assert(scene.ops[0].color0.a > 0 && scene.ops[0].color0.a < 192);
+    assert(wui_tk_rect2i_eq(scene.ops[0].bounds_px, content->bounds));
+    assert(content->style.opacity == 0.7f);
+    indicator->ops->tick(indicator, 300);
+    host->ops->paint_px(host, &paint);
+    assert(scene.op_count == 1 && content->style.opacity == 0.7f);
+    wui_tk_scene_destroy(&scene);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_group_drag_and_guides(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    ide.body->bounds = (wui_tk_rect2i){0, 32, 1200, 700};
+    ide.center_area->bounds = (wui_tk_rect2i){280, 32, 920, 700};
+    ide.dock_left->bounds = (wui_tk_rect2i){0, 32, 280, 700};
+    ide.settings.left_dock_open = true;
+    wui_tk_widget_set_hidden(ide.dock_left, false);
+    wsap_ide_tick_dock_anims(&ide, 1);
+    wui_tk_pointer_event press = {
+        .pos = {225, 44}, .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+    };
+    wui_tk_widget *header = ide.dock_left_body->first_child;
+    header->bounds = (wui_tk_rect2i){0, 32, 280, 28};
+    wui_tk_ui_event event = wui_tk_ui_event_pointer(press, 10);
+    assert(wui_tk_widget_event(header, &event));
+    assert(wsap_dnd_active_payload(ide.dnd)->whole_group);
+    for (int d = 0; d < WSAP_DOCK_COUNT; d++) {
+        for (int outer = 0; outer <= 1; outer++) {
+            wui_tk_rect2i tile = wsap_dnd_guide_rect(ide.body->bounds, d, outer, 1);
+            wui_tk_vec2i point = {tile.x + tile.width/2, tile.y + tile.height/2};
+            assert(wsap_dnd_pointer_move(ide.dnd, point, 20 + 2*d + outer));
+            const wsap_dnd_target *target = wsap_dnd_active_target(ide.dnd);
+            assert(target && target->kind == WSAP_DND_TARGET_DOCK_HEADER);
+            assert(target->dst_dock == d && target->preview_rect.width > 0);
+            assert(target->preview_rect.height > 0);
+        }
+    }
+    wsap_dnd_cancel(ide.dnd, 30);
+    assert(ide.dock_panel_count[WSAP_DOCK_LEFT] == 5);
+    assert(wui_tk_widget_event(header, &event));
+    wui_tk_vec2i outside = {1260, 310};
+    assert(wsap_dnd_pointer_move(ide.dnd, outside, 50));
+    assert(wsap_dnd_active_target(ide.dnd)->kind == WSAP_DND_TARGET_FLOAT);
+    assert(wsap_dnd_pointer_release(ide.dnd, outside, 51));
+    int slot = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_FILES);
+    assert(wsap_is_float(slot) && ide.dock_panel_count[slot] == 5);
+    assert(!ide.settings.left_dock_open);
+    ide.dock_left_body->style.opacity = 0.65f;
+    ide.dock_left_body->style.has_flags |= WUI_TK_CSS_HAS_OPACITY;
+    assert(wsap_ide_tick_dock_anims(&ide, 51));
+    assert(wsap_ide_tick_dock_anims(&ide, 95));
+    assert(ide.dock_anim_progress[WSAP_DOCK_LEFT] > 0 && ide.dock_anim_progress[WSAP_DOCK_LEFT] < 1);
+    assert(ide.dock_left_body->style.opacity == 0.65f);
+    wui_tk_scene fade = {0};
+    wui_tk_paint_context paint = { .scene = &fade, .size = { 1200, 732 } };
+    ide.dock_anim_host->ops->paint_px(ide.dock_anim_host, &paint);
+    assert(fade.op_count == 1);
+    assert(fade.ops[0].color0.a > 0 && fade.ops[0].color0.a < 255);
+    assert(wui_tk_rect2i_eq(fade.ops[0].bounds_px, ide.dock_left->bounds));
+    wui_tk_scene_destroy(&fade);
+    assert(!wsap_ide_tick_dock_anims(&ide, 300));
+    assert(ide.dock_left_body->style.opacity == 0.65f);
+    assert(wui_tk_widget_is_hidden(ide.dock_left));
+    header = wsap_dock_body_for(&ide, slot)->first_child;
+    header->bounds = (wui_tk_rect2i){0, 32, 280, 28};
+    assert(wui_tk_widget_event(header, &event));
+    wui_tk_vec2i top = {620, 45};
+    assert(wsap_dnd_pointer_move(ide.dnd, top, 320));
+    assert(wsap_dnd_pointer_release(ide.dnd, top, 321));
+    wsap_ide_service_floats(&ide);
+    assert(ide.top_dock_open && ide.dock_panel_count[WSAP_DOCK_TOP] == 5);
+    assert(wsap_ide_tick_dock_anims(&ide, 321));
+    assert(wsap_ide_tick_dock_anims(&ide, 373));
+    assert(ide.dock_anim_progress[WSAP_DOCK_TOP] > 0 && ide.dock_anim_progress[WSAP_DOCK_TOP] < 1);
+    assert(!wsap_ide_tick_dock_anims(&ide, 540));
+    assert(!wui_tk_widget_is_hidden(ide.dock_top));
+
+    /* A double click on a tab tears off only that tool. Ctrl suppresses snapping. */
+    press.clicks = 2;
+    press.mods = WUI_TK_UI_MOD_CTRL;
+    event = wui_tk_ui_event_pointer(press, 550);
+    ide.dock_top_body->first_child->first_child->bounds = (wui_tk_rect2i){0, 32, 280, 28};
+    assert(wui_tk_widget_event(ide.dock_top_body->first_child->first_child, &event));
+    slot = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_FILES);
+    assert(wsap_is_float(slot) && ide.dock_panel_count[slot] == 1);
+    wsap_dock_body_for(&ide, slot)->first_child->bounds = (wui_tk_rect2i){0, 32, 280, 28};
+    assert(wui_tk_widget_event(wsap_dock_body_for(&ide, slot)->first_child, &event));
+    assert(ide.dock_panel_count[WSAP_DOCK_TOP] == 5);
+    press.clicks = 1;
+    event = wui_tk_ui_event_pointer(press, 570);
+    ide.dock_top_body->first_child->first_child->bounds = (wui_tk_rect2i){0, 32, 280, 28};
+    assert(wui_tk_widget_event(ide.dock_top_body->first_child->first_child, &event));
+    assert(wsap_dnd_pointer_move(ide.dnd, (wui_tk_vec2i){1195, 420}, 580));
+    assert(wsap_dnd_active_target(ide.dnd)->kind == WSAP_DND_TARGET_FLOAT);
+    wsap_dnd_cancel(ide.dnd, 590);
+    wsap_ide_destroy(&ide);
+}
 
 static void test_dock_tabs_svg_icons_tooltips_and_dnd(void)
 {
@@ -428,10 +583,25 @@ static void test_git_history_and_close(const char *root)
     git_click(&surface, find_widget_containing(ide.dock_left_body, "History"));
     assert(ide.git_tab == 1 && wui_tk_widget_has_focus(ide.dock_git_commit));
     assert(!strcmp(ide.git_history_selected, last));
+    wui_tk_widget *selected_row = ide.dock_git_commit;
+    for (int i = 0; i < 2000 && wsap_history_pending(&ide); ++i) {
+        /* Isolate the status update. A separate file watcher poll can
+         * legitimately rebuild every row after staging the file above. */
+        wsap_history_poll(&ide, &pane, 1);
+        usleep(1000);
+    }
+    assert(!wsap_history_pending(&ide));
+    assert(ide.dock_git_commit == selected_row && wui_tk_widget_has_focus(selected_row));
+    assert(strstr(wui_tk_widget_tooltip(selected_row), "-0 +1"));
     wui_tk_surface_prepare(&surface);
     wui_tk_widget *subject = find_widget_containing(ide.dock_git_commit, "Second revision");
     wui_tk_widget *author = find_widget_containing(ide.dock_git_commit, "Test User");
     assert(subject && author && wui_tk_rect2i_end(subject->bounds).y <= author->bounds.y);
+    wui_tk_widget *minus = find_widget_containing(subject->parent, "-0");
+    wui_tk_widget *plus = find_widget_containing(subject->parent, "+1");
+    assert(minus && plus && wui_tk_rect2i_end(subject->bounds).x <= minus->bounds.x);
+    assert(wui_tk_rect2i_end(minus->bounds).x < plus->bounds.x);
+    assert(wui_tk_rect2i_end(plus->bounds).x <= wui_tk_rect2i_end(selected_row->bounds).x);
     git_key(&surface, WUI_TK_UI_KEY_DOWN);
     assert(!strcmp(ide.git_history_selected, first));
     wsap_panels_rebuild_left(&ide);
@@ -452,6 +622,11 @@ static void test_git_history_and_close(const char *root)
     git_click(&surface, find_widget_with_tooltip(ide.dock_left_body, "Open Commit Graph in Tab"));
     wsap_tab *graph = wsap_ide_active_tab(&ide);
     assert(graph && graph->graph_view && graph->graph_view->commit_count == 2);
+    assert(!wsap_history_pending(&ide));
+    for (size_t i = 0; i < 2; ++i) {
+        wsap_git_shortstat stat = graph->graph_view->commits[i].shortstat;
+        assert(stat.available && stat.deletions == 0 && stat.additions == 1);
+    }
     wui_tk_surface_prepare(&surface);
     assert(graph->graph_view->widget.bounds.height == pane->content_host->bounds.height);
     assert(graph->graph_view->widget.bounds.height > 100);
@@ -468,6 +643,25 @@ static void test_git_history_and_close(const char *root)
     assert(!strcmp(ide.git_history_selected, first));
     wsap_ide_open_git_graph(&ide);
     assert(wsap_ide_active_tab(&ide) == graph && graph->graph_view->selected == 1);
+
+    /* Simulate a History refresh at a different HEAD before the first
+     * graph batch has been applied. Neither view should lose its totals. */
+    wsap_git_commit_info head = {0};
+    assert(wsap_git_commit(ide.git, "Third revision", false, head.hash) == WSAP_GIT_OK);
+    wsap_history_clear(&ide);
+    wsap_git_commit_info *rows = graph->graph_view->commits;
+    rows[0].shortstat = rows[1].shortstat = (wsap_git_shortstat){0};
+    wsap_history_request(&ide, rows, 2);
+    wsap_history_request(&ide, &head, 1);
+    for (int i = 0; i < 2000 && wsap_history_pending(&ide); ++i) {
+        wsap_history_poll(&ide, &pane, 1);
+        usleep(1000);
+    }
+    assert(!wsap_history_pending(&ide));
+    assert(rows[0].shortstat.available && rows[1].shortstat.available);
+    wsap_history_request(&ide, &head, 1);
+    assert(head.shortstat.available && head.shortstat.additions == 1);
+
     wsap_ide_close_tab(&ide, pane, 0, false);
     assert(ide.dirty_prompt_active && ide.pending_close_tab == file_tab);
     wsap_modals_close(&ide);
@@ -585,6 +779,10 @@ static void test_status_icons_after_theme_change(void)
     assert(strstr(wui_tk_widget_tooltip(ide.status_left), ide.last_status_msg));
     assert(!strcmp(wui_tk_label_text(ide.status_errors), "0"));
     assert(!strcmp(wui_tk_label_text(ide.status_warnings), "0"));
+    ide.settings.ui_font_size = 16.5f;
+    wsap_ide_refresh_style(&ide);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_resolved_style(ide.statusbar)->font_size.val == 16.5f);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     wui_tk_font_done_session(fonts);
@@ -855,17 +1053,17 @@ static void test_font_controls(void)
 
     press_button(find_widget_with_tooltip(font_controls(settings, "Terminal Font"), "Increase"));
     assert(grid->font_size_px == 15 && split->font_size_px == 15);
-    assert(first->editor->font_size_px == 14 && ide.settings.ui_font_size == 14);
+    assert(first->editor->font_size_px == 15 && ide.settings.ui_font_size == 16);
     press_button(find_widget_with_tooltip(font_controls(settings, "Buffer Font"), "Decrease"));
-    assert(first->editor->font_size_px == 13 && second->editor->font_size_px == 13);
+    assert(first->editor->font_size_px == 14 && second->editor->font_size_px == 14);
     assert(grid->font_size_px == 15 && split->font_size_px == 15);
     ide.dock_term_view = split;
     ide.focus_part = WSAP_FOCUS_TERMINAL;
     assert(wsap_dispatch_action(&ide, WSAP_ACT_ZED_INCREASE_BUFFER_FONT_SIZE, NULL));
-    assert(grid->font_size_px == 16 && split->font_size_px == 16 && second->editor->font_size_px == 13);
+    assert(grid->font_size_px == 16 && split->font_size_px == 16 && second->editor->font_size_px == 14);
     ide.focus_part = WSAP_FOCUS_EDITOR;
     press_button(find_widget_with_tooltip(font_controls(settings, "UI Font"), "Increase"));
-    assert(ide.settings.ui_font_size == 15 && first->editor->font_size_px == 13);
+    assert(ide.settings.ui_font_size == 17 && first->editor->font_size_px == 14);
 
     const char *titles[] = {"UI Font", "Buffer Font", "Terminal Font"};
     const wsap_modal_kind kinds[] = {WSAP_MODAL_UI_FONT, WSAP_MODAL_BUFFER_FONT, WSAP_MODAL_TERMINAL_FONT};
@@ -914,7 +1112,7 @@ static void test_font_controls(void)
 
     wsap_tab *fresh = wsap_ide_open_new_file(&ide);
     assert(fresh && !strcmp(fresh->editor->mono.family, first->editor->mono.family));
-    assert(fresh->editor->font_size_px == 13);
+    assert(fresh->editor->font_size_px == 14);
     wsap_modals_open(&ide, WSAP_MODAL_BUFFER_FONT);
     if (strcmp(ide.settings.buffer_font_family, "monospace")) {
         assert(!strcmp(ide.picker_items[1].payload, "monospace"));
@@ -923,6 +1121,19 @@ static void test_font_controls(void)
     assert(wsap_modals_confirm(&ide, false));
     assert(!fresh->editor->mono.family[0] && !first->editor->mono.family[0]);
     assert(!strcmp(ide.settings.buffer_font_family, "monospace"));
+
+    /* Settings files and profiles may specify fractional logical pixels. */
+    ide.settings.ui_font_size = 16.5f;
+    ide.settings.buffer_font_size = 15.75f;
+    ide.settings.terminal_font_size = 14.5f;
+    wsap_ide_sync_fonts(&ide);
+    wsap_panels_refresh_settings(&ide);
+    assert(find_widget_containing(font_controls(settings, "UI Font"), "16.5 px"));
+    assert(find_widget_containing(font_controls(settings, "Buffer Font"), "15.75 px"));
+    assert(find_widget_containing(font_controls(settings, "Terminal Font"), "14.5 px"));
+    assert(first->editor->font_size_px == 15.75f && split->font_size_px == 14.5f);
+    wsap_tab *opened = wsap_ide_open_new_file(&ide);
+    assert(opened && opened->editor->font_size_px == 15.75f);
     wsap_ide_destroy(&ide);
     wui_tk_font_done_session(fonts);
 }
@@ -935,6 +1146,9 @@ int main(void)
 
     test_search_list_direct_scroll();
     test_dock_tabs_svg_icons_tooltips_and_dnd();
+    test_floating_tools();
+    test_group_drag_and_guides();
+    test_dock_tab_fade();
     test_git_panel_selected_entry_expand_collapse(root);
 #ifdef WSAP_HAS_LIBGIT2
     test_git_history_and_close(root);

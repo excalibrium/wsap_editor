@@ -47,6 +47,7 @@ typedef enum wsap_dnd_target_kind {
     WSAP_DND_TARGET_BOTTOM_TERM_BAR,
     WSAP_DND_TARGET_BOTTOM_TERM_DOCK,
     WSAP_DND_TARGET_DOCK_HEADER,
+    WSAP_DND_TARGET_FLOAT,
 } wsap_dnd_target_kind;
 
 /* Internal lifecycle phase of a drag-and-drop controller. */
@@ -68,6 +69,10 @@ typedef struct wsap_dnd_payload {
     size_t dock_term_idx;
     int dock_panel_id;
     int src_dock;
+    bool whole_group;
+    bool suppress_snap;
+    wui_tk_rect2i dock_area;
+    wui_tk_vec2f grab; /* Logical offset in the source window. */
     wsap_icon_id icon_id;
     bool is_dir;
     wui_tk_rect2i origin_rect;
@@ -268,6 +273,10 @@ uint64_t wsap_dnd_tick(wsap_dnd *dnd, uint64_t now_ms);
 wsap_dnd_target_kind wsap_dnd_compute_pane_zone(wui_tk_rect2i pane_rect,
                                                 wui_tk_vec2i pos,
                                                 wui_tk_rect2i *out_preview);
+
+/* Four edge targets form a directional cluster around the workspace center.
+ * Each direction also has a matching target on the outer edge. */
+wui_tk_rect2i wsap_dnd_guide_rect(wui_tk_rect2i area, int dock, bool outer, float scale);
 
 /* Returns a static human-readable badge label for target kind, or NULL for
  * WSAP_DND_TARGET_NONE or an unrecognized value. */

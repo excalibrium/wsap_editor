@@ -23,9 +23,13 @@
 #include "editor/position.h"
 #include "editor/syntax.h"
 #include "editor/text.h"
+#include "ui/call_preview.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
+#include "ui/docking.h"
+#include "ui/git_history.h"
 #include "ui/modals.h"
+#include "ui/scrollbar.h"
 
 #define WSAP_MAX_SEARCH_HITS        5000u
 #define WSAP_MAX_SEARCH_GROUPS      2048u
@@ -115,6 +119,18 @@ static void join_abs_path(char *dst, size_t cap, const char *base, const char *r
     dst[prefix + rlen] = '\0';
 }
 
+static void begin_panel_drag(wsap_ide *ide, wui_tk_widget *widget,
+                             wsap_dnd_payload *payload, wui_tk_vec2i press)
+{
+    wui_tk_rect2i bounds = wui_tk_widget_bounds(widget);
+    float scale = wui_tk_widget_scale(widget);
+    payload->grab = (wui_tk_vec2f){ press.x / scale, press.y / scale };
+    wui_tk_vec2i origin = wsap_dock_main_point(ide, widget, (wui_tk_vec2i){ bounds.x, bounds.y });
+    bounds.x = origin.x;
+    bounds.y = origin.y;
+    wsap_dnd_begin_candidate(ide->dnd, payload, wsap_dock_main_point(ide, widget, press), bounds);
+}
+
 static bool begin_file_dnd_candidate(wsap_ide *ide, wui_tk_widget *widget,
                                      const char *path, const char *label,
                                      bool is_dir, bool is_expanded,
@@ -137,9 +153,7 @@ static bool begin_file_dnd_candidate(wsap_ide *ide, wui_tk_widget *widget,
         wsap_icon_for_file(ide->theme, path, &ic, &col);
         payload.icon_id = ic;
     }
-    wui_tk_rect2i bounds = wui_tk_widget_bounds(widget);
-    payload.origin_rect = bounds;
-    wsap_dnd_begin_candidate(ide->dnd, &payload, press_pos, bounds);
+    begin_panel_drag(ide, widget, &payload, press_pos);
     return true;
 }
 
@@ -177,7 +191,7 @@ static bool finish_dnd_candidate_event(wsap_ide *ide, wui_tk_widget *widget,
         *started_dnd = false;
         wui_tk_widget_release_pointer(widget);
         bool was_tracking = ide->dnd && wsap_dnd_is_tracking(ide->dnd);
-        if (ide->dnd && wsap_dnd_pointer_release(ide->dnd, p->pos, ev->time_ms)) {
+        if (ide->dnd && wsap_dnd_pointer_release(ide->dnd, wsap_dock_main_point(ide, widget, p->pos), ev->time_ms)) {
             return true;
         }
         /* Suppress the click if Escape or another cancel cleared tracking before release. */
@@ -247,19 +261,11 @@ static void clear_stale_dock_refs(wsap_ide *ide, const wui_tk_widget *scope)
     }
 }
 
-static void rebuild_panel_dock(wsap_ide *ide, wsap_dock_panel_id panel_id)
+void wsap_panels_rebuild_for(wsap_ide *ide, wsap_dock_panel_id panel_id)
 {
-    if (!ide) {
-        return;
-    }
-    int d = wsap_ide_dock_of_panel(ide, panel_id);
-    if (d == WSAP_DOCK_LEFT) {
-        wsap_panels_rebuild_left(ide);
-    } else if (d == WSAP_DOCK_RIGHT) {
-        wsap_panels_rebuild_right(ide);
-    } else if (d == WSAP_DOCK_BOTTOM) {
-        wsap_panels_rebuild_bottom(ide);
-    }
+    int dock = wsap_ide_dock_of_panel(ide, panel_id);
+    if (dock >= 0 && ide->dock_active_panel[dock] == panel_id)
+        wsap_panels_rebuild_slot(ide, dock);
 }
 
 static void assign_left_list(wsap_ide *ide, wui_tk_widget *list, wsap_dock_panel_id owner)
@@ -272,7 +278,7 @@ static void assign_left_list(wsap_ide *ide, wui_tk_widget *list, wsap_dock_panel
         return;
     }
     int fd = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);
-    if (fd >= 0 && fd < WSAP_DOCK_COUNT &&
+    if (fd >= 0 && fd < WSAP_DOCK_CAP &&
         ide->dock_active_panel[fd] == WSAP_PANEL_FILES &&
         ide->dock_left_list != NULL) {
         return;
@@ -297,26 +303,6 @@ static wui_tk_widget *find_scroll_list_in(wui_tk_widget *root)
     return NULL;
 }
 
-static void apply_subtree_opacity(wui_tk_widget *w, float alpha)
-{
-    if (!w || w->impl.destroyed) {
-        return;
-    }
-    if (alpha < 0.0f) alpha = 0.0f;
-    if (alpha > 1.0f) alpha = 1.0f;
-    w->style.opacity = alpha;
-    w->style.has_flags |= WUI_TK_CSS_HAS_OPACITY;
-    /* Keep any active CSS transition opacity in sync so fade curves do not double-ease. */
-    if (w->impl.style_anim.valid) {
-        w->impl.style_anim.opacity_from = alpha;
-        w->impl.style_anim.opacity_to = alpha;
-        w->impl.style_anim.opacity_current = alpha;
-    }
-    for (wui_tk_widget *c = w->first_child; c; c = c->next_sibling) {
-        apply_subtree_opacity(c, alpha);
-    }
-}
-
 static float absf_val(float v)
 {
     return v < 0.0f ? -v : v;
@@ -328,35 +314,30 @@ typedef struct dock_anim_slot {
     int active_panel;
     int32_t last_x;
     int32_t last_w;
-    int scroll_y[WSAP_PANEL_COUNT];
 } dock_anim_slot;
 
 #define WSAP_CALL_ITEMS_MAX 8u
 #define WSAP_CALL_EDGES_MAX 128u
 #define WSAP_CALL_RAW_MAX   4096u
-#define WSAP_CALL_PATH_MAX  512u
+#define WSAP_CALL_PATH_MAX  PATH_MAX
 #define WSAP_SEARCH_MAX_FILE_BYTES (8u * 1024u * 1024u)
 
-typedef struct call_hier_root_item {
+typedef struct call_hier_item {
     char name[96];
     char detail[128];
     char path[WSAP_CALL_PATH_MAX];
-    char raw_json[WSAP_CALL_RAW_MAX];
     uint32_t line_0;
     uint32_t col_utf16_0;
-} call_hier_root_item;
+} call_hier_item;
 
-typedef struct call_hier_edge_item {
-    char name[96];
-    char detail[128];
-    char path[WSAP_CALL_PATH_MAX];
-    uint32_t line_0;
-    uint32_t col_utf16_0;
-} call_hier_edge_item;
+typedef struct call_hier_root_item {
+    call_hier_item item;
+    char raw_json[WSAP_CALL_RAW_MAX];
+} call_hier_root_item;
 
 typedef struct outline_sym_entry {
     char name[128];
-    char path[WSAP_CALL_PATH_MAX];
+    char path[512];
     uint8_t kind;
     uint32_t depth;
     uint32_t line_0;
@@ -422,7 +403,7 @@ typedef struct panel_extra_state {
     call_hier_root_item ch_roots[WSAP_CALL_ITEMS_MAX];
     size_t ch_root_count;
     size_t ch_root_idx;
-    call_hier_edge_item ch_edges[WSAP_CALL_EDGES_MAX];
+    call_hier_item ch_edges[WSAP_CALL_EDGES_MAX];
     size_t ch_edge_count;
     bool ch_edges_incoming;
 
@@ -446,7 +427,7 @@ struct panel_async_ticker {
 
 struct wsap_panel_state {
     panel_extra_state extra;
-    dock_anim_slot dock_anim[WSAP_DOCK_COUNT];
+    dock_anim_slot dock_anim[WSAP_DOCK_CAP];
     dock_anim_slot dock_anim_fallback;
 };
 
@@ -455,7 +436,7 @@ static dock_anim_slot *dock_anim_slot_for(const wsap_ide *ide, int dock)
     if (!ide || !ide->panel_state) {
         return NULL;
     }
-    if (dock >= 0 && dock < WSAP_DOCK_COUNT) {
+    if (dock >= 0 && dock < WSAP_DOCK_CAP) {
         return &ide->panel_state->dock_anim[dock];
     }
     return &ide->panel_state->dock_anim_fallback;
@@ -564,7 +545,7 @@ static bool harvest_search_job(wsap_ide *ide, panel_extra_state *ps, bool rebuil
         wsap_search_project_hits_free(res.hits, res.count);
         ps->search_cancelled = true;
         if (rebuild) {
-            rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
             focus_dock_search_input(ide);
         }
         return true;
@@ -581,7 +562,7 @@ static bool harvest_search_job(wsap_ide *ide, panel_extra_state *ps, bool rebuil
         wsap_ide_show_toast(ide, res.error, NULL);
     }
     if (rebuild) {
-        rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
         focus_dock_search_input(ide);
     }
     return true;
@@ -614,7 +595,7 @@ static bool harvest_git_job(wsap_ide *ide, panel_extra_state *ps, bool rebuild)
 
     if (rebuild) {
         wsap_ide_refresh_git_for_active(ide);
-        rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
         wsap_ide_update_statusbar(ide);
     }
     return true;
@@ -857,27 +838,10 @@ static bool write_file_atomic(const char *path, const char *bytes, size_t len)
 static void open_file_utf16(wsap_ide *ide, const char *path,
                             uint32_t line_0, uint32_t col_utf16_0)
 {
-    if (!ide || !path || !path[0]) {
-        return;
-    }
-    wsap_ide_open_file(ide, path, line_0 + 1u, 1u);
-    wsap_editor_view *aev = wsap_ide_active_editor(ide);
-    if (!aev || !aev->doc) {
-        return;
-    }
-    const char *ap = editor_document_path(aev->doc);
-    if (!ap || strcmp(ap, path) != 0) {
-        return;
-    }
-    const struct editor_text *txt = editor_document_text(aev->doc);
-    uint64_t off = 0u;
-    if (editor_text_offset_at(txt, (struct editor_position){ line_0, col_utf16_0 },
-                              EDITOR_COLUMN_UTF16, &off)) {
-        wsap_cursors_set(&aev->cursors, off, off);
-        wsap_editor_view_scroll_to_caret(aev);
-        wui_tk_widget_invalidate_flags(&aev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        wsap_ide_update_statusbar(ide);
-    }
+    if (!ide || !path || !path[0]) return;
+    bool floating = wsap_is_float(ide->focused_dock);
+    wsap_ide_open_lsp_location(ide, path, (wsap_lsp_position){ line_0, col_utf16_0 });
+    if (floating) wsap_dock_raise(ide, -1);
 }
 
 static wsap_icon_id dock_panel_icon(wsap_dock_panel_id panel_id)
@@ -966,9 +930,7 @@ static uint64_t dock_ind_tick(wui_tk_widget *widget, uint64_t now_ms)
             /* Clear pending transitions while hidden so collapsed docks never spin idle ticks. */
             ind->anim_pending = false;
             ind->anim_running = false;
-            if ((ind->fade_pending || ind->fade_running) && ind->widget.next_sibling) {
-                apply_subtree_opacity(ind->widget.next_sibling, 1.0f);
-            }
+            wsap_dock_set_tab_fade(ind->ide, ind->dock, 0.0f);
             ind->fade_pending = false;
             ind->fade_running = false;
             return 0u;
@@ -987,22 +949,10 @@ static uint64_t dock_ind_tick(wui_tk_widget *widget, uint64_t now_ms)
         ind->fade_pending = false;
         ind->fade_running = true;
     }
-    bool fade_active = false;
     if (ind->fade_running) {
         float alpha = wui_tk_scalar_anim_sample(&ind->fade_anim, t_ms);
-        wui_tk_widget *content = ind->widget.next_sibling;
-        if (content) {
-            apply_subtree_opacity(content, alpha);
-            wui_tk_widget_invalidate_flags(content, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        }
-        if (wui_tk_scalar_anim_is_active(&ind->fade_anim, t_ms)) {
-            fade_active = true;
-        } else {
-            if (content) {
-                apply_subtree_opacity(content, 1.0f);
-            }
-            ind->fade_running = false;
-        }
+        ind->fade_running = wui_tk_scalar_anim_is_active(&ind->fade_anim, t_ms);
+        wsap_dock_set_tab_fade(ind->ide, ind->dock, ind->fade_running ? 1.0f - alpha : 0.0f);
     }
 
     int32_t tx = 0;
@@ -1055,7 +1005,7 @@ static uint64_t dock_ind_tick(wui_tk_widget *widget, uint64_t now_ms)
         }
     }
 
-    if (glide_active || fade_active || ind->anim_pending) {
+    if (glide_active || ind->fade_running || ind->anim_pending) {
         return now_ms;
     }
     return 0u;
@@ -1328,6 +1278,7 @@ typedef struct dock_header_tab_ctx {
     wsap_ide *ide;
     wsap_dock_panel_id panel_id;
     int src_dock;
+    float scroll_remainder;
     bool pressed;
     bool started_dnd;
 } dock_header_tab_ctx;
@@ -1346,27 +1297,38 @@ static void free_ud_cb(wui_tk_widget *widget, void *ud)
 static bool dock_header_tab_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
     dock_header_tab_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev) {
-        return false;
-    }
+    if (!ctx || !ctx->ide || !ev) return false;
     wsap_ide *ide = ctx->ide;
-    wsap_dock_panel_id panel_id = ctx->panel_id;
+    int dock = ctx->src_dock;
+    bool group = ctx->panel_id == WSAP_PANEL_COUNT;
+    if (group && wsap_tabbar_scroll_event(widget, ev, &ctx->scroll_remainder)) return true;
+    wsap_dock_panel_id panel = group ? ide->dock_active_panel[dock] : ctx->panel_id;
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+            if (p->clicks == 2) {
+                wsap_ide_toggle_float(ide, panel, group);
+                return true;
+            }
             ctx->pressed = true;
-            ctx->started_dnd = false;
+            ctx->started_dnd = ide->dnd != NULL;
             if (ide->dnd) {
-                wsap_dnd_payload payload = { 0 };
-                payload.kind = WSAP_DND_DOCK_PANEL;
-                payload.dock_panel_id = (int)panel_id;
-                payload.src_dock = ctx->src_dock;
-                copy_str(payload.label, sizeof(payload.label), wsap_dock_panel_title(panel_id));
-                payload.icon_id = dock_panel_icon(panel_id);
-                wui_tk_rect2i bounds = wui_tk_widget_bounds(widget);
-                payload.origin_rect = bounds;
-                wsap_dnd_begin_candidate(ide->dnd, &payload, p->pos, bounds);
-                ctx->started_dnd = true;
+                wsap_dnd_payload payload = {
+                    .kind = WSAP_DND_DOCK_PANEL,
+                    .dock_panel_id = panel,
+                    .src_dock = dock,
+                    .whole_group = group,
+                    .dock_area = wui_tk_widget_bounds(ide->body),
+                    .suppress_snap = (p->mods & WUI_TK_UI_MOD_CTRL) != 0,
+                    .icon_id = dock_panel_icon(panel),
+                };
+                if (group && ide->dock_panel_count[dock] > 1u) {
+                    snprintf(payload.label, sizeof(payload.label), "%s + %zu",
+                             wsap_dock_panel_title(panel), ide->dock_panel_count[dock] - 1u);
+                } else {
+                    copy_str(payload.label, sizeof(payload.label), wsap_dock_panel_title(panel));
+                }
+                begin_panel_drag(ide, widget, &payload, p->pos);
             }
             wui_tk_widget_capture_pointer(widget);
             return true;
@@ -1376,14 +1338,27 @@ static bool dock_header_tab_event_cb(wui_tk_widget *widget, const wui_tk_ui_even
     if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
         return false;
     }
-    if (clicked) {
-        if (ctx->src_dock == WSAP_DOCK_BOTTOM || panel_id == WSAP_PANEL_TERMINAL) {
-            wsap_ide_focus_dock_panel(ide, panel_id);
-        } else {
-            wsap_ide_activate_dock_panel(ide, panel_id);
-        }
-    }
+    if (clicked && !group) wsap_ide_focus_dock_panel(ide, panel);
     return true;
+}
+
+void wsap_dock_bind_handle(wsap_ide *ide, wui_tk_widget *widget, int slot)
+{
+    dock_header_tab_ctx *ctx = calloc(1u, sizeof(*ctx));
+    if (!ctx) return;
+    ctx->ide = ide;
+    ctx->src_dock = slot;
+    ctx->panel_id = WSAP_PANEL_COUNT;
+    wui_tk_widget_set_event_handler(widget, dock_header_tab_event_cb, ctx);
+    wui_tk_widget_set_destroy_observer(widget, free_ud_cb, ctx);
+    wui_tk_widget_set_tooltip(widget, "Drag the group or double-click to toggle docking");
+}
+
+static void toggle_float_btn_cb(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    int dock = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
+    wsap_ide_toggle_float(ide, ide->dock_active_panel[dock], true);
 }
 
 static void close_dock_btn_cb(wui_tk_button *btn, void *ud)
@@ -1441,7 +1416,7 @@ static void project_refresh_action(wsap_ide *ide)
     if (ide->project) {
         wsap_project_refresh(ide->project);
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_FILES);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
 }
 
 static void project_collapse_all_action(wsap_ide *ide)
@@ -1449,13 +1424,8 @@ static void project_collapse_all_action(wsap_ide *ide)
     if (ide->project) {
         wsap_project_collapse_all(ide->project);
     }
-    ide->left_scroll_y[WSAP_LEFT_PROJECT] = 0;
-    dock_anim_slot *slot = dock_anim_slot_for(
-        ide, wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES));
-    if (slot) {
-        slot->scroll_y[WSAP_PANEL_FILES] = 0;
-    }
-    rebuild_panel_dock(ide, WSAP_PANEL_FILES);
+    wsap_panels_reset_project_scroll(ide);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
 }
 
 static void project_close_folder_action(wsap_ide *ide)
@@ -1468,7 +1438,7 @@ static void project_clear_marks_action(wsap_ide *ide)
     if (ide->project) {
         wsap_project_clear_marks(ide->project);
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_FILES);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
 }
 
 typedef struct project_row_ctx {
@@ -1522,7 +1492,7 @@ static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *e
         ide->focus_part = WSAP_FOCUS_PROJECT_PANEL;
         if (e->is_dir) {
             wsap_project_toggle_expanded(ide->project, idx);
-            rebuild_panel_dock(ide, WSAP_PANEL_FILES);
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
         } else if (e->path) {
             wsap_ide_open_file(ide, e->path, 0u, 0u);
             /* Update active row classes in place to keep tree scroll position and avoid rebuild flicker. */
@@ -1560,7 +1530,7 @@ static float panel_ui_font_size(const wsap_ide *ide)
     if (ide && ide->settings.ui_font_size >= 8.0f && ide->settings.ui_font_size <= 36.0f) {
         return ide->settings.ui_font_size;
     }
-    return 13.0f;
+    return WSAP_DEFAULT_UI_FONT_SIZE;
 }
 
 static float panel_row_height(const wsap_ide *ide)
@@ -1929,6 +1899,67 @@ static uint32_t git_flag_map_lookup(const git_flag_map *map,
     return 0u;
 }
 
+/* A flex column constrains labels to the viewport before they can overflow.
+ * Measure each row without that constraint, then stretch short rows only to
+ * the viewport so a long name cannot push other rows' Git badges offscreen. */
+typedef struct project_tree_widget {
+    wui_tk_widget widget;
+    wui_tk_vec2i content;
+} project_tree_widget;
+
+static wui_tk_vec2i project_tree_measure(const wui_tk_widget *tree, wui_tk_constraints limits)
+{
+    project_tree_widget *list = tree->userdata;
+    wui_tk_vec2i content = { 0 };
+    for (wui_tk_widget *row = tree->first_child; row; row = row->next_sibling) {
+        wui_tk_vec2i size = wui_tk_widget_measure(row, wui_tk_constraints_unbounded());
+        if (size.x > content.x) content.x = size.x;
+        content.y += size.y;
+    }
+    list->content = content;
+    return wui_tk_constraints_clamp(limits, content);
+}
+
+static void project_tree_layout(wui_tk_widget *tree, wui_tk_rect2i bounds)
+{
+    int y = bounds.y + wui_tk_widget_px(tree, WSAP_SCROLLBAR_PAD);
+    for (wui_tk_widget *row = tree->first_child; row; row = row->next_sibling) {
+        int width = wui_tk_max_i32(bounds.width, row->measured_size.x);
+        int height = row->measured_size.y;
+        wui_tk_widget_place(row, (wui_tk_rect2i){bounds.x, y, width, height});
+        y += height;
+    }
+}
+
+static wui_tk_vec2i project_tree_content_size(const wui_tk_widget *tree)
+{
+    const project_tree_widget *list = tree->userdata;
+    wui_tk_vec2i content = list->content;
+    content.y += 2 * wui_tk_widget_px(tree, WSAP_SCROLLBAR_PAD);
+    if (content.x > tree->bounds.width) content.y += wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE);
+    return content;
+}
+
+static const wui_tk_widget_ops PROJECT_TREE_OPS = {
+    .name = "wsap_project_tree",
+    .measure_px = project_tree_measure,
+    .layout_px = project_tree_layout,
+    .content_size_px = project_tree_content_size,
+};
+
+wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide)
+{
+    wui_tk_widget *tree = ide->dock_left_list;
+    return tree && tree->ops == &PROJECT_TREE_OPS ? tree : NULL;
+}
+
+void wsap_panels_reset_project_scroll(wsap_ide *ide)
+{
+    ide->dock_scroll[WSAP_PANEL_FILES] = (wui_tk_vec2i){ 0 };
+    wui_tk_widget *tree = wsap_panels_project_tree(ide);
+    if (tree) (void)wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){ 0 });
+}
+
 static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
 {
     const char *root_title = (ide->project && wsap_project_root_count(ide->project) > 0u)
@@ -1940,6 +1971,8 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
     wui_tk_label *tl = wui_tk_label_new(hdr, root_title);
     if (tl) {
         wui_tk_widget_set_class(wui_tk_label_widget(tl), "ide-tree-title");
+        wui_tk_label_set_wrap(tl, WUI_TK_LABEL_ELLIPSIS);
+        wui_tk_widget_set_tooltip(wui_tk_label_widget(tl), root_title);
     }
     size_t marked_count = ide->project ? wsap_project_marked_count(ide->project) : 0u;
     if (marked_count > 0u) {
@@ -1948,6 +1981,7 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_label *ml = wui_tk_label_new(hdr, mbuf);
         if (ml) {
             wui_tk_widget_set_class(wui_tk_label_widget(ml), "ide-tree-badge-mod");
+            wui_tk_label_set_wrap(ml, WUI_TK_LABEL_ELLIPSIS);
         }
         add_panel_action_btn(hdr, "Clear Marks", WSAP_ICON_CLOSE, "ide-icon-btn",
                              "Clear Marks", project_clear_marks_action, ide);
@@ -1968,12 +2002,11 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
                              project_close_folder_action, ide);
     }
 
-    wui_tk_widget *list = wui_tk_column_new(parent);
-    wui_tk_widget_set_class(list, "ide-scroll-list");
-    ide->dock_left_list = list;
-
     size_t count = ide->project ? wsap_project_entry_count(ide->project) : 0u;
     if (count == 0u) {
+        wui_tk_widget *list = wui_tk_column_new(parent);
+        wui_tk_widget_set_class(list, "ide-scroll-list");
+        ide->dock_left_list = list;
         wui_tk_widget *empty = wui_tk_column_new(list);
         if (empty) {
             wui_tk_widget_set_class(empty, "ide-empty-state");
@@ -1983,6 +2016,18 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         }
         return;
     }
+
+    project_tree_widget *tree = calloc(1u, sizeof(*tree));
+    if (!tree) return;
+    wui_tk_widget *list = &tree->widget;
+    wui_tk_widget_init(list, &PROJECT_TREE_OPS, tree);
+    list->impl.owns_storage = true;
+    if (!wui_tk_widget_add_child(parent, list)) {
+        wui_tk_widget_destroy(list);
+        return;
+    }
+    wui_tk_widget_set_class(list, "ide-scroll-list ide-file-tree");
+    ide->dock_left_list = list;
 
     wsap_git_status_entry *git_entries = NULL;
     size_t git_count = 0u;
@@ -2068,7 +2113,10 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         }
 
         wui_tk_label *lbl = wui_tk_label_new(row, e->name ? e->name : "?");
-        if (lbl) wui_tk_widget_set_class(wui_tk_label_widget(lbl), lbl_cls);
+        if (lbl) {
+            wui_tk_widget_set_class(wui_tk_label_widget(lbl), lbl_cls);
+            wui_tk_label_set_wrap(lbl, WUI_TK_LABEL_CLIP);
+        }
 
         if (e->is_marked) {
             wui_tk_label *mk = wui_tk_label_new(row, "\xe2\x80\xa2");
@@ -2125,7 +2173,7 @@ static void run_project_search(wsap_ide *ide)
     ps->search_group_count = 0u;
 
     if (!ide->project_search_query[0]) {
-        rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
         return;
     }
     wsap_search_history_push(&ide->search_history, ide->project_search_query);
@@ -2147,7 +2195,7 @@ static void run_project_search(wsap_ide *ide)
     if (ps->search_job) {
         ps->search_running = true;
         wake_panel_async_ticker(ide, ps);
-        rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
         focus_dock_search_input(ide);
         return;
     }
@@ -2194,7 +2242,7 @@ static void run_project_search(wsap_ide *ide)
     uint8_t def_collapsed = ps->search_groups_expanded ? 0u : 1u;
     memset(ps->search_group_collapsed, def_collapsed, sizeof(ps->search_group_collapsed));
     ps->search_group_count = 0u;
-    rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
     /* Rebuilding replaces the focused search input; restore focus so shortcuts keep routing. */
     focus_dock_search_input(ide);
 }
@@ -2305,7 +2353,7 @@ static void search_exclude_change_cb(wui_tk_input *in, void *ud)
 static void search_glob_submit_cb(wui_tk_input *in, void *ud)
 {
     (void)in;
-    rebuild_panel_dock((wsap_ide *)ud, WSAP_PANEL_SEARCH);
+    wsap_panels_rebuild_for((wsap_ide *)ud, WSAP_PANEL_SEARCH);
 }
 
 static void search_replace_all_confirmed_cb(void *ud)
@@ -2514,7 +2562,7 @@ static void search_cancel_cb(wui_tk_button *btn, void *ud)
     }
     wsap_search_job_cancel(ps->search_job);
     ps->search_cancelling = true;
-    rebuild_panel_dock(ide, WSAP_PANEL_SEARCH);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
     focus_dock_search_input(ide);
 }
 
@@ -2576,7 +2624,7 @@ static void search_opt_click_cb(wui_tk_button *btn, void *ud)
     }
     ps->search_cancelled = false;
     ctx->toggle(ctx->ide, ps);
-    rebuild_panel_dock(ctx->ide, WSAP_PANEL_SEARCH);
+    wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_SEARCH);
 }
 
 static wui_tk_button *add_search_opt_btn(wui_tk_widget *parent, const char *label,
@@ -3339,7 +3387,7 @@ static void git_tab_cb(wui_tk_button *btn, void *ud)
 {
     wsap_ide *ide = ud;
     ide->git_tab = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     if (ide->dock_git_commit) wui_tk_widget_focus(ide->dock_git_commit);
 }
 
@@ -3373,7 +3421,7 @@ static void git_do_commit(wsap_ide *ide, bool amend)
         wsap_ide_show_toast(ide, wsap_git_last_error(ide->git), NULL);
     }
     wsap_ide_refresh_git_for_active(ide);
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     wsap_ide_update_statusbar(ide);
 }
 
@@ -3410,7 +3458,7 @@ static void git_bulk_cb(wui_tk_button *btn, void *ud)
         ps->git_job = wsap_git_async_start(ide->git, aop, NULL, NULL);
         if (ps->git_job) {
             wake_panel_async_ticker(ide, ps);
-            rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
             return;
         }
         wsap_ide_show_toast(ide, "Failed to start Git operation", NULL);
@@ -3422,7 +3470,7 @@ static void git_bulk_cb(wui_tk_button *btn, void *ud)
         wsap_ide_show_toast(ide, wsap_git_last_error(ide->git), NULL);
     }
     wsap_ide_refresh_git_for_active(ide);
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     wsap_ide_update_statusbar(ide);
 }
 
@@ -3444,7 +3492,7 @@ static bool git_sec_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, v
             panel_extra_state *ps = panel_extra_for(ctx->ide);
             if (ps) {
                 ps->git_sec_collapsed[ctx->sec] = !ps->git_sec_collapsed[ctx->sec];
-                rebuild_panel_dock(ctx->ide, WSAP_PANEL_GIT);
+                wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_GIT);
             }
         }
         return true;
@@ -3526,7 +3574,7 @@ static void reload_open_editor_path(wsap_ide *ide, const char *abs_path)
 static void git_refresh_panel_and_status(wsap_ide *ide)
 {
     wsap_ide_refresh_git_for_active(ide);
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     wsap_ide_update_statusbar(ide);
 }
 
@@ -3591,7 +3639,7 @@ static void git_expand_btn_cb(wui_tk_button *btn, void *ud)
         ps->git_expanded_staged = ctx->staged;
         copy_str(ps->git_expanded_rel, sizeof(ps->git_expanded_rel), ctx->rel_path);
     }
-    rebuild_panel_dock(ctx->ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_GIT);
 }
 
 static bool git_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
@@ -3619,7 +3667,7 @@ static bool git_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, v
     if (clicked && ctx->rel_path) {
         ide->git_selected = idx;
         wsap_ide_open_git_diff(ide, ctx->rel_path, ctx->staged);
-        rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     }
     return true;
 }
@@ -3932,7 +3980,7 @@ static void git_sec_show_more_cb(wui_tk_button *btn, void *ud)
     if (ps->git_sec_display_limit[sec] < SIZE_MAX - WSAP_MAX_GIT_SECTION_ROWS) {
         ps->git_sec_display_limit[sec] += WSAP_MAX_GIT_SECTION_ROWS;
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
 }
 
 static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
@@ -4018,7 +4066,40 @@ static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
 typedef struct {
     wsap_ide *ide;
     char hash[41];
+    wui_tk_label *deleted, *added;
+    bool has_totals;
 } git_commit_ctx;
+
+static void set_commit_totals(wui_tk_widget *row, git_commit_ctx *ctx, wsap_git_shortstat totals)
+{
+    if (ctx->has_totals || !totals.available || !ctx->deleted || !ctx->added) return;
+    ctx->has_totals = true;
+    char removed[32], added[32];
+    snprintf(removed, sizeof(removed), "-%zu", totals.deletions);
+    snprintf(added, sizeof(added), "+%zu", totals.additions);
+    wui_tk_label_set_text(ctx->deleted, removed);
+    wui_tk_label_set_text(ctx->added, added);
+    const char *title = wui_tk_widget_tooltip(row);
+    if (title) {
+        char tip[1100];
+        snprintf(tip, sizeof(tip), "%s\n%s %s", title, removed, added);
+        wui_tk_widget_set_tooltip(row, tip);
+        wui_tk_widget_set_accessible_name(row, tip);
+    }
+}
+
+void wsap_panels_git_set_shortstat(wsap_ide *ide, const char *hash, wsap_git_shortstat totals)
+{
+    if (!ide->dock_git_commit || !ide->dock_git_commit->parent) return;
+    wui_tk_widget *list = ide->dock_git_commit->parent;
+    for (wui_tk_widget *row = list->first_child; row; row = row->next_sibling) {
+        git_commit_ctx *ctx = row->impl.event_userdata;
+        if (ctx && !strcmp(hash, ctx->hash)) {
+            set_commit_totals(row, ctx, totals);
+            return;
+        }
+    }
+}
 
 static const char *git_row_hash(const wui_tk_widget *row)
 {
@@ -4119,19 +4200,20 @@ static bool git_commit_event(wui_tk_widget *row, const wui_tk_ui_event *ev, void
     return false;
 }
 
-static void git_commit_label(wui_tk_widget *parent, const char *text, const char *cls)
+static wui_tk_label *git_commit_label(wui_tk_widget *parent, const char *text, const char *cls)
 {
     wui_tk_label *label = wui_tk_label_new(parent, text);
-    if (!label) return;
+    if (!label) return NULL;
     wui_tk_label_set_wrap(label, WUI_TK_LABEL_ELLIPSIS);
     wui_tk_widget_set_class(wui_tk_label_widget(label), cls);
     wui_tk_widget_set_pointer_transparent(wui_tk_label_widget(label), true);
+    return label;
 }
 
 static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
                                          const wsap_git_commit_info *commit)
 {
-    git_commit_ctx *ctx = malloc(sizeof(*ctx));
+    git_commit_ctx *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->ide = ide;
     copy_str(ctx->hash, sizeof(ctx->hash), commit->hash);
@@ -4153,7 +4235,15 @@ static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
     snprintf(tip, sizeof(tip), "%s  ·  %s  ·  %s\n%s", commit->short_hash, author, date, subject);
     wui_tk_widget_set_tooltip(row, tip);
     wui_tk_widget_set_accessible_name(row, tip);
-    git_commit_label(row, subject, "ide-git-subject");
+    wui_tk_widget *title = wui_tk_row_new(row);
+    if (title) {
+        wui_tk_widget_set_class(title, "ide-git-title");
+        wui_tk_widget_set_pointer_transparent(title, true);
+        git_commit_label(title, subject, "ide-git-subject");
+        ctx->deleted = git_commit_label(title, "", "ide-git-deletions");
+        ctx->added = git_commit_label(title, "", "ide-git-additions");
+        set_commit_totals(row, ctx, commit->shortstat);
+    }
     wui_tk_widget *meta = wui_tk_row_new(row);
     if (meta) {
         wui_tk_widget_set_class(meta, "ide-git-meta");
@@ -4353,6 +4443,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
             return;
         }
         wui_tk_widget *selected = NULL;
+        wsap_history_request(ide, commits, count);
         for (size_t i = 0u; i < count; i++) {
             wui_tk_widget *row = add_git_commit_row(ide, list, &commits[i]);
             if (row && !strcmp(commits[i].hash, ide->git_history_selected)) selected = row;
@@ -4413,7 +4504,7 @@ void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded)
     } else {
         return;
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_GIT);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
 }
 
 /* Outline panel callbacks */
@@ -4450,7 +4541,7 @@ static void copy_lsp_uri_path(char *dst, size_t cap, const char *uri)
     if (!p) {
         return;
     }
-    copy_str(dst, cap, p);
+    if (strlen(p) < cap) copy_str(dst, cap, p);
     free(p);
 }
 
@@ -4521,7 +4612,7 @@ static void outline_doc_sym_cb(const wsap_lsp_response *resp, void *ud)
         }
     }
     ps->outline_lsp_valid = (ps->outline_lsp_count > 0u);
-    rebuild_panel_dock(ide, WSAP_PANEL_OUTLINE);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_OUTLINE);
 }
 
 typedef struct outline_chev_ctx {
@@ -4541,7 +4632,7 @@ static void outline_chev_btn_cb(wui_tk_button *btn, void *ud)
         return;
     }
     ps->outline_collapsed[ctx->idx] = ps->outline_collapsed[ctx->idx] ? 0u : 1u;
-    rebuild_panel_dock(ctx->ide, WSAP_PANEL_OUTLINE);
+    wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_OUTLINE);
 }
 
 static size_t outline_collect_entries(const wsap_editor_view *ev, const char *path,
@@ -4603,7 +4694,7 @@ static void outline_jump_idx(wsap_ide *ide, size_t idx)
         const outline_sym_entry *s = &ps->outline_lsp_syms[idx];
         ide->outline_selected = idx;
         open_file_utf16(ide, s->path[0] ? s->path : path, s->line_0, s->col_0);
-        rebuild_panel_dock(ide, WSAP_PANEL_OUTLINE);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_OUTLINE);
         return;
     }
     if (!ev || !ev->syntax) {
@@ -4623,7 +4714,7 @@ static void outline_jump_idx(wsap_ide *ide, size_t idx)
         jump_active_editor_line(ide, syms[idx].start_line + 1u, syms[idx].start_col + 1u);
     }
     free(syms);
-    rebuild_panel_dock(ide, WSAP_PANEL_OUTLINE);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_OUTLINE);
 }
 
 static bool outline_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
@@ -4805,7 +4896,7 @@ void wsap_panels_outline_set_selected_collapsed(wsap_ide *ide, bool collapsed)
         return;
     }
     ps->outline_collapsed[idx] = want;
-    rebuild_panel_dock(ide, WSAP_PANEL_OUTLINE);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_OUTLINE);
 }
 
 /* Workspaces panel callbacks */
@@ -4898,7 +4989,7 @@ static bool diag_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, 
     uint64_t col = 0u;
     editor_text_locate(editor_document_text(ev_act->doc), d.range.start, &line, &col);
     jump_active_editor_line(ide, line + 1u, (uint32_t)(col + 1u));
-    rebuild_panel_dock(ide, WSAP_PANEL_DIAGNOSTICS);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DIAGNOSTICS);
     return true;
 }
 
@@ -4930,24 +5021,27 @@ static void call_hier_edges_cb(const wsap_lsp_response *resp, void *ud)
     if (resp->has_error) {
         copy_str(ps->ch_error, sizeof(ps->ch_error),
                  resp->error_message ? resp->error_message : "Call hierarchy request failed");
-        rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
         return;
     }
     size_t n = resp->call_count < WSAP_CALL_EDGES_MAX ? resp->call_count : WSAP_CALL_EDGES_MAX;
     for (size_t i = 0u; i < n; i++) {
         const wsap_lsp_call_hierarchy_call *c = &resp->calls[i];
-        call_hier_edge_item *dst = &ps->ch_edges[ps->ch_edge_count++];
+        call_hier_item *dst = &ps->ch_edges[ps->ch_edge_count++];
         memset(dst, 0, sizeof(*dst));
         copy_str(dst->name, sizeof(dst->name), c->item.name ? c->item.name : "(unknown)");
         copy_str(dst->detail, sizeof(dst->detail), c->item.detail ? c->item.detail : "");
         copy_lsp_uri_path(dst->path, sizeof(dst->path), c->item.uri);
-        wsap_lsp_position pos = c->from_range_count > 0u
+        /* Both directions report fromRanges in the caller. For outgoing
+         * edges the displayed path is the callee's, so jump to its symbol. */
+        wsap_lsp_position pos = resp->kind == WSAP_LSP_REQ_CALL_HIERARCHY_INCOMING &&
+                                c->from_range_count > 0u
             ? c->from_ranges[0].start
             : c->item.selection_range.start;
         dst->line_0 = pos.line;
         dst->col_utf16_0 = pos.character;
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
 }
 
 static void request_call_hierarchy_edges(wsap_ide *ide, size_t root_idx)
@@ -4962,7 +5056,7 @@ static void request_call_hierarchy_edges(wsap_ide *ide, size_t root_idx)
     if (root_idx >= ps->ch_root_count || !ps->ch_roots[root_idx].raw_json[0]) {
         ps->ch_loading = false;
         ps->ch_queried = true;
-        rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
         return;
     }
     ps->ch_root_idx = root_idx;
@@ -4980,7 +5074,7 @@ static void request_call_hierarchy_edges(wsap_ide *ide, size_t root_idx)
         ps->ch_queried = true;
         copy_str(ps->ch_error, sizeof(ps->ch_error), "Failed to send call hierarchy request");
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
 }
 
 static void call_hier_prepare_cb(const wsap_lsp_response *resp, void *ud)
@@ -5002,13 +5096,13 @@ static void call_hier_prepare_cb(const wsap_lsp_response *resp, void *ud)
         ps->ch_queried = true;
         copy_str(ps->ch_error, sizeof(ps->ch_error),
                  resp->error_message ? resp->error_message : "Call hierarchy failed");
-        rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
         return;
     }
     if (resp->call_item_count == 0u) {
         ps->ch_loading = false;
         ps->ch_queried = true;
-        rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
         return;
     }
     size_t max_n = resp->call_item_count < WSAP_CALL_ITEMS_MAX
@@ -5018,12 +5112,13 @@ static void call_hier_prepare_cb(const wsap_lsp_response *resp, void *ud)
         if (!it->raw_json || strlen(it->raw_json) >= WSAP_CALL_RAW_MAX) {
             continue;
         }
-        call_hier_root_item *dst = &ps->ch_roots[ps->ch_root_count++];
+        call_hier_root_item *root = &ps->ch_roots[ps->ch_root_count++];
+        call_hier_item *dst = &root->item;
         memset(dst, 0, sizeof(*dst));
         copy_str(dst->name, sizeof(dst->name), it->name ? it->name : "(symbol)");
         copy_str(dst->detail, sizeof(dst->detail), it->detail ? it->detail : "");
         copy_lsp_uri_path(dst->path, sizeof(dst->path), it->uri);
-        copy_str(dst->raw_json, sizeof(dst->raw_json), it->raw_json);
+        copy_str(root->raw_json, sizeof(root->raw_json), it->raw_json);
         dst->line_0 = it->selection_range.start.line;
         dst->col_utf16_0 = it->selection_range.start.character;
     }
@@ -5031,7 +5126,7 @@ static void call_hier_prepare_cb(const wsap_lsp_response *resp, void *ud)
         ps->ch_loading = false;
         ps->ch_queried = true;
         copy_str(ps->ch_error, sizeof(ps->ch_error), "Call hierarchy item payload too large");
-        rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
         return;
     }
     request_call_hierarchy_edges(ide, 0u);
@@ -5079,7 +5174,7 @@ static void request_call_hierarchy_ex(wsap_ide *ide, bool rebuild)
         copy_str(ps->ch_error, sizeof(ps->ch_error), "Failed to send prepareCallHierarchy");
     }
     if (rebuild) {
-        rebuild_panel_dock(ide, WSAP_PANEL_CALL_HIERARCHY);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_CALL_HIERARCHY);
     }
 }
 
@@ -5093,19 +5188,21 @@ typedef struct call_hier_row_ctx {
     size_t idx;
     bool is_root;
     char *path;
+    bool hovering;
     uint32_t line_0;
     uint32_t col_utf16_0;
     bool pressed;
     bool started_dnd;
+    char title[];
 } call_hier_row_ctx;
 
 static void call_hier_row_free(wui_tk_widget *widget, void *ud)
 {
-    (void)widget;
     call_hier_row_ctx *ctx = ud;
     if (!ctx) {
         return;
     }
+    wsap_call_preview_cancel(ctx->ide, widget);
     free(ctx->path);
     free(ctx);
 }
@@ -5119,6 +5216,14 @@ static bool call_hier_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event 
     wsap_ide *ide = ctx->ide;
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->kind == WUI_TK_POINTER_MOTION && !ctx->pressed && !ctx->hovering) {
+            ctx->hovering = true;
+            wui_tk_widget_set_tooltip(widget, ctx->title);
+            wsap_call_preview_start(ide, widget, ctx->path, ctx->line_0);
+        } else if (p->kind == WUI_TK_POINTER_LEAVE || p->kind == WUI_TK_POINTER_PRESS) {
+            ctx->hovering = false;
+            wsap_call_preview_cancel(ide, widget);
+        }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
             ctx->pressed = true;
             ctx->started_dnd = begin_file_dnd_candidate(
@@ -5146,6 +5251,56 @@ static bool call_hier_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event 
         }
     }
     return true;
+}
+
+static void add_call_row(wsap_ide *ide, wui_tk_widget *list, const call_hier_item *item,
+                         size_t idx, bool root, bool active)
+{
+    wui_tk_widget *row = wui_tk_row_new(list);
+    if (!row) return;
+    wui_tk_widget_set_class(row, active ? "ide-tree-row ide-call-row active" : "ide-tree-row ide-call-row");
+    char loc[WSAP_CALL_PATH_MAX + 32] = "";
+    if (item->path[0]) {
+        snprintf(loc, sizeof(loc), "%s:%u:%u", item->path,
+                 item->line_0 + 1u, item->col_utf16_0 + 1u);
+    }
+    char title[sizeof(loc) + sizeof(item->name) + sizeof(item->detail) + 8];
+    bool detail = item->detail[0] && strcmp(item->detail, item->name);
+    snprintf(title, sizeof(title), "%s%s%s%s%s", item->name,
+             detail ? "  ·  " : "", detail ? item->detail : "", loc[0] ? "\n" : "", loc);
+    wui_tk_widget_set_tooltip(row, title);
+    size_t len = strlen(title) + 1;
+    call_hier_row_ctx *ctx = calloc(1u, sizeof(*ctx) + len);
+    if (ctx) {
+        ctx->ide = ide;
+        ctx->idx = idx;
+        ctx->is_root = root;
+        ctx->path = strdup(item->path);
+        memcpy(ctx->title, title, len);
+        ctx->line_0 = item->line_0;
+        ctx->col_utf16_0 = item->col_utf16_0;
+        wui_tk_widget_set_event_handler(row, call_hier_row_event_cb, ctx);
+        wui_tk_widget_set_destroy_observer(row, call_hier_row_free, ctx);
+    }
+    if (!root) {
+        wui_tk_widget *indent = wui_tk_row_new(row);
+        if (indent) wui_tk_widget_set_class(indent, "ide-tree-guide");
+    }
+    wsap_icon_add_file(ide->icon_cache, ide->theme, row, item->path, 14u, "ide-row-icon");
+    wui_tk_label *name = wui_tk_label_new(row, item->name);
+    if (name) {
+        wui_tk_widget_set_class(wui_tk_label_widget(name), root ? "ide-tree-dir" : "ide-tree-label");
+        wui_tk_label_set_wrap(name, WUI_TK_LABEL_ELLIPSIS);
+    }
+    if (loc[0]) {
+        wui_tk_label *location = wui_tk_label_new(row, basename_of(loc));
+        if (location) {
+            wui_tk_widget_set_class(wui_tk_label_widget(location), "ide-call-location");
+            wui_tk_label_set_wrap(location, WUI_TK_LABEL_ELLIPSIS);
+        }
+    }
+    for (wui_tk_widget *child = row->first_child; child; child = child->next_sibling)
+        wui_tk_widget_set_pointer_transparent(child, true);
 }
 
 static void call_hier_toggle_cb(wui_tk_button *btn, void *ud)
@@ -5190,7 +5345,7 @@ static void diag_show_more_cb(wui_tk_button *btn, void *ud)
     if (ps->diag_display_limit < SIZE_MAX - WSAP_MAX_DIAG_CARDS) {
         ps->diag_display_limit += WSAP_MAX_DIAG_CARDS;
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_DIAGNOSTICS);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DIAGNOSTICS);
 }
 
 static void build_panel_diagnostics(wsap_ide *ide, wui_tk_widget *parent)
@@ -5321,36 +5476,7 @@ static void build_panel_call_hierarchy(wsap_ide *ide, wui_tk_widget *parent)
 
     add_section_title(list, "Symbol");
     for (size_t i = 0u; i < ps->ch_root_count; i++) {
-        const call_hier_root_item *r = &ps->ch_roots[i];
-        wui_tk_widget *row = wui_tk_row_new(list);
-        if (!row) {
-            continue;
-        }
-        wui_tk_widget_set_class(row, i == ps->ch_root_idx ? "ide-tree-row active" : "ide-tree-row");
-        call_hier_row_ctx *ctx = calloc(1u, sizeof(*ctx));
-        if (ctx) {
-            ctx->ide = ide;
-            ctx->idx = i;
-            ctx->is_root = true;
-            ctx->path = r->path[0] ? strdup(r->path) : NULL;
-            ctx->line_0 = r->line_0;
-            ctx->col_utf16_0 = r->col_utf16_0;
-            wui_tk_widget_set_event_handler(row, call_hier_row_event_cb, ctx);
-            wui_tk_widget_set_destroy_observer(row, call_hier_row_free, ctx);
-        }
-        wsap_icon_add_file(ide->icon_cache, ide->theme, row, r->path, 14u, "ide-row-icon");
-        wui_tk_label *nl = wui_tk_label_new(row, r->name);
-        if (nl) {
-            wui_tk_widget_set_class(wui_tk_label_widget(nl), "ide-tree-dir");
-        }
-        if (r->path[0]) {
-            char loc[128];
-            snprintf(loc, sizeof(loc), "%.64s:%u", basename_of(r->path), r->line_0 + 1u);
-            wui_tk_label *ll = wui_tk_label_new(row, loc);
-            if (ll) {
-                wui_tk_widget_set_class(wui_tk_label_widget(ll), "ide-row-muted");
-            }
-        }
+        add_call_row(ide, list, &ps->ch_roots[i].item, i, true, i == ps->ch_root_idx);
     }
 
     char heading[64];
@@ -5365,41 +5491,7 @@ static void build_panel_call_hierarchy(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
     for (size_t i = 0u; i < ps->ch_edge_count; i++) {
-        const call_hier_edge_item *e = &ps->ch_edges[i];
-        wui_tk_widget *row = wui_tk_row_new(list);
-        if (!row) {
-            continue;
-        }
-        wui_tk_widget_set_class(row, "ide-tree-row");
-        call_hier_row_ctx *ctx = calloc(1u, sizeof(*ctx));
-        if (ctx) {
-            ctx->ide = ide;
-            ctx->idx = i;
-            ctx->is_root = false;
-            ctx->path = e->path[0] ? strdup(e->path) : NULL;
-            ctx->line_0 = e->line_0;
-            ctx->col_utf16_0 = e->col_utf16_0;
-            wui_tk_widget_set_event_handler(row, call_hier_row_event_cb, ctx);
-            wui_tk_widget_set_destroy_observer(row, call_hier_row_free, ctx);
-        }
-        wui_tk_widget *indent = wui_tk_row_new(row);
-        if (indent) {
-            wui_tk_widget_set_class(indent, "ide-tree-guide");
-        }
-        wsap_icon_add_file(ide->icon_cache, ide->theme, row, e->path, 14u, "ide-row-icon");
-        wui_tk_label *nl = wui_tk_label_new(row, e->name);
-        if (nl) {
-            wui_tk_widget_set_class(wui_tk_label_widget(nl), "ide-tree-label");
-        }
-        if (e->path[0]) {
-            char loc[128];
-            snprintf(loc, sizeof(loc), "%.64s:%u:%u",
-                     basename_of(e->path), e->line_0 + 1u, e->col_utf16_0 + 1u);
-            wui_tk_label *ll = wui_tk_label_new(row, loc);
-            if (ll) {
-                wui_tk_widget_set_class(wui_tk_label_widget(ll), "ide-row-muted");
-            }
-        }
+        add_call_row(ide, list, &ps->ch_edges[i], i, false, false);
     }
 }
 
@@ -5537,9 +5629,7 @@ static bool dock_term_tab_event_cb(wui_tk_widget *widget, const wui_tk_ui_event 
                 copy_str(payload.label, sizeof(payload.label),
                          dt->title[0] ? dt->title : "Terminal");
                 payload.icon_id = WSAP_ICON_FILE_TERMINAL;
-                wui_tk_rect2i bounds = wui_tk_widget_bounds(widget);
-                payload.origin_rect = bounds;
-                wsap_dnd_begin_candidate(ide->dnd, &payload, p->pos, bounds);
+                begin_panel_drag(ide, widget, &payload, p->pos);
                 ctx->started_dnd = true;
             }
             wui_tk_widget_capture_pointer(widget);
@@ -6102,7 +6192,7 @@ static bool debug_vars_sec_event_cb(wui_tk_widget *widget, const wui_tk_ui_event
             return false;
         }
         ps->debug_vars_sec_collapsed = !ps->debug_vars_sec_collapsed;
-        rebuild_panel_dock(ide, WSAP_PANEL_DEBUG);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
         return true;
     }
     return false;
@@ -6124,7 +6214,7 @@ static void debug_vars_up_cb(wui_tk_button *btn, void *ud)
     if (parent_ref > 0) {
         wsap_dap_request_variables(ide->dap, parent_ref);
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_DEBUG);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
 }
 
 void wsap_panels_debug_collapse_selected(wsap_ide *ide)
@@ -6148,7 +6238,7 @@ void wsap_panels_debug_collapse_selected(wsap_ide *ide)
     if (!collapsed_var) {
         ps->debug_vars_sec_collapsed = !ps->debug_vars_sec_collapsed;
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_DEBUG);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
 }
 
 static bool debug_var_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
@@ -6185,7 +6275,7 @@ static bool debug_var_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event 
             }
         }
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_DEBUG);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
     return true;
 }
 
@@ -6197,7 +6287,7 @@ static void watch_add(wsap_ide *ide)
     const char *expr = wui_tk_input_text(ide->dock_watch_input);
     if (expr && expr[0]) {
         wsap_dap_add_watch(ide->dap, expr);
-        rebuild_panel_dock(ide, WSAP_PANEL_DEBUG);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
     }
 }
 
@@ -6221,7 +6311,7 @@ static void watch_remove_cb(wui_tk_button *btn, void *ud)
     }
     size_t idx = (size_t)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     wsap_dap_remove_watch(ide->dap, idx);
-    rebuild_panel_dock(ide, WSAP_PANEL_DEBUG);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
 }
 
 static void console_eval(wsap_ide *ide)
@@ -6242,7 +6332,7 @@ static void console_eval(wsap_ide *ide)
     if (ps) {
         ps->console_follow_bottom = true;
     }
-    rebuild_panel_dock(ide, WSAP_PANEL_CONSOLE);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_CONSOLE);
 }
 
 static void console_eval_btn_cb(wui_tk_button *btn, void *ud)
@@ -6833,18 +6923,24 @@ static void build_panel_terminal(wsap_ide *ide, wui_tk_widget *parent)
         wsap_dock_terminal *dt = &ide->dock_terms[active_idx];
         wsap_terminal_view *active_view = dt->view;
         wsap_terminal_view *split_view = dt->split_view;
+        int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_TERMINAL);
+        const bool *inactive = wsap_is_float(dock)
+            ? &ide->floating[dock - WSAP_DOCK_COUNT].inactive : &ide->window_inactive;
+        if (active_view) active_view->caret.window_inactive = inactive;
+        if (split_view) split_view->caret.window_inactive = inactive;
         build_bottom_term_tabs(ide, parent);
         if (active_view) {
             wui_tk_widget_set_event_handler(&active_view->widget, dock_term_side_event_cb, ide);
         }
         if (active_view && split_view) {
             wui_tk_widget_set_event_handler(&split_view->widget, dock_term_side_event_cb, ide);
-            wui_tk_widget *row = wui_tk_row_new(parent);
+            bool vertical = dt->split_dir == WSAP_SPLIT_VERTICAL;
+            wui_tk_widget *row = vertical ? wui_tk_column_new(parent) : wui_tk_row_new(parent);
             if (row) {
-                wui_tk_widget_set_class(row, "ide-pane-row");
+                wui_tk_widget_set_class(row, vertical ? "ide-pane-col" : "ide-pane-row");
                 wui_tk_widget *left = wui_tk_column_new(row);
                 if (left) {
-                    wui_tk_widget_set_class(left, "ide-pane");
+                    wui_tk_widget_set_class(left, vertical ? "ide-pane ide-term-top" : "ide-pane");
                     wui_tk_widget_add_child(left, &active_view->widget);
                 }
                 wui_tk_widget *right = wui_tk_column_new(row);
@@ -6885,15 +6981,33 @@ static void build_dock_panel_content(wsap_ide *ide, wui_tk_widget *parent,
     }
 }
 
-static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
+static void grip_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+{
+    wsap_ide *ide = widget->userdata;
+    wui_tk_rect2i box = wui_tk_paint_bounds(paint);
+    int unit = wui_tk_widget_px(widget, 1);
+    int step = wui_tk_widget_px(widget, 4);
+    int n = box.width >= 4 * step ? 2 : 1;
+    wui_tk_color color = ide->theme->fg_muted;
+    color.a = 135;
+    for (int col = -n; col <= n; col++) {
+        for (int row = -1; row <= 1; row += 2) {
+            int x = box.width / 2 + col * step - unit;
+            int y = box.height / 2 + row * step / 2 - unit;
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){x, y, 2*unit, 2*unit}, color);
+        }
+    }
+}
+
+static const wui_tk_widget_ops GRIP_OPS = { .name = "wsap_dock_grip", .paint_px = grip_paint };
+
+void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
 {
     static bool s_spawning_term = false;
     if (!ide) {
         return;
     }
-    wui_tk_widget *body = (dock == WSAP_DOCK_LEFT) ? ide->dock_left_body
-                        : (dock == WSAP_DOCK_RIGHT) ? ide->dock_right_body
-                        : ide->dock_bottom_body;
+    wui_tk_widget *body = wsap_dock_body_for(ide, dock);
     if (!body) {
         return;
     }
@@ -6909,11 +7023,7 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
     if (slot->has_active && slot->active_panel >= 0 && slot->active_panel < WSAP_PANEL_COUNT) {
         wui_tk_widget *old_list = find_scroll_list_in(body);
         if (old_list) {
-            int sy = wui_tk_widget_scroll_offset(old_list).y;
-            slot->scroll_y[slot->active_panel] = sy;
-            if (slot->active_panel < 5) {
-                ide->left_scroll_y[slot->active_panel] = sy;
-            }
+            ide->dock_scroll[slot->active_panel] = wui_tk_widget_scroll_offset(old_list);
         }
     }
 
@@ -6930,20 +7040,14 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
         }
     }
 
-    bool dock_open = (dock == WSAP_DOCK_LEFT) ? ide->settings.left_dock_open
-                   : (dock == WSAP_DOCK_RIGHT) ? ide->settings.right_dock_open
-                   : ide->settings.bottom_dock_open;
+    bool dock_open = wsap_dock_is_open(ide, dock);
     if (dock_open && count > 0u && active_panel == WSAP_PANEL_TERMINAL &&
+        (!wsap_is_float(dock) || !slot->has_active || slot->active_panel != WSAP_PANEL_TERMINAL) &&
         ide->dock_term_count == 0u && !ide->headless && !s_spawning_term) {
         s_spawning_term = true;
         wsap_terminal_view *tv = wsap_ide_new_dock_terminal(ide);
         s_spawning_term = false;
-        if (tv) {
-            if (dock != WSAP_DOCK_BOTTOM) {
-                rebuild_dock(ide, dock);
-            }
-            return;
-        }
+        if (tv) return;
     }
 
     /* Detach only views inside this dock so a Terminal moved elsewhere stays mounted. */
@@ -6958,12 +7062,19 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
     wsap_ui_clear_children(body);
 
     if (count == 0u) {
+        wsap_dock_set_tab_fade(ide, dock, 0.0f);
         slot->has_active = false;
         slot->has_prev = false;
         wsap_ide_update_statusbar(ide);
         return;
     }
 
+    if (wsap_is_float(dock)) {
+        wsap_floating_dock *f = &ide->floating[dock - WSAP_DOCK_COUNT];
+        const char *title = wsap_dock_panel_title(active_panel);
+        if (f->window) wui_tk_yasl_window_set_title(f->window, title);
+        if (f->title) wui_tk_label_set_text(f->title, title);
+    }
     size_t err_n = 0u, wrn_n = 0u, other_n = 0u;
     size_t prob_total = 0u;
     for (size_t i = 0u; i < count; i++) {
@@ -6976,7 +7087,8 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
 
     /* Keep ide-dock-header as first_child with tabs 0..count-1 matching dock_panels[dock]. */
     wui_tk_widget *hdr = wui_tk_row_new(body);
-    wui_tk_widget_set_class(hdr, "ide-dock-header");
+    wui_tk_widget_set_class(hdr, "ide-dock-header tool-strip");
+    wsap_dock_bind_handle(ide, hdr, dock);
     for (size_t i = 0u; i < count; i++) {
         wsap_dock_panel_id pid = ide->dock_panels[dock][i];
         bool is_active = (i == active_idx);
@@ -7009,9 +7121,13 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
         }
     }
 
-    wui_tk_widget *sp = wui_tk_row_new(hdr);
-    if (sp) {
-        wui_tk_widget_set_class(sp, "ide-spacer");
+    wui_tk_widget *grip = calloc(1, sizeof(*grip));
+    if (grip) {
+        wui_tk_widget_init(grip, &GRIP_OPS, ide);
+        grip->impl.owns_storage = true;
+        wui_tk_widget_set_class(grip, "ide-dock-grip");
+        wui_tk_widget_set_pointer_transparent(grip, true);
+        if (!wui_tk_widget_add_child(hdr, grip)) wui_tk_widget_destroy(grip);
     }
     if (active_panel == WSAP_PANEL_TERMINAL) {
         if (ide->dock_term_count > 0u) {
@@ -7035,8 +7151,13 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
                     "ide-icon-btn", "Open Problems in Editor Tab",
                     open_problems_tab_cb, ide, 0u);
     }
-    if (dock == WSAP_DOCK_BOTTOM || count <= 3u ||
-        active_panel == WSAP_PANEL_TERMINAL || active_panel == WSAP_PANEL_PROBLEMS) {
+    bool floating = wsap_is_float(dock);
+    add_svg_btn(ide, hdr, floating ? "Dock Group" : "Float Group",
+                floating ? WSAP_ICON_PINNED : WSAP_ICON_RESTORE, "ide-icon-btn",
+                floating ? "Dock Group in Previous Position" : "Float Group in a Window",
+                toggle_float_btn_cb, ide, (uintptr_t)dock);
+    if (!floating && (dock == WSAP_DOCK_BOTTOM || count <= 3u ||
+        active_panel == WSAP_PANEL_TERMINAL || active_panel == WSAP_PANEL_PROBLEMS)) {
         dock_close_ctx *cctx = malloc(sizeof(*cctx));
         if (cctx) {
             cctx->ide = ide;
@@ -7054,8 +7175,7 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
     }
 
     bool active_changed = (!slot->has_active || slot->active_panel != (int)active_panel);
-    bool should_fade = (slot->has_active && active_changed &&
-                        active_panel != WSAP_PANEL_TERMINAL);
+    bool should_fade = active_changed && (slot->has_active || floating);
     dock_tab_indicator *ind = add_dock_tab_indicator(
         ide, body, (int)dock, active_idx, slot, active_changed, should_fade);
     slot->has_active = true;
@@ -7068,20 +7188,16 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
         panel_extra_state *ps = panel_extra_for(ide);
         bool keep_console_tail = (active_panel == WSAP_PANEL_CONSOLE &&
                                   ps && ps->console_follow_bottom);
-        int sy = ((size_t)active_panel < WSAP_PANEL_COUNT) ? slot->scroll_y[active_panel] : 0;
-        if (sy <= 0 && (size_t)active_panel < 5u) {
-            sy = ide->left_scroll_y[active_panel];
-        }
-        if (sy > 0 && !keep_console_tail) {
+        wui_tk_vec2i offset = active_panel < WSAP_PANEL_COUNT
+            ? ide->dock_scroll[active_panel] : (wui_tk_vec2i){ 0 };
+        if ((offset.x > 0 || offset.y > 0) && !keep_console_tail) {
             wui_tk_widget *new_list = find_scroll_list_in(content);
             if (new_list) {
-                (void)wui_tk_widget_set_scroll_offset(new_list, (wui_tk_vec2i){ 0, sy });
+                (void)wui_tk_widget_set_scroll_offset(new_list, offset);
             }
         }
-        if (ind && ind->fade_pending) {
-            apply_subtree_opacity(content, 0.25f);
-        }
     }
+    wsap_dock_set_tab_fade(ide, dock, content && ind && ind->fade_pending ? 0.75f : 0.0f);
 
     if (refocus_terminal) wui_tk_widget_focus(&ide->dock_term_view->widget);
     else if (refocus_history && ide->dock_git_commit) wui_tk_widget_focus(ide->dock_git_commit);
@@ -7105,17 +7221,17 @@ static void rebuild_dock(wsap_ide *ide, wsap_dock_slot dock)
 
 void wsap_panels_rebuild_left(wsap_ide *ide)
 {
-    rebuild_dock(ide, WSAP_DOCK_LEFT);
+    wsap_panels_rebuild_slot(ide, WSAP_DOCK_LEFT);
 }
 
 void wsap_panels_rebuild_right(wsap_ide *ide)
 {
-    rebuild_dock(ide, WSAP_DOCK_RIGHT);
+    wsap_panels_rebuild_slot(ide, WSAP_DOCK_RIGHT);
 }
 
 void wsap_panels_rebuild_bottom(wsap_ide *ide)
 {
-    rebuild_dock(ide, WSAP_DOCK_BOTTOM);
+    wsap_panels_rebuild_slot(ide, WSAP_DOCK_BOTTOM);
 }
 
 void wsap_panels_rebuild_all(wsap_ide *ide)
@@ -7123,9 +7239,7 @@ void wsap_panels_rebuild_all(wsap_ide *ide)
     if (!ide) {
         return;
     }
-    wsap_panels_rebuild_left(ide);
-    wsap_panels_rebuild_right(ide);
-    wsap_panels_rebuild_bottom(ide);
+    for (int dock = 0; dock < WSAP_DOCK_CAP; dock++) wsap_panels_rebuild_slot(ide, dock);
 }
 
 /* --- Settings Editor view --- */
@@ -7674,7 +7788,7 @@ static void add_font_row(wui_tk_widget *parent, wsap_ide *ide, wsap_modal_kind k
     const char *label = wsap_font_family_label(kind, family);
     add_btn(ctrl, label, "ide-btn-compact ide-font-choice", open_font_picker, ide, (uintptr_t)kind);
     char value[24];
-    snprintf(value, sizeof(value), "%.0f px", size);
+    snprintf(value, sizeof(value), "%g px", size);
     add_stepper_controls(ctrl, value, dec_id, dec_id + 1, ide);
 }
 
@@ -8529,14 +8643,14 @@ static bool menu_action_cb(wui_tk_widget *source, const wui_tk_action *action, v
     }
     if (action->id == WSAP_MENU_PROJECT_TOGGLE_MARK) {
         if (ide->project && wsap_project_toggle_mark(ide->project, ide->project_selected)) {
-            rebuild_panel_dock(ide, WSAP_PANEL_FILES);
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
         }
         return true;
     }
     if (action->id == WSAP_MENU_PROJECT_CLEAR_MARKS) {
         if (ide->project) {
             wsap_project_clear_marks(ide->project);
-            rebuild_panel_dock(ide, WSAP_PANEL_FILES);
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
         }
         return true;
     }
@@ -8549,7 +8663,7 @@ static bool menu_action_cb(wui_tk_widget *source, const wui_tk_action *action, v
             return true;
         case WSAP_MENU_TERM_PASTE:
             if (ide->window) {
-                wui_tk_yasl_window_paste(ide->window, WUI_TK_YASL_CLIPBOARD);
+                wui_tk_yasl_window_paste(wsap_widget_window(ide, &tv->widget), WUI_TK_YASL_CLIPBOARD);
             }
             return true;
         case WSAP_MENU_TERM_SELECT_ALL:
@@ -8694,7 +8808,8 @@ void wsap_panels_open_project_context_menu(wsap_ide *ide, wui_tk_vec2i pos)
         items[count++] = (wui_tk_menu_item)MENU_ITEM("Close Folder", WSAP_MENU_CLOSE_FOLDER);
     }
     ide->app_menu_active = false;
-    wui_tk_yasl_menu_open(ide->window, items, count, pos, menu_action_cb, NULL, ide);
+    wui_tk_yasl_menu_open(wsap_widget_window(ide, ide->dock_left_list), items, count,
+                          pos, menu_action_cb, NULL, ide);
 }
 
 void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
@@ -8759,7 +8874,8 @@ void wsap_panels_open_terminal_context_menu(wsap_ide *ide,
         MENU_ITEM("Split Right", WSAP_ACT_PANE_SPLIT_RIGHT),
     };
     ide->app_menu_active = false;
-    wui_tk_yasl_menu_open(ide->window, items, 9, pos, menu_action_cb, NULL, ide);
+    wui_tk_yasl_menu_open(wsap_widget_window(ide, &tv->widget), items, 9, pos,
+                          menu_action_cb, NULL, ide);
 }
 
 static bool widget_hidden_in_tree(const wui_tk_widget *widget)
@@ -8878,6 +8994,8 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
     static const wui_tk_menu_item go_items[] = {
         MENU_ITEM("Back", WSAP_ACT_PANE_GO_BACK),
         MENU_ITEM("Forward", WSAP_ACT_PANE_GO_FORWARD),
+        MENU_ITEM("Previous Tab", WSAP_ACT_PANE_ACTIVATE_PREVIOUS_ITEM),
+        MENU_ITEM("Next Tab", WSAP_ACT_PANE_ACTIVATE_NEXT_ITEM),
         MENU_SEP(),
         MENU_ITEM("Go to File", WSAP_ACT_FILE_FINDER_TOGGLE),
         MENU_ITEM("Go to Line", WSAP_ACT_GO_TO_LINE_TOGGLE),

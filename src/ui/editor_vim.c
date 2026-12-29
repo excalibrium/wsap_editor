@@ -64,8 +64,8 @@ void wsap_editor_view_normalize_carets(wsap_editor_view *view)
 uint64_t wsap_editor_view_caret_offset(const wsap_editor_view *view)
 {
     if (!view || !view->cursors.count) return 0u;
-    if (wsap_vim_is_visual(view->vim)) return view->vim->visual_head;
-    return wsap_cursors_primary_const(&view->cursors)->head;
+    return wsap_vim_caret_offset(view->vim, editor_document_text(view->doc),
+                                 wsap_cursors_primary_const(&view->cursors));
 }
 
 void wsap_editor_vim_cancel_visual(wsap_editor_view *view)

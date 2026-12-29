@@ -1,0 +1,157 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "ui/git_history.h"
+#include "ui/panels.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct history_entry {
+    char hash[41];
+    wsap_git_shortstat totals;
+} history_entry;
+
+/* History and the graph share the latest batch. The worker owns its repository
+ * and publishes a growing prefix of immutable entries. Only the UI reads or
+ * writes applied. Neither widgets nor tabs are retained across a refresh. */
+struct wsap_history_job {
+    char *root;
+    size_t count, applied;
+    atomic_size_t ready;
+    atomic_uint refs;
+    history_entry entries[];
+};
+
+static void history_release(struct wsap_history_job *job)
+{
+    if (!job || atomic_fetch_sub(&job->refs, 1u) != 1u) return;
+    free(job->root);
+    free(job);
+}
+
+void wsap_history_clear(wsap_ide *ide)
+{
+    history_release(ide->history_job);
+    ide->history_job = NULL;
+}
+
+static void *history_worker(void *data)
+{
+    struct wsap_history_job *job = data;
+    wsap_git *repo = NULL;
+    if (wsap_git_open(job->root, &repo) == WSAP_GIT_OK) {
+        for (size_t i = 0; i < job->count && atomic_load(&job->refs) > 1u; ++i) {
+            history_entry *e = &job->entries[i];
+            if (!e->totals.available) wsap_git_commit_shortstat(repo, e->hash, &e->totals);
+            atomic_store(&job->ready, i + 1);
+        }
+        wsap_git_close(repo);
+    } else {
+        atomic_store(&job->ready, job->count);
+    }
+    wsap_git_shutdown();
+    history_release(job);
+    return NULL;
+}
+
+void wsap_history_request(wsap_ide *ide, wsap_git_commit_info *commits, size_t count)
+{
+    const char *root = wsap_git_workdir(ide->git);
+    if (!root || !count || !commits || count > WSAP_GRAPH_COMMIT_LIMIT) return;
+    struct wsap_history_job *old = ide->history_job;
+    bool same_repo = old && !strcmp(root, old->root);
+    bool reuse = same_repo && old->count >= count;
+    size_t ready = same_repo ? atomic_load(&old->ready) : 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!same_repo) break;
+        size_t j = 0;
+        while (j < old->count && strcmp(old->entries[j].hash, commits[i].hash)) ++j;
+        if (j == old->count) reuse = false;
+        if (j < ready) commits[i].shortstat = old->entries[j].totals;
+    }
+    if (reuse) return;
+    /* A new HEAD can refresh the short History list while a longer graph
+     * is still visible. Keep its unpublished rows, bounded to one graph. */
+    size_t pending = same_repo ? old->count - old->applied : 0;
+    if (pending > WSAP_GRAPH_COMMIT_LIMIT) pending = WSAP_GRAPH_COMMIT_LIMIT;
+    size_t cap = count + pending;
+    struct wsap_history_job *job = calloc(1, sizeof(*job) + cap * sizeof(history_entry));
+    if (!job) return;
+    job->root = strdup(root);
+    if (!job->root || wsap_git_init() != WSAP_GIT_OK) {
+        free(job->root);
+        free(job);
+        return;
+    }
+    job->count = count;
+    atomic_init(&job->ready, 0);
+    atomic_init(&job->refs, 2u);
+    for (size_t i = 0; i < count; ++i) {
+        memcpy(job->entries[i].hash, commits[i].hash, sizeof(job->entries[i].hash));
+        job->entries[i].totals = commits[i].shortstat;
+    }
+    if (pending) {
+        for (size_t i = old->applied; i < old->count && job->count < cap; ++i) {
+            const history_entry *prev = &old->entries[i];
+            size_t j = 0;
+            while (j < count && strcmp(prev->hash, commits[j].hash)) ++j;
+            if (j < count) continue;
+            history_entry *dest = &job->entries[job->count++];
+            memcpy(dest->hash, prev->hash, sizeof(dest->hash));
+            if (i < ready) dest->totals = prev->totals;
+        }
+    }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, history_worker, job)) {
+        wsap_git_shutdown();
+        free(job->root);
+        free(job);
+        return;
+    }
+    pthread_detach(thread);
+    ide->history_job = job;
+    history_release(old);
+}
+
+bool wsap_history_pending(const wsap_ide *ide)
+{
+    return ide->history_job && ide->history_job->applied < ide->history_job->count;
+}
+
+bool wsap_history_poll(wsap_ide *ide, wsap_pane **panes, size_t count)
+{
+    struct wsap_history_job *job = ide->history_job;
+    if (!job) return false;
+    const char *root = wsap_git_workdir(ide->git);
+    if (!root || strcmp(root, job->root)) {
+        wsap_history_clear(ide);
+        return false;
+    }
+    size_t ready = atomic_load(&job->ready);
+    if (ready == job->applied) return false;
+    for (size_t i = job->applied; i < ready; ++i) {
+        const history_entry *e = &job->entries[i];
+        if (e->totals.available) wsap_panels_git_set_shortstat(ide, e->hash, e->totals);
+    }
+    for (size_t p = 0; p < count; ++p) {
+        for (size_t t = 0; t < panes[p]->tab_count; ++t) {
+            wsap_git_graph_view *graph = panes[p]->tabs[t]->graph_view;
+            if (!graph) continue;
+            for (size_t j = 0; j < graph->commit_count; ++j) {
+                wsap_git_commit_info *commit = &graph->commits[j];
+                if (commit->shortstat.available) continue;
+                for (size_t i = job->applied; i < ready; ++i) {
+                    if (!strcmp(commit->hash, job->entries[i].hash)) {
+                        commit->shortstat = job->entries[i].totals;
+                        break;
+                    }
+                }
+            }
+            wui_tk_widget_invalidate_flags(&graph->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+    }
+    job->applied = ready;
+    return true;
+}

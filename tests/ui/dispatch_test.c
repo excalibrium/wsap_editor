@@ -11,6 +11,8 @@
 #include "editor/text.h"
 #include "ide/actions.h"
 #include "ui/dispatch.h"
+#include "ui/dnd.h"
+#include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 
@@ -260,6 +262,22 @@ static void test_caret_navigation(const char *root)
     wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_DOWN, NULL));
     assert(!ev->popup_visible);
+
+    /* A forward mouse selection keeps its exclusive end for edits. Escape
+     * and Normal commands use the visible block on the final selected 'o'. */
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    wsap_cursors_set(&ev->cursors, 0, 3);
+    assert(wsap_editor_view_caret_offset(ev) == 2 && pc->head == 3);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    assert(pc->head == 2 && pc->anchor == 2);
+    wsap_cursors_set(&ev->cursors, 0, 3);
+    type_keys(ev, "l");
+    assert(pc->head == 3 && pc->anchor == 3);
+    wsap_cursors_set(&ev->cursors, 0, 3);
+    type_keys(ev, "a");
+    assert(ev->vim->mode == WSAP_VIM_INSERT && pc->head == 3 && pc->anchor == 3);
+    wsap_cursors_set(&ev->cursors, 0, 3);
+    assert(wsap_editor_view_caret_offset(ev) == 3);
     wsap_ide_destroy(&ide);
 }
 
@@ -475,7 +493,9 @@ static void test_search_shortcuts(const char *root)
     ide.settings.zed_shortcuts = true;
     wsap_ide_move_dock_panel(&ide, WSAP_PANEL_SEARCH, WSAP_DOCK_RIGHT, 0u);
     assert(wui_tk_surface_dispatch(&surface, &project));
-    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_SEARCH);
+    /* Project search keeps the position the user chose. */
+    assert(ide.dock_active_panel[WSAP_DOCK_RIGHT] == WSAP_PANEL_SEARCH);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_SEARCH) == WSAP_DOCK_RIGHT);
     assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
     assert(!strcmp(wui_tk_input_text(ide.dock_search_input), "abc"));
 
@@ -708,6 +728,321 @@ static void test_bottom_dock_focus(void)
     close(fds[0]);
 }
 
+static void test_focused_tab_shortcuts(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.vim_mode = true;
+    ide.settings.zed_shortcuts = true;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface main, tool;
+    wui_tk_surface_init(&main, NULL, NULL);
+    assert(wui_tk_surface_set_root(&main, ide.ui_root));
+    wui_tk_surface_resize(&main, wui_tk_vec2i_make(1280, 720));
+    wui_tk_ui_event next = make_key_press(WUI_TK_UI_KEY_TAB, 0, WUI_TK_UI_MOD_CTRL);
+    wui_tk_ui_event prev = make_key_press(WUI_TK_UI_KEY_TAB, 0,
+                                          WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SHIFT);
+
+    wsap_pane *left = ide.active_pane;
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_tab *second = wsap_ide_open_new_file(&ide);
+    assert(second);
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_pane *right = ide.active_pane;
+    assert(right != left && wsap_ide_open_new_file(&ide));
+    wui_tk_widget_focus(&second->editor->widget);
+    assert(wui_tk_surface_dispatch(&main, &next));
+    assert(ide.active_pane == left && left->active_index == 0 && right->active_index == 1);
+    assert(wui_tk_surface_dispatch(&main, &prev));
+    assert(wsap_ide_active_tab(&ide) == second);
+
+    /* Never launch a shell in a headless test. Preserve the selected split
+     * of the first terminal across forward and reverse wraparound. */
+    wsap_dock_terminal *sessions = calloc(3, sizeof(*sessions));
+    assert(sessions);
+    ide.dock_terms = sessions;
+    ide.dock_term_count = ide.dock_term_cap = 3;
+    for (size_t i = 0; i < 3; ++i)
+        sessions[i].view = test_terminal_view(&sessions[i].term, -1);
+    sessions[0].split_view = test_terminal_view(&sessions[0].split_term, -1);
+    sessions[0].active_side = 1;
+    wsap_ide_select_dock_terminal(&ide, 0);
+#ifdef __APPLE__
+    assert(binding(&ide, "cmd-n") == WSAP_ACT_WORKSPACE_NEW_TERMINAL);
+#endif
+    assert(wui_tk_surface_dispatch(&main, &prev));
+    assert(wui_tk_widget_has_focus(&sessions[2].view->widget));
+    assert(wui_tk_surface_dispatch(&main, &next));
+    assert(wui_tk_widget_has_focus(&sessions[0].split_view->widget));
+    assert(wsap_ide_active_tab(&ide) == second);
+
+    /* Dock switching is local even without the optional editor preset. */
+    ide.settings.zed_shortcuts = false;
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_TERMINAL, WSAP_DOCK_RIGHT, 0);
+    assert(wui_tk_surface_dispatch(&main, &next));
+    assert(wui_tk_widget_has_focus(&sessions[1].view->widget));
+    assert(ide.modal_kind == WSAP_MODAL_NONE && left->active_index == 1);
+    assert(wsap_ide_toggle_float(&ide, WSAP_PANEL_TERMINAL, false));
+    int slot = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_TERMINAL);
+    assert(slot >= WSAP_DOCK_COUNT);
+    wui_tk_widget *root = ide.floating[slot - WSAP_DOCK_COUNT].root;
+    wui_tk_surface_init(&tool, NULL, NULL);
+    assert(wui_tk_surface_set_root(&tool, root));
+    wsap_ide_select_dock_terminal(&ide, 1);
+    wui_tk_widget_focus(&second->editor->widget);
+    assert(binding(&ide, "ctrl-tab") == WSAP_ACT_TAB_SWITCHER_TOGGLE);
+    assert(wui_tk_surface_dispatch(&tool, &prev));
+    assert(wui_tk_widget_has_focus(&sessions[0].split_view->widget));
+    assert(wui_tk_widget_has_focus(&second->editor->widget));
+    assert(ide.focused_dock == slot);
+
+    /* The main surface retains its own focus while the tool is active. */
+    wui_tk_ui_event create = make_key_press(WUI_TK_UI_KEY_CHAR, 'n', ACCEL);
+    assert(wui_tk_surface_dispatch(&main, &create));
+    assert(ide.active_pane == left && left->tab_count == 3 && right->tab_count == 2);
+    assert(wsap_ide_active_editor(&ide) && ide.focused_dock < 0);
+    assert(wui_tk_surface_dispatch(&tool, &next));
+    assert(ide.dock_term_active == 1 && ide.focused_dock == slot);
+
+    /* A reactivated window may still have the same focused input. */
+    wsap_ide_pane_set_search_open(&ide, left, true, false, false);
+    wui_tk_ui_event activate = wui_tk_ui_event_window_focus(true, 100);
+    wui_tk_surface_deliver_window_focus(&tool, root, &activate);
+    assert(ide.focus_part == WSAP_FOCUS_TERMINAL && ide.focused_dock == slot);
+    wui_tk_surface_deliver_window_focus(&main, ide.ui_root, &activate);
+    assert(ide.focus_part == WSAP_FOCUS_BUFFER_SEARCH && ide.focused_dock < 0);
+    wsap_ide_pane_set_search_open(&ide, left, false, false, false);
+
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_FILES);
+    assert(wui_tk_surface_dispatch(&main, &next));
+    assert(ide.focus_part == WSAP_FOCUS_SEARCH_PANEL && ide.dock_search_input);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
+    assert(wui_tk_surface_dispatch(&main, &prev));
+    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_FILES);
+    assert(left->active_index == 2 && right->active_index == 1);
+
+    /* Terminal tabs dragged into a pane use its strip, even while another
+     * terminal retains focus in the floating window. */
+    wsap_dnd_payload drag = { .kind = WSAP_DND_DOCK_TERM, .dock_term_idx = 1 };
+    wsap_dnd_target drop = { .kind = WSAP_DND_TARGET_PANE_CENTER, .pane_idx = 1 };
+    ide.dnd->cb.on_drop(&ide, &drag, &drop);
+    ide.dnd->cb.on_drop(&ide, &drag, &drop);
+    assert(ide.active_pane == right && right->active_index == 3 && ide.dock_term_count == 1);
+    assert(wsap_ide_active_term_view(&ide) == right->tabs[3]->term_view);
+#ifdef __APPLE__
+    assert(binding(&ide, "cmd-n") == WSAP_ACT_WORKSPACE_NEW_TERMINAL);
+#endif
+    assert(wui_tk_surface_dispatch(&main, &prev));
+    assert(right->active_index == 2 && wsap_ide_active_term_view(&ide) == right->tabs[2]->term_view);
+    assert(wui_tk_surface_dispatch(&main, &next));
+    assert(right->active_index == 3 && left->active_index == 2);
+    assert(wui_tk_surface_dispatch(&tool, &next));
+    assert(wsap_ide_active_term_view(&ide) == ide.dock_term_view && right->active_index == 3);
+    /* An empty floating Terminal must not borrow the background pane's shell. */
+    wsap_ide_close_dock_terminal(&ide, 0);
+    assert(ide.focused_dock == slot && !wsap_ide_active_term_view(&ide));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DEPLOY, NULL));
+    assert(!right->tabs[3]->term_view->search_open && !right->buffer_search_open);
+    assert(wui_tk_surface_dispatch(&main, &next));
+    assert(right->active_index == 0 && binding(&ide, "ctrl-tab") == WSAP_ACT_TAB_SWITCHER_TOGGLE);
+    wsap_ide_refocus_dock(&ide, slot);
+    wsap_ide_on_paste(&ide, "must not land in the editor", 27);
+    check_editor(wsap_ide_active_editor(&ide), "", 0);
+    assert(wui_tk_surface_finish(&tool));
+    assert(wui_tk_surface_finish(&main));
+    wsap_ide_destroy(&ide);
+}
+
+static void run_dock_command(wsap_ide *ide, const char *label);
+
+static void copy_query(void *ud, wui_tk_str text)
+{
+    assert(text.len == 5 && !memcmp(text.data, "alpha", 5));
+    *(bool *)ud = true;
+}
+
+static void test_terminal_commands(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface main;
+    bool copied = false;
+    wui_tk_surface_init(&main, &(wui_tk_surface_host){ .copy_text = copy_query }, &copied);
+    assert(wui_tk_surface_set_root(&main, ide.ui_root));
+    wui_tk_surface_resize(&main, wui_tk_vec2i_make(1280, 720));
+    wsap_tab *doc = wsap_ide_open_new_file(&ide);
+    assert(doc);
+    wsap_editor_view_insert_text(doc->editor, "unsaved", 7);
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "reopen.txt");
+    test_write_string(path, "closed file");
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    wsap_ide_close_tab(&ide, ide.active_pane, 1, false);
+    assert(ide.closed_count == 1 && wsap_ide_active_tab(&ide) == doc);
+
+    int fds[2];
+    assert(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    wsap_dock_terminal *tabs = calloc(3, sizeof(*tabs));
+    assert(tabs);
+    ide.dock_terms = tabs;
+    ide.dock_term_count = ide.dock_term_cap = 3;
+    for (size_t i = 0; i < 3; ++i)
+        tabs[i].view = test_terminal_view(&tabs[i].term, -1);
+    wsap_terminal_view *side = tabs[1].split_view = test_terminal_view(&tabs[1].split_term, fds[1]);
+    tabs[1].active_side = 1;
+    tabs[1].split_dir = WSAP_SPLIT_HORIZONTAL;
+    side->term->cols = 80;
+    side->term->rows = 20;
+    side->term->initial_cwd = strdup(root);
+    assert(wsap_vtcore_feed(side->term->core, "alpha alpha", 11, 0));
+    wsap_ide_select_dock_terminal(&ide, 1);
+    assert(wsap_ide_active_term_view(&ide) == side);
+    assert(binding(&ide, "secondary-n") == WSAP_ACT_WORKSPACE_NEW_TERMINAL);
+#ifdef __APPLE__
+    wui_tk_ui_event prev = make_key_press(WUI_TK_UI_KEY_CHAR, '[', ACCEL | WUI_TK_UI_MOD_SHIFT);
+    wui_tk_ui_event next = make_key_press(WUI_TK_UI_KEY_CHAR, '}', ACCEL | WUI_TK_UI_MOD_SHIFT);
+    assert(wui_tk_surface_dispatch(&main, &prev) && ide.dock_term_active == 0);
+    assert(wui_tk_surface_dispatch(&main, &next) && ide.dock_term_view == side);
+#endif
+    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+    wsap_modals_close(&ide);
+    assert(ide.focus_part == WSAP_FOCUS_TERMINAL && wui_tk_widget_has_focus(&side->widget));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_ALL, NULL));
+    assert(side->term->has_selection && !tabs[1].term->has_selection);
+    wsap_term_clear_selection(side->term);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SAVE, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_CUT, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DEPLOY_REPLACE, NULL));
+    assert(ide.modal_kind == WSAP_MODAL_NONE && !ide.active_pane->buffer_search_open);
+    check_editor(doc->editor, "unsaved", 7);
+
+    /* A focused terminal's Find field consumes the edit, including native
+     * clipboard commands and terminal bindings that would write to the PTY. */
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DEPLOY, NULL));
+    assert(side->search_open && !tabs[1].view->search_open);
+    wsap_ide_on_paste(&ide, "alpha", 5);
+    assert(!strcmp(side->search_query, "alpha") && side->search_match_count == 2);
+    size_t match = side->search_current;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_SELECT_NEXT_MATCH, NULL));
+    assert(match != side->search_current);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_SELECT_PREVIOUS_MATCH, NULL));
+    assert(match == side->search_current);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_ALL, NULL));
+    assert(side->search_selected && !side->term->has_selection);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_COPY, NULL) && copied);
+    copied = false;
+    wui_tk_ui_event cut = make_key_press(WUI_TK_UI_KEY_CHAR, 'x', ACCEL);
+    assert(wui_tk_surface_dispatch(&main, &cut));
+    assert(copied && !side->search_selected && !side->search_query_len);
+    wsap_ide_on_paste(&ide, "alpha", 5);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_ALL, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE_TEXT, "\"beta\""));
+    assert(!strcmp(side->search_query, "beta"));
+#ifdef __APPLE__
+    wui_tk_ui_event erase = make_key_press(WUI_TK_UI_KEY_BACKSPACE, 0, ACCEL);
+    assert(wui_tk_surface_dispatch(&main, &erase) && !side->search_query_len);
+#endif
+    char bytes[8];
+    assert(read(fds[0], bytes, sizeof(bytes)) < 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DISMISS, NULL));
+    assert(!side->search_open);
+    wsap_ide_on_paste(&ide, "hi", 2);
+    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "hi", 2));
+
+    /* A tab swap must preserve the active side. Swapping panes moves the
+     * active shell within that tab. Closing the primary keeps the other alive. */
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_SWAP_ITEM_LEFT, NULL));
+    assert(ide.dock_term_active == 0 && ide.dock_term_view == side);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SWAP_PANE_LEFT, NULL));
+    assert(tabs[0].view == side && ide.dock_term_view == side);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SWAP_PANE_RIGHT, NULL));
+    assert(tabs[0].split_view == side && ide.dock_term_view == side);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_ACTIVATE_PANE_LEFT, NULL));
+    assert(tabs[0].view == ide.dock_term_view);
+    uint32_t close_mod = ACCEL;
+#ifndef __APPLE__
+    close_mod |= WUI_TK_UI_MOD_SHIFT;
+#endif
+    wui_tk_ui_event close_tab = make_key_press(WUI_TK_UI_KEY_CHAR, 'w', close_mod);
+    assert(wui_tk_surface_dispatch(&main, &close_tab));
+    assert(ide.dock_term_count == 3 && tabs[0].view == side && !tabs[0].split_view);
+    assert(wui_tk_widget_has_focus(&side->widget));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_LAST_ITEM, NULL));
+    assert(ide.dock_term_active == 2);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_ITEM, "0"));
+    assert(ide.dock_term_active == 0);
+    run_dock_command(&ide, "Pane: Close Other Items");
+    assert(ide.dock_term_count == 1 && ide.dock_term_view == side);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_CLOSE_ALL_ITEMS, NULL));
+    assert(!ide.dock_term_count && wui_tk_widget_has_focus(&doc->editor->widget));
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_FILES);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM, NULL));
+    assert(!ide.settings.left_dock_open && wsap_ide_active_tab(&ide) == doc);
+    check_editor(doc->editor, "unsaved", 7);
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert(ide.closed_count == 2);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_REOPEN_CLOSED_ITEM, NULL));
+    assert(wsap_ide_active_tab(&ide)->path && !strcmp(wsap_ide_active_tab(&ide)->path, path));
+    assert(ide.closed_count == 1 && ide.closed_tabs[0].kind == WSAP_ITEM_TERMINAL);
+    assert(!strcmp(ide.closed_tabs[0].path, root));
+    assert(wui_tk_surface_finish(&main));
+    wsap_ide_destroy(&ide);
+    close(fds[0]);
+}
+
+static void run_dock_command(wsap_ide *ide, const char *label)
+{
+    wsap_modals_open(ide, WSAP_MODAL_COMMAND_PALETTE);
+    for (size_t i = 0; i < ide->picker_count; ++i) {
+        if (strcmp(ide->picker_items[i].label, label)) continue;
+        ide->picker_selected = i;
+        assert(wsap_modals_confirm(ide, false));
+        assert(ide->modal_kind == WSAP_MODAL_NONE);
+        return;
+    }
+    assert(!"Dock command missing");
+}
+
+static void test_floating_commands(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    run_dock_command(&ide, "Float Search");
+    int slot = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_SEARCH);
+    assert(slot >= WSAP_DOCK_COUNT && ide.dock_panel_count[slot] == 1);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_SEARCH_OPEN_TEXT_FINDER, NULL));
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_SEARCH) == slot);
+    assert(ide.active_dock == slot && ide.dock_search_input);
+    int width = ide.floating[slot - WSAP_DOCK_COUNT].size.x;
+    float bottom = ide.settings.bottom_dock_height;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_INCREASE_ACTIVE_DOCK_SIZE, "{\"px\":15}"));
+    assert(ide.floating[slot - WSAP_DOCK_COUNT].size.x == width + 15);
+    assert(ide.settings.bottom_dock_height == bottom);
+    run_dock_command(&ide, "Dock Search");
+    assert(ide.dock_panels[WSAP_DOCK_LEFT][1] == WSAP_PANEL_SEARCH);
+    run_dock_command(&ide, "Float Left Dock");
+    slot = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_FILES);
+    assert(slot >= WSAP_DOCK_COUNT && ide.dock_panel_count[slot] == 5);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FOCUS_CHANGES, NULL));
+    assert(ide.active_dock == slot && ide.dock_active_panel[slot] == WSAP_PANEL_GIT);
+    run_dock_command(&ide, "Dock Git Group");
+    assert(ide.dock_panel_count[WSAP_DOCK_LEFT] == 5);
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_OUTLINE, WSAP_DOCK_TOP, 0);
+    run_dock_command(&ide, "Toggle Top Dock");
+    assert(!ide.top_dock_open);
+    run_dock_command(&ide, "Toggle Top Dock");
+    assert(ide.top_dock_open);
+    run_dock_command(&ide, "Float Bottom Dock");
+    run_dock_command(&ide, "Reset Dock Layout");
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_TERMINAL) == WSAP_DOCK_BOTTOM);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_OUTLINE) == WSAP_DOCK_LEFT);
+    assert(!ide.top_dock_open && ide.settings.left_dock_open);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_close_during_dispatch(void)
 {
     wsap_ide ide;
@@ -845,7 +1180,7 @@ static void test_targeted_behavior(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_ZED_INCREASE_BUFFER_FONT_SIZE, "{\"persist\": false}"));
     assert(ide.settings.buffer_font_size > f0);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_ZED_RESET_BUFFER_FONT_SIZE, "{\"persist\": false}"));
-    assert(ide.settings.buffer_font_size == 14.0f);
+    assert(ide.settings.buffer_font_size == WSAP_DEFAULT_BUFFER_FONT_SIZE);
 
     /* Tab creation and numeric pane::ActivateItem. */
     assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_NEW_FILE, NULL));
@@ -884,6 +1219,9 @@ int main(void)
     test_tab_focus(root);
     test_empty_splits();
     test_bottom_dock_focus();
+    test_focused_tab_shortcuts();
+    test_terminal_commands(root);
+    test_floating_commands();
     test_close_during_dispatch();
     test_all_actions_exhaustive(root);
     test_targeted_behavior(root);

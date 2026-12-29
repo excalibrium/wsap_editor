@@ -1,16 +1,21 @@
 ui_src = files(
     'app.c',
+    'call_preview.c',
     'chrome.c',
     'dispatch.c',
     'dnd.c',
+    'docking.c',
     'editor_view.c',
     'editor_vim.c',
     'git_blame.c',
+    'git_history.c',
     'icons.c',
     'modals.c',
     'symbol_picker.c',
     'mono.c',
     'panels.c',
+    'scrollbar.c',
+    'terminal_links.c',
     'terminal_view.c',
     'theme.c',
     'theme_catalog.c',
@@ -21,7 +26,7 @@ ui_src = files(
 )
 
 if system == 'darwin'
-    ui_src += files('menu_macos.m')
+    ui_src += files('menu_macos.m', 'docking_macos.m')
 endif
 
 if use_appkit_icons

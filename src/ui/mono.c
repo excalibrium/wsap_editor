@@ -13,7 +13,7 @@ bool wsap_mono_set_family(wsap_mono_metrics *metrics, const char *family)
 }
 
 bool wsap_mono_sync(wsap_mono_metrics *metrics, const wui_tk_widget *widget,
-                    wui_tk_font_session *fonts, int logical_px)
+                    wui_tk_font_session *fonts, float logical_px)
 {
     wui_tk_font_text_style font = wsap_mono_font(metrics, widget, logical_px, false, false);
     float scale = font.device_pixel_ratio;

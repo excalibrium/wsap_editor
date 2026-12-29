@@ -12,7 +12,12 @@ void wsap_panels_rebuild_right(wsap_ide *ide);
 /* Rebuilds the contents of the bottom dock matching ide->bottom_panel. */
 void wsap_panels_rebuild_bottom(wsap_ide *ide);
 
-/* Rebuilds all three dock panels. */
+void wsap_panels_rebuild_for(wsap_ide *ide, wsap_dock_panel_id panel_id);
+void wsap_panels_reset_project_scroll(wsap_ide *ide);
+wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide);
+void wsap_panels_rebuild_slot(wsap_ide *ide, int dock);
+
+/* Rebuilds all edge and floating groups. */
 void wsap_panels_rebuild_all(wsap_ide *ide);
 
 /* Collapses the selected expandable variable in the Debug panel (or toggles
@@ -42,6 +47,7 @@ void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded);
 bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action);
 /* Highlight the corresponding History row without taking editor focus. */
 void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash);
+void wsap_panels_git_set_shortstat(wsap_ide *ide, const char *hash, wsap_git_shortstat totals);
 
 /* Collapses or expands the selected outline symbol when it has visible child
  * symbols and rebuilds the dock hosting the Outline panel. Does nothing when

@@ -2,6 +2,7 @@
 
 #include "ui/panels.h"
 #include "ui/dispatch.h"
+#include "ui/docking.h"
 
 /* YASL owns the application and Window menus, including Quit and its
  * unsaved-document handling. Keep its Edit menu for native dialogs. */
@@ -18,9 +19,24 @@
 
 static wui_tk_input *focused_input(wsap_ide *ide)
 {
-    wui_tk_surface *surface = ide->ui_root ? wui_tk_widget_surface(ide->ui_root) : NULL;
+    /* Inactive surfaces retain their focused widget. A search field in the
+     * main window must not consume a floating terminal's edit commands. */
+    wui_tk_widget *root = ide->ui_root;
+    if (ide->modal_kind == WSAP_MODAL_NONE && wsap_is_float(ide->focused_dock))
+        root = ide->floating[ide->focused_dock - WSAP_DOCK_COUNT].root;
+    wui_tk_surface *surface = root ? wui_tk_widget_surface(root) : NULL;
     wui_tk_widget *focus = surface ? wui_tk_surface_focused(surface) : NULL;
     return focus ? wui_tk_input_of(focus) : NULL;
+}
+
+/* Both action names use the same Edit menu item when a terminal owns focus. */
+static wsap_action_id menu_action(const wsap_ide *ide, wsap_action_id action)
+{
+    if (ide->focus_part == WSAP_FOCUS_TERMINAL) {
+        if (action == WSAP_ACT_TERMINAL_COPY) return WSAP_ACT_EDITOR_COPY;
+        if (action == WSAP_ACT_TERMINAL_PASTE) return WSAP_ACT_EDITOR_PASTE;
+    }
+    return action;
 }
 
 static wui_tk_edit_command edit_command(NSInteger action)
@@ -40,19 +56,24 @@ static wui_tk_edit_command edit_command(NSInteger action)
  * context, including any user overrides. */
 static void show_shortcut(wsap_ide *ide, NSMenuItem *item, const wsap_context_env *env)
 {
+    item.keyEquivalent = @"";
+    wsap_action_id action = (wsap_action_id)item.tag;
+    if (!wsap_action_enabled_for_focus(ide, action)) return;
     for (size_t i = wsap_keymap_count(ide->keymap); i > 0; i--) {
         const wsap_keybinding *b = wsap_keymap_get(ide->keymap, i - 1);
-        if (b->stroke_count != 1 || b->action_id != item.tag || b->is_unbind) continue;
+        if (b->stroke_count != 1 || b->is_unbind || menu_action(ide, b->action_id) != action) continue;
         const wsap_keystroke *k = &b->strokes[0];
         unichar key;
         if (k->key_kind == WSAP_KEY_CHAR && k->codepoint <= 0xffff && k->mods)
             key = (unichar)k->codepoint;
+        else if (k->key_kind == WSAP_KEY_TAB && k->mods)
+            key = NSTabCharacter;
         else if (k->key_kind >= WSAP_KEY_F1 && k->key_kind <= WSAP_KEY_F24)
             key = NSF1FunctionKey + k->key_kind - WSAP_KEY_F1;
         else continue;
         wsap_key_match m = { 0 };
         if (wsap_keymap_resolve(ide->keymap, NULL, 0, k, env, &m, NULL, 0, NULL) != WSAP_KEY_MATCH ||
-            m.action_id != item.tag) continue;
+            menu_action(ide, m.action_id) != action) continue;
         NSEventModifierFlags mods = 0;
         if (k->mods & WSAP_MOD_SUPER) mods |= NSEventModifierFlagCommand;
         if (k->mods & WSAP_MOD_SHIFT) mods |= NSEventModifierFlagShift;
@@ -124,11 +145,14 @@ static void show_shortcut(wsap_ide *ide, NSMenuItem *item, const wsap_context_en
 - (BOOL)validateMenuItem:(NSMenuItem *)item
 {
     wui_tk_edit_command edit = edit_command(item.tag);
-    wui_tk_input *input = focused_input(ide);
-    if (edit && input) return wui_tk_input_can_command(input, edit);
+    wui_tk_input *input = edit ? focused_input(ide) : NULL;
+    if (input) return wui_tk_input_can_command(input, edit);
     if (ide->modal_kind != WSAP_MODAL_NONE) return NO;
-    if (edit && ide->focus_part == WSAP_FOCUS_TERMINAL)
-        return edit == WUI_TK_EDIT_COPY || edit == WUI_TK_EDIT_PASTE || edit == WUI_TK_EDIT_SELECT_ALL;
+    if (item.tag > 0 && !wsap_action_enabled_for_focus(ide, (wsap_action_id)item.tag)) return NO;
+    if (ide->focus_part == WSAP_FOCUS_TERMINAL &&
+        (edit || item.tag == WSAP_ACT_BUFFER_SEARCH_DEPLOY || item.tag == WSAP_ACT_TERMINAL_CLEAR ||
+         item.tag == WSAP_ACT_TERMINAL_TOGGLE_VI_MODE))
+        return wsap_focused_tab_count(ide) > 0 && wsap_ide_active_term_view(ide);
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
     if (edit == WUI_TK_EDIT_UNDO) return ev && editor_document_can_undo(ev->doc);
     if (edit == WUI_TK_EDIT_REDO) return ev && editor_document_can_redo(ev->doc);
@@ -136,25 +160,27 @@ static void show_shortcut(wsap_ide *ide, NSMenuItem *item, const wsap_context_en
         item.tag == WSAP_ACT_BUFFER_SEARCH_DEPLOY_REPLACE) return ev != NULL;
     if (item.tag == WSAP_ACT_PANE_GO_BACK) return ide->nav_pos > 1;
     if (item.tag == WSAP_ACT_PANE_GO_FORWARD) return ide->nav_pos < ide->nav_count;
-    if (item.tag == WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM) return wsap_ide_active_tab(ide) != NULL;
+    if (item.tag == WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM) return wsap_focused_tab_count(ide) > 0;
+    if (item.tag == WSAP_ACT_PANE_ACTIVATE_NEXT_ITEM ||
+        item.tag == WSAP_ACT_PANE_ACTIVATE_PREVIOUS_ITEM) return wsap_focused_tab_count(ide) > 1;
     return YES;
 }
 
 - (void)performEditorAction:(NSMenuItem *)item
 {
+    if (![self validateMenuItem:item]) return;
     wui_tk_edit_command edit = edit_command(item.tag);
-    wui_tk_input *input = focused_input(ide);
-    if (edit && input) {
+    wui_tk_input *input = edit ? focused_input(ide) : NULL;
+    if (input) {
         wui_tk_input_command(input, edit);
-    } else if (edit && ide->focus_part == WSAP_FOCUS_TERMINAL) {
-        if (edit == WUI_TK_EDIT_COPY) wsap_dispatch_action(ide, WSAP_ACT_TERMINAL_COPY, NULL);
-        if (edit == WUI_TK_EDIT_PASTE) wsap_dispatch_action(ide, WSAP_ACT_TERMINAL_PASTE, NULL);
-        if (edit == WUI_TK_EDIT_SELECT_ALL && wsap_ide_active_term(ide))
-            wsap_term_select_all(wsap_ide_active_term(ide));
     } else {
         wsap_panels_invoke_menu(ide, (int32_t)item.tag);
     }
     if (ide->window) wui_tk_yasl_window_redraw(ide->window);
+    if (wsap_is_float(ide->focused_dock)) {
+        wui_tk_yasl_window *tool = ide->floating[ide->focused_dock - WSAP_DOCK_COUNT].window;
+        if (tool) wui_tk_yasl_window_redraw(tool);
+    }
 }
 
 - (void)detach

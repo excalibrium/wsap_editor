@@ -10,17 +10,19 @@
 #include <wui_tk/render.h>
 #include <wui_tk/scene.h>
 
+#include "ide/settings.h"
+
 enum { WIDTH = 480, HEIGHT = 48 };
 static const char sample[] = "HIMN  HHHH  ilmn";
 
-static void draw(wui_tk_font_session *fonts, const char *family, float scale,
+static void draw(wui_tk_font_session *fonts, const char *family, float size, float scale,
                  wui_tk_font_hint_style hinting, uint32_t *pixels, float *carets)
 {
     wui_tk_font_settings settings = { .hinting = hinting };
     assert(wui_tk_font_set_settings(fonts, &settings) == WUI_TK_OK);
     wui_tk_font_begin_frame(fonts, scale);
     wui_tk_font_text_style font = {
-        .family = family, .size_px = 14 * scale, .device_pixel_ratio = scale,
+        .family = family, .size_px = size * scale, .device_pixel_ratio = scale,
     };
     wui_tk_str text = WUI_TK_LIT(sample);
     for (size_t i = 0; i <= text.len; i++) {
@@ -54,14 +56,18 @@ int main(void)
 {
     wui_tk_font_session *fonts = NULL;
     assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
-    const char *families[] = { "sans-serif", "monospace" };
+    const struct { const char *family; float size; } cases[] = {
+        { "sans-serif", 14 }, { "monospace", 14 },
+        { "sans-serif", WSAP_DEFAULT_UI_FONT_SIZE },
+        { "monospace", WSAP_DEFAULT_BUFFER_FONT_SIZE },
+    };
     const float scales[] = { 1.0f, 1.25f, 2.0f, 1.0f };
     uint32_t plain[WIDTH * HEIGHT], aligned[WIDTH * HEIGHT];
     float before[sizeof(sample)], after[sizeof(sample)];
-    for (size_t i = 0; i < sizeof(families) / sizeof(*families); i++) {
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         for (size_t j = 0; j < sizeof(scales) / sizeof(*scales); j++) {
-            draw(fonts, families[i], scales[j], WUI_TK_FONT_HINT_NONE, plain, before);
-            draw(fonts, families[i], scales[j], WUI_TK_FONT_HINT_AUTO, aligned, after);
+            draw(fonts, cases[i].family, cases[i].size, scales[j], WUI_TK_FONT_HINT_NONE, plain, before);
+            draw(fonts, cases[i].family, cases[i].size, scales[j], WUI_TK_FONT_HINT_AUTO, aligned, after);
             assert(memcmp(before, after, sizeof(before)) == 0);
             assert(partial_coverage(aligned) > 0);
             if (scales[j] == 1.0f) {

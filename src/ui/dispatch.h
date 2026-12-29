@@ -6,6 +6,10 @@
 #include "ide/actions.h"
 #include "ui/workspace.h"
 
+/* Keep keyboard dispatch and native menu validation on the same target. */
+size_t wsap_focused_tab_count(const wsap_ide *ide);
+bool wsap_action_enabled_for_focus(const wsap_ide *ide, wsap_action_id id);
+
 /* Executes any of the 509 registered IDE actions on ide. arg_json may be NULL
  * or a borrowed JSON string matching the binding argument from keymap.c.
  * Returns true when the action was recognized and handled. */

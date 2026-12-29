@@ -1,5 +1,6 @@
 #include "ui/theme.h"
 #include "editor_css.h"
+#include "ide/settings.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -402,7 +403,7 @@ const wsap_theme *wsap_theme_toggle_mode(const wsap_theme *current)
 
 bool wsap_theme_build_css(const wsap_theme *theme,
                           const char *ui_font_family,
-                          int ui_font_size_px,
+                          float ui_font_size_px,
                           wui_tk_css_sheet *out_sheet)
 {
     return wsap_theme_build_css_with_fonts(theme, ui_font_family, ui_font_size_px,
@@ -416,7 +417,7 @@ bool wsap_font_family_valid(const char *name)
 }
 
 bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_font_family,
-                                     int ui_font_size_px, const char *buffer_font_family,
+                                     float ui_font_size_px, const char *buffer_font_family,
                                      wui_tk_css_sheet *out_sheet)
 {
     if (!out_sheet) {
@@ -427,8 +428,8 @@ bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_fon
     }
     const char *family = wsap_font_family_valid(ui_font_family) ? ui_font_family : "sans-serif";
     const char *buffer = wsap_font_family_valid(buffer_font_family) ? buffer_font_family : "monospace";
-    int fsize = (ui_font_size_px >= 8 && ui_font_size_px <= 36)
-        ? ui_font_size_px : 13;
+    float fsize = (ui_font_size_px >= 8 && ui_font_size_px <= 36)
+        ? ui_font_size_px : WSAP_DEFAULT_UI_FONT_SIZE;
 
     char bg[10], surface[10], panel[10], elevated[10], border[10], fg[10],
          muted[10], accent[10], accent_hover[10], accent_fg[10], hover[10],
@@ -487,8 +488,6 @@ bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_fon
         "  --selection-bg: %s;\n"
         "  --selection-fg: %s;\n"
         "  --caret-color: %s;\n"
-        "  --scrollbar-thumb: %s;\n"
-        "  --scrollbar-thumb-hover: %s;\n"
         "  --tab-bg: %s;\n"
         "  --tab-fg: %s;\n"
         "  --tab-hover-bg: %s;\n"
@@ -504,12 +503,12 @@ bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_fon
         "  --tok-keyword: %s;\n"
         "  --indent-guide: %s;\n"
         "}\n"
-        ".ide-root, .ide-overlay, .ide-which-key, .ide-toast, .context-menu, .menu-list, .menu-item { font-family: \"%s\"; font-size: %dpx; }\n"
+        ".ide-root, .ide-overlay, .ide-which-key, .ide-toast, .context-menu, .menu-list, .menu-item { font-family: \"%s\"; font-size: %.9gpx; }\n"
         ".menu-item { padding: 3px 10px; }\n",
         buffer, bg, surface, panel, elevated, border, picker_border, fg, muted, muted,
         accent, accent_hover, accent_fg, danger, accent_fg,
         elevated, hover, active, fg, hover, fg, sel, fg, caret,
-        muted, fg, panel, muted, hover, bg, fg, elevated, fg, border,
+        panel, muted, hover, bg, fg, elevated, fg, border,
         git_mod, git_add, git_del, hint_c, kw_c, guide,
         family, fsize);
     if (n < 0 || (size_t)n >= sizeof(header)) {

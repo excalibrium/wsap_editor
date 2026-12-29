@@ -20,6 +20,8 @@
 
 #ifdef WSAP_HAS_LIBGIT2
 #include <git2.h>
+#include "editor/encoding.h"
+#include "editor/file.h"
 #endif
 
 struct wsap_git {
@@ -1634,126 +1636,273 @@ wsap_git_err wsap_git_commit(wsap_git *repo, const char *message, bool amend,
     return WSAP_GIT_OK;
 }
 
-wsap_git_err wsap_git_blame_file(wsap_git *repo, const char *path, size_t line,
-                                 wsap_git_blame *out_blame)
-{
-    if (!repo || !path || line == 0 || !out_blame)
-        return WSAP_GIT_ERR_INVALID;
-    memset(out_blame, 0, sizeof(*out_blame));
+/* A background history walk owns all libgit2 objects. Keep only the committed
+ * bytes and attributed ranges so later edits need no repository access. */
+struct blame_span {
+    wsap_git_blame credit;
+    size_t end; /* Exclusive, using zero-based line indices. */
+};
 
+struct wsap_git_blame_source {
+    char *text;
+    size_t length;
+    struct blame_span *spans;
+    size_t count;
+};
+
+size_t wsap_git_blame_source_size(const wsap_git_blame_source *source)
+{
+    return source ? source->length : 0;
+}
+
+void wsap_git_blame_source_free(wsap_git_blame_source *source)
+{
+    if (!source) return;
+    for (size_t i = 0; i < source->count; ++i)
+        wsap_git_blame_free(&source->spans[i].credit);
+    free(source->spans);
+    free(source->text);
+    free(source);
+}
+
+static wsap_git_err blame_text(const char *bytes, size_t length, char **out, size_t *out_length)
+{
+    /* Compare the same decoded bytes the editor presents, including its
+     * handling of a UTF-8 byte order mark. */
+    struct editor_encoding_info encoding = editor_encoding_detect(bytes, length);
+    bool lossy = false;
+    *out = editor_encoding_decode(bytes, length, encoding, out_length, &lossy);
+    if (!*out) return WSAP_GIT_ERR_NOMEM;
+    if (lossy) {
+        free(*out);
+        *out = NULL;
+        return WSAP_GIT_ERR_IO;
+    }
+    return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_blame_load(wsap_git *repo, const char *path, const char *revision,
+                                 wsap_git_blame_source **out)
+{
+    if (!out) return WSAP_GIT_ERR_INVALID;
+    *out = NULL;
+    if (!repo || !is_safe_relpath(path)) return WSAP_GIT_ERR_INVALID;
     git_blame_options opts;
     (void)git_blame_options_init(&opts, GIT_BLAME_OPTIONS_VERSION);
+    /* Pin both the history and the file to the same commit, even if HEAD
+     * moves between the two lookups. */
+    if (revision && (strlen(revision) != 40 || git_oid_fromstr(&opts.newest_commit, revision)))
+        return WSAP_GIT_ERR_INVALID;
+    int rc = revision ? 0 : git_reference_name_to_id(&opts.newest_commit, repo->repo, "HEAD");
+    git_object *commit = NULL, *blob = NULL;
+    if (!rc) rc = git_object_lookup(&commit, repo->repo, &opts.newest_commit, GIT_OBJECT_COMMIT);
+    if (!rc) rc = git_object_lookup_bypath(&blob, commit, path, GIT_OBJECT_BLOB);
+    git_object_free(commit);
+    if (rc) return git2_err(repo, rc);
+
+    wsap_git_blame_source *source = calloc(1, sizeof(*source));
+    wsap_git_err err = WSAP_GIT_ERR_NOMEM;
+    if (source) {
+        const char *raw = git_blob_rawcontent((git_blob *)blob);
+        size_t length = (size_t)git_blob_rawsize((git_blob *)blob);
+        err = blame_text(raw ? raw : "", length, &source->text, &source->length);
+    }
+    git_object_free(blob);
+    if (err) {
+        wsap_git_blame_source_free(source);
+        return err;
+    }
+
     git_blame *blame = NULL;
-    int rc = git_blame_file(&blame, repo->repo, path, &opts);
-    if (rc != 0)
+    if (source->length) rc = git_blame_file(&blame, repo->repo, path, &opts);
+    if (rc) {
+        wsap_git_blame_source_free(source);
         return git2_err(repo, rc);
-
-    const git_blame_hunk *hunk = git_blame_get_hunk_byline(blame, line);
-    if (!hunk) {
+    }
+    uint32_t count = blame ? git_blame_get_hunk_count(blame) : 0;
+    if (count) source->spans = calloc(count, sizeof(*source->spans));
+    if (count && !source->spans) {
         git_blame_free(blame);
-        return WSAP_GIT_ERR_NOT_FOUND;
+        wsap_git_blame_source_free(source);
+        return WSAP_GIT_ERR_NOMEM;
     }
 
-    git_oid_tostr(out_blame->hash, sizeof(out_blame->hash), &hunk->final_commit_id);
-    git_oid_tostr(out_blame->short_hash, 8, &hunk->final_commit_id);
-    out_blame->line = line;
-    if (hunk->final_signature) {
-        out_blame->author = dup_str(hunk->final_signature->name);
-        out_blame->email = dup_str(hunk->final_signature->email);
-        out_blame->timestamp = hunk->final_signature->when.time;
-    } else {
-        out_blame->author = dup_str("");
-        out_blame->email = dup_str("");
+    /* Reuse recent summaries across disjoint hunks from the same commit. */
+    const wsap_git_blame *recent[16] = {0};
+    size_t next = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const git_blame_hunk *hunk = git_blame_get_hunk_byindex(blame, i);
+        if (!hunk || !hunk->final_start_line_number || !hunk->lines_in_hunk ||
+            git_oid_is_zero(&hunk->final_commit_id)) continue;
+        struct blame_span *span = &source->spans[source->count++];
+        wsap_git_blame *credit = &span->credit;
+        credit->line = hunk->final_start_line_number;
+        span->end = credit->line - 1 + hunk->lines_in_hunk;
+        git_oid_tostr(credit->hash, sizeof(credit->hash), &hunk->final_commit_id);
+        git_oid_tostr(credit->short_hash, 8, &hunk->final_commit_id);
+        const git_signature *sig = hunk->final_signature;
+        credit->author = dup_str(sig && sig->name ? sig->name : "");
+        credit->email = dup_str(sig && sig->email ? sig->email : "");
+        credit->timestamp = sig ? sig->when.time : 0;
+        for (size_t j = 0; j < 16 && recent[j]; ++j) {
+            if (!strcmp(recent[j]->hash, credit->hash)) {
+                credit->summary = dup_str(recent[j]->summary);
+                break;
+            }
+        }
+        if (!credit->summary) {
+            git_commit *origin = NULL;
+            if (!git_commit_lookup(&origin, repo->repo, &hunk->final_commit_id)) {
+                credit->summary = commit_summary_dup(origin);
+                git_commit_free(origin);
+            } else {
+                credit->summary = dup_str("");
+            }
+            recent[next++ % 16] = credit;
+        }
+        if (!credit->author || !credit->email || !credit->summary) {
+            git_blame_free(blame);
+            wsap_git_blame_source_free(source);
+            return WSAP_GIT_ERR_NOMEM;
+        }
     }
-
-    git_commit *commit = NULL;
-    if (!git_oid_is_zero(&hunk->final_commit_id) &&
-        git_commit_lookup(&commit, repo->repo, &hunk->final_commit_id) == 0) {
-        out_blame->summary = commit_summary_dup(commit);
-        git_commit_free(commit);
-    } else {
-        out_blame->summary = dup_str("Not Committed Yet");
-    }
-
     git_blame_free(blame);
+    *out = source;
     set_err(repo, NULL);
     return WSAP_GIT_OK;
+}
+
+struct blame_walk {
+    const wsap_git_blame_source *source;
+    wsap_git_blame_hunk_cb cb;
+    void *ud;
+    size_t span, old_line, new_line;
+};
+
+/* Intersect an unchanged run of lines with the original blame ranges. */
+static void blame_unchanged(struct blame_walk *walk, size_t end)
+{
+    while (walk->span < walk->source->count && walk->old_line < end) {
+        const struct blame_span *span = &walk->source->spans[walk->span];
+        const wsap_git_blame *credit = &span->credit;
+        size_t first = credit->line - 1;
+        if (first >= end) break;
+        if (first < walk->old_line) first = walk->old_line;
+        size_t last = span->end < end ? span->end : end;
+        if (first < last) {
+            wsap_git_blame_hunk_info info = {
+                .start_line = walk->new_line + (first - walk->old_line) + 1,
+                .line_count = last - first, .hash = credit->hash,
+                .author = credit->author, .email = credit->email,
+                .timestamp = credit->timestamp, .summary = credit->summary,
+            };
+            memcpy(info.short_hash, credit->short_hash, sizeof(info.short_hash));
+            walk->cb(&info, walk->ud);
+        }
+        if (span->end > end) break;
+        ++walk->span;
+    }
+}
+
+static int blame_change(const git_diff_delta *delta, const git_diff_hunk *hunk, void *payload)
+{
+    (void)delta;
+    struct blame_walk *walk = payload;
+    /* A zero-length side of a unified diff names the line before the gap. */
+    size_t old = (size_t)hunk->old_start - (hunk->old_lines > 0);
+    size_t now = (size_t)hunk->new_start - (hunk->new_lines > 0);
+    if (old < walk->old_line || now < walk->new_line ||
+        old - walk->old_line != now - walk->new_line) return -1;
+    blame_unchanged(walk, old);
+    walk->old_line = old + hunk->old_lines;
+    walk->new_line = now + hunk->new_lines;
+    return 0;
+}
+
+wsap_git_err wsap_git_blame_buffer_iter(const wsap_git_blame_source *source,
+                                        const char *text, size_t length,
+                                        wsap_git_blame_hunk_cb cb, void *ud)
+{
+    if (!source || (!text && length) || !cb) return WSAP_GIT_ERR_INVALID;
+    if (!length || !source->count) return WSAP_GIT_OK;
+    struct blame_walk walk = { .source = source, .cb = cb, .ud = ud };
+    if (source->length != length || memcmp(source->text, text, length)) {
+        git_diff_options opts;
+        (void)git_diff_options_init(&opts, GIT_DIFF_OPTIONS_VERSION);
+        opts.flags = GIT_DIFF_FORCE_TEXT;
+        opts.context_lines = 0;
+        if (git_diff_buffers(source->text, source->length, NULL, text, length, NULL,
+                             &opts, NULL, NULL, blame_change, NULL, &walk))
+            return WSAP_GIT_ERR_GIT;
+    }
+    blame_unchanged(&walk, source->spans[source->count - 1].end);
+    return WSAP_GIT_OK;
+}
+
+static void blame_pick_line(const wsap_git_blame_hunk_info *info, void *ud)
+{
+    wsap_git_blame *out = ud;
+    if (out->line < info->start_line || out->line - info->start_line >= info->line_count) return;
+    snprintf(out->hash, sizeof(out->hash), "%s", info->hash);
+    memcpy(out->short_hash, info->short_hash, sizeof(out->short_hash));
+    out->author = dup_str(info->author);
+    out->email = dup_str(info->email);
+    out->summary = dup_str(info->summary);
+    out->timestamp = info->timestamp;
+}
+
+static wsap_git_err blame_line_result(wsap_git_err err, wsap_git_blame *out_blame)
+{
+    if (!err && !out_blame->hash[0]) err = WSAP_GIT_ERR_NOT_FOUND;
+    if (!err && (!out_blame->author || !out_blame->email || !out_blame->summary))
+        err = WSAP_GIT_ERR_NOMEM;
+    if (err) wsap_git_blame_free(out_blame);
+    return err;
+}
+
+wsap_git_err wsap_git_blame_buffer(const wsap_git_blame_source *source,
+                                   const char *text, size_t length, size_t line,
+                                   wsap_git_blame *out_blame)
+{
+    if (!out_blame || !line) return WSAP_GIT_ERR_INVALID;
+    *out_blame = (wsap_git_blame){ .line = line };
+    wsap_git_err err = wsap_git_blame_buffer_iter(source, text, length, blame_pick_line, out_blame);
+    return blame_line_result(err, out_blame);
 }
 
 wsap_git_err wsap_git_blame_iter(wsap_git *repo, const char *path,
                                  wsap_git_blame_hunk_cb cb, void *ud)
 {
-    if (!repo || !path || !cb)
-        return WSAP_GIT_ERR_INVALID;
-
-    git_blame_options opts;
-    (void)git_blame_options_init(&opts, GIT_BLAME_OPTIONS_VERSION);
-    git_blame *blame = NULL;
-    int rc = git_blame_file(&blame, repo->repo, path, &opts);
-    if (rc != 0)
-        return git2_err(repo, rc);
-
-    uint32_t count = git_blame_get_hunk_count(blame);
-    /* Small MRU cache avoids repeated commit lookups for scattered hunks. */
-    struct {
-        git_oid oid;
-        char *summary;
-        bool valid;
-    } cache[16];
-    memset(cache, 0, sizeof(cache));
-    size_t cache_next = 0u;
-
-    for (uint32_t i = 0u; i < count; i++) {
-        const git_blame_hunk *hunk = git_blame_get_hunk_byindex(blame, i);
-        if (!hunk || hunk->lines_in_hunk == 0u)
-            continue;
-
-        wsap_git_blame_hunk_info info = { 0 };
-        git_oid_tostr(info.short_hash, 8, &hunk->final_commit_id);
-        info.start_line = hunk->final_start_line_number;
-        info.line_count = hunk->lines_in_hunk;
-        if (hunk->final_signature) {
-            info.author = hunk->final_signature->name ? hunk->final_signature->name : "";
-            info.timestamp = hunk->final_signature->when.time;
-        } else {
-            info.author = "";
-        }
-
-        if (git_oid_is_zero(&hunk->final_commit_id)) {
-            info.summary = "Not Committed Yet";
-        } else {
-            const char *summary = NULL;
-            for (size_t c = 0u; c < 16u; c++) {
-                if (cache[c].valid && git_oid_equal(&cache[c].oid, &hunk->final_commit_id)) {
-                    summary = cache[c].summary;
-                    break;
-                }
-            }
-            if (!summary) {
-                char *loaded = NULL;
-                git_commit *commit = NULL;
-                if (git_commit_lookup(&commit, repo->repo, &hunk->final_commit_id) == 0) {
-                    loaded = commit_summary_dup(commit);
-                    git_commit_free(commit);
-                }
-                free(cache[cache_next].summary);
-                cache[cache_next].oid = hunk->final_commit_id;
-                cache[cache_next].summary = loaded;
-                cache[cache_next].valid = true;
-                summary = loaded ? loaded : "";
-                cache_next = (cache_next + 1u) % 16u;
-            }
-            info.summary = summary;
-        }
-        cb(&info, ud);
+    if (!repo || !repo->workdir || !cb) return WSAP_GIT_ERR_INVALID;
+    wsap_git_blame_source *source = NULL;
+    wsap_git_err err = wsap_git_blame_load(repo, path, NULL, &source);
+    if (err) return err;
+    size_t path_len = strlen(repo->workdir) + strlen(path) + 2;
+    char *full = malloc(path_len);
+    if (full) snprintf(full, path_len, "%s/%s", repo->workdir, path);
+    size_t len = 0;
+    char *raw = full ? editor_file_read(full, &len) : NULL;
+    if (!raw) {
+        err = !full ? WSAP_GIT_ERR_NOMEM : errno == ENOENT ? WSAP_GIT_ERR_NOT_FOUND : WSAP_GIT_ERR_IO;
+    } else {
+        char *text = NULL;
+        err = blame_text(raw, len, &text, &len);
+        if (!err) err = wsap_git_blame_buffer_iter(source, text, len, cb, ud);
+        free(text);
     }
+    free(raw);
+    free(full);
+    wsap_git_blame_source_free(source);
+    return err;
+}
 
-    for (size_t c = 0u; c < 16u; c++) {
-        free(cache[c].summary);
-    }
-    git_blame_free(blame);
-    set_err(repo, NULL);
-    return WSAP_GIT_OK;
+wsap_git_err wsap_git_blame_file(wsap_git *repo, const char *path, size_t line,
+                                 wsap_git_blame *out_blame)
+{
+    if (!out_blame || !line) return WSAP_GIT_ERR_INVALID;
+    *out_blame = (wsap_git_blame){ .line = line };
+    wsap_git_err err = wsap_git_blame_iter(repo, path, blame_pick_line, out_blame);
+    return blame_line_result(err, out_blame);
 }
 
 wsap_git_err wsap_git_list_branches(wsap_git *repo,
@@ -2115,6 +2264,53 @@ static int append_commit_line(const git_diff_delta *delta, const git_diff_hunk *
     return sb_append_mem(out, line->content, line->content_len) ? 0 : -1;
 }
 
+/* Use the same base tree and rename detection in the graph, History and patch. */
+static int commit_diff(wsap_git *repo, git_commit *commit, git_diff **out)
+{
+    git_commit *parent = NULL;
+    git_tree *tree = NULL, *base = NULL;
+    int rc = 0;
+    *out = NULL;
+    if (git_commit_parentcount(commit)) {
+        rc = git_commit_parent(&parent, commit, 0);
+        if (!rc) rc = git_commit_tree(&base, parent);
+    }
+    if (!rc) rc = git_commit_tree(&tree, commit);
+    if (!rc) rc = git_diff_tree_to_tree(out, repo->repo, base, tree, NULL);
+    if (!rc) rc = git_diff_find_similar(*out, NULL);
+    git_tree_free(base);
+    git_tree_free(tree);
+    git_commit_free(parent);
+    return rc;
+}
+
+wsap_git_err wsap_git_commit_shortstat(wsap_git *repo, const char *full_hash,
+                                        wsap_git_shortstat *out)
+{
+    if (!out) return WSAP_GIT_ERR_INVALID;
+    *out = (wsap_git_shortstat){0};
+    git_oid id;
+    if (!repo || !full_hash || strlen(full_hash) != 40 || git_oid_fromstr(&id, full_hash))
+        return WSAP_GIT_ERR_INVALID;
+    git_commit *commit = NULL;
+    git_diff *diff = NULL;
+    git_diff_stats *stats = NULL;
+    int rc = git_commit_lookup(&commit, repo->repo, &id);
+    if (!rc) rc = commit_diff(repo, commit, &diff);
+    if (!rc) rc = git_diff_get_stats(&stats, diff);
+    if (!rc) {
+        out->deletions = git_diff_stats_deletions(stats);
+        out->additions = git_diff_stats_insertions(stats);
+        out->available = true;
+        set_err(repo, NULL);
+    }
+    wsap_git_err err = rc ? git2_err(repo, rc) : WSAP_GIT_OK;
+    git_diff_stats_free(stats);
+    git_diff_free(diff);
+    git_commit_free(commit);
+    return err;
+}
+
 wsap_git_err wsap_git_commit_details(wsap_git *repo, const char *full_hash,
                                      char **text, size_t *length)
 {
@@ -2125,8 +2321,7 @@ wsap_git_err wsap_git_commit_details(wsap_git *repo, const char *full_hash,
     if (!repo || !full_hash || strlen(full_hash) != 40 || git_oid_fromstr(&id, full_hash))
         return WSAP_GIT_ERR_INVALID;
 
-    git_commit *commit = NULL, *parent = NULL;
-    git_tree *tree = NULL, *base = NULL;
+    git_commit *commit = NULL;
     git_diff *diff = NULL;
     git_diff_stats *stats = NULL;
     git_buf summary = GIT_BUF_INIT;
@@ -2138,19 +2333,13 @@ wsap_git_err wsap_git_commit_details(wsap_git *repo, const char *full_hash,
     if (!append_commit_header(&out, commit, full_hash, &truncated)) goto nomem;
     if (out.len >= COMMIT_PREVIEW_LIMIT) truncated = true;
     if (truncated) goto done;
-    if (git_commit_parentcount(commit)) {
-        rc = git_commit_parent(&parent, commit, 0);
-        if (rc == GIT_ENOTFOUND) {
-            if (!sb_append_str(&out, "Parent commit unavailable locally. No diff to display.\n"))
-                goto nomem;
-            goto done;
-        }
-        if (rc || (rc = git_commit_tree(&base, parent))) goto failed;
+    rc = commit_diff(repo, commit, &diff);
+    if (rc == GIT_ENOTFOUND && git_commit_parentcount(commit)) {
+        if (!sb_append_str(&out, "Parent commit unavailable locally. No diff to display.\n"))
+            goto nomem;
+        goto done;
     }
-    if ((rc = git_commit_tree(&tree, commit)) ||
-        (rc = git_diff_tree_to_tree(&diff, repo->repo, base, tree, NULL)) ||
-        (rc = git_diff_find_similar(diff, NULL)) ||
-        (rc = git_diff_get_stats(&stats, diff)) ||
+    if (rc || (rc = git_diff_get_stats(&stats, diff)) ||
         (rc = git_diff_stats_to_buf(&summary, stats, GIT_DIFF_STATS_FULL, 88))) goto failed;
     if (summary.size >= COMMIT_PREVIEW_LIMIT - out.len) {
         size_t fit = COMMIT_PREVIEW_LIMIT - out.len;
@@ -2186,9 +2375,6 @@ cleanup:
     git_buf_dispose(&summary);
     git_diff_stats_free(stats);
     git_diff_free(diff);
-    git_tree_free(base);
-    git_tree_free(tree);
-    git_commit_free(parent);
     git_commit_free(commit);
     return err;
 }
@@ -2452,6 +2638,16 @@ wsap_git_err wsap_git_trash_untracked(wsap_git *r)
 { (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_commit(wsap_git *r, const char *m, bool a, char h[41])
 { (void)r; (void)m; (void)a; if (h) h[0] = '\0'; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_blame_load(wsap_git *r, const char *p, const char *rev, wsap_git_blame_source **s)
+{ (void)r; (void)p; (void)rev; if (s) *s = NULL; return WSAP_GIT_ERR_UNSUPPORTED; }
+size_t wsap_git_blame_source_size(const wsap_git_blame_source *s) { (void)s; return 0; }
+void wsap_git_blame_source_free(wsap_git_blame_source *s) { (void)s; }
+wsap_git_err wsap_git_blame_buffer_iter(const wsap_git_blame_source *s, const char *t, size_t n,
+                                        wsap_git_blame_hunk_cb cb, void *ud)
+{ (void)s; (void)t; (void)n; (void)cb; (void)ud; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_blame_buffer(const wsap_git_blame_source *s, const char *t, size_t n,
+                                   size_t l, wsap_git_blame *b)
+{ (void)s; (void)t; (void)n; (void)l; if (b) memset(b, 0, sizeof(*b)); return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_blame_file(wsap_git *r, const char *p, size_t l, wsap_git_blame *b)
 { (void)r; (void)p; (void)l; if (b) memset(b, 0, sizeof(*b)); return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_blame_iter(wsap_git *r, const char *p, wsap_git_blame_hunk_cb cb, void *ud)
@@ -2468,6 +2664,8 @@ wsap_git_err wsap_git_delete_branch(wsap_git *r, const char *n, bool f)
 { (void)r; (void)n; (void)f; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_list_commits(wsap_git *r, size_t m, wsap_git_commit_info **o, size_t *c)
 { (void)r; (void)m; if (o) *o = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_commit_shortstat(wsap_git *r, const char *h, wsap_git_shortstat *s)
+{ (void)r; (void)h; if (s) *s = (wsap_git_shortstat){0}; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_resolve_commit(wsap_git *r, const char *h, char f[41])
 { (void)r; (void)h; if (f) f[0] = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_commit_details(wsap_git *r, const char *h, char **t, size_t *n)

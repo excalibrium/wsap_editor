@@ -19,6 +19,7 @@
 
 #include "editor/document.h"
 #include "ui/dispatch.h"
+#include "ui/git_blame.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -58,21 +59,30 @@ static void edit_append(wsap_tab *tab, const char *text)
 #ifdef WSAP_HAS_LIBGIT2
 static void poll_blame(wsap_ide *ide)
 {
-    assert(ide->blame_job);
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    assert(ide->blame_job || wsap_tab_blame_pending(tab));
     assert(wsap_ide_poll_delay_ms(ide, 1) == WSAP_IDE_POLL_MS);
-    for (int i = 0; i < 2000 && ide->blame_job; i++) {
+    for (int i = 0; i < 2000 && (ide->blame_job || wsap_tab_blame_pending(tab)); i++) {
         wsap_ide_poll_io(ide);
         nanosleep(&(struct timespec){0, 1000000}, NULL);
     }
-    assert(!ide->blame_job);
+    assert(!ide->blame_job && !wsap_tab_blame_pending(tab));
+}
+
+static void check_blame(const wsap_editor_view *ev, uint32_t line, const char *summary)
+{
+    const struct wsap_blame_line *bl = wsap_blame_get(&ev->blame, line);
+    if (!summary) assert(!bl);
+    else assert(bl && !strcmp(bl->summary, summary) && !strcmp(bl->author, "Test User"));
 }
 
 static void test_background_blame(const char *root)
 {
-    char repo[PATH_MAX], a[PATH_MAX], b[PATH_MAX];
+    char repo[PATH_MAX], a[PATH_MAX], b[PATH_MAX], large[PATH_MAX];
     test_path_join(repo, sizeof(repo), root, "repo");
     test_path_join(a, sizeof(a), repo, "first.c");
     test_path_join(b, sizeof(b), repo, "second.c");
+    test_path_join(large, sizeof(large), repo, "large.txt");
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     ide.settings.lsp_enabled = false;
@@ -87,6 +97,10 @@ static void test_background_blame(const char *root)
     assert(wsap_git_open(repo, &ide.git) == WSAP_GIT_OK);
     test_write_string(a, "first\nother line\n");
     test_write_string(b, "second\n");
+    FILE *fp = fopen(large, "wb");
+    assert(fp);
+    for (int i = 0; i < 2000; ++i) fprintf(fp, "original line %d\n", i);
+    assert(fclose(fp) == 0);
     assert(wsap_git_stage_all(ide.git) == WSAP_GIT_OK);
     assert(wsap_git_commit(ide.git, "initial", false, NULL) == WSAP_GIT_OK);
 
@@ -121,6 +135,104 @@ static void test_background_blame(const char *root)
     assert(tab->editor->blame.count == 3);
     assert(!strcmp(tab->editor->blame.items[1].summary, "updated"));
     assert(!strcmp(tab->editor->blame.items[2].summary, "latest"));
+
+    /* Editing a line immediately removes its label, hover and click target. */
+    wsap_editor_view *ev = tab->editor;
+    ev->blame_inline_valid = ev->blame_hover_pending = true;
+    ev->blame_popup_active = ev->popup_is_hover = ev->popup_visible = true;
+    strcpy(ev->blame_popup_hash, ev->blame.items[1].hash);
+    editor_document_break_undo(ev->doc);
+    assert(editor_document_replace(ev->doc, 7, 8, "MOD", 3));
+    assert(wsap_editor_view_notify_change(ev));
+    assert(!ide.blame_job && ev->blame.count == 2);
+    assert(!ev->blame_inline_valid && !ev->blame_hover_pending);
+    assert(!ev->blame_popup_active && !ev->popup_visible && !ev->blame_popup_hash[0]);
+    check_blame(ev, 0, "initial");
+    check_blame(ev, 1, NULL);
+    check_blame(ev, 2, "latest");
+
+    /* Explicit Blame must honor unsaved edits too, even with inline blame off. */
+    wsap_cursors_set(&ev->cursors, 7, 7);
+    ev->inline_blame_enabled = false;
+    wsap_git_blame bl;
+    assert(wsap_ide_blame_current_line(&ide, &bl) == WSAP_GIT_ERR_NOT_FOUND);
+    ide.toast_text[0] = '\0';
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_BLAME, NULL));
+    assert(!ide.toast_text[0] && !wsap_blame_get(&ev->blame, 1));
+    ev->inline_blame_enabled = true;
+
+    assert(editor_document_undo(ev->doc, NULL));
+    assert(wsap_editor_view_notify_change(ev));
+    check_blame(ev, 1, "updated");
+    assert(editor_document_redo(ev->doc, NULL));
+    assert(wsap_editor_view_notify_change(ev));
+    check_blame(ev, 1, NULL);
+    assert(editor_document_insert(ev->doc, 0, "new\n", 4));
+    assert(wsap_editor_view_notify_change(ev));
+    check_blame(ev, 0, NULL);
+    check_blame(ev, 1, "initial");
+    check_blame(ev, 2, NULL);
+    check_blame(ev, 3, "latest");
+    wsap_cursors_set(&ev->cursors, 4, 4);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_BLAME, NULL));
+    assert(strstr(ide.toast_text, "initial"));
+    ev->on_caret_line_changed(&ide, ev, 2);
+    assert(!ide.toast_text[0] && !ide.last_status_msg[0]);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_BLAME, NULL));
+    assert(ide.blame_status_line == 2);
+    assert(editor_document_delete(ev->doc, 4, 7));
+    assert(wsap_editor_view_notify_change(ev));
+    assert(!ide.toast_text[0] && !ide.last_status_msg[0]);
+    assert(wsap_ide_save_tab(&ide, tab, true));
+    assert(wsap_git_stage_file(ide.git, "second.c") == WSAP_GIT_OK);
+    wsap_ide_refresh_git_for_active(&ide);
+    assert(!ide.blame_job && ev->blame.count == 1);
+    check_blame(ev, 0, NULL);
+    check_blame(ev, 1, NULL);
+    check_blame(ev, 2, "latest");
+
+    /* Reopen the staged file, then edit it before the worker returns. */
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, true);
+    tab = wsap_ide_open_file(&ide, b, 0, 0);
+    assert(tab && ide.blame_job);
+    ev = tab->editor;
+    assert(editor_document_insert(ev->doc, 0, "unsaved\n", 8));
+    assert(wsap_editor_view_notify_change(ev));
+    poll_blame(&ide);
+    assert(ev->blame.count == 1);
+    check_blame(ev, 2, NULL);
+    check_blame(ev, 3, "latest");
+    assert(editor_document_delete(ev->doc, 0, editor_text_length(editor_document_text(ev->doc))));
+    assert(wsap_editor_view_notify_change(ev));
+    assert(!ev->blame.count && !ide.blame_job);
+
+    /* Two edits while a large diff is outstanding can only publish the last revision. */
+    tab = wsap_ide_open_file(&ide, large, 0, 0);
+    assert(tab);
+    ev = tab->editor;
+    poll_blame(&ide);
+    assert(ev->blame.count == 2000);
+    assert(editor_document_insert(ev->doc, 0, "new\n", 4));
+    assert(wsap_editor_view_notify_change(ev));
+    assert(!ev->blame.count && wsap_tab_blame_pending(tab) && !ide.blame_job);
+    assert(editor_document_insert(ev->doc, 4, "!", 1));
+    assert(wsap_editor_view_notify_change(ev));
+    poll_blame(&ide);
+    assert(ev->blame_revision == editor_document_revision(ev->doc));
+    assert(ev->blame.count == 1999);
+    check_blame(ev, 0, NULL);
+    check_blame(ev, 1, NULL);
+    check_blame(ev, 2, "initial");
+    check_blame(ev, 2000, "initial");
+    assert(editor_document_delete(ev->doc, 0, 5));
+    wsap_tab_refresh_blame(tab, 500);
+    assert(!ev->blame.count && wsap_tab_blame_pending(tab));
+    poll_blame(&ide);
+    assert(ev->blame.count == 2000);
+    /* Closing the workspace must not free a running worker's snapshot. */
+    edit_append(tab, "pending");
+    assert(wsap_editor_view_notify_change(ev));
+    assert(wsap_tab_blame_pending(tab));
     wsap_ide_destroy(&ide);
 }
 #endif

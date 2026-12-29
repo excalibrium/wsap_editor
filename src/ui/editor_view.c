@@ -17,10 +17,11 @@
 #include "editor/text.h"
 #include "ui/editor_vim.h"
 #include "ui/icons.h"
+#include "ui/scrollbar.h"
 
-static int editor_px(const wsap_editor_view *view, int logical_px)
+static int editor_px(const wsap_editor_view *view, float logical_px)
 {
-    return wui_tk_px(view->mono.scale, logical_px);
+    return wui_tk_snap_px(view->mono.scale, logical_px);
 }
 
 static uint64_t next_image_gen(void)
@@ -167,8 +168,8 @@ static void update_metrics(wsap_editor_view *view)
     view->scroll_remainder_px = (wui_tk_vec2f){0};
     view->popup_scroll_remainder_px = 0.0f;
     view->pad_y = editor_px(view, 4);
-    view->scrollbar_lane = editor_px(view, 10);
-    view->scrollbar_pad = editor_px(view, 2);
+    view->scrollbar_lane = editor_px(view, WSAP_SCROLLBAR_LANE);
+    view->scrollbar_pad = editor_px(view, WSAP_SCROLLBAR_PAD);
     view->minimap_pitch = wui_tk_max_i32(1, editor_px(view, 3));
     view->popup_pad = editor_px(view, 10);
     view->popup_rule_h = editor_px(view, 15);
@@ -1180,8 +1181,14 @@ static uint64_t byte_col_from_x_px_h(const wsap_editor_view *view,
         is_printable_ascii_run(bytes, (size_t)len)) {
         float adv = view->mono_ascii_adv_px[0];
         if (adv >= 1.0f) {
-            uint64_t col = (uint64_t)(on_cell ? (rel_x + 0.5f) / adv : rel_x / adv + 0.5f);
-            if (on_cell && col >= len) return len - 1u;
+            if (on_cell) {
+                /* Compare with the same rounded edge used by the block caret.
+                 * An edge at x + 0.5 belongs to the next cell starting at x + 1. */
+                uint64_t col = (uint64_t)(rel_x / adv);
+                if (col >= len - 1u) return len - 1u;
+                return col + (rel_x >= roundf((float)(col + 1u) * adv));
+            }
+            uint64_t col = (uint64_t)(rel_x / adv + 0.5f);
             return col < len ? col : len;
         }
     }
@@ -1841,7 +1848,7 @@ static void update_scrollbar_layout(wsap_editor_view *view,
     int max_scroll_x = has_hbar ? (content_w - text_viewport_w) : 0;
     if (max_scroll_x < 0) max_scroll_x = 0;
 
-    int min_thumb = editor_px(view, 24);
+    int min_thumb = editor_px(view, WSAP_SCROLLBAR_MIN);
     int v_track_full_h = bounds.height - (has_hbar ? view->scrollbar_lane : 0);
     if (has_vbar && v_track_full_h < min_thumb + view->scrollbar_pad * 2) {
         has_vbar = false;
@@ -2526,26 +2533,12 @@ static void draw_overlay_scrollbars(wui_tk_paint_context *paint,
 {
     draw_overview_ruler(paint, view, th, bounds, txt, total_lines);
     if (view->vbar_visible) {
-        bool hot = view->vbar_hover || view->vbar_dragging;
-        int pill_w = editor_px(view, hot ? 6 : 4);
-        int radius = editor_px(view, hot ? 3 : 2);
-        int rx = view->vbar_thumb_rect.x + view->vbar_thumb_rect.width - editor_px(view, hot ? 2 : 3) - pill_w;
-        wui_tk_color col = wui_tk_color_scale_alpha(th->fg_muted, hot ? 0.65f : 0.35f);
-        wui_tk_paint_rounded_rect(
-            paint,
-            (wui_tk_rect2i){ rx, view->vbar_thumb_rect.y, pill_w, view->vbar_thumb_rect.height },
-            radius, col);
+        wsap_scrollbar_paint_thumb(paint, th, view->vbar_thumb_rect, false,
+                                   view->vbar_hover || view->vbar_dragging);
     }
     if (view->hbar_visible) {
-        bool hot = view->hbar_hover || view->hbar_dragging;
-        int pill_h = editor_px(view, hot ? 6 : 4);
-        int radius = editor_px(view, hot ? 3 : 2);
-        int ry = view->hbar_thumb_rect.y + view->hbar_thumb_rect.height - editor_px(view, hot ? 2 : 3) - pill_h;
-        wui_tk_color col = wui_tk_color_scale_alpha(th->fg_muted, hot ? 0.65f : 0.35f);
-        wui_tk_paint_rounded_rect(
-            paint,
-            (wui_tk_rect2i){ view->hbar_thumb_rect.x, ry, view->hbar_thumb_rect.width, pill_h },
-            radius, col);
+        wsap_scrollbar_paint_thumb(paint, th, view->hbar_thumb_rect, true,
+                                   view->hbar_hover || view->hbar_dragging);
     }
 }
 
@@ -3327,12 +3320,18 @@ static size_t format_inline_blame(const struct wsap_blame_line *bl, char *out, s
     return n > 0 ? ((size_t)n < cap ? (size_t)n : cap - 1u) : 0u;
 }
 
+static const struct wsap_blame_line *current_blame(const wsap_editor_view *view, uint32_t line)
+{
+    if (view->blame_revision != editor_document_revision(view->doc)) return NULL;
+    return wsap_blame_get(&view->blame, line);
+}
+
 static void open_blame_hover_popup(wsap_editor_view *view, uint32_t line)
 {
     if (!view || !view->blame_inline_valid || view->blame_inline_line != line) {
         return;
     }
-    const struct wsap_blame_line *bl = wsap_blame_get(&view->blame, line);
+    const struct wsap_blame_line *bl = current_blame(view, line);
     if (!bl) {
         return;
     }
@@ -3598,21 +3597,6 @@ static void paint_popup_row(wui_tk_paint_context *paint, const wsap_editor_view 
         x += w;
         pos += piece.len;
     }
-}
-
-/* Paints the scrollbar thumb of a popup on track. visible, total, and offset share
- * one unit. Paints nothing when everything is visible. */
-static void paint_popup_thumb(wui_tk_paint_context *paint, const wsap_theme *th,
-                              wui_tk_rect2i track, int64_t visible, int64_t total, int64_t offset)
-{
-    if (total <= visible) return;
-    int thumb_h = (int)((int64_t)track.height * visible / total);
-    if (thumb_h < 18) thumb_h = 18;
-    if (thumb_h > track.height) thumb_h = track.height;
-    float fraction = (float)offset / (float)(total - visible);
-    track.y += (int)(fraction * (float)(track.height - thumb_h) + 0.5f);
-    track.height = thumb_h;
-    wui_tk_paint_rounded_rect(paint, track, 2, wui_tk_color_scale_alpha(th->fg_muted, 0.45f));
 }
 
 static wui_tk_rect2i position_popup_rect(const wsap_editor_view *view,
@@ -4731,10 +4715,8 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
         }
     }
 
-    int track_pad = editor_px(view, 4);
-    paint_popup_thumb(paint, th,
-                      (wui_tk_rect2i){ pr.x + pr.width - 6, pr.y + track_pad, 3, pr.height - 2 * track_pad },
-                      (int64_t)vis, (int64_t)view->popup_filtered_count, (int64_t)view->popup_scroll);
+    wsap_scrollbar_paint(NULL, paint, th, pr, false, vis,
+                         view->popup_filtered_count, view->popup_scroll);
     wui_tk_paint_pop_clip(paint);
 }
 
@@ -4776,6 +4758,7 @@ static void update_drag_selection(wsap_editor_view *view, uint64_t off)
 {
     struct wsap_cursor *pc = wsap_cursors_primary(&view->cursors);
     if (!pc) return;
+    uint64_t old_head = pc->head;
     if (view->drag_mode == 1u) {
         uint64_t ws = off, we = off;
         (void)word_bounds_at(view, off, &ws, &we);
@@ -4809,6 +4792,11 @@ static void update_drag_selection(wsap_editor_view *view, uint64_t off)
         }
     } else {
         pc->head = off;
+    }
+    if (pc->head != old_head) {
+        /* Refresh the status column even for a drag within one line. */
+        view->last_caret_line_valid = false;
+        wsap_caret_reset(&view->caret);
     }
     pc->has_preferred_col = false;
     wsap_cursors_normalize(&view->cursors, view->doc);
@@ -5464,7 +5452,8 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
         view->inlay_hints.count > 64u || view->breakpoints.count > 64u) {
         return 0u;
     }
-    uint32_t scale_bits = 0u;
+    uint32_t size_bits, scale_bits;
+    memcpy(&size_bits, &view->font_size_px, sizeof(size_bits));
     memcpy(&scale_bits, &view->mono.scale, sizeof(scale_bits));
     uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
     h = mix_u64(h, doc_rev);
@@ -5472,8 +5461,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     h = mix_u64(h, ((uint64_t)cur_lang << 32) | (uint64_t)primary_line);
     h = mix_u64(h, (uint64_t)(uintptr_t)th);
     h = mix_u64(h, (uint64_t)(uintptr_t)view->fonts);
-    h = mix_u64(h, (uint64_t)(uint32_t)view->font_size_px);
-    h = mix_u64(h, (uint64_t)scale_bits);
+    h = mix_u64(h, ((uint64_t)size_bits << 32) | scale_bits);
     h = mix_u64(h, view->mono.font_epoch);
     h = mix_u64(h, ((uint64_t)(uint32_t)cw << 32) | (uint32_t)lh);
     h = mix_u64(h, ((uint64_t)(uint32_t)gw << 32) | (uint32_t)content_right);
@@ -5542,7 +5530,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     }
     h = mix_u64(h, hash_inlay_hints(view));
     if (view->inline_blame_enabled) {
-        const struct wsap_blame_line *bl = wsap_blame_get(&view->blame, primary_line);
+        const struct wsap_blame_line *bl = current_blame(view, primary_line);
         if (bl) {
             h = mix_u64(h, (uint64_t)bl->timestamp ^ 1u);
             h = mix_u64(h, hash_line_bytes(bl->author, strlen(bl->author)));
@@ -5703,10 +5691,9 @@ static void paint_popup_rows(wui_tk_paint_context *paint, const wsap_editor_view
         }
     }
     wui_tk_paint_pop_clip(paint);
-    paint_popup_thumb(paint, th,
-                      (wui_tk_rect2i){ pr.x + pr.width - editor_px(view, 6), body.y,
-                                       editor_px(view, 3), body.height },
-                      body.height, body.height + card->scroll_max, card->scroll_px);
+    wsap_scrollbar_paint(NULL, paint, th,
+                         (wui_tk_rect2i){ pr.x, body.y, pr.width, body.height },
+                         false, body.height, body.height + card->scroll_max, card->scroll_px);
 }
 
 /* Paints the cards that layout_text_popup() placed. */
@@ -6570,7 +6557,7 @@ measure_viewport:
                     }
                 }
                 if (is_last_wrap && view->inline_blame_enabled && line == primary_line) {
-                    const struct wsap_blame_line *bl = wsap_blame_get(&view->blame, line);
+                    const struct wsap_blame_line *bl = current_blame(view, line);
                     if (bl) {
                         char blame_buf[200];
                         size_t blen = format_inline_blame(bl, blame_buf, sizeof(blame_buf));
@@ -6654,6 +6641,9 @@ measure_viewport:
                 for (size_t ci = 0u; ci < view->cursors.count; ci++) {
                     const struct wsap_cursor *cursor = &view->cursors.items[ci];
                     uint64_t off = cursor == pc ? head : cursor->head;
+                    if (cursor != pc && wsap_vim_is_normal(view->vim) &&
+                        off >= r_start && off <= li.end)
+                        off = wsap_vim_caret_offset(view->vim, txt, cursor);
                     if (off < r_start || (is_last_wrap ? off > r_end : off >= r_end)) {
                         continue;
                     }
@@ -7894,7 +7884,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
                            bool take_ownership,
                            const wsap_theme *theme,
                            wui_tk_font_session *fonts,
-                           int font_size_px)
+                           float font_size_px)
 {
     if (!view) {
         return false;
@@ -7943,7 +7933,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
     view->gutter_hover_line = -1;
     view->theme = theme ? theme : wsap_theme_at(0);
     view->fonts = fonts;
-    view->font_size_px = font_size_px > 0 ? font_size_px : 14;
+    view->font_size_px = font_size_px > 0 ? font_size_px : WSAP_DEFAULT_BUFFER_FONT_SIZE;
     view->tab_size = 4u;
     view->soft_tabs = true;
     view->line_numbers = 1u;
@@ -8000,7 +7990,7 @@ void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme)
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, int size_px)
+void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, float size_px)
 {
     if (!view) return;
     if (wsap_mono_set_family(&view->mono, family)) {
@@ -8011,10 +8001,11 @@ void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, int s
     wsap_editor_view_set_font_size(view, size_px);
 }
 
-void wsap_editor_view_set_font_size(wsap_editor_view *view, int font_size_px)
+void wsap_editor_view_set_font_size(wsap_editor_view *view, float font_size_px)
 {
     if (!view) return;
-    view->font_size_px = (font_size_px >= 8 && font_size_px <= 48) ? font_size_px : 14;
+    view->font_size_px = (font_size_px >= 8 && font_size_px <= 48)
+        ? font_size_px : WSAP_DEFAULT_BUFFER_FONT_SIZE;
     update_metrics(view);
     view->gutter_w = compute_gutter_layout(view).gutter_w;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -8028,12 +8019,25 @@ void wsap_editor_view_set_lang(wsap_editor_view *view, enum wsap_lang lang)
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+void wsap_editor_view_clear_blame(wsap_editor_view *view)
+{
+    if (!view) return;
+    wsap_blame_clear(&view->blame);
+    view->blame_revision = UINT64_MAX;
+    view->blame_inline_valid = false;
+    view->blame_hover_pending = false;
+    if (view->blame_popup_active) wsap_editor_view_dismiss_hover(view);
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
 bool wsap_editor_view_notify_change(wsap_editor_view *view)
 {
     if (!view || !view->doc) return false;
     uint64_t revision = editor_document_revision(view->doc);
     if (view->notified_revision == revision) return false;
     view->notified_revision = revision;
+    if (view->blame.count && view->blame_revision != revision)
+        wsap_editor_view_clear_blame(view);
     wsap_editor_view_normalize_carets(view);
     wsap_caret_reset(&view->caret);
     view->hover_has_sent = false;

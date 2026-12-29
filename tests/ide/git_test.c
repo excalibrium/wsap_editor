@@ -19,6 +19,27 @@
 #include "../test_support.h"
 
 #ifdef WSAP_HAS_LIBGIT2
+static void check_blame_buffer(const wsap_git_blame_source *source, const char *text,
+                               const char *expected, const char *first, const char *second)
+{
+    /* Each character denotes the expected commit, or '-' for no attribution. */
+    for (size_t i = 0; expected[i]; ++i) {
+        wsap_git_blame bl;
+        wsap_git_err err = wsap_git_blame_buffer(source, text, strlen(text), i + 1, &bl);
+        if (expected[i] == '-') {
+            assert(err == WSAP_GIT_ERR_NOT_FOUND);
+            assert(!bl.hash[0] && !bl.author && !bl.summary);
+        } else {
+            assert(err == WSAP_GIT_OK && bl.line == i + 1);
+            assert(!strcmp(bl.hash, expected[i] == '1' ? first : second));
+            assert(!strncmp(bl.short_hash, bl.hash, 7));
+            assert(!strcmp(bl.author, "Test User") && !strcmp(bl.email, "test@example.com"));
+            assert(!strcmp(bl.summary, expected[i] == '1' ? "Initial commit" : "Second commit"));
+            wsap_git_blame_free(&bl);
+        }
+    }
+}
+
 static char *read_file(const char *path)
 {
     FILE *fp = fopen(path, "rb");
@@ -136,6 +157,11 @@ int main(void)
     snprintf(prefix, sizeof(prefix), "%.7s", h1);
     assert(wsap_git_resolve_commit(repo, prefix, full) == WSAP_GIT_OK);
     assert(!strcmp(full, h1));
+    wsap_git_shortstat totals;
+    assert(wsap_git_commit_shortstat(repo, full, &totals) == WSAP_GIT_OK);
+    assert(totals.available && totals.deletions == 0 && totals.additions == 3);
+    assert(wsap_git_commit_shortstat(repo, prefix, &totals) == WSAP_GIT_ERR_INVALID);
+    assert(!totals.available);
     char *details = NULL;
     size_t length = 0;
     assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
@@ -169,9 +195,18 @@ int main(void)
     assert(strstr(diff.patch, "+line2_mod") == NULL);
     wsap_git_diff_free(&diff);
 
+    /* Changes in both the index and the working file are still uncommitted. */
+    wsap_git_blame blame;
+    assert(wsap_git_blame_file(repo, "hello.txt", 2, &blame) == WSAP_GIT_ERR_NOT_FOUND);
+    assert(wsap_git_blame_file(repo, "hello.txt", 4, &blame) == WSAP_GIT_ERR_NOT_FOUND);
+    assert(wsap_git_blame_file(repo, "hello.txt", 3, &blame) == WSAP_GIT_OK);
+    assert(!strcmp(blame.hash, h1));
+    wsap_git_blame_free(&blame);
+
     /* Unstage, stage_all, unstage_all, restore, trash_untracked. */
     assert(wsap_git_unstage_file(repo, "hello.txt") == WSAP_GIT_OK);
     test_write_string(f2, "temp\n");
+    assert(wsap_git_blame_file(repo, "scratch.tmp", 1, &blame) == WSAP_GIT_ERR_NOT_FOUND);
     assert(wsap_git_stage_all(repo) == WSAP_GIT_OK);
     assert(wsap_git_unstage_all(repo) == WSAP_GIT_OK);
     assert(wsap_git_restore_file(repo, "hello.txt") == WSAP_GIT_OK);
@@ -189,6 +224,8 @@ int main(void)
     char h2_amend[41] = { 0 };
     assert(wsap_git_commit(repo, "Second commit\n\nMore detail — café", true, h2_amend) == WSAP_GIT_OK);
     assert(strcmp(h2, h2_amend) != 0);
+    assert(wsap_git_commit_shortstat(repo, h2_amend, &totals) == WSAP_GIT_OK);
+    assert(totals.available && totals.deletions == 1 && totals.additions == 1);
     assert(wsap_git_commit_details(repo, h2_amend, &details, &length) == WSAP_GIT_OK);
     assert(strstr(details, "Second commit") && strstr(details, "More detail — café"));
     assert(strstr(details, " line1\n-line2\n+line2_v2\n line3\n"));
@@ -205,12 +242,26 @@ int main(void)
     assert(commits[1].parent_count == 0);
     wsap_git_commits_free(commits, ccount);
 
-    wsap_git_blame blame = { 0 };
     assert(wsap_git_blame_file(repo, "hello.txt", 2, &blame) == WSAP_GIT_OK);
     assert(strcmp(blame.hash, h2_amend) == 0);
     assert(strcmp(blame.author, "Test User") == 0);
     assert(strcmp(blame.summary, "Second commit") == 0);
     wsap_git_blame_free(&blame);
+
+    wsap_git_blame_source *source = NULL;
+    assert(wsap_git_blame_load(repo, "hello.txt", NULL, &source) == WSAP_GIT_OK);
+    check_blame_buffer(source, "line1\nline2_v2\nline3\n", "121-", h1, h2_amend);
+    check_blame_buffer(source, "new\nline1\nline2_v2\nline3\n", "-121", h1, h2_amend);
+    check_blame_buffer(source, "line1\n \nline2_v2\nline3 \nnew\n", "1-2--", h1, h2_amend);
+    check_blame_buffer(source, "line2_v2\nline3\n", "21-", h1, h2_amend);
+    check_blame_buffer(source, "line1\nline3\n", "11-", h1, h2_amend);
+    check_blame_buffer(source, "line1\nline2_v2\nline3", "12-", h1, h2_amend);
+    check_blame_buffer(source, "", "-", h1, h2_amend);
+    wsap_git_blame_source_free(source);
+    /* Splitting one old hunk must preserve the author on both sides. */
+    assert(wsap_git_blame_load(repo, "hello.txt", h1, &source) == WSAP_GIT_OK);
+    check_blame_buffer(source, "line1\nnew\nline2\nline3\n", "1-11", h1, h2_amend);
+    wsap_git_blame_source_free(source);
 
     /* Branches. */
     char cur[128] = { 0 };
@@ -287,6 +338,8 @@ int main(void)
                                              "-m", "Merge feature", NULL });
     assert(wsap_git_list_commits(repo, 1, &commits, &ccount) == WSAP_GIT_OK && ccount == 1);
     assert(commits[0].parent_count == 2);
+    assert(wsap_git_commit_shortstat(repo, commits[0].hash, &totals) == WSAP_GIT_OK);
+    assert(totals.available && totals.deletions == 0 && totals.additions == 1);
     assert(wsap_git_commit_details(repo, commits[0].hash, &details, &length) == WSAP_GIT_OK);
     assert(strstr(details, "Merge:") && strstr(details, "diff against first parent"));
     assert(strstr(details, "+from feature"));
@@ -296,6 +349,8 @@ int main(void)
     /* The merge and rename replaced the on-disk index outside the editor. */
     run_git(workdir, (const char *const[]){ "git", "mv", "hello.txt", "renamed.txt", NULL });
     assert(wsap_git_commit(repo, "Rename a file", false, full) == WSAP_GIT_OK);
+    assert(wsap_git_commit_shortstat(repo, full, &totals) == WSAP_GIT_OK);
+    assert(totals.available && totals.deletions == 0 && totals.additions == 0);
     assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
     assert(strstr(details, "rename from hello.txt") && strstr(details, "rename to renamed.txt"));
     assert(!strstr(details, "scratch.tmp"));

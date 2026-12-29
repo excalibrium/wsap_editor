@@ -103,6 +103,7 @@ typedef struct wsap_editor_view {
     struct wsap_inlay_hints inlay_hints;
     struct wsap_diff_hunks diff_hunks;
     struct wsap_blame_info blame;
+    uint64_t blame_revision;
     struct wsap_snippets snippets;
     struct wsap_kill_ring kill_ring;
     struct wsap_search_match *search_matches;
@@ -125,7 +126,7 @@ typedef struct wsap_editor_view {
     const wsap_theme *theme;
     struct wsap_icon_cache *icon_cache; /* Borrowed from the workspace. */
     wui_tk_font_session *fonts;
-    int font_size_px; /* Logical pixels, independent of the display scale. */
+    float font_size_px; /* Logical pixels, independent of the display scale. */
     wsap_mono_metrics mono;
     /* Cached monospace advance metrics for O(1) printable-ASCII measurement. */
     float space_w_px;
@@ -382,7 +383,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
                            bool take_ownership,
                            const wsap_theme *theme,
                            wui_tk_font_session *fonts,
-                           int font_size_px);
+                           float font_size_px);
 
 /* Releases widget state and owned editor resources without freeing view. */
 void wsap_editor_view_destroy(wsap_editor_view *view);
@@ -391,13 +392,16 @@ void wsap_editor_view_destroy(wsap_editor_view *view);
 void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme);
 
 /* Copies the family and applies the logical pixel size to the view. */
-void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, int size_px);
+void wsap_editor_view_set_font(wsap_editor_view *view, const char *family, float size_px);
 
 /* Updates the editor font size in logical pixels and recalculates metrics. */
-void wsap_editor_view_set_font_size(wsap_editor_view *view, int font_size_px);
+void wsap_editor_view_set_font_size(wsap_editor_view *view, float font_size_px);
 
 /* Updates the syntax language from lang and reparses the document. */
 void wsap_editor_view_set_lang(wsap_editor_view *view, enum wsap_lang lang);
+
+/* Invalidate attribution and any hover or click target derived from it. */
+void wsap_editor_view_clear_blame(wsap_editor_view *view);
 
 /* Call after a batch of edits. Dismisses stale hover text and calls on_change
  * once per changed revision. Returns true if the callback ran. */

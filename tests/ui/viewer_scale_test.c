@@ -1,5 +1,7 @@
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <wui_tk/dpi.h>
@@ -8,6 +10,89 @@
 
 #include "ui/dispatch.h"
 #include "ui/viewer_widgets.h"
+#include "../test_support.h"
+
+#if defined(__APPLE__) || defined(WSAP_HAS_RSVG)
+static void check_svg_preview(wui_tk_surface *surface, wui_tk_font_session *fonts)
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    test_temp_dir_create(dir, sizeof(dir), "wsap-preview");
+    test_path_join(path, sizeof(path), dir, "wide.svg");
+    test_write_string(path,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 16\">"
+        "<rect width=\"16\" height=\"8\" fill=\"#ff0000\" fill-opacity=\"0.5\"/>"
+#if defined(__APPLE__) && !defined(WSAP_HAS_RSVG)
+        "<rect x='8' y='8' width='4' height='8' fill='#00FF0080'/>"
+        "<rect x='12' y='8' width='4' height='8' style='fill: #f0f8;'/>"
+#endif
+        "<rect x=\"16\" width=\"16\" height=\"16\" fill=\"#0000ff\"/></svg>");
+    wsap_img_view image;
+    assert(wsap_img_view_init(&image, path, true, NULL, fonts));
+    assert(image.image.width == 32 && image.image.height == 16);
+    assert(image.image.rgba[0] == 255 && image.image.rgba[3] == 128);
+    assert(wui_tk_surface_set_root(surface, &image.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(200, 150));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(scene.cpu_image_count == 1);
+    const uint32_t *pixels = scene.cpu_images[0].pixels;
+    assert(pixels[4 * 32 + 4] == 0x80800000u);
+    assert(pixels[12 * 32 + 4] == 0);
+#if defined(__APPLE__) && !defined(WSAP_HAS_RSVG)
+    assert(pixels[12 * 32 + 10] == 0x80008000u);
+    assert(pixels[12 * 32 + 14] == 0x88880088u);
+#endif
+    assert(pixels[12 * 32 + 20] == 0xff0000ffu);
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_img_view_destroy(&image);
+    test_temp_dir_remove(dir);
+}
+#endif
+
+static void check_checkerboard(wui_tk_surface *surface, wui_tk_font_session *fonts)
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    test_temp_dir_create(dir, sizeof(dir), "wsap-checker");
+    test_path_join(path, sizeof(path), dir, "tiny.bmp");
+    /* One BGRA pixel, magnified to show the backing tiles. */
+    uint8_t bmp[58] = {
+        'B', 'M', 58, [10] = 54, [14] = 40, [18] = 1, [22] = 1,
+        [26] = 1, [28] = 32, [54] = 0, 0, 255, 255,
+    };
+    const uint8_t alphas[] = {255, 128, 0};
+    for (size_t j = 0; j < sizeof(alphas) / sizeof(*alphas); ++j) {
+        uint8_t alpha = alphas[j];
+        bmp[57] = alpha;
+        test_write_file(path, bmp, sizeof(bmp));
+        wsap_img_view image;
+        assert(wsap_img_view_init(&image, path, false, wsap_theme_at(0), fonts));
+        image.view_state.zoom = 32;
+        assert(wui_tk_surface_set_root(surface, &image.widget));
+        for (int scale = 1; scale <= 2; ++scale) {
+            wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+            wui_tk_surface_resize(surface, wui_tk_vec2i_make(200 * scale, 150 * scale));
+            wui_tk_scene scene = {0};
+            assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+            assert(scene.cpu_image_count == 1);
+            assert(scene.cpu_images[0].pixels[0] == (uint32_t)alpha * 0x01010000u);
+            bool tiles = false;
+            for (uint32_t i = 0; i < scene.op_count; ++i) {
+                const wui_tk_scene_op *op = &scene.ops[i];
+                if (wui_tk_color_to_argb32(op->color0) != 0xff1c1e24u) continue;
+                if (!tiles) {
+                    assert(op->bounds_px.width == 12 * scale && op->bounds_px.height == 12 * scale);
+                }
+                tiles = true;
+            }
+            assert(tiles == (alpha < 255));
+            wui_tk_scene_destroy(&scene);
+        }
+        assert(wui_tk_surface_set_root(surface, NULL));
+        wsap_img_view_destroy(&image);
+    }
+    test_temp_dir_remove(dir);
+}
 
 static wui_tk_rect2i text_bounds(const wui_tk_scene *scene, const char *label, float size_px)
 {
@@ -181,7 +266,10 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
 
     wsap_git_graph_view graph;
     const wsap_git_commit_info commits[] = {
-        { .summary = "first" }, { .summary = "second" }, { .summary = "third" },
+        { .summary = "first" },
+        { .summary = "second", .author = "Maria", .short_hash = "aa12bee",
+          .shortstat = { .deletions = 1104, .additions = 768, .available = true } },
+        { .summary = "third" },
     };
     wsap_git_graph_view_init(&graph, NULL, fonts, 13);
     wsap_git_graph_view_set_commits(&graph, commits, 3);
@@ -191,7 +279,19 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(wui_tk_surface_set_root(surface, &graph.widget));
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
     wui_tk_rect2i summary = text_bounds(&scene, "second", 13 * scale);
-    assert(summary.y == wui_tk_snap_px(scale, 26 + 26 + 6));
+    assert(summary.y == wui_tk_snap_px(scale, 26 + 26 + 5.5f));
+    wui_tk_rect2i hash = text_bounds(&scene, "aa12bee", 12 * scale);
+    wui_tk_rect2i deleted = text_bounds(&scene, "-1104", 12 * scale);
+    wui_tk_rect2i added = text_bounds(&scene, "+768", 12 * scale);
+    wui_tk_rect2i author = text_bounds(&scene, "Maria", 12 * scale);
+    assert(hash.y == deleted.y && deleted.y == added.y && added.y == author.y);
+    assert(fabsf(deleted.y + deleted.height * 0.5f - 65 * scale) <= 0.5f);
+    assert(fabsf(summary.y + summary.height * 0.5f - 65 * scale) <= 0.5f);
+    assert(wui_tk_rect2i_end(summary).x <= deleted.x);
+    assert(wui_tk_rect2i_end(deleted).x <= added.x);
+    assert(wui_tk_rect2i_end(added).x <= author.x);
+    const char *tip = graph.widget.ops->tooltip(&graph.widget, (wui_tk_vec2f){60, 60});
+    assert(tip && strstr(tip, "-1104 +768") && strstr(tip, "second"));
     click(surface, summary.x, edge - 1);
     assert(graph.selected == 1 && opened == graph.commits[1].hash);
     click(surface, summary.x, edge);
@@ -203,7 +303,7 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(!scroll_view(surface, 3 * scale, 0, false, 0));
     assert(scroll_view(surface, 0, -8 * scale, false, 0));
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
-    assert(text_bounds(&scene, "second", 13 * scale).y == wui_tk_snap_px(scale, 26 + 26 + 6 - 8));
+    assert(text_bounds(&scene, "second", 13 * scale).y == wui_tk_snap_px(scale, 26 + 26 + 5.5f - 8));
     click(surface, summary.x, wui_tk_snap_px(scale, 26 + 26 - 8));
     assert(graph.selected == 1 && opened == graph.commits[1].hash);
     wui_tk_scene_destroy(&scene);
@@ -258,6 +358,29 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(image.pan_x == 0 && image.pan_y == 0);
     wui_tk_scene_destroy(&scene);
 
+    /* Buffer zoom updates both attached and background preview tabs. */
+    wsap_tab *previews[] = {
+        &(wsap_tab){ .md_view = &md }, &(wsap_tab){ .table_view = &table },
+        &(wsap_tab){ .nb_view = &nb }, &(wsap_tab){ .graph_view = &graph },
+    };
+    pane.tabs = previews;
+    pane.tab_count = sizeof(previews) / sizeof(*previews);
+    ide.pane_root = &(wsap_pane_node){ .pane = &pane };
+    ide.settings.buffer_font_size = 15.75f;
+    assert(wui_tk_surface_set_root(surface, &table.widget));
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wsap_ide_sync_fonts(&ide);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(md.font_size_px == 15.75f && nb.font_size_px == 15.75f && graph.font_size_px == 15.75f);
+    wui_tk_rect2i first = text_bounds(&scene, "a", 15.75f * scale);
+    wui_tk_rect2i second = text_bounds(&scene, "d", 15.75f * scale);
+    assert(abs(second.y - first.y - wui_tk_snap_px(scale, 31)) <= 1);
+    click(surface, first.x, wui_tk_snap_px(scale, 62) - 1);
+    assert(table.doc.focus_row == 0);
+    click(surface, first.x, wui_tk_snap_px(scale, 62));
+    assert(table.doc.focus_row == 1);
+    wui_tk_scene_destroy(&scene);
+
     assert(wui_tk_surface_set_root(surface, NULL));
     wsap_img_view_destroy(&image);
     wsap_git_graph_view_destroy(&graph);
@@ -273,6 +396,10 @@ int main(void)
     wui_tk_surface surface;
     wui_tk_surface_init(&surface, NULL, NULL);
     wui_tk_surface_set_fonts(&surface, fonts);
+    check_checkerboard(&surface, fonts);
+#if defined(__APPLE__) || defined(WSAP_HAS_RSVG)
+    check_svg_preview(&surface, fonts);
+#endif
     check_viewers(&surface, fonts, 1.0f);
     check_viewers(&surface, fonts, 1.25f);
     check_viewers(&surface, fonts, 1.375f);

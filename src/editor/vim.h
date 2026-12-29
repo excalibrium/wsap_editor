@@ -103,6 +103,11 @@ void wsap_vim_set_enabled(struct wsap_vim_state *v, bool enabled);
 /* Convert an insertion position to a Normal-mode cursor on the same line. */
 uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off);
 
+/* Return the visible character for a block cursor, or the insertion point
+ * for ordinary editing. Does not change the selection used by edits. */
+uint64_t wsap_vim_caret_offset(const struct wsap_vim_state *v, const struct editor_text *text,
+                               const struct wsap_cursor *cursor);
+
 /* Returns the status label for the current mode ("NORMAL", "INSERT", "VISUAL", "V-LINE",
  * or the live command-line buffer while in WSAP_VIM_COMMAND). Returns "" when disabled or NULL. */
 const char *wsap_vim_status_label(const struct wsap_vim_state *v);

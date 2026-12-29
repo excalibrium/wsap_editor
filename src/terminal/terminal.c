@@ -1051,6 +1051,7 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
         goto fail;
     }
     t->sync_init = true;
+    t->initial_cwd = realpath(cwd && *cwd ? cwd : ".", NULL);
 
     if (title) {
         t->title = dup_cstr(title);
@@ -1147,6 +1148,7 @@ void wsap_term_destroy(struct wsap_term *t)
     free(t->pending_title);
     free(t->write_buf);
     free(t->title);
+    free(t->initial_cwd);
     free(t->last_command);
     if (t->sync_init) {
         pthread_mutex_destroy(&t->host_lock);
@@ -1664,6 +1666,17 @@ bool wsap_term_send_mouse(struct wsap_term *t,
     if (res.status == WSAP_VTCORE_INPUT_BYTES && res.len > 0u)
         return queue_and_flush(t, buf, res.len);
     return res.status == WSAP_VTCORE_INPUT_CONSUMED;
+}
+
+char *wsap_term_cwd(const struct wsap_term *t)
+{
+    if (!t) return NULL;
+    char *reported = wsap_vtcore_cwd(t->core);
+    char *cwd = reported && reported[0] == '/' ? dup_cstr(reported) : NULL;
+    wsap_vtcore_text_free(reported);
+    if (!cwd) cwd = wsap_pty_cwd(&t->pty);
+    if (!cwd && t->initial_cwd) cwd = dup_cstr(t->initial_cwd);
+    return cwd;
 }
 
 char *wsap_term_link_at(const struct wsap_term *t, int col, int row)

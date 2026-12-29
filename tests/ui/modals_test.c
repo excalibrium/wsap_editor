@@ -27,6 +27,7 @@
 #include "ide/project.h"
 #include "ide/search.h"
 #include "ui/modals.h"
+#include "ui/symbol_picker.h"
 #include "ui/theme.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -99,7 +100,29 @@ static void populate_synthetic_files(wsap_ide *ide, size_t n)
     ide->picker_selected = 0u;
 }
 
-static bool scene_has_text(const wui_tk_scene *scene, const char *needle)
+static wui_tk_widget *picker_list_at(wsap_ide *ide, size_t results_index)
+{
+    wui_tk_widget *results = wui_tk_widget_child_at(ide->modal_list, results_index);
+    assert(results);
+    wui_tk_widget *list = wui_tk_widget_child_at(results, 0);
+    assert(list && list->ops && strcmp(list->ops->name, "wsap_picker_list") == 0);
+    return list;
+}
+
+static void assert_picker_scrim(const wsap_ide *ide, const wui_tk_scene *scene)
+{
+    wui_tk_rect2i box = ide->modal_backdrop->bounds;
+    uint8_t alpha = ide->theme->dark ? 148 : 88;
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.width == box.width &&
+            op->bounds_px.height == box.height && wui_tk_color_to_argb32(op->color0) ==
+            wui_tk_color_to_argb32(wui_tk_rgba(0, 0, 0, alpha))) return;
+    }
+    assert(0 && "Picker background must dim the whole workspace");
+}
+
+static const wui_tk_scene_op *scene_text(const wui_tk_scene *scene, const char *needle)
 {
     size_t nlen = strlen(needle);
     for (uint32_t i = 0u; i < scene->op_count; i++) {
@@ -107,10 +130,35 @@ static bool scene_has_text(const wui_tk_scene *scene, const char *needle)
         if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
         wui_tk_str s = wui_tk_scene_op_text(scene, op);
         if (s.len == nlen && memcmp(s.data, needle, nlen) == 0) {
-            return true;
+            return op;
         }
     }
-    return false;
+    return NULL;
+}
+
+static bool scene_has_text(const wui_tk_scene *scene, const char *needle)
+{
+    return scene_text(scene, needle) != NULL;
+}
+
+static void assert_picker_match(const wsap_ide *ide, const wui_tk_scene *scene,
+                                bool detail_match)
+{
+    const wsap_picker_entry *item = &ide->picker_items[ide->picker_selected];
+    const wui_tk_scene_op *label = scene_text(scene, item->label);
+    const wui_tk_scene_op *detail = scene_text(scene, item->detail);
+    assert(label && detail && label->bounds_px.x == detail->bounds_px.x);
+    assert(label->bounds_px.y < detail->bounds_px.y);
+    const wui_tk_scene_op *target = detail_match ? detail : label;
+    wui_tk_color bg = wui_tk_color_opacity(wui_tk_color_lerp(
+        ide->theme->tok[WSAP_TOK_KEYWORD], ide->theme->fg, 0.32f), 0.34f);
+    for (const wui_tk_scene_op *op = scene->ops; op < target; op++) {
+        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.x >= target->bounds_px.x &&
+            op->bounds_px.y <= target->bounds_px.y &&
+            op->bounds_px.y + op->bounds_px.height > target->bounds_px.y &&
+            wui_tk_color_to_argb32(op->color0) == wui_tk_color_to_argb32(bg)) return;
+    }
+    assert(0 && "Match background must appear under the corresponding text");
 }
 
 static size_t count_visible_matches(const wsap_ide *ide)
@@ -202,11 +250,10 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
     /* Capture exact child widget pointer identity in ide.modal_list. */
     assert(ide.modal_list != NULL);
     size_t child_count = wui_tk_widget_child_count(ide.modal_list);
-    assert(child_count == 2u); /* retained title label + single wsap_picker_list */
-    wui_tk_widget *title_w = wui_tk_widget_child_at(ide.modal_list, 0u);
-    wui_tk_widget *list_w = wui_tk_widget_child_at(ide.modal_list, 1u);
-    assert(title_w != NULL && list_w != NULL);
-    assert(list_w->ops && strcmp(list_w->ops->name, "wsap_picker_list") == 0);
+    assert(child_count == 2u); /* results row and retained footer */
+    wui_tk_widget *footer = wui_tk_widget_child_at(ide.modal_list, 1u);
+    wui_tk_widget *list_w = picker_list_at(&ide, 0);
+    assert(footer);
 
     /* Build scene for 16,384 items: op count must be O(visible_rows), tiny and bounded. */
     wui_tk_scene scene = { 0 };
@@ -235,8 +282,8 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
 
         /* Zero child widget churn! Exact same pointers every time. */
         assert(wui_tk_widget_child_count(ide.modal_list) == child_count);
-        assert(wui_tk_widget_child_at(ide.modal_list, 0u) == title_w);
-        assert(wui_tk_widget_child_at(ide.modal_list, 1u) == list_w);
+        assert(wui_tk_widget_child_at(ide.modal_list, 1u) == footer);
+        assert(picker_list_at(&ide, 0) == list_w);
 
         if (strcmp(queries[q], "modals") == 0) {
             assert(count_visible_matches(&ide) == 3u);
@@ -260,6 +307,8 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
 
         assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
         assert(scene.op_count < 250u);
+        if (!strcmp(queries[q], "modals")) assert_picker_match(&ide, &scene, false);
+        if (!strcmp(queries[q], "ui/mod")) assert_picker_match(&ide, &scene, true);
         wui_tk_scene_destroy(&scene);
     }
 
@@ -269,8 +318,8 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
     }
     assert(ide.picker_selected == 150u);
     assert(wui_tk_widget_child_count(ide.modal_list) == child_count);
-    assert(wui_tk_widget_child_at(ide.modal_list, 0u) == title_w);
-    assert(wui_tk_widget_child_at(ide.modal_list, 1u) == list_w);
+    assert(wui_tk_widget_child_at(ide.modal_list, 1u) == footer);
+    assert(picker_list_at(&ide, 0) == list_w);
 
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene.op_count < 250u);
@@ -359,7 +408,7 @@ static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
 
         wui_tk_scene scene = { 0 };
         assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-        wui_tk_widget *list_w = wui_tk_widget_child_at(ide.modal_list, 1u);
+        wui_tk_widget *list_w = picker_list_at(&ide, 0);
         assert(list_w != NULL && list_w->bounds.width > 0 && list_w->bounds.height > 0);
         wui_tk_scene_destroy(&scene);
 
@@ -370,7 +419,7 @@ static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
         snprintf(item5_label, sizeof(item5_label), "%s", ide.picker_items[5].label);
 
         /* Hover over row 2 -> hand cursor; leave -> clears hover cleanly. */
-        int32_t row_h_px = wui_tk_snap_px(scale, 26.0f);
+        int32_t row_h_px = wui_tk_snap_px(scale, wsap_picker_row_height(&ide));
         wui_tk_vec2i pt_row2 = {
             list_w->bounds.x + wui_tk_snap_px(scale, 40.0f),
             list_w->bounds.y + row_h_px * 2 + row_h_px / 2,
@@ -424,7 +473,7 @@ static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
         /* Also test distance-based trackpad scrolling at this scale. */
         wsap_modals_open(&ide, WSAP_MODAL_LANGUAGES);
         assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-        list_w = wui_tk_widget_child_at(ide.modal_list, 1u);
+        list_w = picker_list_at(&ide, 0);
         assert(list_w != NULL);
         wui_tk_scene_destroy(&scene);
 
@@ -432,11 +481,11 @@ static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
             list_w->bounds.x + wui_tk_snap_px(scale, 40.0f),
             list_w->bounds.y + row_h_px / 2,
         };
-        /* Scroll down exactly 2 * 26 logical px (in device pixels = -52 * scale). */
+        /* Scroll down exactly two rows in device pixels. */
         wui_tk_ui_event trackpad = wui_tk_ui_event_pointer((wui_tk_pointer_event){
             .kind = WUI_TK_POINTER_SCROLL,
             .pos = pt_row0,
-            .scroll_y = -52.0f * scale,
+            .scroll_y = -2 * wsap_picker_row_height(&ide) * scale,
         }, 4u);
         assert(wui_tk_surface_dispatch(&surface, &trackpad));
         char item2_label[128];
@@ -451,6 +500,17 @@ static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
         assert(ide.modal_kind == WSAP_MODAL_NONE);
         snprintf(expected_toast, sizeof(expected_toast), "Language: %s", item2_label);
         assert(strcmp(ide.toast_text, expected_toast) == 0);
+
+        /* The command palette shares the search layout and can match the
+         * underlying command name displayed below its human-readable title. */
+        wsap_modals_open(&ide, WSAP_MODAL_COMMAND_PALETTE);
+        snprintf(ide.modal_query, sizeof(ide.modal_query), "editor::");
+        wsap_modals_refresh(&ide);
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        assert(ide.modal_overlay->bounds.width == wui_tk_snap_px(scale, 546));
+        assert_picker_scrim(&ide, &scene);
+        assert_picker_match(&ide, &scene, true);
+        wui_tk_scene_destroy(&scene);
 
         assert(wui_tk_surface_finish(&surface));
         wsap_ide_destroy(&ide);
@@ -525,13 +585,13 @@ static void test_picker_and_non_picker_transitions(wui_tk_font_session *fonts)
     assert(wui_tk_widget_child_count(ide.modal_list) == 2u);
 
     wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
-    assert(wui_tk_widget_child_count(ide.modal_list) == 3u); /* title + tabs + picker_list */
-    wui_tk_widget *tabs_w = wui_tk_widget_child_at(ide.modal_list, 1u);
-    wui_tk_widget *np_list_w = wui_tk_widget_child_at(ide.modal_list, 2u);
+    assert(wui_tk_widget_child_count(ide.modal_list) == 3u); /* tabs + results + footer */
+    wui_tk_widget *tabs_w = wui_tk_widget_child_at(ide.modal_list, 0u);
+    wui_tk_widget *np_list_w = picker_list_at(&ide, 1);
     ide.new_process_tab = 2;
     wsap_modals_refresh(&ide);
-    assert(wui_tk_widget_child_at(ide.modal_list, 1u) == tabs_w);
-    assert(wui_tk_widget_child_at(ide.modal_list, 2u) == np_list_w);
+    assert(wui_tk_widget_child_at(ide.modal_list, 0u) == tabs_w);
+    assert(picker_list_at(&ide, 1) == np_list_w);
 
     /* Switch to Confirm dialog (non-picker). */
     int confirmed = 0;
@@ -554,21 +614,21 @@ static void test_picker_and_non_picker_transitions(wui_tk_font_session *fonts)
 
     /* LSP Commands modal: arrow moves & Tab focus toggle keep zero widget churn. */
     wsap_modals_open(&ide, WSAP_MODAL_LSP_COMMANDS);
-    assert(wui_tk_widget_child_count(ide.modal_list) == 4u); /* title + hint + args_row + picker_list */
-    wui_tk_widget *lsp_title = wui_tk_widget_child_at(ide.modal_list, 0u);
-    wui_tk_widget *lsp_hint = wui_tk_widget_child_at(ide.modal_list, 1u);
-    wui_tk_widget *lsp_args = wui_tk_widget_child_at(ide.modal_list, 2u);
-    wui_tk_widget *lsp_list = wui_tk_widget_child_at(ide.modal_list, 3u);
+    assert(wui_tk_widget_child_count(ide.modal_list) == 4u); /* hint + args + results + footer */
+    wui_tk_widget *lsp_footer = wui_tk_widget_child_at(ide.modal_list, 3u);
+    wui_tk_widget *lsp_hint = wui_tk_widget_child_at(ide.modal_list, 0u);
+    wui_tk_widget *lsp_args = wui_tk_widget_child_at(ide.modal_list, 1u);
+    wui_tk_widget *lsp_list = picker_list_at(&ide, 2);
     assert(lsp_args->impl.hidden); /* Format takes no args */
     wsap_modals_move_selection(&ide, 2, 0); /* Rename */
     assert(!lsp_args->impl.hidden);
     assert(wsap_modals_toggle_lsp_arguments_focus(&ide));
     assert(ide.lsp_args_focused);
     assert(wui_tk_widget_child_count(ide.modal_list) == 4u);
-    assert(wui_tk_widget_child_at(ide.modal_list, 0u) == lsp_title);
-    assert(wui_tk_widget_child_at(ide.modal_list, 1u) == lsp_hint);
-    assert(wui_tk_widget_child_at(ide.modal_list, 2u) == lsp_args);
-    assert(wui_tk_widget_child_at(ide.modal_list, 3u) == lsp_list);
+    assert(wui_tk_widget_child_at(ide.modal_list, 3u) == lsp_footer);
+    assert(wui_tk_widget_child_at(ide.modal_list, 0u) == lsp_hint);
+    assert(wui_tk_widget_child_at(ide.modal_list, 1u) == lsp_args);
+    assert(picker_list_at(&ide, 2) == lsp_list);
     wsap_modals_move_selection(&ide, -2, 0); /* Back to Format */
     assert(lsp_args->impl.hidden);
     assert(!ide.lsp_args_focused);
@@ -577,8 +637,7 @@ static void test_picker_and_non_picker_transitions(wui_tk_font_session *fonts)
     /* Reopen Command Palette picker cleanly. */
     wsap_modals_open(&ide, WSAP_MODAL_COMMAND_PALETTE);
     assert(wui_tk_widget_child_count(ide.modal_list) == 2u);
-    assert(wui_tk_widget_child_at(ide.modal_list, 1u)->ops != NULL);
-    assert(strcmp(wui_tk_widget_child_at(ide.modal_list, 1u)->ops->name, "wsap_picker_list") == 0);
+    assert(picker_list_at(&ide, 0));
     wsap_modals_close(&ide);
 
     wsap_ide_destroy(&ide);
@@ -737,6 +796,7 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
 
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert_picker_scrim(&ide, &scene);
     assert(!scene_has_text(&scene, "Project Symbols"));
     assert(scene_has_text(&scene, "class ") && scene_has_text(&scene, "def "));
     assert(scene_has_text(&scene, "extract.py") && scene_has_text(&scene, ":2"));
@@ -805,11 +865,57 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(wsap_cursors_primary(&wsap_ide_active_editor(&ide)->cursors)->head == strlen("# module\n"));
 
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(720, 520));
+    wsap_modals_open(&ide, WSAP_MODAL_OUTLINE);
+    assert(ide.picker_count && ide.picker_items[0].line == 2 && ide.picker_items[0].col == 1);
+    key = wui_tk_ui_event_key(toggle, 5);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "registry"));
+    wui_tk_scene_destroy(&scene);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(wsap_cursors_primary(&wsap_ide_active_editor(&ide)->cursors)->head == strlen("# module\n"));
+
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *untitled = wsap_ide_active_tab(&ide);
+    assert(untitled && !untitled->path && wsap_ide_find_open_document(&ide, path) == tab->editor->doc);
     wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(ide.modal_overlay->bounds.width == 700);
+    assert(ide.modal_overlay->bounds.width == 546);
+    assert_picker_scrim(&ide, &scene);
     assert(scene_has_text(&scene, "extract.py"));
     wui_tk_scene_destroy(&scene);
+
+    /* The source is unsaved in the other pane. Filtering must neither switch
+     * tabs nor leave old code visible when the query stops matching. */
+    key = wui_tk_ui_event_key(toggle, 6);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    text = wui_tk_ui_event_text("provider", 8, 6);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "login"));
+    wui_tk_scene_destroy(&scene);
+    text = wui_tk_ui_event_text("zzzz", 4, 7);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "No matching items"));
+    assert(!scene_has_text(&scene, "login") && !scene_has_text(&scene, "Preview unavailable"));
+    assert(wsap_ide_active_tab(&ide) == untitled);
+    wui_tk_scene_destroy(&scene);
+
+    wsap_lsp_location ref = {.uri = wsap_lsp_path_to_uri(other), .range.start.line = 1};
+    assert(ref.uri);
+    wsap_modals_open_references(&ide, &ref, 1);
+    free(ref.uri);
+    assert(ide.picker_count == 1 && !strcmp(ide.picker_items[0].label, "extract.py:2:1"));
+    key = wui_tk_ui_event_key(toggle, 8);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "registry"));
+    assert(wsap_ide_active_tab(&ide) == untitled);
+    wui_tk_scene_destroy(&scene);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
+    assert(wsap_cursors_primary(&wsap_ide_active_editor(&ide)->cursors)->head == strlen("# module\n"));
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     wui_tk_css_sheet_destroy(&sheet);

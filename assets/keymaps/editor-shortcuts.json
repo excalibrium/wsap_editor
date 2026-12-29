@@ -18,7 +18,40 @@
       "cmd-shift-h": "workspace::ActivatePaneLeft",
       "cmd-shift-j": "workspace::ActivatePaneDown",
       "cmd-shift-k": "workspace::ActivatePaneUp",
-      "cmd-shift-l": "workspace::ActivatePaneRight",
+      "cmd-shift-l": "workspace::ActivatePaneRight"
+    }
+  },
+  {
+    "context": "Terminal",
+    "bindings": {
+      "secondary-n": "workspace::NewTerminal"
+    }
+  },
+  {
+    "context": "TerminalSearchBar",
+    "bindings": {
+      "secondary-a": "editor::SelectAll",
+      "secondary-x": "editor::Cut",
+      "secondary-c": "terminal::Copy",
+      "secondary-v": "terminal::Paste"
+    }
+  },
+  {
+    "context": "Workspace && (Editor || Dock || Terminal)",
+    "bindings": {
+      "alt-cmd-left": "pane::ActivatePreviousItem",
+      "alt-cmd-right": "pane::ActivateNextItem",
+      "cmd-{": "pane::ActivatePreviousItem",
+      "cmd-}": "pane::ActivateNextItem",
+      "cmd-shift-{": "pane::ActivatePreviousItem",
+      "cmd-shift-}": "pane::ActivateNextItem",
+      "cmd-shift-[": "pane::ActivatePreviousItem",
+      "cmd-shift-]": "pane::ActivateNextItem"
+    }
+  },
+  {
+    "context": "Workspace && (zed_shortcuts || Dock || Terminal)",
+    "bindings": {
       "ctrl-tab": "pane::ActivateNextItem",
       "ctrl-shift-tab": "pane::ActivatePreviousItem"
     }

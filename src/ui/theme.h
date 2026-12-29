@@ -70,12 +70,12 @@ const wsap_theme *wsap_theme_toggle_mode(const wsap_theme *current);
  * Returns true on success. */
 bool wsap_theme_build_css(const wsap_theme *theme,
                           const char *ui_font_family,
-                          int ui_font_size_px,
+                          float ui_font_size_px,
                           wui_tk_css_sheet *out_sheet);
 
 /* Builds the same sheet with a separate family for code in dialogs. */
 bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_font_family,
-                                     int ui_font_size_px, const char *buffer_font_family,
+                                     float ui_font_size_px, const char *buffer_font_family,
                                      wui_tk_css_sheet *out_sheet);
 
 /* Returns whether a family can be embedded in a quoted CSS declaration. */

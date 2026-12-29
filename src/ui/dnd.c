@@ -808,6 +808,70 @@ static uint64_t overlay_tick(wui_tk_widget *widget, uint64_t now_ms)
     return wsap_dnd_tick(dnd, now_ms);
 }
 
+/* The same rectangles drive hit testing and painting. The first four tiles
+ * follow the order of the workspace edges, the hub represents floating. */
+static const wui_tk_vec2i directions[] = { {-1,0}, {1,0}, {0,1}, {0,-1}, {0,0} };
+
+wui_tk_rect2i wsap_dnd_guide_rect(wui_tk_rect2i area, int dock, bool outer, float scale)
+{
+    if (dock < 0 || dock > 4 || area.width <= 0 || area.height <= 0) return (wui_tk_rect2i){0};
+    wui_tk_vec2i dir = directions[dock];
+    int size = wui_tk_snap_px(scale, outer ? 32 : 36);
+    int step = size + wui_tk_snap_px(scale, 3);
+    int inset = size / 2 + wui_tk_snap_px(scale, 10);
+    return wui_tk_rect2i_make(area.x + (area.width - size) / 2 +
+                              dir.x * (outer ? area.width / 2 - inset : step),
+                              area.y + (area.height - size) / 2 +
+                              dir.y * (outer ? area.height / 2 - inset : step), size, size);
+}
+
+static void paint_guides(wsap_dnd *dnd, wui_tk_scene *scene, uint32_t now_ms, float scale,
+                         wui_tk_color panel, wui_tk_color fg, wui_tk_color accent)
+{
+    if (dnd->payload.kind != WSAP_DND_DOCK_PANEL || dnd->payload.suppress_snap ||
+        !dnd->payload.dock_area.width) return;
+    float opacity = clamp_f32(wui_tk_scalar_anim_sample(&dnd->ghost_opacity, now_ms), 0, 1);
+    int radius = wui_tk_snap_px(scale, 6);
+    int stroke = wui_tk_snap_px(scale, 1);
+    for (int i = 0; i < 9; i++) {
+        bool outer = i >= 5;
+        int edge = outer ? i - 5 : i;
+        wui_tk_rect2i r = wsap_dnd_guide_rect(dnd->payload.dock_area, edge, outer, scale);
+        bool hot = edge == 4 ? dnd->target.kind == WSAP_DND_TARGET_FLOAT :
+            dnd->target.kind == WSAP_DND_TARGET_DOCK_HEADER && dnd->target.dst_dock == edge;
+        wui_tk_color ink = with_alpha(hot ? accent : fg, scale_alpha(255, opacity));
+        wui_tk_scene_add_shadow_px(scene, r, radius, wui_tk_snap_px(scale, 9),
+                                    wui_tk_rgba(0, 0, 0, scale_alpha(102, opacity)));
+        wui_tk_scene_add_rounded_rect_px(scene, r, radius,
+            with_alpha(lerp_color(panel, accent, hot ? .20f : .04f), scale_alpha(252, opacity)));
+        wui_tk_scene_add_rounded_rect_stroke_px(scene, r, radius, stroke,
+            with_alpha(accent, scale_alpha(hot ? 255 : 150, opacity)));
+        int x = r.x + r.width / 2, y = r.y + r.height / 2;
+        if (edge == 4) {
+            int u = wui_tk_snap_px(scale, 4);
+            for (int j = -1; j <= 1; j += 2) {
+                wui_tk_rect2i box = {x - 2*u + j*u/2, y - 2*u - j*u/2, 4*u, 4*u};
+                wui_tk_scene_add_rounded_rect_px(scene, box, stroke,
+                                                 with_alpha(panel, scale_alpha(248, opacity)));
+                wui_tk_scene_add_rounded_rect_stroke_px(scene, box, stroke, stroke, ink);
+            }
+        } else {
+            float dx = directions[edge].x * scale, dy = directions[edge].y * scale;
+            wui_tk_vec2f path[] = {
+                {x - 3*dx + 6*dy, y - 3*dy - 6*dx},
+                {x + 3*dx, y + 3*dy},
+                {x - 3*dx - 6*dy, y - 3*dy + 6*dx},
+            };
+            wui_tk_scene_style st = { .color = ink, .blend = WUI_TK_BLEND_PREMUL,
+                                      .xform = wui_tk_xform_identity() };
+            wui_tk_scene_add_path_px(scene, path, 3u, false, false, scale*2, &st);
+            wui_tk_vec2f bar[] = {{x + 8*dx + 8*dy, y + 8*dy - 8*dx},
+                                   {x + 8*dx - 8*dy, y + 8*dy + 8*dx}};
+            wui_tk_scene_add_path_px(scene, bar, 2u, false, false, scale*2, &st);
+        }
+    }
+}
+
 static void overlay_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 {
     wsap_dnd *dnd = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_dnd, overlay);
@@ -859,6 +923,7 @@ static void overlay_paint(const wui_tk_widget *widget, wui_tk_paint_context *pai
     }
 
     paint_ghost_card(dnd, paint, now_ms, dark, elevated, border, fg, fg_muted, accent);
+    paint_guides(dnd, paint->scene, now_ms, scale, elevated, fg, accent);
 }
 
 static const wui_tk_widget_ops WSAP_DND_OVERLAY_OPS = {
@@ -1059,6 +1124,7 @@ bool wsap_dnd_pointer_release(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
         return false;
     }
 
+    dnd->pointer_pos = pos;
     evaluate_target(dnd, pos, (uint32_t)time_ms, false);
     wsap_dnd_payload payload = dnd->payload;
     wsap_dnd_target target = dnd->target;
@@ -1263,6 +1329,8 @@ const char *wsap_dnd_target_badge(wsap_dnd_target_kind kind)
         return "Dock Terminal";
     case WSAP_DND_TARGET_DOCK_HEADER:
         return "Move to Dock";
+    case WSAP_DND_TARGET_FLOAT:
+        return "Float";
     default:
         return NULL;
     }
@@ -1284,6 +1352,8 @@ const char *wsap_dnd_target_badge_for(const wsap_dnd_payload *payload,
             return "Move to Right Dock";
         case 2:
             return "Move to Bottom Dock";
+        case 3:
+            return "Move to Top Dock";
         default:
             return "Move to Dock";
         }

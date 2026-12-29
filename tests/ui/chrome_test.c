@@ -73,7 +73,15 @@ static void check_workspace_scale(wsap_ide *ide)
         wui_tk_vec2i dot = wui_tk_widget_measure(tab->dirty_dot, limits);
         assert(dot.x == wui_tk_px(scale, 8) && dot.y == dot.x);
 
+        /* At the same width the inline menu leaves less room for the
+         * title when switching from a saved 14 px UI to the new default. */
+        ide->settings.ui_font_size = 14;
         wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 900, true);
+        assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
+        wsap_settings_zoom_ui(&ide->settings, 0);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 900, true);
+        assert(!wui_tk_widget_is_hidden(ide->menu_strip) && ide->title_compact);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1024, true);
         assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
         wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 360, true);
         assert(wui_tk_widget_is_hidden(ide->menu_strip) && ide->title_compact);
@@ -141,6 +149,94 @@ static void check_welcome(const wsap_ide *ide, bool visible)
     } else {
         assert(!child);
     }
+}
+
+static void check_tool_ownership(const wsap_ide *ide)
+{
+    bool seen[WSAP_PANEL_COUNT] = {0};
+    for (int d = 0; d < WSAP_DOCK_CAP; ++d) {
+        bool active = false;
+        for (size_t i = 0; i < ide->dock_panel_count[d]; ++i) {
+            wsap_dock_panel_id id = ide->dock_panels[d][i];
+            assert(id < WSAP_PANEL_COUNT && !seen[id]);
+            seen[id] = true;
+            if (ide->dock_active_panel[d] == id) active = true;
+        }
+        assert(active || !ide->dock_panel_count[d]);
+    }
+    for (int id = 0; id < WSAP_PANEL_COUNT; ++id) assert(seen[id]);
+}
+
+static void test_dock_session(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_SEARCH, WSAP_DOCK_TOP, 0);
+    ide.top_dock_height = 312;
+    assert(wsap_ide_toggle_float(&ide, WSAP_PANEL_GIT, false));
+    int group = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_GIT);
+    assert(group >= WSAP_DOCK_COUNT);
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_OUTLINE, group, 1);
+    wsap_floating_dock *f = &ide.floating[group - WSAP_DOCK_COUNT];
+    f->size = (wui_tk_vec2i){ 565, 430 };
+    f->position = (wui_tk_vec2i){ -750, 82 };
+    f->has_position = true;
+    assert(wsap_ide_toggle_float(&ide, WSAP_PANEL_DIAGNOSTICS, true));
+    check_tool_ownership(&ide);
+    /* Use the normal session writer after creating the groups without OS windows. */
+    ide.headless = false;
+    assert(wsap_ide_save_session(&ide));
+    ide.headless = true;
+    wsap_ide_destroy(&ide);
+
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    (void)wsap_ide_restore_session(&ide);
+    check_tool_ownership(&ide);
+    group = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_GIT);
+    assert(group >= WSAP_DOCK_COUNT && ide.dock_panel_count[group] == 2);
+    assert(ide.dock_panels[group][0] == WSAP_PANEL_GIT);
+    assert(ide.dock_active_panel[group] == WSAP_PANEL_OUTLINE);
+    f = &ide.floating[group - WSAP_DOCK_COUNT];
+    assert(f->root && f->body && f->home == WSAP_DOCK_LEFT && f->home_index == 1);
+    assert(f->size.x == 565 && f->size.y == 430 && f->has_position);
+    assert(f->position.x == -750 && f->position.y == 82);
+    assert(ide.top_dock_open && ide.top_dock_height == 312);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_SEARCH) == WSAP_DOCK_TOP);
+    int right = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_DIAGNOSTICS);
+    assert(right >= WSAP_DOCK_COUNT && right != group && ide.dock_panel_count[right] == 2);
+    assert(wsap_ide_toggle_float(&ide, WSAP_PANEL_GIT, true));
+    assert(ide.dock_panels[WSAP_DOCK_LEFT][1] == WSAP_PANEL_GIT);
+    assert(ide.dock_panels[WSAP_DOCK_LEFT][2] == WSAP_PANEL_OUTLINE);
+    wsap_ide_reset_dock_layout(&ide);
+    check_tool_ownership(&ide);
+    assert(!ide.top_dock_open && ide.dock_panel_count[WSAP_DOCK_TOP] == 0);
+    assert(ide.dock_panel_count[WSAP_DOCK_LEFT] == 5 && ide.dock_panel_count[WSAP_DOCK_RIGHT] == 2);
+    for (size_t i = 0; i < WSAP_PANEL_COUNT; ++i) assert(!ide.floating[i].root);
+    wsap_ide_destroy(&ide);
+
+    /* An unavailable window host must return the tools to accessible edges. */
+    assert(wsap_ide_init(&ide, false));
+    wsap_ide_build_ui(&ide);
+    (void)wsap_ide_restore_session(&ide);
+    check_tool_ownership(&ide);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_GIT) == WSAP_DOCK_LEFT);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_DIAGNOSTICS) == WSAP_DOCK_RIGHT);
+    wsap_ide_destroy(&ide);
+
+    char *path = wsap_settings_session_path();
+    assert(path);
+    test_write_string(path, "{\"docks\":{\"panels\":[[2,0,2,-1],[1,9],[5,6,999]],"
+                            "\"active_panel\":[2,1,8]}}");
+    free(path);
+    assert(wsap_ide_init(&ide, true));
+    (void)wsap_ide_restore_session(&ide);
+    check_tool_ownership(&ide);
+    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_GIT);
+    assert(ide.dock_active_panel[WSAP_DOCK_RIGHT] == WSAP_PANEL_SEARCH);
+    assert(ide.dock_panel_count[WSAP_DOCK_TOP] == 0 && !ide.top_dock_open);
+    wsap_ide_destroy(&ide);
 }
 
 static void test_empty_workspace(const char *root)
@@ -256,6 +352,7 @@ int main(void)
     assert(wsap_ide_restore_session(&ide));
     assert(ide.settings.bottom_dock_height == 1120);
     wsap_ide_destroy(&ide);
+    test_dock_session();
     test_empty_workspace(root);
     test_temp_dir_remove(root);
     return 0;

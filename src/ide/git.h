@@ -76,6 +76,13 @@ typedef struct wsap_git_branch {
     bool is_remote;
 } wsap_git_branch;
 
+/* Line totals exclude binary changes. Zero totals are valid for empty commits. */
+typedef struct wsap_git_shortstat {
+    size_t deletions;
+    size_t additions;
+    bool available;
+} wsap_git_shortstat;
+
 /* Metadata for one commit returned from history traversal. */
 typedef struct wsap_git_commit_info {
     char hash[41];
@@ -85,6 +92,7 @@ typedef struct wsap_git_commit_info {
     int64_t timestamp;
     uint8_t parent_count;
     char parent_hashes[4][41];
+    wsap_git_shortstat shortstat;
 } wsap_git_commit_info;
 
 /* Metadata for one stash entry. */
@@ -223,7 +231,9 @@ wsap_git_err wsap_git_commit(wsap_git *repo, const char *message, bool amend,
 /* Borrowed attribution metadata for one contiguous blamed hunk. */
 typedef struct wsap_git_blame_hunk_info {
     char short_hash[12];
+    const char *hash;
     const char *author;
+    const char *email;
     const char *summary;
     int64_t timestamp;
     size_t start_line; /* 1-based */
@@ -234,14 +244,31 @@ typedef struct wsap_git_blame_hunk_info {
 typedef void (*wsap_git_blame_hunk_cb)(const wsap_git_blame_hunk_info *hunk,
                                        void *ud);
 
-/* Resolves blame attribution for the 1-based line number of path. Release
- * *out_blame with wsap_git_blame_free. Returns WSAP_GIT_ERR_NOT_FOUND when line
- * is out of range for the file. */
+/* Immutable committed text and attribution. Loading walks history once.
+ * The snapshot can outlive the repository handle. Pass a full commit ID or
+ * NULL for HEAD. */
+typedef struct wsap_git_blame_source wsap_git_blame_source;
+wsap_git_err wsap_git_blame_load(wsap_git *repo, const char *path, const char *revision,
+                                 wsap_git_blame_source **out);
+size_t wsap_git_blame_source_size(const wsap_git_blame_source *source);
+void wsap_git_blame_source_free(wsap_git_blame_source *source);
+
+/* Emit only unchanged lines, using 1-based positions in a decoded UTF-8 buffer.
+ * The single-line lookup returns WSAP_GIT_ERR_NOT_FOUND for uncommitted lines. */
+wsap_git_err wsap_git_blame_buffer_iter(const wsap_git_blame_source *source,
+                                        const char *text, size_t length,
+                                        wsap_git_blame_hunk_cb cb, void *ud);
+wsap_git_err wsap_git_blame_buffer(const wsap_git_blame_source *source,
+                                   const char *text, size_t length, size_t line,
+                                   wsap_git_blame *out_blame);
+
+/* Resolves blame for a 1-based working tree line. Uncommitted and missing
+ * lines return WSAP_GIT_ERR_NOT_FOUND. Free results with wsap_git_blame_free. */
 wsap_git_err wsap_git_blame_file(wsap_git *repo, const char *path, size_t line,
                                  wsap_git_blame *out_blame);
 
-/* Streams all blame hunks for path in a single pass, caching commit summaries
- * across consecutive hunks. Strings passed to cb are borrowed for the call. */
+/* Streams committed hunks at their working tree positions. Strings passed
+ * to cb are borrowed for the call. */
 wsap_git_err wsap_git_blame_iter(wsap_git *repo, const char *path,
                                  wsap_git_blame_hunk_cb cb, void *ud);
 
@@ -284,6 +311,11 @@ wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
 
 /* Releases an array of commits returned by wsap_git_list_commits. */
 void wsap_git_commits_free(wsap_git_commit_info *commits, size_t count);
+
+/* Count changed lines against the first parent, or the empty tree for a root.
+ * This reads blob contents, so the metadata walk leaves shortstat unset. */
+wsap_git_err wsap_git_commit_shortstat(wsap_git *repo, const char *full_hash,
+                                        wsap_git_shortstat *out);
 
 /* Resolve a full or unambiguous abbreviated commit ID to its full hex form. */
 wsap_git_err wsap_git_resolve_commit(wsap_git *repo, const char *hash, char full[41]);

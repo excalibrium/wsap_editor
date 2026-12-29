@@ -10,6 +10,7 @@
 #include "ide/tasks.h"
 #include "ide/viewers.h"
 #include "ui/theme.h"
+#include "ui/scrollbar.h"
 
 /* Preview font sizes, text layout, and scroll distances use logical pixels.
  * The attached surface supplies the font session for measurement and painting. */
@@ -21,7 +22,8 @@ typedef struct wsap_md_view {
     char *source_path;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int font_size_px;
+    float font_size_px;
+    wsap_scrollbar scrollbar;
     int scroll_y_px;
     float scroll_remainder;
     int content_h_px;
@@ -51,12 +53,12 @@ typedef struct wsap_table_view {
     char *source_path;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int font_size_px;
+    float font_size_px;
     int scroll_row;
+    wsap_scrollbar vbar, hbar;
     int scroll_col;
     wui_tk_vec2f scroll_in_cell;
     int col_w;
-    int row_h;
 } wsap_table_view;
 
 /* Retained Jupyter notebook viewer/editor widget backed by wsap_notebook. */
@@ -66,7 +68,8 @@ typedef struct wsap_notebook_view {
     char *source_path;
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int font_size_px;
+    float font_size_px;
+    wsap_scrollbar scrollbar;
     int scroll_y_px;
     float scroll_remainder;
 } wsap_notebook_view;
@@ -79,15 +82,17 @@ typedef struct wsap_git_graph_view {
     size_t selected;
     void (*on_open_commit)(void *ud, const char *hash);
     void *open_commit_ud;
+    char tooltip[1024];
     const wsap_theme *theme;
     wui_tk_font_session *fonts;
-    int font_size_px;
+    float font_size_px;
     int scroll_row;
+    wsap_scrollbar scrollbar;
     float scroll_in_row;
 } wsap_git_graph_view;
 
 void wsap_md_view_init(wsap_md_view *v, const char *path, const char *src, size_t len,
-                       const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
+                       const wsap_theme *theme, wui_tk_font_session *fonts, float font_size_px);
 void wsap_md_view_set_source(wsap_md_view *v, const char *src, size_t len);
 /* Scrolls by delta_px logical pixels. Positive values scroll down. */
 void wsap_md_view_scroll(wsap_md_view *v, int delta_px);
@@ -103,17 +108,17 @@ void wsap_img_view_set_theme(wsap_img_view *v, const wsap_theme *theme);
 void wsap_img_view_destroy(wsap_img_view *v);
 
 void wsap_table_view_init(wsap_table_view *v, const char *path, const char *src, size_t len,
-                          const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
+                          const wsap_theme *theme, wui_tk_font_session *fonts, float font_size_px);
 void wsap_table_view_set_theme(wsap_table_view *v, const wsap_theme *theme);
 void wsap_table_view_destroy(wsap_table_view *v);
 
 void wsap_notebook_view_init(wsap_notebook_view *v, const char *path,
-                             const wsap_theme *theme, wui_tk_font_session *fonts, int font_size_px);
+                             const wsap_theme *theme, wui_tk_font_session *fonts, float font_size_px);
 void wsap_notebook_view_set_theme(wsap_notebook_view *v, const wsap_theme *theme);
 void wsap_notebook_view_destroy(wsap_notebook_view *v);
 
 void wsap_git_graph_view_init(wsap_git_graph_view *v, const wsap_theme *theme,
-                              wui_tk_font_session *fonts, int font_size_px);
+                              wui_tk_font_session *fonts, float font_size_px);
 void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
                                      const wsap_git_commit_info *commits,
                                      size_t count);

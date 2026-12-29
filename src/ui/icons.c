@@ -744,55 +744,45 @@ static bool match_ascii_ci(const uint8_t *buf, const char *needle, size_t nlen)
     return true;
 }
 
+size_t wsap_svg_format_color(char out[32], wui_tk_color color)
+{
+    if (color.a == 255u)
+        return (size_t)snprintf(out, 32, "#%02x%02x%02x", color.r, color.g, color.b);
+    /* AppKit treats eight-digit hex fills as black. Format the opacity
+     * without relying on the process locale's decimal separator. */
+    return (size_t)snprintf(out, 32, "rgba(%u,%u,%u,0.%03u)", color.r, color.g, color.b,
+                            (color.a * 1000u + 127u) / 255u);
+}
+
 static uint8_t *replace_current_color(const uint8_t *src, size_t len,
                                       wui_tk_color color, size_t *out_len)
 {
     static const char needle[] = "currentColor";
     const size_t nlen = sizeof(needle) - 1u;
-    bool found = false;
-    if (len >= nlen) {
-        for (size_t i = 0u; i + nlen <= len; i++) {
-            if (match_ascii_ci(src + i, needle, nlen)) {
-                found = true;
-                break;
-            }
+    size_t matches = 0u;
+    for (size_t i = 0u; i + nlen <= len; i++) {
+        if (match_ascii_ci(src + i, needle, nlen)) {
+            matches++;
+            i += nlen - 1u;
         }
     }
-    if (!found) {
+    if (!matches) {
         return NULL;
     }
-    char hex[8];
-    snprintf(hex, sizeof(hex), "#%02x%02x%02x", color.r, color.g, color.b);
-    size_t cap = len + 64u;
-    uint8_t *out = malloc(cap + 1u);
+    char css[32];
+    size_t css_len = wsap_svg_format_color(css, color);
+    /* The input file is limited to 512 KiB. */
+    uint8_t *out = malloc(len - matches * nlen + matches * css_len + 1u);
     if (!out) {
         return NULL;
     }
     size_t oi = 0u;
     for (size_t i = 0u; i < len;) {
         if (i + nlen <= len && match_ascii_ci(src + i, needle, nlen)) {
-            if (oi + 7u >= cap) {
-                cap *= 2u;
-                uint8_t *grown = realloc(out, cap + 1u);
-                if (!grown) {
-                    free(out);
-                    return NULL;
-                }
-                out = grown;
-            }
-            memcpy(out + oi, hex, 7u);
-            oi += 7u;
+            memcpy(out + oi, css, css_len);
+            oi += css_len;
             i += nlen;
         } else {
-            if (oi + 1u >= cap) {
-                cap *= 2u;
-                uint8_t *grown = realloc(out, cap + 1u);
-                if (!grown) {
-                    free(out);
-                    return NULL;
-                }
-                out = grown;
-            }
             out[oi++] = src[i++];
         }
     }

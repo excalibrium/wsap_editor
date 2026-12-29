@@ -58,20 +58,13 @@ typedef struct wsap_app_ctx {
     wui_tk_yasl_host host;
     wui_tk_yasl_config host_cfg;
     wui_tk_font_session *fonts;
-    wui_tk_renderer *renderer;
-    wui_tk_gpu_native_handles gpu_handles;
+    struct wsap_window_render *windows;
     wsap_present_telemetry telemetry;
     uint64_t poll_timer;
     uint64_t poll_due_ns;
     uint64_t last_poll_ns;
     wsap_io_watch io_watches[WSAP_IDE_POLL_FD_MAX];
     size_t io_watch_count;
-    uint32_t *cpu_shadow;
-    size_t cpu_shadow_cap;
-    wui_tk_vec2i cpu_shadow_size;
-    uint32_t cpu_shadow_bg;
-    bool cpu_shadow_valid;
-    wui_tk_framebuffer_history cpu_history;
     wui_tk_rect2i prev_drag;
     bool prev_draggable;
     bool has_prev_drag;
@@ -79,6 +72,22 @@ typedef struct wsap_app_ctx {
     bool cpu_mode;
     bool quit_loop;
 } wsap_app_ctx;
+
+/* Each native window has independent render targets, damage history and
+ * terminal grid slots. The host and font session are shared by all windows. */
+typedef struct wsap_window_render {
+    wsap_app_ctx *app;
+    wui_tk_yasl_window *window;
+    struct wsap_window_render *next;
+    wui_tk_renderer *renderer;
+    wui_tk_gpu_native_handles gpu_handles;
+    uint32_t *cpu_shadow;
+    size_t cpu_shadow_cap;
+    wui_tk_vec2i cpu_shadow_size;
+    uint32_t cpu_shadow_bg;
+    bool cpu_shadow_valid;
+    wui_tk_framebuffer_history cpu_history;
+} wsap_window_render;
 
 static void fill_u32_rect(uint32_t *pixels, int stride, wui_tk_rect2i r, uint32_t color)
 {
@@ -98,16 +107,16 @@ static void fill_u32_rect(uint32_t *pixels, int stride, wui_tk_rect2i r, uint32_
     }
 }
 
-static bool ensure_cpu_shadow(wsap_app_ctx *ctx, size_t total)
+static bool ensure_cpu_shadow(wsap_window_render *render, size_t total)
 {
-    if (ctx->cpu_shadow && total <= ctx->cpu_shadow_cap) return true;
-    size_t cap = ctx->cpu_shadow_cap + ctx->cpu_shadow_cap / 2u;
+    if (render->cpu_shadow && total <= render->cpu_shadow_cap) return true;
+    size_t cap = render->cpu_shadow_cap + render->cpu_shadow_cap / 2u;
     if (cap < total) cap = total;
-    free(ctx->cpu_shadow);
-    ctx->cpu_shadow = malloc(cap * sizeof(*ctx->cpu_shadow));
-    ctx->cpu_shadow_cap = ctx->cpu_shadow ? cap : 0u;
-    ctx->cpu_shadow_valid = false;
-    return ctx->cpu_shadow != NULL;
+    free(render->cpu_shadow);
+    render->cpu_shadow = malloc(cap * sizeof(*render->cpu_shadow));
+    render->cpu_shadow_cap = render->cpu_shadow ? cap : 0u;
+    render->cpu_shadow_valid = false;
+    return render->cpu_shadow != NULL;
 }
 
 /* Copies the damaged pixels of src to dst. Both canvases have the given size. */
@@ -186,6 +195,13 @@ static void obs_on_presented(void *ud, const wui_tk_host_presentation *info)
     }
 }
 
+/* The window host takes whole points. Widget styles use logical pixels. */
+static int ui_font_points(float size_px)
+{
+    int points = (int)(size_px * 0.75f + 0.5f);
+    return points < 7 ? 7 : points;
+}
+
 static bool app_wants_cpu(void)
 {
     const char *env_cpu = getenv("WSAP_EDITOR_CPU");
@@ -244,14 +260,14 @@ static bool app_resolve_vsync(bool setting_vsync, int cli_vsync)
 
 static void *app_acquire_device(void *ud)
 {
-    wsap_app_ctx *ctx = ud;
-    if (!ctx || ctx->cpu_mode || !ctx->renderer) {
+    wsap_window_render *render = ud;
+    if (!render || !render->renderer) {
         return NULL;
     }
-    if (!wui_tk_renderer_native_gpu_device(ctx->renderer, &ctx->gpu_handles)) {
+    if (!wui_tk_renderer_native_gpu_device(render->renderer, &render->gpu_handles)) {
         return NULL;
     }
-    return &ctx->gpu_handles;
+    return &render->gpu_handles;
 }
 
 static bool parse_file_arg(const char *arg, char **out_path, uint32_t *out_line, uint32_t *out_col)
@@ -296,10 +312,12 @@ static bool parse_file_arg(const char *arg, char **out_path, uint32_t *out_line,
 
 static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void *ud)
 {
-    wsap_app_ctx *ctx = ud;
-    bool track_fps = ctx->ide.show_fps;
-    atomic_store_explicit(&ctx->telemetry.enabled, track_fps, memory_order_release);
-    if (ctx->ide.debug_stats_reset || (track_fps && ctx->ide.fps_total_frames == 0u)) {
+    wsap_window_render *render = ud;
+    wsap_app_ctx *ctx = render->app;
+    bool workspace = w == ctx->ide.window;
+    bool track_fps = workspace && ctx->ide.show_fps;
+    if (workspace) atomic_store_explicit(&ctx->telemetry.enabled, track_fps, memory_order_release);
+    if (workspace && (ctx->ide.debug_stats_reset || (track_fps && ctx->ide.fps_total_frames == 0u))) {
         atomic_store_explicit(&ctx->telemetry.last_key_ns, 0u, memory_order_relaxed);
         atomic_store_explicit(&ctx->telemetry.last_input_present_ns, 0u, memory_order_relaxed);
         atomic_store_explicit(&ctx->telemetry.last_input_screen_ns, 0u, memory_order_relaxed);
@@ -330,8 +348,8 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             ctx->ide.fps_display_ms = (float)obs_ref / 1000000.0f;
         }
 #ifdef WUI_TK_HAS_GPU_DURATION_NS
-        if (ctx->renderer) {
-            uint64_t gpu_ns = wui_tk_gpu_last_gpu_duration_ns(wui_tk_renderer_gpu(ctx->renderer));
+        if (render->renderer) {
+            uint64_t gpu_ns = wui_tk_gpu_last_gpu_duration_ns(wui_tk_renderer_gpu(render->renderer));
             if (gpu_ns > 0u) {
                 ctx->ide.fps_gpu_ms = (float)gpu_ns / 1000000.0f;
                 ctx->ide.fps_gpu_valid = true;
@@ -347,25 +365,28 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         ctx->ide.fps_input_await_screen = false;
     }
     uint64_t now_ms = wui_tk_yasl_window_frame_time_ms(w);
-    wsap_ide_tick_dock_anims(&ctx->ide, now_ms);
+    if (workspace) wsap_ide_tick_dock_anims(&ctx->ide, now_ms);
     yasl_surface *main_surface = wui_tk_yasl_window_surface(w);
     bool main_surf = frame->surface == main_surface;
     struct yasl_surface_info info = { 0 };
-    if (main_surf) {
+    if (workspace && main_surf) {
         info = yasl_surface_get_info(main_surface);
         wsap_ide_sync_chrome(&ctx->ide, info.state, info.width,
                              yasl_get_backend() == YASL_BACKEND_WAYLAND);
     }
-    if (ctx->ide.settings.vim_mode) {
+    if (workspace && ctx->ide.settings.vim_mode) {
         wsap_ide_sync_vim_statusbar(&ctx->ide);
     }
     wui_tk_yasl_ui_prepare_frame(w, now_ms);
     wui_tk_surface_prepare(wui_tk_yasl_ui_surface(w));
     wsap_term_grid_batch grids = { 0 };
+    wui_tk_widget *root = wui_tk_yasl_ui_root(w);
     uint64_t term_layout_sig = 0u;
     if (main_surf) {
-        wsap_terminal_view_collect_grids(ctx->ide.ui_root, &grids);
+        wsap_terminal_view_collect_grids(root, &grids);
         term_layout_sig = wsap_ide_term_layout_sig(&ctx->ide);
+    }
+    if (workspace && main_surf) {
         wui_tk_rect2i drag = wui_tk_widget_bounds(wui_tk_label_widget(ctx->ide.title_label));
         drag.y = ctx->ide.titlebar->bounds.y;
         drag.height = ctx->ide.titlebar->bounds.height;
@@ -391,7 +412,7 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         return;
     }
     if (main_surf && wsap_ide_term_layout_sig(&ctx->ide) != term_layout_sig) {
-        wsap_terminal_view_collect_grids(ctx->ide.ui_root, &grids);
+        wsap_terminal_view_collect_grids(root, &grids);
     }
 
     bool use_gpu = main_surf && !ui.gpu_off && wui_tk_yasl_window_has_gpu(w) &&
@@ -415,11 +436,11 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             .grid_slots = grids.count ? grids.views : NULL,
             .grid_slot_count = grids.count,
         };
-        wui_tk_grid_result res = wui_tk_renderer_draw_grid(ctx->renderer, &frame->target, &gf);
+        wui_tk_grid_result res = wui_tk_renderer_draw_grid(render->renderer, &frame->target, &gf);
         dmg = res.damage;
         presented = res.presented;
         if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
-    } else if (main_surf && ctx->renderer) {
+    } else if (main_surf && render->renderer) {
         uint32_t *pixels = frame->target.pixels;
         if (!pixels && frame->target.acquire_pixels) {
             pixels = frame->target.acquire_pixels(frame->target.acquire_pixels_ud, sz);
@@ -440,27 +461,27 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             /* A window buffer contains the previous frame only when target.fresh is false, and
              * that can change at each frame. The shadow canvas receives every frame, so
              * ui.damage clipping and embedded grid row-key scrolling remain incremental. */
-            if (ensure_cpu_shadow(ctx, total)) {
-                bool shadow_fresh = !ctx->cpu_shadow_valid ||
-                                    !wui_tk_vec2i_eq(ctx->cpu_shadow_size, sz) ||
-                                    ctx->cpu_shadow_bg != ui.background;
+            if (ensure_cpu_shadow(render, total)) {
+                bool shadow_fresh = !render->cpu_shadow_valid ||
+                                    !wui_tk_vec2i_eq(render->cpu_shadow_size, sz) ||
+                                    render->cpu_shadow_bg != ui.background;
                 gf.repaint = ui.repaint || shadow_fresh;
                 wui_tk_framebuffer shadow_fb = {
-                    .pixels = ctx->cpu_shadow,
+                    .pixels = render->cpu_shadow,
                     .size = sz,
                     .fresh = gf.repaint,
-                    .history = &ctx->cpu_history,
+                    .history = &render->cpu_history,
                 };
                 wui_tk_grid_result res =
-                    wui_tk_renderer_draw_grid(ctx->renderer, &shadow_fb, &gf);
-                ctx->cpu_shadow_size = sz;
-                ctx->cpu_shadow_bg = ui.background;
-                ctx->cpu_shadow_valid = true;
+                    wui_tk_renderer_draw_grid(render->renderer, &shadow_fb, &gf);
+                render->cpu_shadow_size = sz;
+                render->cpu_shadow_bg = ui.background;
+                render->cpu_shadow_valid = true;
                 dmg = res.damage;
                 if (frame->target.fresh || gf.repaint || wui_tk_damage_is_all(&dmg)) {
-                    memcpy(pixels, ctx->cpu_shadow, total * sizeof(*pixels));
+                    memcpy(pixels, render->cpu_shadow, total * sizeof(*pixels));
                 } else {
-                    copy_damage(pixels, ctx->cpu_shadow, sz, &dmg);
+                    copy_damage(pixels, render->cpu_shadow, sz, &dmg);
                 }
             } else {
                 wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
@@ -472,13 +493,13 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
                 gf.repaint = true;
                 gf.ui_damage = NULL;
                 wui_tk_grid_result res =
-                    wui_tk_renderer_draw_grid(ctx->renderer, &direct_fb, &gf);
+                    wui_tk_renderer_draw_grid(render->renderer, &direct_fb, &gf);
                 dmg = res.damage;
                 if (wui_tk_damage_is_empty(&dmg)) wui_tk_damage_add(&dmg, full);
             }
             if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
         } else {
-            ctx->cpu_shadow_valid = false;
+            render->cpu_shadow_valid = false;
         }
     } else {
         uint32_t *pixels = frame->target.pixels;
@@ -490,7 +511,7 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
             fill_u32_rect(pixels, sz.x, full, ui.background);
             if (ui.scene) {
-                if (ctx->renderer) wui_tk_renderer_sync_font_atlas(ctx->renderer);
+                if (render->renderer) wui_tk_renderer_sync_font_atlas(render->renderer);
                 wui_tk_render_scene_cpu_clipped(
                     ui.scene, ctx->fonts, &ui.font,
                     pixels, sz.x, sz.y, sz.x, full);
@@ -498,7 +519,7 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             wui_tk_damage_add_all(&dmg);
         }
     }
-    if (main_surf && (presented || ctx->ide.debug_stats_reset)) {
+    if (workspace && main_surf && (presented || ctx->ide.debug_stats_reset)) {
         wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
     }
     uint64_t t_pres0 = track_fps ? wui_tk_time_now_ns() : 0u;
@@ -517,6 +538,47 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         }
     }
     wui_tk_yasl_ui_frame_done(w, frame, now_ms);
+}
+
+static void release_window(wsap_ide *ide, wui_tk_yasl_window *window)
+{
+    wsap_app_ctx *ctx = ide->app_ctx;
+    wsap_window_render **link = &ctx->windows;
+    while (*link && (*link)->window != window) link = &(*link)->next;
+    wsap_window_render *render = *link;
+    if (!render) return;
+    *link = render->next;
+    wui_tk_framebuffer_history_release(&render->cpu_history);
+    wui_tk_renderer_destroy(render->renderer);
+    free(render->cpu_shadow);
+    free(render);
+}
+
+static wui_tk_yasl_window *open_window(wsap_ide *ide, wui_tk_yasl_open_spec *spec)
+{
+    wsap_app_ctx *ctx = ide->app_ctx;
+    wsap_window_render *render = calloc(1, sizeof(*render));
+    if (!render) return NULL;
+    render->app = ctx;
+    render->renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .fonts = ctx->fonts,
+        .disable_gpu = ctx->cpu_mode,
+    });
+    spec->acquire_device = ctx->cpu_mode ? NULL : app_acquire_device;
+    spec->device_ud = render;
+    spec->compose = compose_frame;
+    spec->compose_ud = render;
+    render->window = wui_tk_yasl_window_open(ide->host, spec);
+    if (!render->window) {
+        wui_tk_renderer_destroy(render->renderer);
+        free(render);
+        return NULL;
+    }
+    if (!wui_tk_yasl_window_has_gpu(render->window))
+        wui_tk_renderer_drop_gpu(render->renderer);
+    render->next = ctx->windows;
+    ctx->windows = render;
+    return render->window;
 }
 
 static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns);
@@ -637,8 +699,11 @@ static bool host_quit_req_cb(void *ud)
 
 static bool host_close_cb(void *ud, wui_tk_yasl_window *w)
 {
-    (void)w;
-    return host_quit_req_cb(ud);
+    wsap_app_ctx *ctx = ud;
+    if (w == ctx->ide.window) return host_quit_req_cb(ud);
+    /* Reparent the panel outside the close callback before destroying its surface. */
+    wsap_ide_close_float(&ctx->ide, w);
+    return false;
 }
 
 static void host_quit_cb(void *ud)
@@ -651,8 +716,8 @@ static void host_quit_cb(void *ud)
 static void host_service_cb(void *ud, uint64_t now_ms, bool modal)
 {
     (void)now_ms;
-    (void)modal;
     wsap_app_ctx *ctx = ud;
+    if (!modal && !ctx->quit_loop) wsap_ide_service_floats(&ctx->ide);
     if (ctx->ide.quit_requested) {
         ctx->quit_loop = true;
         yasl_loop_quit(ctx->loop);
@@ -664,7 +729,10 @@ static void host_service_cb(void *ud, uint64_t now_ms, bool modal)
 static void ui_destroy_cb(wui_tk_yasl_window *w)
 {
     wsap_ide *ide = wui_tk_yasl_ui_content(w);
-    if (ide) ide->window = NULL;
+    if (ide) {
+        release_window(ide, w);
+        ide->window = NULL;
+    }
 }
 
 int wsap_app_run(int argc, char **argv)
@@ -714,13 +782,9 @@ int wsap_app_run(int argc, char **argv)
         ctx.fonts = NULL;
     }
     ctx.cpu_mode = app_wants_cpu();
-    ctx.renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
-        .fonts = ctx.fonts,
-        .disable_gpu = ctx.cpu_mode,
-    });
 
     ctx.host_cfg.size = (wui_tk_vec2i){ width, height };
-    ctx.host_cfg.font_size = 11;
+    ctx.host_cfg.font_size = ui_font_points(WSAP_DEFAULT_UI_FONT_SIZE);
     wui_tk_yasl_host_hooks hooks = {
         .close = host_close_cb,
         .quit_request = host_quit_req_cb,
@@ -752,6 +816,9 @@ int wsap_app_run(int argc, char **argv)
     ctx.ide.loop = ctx.loop;
     ctx.ide.host = &ctx.host;
     ctx.ide.fonts = ctx.fonts;
+    ctx.ide.app_ctx = &ctx;
+    ctx.ide.open_window = open_window;
+    ctx.ide.release_window = release_window;
     (void)wsap_ide_attach_term_wake(&ctx.ide, ctx.loop);
 
     wsap_ide_build_ui(&ctx.ide);
@@ -760,12 +827,8 @@ int wsap_app_run(int argc, char **argv)
     ctx.host_cfg.tearing = !vsync;
 
     bool client = decoration ? !strcmp(decoration, "--csd") : !ctx.ide.settings.server_side_decorations;
-    wui_tk_yasl_window *w = wui_tk_yasl_window_open(&ctx.host, &(wui_tk_yasl_open_spec){
+    wui_tk_yasl_window *w = open_window(&ctx.ide, &(wui_tk_yasl_open_spec){
         .title = "wsap_editor",
-        .acquire_device = ctx.cpu_mode ? NULL : app_acquire_device,
-        .device_ud = &ctx,
-        .compose = compose_frame,
-        .compose_ud = &ctx,
         .size = (wui_tk_vec2i){ width, height },
         .windowed = true,
 #ifdef __APPLE__
@@ -778,9 +841,6 @@ int wsap_app_run(int argc, char **argv)
         fprintf(stderr, "wsap_editor: failed to open window\n");
         goto cleanup;
     }
-    if (!wui_tk_yasl_window_has_gpu(w)) {
-        wui_tk_renderer_drop_gpu(ctx.renderer);
-    }
     ctx.ide.dev_renderer_gpu = wui_tk_yasl_window_has_gpu(w);
     if (getenv("WSAP_DEBUG_GPU")) {
         fprintf(stderr, "wsap_editor: renderer=%s present=%s\n",
@@ -791,15 +851,13 @@ int wsap_app_run(int argc, char **argv)
     ctx.ide.window_inactive =
         !(yasl_surface_get_info(wui_tk_yasl_window_surface(w)).state & YASL_STATE_ACTIVATED);
 
-    int ui_pt = (int)(ctx.ide.settings.ui_font_size * 0.75f + 0.5f);
-    if (ui_pt < 7) ui_pt = 7;
-    ctx.host_cfg.font_size = ui_pt;
+    ctx.host_cfg.font_size = ui_font_points(ctx.ide.settings.ui_font_size);
     wui_tk_yasl_ui_spec ui_spec = {
         .name = "wsap_editor",
         .root = ctx.ide.ui_root,
         .content = &ctx.ide,
         .destroy = ui_destroy_cb,
-        .ui_font_size = ui_pt,
+        .ui_font_size = ctx.host_cfg.font_size,
     };
     if (!wui_tk_yasl_ui_mount(w, &ui_spec)) {
         fprintf(stderr, "wsap_editor: failed to mount UI tree\n");
@@ -809,10 +867,10 @@ int wsap_app_run(int argc, char **argv)
     if (surf) {
         /* Keep workspace shortcuts reachable after a click on empty chrome. */
         wui_tk_surface_set_default_focus(surf, ctx.ide.ui_root);
+        if (ctx.ide.dock_anim_host) wui_tk_surface_add_overlay(surf, ctx.ide.dock_anim_host);
         if (ctx.ide.modal_backdrop) wui_tk_surface_add_overlay(surf, ctx.ide.modal_backdrop);
         if (ctx.ide.which_key_host) wui_tk_surface_add_overlay(surf, ctx.ide.which_key_host);
         if (ctx.ide.toast_host) wui_tk_surface_add_overlay(surf, ctx.ide.toast_host);
-        if (ctx.ide.dock_anim_host) wui_tk_surface_add_overlay(surf, ctx.ide.dock_anim_host);
         if (ctx.ide.dev_overlay_host) wui_tk_surface_add_overlay(surf, ctx.ide.dev_overlay_host);
         if (ctx.ide.dnd) wsap_dnd_attach_surface(ctx.ide.dnd, surf);
     }
@@ -874,13 +932,12 @@ cleanup:
 #endif
     /* The host borrows the root and stylesheet until it detaches the UI. */
     wui_tk_yasl_host_destroy(&ctx.host);
+    /* A failed mount never installs its destroy callback. */
+    while (ctx.windows) release_window(&ctx.ide, ctx.windows->window);
     if (initialized) {
         ctx.ide.window = NULL;
         wsap_ide_destroy(&ctx.ide);
     }
-    wui_tk_framebuffer_history_release(&ctx.cpu_history);
-    wui_tk_renderer_destroy(ctx.renderer);
-    free(ctx.cpu_shadow);
     wui_tk_font_done_session(ctx.fonts);
     yasl_loop_destroy(ctx.loop);
     return rc;

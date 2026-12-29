@@ -14,7 +14,13 @@ meson test -C build --print-errorlogs
 
 If an existing build still uses an older downloaded toolkit after the pin changes, run `meson subprojects update wui_tk` from `wsap_editor`, then rebuild. For a symlink to a local checkout, update that checkout instead.
 
-Meson applies the [Core Text patch](subprojects/packagefiles/wui_tk-coretext-stems.patch) on a fresh toolkit download. It aligns vertical strokes on 1× macOS displays. If you already have a toolkit checkout at the pinned revision, check for `ct_align_stems` in `subprojects/wui_tk/src/font/backend_coretext.m`. If it is missing, apply the patch once with `git -C subprojects/wui_tk apply "$(pwd)/subprojects/packagefiles/wui_tk-coretext-stems.patch"`. With a symlink this also changes the linked checkout.
+The pinned toolkit includes rounded corner rendering for CPU, Metal, and Vulkan. On a fresh download, Meson applies the [Core Text patch](subprojects/packagefiles/wui_tk-coretext-stems.patch) for 1× macOS displays. For an existing checkout at the pinned revision, run the following commands from `wsap_editor` to apply the patch if needed. If `subprojects/wui_tk` is a symlink, this updates the linked checkout.
+
+```sh
+patch="$PWD/subprojects/packagefiles/wui_tk-coretext-stems.patch"
+git -C subprojects/wui_tk apply --reverse --check --quiet "$patch" ||
+    git -C subprojects/wui_tk apply "$patch"
+```
 
 ### Local dependencies without downloads
 
@@ -44,7 +50,7 @@ On macOS, if a build directory was configured before `wsap_vtcore` LTO was disab
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
 | Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
 | `libpng`, `libjpeg`, `libwebp` | Optional image previews |
-| `librsvg-2.0`, Cairo | SVG previews and icons. Without these libraries, macOS uses AppKit for built-in icons and SVG icon packs, but not for previews. |
+| `librsvg-2.0`, Cairo | SVG previews and icons. Without these libraries, macOS uses AppKit for built-in icons, SVG icon packs and previews up to 4096 pixels per side. |
 
 Meson prints detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`; `auto` must stand alone. The default `auto` uses Metal on macOS, tries Vulkan on Linux when its build dependencies are available, and always includes the CPU renderer. An explicit GPU choice, such as `-Denabled_renderers=metal` or `-Denabled_renderers=metal,cpu`, also includes the CPU renderer; use `-Denabled_renderers=cpu` for a CPU-only build. `metal` is available only on macOS and `vulkan` only on Linux. Tests and source-tree asset paths default to enabled. Archive tests use the `zip`, `unzip`, and `tar` commands.
 
@@ -73,20 +79,31 @@ The editor requests client-side decorations by default. To change the next launc
 | Task | Behavior |
 |---|---|
 | Use the macOS menu bar | File, Edit, Selection, View, Go, Debug, Terminal, and Help appear in the system menu bar. The application and Window menus retain their macOS commands. |
-| Find text | Command+F focuses Find in the current buffer. Command+Shift+F opens Search in the left sidebar and selects the current project query. The two searches have independent options. |
+| Read long file names | In **Files**, scroll horizontally with the trackpad, Shift+wheel, or the bottom scrollbar. The tree keeps its position when refreshed. |
+| Find text | Command+F focuses Find in the current buffer. Command+Shift+F selects the current project query in Search. Search starts on the left and the shortcut follows it if you move it. The two searches have independent options. |
 | Wrap selected text | Type either side of `()`, `[]`, `{}`, or `<>`, a single or double quote, or a backtick. Each selection stays inside its pair so you can nest another pair. Undo removes one layer across all selections. |
-| Inspect a commit | In **Git → History**, click a commit or use ↑/↓ and Enter. The button beside the branch opens the commit graph. Both views open the message, changed files, and patch in a read-only tab. Merge patches compare against the first parent. Large previews stop at 2 MiB and show a truncation notice. |
+| Inspect a commit | In **Git → History**, click a commit or use ↑/↓ and Enter. The button beside the branch opens the commit graph. Both views show lines removed and added, such as `-1104 +768`. Hover to see the totals in a narrow pane. Open a commit to see its message, changed files and patch in a read-only tab. Merge totals and patches compare against the first parent. Patches over 2 MiB include a truncation notice. |
+| Check line history | Git blame follows unchanged lines as you edit. New or modified lines have no author or commit until committed, including saved and staged changes. Undoing an edit restores the original attribution. In larger files, attribution updates in the background after you pause typing. Inline blame is available for files up to 20,000 lines. |
 | Configure VSync | **Settings → Appearance → VSync** synchronizes frames with the display refresh rate by default. Save settings and relaunch to apply a change. The launch flags `--vsync` and `--no-vsync` override this setting. |
 | Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
 | Close a split | Closing or moving its last tab removes the split. When no tabs remain, the workspace stays blank if a folder is open. Otherwise, it shows Welcome. |
 | Toggle the bottom panel | Press Command+J on macOS or Ctrl+J on Linux and Windows to focus the selected panel. Press it again to return to the active pane. Drag the divider up to use the full workspace height. |
+| Manage terminals | On macOS, press Command+J to open the bottom panel. With Terminal focused, Command+N adds a session in the same dock, floating window, or editor pane. Command+D splits the terminal. Command+W closes the focused split or tab. Command+Shift+W reattaches a floating group. |
+| Reopen a terminal | With Terminal focused, Command+Shift+T starts a fresh shell in the last closed terminal’s directory if it still exists. It never replays a command. Editor tabs keep their own reopen history. |
+| Search a terminal | Command+F searches the focused terminal’s scrollback. Command+G and Command+Shift+G move between matches. Command+A selects the query while Find is open. Escape returns input to the shell. |
+| Follow terminal links | Click an HTTP or HTTPS link to open it in the browser, or click a file such as `src/main.c:42:7` or `main.py#L12` to open it in the editor. Relative paths use the terminal directory first, then project roots. Drag to select text. Hold Shift to select in applications that handle mouse input. |
+| Cycle tabs | Ctrl+Tab moves forward and Ctrl+Shift+Tab moves back. In the Terminal panel they switch sessions and restore the selected split. In other tools they switch panels within the same dock. A terminal in an editor pane cycles through that pane’s tabs. On macOS, Command+Shift+[ and Command+Shift+] also switch tabs. With Terminal focused, Command+1 through Command+9 select a tab directly. |
+| Float a tool or group | Drag a tool tab out of the editor, or drag the grip to move its whole group. Double-click the tab or grip to switch between floating and docked. You can also run commands such as **Float Search** and **Float Bottom Dock** in the command palette. |
+| Dock a window | Drag to a highlighted guide on the left, right, top, or bottom, or drop onto a tab strip to join that group. Hold Ctrl to suppress snapping or press Escape to cancel. Closing the floating window returns its tabs to the editor. On systems without desktop coordinates, use double-click or a command such as **Dock Search**. |
+| Restore tool positions | Session restore remembers dock groups, active tabs, window sizes, and available desktop positions. Run **Reset Dock Layout** in the command palette to restore the default groups and sizes without closing your documents. |
 | Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
-| Save a new file | Command+N creates an untitled tab. Command+S saves a relative filename under the project root shown in **Save As**. The tab remembers the project selected when you created it. Absolute paths work anywhere. With no project open, relative paths use the launch directory. |
+| Save a new file | In an editor, Command+N creates an untitled tab. Command+S saves a relative filename under the project root shown in **Save As**. The tab remembers the project selected when you created it. Absolute paths work anywhere. With no project open, relative paths use the launch directory. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
 | Work alongside an external editor or agent | Open files without unsaved edits reload automatically. Project folders use FSEvents on macOS and inotify on Linux. Periodic checks also cover standalone files. If you have unsaved edits, the editor keeps them and pauses autosave for that file. Use **Save As** to keep both versions or **Save** to review the overwrite prompt. |
-| Search project symbols | Press Command+T on macOS or Ctrl+T on Linux and Windows. Use the arrow keys to select a declaration. Toggle **Preview** with Command+Option+P or Ctrl+Alt+P. Press Enter to jump to the declaration or Escape to cancel. |
+| Find a file or symbol | Press Command+P for files or Command+T for project symbols. On Linux and Windows use Ctrl+P or Ctrl+T. Move with the arrow keys, press Enter to open a result or Escape to cancel. Command+Option+P or Ctrl+Alt+P toggles **Preview** in File Finder, Project Symbols, Outline and References. |
+| Inspect calls | With a language server that supports call hierarchy, run **Call Hierarchy → Show Incoming Calls** and switch direction to see callees. Hover a symbol or a call for its path, line, column and nearby code. Open buffers include unsaved edits. Click to jump to the marked line. |
 | Find references | See [Find All References](docs/find-references-behavior.md) for result navigation. |
-| Choose fonts | In **Settings → Appearance → Fonts**, click the UI, buffer, or terminal font name to search installed families and compare samples. Each has its own size. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
+| Choose fonts | In **Settings → Appearance → Fonts**, click a font name to search installed families and compare samples. The UI defaults to 16 px, the buffer to 15 px, and the terminal to 14 px. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
 | Install a color theme | Open **Theme Selector → Search Themes on Web...** or run **Search Themes on Web...** in the Command Palette. See [theme downloads](#theme-downloads). |
 | Change file and folder icons | **Settings → Appearance → Icon Pack** lets you install a pack or switch back to **Codicons (built-in)**. The controls keep the bundled [Microsoft Codicons](assets/icons/NOTICE.md) and follow the active color theme. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
@@ -116,7 +133,7 @@ Turn on **Settings → Editor → Vim Mode** and click **Save Settings**. Press 
 
 Code navigation and hover depend on the active language server. For Python, wsap_editor starts `ty server` when `ty` is on the search path. If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks references, definition jumps and returns across Python classes and methods.
 
-**Settings → Editor → Zed Shortcuts** is a separate, optional preset. It adds Command+Shift+H/J/K/L for the pane to the left, below, above, or right, Ctrl+Tab and Ctrl+Shift+Tab for tab switching, and Shift+Enter in the terminal to send Escape followed by carriage return.
+**Settings → Editor → Zed Shortcuts** is a separate, optional preset. It adds Command+Shift+H/J/K/L for the pane to the left, below, above, or right and Shift+Enter in the terminal to send Escape followed by carriage return. With this preset, Ctrl+Tab and Ctrl+Shift+Tab cycle directly through the focused editor pane. With it off, regular editor tabs keep the tab switcher.
 
 With both options enabled, Option+Escape requests completions in insert mode. The `b` and `q` text objects target the nearest bracket or quote pair. For example, `dib` deletes the contents of brackets, `ciq` changes quoted text, and `csb]` replaces the surrounding brackets with square brackets. The preset is built in. It never reads Zed configuration files.
 

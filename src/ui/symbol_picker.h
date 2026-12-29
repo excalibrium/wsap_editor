@@ -5,18 +5,22 @@
 
 #include "ui/workspace.h"
 
-/* Height of both lines, including row padding, in logical pixels. */
-float wsap_symbol_row_height(const wsap_ide *ide);
+/* Shared by virtualized layout, hit testing and painting. */
+wui_tk_text_spec wsap_picker_font(const wsap_ide *ide);
+float wsap_picker_row_height(const wsap_ide *ide);
 
-/* Paints a project symbol and its location. Matches are byte offsets into the name. */
-void wsap_symbol_row_paint(const wsap_ide *ide, const wui_tk_widget *widget,
-                           wui_tk_canvas *canvas, wui_tk_rect2f row, size_t index,
-                           bool hovered, const uint32_t *matches, size_t count);
+/* Paint the text after any file or pin icons. Matches are UTF-8 byte offsets
+ * into the label, or into the detail for a path-only or description match. */
+void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
+                          wui_tk_canvas *canvas, wui_tk_rect2f box,
+                          const wsap_picker_entry *entry, bool detail_match,
+                          const uint32_t *matches, size_t count);
 
 /* Creates a non-editable source pane owned by parent. */
 wui_tk_widget *wsap_symbol_preview_new(wui_tk_widget *parent, wsap_ide *ide);
 
-/* Centers the preview on the current selection without opening a workspace tab. */
-void wsap_symbol_preview_update(wui_tk_widget *widget);
+/* Center on a source location without opening a workspace tab. A null entry
+ * clears the preview when there are no matching results. */
+void wsap_symbol_preview_update(wui_tk_widget *widget, const wsap_picker_entry *entry);
 
 #endif

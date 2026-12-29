@@ -10,6 +10,26 @@
 #include <time.h>
 #include "../test_support.h"
 
+#ifdef __APPLE__
+#include <yasl/yasl.h>
+
+static void test_cocoa_clear(void)
+{
+    /* A mounted UI without a native window exposes the frame background. */
+    assert(yasl_init(NULL) == 0);
+    wsap_theme theme = *wsap_theme_at(0);
+    theme.bg = wui_tk_rgba(250, 180, 60, 80);
+    wsap_ide ide = { .theme = &theme, .window = wui_tk_yasl_window_create(NULL, NULL) };
+    assert(ide.window && wui_tk_yasl_ui_mount(ide.window, &(wui_tk_yasl_ui_spec){0}));
+    wsap_ide_refresh_style(&ide);
+    assert(wui_tk_yasl_window_background(ide.window) == 0xfffab43cu);
+    assert(theme.bg.a == 80);
+    wui_tk_yasl_window_close(ide.window);
+    wui_tk_css_sheet_destroy(&ide.css_sheet);
+    assert(yasl_shutdown() == 0);
+}
+#endif
+
 static void choose(wsap_ide *ide, const char *label)
 {
     for (size_t i = 0; i < ide->picker_count; i++) {
@@ -293,6 +313,9 @@ int main(void)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "web-themes");
     test_env_isolate(root);
+#ifdef __APPLE__
+    test_cocoa_clear();
+#endif
     test_library();
     assert(!wsap_theme_import("invalid", 7, true, "Zed"));
 #ifdef WSAP_HAS_LIBARCHIVE

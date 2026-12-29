@@ -181,6 +181,48 @@ static void test_pack_icon(wsap_icon_cache *cache)
     assert(image.pixels[6 * 16 + 8] == 0xffff0000u);
     assert(image.pixels[10 * 16 + 8] == 0);
 
+    /* A theme's translucent currentColor affects only the requested paint.
+     * The SVG's own opacity multiplies it, and fixed colors stay unchanged. */
+    char mixed[PATH_MAX];
+    test_path_join(mixed, sizeof(mixed), dir, "mixed.svg");
+    test_write_string(mixed,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\">"
+        "<rect width=\"8\" height=\"8\" fill=\"currentColor\"/>"
+        "<rect y=\"8\" width=\"8\" height=\"8\" fill=\"currentcolor\" fill-opacity=\"0.5\"/>"
+        "<rect x=\"8\" width=\"8\" height=\"16\" fill=\"#0000ff\"/></svg>");
+    for (int scale = 1; scale <= 2; ++scale) {
+        int size = 16 * scale;
+        wui_tk_color tint = wui_tk_rgba(255, 0, 0, 128);
+        assert(wsap_icon_cache_get_path(cache, mixed, tint, size, &image));
+        assert(image.pixels[(4 * size + 4) * scale] == 0x80800000u);
+        assert(image.pixels[(12 * size + 4) * scale] == 0x40400000u);
+        assert(image.pixels[(4 * size + 12) * scale] == 0xff0000ffu);
+    }
+
+#if defined(__APPLE__) && !defined(WSAP_HAS_RSVG)
+    /* A hex-shaped gradient ID is a reference, not a color literal. */
+    char gradient[PATH_MAX];
+    test_path_join(gradient, sizeof(gradient), dir, "gradient.svg");
+    test_write_string(gradient,
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
+        "<defs><linearGradient id='ffff0080'>"
+        "<stop offset='0%' stop-color='#ffffff80' stop-opacity='0.5'/>"
+        "<stop offset='100%' stop-color='#ffffff40'/></linearGradient></defs>"
+        "<rect width='16' height='16' fill='url(#ffff0080)'/></svg>");
+    assert(wsap_icon_cache_get_path(cache, gradient, wui_tk_rgb(0, 0, 0), 16, &image));
+    assert(image.pixels[8 * 16 + 8] == 0x40404040u);
+    test_path_join(gradient, sizeof(gradient), dir, "integer-alpha.svg");
+    test_write_string(gradient,
+        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
+        "<defs><linearGradient id='fade'>"
+        "<stop offset='25%' stop-color='rgba(255,255,255,0)'/>"
+        "<stop offset='75%' stop-color='rgba(255,255,255,1)'/></linearGradient></defs>"
+        "<rect width='16' height='16' fill='url(#fade)'/></svg>");
+    assert(wsap_icon_cache_get_path(cache, gradient, wui_tk_rgb(0, 0, 0), 16, &image));
+    assert(image.pixels[8 * 16 + 1] == 0u);
+    assert(image.pixels[8 * 16 + 14] == 0xffffffffu);
+#endif
+
     char theme[PATH_MAX];
     test_path_join(theme, sizeof(theme), dir, "icons.json");
     test_write_string(theme,

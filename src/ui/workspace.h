@@ -72,15 +72,16 @@ typedef enum wsap_bottom_panel {
     WSAP_BOTTOM_PROBLEMS,
 } wsap_bottom_panel;
 
-/* Dock slot hosting a movable sidebar or bottom panel. */
+/* Fixed edge slots precede the slots reserved for floating groups. */
 typedef enum wsap_dock_slot {
     WSAP_DOCK_LEFT = 0,
     WSAP_DOCK_RIGHT = 1,
     WSAP_DOCK_BOTTOM = 2,
-    WSAP_DOCK_COUNT = 3,
+    WSAP_DOCK_TOP = 3,
+    WSAP_DOCK_COUNT = 4,
 } wsap_dock_slot;
 
-/* Unified identifier for every movable panel across left, right, and bottom docks. */
+/* Panel IDs stay stable when tools move between groups. */
 typedef enum wsap_dock_panel_id {
     WSAP_PANEL_FILES = 0,
     WSAP_PANEL_SEARCH,
@@ -97,6 +98,22 @@ typedef enum wsap_dock_panel_id {
 } wsap_dock_panel_id;
 
 #define WSAP_DOCK_PANEL_MAX WSAP_PANEL_COUNT
+/* One potential floating group per tool. Dock IDs stay stable during a drag. */
+#define WSAP_DOCK_CAP (WSAP_DOCK_COUNT + WSAP_PANEL_COUNT)
+
+typedef struct wsap_floating_dock {
+    int home;
+    size_t home_index;
+    wui_tk_vec2i size, position; /* Logical desktop units. */
+    bool has_position;
+    wui_tk_widget *root, *body, *anim_host;
+    wui_tk_yasl_window *window;
+    bool close_requested;
+    bool inactive;
+    bool moving, targeted;
+    bool behind_modal;
+    wui_tk_label *title;
+} wsap_floating_dock;
 
 /* Active fuzzy picker/modal mode. */
 typedef enum wsap_modal_kind {
@@ -241,7 +258,7 @@ typedef struct wsap_picker_entry {
     char *payload;
     int score;
     int index;
-    /* Project symbol rows keep the name, path and source location separate. */
+    /* Symbol and reference rows store one-based coordinates separately from the file path. */
     uint32_t line, col;
     uint8_t symbol_kind, symbol_lang;
     bool pinned; /* Tab switcher marker, separate from the searchable title. */
@@ -275,6 +292,7 @@ typedef struct wsap_dock_terminal {
     char title[64];
     struct wsap_term *split_term;
     wsap_terminal_view *split_view;
+    wsap_split_dir split_dir;
     uint8_t active_side; /* 0=primary, 1=split */
 } wsap_dock_terminal;
 
@@ -319,6 +337,9 @@ typedef struct wsap_ide {
     struct yasl_loop *loop;
     wui_tk_yasl_host *host;
     wui_tk_yasl_window *window;
+    void *app_ctx;
+    wui_tk_yasl_window *(*open_window)(struct wsap_ide *, wui_tk_yasl_open_spec *);
+    void (*release_window)(struct wsap_ide *, wui_tk_yasl_window *);
     bool window_inactive;
     wui_tk_font_session *fonts;
     wui_tk_css_sheet css_sheet;
@@ -345,6 +366,8 @@ typedef struct wsap_ide {
     bool sym_partial;
     wsap_git *git;
     struct wsap_blame_job *blame_job;
+    struct wsap_history_job *history_job;
+    struct wsap_call_preview *call_preview;
     wsap_lsp_client *lsp;
     char *lsp_lang;
     char *lsp_name;
@@ -393,13 +416,18 @@ typedef struct wsap_ide {
     bool zoomed;
     bool workspace_sidebar_open;
     wsap_focus_part focus_part;
-    int active_dock; /* 0=left, 1=right, 2=bottom */
+    int active_dock;  /* Most recent dock for resize and close commands. */
+    int focused_dock; /* Keyboard target, or -1 when a pane has focus. */
+    bool top_dock_open;
+    float top_dock_height;
+    wui_tk_widget *dock_top, *dock_top_body;
+    wsap_floating_dock floating[WSAP_PANEL_COUNT];
     wsap_left_panel left_panel;
     wsap_right_panel right_panel;
     wsap_bottom_panel bottom_panel;
-    wsap_dock_panel_id dock_panels[WSAP_DOCK_COUNT][WSAP_DOCK_PANEL_MAX];
-    size_t dock_panel_count[WSAP_DOCK_COUNT];
-    wsap_dock_panel_id dock_active_panel[WSAP_DOCK_COUNT];
+    wsap_dock_panel_id dock_panels[WSAP_DOCK_CAP][WSAP_DOCK_PANEL_MAX];
+    size_t dock_panel_count[WSAP_DOCK_CAP];
+    wsap_dock_panel_id dock_active_panel[WSAP_DOCK_CAP];
     wui_tk_scalar_anim dock_anim[WSAP_DOCK_COUNT];
     float dock_anim_progress[WSAP_DOCK_COUNT];
     bool dock_open_target[WSAP_DOCK_COUNT];
@@ -549,6 +577,7 @@ typedef struct wsap_ide {
     char toast_text[256];
     char toast_action_name[64];
     uint64_t toast_until_ms;
+    size_t blame_status_line; /* 1-based while the status message is from Git Blame. */
     /* Smooth open/close overlay animation state. */
     wui_tk_scalar_anim modal_anim;
     float modal_progress;
@@ -595,12 +624,12 @@ typedef struct wsap_ide {
     wui_tk_widget *toast_overlay;
     wui_tk_widget *dock_left_body;
     wui_tk_widget *dock_left_list;
-    int left_scroll_y[5];
+    wui_tk_vec2i dock_scroll[WSAP_PANEL_COUNT];
     wui_tk_widget *menu_btns[8];
     wui_tk_widget *sash_left;
     wui_tk_widget *sash_right;
     wui_tk_widget *sash_bottom;
-    int sash_drag_kind; /* 0=none, 1=left, 2=right, 3=bottom */
+    int sash_drag_kind; /* 0=none, 1=left, 2=right, 3=bottom, 4=top */
     int sash_drag_start_pos;
     int sash_drag_start_size;
     struct wsap_dnd *dnd;
@@ -692,7 +721,7 @@ void wsap_ide_rebuild_panes(wsap_ide *ide);
 void wsap_ide_apply_theme(wsap_ide *ide, const char *theme_name);
 /* Rebuilds the style sheet for the current theme and font settings. */
 void wsap_ide_refresh_style(wsap_ide *ide);
-/* Updates open editors and terminal grids across tabs and split panes. */
+/* Updates editors, previews and terminals across tabs and split panes. */
 void wsap_ide_sync_fonts(wsap_ide *ide);
 /* Applies Vim mode and the optional text objects without resetting an active mode. */
 void wsap_ide_sync_editor_vim(const wsap_ide *ide, wsap_editor_view *ev);
@@ -706,8 +735,11 @@ wsap_tab *wsap_ide_active_tab(const wsap_ide *ide);
 /* Returns WSAP_ICON_NONE for tabs whose icon comes from the file pack. */
 wsap_icon_id wsap_special_tab_icon(const wsap_theme *theme, wsap_item_kind kind, wui_tk_color *tint);
 wsap_editor_view *wsap_ide_active_editor(const wsap_ide *ide);
+/* Borrow the live file buffer, preferring the active pane if a file is split. */
+const struct editor_document *wsap_ide_find_open_document(const wsap_ide *ide, const char *path);
 struct wsap_term *wsap_ide_active_term(const wsap_ide *ide);
 wsap_terminal_view *wsap_ide_active_term_view(const wsap_ide *ide);
+void wsap_ide_focus_active_content(wsap_ide *ide);
 
 /* File and tab operations. */
 wsap_tab *wsap_ide_open_file(wsap_ide *ide, const char *path, uint32_t line, uint32_t col);
@@ -715,27 +747,28 @@ void wsap_ide_open_lsp_location(wsap_ide *ide, const char *path, wsap_lsp_positi
 wsap_tab *wsap_ide_open_new_file(wsap_ide *ide);
 wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char *title);
 
-/* Spawns a new shell session in the bottom dock, activates it, opens the bottom
- * dock on WSAP_BOTTOM_TERMINAL, rebuilds the dock UI, and focuses the new view.
+/* Spawns and focuses a new shell in the Terminal panel, wherever it's docked.
  * Returns NULL if ide is NULL, allocation fails, or PTY creation fails. */
 wsap_terminal_view *wsap_ide_new_dock_terminal(wsap_ide *ide);
 
-/* Terminates and removes the bottom dock terminal at index, keeping dock_term
- * and dock_term_view synchronized with the remaining active session. Closes the
- * bottom dock and restores editor focus when the last session exits. No-op when
+/* Terminates and removes the dock terminal at index, keeping dock_term and
+ * dock_term_view synchronized with the remaining active session. Closes a
+ * fixed dock and restores pane focus when the last session exits. No-op when
  * ide is NULL or index is out of range. */
 void wsap_ide_close_dock_terminal(wsap_ide *ide, size_t index);
 
-/* Activates the bottom dock terminal at index, opens the bottom dock on
- * WSAP_BOTTOM_TERMINAL, rebuilds the dock UI, and focuses that terminal view.
+/* Activates the dock terminal at index and focuses its selected split.
  * No-op when ide is NULL or index is out of range. */
 void wsap_ide_select_dock_terminal(wsap_ide *ide, size_t index);
 
-/* Splits the dock terminal at index side-by-side by spawning a secondary PTY
- * session when none exists yet, focuses the split view, and rebuilds the dock. */
+/* A dock session can hold two independent shells, side by side or stacked. */
 wsap_terminal_view *wsap_ide_split_dock_terminal(wsap_ide *ide, size_t index);
+wsap_terminal_view *wsap_ide_split_dock_terminal_at(wsap_ide *ide, size_t index,
+                                                    wsap_split_dir dir, bool before);
+void wsap_ide_close_focused_terminal(wsap_ide *ide);
+void wsap_ide_move_dock_terminal(wsap_ide *ide, size_t src, size_t insert);
 
-/* Closes the secondary side-by-side split terminal on index, keeping the
+/* Closes the secondary split terminal on index, keeping the
  * primary session alive and focused. No-op when index has no split. */
 void wsap_ide_close_dock_terminal_split(wsap_ide *ide, size_t index);
 
@@ -743,10 +776,7 @@ void wsap_ide_close_dock_terminal_split(wsap_ide *ide, size_t index);
  * active visual styling on both views. */
 void wsap_ide_focus_dock_terminal_side(wsap_ide *ide, size_t index, uint8_t side);
 
-/* Toggles the bottom dock terminal panel: opens (or switches from another
- * bottom panel) to WSAP_BOTTOM_TERMINAL and spawns the first session when empty
- * outside headless mode, or closes the bottom dock and restores editor focus
- * when already open on WSAP_BOTTOM_TERMINAL. No-op when ide is NULL. */
+/* Toggles the Terminal panel in its current dock. */
 void wsap_ide_toggle_bottom_terminal(wsap_ide *ide);
 wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind, const char *title, const char *path);
 /* Open a clean, read-only diff for a repository-relative path. */
@@ -862,7 +892,15 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
 /* Returns the static tab title for panel_id, or "Panel" for unrecognized IDs. */
 const char *wsap_dock_panel_title(wsap_dock_panel_id panel_id);
 
-/* Returns the dock slot (WSAP_DOCK_LEFT, WSAP_DOCK_RIGHT, or WSAP_DOCK_BOTTOM)
+/* Restores a populated floating slot or returns its panels to their home on failure. */
+bool wsap_ide_restore_float(wsap_ide *ide, int slot);
+void wsap_ide_close_float(wsap_ide *ide, wui_tk_yasl_window *window);
+void wsap_ide_service_floats(wsap_ide *ide);
+void wsap_ide_toggle_dock(wsap_ide *ide, int dock);
+void wsap_ide_reset_dock_layout(wsap_ide *ide);
+bool wsap_ide_toggle_float(wsap_ide *ide, wsap_dock_panel_id panel, bool whole_group);
+
+/* Returns the dock slot (fixed edge or floating group)
  * currently hosting panel_id, or -1 if ide is NULL or panel_id is absent. */
 int wsap_ide_dock_of_panel(const wsap_ide *ide, wsap_dock_panel_id panel_id);
 
@@ -872,6 +910,9 @@ void wsap_ide_activate_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id);
 
 /* Opens a panel in its current dock and focuses its content after attachment. */
 void wsap_ide_focus_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id);
+
+/* Restores keyboard focus without rebuilding an already mounted panel. */
+void wsap_ide_refocus_dock(wsap_ide *ide, int dock);
 
 /* Hides the dock and returns keyboard focus to the active pane. */
 void wsap_ide_close_dock(wsap_ide *ide, int dock);
@@ -892,7 +933,7 @@ void wsap_ide_sync_dock_sizes(wsap_ide *ide);
  * A reset restores the default height instead. */
 void wsap_ide_resize_bottom_dock(wsap_ide *ide, int delta, bool reset);
 
-/* Synchronizes and advances left/right/bottom dock open/close fade animations
+/* Synchronizes and advances the edge dock transitions
  * at now_ms. Returns now_ms while animating (requesting the next display
  * refresh), or 0 when all docks are settled. */
 uint64_t wsap_ide_tick_dock_anims(wsap_ide *ide, uint64_t now_ms);

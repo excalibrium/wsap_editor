@@ -10,9 +10,6 @@
 #include <sys/stat.h>
 #include <yyjson.h>
 
-#define WSAP_DEFAULT_UI_FONT_SIZE 14.0f
-#define WSAP_DEFAULT_BUFFER_FONT_SIZE 14.0f
-#define WSAP_DEFAULT_TERMINAL_FONT_SIZE 14.0f
 #define WSAP_MAX_RECENT_PROJECTS 20u
 
 static char *dup_str(const char *s)

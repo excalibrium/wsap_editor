@@ -42,6 +42,7 @@ struct wsap_term {
     int vi_row;
     int vi_col;
     char *title;
+    char *initial_cwd;
     bool exited;
     int exit_status;
     char *last_command;
@@ -229,6 +230,10 @@ bool wsap_term_send_mouse(struct wsap_term *t,
 
 /* Returns a heap-allocated hyperlink URL at viewport cell (col, row), or NULL. */
 char *wsap_term_link_at(const struct wsap_term *t, int col, int row);
+
+/* The shell's reported directory, with process and launch-directory fallbacks.
+ * The caller owns the result. */
+char *wsap_term_cwd(const struct wsap_term *t);
 
 /* Clears any active selection in both wrapper state and wsap_vtcore. Safe on
  * NULL. */

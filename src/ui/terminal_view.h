@@ -11,10 +11,12 @@
 #include "ui/caret.h"
 #include "ui/mono.h"
 #include "ui/theme.h"
+#include "ui/terminal_links.h"
+#include "ui/scrollbar.h"
 
 struct wsap_term_render_cache;
 
-/* Invoked when the user Ctrl+Clicks a detected file:line[:col] reference. */
+/* Open a resolved local file, optionally at a one-based line and column. */
 typedef void (*wsap_term_open_file_cb)(void *ud, const char *path,
                                        uint32_t line, uint32_t col);
 
@@ -61,7 +63,7 @@ typedef struct wsap_terminal_view {
     const wsap_theme *theme;
     struct wsap_icon_cache *icon_cache; /* Borrowed from the workspace. */
     wui_tk_font_session *fonts;
-    int font_size_px; /* Logical pixels. */
+    float font_size_px; /* Logical pixels. */
     wsap_mono_metrics mono;
     /* Device pixels. */
     int pad_x;
@@ -71,6 +73,7 @@ typedef struct wsap_terminal_view {
     /* Fractions of grid cells, or of mouse reports when tracking is active. */
     wui_tk_vec2f scroll_remainder; /* Device pixels toward the next cell. */
     bool scroll_reports_mouse;
+    wsap_scrollbar scrollbar;
     bool selecting;
     bool sel_drag_started;
     bool sel_anchor_right_half;
@@ -92,17 +95,17 @@ typedef struct wsap_terminal_view {
     int sel_last_col;
     bool sel_last_right_half;
     uint64_t next_autoscroll_ms;
-    /* Hovered OSC 8 URL, plain URL, or file:line[:col] span. */
+    const wsap_project *project;
+    void (*on_open_url)(void *ud, const char *url);
+    /* The candidate is held during a click and revalidated on release. */
     bool hover_link_valid;
-    bool hover_link_is_url;
-    int hover_link_row;
-    int hover_link_start;
-    int hover_link_end;
-    uint32_t hover_link_line;
-    uint32_t hover_link_col;
-    char hover_link_target[1024];
+    bool link_pressed;
+    wsap_terminal_link hover_link;
+    uint64_t hover_link_version;
+    int hover_link_offset;
     /* Inline scrollback search bar state. */
     bool search_open;
+    bool search_selected;
     bool search_closing;
     bool search_anim_active;
     bool search_from_vi;
@@ -143,7 +146,7 @@ void wsap_terminal_view_init(wsap_terminal_view *view,
                              struct wsap_term *term,
                              const wsap_theme *theme,
                              wui_tk_font_session *fonts,
-                             int font_size_px);
+                             float font_size_px);
 
 /* Releases widget resources owned by view without freeing view or term. */
 void wsap_terminal_view_destroy(wsap_terminal_view *view);
@@ -153,11 +156,11 @@ void wsap_terminal_view_set_theme(wsap_terminal_view *view,
                                   const wsap_theme *theme);
 
 /* Copies the family and applies the logical pixel size to the view. */
-void wsap_terminal_view_set_font(wsap_terminal_view *view, const char *family, int size_px);
+void wsap_terminal_view_set_font(wsap_terminal_view *view, const char *family, float size_px);
 
 /* Updates the terminal font size in logical pixels and recalculates cell grid. */
 void wsap_terminal_view_set_font_size(wsap_terminal_view *view,
-                                      int font_size_px);
+                                      float font_size_px);
 
 /* Syncs PTY and vtcore dimensions to the current widget pixel bounds. */
 void wsap_terminal_view_sync_size(wsap_terminal_view *view);
@@ -169,18 +172,21 @@ void wsap_terminal_view_paste(wsap_terminal_view *view,
 /* Copies the current terminal selection to the host clipboard. */
 bool wsap_terminal_view_copy(wsap_terminal_view *view);
 
-/* Registers the callback invoked when the user Ctrl+Clicks a detected
- * file:line[:col] reference. Passing NULL clears the callback. */
+/* Cut is only available for selected Find text. Shell output is read-only. */
+bool wsap_terminal_view_cut_query(wsap_terminal_view *view);
+
+/* Registers the callback for local file links. Passing NULL clears the callback. */
 void wsap_terminal_view_set_open_file_cb(struct wsap_terminal_view *tv,
                                          wsap_term_open_file_cb cb, void *ud);
+
+void wsap_terminal_view_search_step(wsap_terminal_view *view, int delta);
 
 /* Opens or closes the inline scrollback search bar. Safe on NULL. */
 void wsap_terminal_view_set_search_open(struct wsap_terminal_view *tv,
                                         bool open);
 
-/* Writes UTF-8 text to the terminal PTY (honoring bracketed paste mode when
- * active and writing raw bytes otherwise), scrolling back to the live screen
- * if scrolled into history. Safe on NULL or empty input. */
+/* Inserts text in terminal Find when open. Otherwise pastes to the PTY and
+ * scrolls to the live screen. Safe on NULL or empty input. */
 void wsap_terminal_view_send_text(struct wsap_terminal_view *tv,
                                   const char *utf8, size_t len);
 

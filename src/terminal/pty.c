@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #ifdef __APPLE__
+#include <libproc.h>
 #include <util.h>
 #else
 #include <pty.h>
@@ -27,6 +29,35 @@
 #define WSAP_PTY_HUP_WAIT_MS 50
 #define WSAP_PTY_TERM_WAIT_MS 50
 #define WSAP_PTY_KILL_WAIT_MS 200
+
+static char *process_cwd(pid_t pid)
+{
+    if (pid <= 0) return NULL;
+#ifdef __APPLE__
+    struct proc_vnodepathinfo info;
+    if (proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, sizeof(info)) == sizeof(info) &&
+        info.pvi_cdir.vip_path[0] == '/')
+        return strdup(info.pvi_cdir.vip_path);
+#elif defined(__linux__)
+    char link[64], path[PATH_MAX];
+    snprintf(link, sizeof(link), "/proc/%ld/cwd", (long)pid);
+    ssize_t n = readlink(link, path, sizeof(path));
+    if (n > 0 && (size_t)n < sizeof(path) && path[0] == '/') {
+        path[n] = '\0';
+        return strdup(path);
+    }
+#endif
+    return NULL;
+}
+
+char *wsap_pty_cwd(const struct wsap_pty *pty)
+{
+    if (!pty || pty->master_fd < 0 || pty->pid <= 0 || pty->exited) return NULL;
+    pid_t fg = tcgetpgrp(pty->master_fd);
+    char *path = process_cwd(fg);
+    if (!path && fg != pty->pid) path = process_cwd(pty->pid);
+    return path;
+}
 
 static unsigned short clamp_u16(int val, int fallback)
 {

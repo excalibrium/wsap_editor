@@ -31,7 +31,7 @@ static void capture_reply(void *ud, const char *bytes, size_t len)
 }
 
 static void check_scale(wsap_terminal_view *view, wui_tk_surface *surface,
-                        float scale, int logical_size, char *reply)
+                        float scale, float logical_size, char *reply)
 {
     wui_tk_font_begin_frame(view->fonts, scale);
     wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
@@ -43,7 +43,7 @@ static void check_scale(wsap_terminal_view *view, wui_tk_surface *surface,
     assert(wui_tk_font_measure_text_px(view->fonts, &font, WUI_TK_LIT("0123456789abcdef"),
                                       0, &ext) == WUI_TK_OK);
     float advance = ext.width_px / 16;
-    int ch = wui_tk_px(scale, logical_size + 2);
+    int ch = wui_tk_snap_px(scale, logical_size + 2);
     int x = wui_tk_px(scale, 8), y = wui_tk_px(scale, 6);
     /* Keep the grid constant so a scale change alone must update the cell pixel report. */
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(2 * x + lroundf(90 * advance), 2 * y + 20 * ch));
@@ -159,6 +159,28 @@ static void check_scroll(wsap_terminal_view *view, wui_tk_surface *surface)
     line.data.pointer.mods = WUI_TK_UI_MOD_SHIFT;
     assert(!wui_tk_surface_dispatch(surface, &line));
     assert(wsap_term_scroll_offset(term) == 3);
+    wsap_term_scroll_to_bottom(term);
+
+    /* Dragging the terminal thumb upward reveals the oldest row. */
+    wui_tk_scene scene = {0};
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_rect2i thumb = view->scrollbar.thumb;
+    assert(thumb.width > 0 && thumb.height > 0);
+    wui_tk_ui_event drag = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = { thumb.x + thumb.width / 2, thumb.y + thumb.height / 2 },
+    }, 10002);
+    assert(wui_tk_surface_dispatch(surface, &drag));
+    assert(wui_tk_widget_is_captured(&view->widget));
+    drag.data.pointer.kind = WUI_TK_POINTER_MOTION;
+    drag.data.pointer.pos.y = 1;
+    assert(wui_tk_surface_dispatch(surface, &drag));
+    assert(wsap_term_scroll_offset(term) == wsap_vtcore_scrollback(term->core).total);
+    drag.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_surface_dispatch(surface, &drag));
+    assert(!wui_tk_widget_is_captured(&view->widget));
     wsap_term_scroll_to_bottom(term);
 
     int fds[2];
@@ -738,9 +760,8 @@ static void test_grid_slot_mode(wui_tk_font_session *fonts)
     wsap_term_set_selection(term0, 0, 1, 5, 1);
     wsap_terminal_view_set_active(&tv0, true);
     tv0.hover_link_valid = true;
-    tv0.hover_link_row = 1;
-    tv0.hover_link_start = 6;
-    tv0.hover_link_end = 15;
+    tv0.hover_link.start = term0->cols + 6;
+    tv0.hover_link.end = term0->cols + 15;
     wui_tk_widget_focus(&tv0.widget);
     wui_tk_widget_invalidate_flags(&tv0.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 
@@ -918,6 +939,9 @@ int main(void)
     check_scale(&view, &surface, 2.0f, 14, reply);
     check_scale(&view, &surface, 1.25f, 14, reply);
     check_scale(&view, &surface, 1.0f, 14, reply);
+    wsap_terminal_view_set_font_size(&view, 14.5f);
+    check_scale(&view, &surface, 2.0f, 14.5f, reply);
+    check_scale(&view, &surface, 1.0f, 14.5f, reply);
     wsap_terminal_view_set_font_size(&view, 16);
     check_scale(&view, &surface, 1.5f, 16, reply);
     check_scale(&view, &surface, 2.0f, 16, reply);
