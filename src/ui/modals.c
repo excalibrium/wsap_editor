@@ -5,6 +5,7 @@
 #include "ui/scrollbar.h"
 
 #ifdef _WIN32
+#include "ide/watcher.h"
 #include <unistd.h>
 #endif
 #include <ctype.h>
@@ -1306,6 +1307,7 @@ static uint64_t fnv1a_str(uint64_t h, const char *s)
     return h;
 }
 
+#ifndef _WIN32
 static uint64_t fnv1a_stat_dir(uint64_t h, const char *path)
 {
     struct stat st;
@@ -1324,7 +1326,7 @@ static uint64_t fnv1a_stat_dir(uint64_t h, const char *path)
     uint64_t ctime_ns = (uint64_t)st.st_ctime * 1000000000ULL +
                         (uint64_t)st.st_ctimensec;
 #  endif
-#elif defined(_WIN32) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L)
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
     uint64_t mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL +
                         (uint64_t)st.st_mtim.tv_nsec;
     uint64_t ctime_ns = (uint64_t)st.st_ctim.tv_sec * 1000000000ULL +
@@ -1341,8 +1343,12 @@ static uint64_t fnv1a_stat_dir(uint64_t h, const char *path)
     return h;
 }
 
-static uint64_t file_cache_compute_sig(const wsap_project *proj)
+#endif
+
+static uint64_t file_cache_compute_sig(const wsap_ide *ide, bool *clean)
 {
+    const wsap_project *proj = ide->project;
+    *clean = true;
     uint64_t h = 14695981039346656037ULL;
     if (!proj) return h;
     size_t rc = wsap_project_root_count(proj);
@@ -1352,8 +1358,13 @@ static uint64_t file_cache_compute_sig(const wsap_project *proj)
     for (size_t i = 0u; i < rc; i++) {
         const char *rp = wsap_project_root_path(proj, i);
         h = fnv1a_str(h, rp);
+#ifdef _WIN32
+        if (!wsap_watcher_root_clean(ide->watcher, rp)) *clean = false;
+#else
         h = fnv1a_stat_dir(h, rp);
+#endif
     }
+#ifndef _WIN32
     /* Also stat expanded project subdirectories (capped) to catch changes immediately. */
     size_t stat_dirs = 0u;
     for (size_t i = 0u; i < ec && stat_dirs < 64u; i++) {
@@ -1363,6 +1374,7 @@ static uint64_t file_cache_compute_sig(const wsap_project *proj)
             stat_dirs++;
         }
     }
+#endif
     return h;
 }
 
@@ -2558,10 +2570,11 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
         snprintf(ide->modal_title, sizeof(ide->modal_title), "File Finder");
         if (ide->project && wsap_project_root_count(ide->project) > 0u) {
             wsap_modal_extra *ex = modal_extra_ensure(ide);
-            uint64_t sig = file_cache_compute_sig(ide->project);
+            bool clean;
+            uint64_t sig = file_cache_compute_sig(ide, &clean);
             uint64_t now_ms = wsap_clock_ns() / 1000000u;
             bool inc_ign = ide->project_search_opts.include_ignored;
-            bool cache_hit = ex && ex->cached_files_valid &&
+            bool cache_hit = ex && clean && ex->cached_files_valid &&
                              ex->cached_include_ignored == inc_ign &&
                              ex->cached_root_sig == sig &&
                              now_ms >= ex->cached_time_ms &&

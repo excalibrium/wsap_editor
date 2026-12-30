@@ -35,12 +35,11 @@ static size_t count_path(
     return hits;
 }
 
-/* macOS delivers FSEvents in asynchronous batches. Exercise the pollable
- * descriptor the same way the application's event loop does. */
+/* Wait for the same asynchronous notifications as the application. */
 static size_t read_changes(struct wsap_watcher *w, struct wsap_watch_event *events,
                            size_t capacity)
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     struct pollfd fd = { .fd = wsap_watcher_fd(w), .events = POLLIN };
     assert(poll(&fd, 1, 3000) == 1 && (fd.revents & POLLIN));
 #endif
@@ -238,7 +237,7 @@ static void test_root_watch_failure_contract(const char *root)
 
 int main(void)
 {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "watcher");
     test_env_isolate(root);

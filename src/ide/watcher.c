@@ -7,12 +7,16 @@
 
 #include "ide/watcher.h"
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 
 #ifdef __APPLE__
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include "platform/path.h"
+#include "platform/win32/utf.h"
 #else
 #include <dirent.h>
 #include <sys/inotify.h>
@@ -33,6 +37,16 @@ struct mac_root {
     FSEventStreamRef stream;
     char *path;
     struct mac_root *next;
+};
+#elif defined(_WIN32)
+struct win_root {
+    struct win_root *next;
+    char *path;
+    HANDLE dir;
+    PTP_WAIT wait;
+    OVERLAPPED io;
+    bool active;
+    DWORD buffer[4096];
 };
 #else
 #define WATCH_EVENT_MASK \
@@ -56,6 +70,8 @@ struct wsap_watcher {
     int wake_fd;
     dispatch_queue_t queue;
     struct mac_root *roots;
+#elif defined(_WIN32)
+    struct win_root *roots;
 #else
     bool watch_limit_hit;
 
@@ -97,7 +113,11 @@ static uint32_t hash_int(int v)
 static void strip_trailing_slashes(char *path)
 {
     size_t len = strlen(path);
-    while (len > 1u && path[len - 1u] == '/') {
+    size_t min_len = 1;
+#ifdef _WIN32
+    if (wsap_drive_path(path)) min_len = 3;
+#endif
+    while (len > min_len && path[len - 1u] == '/') {
         path[--len] = '\0';
     }
 }
@@ -123,9 +143,7 @@ static char *normalize_dir_path(const char *path)
 static bool path_is_same_or_under(const char *path, const char *prefix)
 {
     size_t plen = strlen(prefix);
-    if (plen == 1u && prefix[0] == '/') {
-        return path[0] == '/';
-    }
+    if (plen && prefix[plen - 1] == '/') return !strncmp(path, prefix, plen);
     if (strncmp(path, prefix, plen) != 0) {
         return false;
     }
@@ -1096,6 +1114,244 @@ size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
     struct mac_batch batch = { w, out, max_events, 0 };
     dispatch_sync_f(w->queue, &batch, take_batch);
     return batch.count;
+}
+
+#elif defined(_WIN32)
+
+/* One kernel request per root. The thread pool only signals readiness. The
+ * editor thread owns the root list, notification buffers and pending paths. */
+static void CALLBACK win_wake(PTP_CALLBACK_INSTANCE instance, void *context,
+                              PTP_WAIT wait, TP_WAIT_RESULT result)
+{
+    (void)instance;
+    (void)wait;
+    (void)result;
+    SetEvent(context);
+}
+
+static bool win_arm(struct win_root *root)
+{
+    DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                   FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    HANDLE event = root->io.hEvent;
+    ResetEvent(event);
+    root->io = (OVERLAPPED){ .hEvent = event };
+    root->active = ReadDirectoryChangesW(root->dir, root->buffer, sizeof(root->buffer),
+                                          TRUE, filter, NULL, &root->io, NULL) != FALSE;
+    return root->active;
+}
+
+static void win_stop(struct win_root *root)
+{
+    if (root->wait) {
+        SetThreadpoolWait(root->wait, NULL, NULL);
+        WaitForThreadpoolWaitCallbacks(root->wait, TRUE);
+        CloseThreadpoolWait(root->wait);
+    }
+    if (root->active) {
+        DWORD bytes;
+        CancelIoEx(root->dir, &root->io);
+        GetOverlappedResult(root->dir, &root->io, &bytes, TRUE);
+    }
+    if (root->dir != INVALID_HANDLE_VALUE) CloseHandle(root->dir);
+    if (root->io.hEvent) CloseHandle(root->io.hEvent);
+    free(root->path);
+    free(root);
+}
+
+struct wsap_watcher *wsap_watcher_create(void)
+{
+    struct wsap_watcher *w = calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!event) {
+        free(w);
+        return NULL;
+    }
+    w->fd = HandleToLong(event);
+    return w;
+}
+
+int wsap_watcher_fd(const struct wsap_watcher *w)
+{
+    return w ? w->fd : -1;
+}
+
+bool wsap_watcher_add_root(struct wsap_watcher *w, const char *root_path)
+{
+    if (!w) return false;
+    char *path = normalize_dir_path(root_path);
+    if (!path) return false;
+    for (struct win_root *r = w->roots; r; r = r->next) {
+        if (!strcmp(r->path, path)) {
+            free(path);
+            return true;
+        }
+    }
+    struct win_root *r = calloc(1, sizeof(*r));
+    if (!r) {
+        free(path);
+        return false;
+    }
+    r->path = path;
+    wchar_t *wide = wsap_native_path(path);
+    r->dir = wide ? CreateFileW(wide, FILE_LIST_DIRECTORY,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL)
+                  : INVALID_HANDLE_VALUE;
+    free(wide);
+    r->io.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    r->wait = CreateThreadpoolWait(win_wake, LongToHandle(w->fd), NULL);
+    if (r->dir == INVALID_HANDLE_VALUE || !r->io.hEvent || !r->wait || !win_arm(r)) {
+        win_stop(r);
+        return false;
+    }
+    SetThreadpoolWait(r->wait, r->io.hEvent, NULL);
+    r->next = w->roots;
+    w->roots = r;
+    return true;
+}
+
+bool wsap_watcher_root_clean(const struct wsap_watcher *w, const char *path)
+{
+    if (!w || !path || w->rescan || w->pending_count) return false;
+    for (struct win_root *r = w->roots; r; r = r->next) {
+        if (!strcmp(r->path, path))
+            return WaitForSingleObject(r->io.hEvent, 0) == WAIT_TIMEOUT;
+    }
+    return false;
+}
+
+void wsap_watcher_remove_root(struct wsap_watcher *w, const char *root_path)
+{
+    if (!w) return;
+    char *path = normalize_dir_path(root_path);
+    if (!path) return;
+    for (struct win_root **p = &w->roots; *p; p = &(*p)->next) {
+        struct win_root *r = *p;
+        if (strcmp(r->path, path)) continue;
+        *p = r->next;
+        win_stop(r);
+        size_t count = 0;
+        for (size_t i = 0; i < w->pending_count; ++i) {
+            for (r = w->roots; r; r = r->next) {
+                if (path_is_same_or_under(w->pending[i].path, r->path)) {
+                    if (count != i) w->pending[count] = w->pending[i];
+                    ++count;
+                    break;
+                }
+            }
+        }
+        w->pending_count = count;
+        if (!w->roots) {
+            w->rescan = false;
+            ResetEvent(LongToHandle(w->fd));
+        }
+        break;
+    }
+    free(path);
+}
+
+void wsap_watcher_clear(struct wsap_watcher *w)
+{
+    if (!w) return;
+    while (w->roots) {
+        struct win_root *r = w->roots;
+        w->roots = r->next;
+        win_stop(r);
+    }
+    w->pending_count = 0;
+    w->rescan = false;
+    ResetEvent(LongToHandle(w->fd));
+}
+
+void wsap_watcher_destroy(struct wsap_watcher *w)
+{
+    if (!w) return;
+    wsap_watcher_clear(w);
+    CloseHandle(LongToHandle(w->fd));
+    free(w->pending);
+    free(w);
+}
+
+static uint32_t win_kind(DWORD action)
+{
+    switch (action) {
+    case FILE_ACTION_ADDED: return WSAP_WATCH_CREATED;
+    case FILE_ACTION_REMOVED: return WSAP_WATCH_DELETED;
+    case FILE_ACTION_MODIFIED: return WSAP_WATCH_MODIFIED;
+    case FILE_ACTION_RENAMED_OLD_NAME: return WSAP_WATCH_DELETED | WSAP_WATCH_MOVED;
+    case FILE_ACTION_RENAMED_NEW_NAME: return WSAP_WATCH_CREATED | WSAP_WATCH_MOVED;
+    default: return WSAP_WATCH_RESCAN;
+    }
+}
+
+static void win_changes(struct wsap_watcher *w, struct win_root *r, DWORD bytes)
+{
+    char path[sizeof(w->pending[0].path)];
+    size_t prefix = strlen(r->path);
+    if (!bytes || prefix + 2u >= sizeof(path)) {
+        w->rescan = true;
+        return;
+    }
+    memcpy(path, r->path, prefix);
+    if (path[prefix - 1] != '/') path[prefix++] = '/';
+    char *name = path + prefix;
+    for (DWORD offset = 0; offset < bytes;) {
+        const FILE_NOTIFY_INFORMATION *info =
+            (const FILE_NOTIFY_INFORMATION *)((const char *)r->buffer + offset);
+        int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, info->FileName,
+                                      (int)(info->FileNameLength / sizeof(wchar_t)),
+                                      name, (int)(sizeof(path) - prefix - 1u), NULL, NULL);
+        if (!len) {
+            w->rescan = true;
+            return;
+        }
+        name[len] = '\0';
+        wsap_forward_slashes(name);
+        if (!path_has_skipped_segment(name, path_basename(r->path)))
+            queue_event_coalesced(w, path, win_kind(info->Action));
+        if (!info->NextEntryOffset) break;
+        offset += info->NextEntryOffset;
+    }
+}
+
+size_t wsap_watcher_poll(struct wsap_watcher *w, struct wsap_watch_event *out,
+                         size_t max_events)
+{
+    if (!w || !out || !max_events) return 0;
+    HANDLE event = LongToHandle(w->fd);
+    if (WaitForSingleObject(event, 0) == WAIT_TIMEOUT) return 0;
+    ResetEvent(event);
+    for (struct win_root **p = &w->roots; *p;) {
+        struct win_root *r = *p;
+        if (WaitForSingleObject(r->io.hEvent, 0) == WAIT_OBJECT_0) {
+            SetThreadpoolWait(r->wait, NULL, NULL);
+            WaitForThreadpoolWaitCallbacks(r->wait, TRUE);
+            /* The kernel queues changes while we consume the previous buffer.
+             * Bound work per poll when a producer writes continuously. */
+            for (unsigned i = 0; i < 32; ++i) {
+                DWORD bytes;
+                BOOL ok = GetOverlappedResult(r->dir, &r->io, &bytes, FALSE);
+                if (ok) win_changes(w, r, bytes);
+                else w->rescan = true;
+                if (!win_arm(r) || WaitForSingleObject(r->io.hEvent, 0) != WAIT_OBJECT_0)
+                    break;
+            }
+            if (!r->active) {
+                *p = r->next;
+                win_stop(r);
+                w->rescan = true;
+                continue;
+            }
+            SetThreadpoolWait(r->wait, r->io.hEvent, NULL);
+        }
+        p = &r->next;
+    }
+    size_t count = take_pending(w, out, max_events);
+    if (w->pending_count) SetEvent(event);
+    return count;
 }
 
 #else

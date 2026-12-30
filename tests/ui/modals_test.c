@@ -534,7 +534,8 @@ static void test_file_finder_cache_freshness(const char *root)
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     ide.settings.lsp_enabled = false;
-    assert(wsap_project_add_root(ide.project, proj_dir));
+    wsap_ide_open_folder(&ide, proj_dir);
+    assert(wsap_project_root_count(ide.project) == 1);
 
     /* First open walks the directory -> 2 files. */
     wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);

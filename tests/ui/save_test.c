@@ -355,7 +355,7 @@ static void check_versions(wsap_tab *tab, const char *buffer, const char *disk)
     free(text);
 }
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 static void wait_for_watch(wsap_ide *ide, wsap_tab *tab, uint64_t revision)
 {
     /* Only a filesystem event may trigger this check, even on slow hosts. */
@@ -1080,13 +1080,13 @@ static void test_long_prompt_paths(const char *root)
     wsap_ide_destroy(&ide);
 }
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 static void test_long_manual_launch(void)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, false));
     wsap_ide_build_ui(&ide);
-    char cmd[768] = "true ";
+    char cmd[768] = "echo ";
     memset(cmd + 5, 'a', sizeof(cmd) - 6);
     wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
     set_modal_query(&ide, cmd);
@@ -1548,7 +1548,7 @@ int main(int argc, char **argv)
     test_save_all_stops_formatter(root, self_exe);
     test_disable_pending_formatter(root, self_exe);
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
     test_watch_reload(root);
     test_long_manual_launch();
 #endif

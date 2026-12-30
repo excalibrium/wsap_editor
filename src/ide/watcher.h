@@ -20,7 +20,7 @@ struct wsap_watch_event {
     uint32_t kind;
 };
 
-/* Opaque recursive directory watcher using inotify on Linux and FSEvents on macOS. */
+/* Opaque recursive directory watcher using inotify, FSEvents or ReadDirectoryChangesW. */
 struct wsap_watcher;
 
 /* Creates an empty filesystem watcher. Returns NULL if initialization or allocation fails. */
@@ -37,6 +37,12 @@ int wsap_watcher_fd(const struct wsap_watcher *w);
  * NULL, root_path is not an existing directory, or registration fails before any watch exists.
  * Hits to OS watch limits stop further recursion cleanly while keeping installed watches active. */
 bool wsap_watcher_add_root(struct wsap_watcher *w, const char *root_path);
+
+#ifdef _WIN32
+/* Returns true if path has an active watch with no unprocessed changes.
+ * Windows directory timestamps alone can miss rapid create/delete pairs. */
+bool wsap_watcher_root_clean(const struct wsap_watcher *w, const char *path);
+#endif
 
 /* Removes root_path from w and releases watches no longer covered by any remaining root. */
 void wsap_watcher_remove_root(struct wsap_watcher *w, const char *root_path);
