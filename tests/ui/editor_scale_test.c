@@ -768,6 +768,34 @@ static void setup_text_view(wsap_editor_view *view, wui_tk_surface *surface,
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(440, 330));
 }
 
+static void check_large_outline(wui_tk_font_session *fonts)
+{
+    enum { count = 650, line = 610 * 4 };
+    char *source = malloc(64 * count);
+    assert(source);
+    size_t pos = 0;
+    for (int i = 0; i < count; ++i) {
+        int n = snprintf(source + pos, 64, "int func_%d(void) {\n    return 42;\n}\n\n", i);
+        assert(n > 0 && n < 64);
+        pos += (size_t)n;
+    }
+    wsap_editor_view view;
+    wui_tk_surface surface;
+    setup_text_view(&view, &surface, fonts);
+    assert(editor_document_replace(view.doc, 0, 0, source, pos));
+    free(source);
+    wsap_editor_view_set_lang(&view, WSAP_LANG_C);
+    assert(wsap_editor_view_toggle_fold(&view, line));
+    assert(editor_folds_hidden(view.folds, line + 1));
+    assert(wsap_editor_view_toggle_fold(&view, line));
+    assert(!editor_folds_hidden(view.folds, line + 1));
+    wsap_editor_view_fold_at_level(&view, 0);
+    assert(editor_folds_count(view.folds) == count);
+    assert(editor_folds_hidden(view.folds, 4 * count - 2));
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static void check_row_repaint(wsap_editor_view *view, wui_tk_surface *surface)
 {
     wui_tk_scene actual = {0}, reference = {0};
@@ -1226,6 +1254,7 @@ int main(void)
     check_resize_interactions(fonts);
     check_viewport_reflow(fonts);
     check_incremental_wrap(fonts);
+    check_large_outline(fonts);
     check_single_row_edits(fonts);
     check_minimap_columns(fonts);
     check_paint_optimizations(fonts);

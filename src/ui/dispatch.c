@@ -367,27 +367,6 @@ static void apply_syntax_selection(wsap_ide *ide, wsap_editor_view *ev,
 
 /* --- Folding helpers --- */
 
-static bool copy_syntax_folds(struct wsap_syntax *syn,
-                              struct wsap_syntax_fold **out, size_t *out_count)
-{
-    *out = NULL;
-    *out_count = 0u;
-    if (!syn) {
-        return false;
-    }
-    size_t total = wsap_syntax_folds(syn, NULL, 0u);
-    if (total == 0u) {
-        return false;
-    }
-    struct wsap_syntax_fold *buf = malloc(total * sizeof(*buf));
-    if (!buf) {
-        return false;
-    }
-    *out_count = wsap_syntax_folds(syn, buf, total);
-    *out = buf;
-    return *out_count > 0u;
-}
-
 static void unfold_matching_lines(wsap_editor_view *ev, uint32_t lo, uint32_t hi,
                                   bool contained_only)
 {
@@ -436,14 +415,11 @@ static void unfold_matching_lines(wsap_editor_view *ev, uint32_t lo, uint32_t hi
 static bool find_enclosing_syntax_fold(struct wsap_syntax *syn, uint32_t line,
                                        struct wsap_syntax_fold *out)
 {
-    struct wsap_syntax_fold *sfolds = NULL;
-    size_t count = 0u;
-    if (!copy_syntax_folds(syn, &sfolds, &count)) {
-        return false;
-    }
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, line, line + 1);
+    const struct wsap_syntax_fold *sfolds = outline.folds;
     bool found = false;
     uint32_t best_span = UINT32_MAX;
-    for (size_t i = 0u; i < count; i++) {
+    for (size_t i = 0u; i < outline.fold_count; i++) {
         if (sfolds[i].start_line <= line && sfolds[i].end_line >= line &&
             sfolds[i].end_line > sfolds[i].start_line) {
             uint32_t span = sfolds[i].end_line - sfolds[i].start_line;
@@ -454,7 +430,6 @@ static bool find_enclosing_syntax_fold(struct wsap_syntax *syn, uint32_t line,
             }
         }
     }
-    free(sfolds);
     return found;
 }
 
@@ -467,19 +442,16 @@ static void fold_recursive_at_caret(wsap_editor_view *ev)
     if (!find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enc)) {
         return;
     }
-    struct wsap_syntax_fold *sfolds = NULL;
-    size_t count = 0u;
-    if (!copy_syntax_folds(ev->syntax, &sfolds, &count)) {
-        return;
-    }
-    for (size_t i = 0u; i < count; i++) {
+    struct wsap_syntax_outline outline =
+        wsap_syntax_outline_for_lines(ev->syntax, enc.start_line, enc.end_line + 1);
+    const struct wsap_syntax_fold *sfolds = outline.folds;
+    for (size_t i = 0u; i < outline.fold_count; i++) {
         if (sfolds[i].start_line >= enc.start_line &&
             sfolds[i].end_line <= enc.end_line &&
             sfolds[i].end_line > sfolds[i].start_line) {
             editor_folds_add(ev->folds, sfolds[i].start_line, sfolds[i].end_line, NULL);
         }
     }
-    free(sfolds);
     editor_folds_normalize(ev->folds);
     invalidate_widget(&ev->widget);
 }

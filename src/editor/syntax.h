@@ -110,6 +110,14 @@ struct wsap_symbol {
     uint32_t depth;
 };
 
+/* Borrows fold ranges and symbols from a syntax engine. */
+struct wsap_syntax_outline {
+    const struct wsap_syntax_fold *folds;
+    size_t fold_count;
+    const struct wsap_symbol *symbols;
+    size_t symbol_count;
+};
+
 /* Opaque syntax engine holding parser state, line states, folds, and symbols. */
 struct wsap_syntax;
 struct editor_text;
@@ -181,6 +189,14 @@ size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
                                    uint32_t line_idx, uint32_t line_start,
                                    uint32_t line_len, const char *utf8_line,
                                    struct wsap_tok *out_toks, size_t max_toks);
+
+/* Returns an outline covering [first, after), including enclosing scopes.
+ * A cached outline or a lexer scan can include entries outside the interval.
+ * Pass 0 and UINT32_MAX for the whole document. An empty interval or NULL
+ * engine returns an empty outline. The next outline query, parse, cache
+ * reset, or destruction invalidates the borrowed entries. */
+struct wsap_syntax_outline wsap_syntax_outline_for_lines(struct wsap_syntax *syn,
+                                                         uint32_t first, uint32_t after);
 
 /* Copies up to max_folds fold ranges into out_folds. The first call after a
  * parse of a changed text collects the ranges and symbols. Returns the total

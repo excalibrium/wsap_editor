@@ -9517,29 +9517,25 @@ bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line)
             return true;
         }
     }
-    uint32_t cand_end = 0u;
-    if (has_fold_candidate_starting(view, line, &cand_end)) {
-        editor_folds_add(view->folds, line, cand_end, "...");
-        editor_folds_normalize(view->folds);
-        view->folds_gen++;
-        view->cached_wrap_rows_valid = false;
-        wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        return true;
-    }
-    wsap_editor_view_reparse(view, false);
-    struct wsap_syntax_fold sf[512];
-    size_t nf = wsap_syntax_folds(view->syntax, sf, sizeof(sf) / sizeof(sf[0]));
-    for (size_t i = 0u; i < nf; i++) {
-        if (sf[i].start_line == line && sf[i].end_line > sf[i].start_line) {
-            editor_folds_add(view->folds, sf[i].start_line, sf[i].end_line, "...");
-            editor_folds_normalize(view->folds);
-            view->folds_gen++;
-            view->cached_wrap_rows_valid = false;
-            wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            return true;
+    uint32_t end = 0;
+    if (!has_fold_candidate_starting(view, line, &end)) {
+        wsap_editor_view_reparse(view, false);
+        struct wsap_syntax_outline outline =
+            wsap_syntax_outline_for_lines(view->syntax, line, line + 1);
+        for (size_t i = 0; i < outline.fold_count; ++i) {
+            const struct wsap_syntax_fold *fold = &outline.folds[i];
+            if (fold->start_line == line && fold->end_line > line) {
+                end = fold->end_line;
+                break;
+            }
         }
     }
-    return false;
+    if (end <= line || !editor_folds_add(view->folds, line, end, "...")) return false;
+    editor_folds_normalize(view->folds);
+    view->folds_gen++;
+    view->cached_wrap_rows_valid = false;
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    return true;
 }
 
 void wsap_editor_view_fold_at_level(wsap_editor_view *view, uint32_t min_depth)
@@ -9547,12 +9543,12 @@ void wsap_editor_view_fold_at_level(wsap_editor_view *view, uint32_t min_depth)
     if (!view || view->decor || !view->folds || !view->syntax) return;
     wsap_editor_view_reparse(view, false);
     editor_folds_clear(view->folds);
-    struct wsap_syntax_fold sf[512];
-    size_t nf = wsap_syntax_folds(view->syntax, sf, sizeof(sf) / sizeof(sf[0]));
-    for (size_t i = 0u; i < nf; i++) {
-        if (sf[i].depth >= min_depth && sf[i].end_line > sf[i].start_line) {
-            editor_folds_add(view->folds, sf[i].start_line, sf[i].end_line, "...");
-        }
+    struct wsap_syntax_outline outline =
+        wsap_syntax_outline_for_lines(view->syntax, 0, UINT32_MAX);
+    for (size_t i = 0; i < outline.fold_count; ++i) {
+        const struct wsap_syntax_fold *fold = &outline.folds[i];
+        if (fold->depth >= min_depth && fold->end_line > fold->start_line)
+            editor_folds_add(view->folds, fold->start_line, fold->end_line, "...");
     }
     editor_folds_normalize(view->folds);
     view->folds_gen++;

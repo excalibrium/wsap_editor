@@ -3938,27 +3938,33 @@ static bool ts_add_symbol(struct wsap_syntax *syn, TSNode node, uint8_t kind, ui
 
 static void ts_collect_folds_and_symbols(struct wsap_syntax *syn,
                                          TSTreeCursor *cur, TSNode node,
-                                         uint32_t fold_depth, uint32_t sym_depth)
+                                         uint32_t fold_depth, uint32_t sym_depth,
+                                         uint32_t begin, uint32_t end)
 {
     TSSymbol id = ts_node_symbol(node);
     struct ts_role role = id < syn->role_count ? syn->roles[id]
                                                : ts_role_for(syn->lang, ts_node_type(node));
     if (role.fold) {
         uint32_t start = ts_node_start_point(node).row;
-        uint32_t end = ts_node_end_point(node).row;
-        if (end > start)
-            push_fold(syn, start, end, fold_depth++, role.fold - 1);
+        uint32_t last = ts_node_end_point(node).row;
+        if (last > start)
+            push_fold(syn, start, last, fold_depth++, role.fold - 1);
     }
     if (role.symbol && ts_add_symbol(syn, node, role.symbol - 1, sym_depth))
         ++sym_depth;
-    if (ts_node_named_child_count(node) && ts_tree_cursor_goto_first_child(cur)) {
-        do {
-            TSNode child = ts_tree_cursor_current_node(cur);
-            if (ts_node_is_named(child))
-                ts_collect_folds_and_symbols(syn, cur, child, fold_depth, sym_depth);
-        } while (ts_tree_cursor_goto_next_sibling(cur));
-        ts_tree_cursor_goto_parent(cur);
-    }
+    if (!ts_node_named_child_count(node)) return;
+    if (begin && ts_node_start_byte(node) >= begin) begin = 0;
+    if (end && ts_node_end_byte(node) < end) end = 0;
+    if (begin ? ts_tree_cursor_goto_first_child_for_byte(cur, begin) < 0
+              : !ts_tree_cursor_goto_first_child(cur))
+        return;
+    do {
+        TSNode child = ts_tree_cursor_current_node(cur);
+        if (end && ts_node_start_byte(child) >= end) break;
+        if (ts_node_is_named(child))
+            ts_collect_folds_and_symbols(syn, cur, child, fold_depth, sym_depth, begin, end);
+    } while (ts_tree_cursor_goto_next_sibling(cur));
+    ts_tree_cursor_goto_parent(cur);
 }
 
 struct ts_reader {
@@ -4169,15 +4175,8 @@ static bool ts_node_is_symbol_node(enum wsap_lang lang, TSNode node)
 
 static bool ensure_parsed(struct wsap_syntax *syn);
 
-/* Collects the folds and symbols of the parsed text on the first use after a
- * parse. Typing reparses on each key, but nothing reads them that often. */
-static void ensure_structure(struct wsap_syntax *syn)
+static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t after)
 {
-    if (!ensure_parsed(syn)) {
-        syn->fold_count = syn->sym_count = 0;
-        return;
-    }
-    if (syn->structure_valid) return;
     syn->structure_valid = true;
     syn->fold_count = syn->sym_count = 0;
     if (syn->lang == WSAP_LANG_PLAIN) {
@@ -4191,12 +4190,33 @@ static void ensure_structure(struct wsap_syntax *syn)
         ts_init_roles(syn);
         TSNode root = ts_tree_root_node(syn->tree);
         TSTreeCursor cur = ts_tree_cursor_new(root);
-        ts_collect_folds_and_symbols(syn, &cur, root, 0, 0);
+        /* An end at column zero still covers that line. Seek to the
+         * preceding newline to include its enclosing nodes. */
+        uint32_t begin = first ? syntax_line_start(syn, first) - 1 : 0;
+        uint32_t end = after < syn->line_count ? syntax_line_start(syn, after) : 0;
+        syn->structure_valid = !begin && !end;
+        ts_collect_folds_and_symbols(syn, &cur, root, 0, 0, begin, end);
         ts_tree_cursor_delete(&cur);
         return;
     }
+#else
+    (void)first;
+    (void)after;
 #endif
     extract_lexer_folds_and_symbols(syn);
+}
+
+struct wsap_syntax_outline wsap_syntax_outline_for_lines(struct wsap_syntax *syn,
+                                                         uint32_t first, uint32_t after)
+{
+    if (!syn || first >= after || !ensure_parsed(syn) || first >= syn->line_count)
+        return (struct wsap_syntax_outline){0};
+    if (!syn->structure_valid)
+        collect_outline(syn, first, after);
+    return (struct wsap_syntax_outline){
+        .folds = syn->folds, .fold_count = syn->fold_count,
+        .symbols = syn->symbols, .symbol_count = syn->sym_count,
+    };
 }
 
 /* --- Public lifecycle and parse API --- */
@@ -4474,33 +4494,19 @@ size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
 size_t wsap_syntax_folds(struct wsap_syntax *syn,
                          struct wsap_syntax_fold *out_folds, size_t max_folds)
 {
-    if (!syn) {
-        return 0;
-    }
-    ensure_structure(syn);
-    if (out_folds && max_folds > 0) {
-        size_t n = syn->fold_count < max_folds ? syn->fold_count : max_folds;
-        if (n > 0) {
-            memcpy(out_folds, syn->folds, n * sizeof(*out_folds));
-        }
-    }
-    return syn->fold_count;
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, 0, UINT32_MAX);
+    size_t n = outline.fold_count < max_folds ? outline.fold_count : max_folds;
+    if (out_folds && n) memcpy(out_folds, outline.folds, n * sizeof(*out_folds));
+    return outline.fold_count;
 }
 
 size_t wsap_syntax_symbols(struct wsap_syntax *syn,
                            struct wsap_symbol *out_syms, size_t max_syms)
 {
-    if (!syn) {
-        return 0;
-    }
-    ensure_structure(syn);
-    if (out_syms && max_syms > 0) {
-        size_t n = syn->sym_count < max_syms ? syn->sym_count : max_syms;
-        if (n > 0) {
-            memcpy(out_syms, syn->symbols, n * sizeof(*out_syms));
-        }
-    }
-    return syn->sym_count;
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, 0, UINT32_MAX);
+    size_t n = outline.symbol_count < max_syms ? outline.symbol_count : max_syms;
+    if (out_syms && n) memcpy(out_syms, outline.symbols, n * sizeof(*out_syms));
+    return outline.symbol_count;
 }
 
 /* --- Structural selection --- */
@@ -4688,18 +4694,18 @@ static bool ts_step_sibling(struct wsap_syntax *syn, uint32_t start,
         return false;
     }
 #endif
-    ensure_structure(syn);
-    for (size_t i = 0; i < syn->sym_count; i++) {
-        uint32_t ss = syntax_line_start(syn, syn->symbols[i].start_line);
-        uint32_t se = sym_end_byte(syn, &syn->symbols[i]);
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, 0, UINT32_MAX);
+    for (size_t i = 0; i < outline.symbol_count; i++) {
+        uint32_t ss = syntax_line_start(syn, outline.symbols[i].start_line);
+        uint32_t se = sym_end_byte(syn, &outline.symbols[i]);
         if (forward && ss > start) {
             *out_s = ss;
             *out_e = se;
             return true;
         }
         if (!forward && i > 0 && ss >= start && se >= end) {
-            *out_s = syntax_line_start(syn, syn->symbols[i - 1].start_line);
-            *out_e = sym_end_byte(syn, &syn->symbols[i - 1]);
+            *out_s = syntax_line_start(syn, outline.symbols[i - 1].start_line);
+            *out_e = sym_end_byte(syn, &outline.symbols[i - 1]);
             return true;
         }
     }
@@ -4748,13 +4754,13 @@ bool wsap_syntax_select_enclosing_symbol(struct wsap_syntax *syn,
         }
     }
 #endif
-    ensure_structure(syn);
     uint32_t line;
     editor_text_locate(syn->source, offset, &line, NULL);
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, line, line + 1);
     bool found = false;
     uint32_t best_span = UINT32_MAX;
-    for (size_t i = 0; i < syn->sym_count; i++) {
-        const struct wsap_symbol *s = &syn->symbols[i];
+    for (size_t i = 0; i < outline.symbol_count; i++) {
+        const struct wsap_symbol *s = &outline.symbols[i];
         if (line >= s->start_line && line <= s->end_line) {
             uint32_t span = s->end_line - s->start_line;
             if (!found || span < best_span) {

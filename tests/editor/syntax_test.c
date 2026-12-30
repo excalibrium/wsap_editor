@@ -830,6 +830,38 @@ static uint32_t next_random(uint32_t *state)
     return *state >> 8;
 }
 
+/* The range can include extra entries. Every overlapping entry must
+ * preserve its name, position, depth, and order in the complete outline. */
+static void check_outline_slice(struct wsap_syntax *syn, struct wsap_syntax *fresh,
+                                uint32_t first, uint32_t after)
+{
+    struct wsap_syntax_outline all = wsap_syntax_outline_for_lines(syn, 0, UINT32_MAX);
+    struct wsap_syntax_outline part = wsap_syntax_outline_for_lines(fresh, first, after);
+    size_t j = 0;
+    for (size_t i = 0; i < all.fold_count; ++i) {
+        const struct wsap_syntax_fold *a = &all.folds[i];
+        if (a->end_line < first || a->start_line >= after) continue;
+        while (j < part.fold_count && (part.folds[j].end_line < first ||
+                                       part.folds[j].start_line >= after)) ++j;
+        assert(j < part.fold_count);
+        const struct wsap_syntax_fold *b = &part.folds[j++];
+        assert(a->start_line == b->start_line && a->end_line == b->end_line &&
+               a->depth == b->depth && a->kind == b->kind);
+    }
+    j = 0;
+    for (size_t i = 0; i < all.symbol_count; ++i) {
+        const struct wsap_symbol *a = &all.symbols[i];
+        if (a->end_line < first || a->start_line >= after) continue;
+        while (j < part.symbol_count && (part.symbols[j].end_line < first ||
+                                         part.symbols[j].start_line >= after)) ++j;
+        assert(j < part.symbol_count);
+        const struct wsap_symbol *b = &part.symbols[j++];
+        assert(!strcmp(a->name, b->name) && a->kind == b->kind &&
+               a->start_line == b->start_line && a->end_line == b->end_line &&
+               a->start_col == b->start_col && a->depth == b->depth);
+    }
+}
+
 /* Requires the results of syn, which saw every edit, to equal those of a new
  * engine that sees only text. */
 static void check_same_as_new_parse(struct wsap_syntax *syn, enum wsap_lang lang,
@@ -857,6 +889,9 @@ static void check_same_as_new_parse(struct wsap_syntax *syn, enum wsap_lang lang
         at = end + 1;
     }
     if (structure) {
+        assert(!wsap_syntax_outline_for_lines(fresh, line, line).fold_count);
+        check_outline_slice(syn, fresh, line / 2, line / 2 + 1);
+        check_outline_slice(syn, fresh, line / 3, line - line / 4);
         static struct wsap_syntax_fold fa[4096], fb[4096];
         size_t nf = wsap_syntax_folds(syn, fa, 4096);
         assert(nf == wsap_syntax_folds(fresh, fb, 4096) && nf <= 4096);
