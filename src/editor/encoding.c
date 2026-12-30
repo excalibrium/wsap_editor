@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "editor/encoding.h"
+#include "editor/utf8.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -38,49 +39,6 @@ const char *editor_encoding_name(enum editor_encoding encoding)
     return "UTF-8";
 }
 
-/* Reads one UTF-8 sequence. Returns its byte count, or 0 when the sequence is
- * not valid. */
-static size_t utf8_decode_one(const char *bytes, size_t length, uint32_t *code)
-{
-    const unsigned char *b = (const unsigned char *)bytes;
-    if (length == 0)
-        return 0;
-    uint32_t lead = b[0];
-    if (lead < 0x80) {
-        *code = lead;
-        return 1;
-    }
-    size_t count;
-    uint32_t value;
-    uint32_t minimum;
-    if ((lead & 0xE0) == 0xC0) {
-        count = 2;
-        value = lead & 0x1F;
-        minimum = 0x80;
-    } else if ((lead & 0xF0) == 0xE0) {
-        count = 3;
-        value = lead & 0x0F;
-        minimum = 0x800;
-    } else if ((lead & 0xF8) == 0xF0) {
-        count = 4;
-        value = lead & 0x07;
-        minimum = 0x10000;
-    } else {
-        return 0;
-    }
-    if (length < count)
-        return 0;
-    for (size_t i = 1; i < count; i++) {
-        if ((b[i] & 0xC0) != 0x80)
-            return 0;
-        value = (value << 6) | (b[i] & 0x3F);
-    }
-    if (value < minimum || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF))
-        return 0;
-    *code = value;
-    return count;
-}
-
 /* Writes one code point as UTF-8. Returns the byte count. */
 static size_t utf8_encode_one(char *out, uint32_t code)
 {
@@ -112,18 +70,12 @@ bool editor_encoding_utf8_valid(const char *bytes, size_t length)
         return length == 0;
     size_t offset = 0;
     while (offset < length) {
-        /* Most source text is ASCII. Skip whole words without requiring
-         * alignment, and decode individually at non-ASCII characters. */
-        if (length - offset >= sizeof(uint64_t)) {
-            uint64_t word;
-            memcpy(&word, bytes + offset, sizeof(word));
-            if (!(word & UINT64_C(0x8080808080808080))) {
-                offset += sizeof(word);
-                continue;
-            }
+        if ((unsigned char)bytes[offset] < 128) {
+            offset += editor_ascii_prefix(bytes + offset, length - offset);
+            if (offset == length) break;
         }
         uint32_t code;
-        size_t used = utf8_decode_one(bytes + offset, length - offset, &code);
+        size_t used = editor_utf8_decode(bytes + offset, length - offset, &code);
         if (used == 0)
             return false;
         offset += used;
@@ -137,30 +89,22 @@ static bool has_prefix(const char *bytes, size_t length, const char *prefix,
     return length >= prefix_length && memcmp(bytes, prefix, prefix_length) == 0;
 }
 
-/* Counts the NUL bytes in the last position of a pair. UTF-16 text that is
- * mostly ASCII has a NUL in most odd positions. */
-static bool looks_like_utf16_le(const char *bytes, size_t length, size_t skip)
+/* A majority of NUL bytes in either half of the pairs requires at
+ * least one NUL in the first half of the file. Ignore an unpaired byte. */
+static enum editor_encoding utf16_without_bom(const char *bytes, size_t length)
 {
-    size_t zero = 0;
-    size_t pairs = 0;
-    for (size_t i = skip + 1; i < length; i += 2) {
-        pairs++;
-        if (bytes[i] == '\0')
-            zero++;
+    size_t pairs = length / 2;
+    size_t threshold = pairs / 2;
+    if (!memchr(bytes, 0, 2 * (pairs - threshold)))
+        return EDITOR_ENCODING_UTF8;
+    size_t even = 0, odd = 0;
+    for (size_t i = 0; i < pairs; ++i) {
+        even += bytes[2 * i] == 0;
+        odd += bytes[2 * i + 1] == 0;
     }
-    return pairs > 0 && zero * 2 > pairs;
-}
-
-static bool looks_like_utf16_be(const char *bytes, size_t length, size_t skip)
-{
-    size_t zero = 0;
-    size_t pairs = 0;
-    for (size_t i = skip; i + 1 < length; i += 2) {
-        pairs++;
-        if (bytes[i] == '\0')
-            zero++;
-    }
-    return pairs > 0 && zero * 2 > pairs;
+    if (odd > threshold) return EDITOR_ENCODING_UTF16_LE;
+    if (even > threshold) return EDITOR_ENCODING_UTF16_BE;
+    return EDITOR_ENCODING_UTF8;
 }
 
 /* Selects Windows-1252 when a byte in 0x80 to 0x9F is a printable
@@ -207,14 +151,9 @@ struct editor_encoding_info editor_encoding_detect(const char *bytes, size_t len
         info.bom = true;
         return info;
     }
-    if (looks_like_utf16_le(bytes, length, 0)) {
-        info.encoding = EDITOR_ENCODING_UTF16_LE;
+    info.encoding = utf16_without_bom(bytes, length);
+    if (info.encoding != EDITOR_ENCODING_UTF8)
         return info;
-    }
-    if (looks_like_utf16_be(bytes, length, 0)) {
-        info.encoding = EDITOR_ENCODING_UTF16_BE;
-        return info;
-    }
     if (editor_encoding_utf8_valid(bytes, length))
         return info;
     return single_byte_info(bytes, length);
@@ -351,7 +290,7 @@ static char *decode_utf8(const char *bytes, size_t length, size_t *out_length,
     struct byte_buffer buffer = {0};
     for (size_t offset = 0; offset < length;) {
         uint32_t code;
-        size_t used = utf8_decode_one(bytes + offset, length - offset, &code);
+        size_t used = editor_utf8_decode(bytes + offset, length - offset, &code);
         if (used == 0) {
             code = 0xFFFD;
             used = 1;
@@ -501,7 +440,7 @@ char *editor_encoding_encode(const char *utf8, size_t length,
     }
     for (size_t offset = 0; offset < length;) {
         uint32_t code = 0xFFFD;
-        size_t used = utf8_decode_one(utf8 + offset, length - offset, &code);
+        size_t used = editor_utf8_decode(utf8 + offset, length - offset, &code);
         if (used == 0)
             used = 1;
         offset += used;

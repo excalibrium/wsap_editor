@@ -5,6 +5,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "editor/position.h"
 #include "editor/text.h"
@@ -131,6 +132,26 @@ static void test_line_terminator(void)
     editor_text_destroy(text);
 }
 
+static void test_fragmented_long_line(void)
+{
+    struct editor_text *text = editor_text_create();
+    char bytes[2048];
+    memset(bytes, 'x', sizeof(bytes));
+    assert(editor_text_set(text, bytes, sizeof(bytes)));
+    assert(editor_text_insert(text, 512, "😀", 4));
+    assert(editor_text_insert(text, 9, "é", 2));
+    for (uint32_t i = 0; i <= sizeof(bytes); ++i) {
+        uint64_t offset = i + 2 * (i >= 9) + 4 * (i >= 512);
+        struct editor_position utf16 = position(text, offset, EDITOR_COLUMN_UTF16);
+        struct editor_position utf32 = position(text, offset, EDITOR_COLUMN_UTF32);
+        assert(utf16.character == i + (i >= 9) + 2 * (i >= 512));
+        assert(utf32.character == i + (i >= 9) + (i >= 512));
+        assert(offset_at(text, utf16, EDITOR_COLUMN_UTF16) == offset);
+        assert(offset_at(text, utf32, EDITOR_COLUMN_UTF32) == offset);
+    }
+    editor_text_destroy(text);
+}
+
 static void test_invalid_bytes(void)
 {
     /* A byte that is not UTF-8 counts as one character. */
@@ -169,6 +190,7 @@ int main(void)
     test_two_byte_code_point();
     test_surrogate_pair();
     test_line_terminator();
+    test_fragmented_long_line();
     test_invalid_bytes();
     test_round_trip();
     printf("PASS: editor position tests\n");

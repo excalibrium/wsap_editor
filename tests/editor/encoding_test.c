@@ -290,8 +290,39 @@ static void test_windows_1252_save_keeps_byte(const char *directory)
     editor_document_destroy(document);
 }
 
+static void test_utf16_detection(void)
+{
+    /* Exhaust both byte orders, the tie case, and an unpaired final byte. */
+    char bytes[14];
+    for (size_t n = 1; n <= sizeof(bytes); ++n) {
+        for (unsigned mask = 0; mask < 1u << n; ++mask) {
+            size_t odd = 0, even = 0;
+            for (size_t i = 0; i < n; ++i)
+                bytes[i] = mask & (1u << i) ? 'x' : 0;
+            for (size_t i = 0; i + 1 < n; i += 2) {
+                even += bytes[i] == 0;
+                odd += bytes[i + 1] == 0;
+            }
+            enum editor_encoding expected = odd * 2 > n / 2 ? EDITOR_ENCODING_UTF16_LE :
+                                            even * 2 > n / 2 ? EDITOR_ENCODING_UTF16_BE :
+                                            EDITOR_ENCODING_UTF8;
+            struct editor_encoding_info info = editor_encoding_detect(bytes, n);
+            assert(info.encoding == expected && !info.bom);
+        }
+    }
+}
+
 static void test_utf8_validity(void)
 {
+    char bytes[194];
+    memset(bytes, 'a', sizeof(bytes));
+    for (size_t i = 1; i < sizeof(bytes) - 1; ++i) {
+        bytes[i] = (char)0xc2;
+        assert(!editor_encoding_utf8_valid(bytes + 1, sizeof(bytes) - 1));
+        bytes[i + 1] = (char)0xa9;
+        assert(editor_encoding_utf8_valid(bytes + 1, sizeof(bytes) - 1));
+        bytes[i] = bytes[i + 1] = 'a';
+    }
     assert(editor_encoding_utf8_valid("ok", 2));
     assert(editor_encoding_utf8_valid("\xE2\x82\xAC", 3));
     assert(!editor_encoding_utf8_valid("\xFF", 1));
@@ -316,6 +347,7 @@ int main(void)
     test_windows_1252_unencodable_fails();
     test_windows_1252_undefined_byte_round_trip();
     test_windows_1252_save_keeps_byte(directory);
+    test_utf16_detection();
     test_utf8_validity();
     test_temp_dir_remove(directory);
     printf("editor encoding tests passed\n");
