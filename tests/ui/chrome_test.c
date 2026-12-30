@@ -8,6 +8,8 @@
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
+#include "ui/docking.h"
+#include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -76,15 +78,14 @@ static void check_workspace_scale(wsap_ide *ide)
         wui_tk_vec2i dot = wui_tk_widget_measure(tab->dirty_dot, limits);
         assert(dot.x == wui_tk_px(scale, 8) && dot.y == dot.x);
 
-        /* At the same width the inline menu leaves less room for the
-         * title when switching from a saved 14 px UI to the new default. */
+        /* A larger UI font needs more space for the inline menu. */
         ide->settings.ui_font_size = 14;
-        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 900, true);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1200, true);
         assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
         wsap_settings_zoom_ui(&ide->settings, 0);
-        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 900, true);
-        assert(!wui_tk_widget_is_hidden(ide->menu_strip) && ide->title_compact);
-        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1024, true);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1200, true);
+        assert(wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1440, true);
         assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
         wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 360, true);
         assert(wui_tk_widget_is_hidden(ide->menu_strip) && ide->title_compact);
@@ -100,6 +101,105 @@ static void mount_workspace(wsap_ide *ide, wui_tk_surface *surface,
     wui_tk_surface_set_sheet(surface, sheet);
     wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
     assert(wui_tk_surface_set_root(surface, ide->ui_root));
+}
+
+static void click_title(wui_tk_surface *surface, wui_tk_widget *button)
+{
+    wui_tk_rect2i r = wui_tk_widget_bounds(button);
+    wui_tk_vec2i pos = { r.x + r.width / 2, r.y + r.height / 2 };
+    assert(wui_tk_surface_hit_test(surface, pos) == button);
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY, .pos = pos,
+    }, 1);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    wui_tk_surface_prepare(surface);
+}
+
+static void test_title_actions(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_css_sheet sheet = {0};
+    mount_workspace(&ide, &surface, &sheet, 1);
+    int widths[] = {360, 580, 960, 1280, 1600, 2560};
+    float scales[] = {1, 1.25f, 2};
+    int order[] = {WSAP_DOCK_LEFT, WSAP_DOCK_BOTTOM, WSAP_DOCK_RIGHT};
+    for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); s++) {
+        float scale = scales[s];
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){.dpi_scale = scale});
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+            int width = widths[i], px = wui_tk_px(scale, width);
+            wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, width, false);
+            wui_tk_surface_resize(&surface, (wui_tk_vec2i){px, wui_tk_px(scale, 700)});
+            wui_tk_surface_prepare(&surface);
+            wui_tk_rect2i search = ide.title_search->bounds;
+            assert(search.width >= wui_tk_px(scale, 28));
+            if (width >= 580) {
+                assert(abs(2 * search.x + search.width - px) <= 4);
+                assert(wui_tk_label_widget(ide.title_label)->bounds.width > 0);
+            }
+            assert(ide.title_back->bounds.x < ide.title_forward->bounds.x);
+            assert(wui_tk_rect2i_end(ide.title_forward->bounds).x <= search.x);
+            int end = wui_tk_rect2i_end(search).x;
+            for (int j = 0; j < 3; j++) {
+                wui_tk_widget *button = wui_tk_button_widget(ide.title_docks[order[j]]);
+                assert(button->bounds.x >= end);
+                end = wui_tk_rect2i_end(button->bounds).x;
+            }
+            assert(end <= px);
+            if (!ide.controls_on_left && ide.maximize_btn) {
+                assert(ide.window_controls->bounds.x >= end);
+                assert(wui_tk_rect2i_end(ide.window_controls->bounds).x <= px);
+            }
+        }
+    }
+    assert(wui_tk_widget_is_disabled(ide.title_back));
+    assert(wui_tk_widget_is_disabled(ide.title_forward));
+    char paths[2][PATH_MAX];
+    test_path_join(paths[0], PATH_MAX, root, "nav-first.txt");
+    test_path_join(paths[1], PATH_MAX, root, "nav-second.txt");
+    for (int i = 0; i < 2; i++) {
+        test_write_string(paths[i], "jump\n");
+        assert(wsap_ide_open_file(&ide, paths[i], 1, 1));
+    }
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
+    wui_tk_surface_prepare(&surface);
+    assert(!wui_tk_widget_is_disabled(ide.title_back));
+    click_title(&surface, ide.title_back);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_is_disabled(ide.title_back));
+    assert(!wui_tk_widget_is_disabled(ide.title_forward));
+    click_title(&surface, ide.title_forward);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_ITEM, "0"));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
+    wui_tk_surface_prepare(&surface);
+    click_title(&surface, ide.title_back);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
+    ide.dock_active_panel[WSAP_DOCK_BOTTOM] = WSAP_PANEL_PROBLEMS;
+    for (int j = 0; j < 3; j++) {
+        int slot = order[j];
+        bool open = wsap_dock_is_open(&ide, slot);
+        click_title(&surface, wui_tk_button_widget(ide.title_docks[slot]));
+        wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
+        wui_tk_surface_prepare(&surface);
+        assert(wsap_dock_is_open(&ide, slot) != open);
+        assert(!!(ide.chrome_docks & (1u << slot)) != open);
+    }
+    assert(ide.dock_active_panel[WSAP_DOCK_BOTTOM] == WSAP_PANEL_PROBLEMS);
+    click_title(&surface, ide.title_search);
+    assert(ide.modal_kind == WSAP_MODAL_FILE_FINDER);
+    wsap_modals_close(&ide);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
 }
 
 static wui_tk_ui_event press_sash(wui_tk_surface *surface, wui_tk_widget *sash)
@@ -367,7 +467,7 @@ static void test_dock_resize(void)
     assert(ide.zoomed && ide.focused_dock < 0 && wui_tk_widget_has_focus(&file->editor->widget));
     assert(ide.settings.left_dock_open && wui_tk_widget_is_hidden(ide.dock_left));
     wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 680, true);
-    assert(!ide.chrome_left_dock_open);
+    assert(!(ide.chrome_docks & (1u << WSAP_DOCK_LEFT)));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK, NULL));
     assert(!ide.zoomed && !wui_tk_widget_is_hidden(ide.dock_left));
     assert(wui_tk_widget_is_hidden(ide.dock_right));
@@ -855,6 +955,7 @@ int main(void)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "chrome");
     test_env_isolate(root);
+    test_title_actions(root);
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     assert(!ide.settings.server_side_decorations);

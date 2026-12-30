@@ -10,7 +10,16 @@
 .ide-titlebar { flex-direction: row; align-items: center; width: grow; min-height: 36px; padding: 0 6px; gap: 2px; background: var(--panel); border-color: var(--border); border-bottom-width: 1px; overflow: hidden; flex-shrink: 0; }
 .ide-window-controls { flex-direction: row; align-items: center; gap: 2px; padding-left: 6px; flex-shrink: 0; }
 .ide-menu-strip { flex-direction: row; align-items: center; gap: 0; min-width: 0; flex-shrink: 1; overflow: hidden; }
-.ide-title-crumb { color: var(--muted); width: grow; min-width: 20px; padding: 0 12px; overflow: hidden; }
+.ide-title-side { flex-direction: row; align-items: center; gap: 2px; width: grow; min-width: 0; flex-shrink: 0; }
+.ide-title-tools { flex-direction: row; gap: 2px; align-items: center; padding-right: 7px; border-color: var(--border); border-right-width: 1px; margin-right: 5px; flex-shrink: 0; }
+.ide-title-slot { height: 27px; flex-shrink: 0; overflow: clip; }
+.ide-title-search { width: grow; height: grow; min-width: 0; background: var(--control-bg); border-width: 1px; border-color: var(--border); border-radius: 7px; padding: 0 6px; overflow: clip; transition-duration: 120ms; }
+.ide-title-search:hover { background: var(--control-hover-bg); border-color: var(--muted); }
+.ide-title-search:active, .ide-title-search:focus-visible { background: var(--control-active-bg); border-color: var(--accent); }
+.ide-title-content { flex-direction: row; align-items: center; justify-content: center; width: grow; height: grow; padding: 0 8px; min-width: 0; gap: 7px; }
+.ide-title-content .ide-row-icon { flex-shrink: 0; }
+.ide-title-crumb { color: var(--fg); min-width: 0; flex-shrink: 1; font-size: 13px; }
+.ide-titlebar .ide-icon-btn:disabled { opacity: 0.4; }
 .ide-menu-btn { padding: 3px 6px; border-width: 0; border-radius: 4px; color: var(--fg); background: transparent; flex-shrink: 0; transition-duration: 130ms; }
 .ide-menu-btn:hover { background: var(--control-hover-bg); color: var(--fg); }
 .ide-menu-btn:active { background: var(--control-active-bg); color: var(--fg); }

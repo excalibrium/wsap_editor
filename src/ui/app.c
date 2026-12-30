@@ -65,9 +65,6 @@ typedef struct wsap_app_ctx {
     uint64_t last_poll_ns;
     wsap_io_watch io_watches[WSAP_IDE_POLL_FD_MAX];
     size_t io_watch_count;
-    wui_tk_rect2i prev_drag;
-    bool prev_draggable;
-    bool has_prev_drag;
     const char *debug_socket;
     bool cpu_mode;
     bool quit_loop;
@@ -388,18 +385,19 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         wsap_terminal_view_collect_grids(wui_tk_yasl_ui_root(w), &grids);
     }
     if (workspace && main_surf) {
-        wui_tk_rect2i drag = wui_tk_widget_bounds(wui_tk_label_widget(ctx->ide.title_label));
-        drag.y = ctx->ide.titlebar->bounds.y;
-        drag.height = ctx->ide.titlebar->bounds.height;
-        bool draggable = ((info.state & YASL_STATE_CSD) || info.titlebar_height) &&
-                         !(info.state & YASL_STATE_FULLSCREEN) && !ctx->ide.modal_kind;
-        if (!ctx->has_prev_drag || ctx->prev_draggable != draggable ||
-            !wui_tk_rect2i_eq(ctx->prev_drag, drag)) {
-            wui_tk_yasl_window_set_titlebar_areas(w, &drag, draggable ? 1 : 0);
-            ctx->prev_drag = drag;
-            ctx->prev_draggable = draggable;
-            ctx->has_prev_drag = true;
+        wui_tk_rect2i areas[2];
+        int count = 0;
+        if (((info.state & YASL_STATE_CSD) || info.titlebar_height) &&
+            !(info.state & YASL_STATE_FULLSCREEN) && !ctx->ide.modal_kind) {
+            for (int i = 0; i < 2; i++) {
+                wui_tk_rect2i gap = wui_tk_widget_bounds(ctx->ide.title_drag[i]);
+                if (gap.width <= 0) continue;
+                gap.y = ctx->ide.titlebar->bounds.y;
+                gap.height = ctx->ide.titlebar->bounds.height;
+                areas[count++] = gap;
+            }
         }
+        wui_tk_yasl_window_set_titlebar_areas(w, areas, count);
     }
 
     wui_tk_yasl_ui_frame ui = { 0 };

@@ -536,6 +536,7 @@ typedef struct wsap_ide {
     /* Navigation and closed tab history. */
     wsap_nav_entry *nav_hist;
     size_t nav_count;
+    size_t nav_capacity;
     size_t nav_pos;
     wsap_closed_tab *closed_tabs;
     size_t closed_count;
@@ -686,8 +687,13 @@ typedef struct wsap_ide {
     wui_tk_widget *menu_toggle;
     wui_tk_widget *window_controls;
     wui_tk_button *maximize_btn;
-    wui_tk_button *title_sidebar_btn;
-    wui_tk_widget *title_term_btn;
+    wui_tk_widget *title_drag[2];
+    wui_tk_widget *title_search;
+    wui_tk_widget *title_tools;
+    wui_tk_widget *title_back;
+    wui_tk_widget *title_forward;
+    wui_tk_button *title_docks[3];
+    bool controls_on_left;
     wui_tk_widget *status_left;
     wui_tk_label *status_branch;
     wui_tk_label *status_errors;
@@ -728,7 +734,9 @@ typedef struct wsap_ide {
     unsigned chrome_state;
     int chrome_width;
     bool chrome_transparent;
-    bool chrome_left_dock_open;
+    unsigned chrome_docks;
+    bool chrome_back;
+    bool chrome_forward;
     float chrome_ui_font_size;
     int chrome_overlay_h;
     int chrome_overlay_ctrl_r;
@@ -949,7 +957,10 @@ void wsap_ide_close_all_tabs(wsap_ide *ide, wsap_pane *pane);
 void wsap_ide_reopen_closed_tab(wsap_ide *ide);
 /* Toggles the pin on an open tab and schedules a session save. */
 void wsap_ide_toggle_tab_pin(wsap_ide *ide, wsap_tab *tab);
+/* Activates a tab without recording a navigation stop. */
 void wsap_ide_activate_tab(wsap_ide *ide, wsap_pane *pane, size_t index);
+/* Visits a tab selected by the user and records the cursor positions for Back and Forward. */
+void wsap_ide_visit_tab(wsap_ide *ide, wsap_pane *pane, size_t index);
 void wsap_ide_swap_tab(wsap_ide *ide, wsap_pane *pane, int delta);
 /* Splits the active pane and returns its new tab, or NULL on failure. */
 wsap_tab *wsap_ide_split_pane(wsap_ide *ide, wsap_split_dir dir, bool insert_before);
@@ -1067,6 +1078,7 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
 void wsap_ide_close_folder(wsap_ide *ide, size_t root_index);
 void wsap_ide_close_all_folders(wsap_ide *ide);
 void wsap_ide_request_open_dialog(wsap_ide *ide, bool folder);
+/* Updates the window title and the file name in the search button. */
 void wsap_ide_update_title(wsap_ide *ide);
 /* Builds the title bar in ui_root before the body is appended. */
 void wsap_ide_build_titlebar(wsap_ide *ide);

@@ -31,9 +31,10 @@ static void toggle_maximize(wui_tk_button *button, void *ud)
         ? YASL_REQUEST_RESTORE : YASL_REQUEST_MAXIMIZE);
 }
 
-static void build_controls(wsap_ide *ide, const wui_tk_window_decoration_layout *layout)
+static void build_controls(wsap_ide *ide, wui_tk_widget *parent,
+                           const wui_tk_window_decoration_layout *layout)
 {
-    wui_tk_widget *row = wui_tk_row_new(ide->titlebar);
+    wui_tk_widget *row = wui_tk_row_new(parent);
     ide->window_controls = row;
     wui_tk_widget_set_class(row, "ide-window-controls");
     wui_tk_widget_set_hidden(row, true);
@@ -103,14 +104,15 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
     ide->titlebar = bar;
     wui_tk_widget_set_class(bar, "ide-titlebar");
     wui_tk_window_decoration_layout layout = wui_tk_chrome_detect_layout();
-    if (layout.on_left) build_controls(ide, &layout);
-    ide->title_sidebar_btn = icon_button(ide, bar, "Toggle Sidebar", WSAP_ICON_SIDEBAR,
-                                         WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK);
-    wui_tk_button *menu = icon_button(ide, bar, "Application Menu", WSAP_ICON_MENU, WSAP_ACT_NONE);
+    ide->controls_on_left = layout.on_left;
+    wui_tk_widget *left = wui_tk_row_new(bar);
+    wui_tk_widget_set_class(left, "ide-title-side");
+    if (layout.on_left) build_controls(ide, left, &layout);
+    wui_tk_button *menu = icon_button(ide, left, "Application Menu", WSAP_ICON_MENU, WSAP_ACT_NONE);
     wui_tk_button_on_click(menu, open_menu, ide);
     ide->menu_toggle = wui_tk_button_widget(menu);
     wui_tk_widget_set_hidden(ide->menu_toggle, true);
-    ide->menu_strip = wui_tk_row_new(bar);
+    ide->menu_strip = wui_tk_row_new(left);
     wui_tk_widget_set_class(ide->menu_strip, "ide-menu-strip");
     for (int i = 0; i < WSAP_APP_MENU_COUNT; ++i) {
         wui_tk_button *b = wui_tk_button_new(ide->menu_strip, wsap_app_menu_names[i]);
@@ -122,19 +124,98 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
         wui_tk_widget_set_event_handler(widget, switch_menu, ide);
         wui_tk_button_on_click(b, open_menu, ide);
     }
-    ide->title_label = wui_tk_label_new(bar, "wsap_editor");
+    ide->title_drag[0] = wui_tk_row_new(left);
+    wui_tk_widget_set_class(ide->title_drag[0], "ide-spacer");
+    ide->title_back = wui_tk_button_widget(icon_button(
+        ide, left, "Go Back", WSAP_ICON_ARROW_LEFT, WSAP_ACT_PANE_GO_BACK));
+    ide->title_forward = wui_tk_button_widget(icon_button(
+        ide, left, "Go Forward", WSAP_ICON_ARROW_RIGHT, WSAP_ACT_PANE_GO_FORWARD));
+
+    wui_tk_widget *slot = wui_tk_stack_new(bar);
+    wui_tk_widget_set_class(slot, "ide-title-slot");
+    wui_tk_button *search = wui_tk_button_new(slot, "");
+    wui_tk_button_set_action_id(search, WSAP_ACT_FILE_FINDER_TOGGLE);
+    ide->title_search = wui_tk_button_widget(search);
+    wui_tk_widget_set_class(ide->title_search, "ide-title-search");
+    wui_tk_widget_set_accessible_name(ide->title_search, "Search files and commands");
+    wui_tk_widget_set_tooltip(ide->title_search, "Search files and commands");
+    wui_tk_widget *content = wui_tk_row_new(slot);
+    wui_tk_widget_set_class(content, "ide-title-content");
+    wui_tk_widget_set_pointer_transparent(content, true);
+    wsap_icon_add_widget(ide->icon_cache, content, WSAP_ICON_SEARCH, ide->theme->fg_muted,
+                         16, "ide-row-icon");
+    ide->title_label = wui_tk_label_new(content, "wsap_editor");
+    wui_tk_label_set_wrap(ide->title_label, WUI_TK_LABEL_ELLIPSIS);
     wui_tk_widget_set_class(wui_tk_label_widget(ide->title_label), "ide-title-crumb");
-    ide->title_term_btn = wui_tk_button_widget(icon_button(ide,
-        bar, "Toggle Terminal Panel", WSAP_ICON_FILE_TERMINAL, WSAP_ACT_TERMINAL_PANEL_TOGGLE));
-    icon_button(ide, bar, "Command Palette", WSAP_ICON_PALETTE, WSAP_ACT_COMMAND_PALETTE_TOGGLE);
-    icon_button(ide, bar, "Settings", WSAP_ICON_FILE_GEAR, WSAP_ACT_ZED_OPEN_SETTINGS);
-    if (!layout.on_left) build_controls(ide, &layout);
+
+    wui_tk_widget *right = wui_tk_row_new(bar);
+    wui_tk_widget_set_class(right, "ide-title-side");
+    ide->title_drag[1] = wui_tk_row_new(right);
+    wui_tk_widget_set_class(ide->title_drag[1], "ide-spacer");
+    ide->title_tools = wui_tk_row_new(right);
+    wui_tk_widget_set_class(ide->title_tools, "ide-title-tools");
+    icon_button(ide, ide->title_tools, "Command Palette", WSAP_ICON_PALETTE, WSAP_ACT_COMMAND_PALETTE_TOGGLE);
+    icon_button(ide, ide->title_tools, "Settings", WSAP_ICON_FILE_GEAR, WSAP_ACT_ZED_OPEN_SETTINGS);
+    ide->title_docks[WSAP_DOCK_LEFT] = icon_button(ide, right, "Toggle Primary Side Bar",
+        WSAP_ICON_SIDEBAR, WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK);
+    ide->title_docks[WSAP_DOCK_BOTTOM] = icon_button(ide, right, "Toggle Bottom Panel",
+        WSAP_ICON_PANEL, WSAP_ACT_WORKSPACE_TOGGLE_BOTTOM_DOCK);
+    ide->title_docks[WSAP_DOCK_RIGHT] = icon_button(ide, right, "Toggle Secondary Side Bar",
+        WSAP_ICON_RIGHT_SIDEBAR, WSAP_ACT_WORKSPACE_TOGGLE_RIGHT_DOCK);
+    if (!layout.on_left) build_controls(ide, right, &layout);
     ide->chrome_cache_valid = false;
+}
+
+static void size_titlebar(wsap_ide *ide, int width, bool controls_hidden, int overlay_ctrl_r)
+{
+    enum { button = 28, window_buttons = 98, tools = 64, inset = 8, min_gap = 10 };
+    int controls = controls_hidden ? 0 : window_buttons;
+    if (overlay_ctrl_r > 0 && ide->window) {
+        double scale = wui_tk_yasl_window_scale(ide->window);
+        if (scale > 0) controls = (int)(overlay_ctrl_r / scale + 0.5);
+    }
+    int left = ide->controls_on_left ? controls : 0;
+    int right = 3 * button + (ide->controls_on_left ? 0 : controls);
+    bool hide_tools = width < 640;
+    bool hide_nav = width < 340;
+    if (!hide_tools) right += tools;
+    if (!hide_nav) left += 2 * button;
+    int menu_width = (int)(ide->settings.ui_font_size * 22.0f) + WSAP_APP_MENU_COUNT * 12;
+    bool compact = !ide->native_menu && width < 2 * (left + menu_width + inset + min_gap) + 224;
+    if (!ide->native_menu) left += compact ? button : menu_width;
+    /* Reserve both side groups before centering the search field. At small
+     * widths the window controls can take more than half of the title bar. */
+    int side = wui_tk_max_i32(left, right) + inset + min_gap;
+    int field = wui_tk_min_i32(wui_tk_min_i32(width / 3, 560), width - 2 * side);
+    bool hide_title = field < 104;
+    if (hide_title) field = 32;
+    int remaining = width - field - 2 * inset;
+    int left_width = wui_tk_max_i32(left, wui_tk_min_i32(remaining / 2, remaining - right - min_gap));
+    wui_tk_widget_set_fixed_size(ide->title_search->parent, (wui_tk_vec2i){ field, 0 });
+    wui_tk_widget_set_fixed_size(ide->title_drag[0]->parent, (wui_tk_vec2i){ left_width, 0 });
+    wui_tk_widget_set_hidden(ide->title_tools, hide_tools);
+    wui_tk_widget_set_hidden(ide->title_back, hide_nav);
+    wui_tk_widget_set_hidden(ide->title_forward, hide_nav);
+    if (!ide->chrome_cache_valid || ide->chrome_compact != compact) {
+        wui_tk_widget_set_hidden(ide->menu_strip, ide->native_menu || compact);
+        wui_tk_widget_set_hidden(ide->menu_toggle, !compact);
+    }
+    if (ide->title_compact != hide_title) {
+        ide->title_compact = hide_title;
+        wui_tk_widget_set_hidden(wui_tk_label_widget(ide->title_label), hide_title);
+        wsap_ide_update_title(ide);
+    }
+    ide->chrome_compact = compact;
 }
 
 void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transparent)
 {
-    bool left_open = wsap_dock_is_open(ide, WSAP_DOCK_LEFT);
+    if (!ide || !ide->title_search) return;
+    unsigned docks = (unsigned)wsap_dock_is_open(ide, WSAP_DOCK_LEFT) << WSAP_DOCK_LEFT |
+                     (unsigned)wsap_dock_is_open(ide, WSAP_DOCK_BOTTOM) << WSAP_DOCK_BOTTOM |
+                     (unsigned)wsap_dock_is_open(ide, WSAP_DOCK_RIGHT) << WSAP_DOCK_RIGHT;
+    bool back = ide->nav_pos > 1;
+    bool forward = ide->nav_pos > 0 && ide->nav_pos < ide->nav_count;
     float ui_font_size = ide->settings.ui_font_size;
     wui_tk_yasl_titlebar overlay = ide->window
         ? wui_tk_yasl_window_titlebar(ide->window)
@@ -146,7 +227,7 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
         ide->chrome_state == state &&
         ide->chrome_width == width &&
         ide->chrome_transparent == transparent &&
-        ide->chrome_left_dock_open == left_open &&
+        ide->chrome_docks == docks && ide->chrome_back == back && ide->chrome_forward == forward &&
         ide->chrome_ui_font_size == ui_font_size &&
         ide->chrome_overlay_h == overlay_h &&
         ide->chrome_overlay_ctrl_r == overlay_ctrl_r) {
@@ -158,19 +239,30 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
     bool maximized = (state & YASL_STATE_MAXIMIZED) != 0;
     bool rounded = transparent && csd && !maximized && !(state & YASL_STATE_TILED);
     bool controls_hidden = !csd && !overlay_h;
-    int menu_width = (int)(ui_font_size * 36.0f) + (csd || overlay_h ? 220 : 136);
-    bool compact = !ide->native_menu && width < menu_width;
-    bool hide_title = width < 420 || (!ide->native_menu && !compact && width < menu_width + 120);
+    if (!ide->chrome_cache_valid || ide->chrome_width != width ||
+        ide->chrome_ui_font_size != ui_font_size ||
+        ide->chrome_controls_hidden != controls_hidden ||
+        ide->chrome_overlay_ctrl_r != overlay_ctrl_r) {
+        size_titlebar(ide, width, controls_hidden, overlay_ctrl_r);
+    }
+    wui_tk_widget_set_disabled(ide->title_back, !back);
+    wui_tk_widget_set_disabled(ide->title_forward, !forward);
 
     ide->fullscreen = fullscreen;
     if (!ide->chrome_cache_valid || ide->chrome_rounded != rounded) {
         wui_tk_widget_set_class(ide->ui_root, rounded ? "ide-root floating" : "ide-root");
     }
-    if (!ide->chrome_cache_valid || ide->chrome_left_dock_open != left_open) {
-        wsap_icon_set_button(ide->icon_cache, ide->title_sidebar_btn,
-                             left_open ? WSAP_ICON_SIDEBAR : WSAP_ICON_SIDEBAR_OFF);
-        wui_tk_widget_set_class(wui_tk_button_widget(ide->title_sidebar_btn), left_open
-                                 ? "ide-icon-btn active" : "ide-icon-btn");
+    static const wsap_icon_id icons[][2] = {
+        [WSAP_DOCK_LEFT] = { WSAP_ICON_SIDEBAR_OFF, WSAP_ICON_SIDEBAR },
+        [WSAP_DOCK_RIGHT] = { WSAP_ICON_RIGHT_SIDEBAR_OFF, WSAP_ICON_RIGHT_SIDEBAR },
+        [WSAP_DOCK_BOTTOM] = { WSAP_ICON_PANEL_OFF, WSAP_ICON_PANEL },
+    };
+    for (int i = 0; i < 3; i++) {
+        if (ide->chrome_cache_valid && !((ide->chrome_docks ^ docks) & (1u << i))) continue;
+        bool open = (docks & (1u << i)) != 0;
+        wsap_icon_set_button(ide->icon_cache, ide->title_docks[i], icons[i][open]);
+        wui_tk_widget_set_class(wui_tk_button_widget(ide->title_docks[i]),
+                                open ? "ide-icon-btn active" : "ide-icon-btn");
     }
     if (!ide->chrome_cache_valid || ide->chrome_controls_hidden != controls_hidden) {
         wui_tk_widget_set_hidden(ide->window_controls, controls_hidden);
@@ -187,25 +279,17 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
         wsap_icon_set_button(ide->icon_cache, ide->maximize_btn,
                              maximized ? WSAP_ICON_RESTORE : WSAP_ICON_MAXIMIZE);
     }
-    if (!ide->chrome_cache_valid || ide->chrome_compact != compact) {
-        wui_tk_widget_set_hidden(ide->menu_strip, ide->native_menu || compact);
-        wui_tk_widget_set_hidden(ide->menu_toggle, !compact);
-    }
-    if (ide->title_compact != hide_title) {
-        ide->title_compact = hide_title;
-        wsap_ide_update_title(ide);
-    }
-
     ide->chrome_cache_valid = true;
     ide->chrome_state = state;
     ide->chrome_width = width;
     ide->chrome_transparent = transparent;
-    ide->chrome_left_dock_open = left_open;
+    ide->chrome_docks = docks;
+    ide->chrome_back = back;
+    ide->chrome_forward = forward;
     ide->chrome_ui_font_size = ui_font_size;
     ide->chrome_overlay_h = overlay_h;
     ide->chrome_overlay_ctrl_r = overlay_ctrl_r;
     ide->chrome_rounded = rounded;
     ide->chrome_controls_hidden = controls_hidden;
     ide->chrome_maximized = maximized;
-    ide->chrome_compact = compact;
 }

@@ -2341,7 +2341,7 @@ static void activate_focused_item(wsap_ide *ide, size_t index)
 {
     if (index >= wsap_focused_tab_count(ide)) return;
     int dock = focused_dock(ide);
-    if (dock < 0) wsap_ide_activate_tab(ide, ide->active_pane, index);
+    if (dock < 0) wsap_ide_visit_tab(ide, ide->active_pane, index);
     else if (ide->dock_active_panel[dock] == WSAP_PANEL_TERMINAL)
         wsap_ide_select_dock_terminal(ide, index);
     else wsap_ide_focus_dock_panel(ide, ide->dock_panels[dock][index]);

@@ -5259,7 +5259,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         wsap_pane *pane;
         size_t idx;
         if (wsap_ide_tab_by_id(ide, tab_id, &pane, &idx)) {
-            wsap_ide_activate_tab(ide, pane, idx);
+            wsap_ide_visit_tab(ide, pane, idx);
             ok = true;
         }
         break;
