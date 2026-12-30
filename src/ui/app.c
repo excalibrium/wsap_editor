@@ -427,82 +427,61 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
     }
     wui_tk_damage dmg = { 0 };
     bool presented;
-    if (use_gpu) {
+    if (main_surf && render->renderer) {
         wui_tk_grid_frame gf = {
             .ui = ui.scene,
             .ui_font = ui.font,
             .ui_damage = &ui.damage,
             .base = ui.background,
             .repaint = ui.repaint,
-            .cpu_only = false,
+            .cpu_only = !use_gpu,
             .grid_slots = grids.count ? grids.views : NULL,
             .grid_slot_count = grids.count,
         };
-        wui_tk_grid_result res = wui_tk_renderer_draw_grid(render->renderer, &frame->target, &gf);
-        dmg = res.damage;
-        presented = res.presented;
-        if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
-    } else if (main_surf && render->renderer) {
-        uint32_t *pixels = frame->target.pixels;
-        if (!pixels && frame->target.acquire_pixels) {
-            pixels = frame->target.acquire_pixels(frame->target.acquire_pixels_ud, sz);
-        }
-        presented = pixels != NULL;
-        if (pixels) {
+        wui_tk_framebuffer *target = &frame->target;
+        /* Wayland restores the previous commit into the acquired buffer.
+         * When it cannot, fresh forces the renderer to redraw all pixels.
+         * Always use the same history across both kinds of frame. */
+        if (use_gpu || (target->pixels && yasl_get_backend() == YASL_BACKEND_WAYLAND)) {
+            wui_tk_grid_result res = wui_tk_renderer_draw_grid(render->renderer, target, &gf);
+            dmg = res.damage;
+            presented = !use_gpu || res.presented;
+            render->cpu_shadow_valid = false;
+        } else {
+            /* Other CPU backends can supply a fresh target on every frame.
+             * Retain a canvas there to preserve incremental grid scrolling. */
+            uint32_t *pixels = target->pixels;
+            if (!pixels && target->acquire_pixels)
+                pixels = target->acquire_pixels(target->acquire_pixels_ud, sz);
             size_t total = (size_t)sz.x * (size_t)sz.y;
-            wui_tk_grid_frame gf = {
-                .ui = ui.scene,
-                .ui_font = ui.font,
-                .ui_damage = &ui.damage,
-                .base = ui.background,
-                .repaint = ui.repaint,
-                .cpu_only = true,
-                .grid_slots = grids.count ? grids.views : NULL,
-                .grid_slot_count = grids.count,
-            };
-            /* A window buffer contains the previous frame only when target.fresh is false, and
-             * that can change at each frame. The shadow canvas receives every frame, so
-             * ui.damage clipping and embedded grid row-key scrolling remain incremental. */
-            if (ensure_cpu_shadow(render, total)) {
-                bool shadow_fresh = !render->cpu_shadow_valid ||
-                                    !wui_tk_vec2i_eq(render->cpu_shadow_size, sz) ||
-                                    render->cpu_shadow_bg != ui.background;
-                gf.repaint = ui.repaint || shadow_fresh;
-                wui_tk_framebuffer shadow_fb = {
+            presented = pixels != NULL;
+            if (pixels && ensure_cpu_shadow(render, total)) {
+                gf.repaint |= !render->cpu_shadow_valid ||
+                              !wui_tk_vec2i_eq(render->cpu_shadow_size, sz) ||
+                              render->cpu_shadow_bg != ui.background;
+                wui_tk_framebuffer fb = {
                     .pixels = render->cpu_shadow,
                     .size = sz,
                     .fresh = gf.repaint,
                     .history = &render->cpu_history,
                 };
-                wui_tk_grid_result res =
-                    wui_tk_renderer_draw_grid(render->renderer, &shadow_fb, &gf);
+                dmg = wui_tk_renderer_draw_grid(render->renderer, &fb, &gf).damage;
                 render->cpu_shadow_size = sz;
                 render->cpu_shadow_bg = ui.background;
                 render->cpu_shadow_valid = true;
-                dmg = res.damage;
-                if (frame->target.fresh || gf.repaint || wui_tk_damage_is_all(&dmg)) {
+                if (target->fresh || gf.repaint || wui_tk_damage_is_all(&dmg))
                     memcpy(pixels, render->cpu_shadow, total * sizeof(*pixels));
-                } else {
+                else
                     copy_damage(pixels, render->cpu_shadow, sz, &dmg);
-                }
             } else {
-                wui_tk_rect2i full = { 0, 0, sz.x, sz.y };
-                wui_tk_framebuffer direct_fb = {
-                    .pixels = pixels,
-                    .size = sz,
-                    .fresh = true,
-                };
-                gf.repaint = true;
-                gf.ui_damage = NULL;
-                wui_tk_grid_result res =
-                    wui_tk_renderer_draw_grid(render->renderer, &direct_fb, &gf);
-                dmg = res.damage;
-                if (wui_tk_damage_is_empty(&dmg)) wui_tk_damage_add(&dmg, full);
+                render->cpu_shadow_valid = false;
+                if (pixels) {
+                    wui_tk_framebuffer fb = { .pixels = pixels, .size = sz, .fresh = true };
+                    dmg = wui_tk_renderer_draw_grid(render->renderer, &fb, &gf).damage;
+                }
             }
-            if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
-        } else {
-            render->cpu_shadow_valid = false;
         }
+        if (track_fps && dmg.count > 0) ctx->ide.fps_damage_rects = (uint32_t)dmg.count;
     } else {
         uint32_t *pixels = frame->target.pixels;
         if (!pixels && frame->target.acquire_pixels) {
