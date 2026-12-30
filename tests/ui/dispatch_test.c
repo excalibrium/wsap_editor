@@ -616,6 +616,11 @@ static void test_search_shortcuts(const char *root)
     assert(wui_tk_surface_dispatch(&surface, &star));
     wui_tk_ui_event find = make_key_press(WUI_TK_UI_KEY_CHAR, 'f', ACCEL);
     assert(wui_tk_surface_dispatch(&surface, &find));
+#ifndef __APPLE__
+    /* Ctrl+F scrolls by a page while Vim mode has the editor. */
+    assert(wui_tk_widget_has_focus(&tab->editor->widget));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DEPLOY, NULL));
+#endif
     assert(wui_tk_widget_has_focus(wui_tk_input_widget(pane->search_input)));
     assert(!strcmp(wui_tk_input_text(pane->search_input), "word"));
 
