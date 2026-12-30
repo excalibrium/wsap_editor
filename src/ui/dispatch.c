@@ -187,7 +187,7 @@ static void refresh_editor(wsap_ide *ide, wsap_editor_view *ev)
     wsap_editor_view_scroll_to_caret(ev);
     invalidate_widget(&ev->widget);
     if (ide) {
-        wsap_ide_update_statusbar(ide);
+        wsap_ide_update_editor_status(ide);
     }
 }
 

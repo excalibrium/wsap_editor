@@ -2012,6 +2012,46 @@ static void build_status_left(wsap_ide *ide)
     wui_tk_label_set_wrap(ide->status_message, WUI_TK_LABEL_ELLIPSIS);
 }
 
+static void update_position(wsap_ide *ide, const wsap_editor_view *ev, uint32_t line, uint64_t col)
+{
+    char pos_buf[64];
+    snprintf(pos_buf, sizeof(pos_buf), "Ln %u, Col %llu",
+             line + 1u, (unsigned long long)(col + 1u));
+    if (ide->status_pos_lbl) wui_tk_label_set_text(ide->status_pos_lbl, pos_buf);
+    if (ide->status_pos_btn) wui_tk_widget_set_hidden(ide->status_pos_btn, false);
+    if (ide->status_cursors_btn && ide->status_cursors_lbl) {
+        bool multi = ev->cursors.count > 1u;
+        wui_tk_widget_set_hidden(ide->status_cursors_btn, !multi);
+        if (multi) {
+            char cur_buf[48];
+            snprintf(cur_buf, sizeof(cur_buf), "%zu cursors", ev->cursors.count);
+            wui_tk_label_set_text(ide->status_cursors_lbl, cur_buf);
+        }
+    }
+    const char *eol = editor_text_line_ending(editor_document_text(ev->doc)) == EDITOR_LINE_CRLF
+        ? "CRLF" : "LF";
+    if (ide->status_eol_lbl) wui_tk_label_set_text(ide->status_eol_lbl, eol);
+    if (ide->status_eol_btn) wui_tk_widget_set_hidden(ide->status_eol_btn, false);
+}
+
+/* Repository and diagnostic changes have their own notifications. A diff
+ * can change languages as the caret crosses a file boundary. */
+void wsap_ide_update_editor_status(wsap_ide *ide)
+{
+    if (!ide || !ide->status_right) return;
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    if (!ev || !ev->doc || tab->diff_view) {
+        wsap_ide_update_statusbar(ide);
+        return;
+    }
+    uint32_t line = 0;
+    uint64_t col = 0;
+    editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, &col);
+    update_position(ide, ev, line, col);
+    if (ide->settings.vim_mode) wsap_ide_sync_vim_statusbar(ide);
+}
+
 void wsap_ide_update_statusbar(wsap_ide *ide)
 {
     if (!ide) return;
@@ -2045,7 +2085,6 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
     wui_tk_widget_set_tooltip(ide->status_left, left_tip);
     wui_tk_widget_set_accessible_name(ide->status_left, left_tip);
 
-    char right[256];
     if (ev && ev->doc) {
         uint32_t line = 0u;
         uint64_t col = 0u;
@@ -2070,26 +2109,10 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
             }
             lang = lang_buf;
         }
-        const char *eol = editor_text_line_ending(editor_document_text(ev->doc)) == EDITOR_LINE_CRLF
-            ? "CRLF" : "LF";
         const char *enc = editor_encoding_name(editor_document_encoding(ev->doc).encoding);
         uint32_t tab_sz = ev->tab_size ? ev->tab_size : (ide->settings.tab_size ? ide->settings.tab_size : 4u);
 
-        char pos_buf[64];
-        snprintf(pos_buf, sizeof(pos_buf), "Ln %u, Col %llu",
-                 line + 1u, (unsigned long long)(col + 1u));
-        if (ide->status_pos_lbl) wui_tk_label_set_text(ide->status_pos_lbl, pos_buf);
-        if (ide->status_pos_btn) wui_tk_widget_set_hidden(ide->status_pos_btn, false);
-
-        if (ide->status_cursors_btn && ide->status_cursors_lbl) {
-            bool multi = ev->cursors.count > 1u;
-            wui_tk_widget_set_hidden(ide->status_cursors_btn, !multi);
-            if (multi) {
-                char cur_buf[48];
-                snprintf(cur_buf, sizeof(cur_buf), "%zu cursors", ev->cursors.count);
-                wui_tk_label_set_text(ide->status_cursors_lbl, cur_buf);
-            }
-        }
+        update_position(ide, ev, line, col);
         if (ide->status_indent_lbl) {
             char ind_buf[32];
             snprintf(ind_buf, sizeof(ind_buf), "%s: %u",
@@ -2099,8 +2122,6 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         if (ide->status_indent_btn) wui_tk_widget_set_hidden(ide->status_indent_btn, false);
         if (ide->status_enc_lbl) wui_tk_label_set_text(ide->status_enc_lbl, enc ? enc : "UTF-8");
         if (ide->status_enc_btn) wui_tk_widget_set_hidden(ide->status_enc_btn, false);
-        if (ide->status_eol_lbl) wui_tk_label_set_text(ide->status_eol_lbl, eol);
-        if (ide->status_eol_btn) wui_tk_widget_set_hidden(ide->status_eol_btn, false);
         if (ide->status_lang_lbl) wui_tk_label_set_text(ide->status_lang_lbl, lang);
         if (ide->status_lang_btn) wui_tk_widget_set_hidden(ide->status_lang_btn, false);
         if (ide->status_wrap_lbl) {
@@ -2118,7 +2139,6 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
             wui_tk_widget_set_hidden(ide->status_vim_btn, false);
         }
         if (ide->status_theme_btn) wui_tk_widget_set_hidden(ide->status_theme_btn, true);
-        snprintf(right, sizeof(right), "%s", ide->theme ? ide->theme->name : "One Dark");
     } else {
         if (ide->status_pos_btn) wui_tk_widget_set_hidden(ide->status_pos_btn, true);
         if (ide->status_cursors_btn) wui_tk_widget_set_hidden(ide->status_cursors_btn, true);
@@ -2133,9 +2153,8 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
             wui_tk_widget_set_hidden(ide->status_vim_btn, !ide->settings.vim_mode);
         }
         if (ide->status_theme_btn) wui_tk_widget_set_hidden(ide->status_theme_btn, false);
-        snprintf(right, sizeof(right), "%s", ide->theme ? ide->theme->name : "One Dark");
     }
-    wui_tk_label_set_text(ide->status_right, right);
+    wui_tk_label_set_text(ide->status_right, ide->theme ? ide->theme->name : "One Dark");
 }
 
 static bool editor_on_key_cb(void *ud, wsap_editor_view *ev, const wui_tk_key_event *key)
@@ -2181,8 +2200,10 @@ static void editor_on_change_cb(void *ud, wsap_editor_view *ev)
         schedule_lsp_doc_features(ide, tab, 250u);
     }
     wsap_buffer_search_changed(ide, ev);
-    if (ev == wsap_ide_active_editor(ide)) wsap_panels_outline_changed(ide);
-    wsap_ide_update_statusbar(ide);
+    if (ev == wsap_ide_active_editor(ide)) {
+        wsap_panels_outline_changed(ide);
+        wsap_ide_update_editor_status(ide);
+    }
 }
 
 static void editor_on_ctx_cb(void *ud, wsap_editor_view *ev, wui_tk_vec2i pos)
@@ -2393,8 +2414,8 @@ static void editor_on_caret_line_cb(void *ud, wsap_editor_view *ev, uint32_t lin
     if (ide->blame_status_line && ide->blame_status_line != (size_t)line + 1 &&
         ev == wsap_ide_active_editor(ide))
         wsap_ide_show_toast(ide, NULL, NULL);
-    else
-        wsap_ide_update_statusbar(ide);
+    else if (ev == wsap_ide_active_editor(ide))
+        wsap_ide_update_editor_status(ide);
 }
 
 static void editor_on_open_url_cb(void *ud, wsap_editor_view *ev, const char *url)

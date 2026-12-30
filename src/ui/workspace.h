@@ -783,7 +783,11 @@ bool wsap_ide_save_settings(wsap_ide *ide);
 bool wsap_ide_save_keymap(wsap_ide *ide);
 /* Applies Vim mode and the optional text objects without resetting an active mode. */
 void wsap_ide_sync_editor_vim(const wsap_ide *ide, wsap_editor_view *ev);
+/* Refreshes workspace and active tab information in the status bar. */
 void wsap_ide_update_statusbar(wsap_ide *ide);
+/* Updates the position, cursor count, line ending, and Vim status after
+ * an edit or cursor movement in the active editor. */
+void wsap_ide_update_editor_status(wsap_ide *ide);
 /* Updates the statusbar Vim mode badge when the active editor's mode changes. */
 void wsap_ide_sync_vim_statusbar(wsap_ide *ide);
 void wsap_ide_show_toast(wsap_ide *ide, const char *msg, const char *action_name);
