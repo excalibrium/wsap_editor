@@ -372,6 +372,53 @@ static void test_context_lifetime(void)
     wsap_keymap_destroy(km);
 }
 
+static bool count_lookup(const char *flag, void *user)
+{
+    ++*(unsigned *)user;
+    return !strcmp(flag, "Editor");
+}
+
+static void test_chord_index(void)
+{
+    wsap_keymap *km = wsap_keymap_create();
+    assert(km);
+    unsigned lookups = 0;
+    wsap_context_env env = { .has_flag = count_lookup, .user = &lookups };
+    wsap_keystroke prefix, next;
+    assert(wsap_keystroke_parse("ctrl-k", &prefix));
+    assert(wsap_keystroke_parse("backspace", &next));
+    for (size_t i = 0; i < 140; ++i) {
+        char keys[32];
+        snprintf(keys, sizeof(keys), "ctrl-k %c %c", (char)('a' + i / 10), (char)('0' + i % 10));
+        assert(wsap_keymap_add_binding(km, "Editor", keys, "editor::Copy", NULL, false, NULL));
+    }
+    wsap_key_hint hints[20];
+    wsap_key_match match;
+    size_t count;
+    assert(wsap_keymap_resolve(km, NULL, 0, &next, &env, NULL, NULL, 0, NULL) == WSAP_KEY_NONE);
+    assert(lookups == 0);
+    assert(wsap_keymap_resolve(km, NULL, 0, &prefix, &env, NULL, hints, 20, &count) == WSAP_KEY_PENDING);
+    assert(count == 14);
+    for (size_t i = 0; i < count; ++i) {
+        assert(hints[i].is_prefix && hints[i].next_stroke.codepoint == 'a' + i);
+        assert(hints[i].action_id == WSAP_ACT_EDITOR_COPY);
+    }
+
+    assert(wsap_keymap_update_user_binding(km, 0, "Editor", "backspace", "editor::Cut", NULL));
+    assert(wsap_keymap_resolve(km, NULL, 0, &next, &env, &match, NULL, 0, NULL) == WSAP_KEY_MATCH);
+    assert(match.action_id == WSAP_ACT_EDITOR_CUT);
+    assert(wsap_keymap_edit_binding(km, 1, NULL, "ctrl-k a 1", "editor::Paste", NULL));
+    assert(wsap_keymap_resolve(km, NULL, 0, &prefix, &env, NULL, hints, 1, &count) == WSAP_KEY_PENDING);
+    assert(count == 1 && hints[0].action_id == WSAP_ACT_EDITOR_PASTE);
+    assert(wsap_keymap_remove_binding(km, 1));
+    assert(wsap_keymap_resolve(km, NULL, 0, &prefix, &env, NULL, hints, 1, &count) == WSAP_KEY_PENDING);
+    assert(count == 1 && hints[0].action_id == WSAP_ACT_EDITOR_COPY);
+    assert(wsap_keymap_add_binding(km, NULL, "ctrl-k", "editor::Cut", NULL, true, NULL));
+    assert(wsap_keymap_resolve(km, NULL, 0, &prefix, &env, &match, hints, 1, &count) == WSAP_KEY_MATCH);
+    assert(count == 0 && match.action_id == WSAP_ACT_EDITOR_CUT);
+    wsap_keymap_destroy(km);
+}
+
 static void test_load_defaults(void)
 {
     wsap_keymap *km = wsap_keymap_create();
@@ -408,6 +455,7 @@ int main(void)
     test_user_overrides(root);
     test_move_default_context(root);
     test_context_lifetime();
+    test_chord_index();
     test_load_defaults();
     test_temp_dir_remove(root);
     printf("keymap_test: PASS\n");

@@ -49,10 +49,20 @@ struct wsap_context_expr {
 typedef struct wsap_km_entry {
     wsap_keybinding binding;
     wsap_context_expr *ctx_expr;
+    size_t next;
 } wsap_km_entry;
+
+#define STROKE_BUCKETS 128u
+
+/* One-based indices keep the links valid across array growth. */
+struct stroke_bucket {
+    size_t first;
+    size_t last;
+};
 
 struct wsap_keymap {
     wsap_km_entry *entries;
+    struct stroke_bucket strokes[STROKE_BUCKETS];
     size_t count;
     size_t cap;
     size_t parse_errors;
@@ -1190,6 +1200,27 @@ static void record_unknown_action(wsap_keymap *km, const char *name)
     km->unknown_names[km->unknown_count++] = copy;
 }
 
+static size_t stroke_bucket(const wsap_keystroke *key)
+{
+    return (key->codepoint + key->key_kind * 37u + key->mods * 23u) % STROKE_BUCKETS;
+}
+
+static void index_binding(wsap_keymap *km, size_t i)
+{
+    wsap_km_entry *e = &km->entries[i];
+    struct stroke_bucket *bucket = &km->strokes[stroke_bucket(e->binding.strokes)];
+    e->next = 0;
+    if (bucket->last) km->entries[bucket->last - 1].next = i + 1;
+    else bucket->first = i + 1;
+    bucket->last = i + 1;
+}
+
+static void reindex_bindings(wsap_keymap *km)
+{
+    memset(km->strokes, 0, sizeof(km->strokes));
+    for (size_t i = 0; i < km->count; ++i) index_binding(km, i);
+}
+
 /* Each binding shares the parsed context of its JSON block and borrows
  * the registered action name. Success transfers ownership of arg_json. */
 static bool append_entry(wsap_keymap *km, const wsap_keystroke *strokes,
@@ -1222,6 +1253,7 @@ static bool append_entry(wsap_keymap *km, const wsap_keystroke *strokes,
     if (expr) ++expr->refs;
     memcpy(e->binding.strokes, strokes, stroke_count * sizeof(wsap_keystroke));
     if (out_index) *out_index = km->count;
+    index_binding(km, km->count);
     km->count++;
     return true;
 }
@@ -1420,13 +1452,6 @@ static bool strokes_match_prefix(const wsap_keybinding *b,
     return true;
 }
 
-typedef struct pending_chord {
-    wsap_keystroke strokes[WSAP_KEYMAP_MAX_CHORD];
-    size_t stroke_count;
-    size_t binding_index;
-    bool active;
-} pending_chord;
-
 wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
                                           const wsap_keystroke *pending_strokes,
                                           size_t pending_count,
@@ -1456,108 +1481,81 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
 
     const wsap_km_entry *exact = NULL;
     size_t exact_idx = 0u;
-    bool has_exact = false;
+    size_t local[64];
+    size_t *prefixes = local;
+    size_t count = 0, cap = sizeof(local) / sizeof(local[0]);
 
-    pending_chord *prefixes = NULL;
-    size_t prefix_count = 0u;
-    size_t prefix_cap = 0u;
-
-    for (size_t i = 0u; i < km->count; i++) {
+    /* File order determines both shortcut precedence and hint order. */
+    size_t first = km->strokes[stroke_bucket(seq)].first;
+    for (size_t link = first; link; link = km->entries[link - 1].next) {
+        size_t i = link - 1;
         const wsap_km_entry *e = &km->entries[i];
-        if (!wsap_context_expr_eval(e->ctx_expr, env)) {
+        if (!strokes_match_prefix(&e->binding, seq, seq_len) ||
+            !wsap_context_expr_eval(e->ctx_expr, env))
             continue;
-        }
-        if (!strokes_match_prefix(&e->binding, seq, seq_len)) {
-            continue;
-        }
         if (e->binding.stroke_count == seq_len) {
             exact = e;
             exact_idx = i;
-            has_exact = true;
             continue;
         }
-        bool updated = false;
-        for (size_t p = 0u; p < prefix_count; p++) {
-            if (prefixes[p].stroke_count == e->binding.stroke_count &&
-                strokes_match_prefix(&e->binding, prefixes[p].strokes,
-                                     prefixes[p].stroke_count)) {
-                prefixes[p].binding_index = i;
-                prefixes[p].active = !e->binding.is_unbind;
-                updated = true;
+        size_t p = 0;
+        for (; p < count; ++p) {
+            const wsap_keybinding *b = &km->entries[prefixes[p]].binding;
+            if (b->stroke_count == e->binding.stroke_count &&
+                strokes_match_prefix(b, e->binding.strokes, b->stroke_count))
                 break;
-            }
         }
-        if (!updated) {
-            if (prefix_count == prefix_cap) {
-                size_t ncap = prefix_cap ? prefix_cap * 2u : 16u;
-                pending_chord *np = realloc(prefixes, ncap * sizeof(*np));
-                if (!np) {
-                    free(prefixes);
+        if (p == count) {
+            if (count == cap) {
+                bool on_stack = prefixes == local;
+                size_t *more = realloc(on_stack ? NULL : prefixes, 2 * cap * sizeof(*more));
+                if (!more) {
+                    if (prefixes != local) free(prefixes);
                     return WSAP_KEY_NONE;
                 }
-                prefixes = np;
-                prefix_cap = ncap;
+                if (on_stack) memcpy(more, local, sizeof(local));
+                prefixes = more;
+                cap *= 2;
             }
-            pending_chord *pc = &prefixes[prefix_count++];
-            memcpy(pc->strokes, e->binding.strokes,
-                   e->binding.stroke_count * sizeof(wsap_keystroke));
-            pc->stroke_count = e->binding.stroke_count;
-            pc->binding_index = i;
-            pc->active = !e->binding.is_unbind;
+            ++count;
+        }
+        prefixes[p] = i;
+    }
+
+    bool pending = false;
+    for (size_t p = 0; p < count; ++p) {
+        if (!km->entries[prefixes[p]].binding.is_unbind &&
+            (!exact || exact->binding.is_unbind || prefixes[p] > exact_idx)) {
+            pending = true;
+            break;
         }
     }
 
-    size_t active_prefixes = 0u;
-    size_t latest_prefix_idx = 0u;
-    for (size_t p = 0u; p < prefix_count; p++) {
-        if (prefixes[p].active) {
-            active_prefixes++;
-            if (prefixes[p].binding_index >= latest_prefix_idx) {
-                latest_prefix_idx = prefixes[p].binding_index;
-            }
-        }
-    }
-
-    /* Return pending when an active continuation chord exists and no newer
-     * exact binding overrides it. */
-    if (active_prefixes > 0u &&
-        (!has_exact || exact->binding.is_unbind || latest_prefix_idx > exact_idx)) {
-        size_t stored = 0u;
-        for (size_t p = 0u; p < prefix_count; p++) {
-            if (!prefixes[p].active) {
-                continue;
-            }
-            const wsap_keybinding *b = &km->entries[prefixes[p].binding_index].binding;
+    if (pending && out_pending_hints) {
+        size_t stored = 0;
+        for (size_t p = 0; p < count && stored < max_hints; ++p) {
+            const wsap_keybinding *b = &km->entries[prefixes[p]].binding;
+            if (b->is_unbind) continue;
             wsap_keystroke next = b->strokes[seq_len];
-            bool dup = false;
-            if (out_pending_hints) {
-                for (size_t h = 0u; h < stored; h++) {
-                    if (wsap_keystroke_equal(&out_pending_hints[h].next_stroke, &next)) {
-                        dup = true;
-                        break;
-                    }
-                }
-            }
-            if (!dup && out_pending_hints && stored < max_hints) {
-                const wsap_action_info *info = wsap_action_get(b->action_id);
-                out_pending_hints[stored].next_stroke = next;
-                out_pending_hints[stored].action_id = b->action_id;
-                out_pending_hints[stored].action_name = b->action_name;
-                out_pending_hints[stored].label = info ? info->label : b->action_name;
-                out_pending_hints[stored].is_prefix = (b->stroke_count > seq_len + 1u);
-                stored++;
-            }
+            size_t h = 0;
+            while (h < stored && !wsap_keystroke_equal(&out_pending_hints[h].next_stroke, &next))
+                ++h;
+            if (h < stored) continue;
+            const wsap_action_info *info = wsap_action_get(b->action_id);
+            out_pending_hints[stored++] = (wsap_key_hint){
+                .next_stroke = next,
+                .action_id = b->action_id,
+                .action_name = b->action_name,
+                .label = info ? info->label : b->action_name,
+                .is_prefix = b->stroke_count > seq_len + 1u,
+            };
         }
-        if (hint_count) {
-            *hint_count = stored;
-        }
-        free(prefixes);
-        return WSAP_KEY_PENDING;
+        if (hint_count) *hint_count = stored;
     }
+    if (prefixes != local) free(prefixes);
+    if (pending) return WSAP_KEY_PENDING;
 
-    free(prefixes);
-
-    if (has_exact && !exact->binding.is_unbind) {
+    if (exact && !exact->binding.is_unbind) {
         if (out_match) {
             out_match->action_id = exact->binding.action_id;
             out_match->action_name = exact->binding.action_name;
@@ -1741,6 +1739,7 @@ bool wsap_keymap_edit_binding(wsap_keymap *km,
                                  km->entries[index].binding.is_user, NULL)) return false;
     free_km_entry(&km->entries[index]);
     km->entries[index] = km->entries[--km->count];
+    reindex_bindings(km);
     return true;
 }
 
@@ -1755,6 +1754,7 @@ bool wsap_keymap_remove_binding(wsap_keymap *km, size_t index)
                 (km->count - index - 1u) * sizeof(wsap_km_entry));
     }
     km->count--;
+    reindex_bindings(km);
     return true;
 }
 
@@ -1794,6 +1794,7 @@ bool wsap_keymap_update_user_binding(wsap_keymap *km, size_t index, const char *
                 wsap_km_entry replacement = km->entries[target];
                 km->entries[target] = km->entries[unbind];
                 km->entries[unbind] = replacement;
+                reindex_bindings(km);
             }
             target = unbind;
         }
