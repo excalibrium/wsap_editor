@@ -4225,6 +4225,9 @@ static bool point_in_popup_or_bridge(const wsap_editor_view *view, wui_tk_vec2i 
 #define WSAP_POPUP_LIST_MIN_W 240
 #define WSAP_POPUP_LIST_MAX_W 460
 #define WSAP_ITEM_PREVIEW_MIN_W 240
+/* Width and rows that make the space to the right of the list good enough. */
+#define WSAP_ITEM_PREVIEW_SIDE_W 360
+#define WSAP_ITEM_PREVIEW_SIDE_ROWS 6
 #define WSAP_ITEM_PREVIEW_MAX_ROWS 24
 #define WSAP_DRAG_AUTOSCROLL_MS 45u
 #define WSAP_BRACKET_SCAN_WINDOW 65536u
@@ -4815,6 +4818,12 @@ static size_t compute_interactive_popup_rect(wsap_editor_view *view,
     if (py < pad) py = pad;
     int px = wui_tk_max_i32(anchor_x - editor_px(view, 20), view->gutter_w + pad);
     px = wui_tk_min_i32(px, bounds.width - pw - pad);
+    if (view->item_preview.load) {
+        /* Leave room for the preview on the right. The room is the same for
+         * each item, so the list stays in place when the selection moves. */
+        int beside = bounds.width - pw - editor_px(view, WSAP_ITEM_PREVIEW_SIDE_W) - 2 * pad;
+        if (beside >= view->gutter_w + pad) px = wui_tk_min_i32(px, beside);
+    }
 
     *out_pr = (wui_tk_rect2i){ px, py, pw, ph };
     *out_row_h = row_h;
@@ -4951,9 +4960,10 @@ static bool wrap_preview_row(wsap_editor_view *view, uint32_t row, float max_w)
     return true;
 }
 
-/* Loads the changes of the selected item, and places them where the most text
- * is visible with the least wrapping: beside the list, or above or below it. The
- * line with the caret stays visible. label_w is the room for a title in the list. */
+/* Loads the changes of the selected item, and places them to the right of the
+ * list. If the text does not fit there, they go where the most text is visible
+ * with the least wrapping. The line with the caret stays visible. label_w is the
+ * room for a title in the list. */
 static void layout_item_preview(wsap_editor_view *view, wui_tk_rect2i bounds, wui_tk_rect2i list,
                                 int anchor_y, int label_w)
 {
@@ -5024,6 +5034,11 @@ static void layout_item_preview(wsap_editor_view *view, wui_tk_rect2i bounds, wu
             float width_px = measure_segment_px(view, text, length, preview_text_bold(preview, row), false);
             lines += 1u + (size_t)(width_px / (text_w - (float)sign_w));
         }
+        if (i == RIGHT && width >= wui_tk_min_i32(natural, editor_px(view, WSAP_ITEM_PREVIEW_SIDE_W)) &&
+            (rows >= WSAP_ITEM_PREVIEW_SIDE_ROWS || (size_t)rows >= lines)) {
+            best = &areas[i];
+            break;
+        }
         float score = (float)width / (float)natural;
         if ((size_t)rows < lines) score *= (float)rows / (float)lines;
         if (score > best_score * 1.05f) {
@@ -5088,13 +5103,21 @@ static void paint_preview_code(wui_tk_paint_context *paint, const wsap_editor_vi
     }
 }
 
+/* The shadow has to separate a list from the code behind it on a dark theme,
+ * where a small black shadow is not visible. */
+static void paint_list_shadow(wui_tk_paint_context *paint, const wsap_editor_view *view,
+                              wui_tk_rect2i rect)
+{
+    rect.y += editor_px(view, 4);
+    wui_tk_paint_shadow(paint, rect, 6, editor_px(view, 20), wui_tk_rgba(0, 0, 0, 170));
+}
+
 static void paint_item_preview(wui_tk_paint_context *paint, const wsap_editor_view *view,
                                const wsap_theme *th)
 {
     const struct wsap_item_preview *preview = &view->item_preview;
     wui_tk_rect2i rect = preview->rect;
     if (rect.width <= 0) return;
-    wui_tk_paint_shadow(paint, rect, 6, 12, wui_tk_rgba(0, 0, 0, 120));
     wui_tk_paint_rounded_rect(paint, rect, 6, th->elevated);
     wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, rect, 6, 1, th->border);
     int lh = preview->line_h, pad_y = editor_px(view, 6);
@@ -5149,13 +5172,17 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
     view->popup_anchor_rect = (wui_tk_rect2i){ anchor_x, anchor_y, view->cell_w, view->line_h };
     view->popup_rect_valid = true;
 
-    wui_tk_paint_shadow(paint, pr, 6, 12, wui_tk_rgba(0, 0, 0, 120));
+    int bar_pad = (view->popup_filtered_count > vis) ? editor_px(view, 8) : 0;
+    layout_item_preview(view, bounds, pr, anchor_y, pr.width - editor_px(view, 36) - bar_pad);
+
+    /* Paint both shadows first. A shadow would otherwise darken the other box. */
+    paint_list_shadow(paint, view, pr);
+    if (view->item_preview.rect.width > 0) paint_list_shadow(paint, view, view->item_preview.rect);
     wui_tk_paint_rounded_rect(paint, pr, 6, th->elevated);
     wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, pr, 6, 1, th->border);
 
     wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ pr.x + 1, pr.y + 1, pr.width - 2, pr.height - 2 });
     int lh = view->line_h > 0 ? view->line_h : 20;
-    int bar_pad = (view->popup_filtered_count > vis) ? editor_px(view, 8) : 0;
 
     for (size_t ri = 0u; ri < vis; ri++) {
         size_t idx = view->popup_scroll + ri;
@@ -5211,7 +5238,6 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
                          view->popup_filtered_count, view->popup_scroll);
     wui_tk_paint_pop_clip(paint);
 
-    layout_item_preview(view, bounds, pr, anchor_y, pr.width - editor_px(view, 36) - bar_pad);
     paint_item_preview(paint, view, th);
 }
 

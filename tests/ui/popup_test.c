@@ -574,6 +574,9 @@ static void check_item_preview(wsap_editor_view *view, wui_tk_surface *surface, 
             assert(preview.x >= 0 && preview.y >= 0 && preview.x + preview.width <= width);
             assert(preview.y + preview.height <= view->widget.bounds.height);
             assert(!overlap(preview, list) && !overlap(preview, anchor));
+            if (sizes[i].width == 1600 && !bottom) {
+                assert(preview.x >= list.x + list.width && preview.y == list.y);
+            }
             text_in(&scene, preview, text, 65536);
             assert((strstr(text, "Ruff (SIM105)") != NULL) == !complete);
             if (!bottom && sizes[i].height >= 700) {
@@ -611,6 +614,29 @@ static void check_item_preview(wsap_editor_view *view, wui_tk_surface *surface, 
         }
     }
     free(text);
+
+    /* The list moves left of a caret near the right edge to keep the preview on
+     * its right. It stays there for an item without changes. */
+    snprintf(items[0].label, sizeof(items[0].label), "Fix");
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(wui_tk_px(scale, 1000), wui_tk_px(scale, 700)));
+    char spaces[91];
+    memset(spaces, ' ', 90u);
+    spaces[90] = '\0';
+    wsap_cursors_set(&view->cursors, 0u, 0u);
+    wsap_editor_view_insert_text(view, spaces, 90u);
+    wui_tk_scene scene = { 0 };
+    wsap_editor_view_show_items(view, WSAP_POPUP_CODE_ACTIONS, items, 3u, NULL, NULL);
+    wsap_editor_view_set_item_preview(view, load_preview, &preview_loads);
+    build(surface, &scene);
+    wui_tk_rect2i list = view->popup_rect, preview = view->item_preview.rect;
+    assert(list.x + list.width < view->popup_anchor_rect.x);
+    assert(preview.x >= list.x + list.width && preview.y == list.y);
+    assert(preview.x + preview.width <= view->widget.bounds.width);
+    wsap_editor_view_popup_move(view, 1);
+    build(surface, &scene);
+    assert(!view->item_preview.rect.width && wui_tk_rect2i_eq(view->popup_rect, list));
+    wsap_editor_view_popup_dismiss(view);
+    wui_tk_scene_destroy(&scene);
 }
 
 static void check_change_preview(void)
