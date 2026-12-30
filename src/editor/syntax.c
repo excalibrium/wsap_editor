@@ -714,6 +714,34 @@ static bool lang_has_variable_idents(enum wsap_lang lang)
            lang == WSAP_LANG_GO || lang == WSAP_LANG_ZIG || lang == WSAP_LANG_LUA;
 }
 
+/* Returns true when the word before `start` in `line` equals `word`. */
+static bool follows_word(const char *line, uint32_t start, const char *word)
+{
+    while (start && (line[start - 1] == ' ' || line[start - 1] == '\t')) start--;
+    uint32_t end = start;
+    while (start && is_ident_cont(line[start - 1])) start--;
+    return end - start == strlen(word) && !memcmp(line + start, word, end - start);
+}
+
+/* Returns true when a call of the name creates an instance of a class. Python
+ * has no keyword for it, so its naming convention decides. */
+static bool is_class_call(enum wsap_lang lang, const char *line, uint32_t start, uint32_t end)
+{
+    if (lang == WSAP_LANG_PYTHON) {
+        uint32_t first = start;
+        while (first < end && line[first] == '_') first++;
+        return end - first >= 2 && isupper((unsigned char)line[first]) &&
+               !follows_word(line, start, "def");
+    }
+    if (lang != WSAP_LANG_JS && lang != WSAP_LANG_TS && lang != WSAP_LANG_CPP) return false;
+    /* Step over the qualifier in `new a.B()` and `new a::B()`. */
+    while (start && (is_ident_cont(line[start - 1]) || line[start - 1] == '.' ||
+                     (lang == WSAP_LANG_CPP && line[start - 1] == ':'))) {
+        start--;
+    }
+    return follows_word(line, start, "new");
+}
+
 static uint8_t classify_ident(enum wsap_lang lang, const char *line,
                               uint32_t start, uint32_t end, char next_nonspace)
 {
@@ -775,7 +803,7 @@ static uint8_t classify_ident(enum wsap_lang lang, const char *line,
         break;
     }
     if (next_nonspace == '(') {
-        return WSAP_TOK_FUNCTION;
+        return is_class_call(lang, line, start, end) ? WSAP_TOK_TYPE : WSAP_TOK_FUNCTION;
     }
     if (is_all_caps_ident(s, len)) {
         return WSAP_TOK_CONSTANT;

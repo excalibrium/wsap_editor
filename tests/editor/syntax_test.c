@@ -283,8 +283,7 @@ static void test_fallback_languages_and_other_ts(void)
     nt = wsap_syntax_tokens_for_line(
         syn, 2, (uint32_t)(strstr(py_cls, py_cls_l2) - py_cls),
         (uint32_t)strlen(py_cls_l2), py_cls_l2, toks, 32);
-    assert(tok_kind_at(toks, nt, py_cls_l2, "WorkspaceService") ==
-           WSAP_TOK_FUNCTION);
+    assert(tok_kind_at(toks, nt, py_cls_l2, "WorkspaceService") == WSAP_TOK_TYPE);
 
     nt = wsap_syntax_tokens_for_line(
         syn, 3, (uint32_t)(strstr(py_cls, py_cls_l3) - py_cls),
@@ -366,6 +365,40 @@ static void test_fallback_languages_and_other_ts(void)
     assert(nt > 0);
 
     wsap_syntax_destroy(syn);
+}
+
+static void test_class_instances_are_types(void)
+{
+    static const struct {
+        enum wsap_lang lang;
+        const char *line, *name;
+        int kind;
+    } cases[] = {
+        { WSAP_LANG_PYTHON, "a = UserService()", "UserService", WSAP_TOK_TYPE },
+        { WSAP_LANG_PYTHON, "a = models.CharField(max_length=5)", "CharField", WSAP_TOK_TYPE },
+        { WSAP_LANG_PYTHON, "a = _Private()", "_Private", WSAP_TOK_TYPE },
+        { WSAP_LANG_PYTHON, "a = UUID(b)", "UUID", WSAP_TOK_TYPE },
+        { WSAP_LANG_PYTHON, "a = service()", "service", WSAP_TOK_FUNCTION },
+        { WSAP_LANG_PYTHON, "a = _(b)", "_", WSAP_TOK_FUNCTION },
+        { WSAP_LANG_PYTHON, "    def GET(self):", "GET", WSAP_TOK_FUNCTION },
+        { WSAP_LANG_JS, "const a = new Map()", "Map", WSAP_TOK_TYPE },
+        { WSAP_LANG_TS, "const a = new three.Vector3(1)", "Vector3", WSAP_TOK_TYPE },
+        { WSAP_LANG_TS, "const a = renew(Foo(1))", "Foo", WSAP_TOK_FUNCTION },
+        { WSAP_LANG_CPP, "auto a = new ns::Widget(1);", "Widget", WSAP_TOK_TYPE },
+        { WSAP_LANG_GO, "fmt.Println(a)", "Println", WSAP_TOK_FUNCTION },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *line = cases[i].line;
+        struct wsap_syntax *syn = wsap_syntax_create(cases[i].lang);
+        assert(syn && wsap_syntax_parse(syn, line, strlen(line)));
+        struct wsap_tok toks[32];
+        size_t nt = wsap_syntax_tokens_for_line(syn, 0, 0, (uint32_t)strlen(line), line, toks, 32);
+        if (tok_kind_at(toks, nt, line, cases[i].name) != cases[i].kind) {
+            fprintf(stderr, "wrong kind for %s in: %s\n", cases[i].name, line);
+            abort();
+        }
+        wsap_syntax_destroy(syn);
+    }
 }
 
 static void test_lua_nested_symbols_and_blocks(void)
@@ -954,6 +987,7 @@ int main(void)
     test_diff_file_headers_and_changes();
     test_c_parse_folds_symbols_and_ast();
     test_fallback_languages_and_other_ts();
+    test_class_instances_are_types();
     test_lua_nested_symbols_and_blocks();
     test_lua_comments_and_strings_do_not_corrupt_depth();
     test_nested_symbols_python_and_brace_languages();
