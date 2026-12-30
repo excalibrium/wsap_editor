@@ -197,7 +197,11 @@ static void test_form(struct fixture *f)
     /* A field that is not valid keeps the form and saves nothing. */
     fill_field(f, "bin/ty");
     press_button(f, ty, "Save and Restart");
+#ifdef _WIN32
+    assert(find_text(ty, "Start the path with a drive, // or ~/") && !ide->settings.lsp.count);
+#else
     assert(find_text(ty, "Start the path with / or ~/") && !ide->settings.lsp.count);
+#endif
 
     /* A refresh must keep the text that the user is writing. */
     press_button(f, ty, "Close");

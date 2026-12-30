@@ -2,6 +2,9 @@
 
 #include "ide/lsp_config.h"
 #include "platform/path.h"
+#ifdef _WIN32
+#include "platform/win32/utf.h"
+#endif
 #include "platform/program.h"
 
 #include <ctype.h>
@@ -243,12 +246,15 @@ bool wsap_lsp_config_parse(const wsap_lsp_server_spec *spec, const char *path, c
         goto fail;
     }
 #ifdef _WIN32
-    for (char *p = config->path; p && *p; ++p)
-        if (*p == '\\') *p = '/';
+    wsap_forward_slashes(config->path);
 #endif
     if (config->path && strchr(config->path, '/') && !wsap_path_absolute(config->path) &&
         strncmp(config->path, "~/", 2)) {
+#ifdef _WIN32
+        snprintf(error, error_size, "Start the path with a drive, // or ~/");
+#else
         snprintf(error, error_size, "Start the path with / or ~/");
+#endif
         goto fail;
     }
     if (!wsap_words_split(args, &config->args, &config->arg_count)) {

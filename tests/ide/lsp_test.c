@@ -845,6 +845,20 @@ int main(int argc, char **argv)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "lsp");
     test_env_isolate(root);
+#ifdef _WIN32
+    char scripts[PATH_MAX], python[PATH_MAX], marker[PATH_MAX];
+    test_path_join(scripts, sizeof(scripts), root, "Scripts");
+    test_mkdir_p(scripts);
+    test_path_join(python, sizeof(python), scripts, "python.exe");
+    test_path_join(marker, sizeof(marker), root, "pyvenv.cfg");
+    test_write_string(python, "");
+    test_write_string(marker, "");
+    for (char *p = python; *p; ++p)
+        if (*p == '/') *p = '\\';
+    char *normalized = wsap_python_normalize_venv(python);
+    assert(normalized && !strcmp(normalized, root));
+    free(normalized);
+#endif
     char change_log[PATH_MAX];
     test_path_join(change_log, sizeof(change_log), root, "last_change.json");
 

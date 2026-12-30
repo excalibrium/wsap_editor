@@ -28,9 +28,24 @@ static int run_editor(int argc, char **argv)
 }
 
 #ifdef _WIN32
+/* Explorer supplies the Windows profile directories. Honor explicit overrides
+ * and normalize separators before the editor starts its worker threads. */
+static void profile_path(const char *name, const char *fallback)
+{
+    const char *path = getenv(name);
+    if (!path || !*path) path = getenv(fallback);
+    if (!path || !*path) return;
+    char *copy = _strdup(path);
+    if (copy) _putenv_s(name, wsap_forward_slashes(copy));
+    free(copy);
+}
+
 /* Uses the original Unicode command line, including paths from Explorer. */
 int wmain(int argc, wchar_t **args)
 {
+    profile_path("HOME", "USERPROFILE");
+    profile_path("XDG_CONFIG_HOME", "APPDATA");
+    profile_path("XDG_DATA_HOME", "LOCALAPPDATA");
     char **argv = calloc((size_t)argc + 1, sizeof(*argv));
     if (!argv) return 1;
     int count = 0;

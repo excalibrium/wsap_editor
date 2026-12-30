@@ -11,6 +11,9 @@
 #include "ide/subprocess.h"
 #include "platform/program.h"
 #include "platform/path.h"
+#ifdef _WIN32
+#include "platform/win32/utf.h"
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -1420,17 +1423,21 @@ char *wsap_python_normalize_venv(const char *path)
     char *copy = dup_str(path);
     if (!copy)
         return NULL;
+#ifdef _WIN32
+    wsap_forward_slashes(copy);
+#endif
     size_t len = strlen(copy);
-    while (len > 1u && copy[len - 1u] == '/')
+    size_t min_len = wsap_drive_path(copy) ? 3u : 1u;
+    while (len > min_len && copy[len - 1u] == '/')
         copy[--len] = '\0';
 
     /* A selected interpreter and its environment directory name the same venv. */
     if (!path_is_dir(copy)) {
         char *slash = strrchr(copy, '/');
-        if (slash && strncmp(slash + 1, "python", 6) == 0) {
+        if (slash && strncasecmp(slash + 1, "python", 6) == 0) {
             *slash = '\0';
             char *bin_slash = strrchr(copy, '/');
-            if (bin_slash && strcmp(bin_slash + 1, WSAP_PYTHON_BIN) == 0) {
+            if (bin_slash && strcasecmp(bin_slash + 1, WSAP_PYTHON_BIN) == 0) {
                 *bin_slash = '\0';
             }
         }
