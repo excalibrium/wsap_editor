@@ -3479,6 +3479,10 @@ void wsap_panels_open_search_results(wsap_ide *ide)
         wsap_panels_run_project_search(ide);
         if (!ps->submitted_query) return;
     }
+    /* The ticker opens the tab only while Search still has focus. A command
+     * from the editor can also finish the search as the panel opens. */
+    if (ps->search_running && !ps->search_cancelling && ide->focus_part != WSAP_FOCUS_SEARCH_PANEL)
+        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
     if (ps->search_running) {
         if (!ps->search_cancelling) ps->open_results_on_finish = true;
         return;

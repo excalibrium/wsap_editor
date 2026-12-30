@@ -341,9 +341,10 @@ static void test_large_results_tab(wsap_ide *ide, wui_tk_surface *surface, const
     wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
     wui_tk_input *query = ide->dock_search_input;
     type_field(surface, query, "word");
-    submit(surface, query);
-    await_results(ide, surface, 5000);
+    /* Menu and palette commands can start a search from the editor. */
+    wsap_ide_focus_active_content(ide);
     assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW, NULL));
+    await_results(ide, surface, 5000);
     wsap_tab *tab = wsap_ide_active_tab(ide);
     assert(tab && tab->kind == WSAP_ITEM_SEARCH_RESULTS);
     wui_tk_surface_prepare(surface);
@@ -536,6 +537,10 @@ static void test_changed_file(wsap_ide *ide, wui_tk_surface *surface, const char
     }
     const char *basename = strrchr(path, '/') + 1;
     type_field(surface, exclude, basename);
+    size_t tab_count = ide->active_pane->tab_count;
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW, NULL));
+    assert(ide->active_pane->tab_count == tab_count);
+    assert(strstr(ide->toast_text, "No results available for these filters"));
     assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_TOGGLE_FILTERS, NULL));
     assert(wui_tk_widget_has_focus(wui_tk_input_widget(query)));
     assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_TOGGLE_FILTERS, NULL));
