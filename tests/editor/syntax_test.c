@@ -1166,6 +1166,42 @@ static void test_local_statement_edits(void)
     editor_text_destroy(text);
 }
 
+/* Exercise the same edit in a declaration, a function body, and a
+ * statement that still lacks a semicolon. Keep the first letter in place
+ * so an edit can change an identifier into a keyword or a literal. */
+static void test_c_name_boundaries(void)
+{
+    const char *src = "#include <stdio.h>\n"
+                      "total\n"
+                      "#include <stdint.h>\n"
+                      "int value;\n"
+                      "int fn(void) { return value; }\n";
+    const char *sites[] = {"total", "value;", "value; }"};
+    const char *names[] = {"typed", "time", "true", "trueValue", "typedef", "typo",
+                           "volatile", "value", "void", "var", "value", "VALUE",
+                           "false", "float", "flag", "file", "NULL", "None",
+                           "int", "index", "int64_t", "index", "extra_name", "extra"};
+    for (size_t i = 0; i < sizeof(sites) / sizeof(*sites); ++i) {
+        struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+        struct editor_text *text = editor_text_create();
+        assert(syn && text && editor_text_set(text, src, strlen(src)));
+        wsap_syntax_bind(syn, text);
+        check_c_document(syn, text);
+        size_t at = (size_t)(strstr(src, sites[i]) - src);
+        const char *prev = i ? "value" : "total";
+        for (size_t j = 0; j < sizeof(names) / sizeof(*names); ++j) {
+            const char *name = names[j];
+            size_t keep = name[0] == prev[0];
+            assert(editor_text_replace(text, at + keep, strlen(prev) - keep,
+                                       name + keep, strlen(name) - keep));
+            check_c_document(syn, text);
+            prev = name;
+        }
+        wsap_syntax_destroy(syn);
+        editor_text_destroy(text);
+    }
+}
+
 static void test_adjacent_edits(void)
 {
     struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
@@ -1251,6 +1287,7 @@ int main(void)
     test_content_edits();
     test_local_function_edits();
     test_local_statement_edits();
+    test_c_name_boundaries();
     test_adjacent_edits();
     test_syntax_change_ranges();
     printf("editor syntax tests passed\n");

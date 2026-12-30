@@ -4068,9 +4068,81 @@ static void ts_edit_function(TSTree *tree, TSNode node, TSInputEdit edit)
     ts_tree_edit(tree, &edit);
 }
 
+/* A word made of ASCII letters between delimiters stays an identifier
+ * unless it names a literal grammar token or a built-in type. Tree-sitter
+ * groups the latter under primitive_type. A quote or a preprocessor marker
+ * can combine with the word, so require a delimiter on each side. */
+static bool ts_ordinary_c_name(struct wsap_syntax *syn, const TSInputEdit *edit, TSNode node)
+{
+    TSNode word = ts_node_descendant_for_byte_range(node, edit->start_byte - 1,
+                                                   edit->new_end_byte);
+    if (ts_node_is_null(word) || strcmp(ts_node_type(word), "identifier")) return false;
+    if (ts_node_has_error(node)) {
+        /* A bare name can still lack its terminating semicolon. */
+        if (strcmp(ts_node_type(node), "expression_statement") || ts_node_child_count(node) != 2 ||
+            !ts_node_eq(ts_node_child(node, 0), word) || !ts_node_is_missing(ts_node_child(node, 1)))
+            return false;
+    }
+    uint32_t start = ts_node_start_byte(word), end = ts_node_end_byte(word);
+    if (!start || start >= edit->start_byte || end < edit->new_end_byte ||
+        end >= syn->len || end - start > 256) return false;
+    uint32_t len = end - start;
+    const char *bytes = syntax_bytes(syn, start - 1, len + 2);
+    if (!bytes || !bytes[0] || !bytes[len + 1] ||
+        !strchr(" \t\r\n(=,+-*/!&|;", bytes[0]) ||
+        !strchr(" \t\r\n();,+-*/=&|", bytes[len + 1])) return false;
+    ++bytes;
+    for (uint32_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)bytes[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+    }
+    const TSLanguage *lang = ts_parser_language(syn->parser);
+    return !word_in_list(bytes, len, TY_C, false) &&
+           !ts_language_symbol_for_name(lang, bytes, len, false) &&
+           !ts_language_symbol_for_name(lang, bytes, len, true);
+}
+
+static bool ts_check_context(struct wsap_syntax *syn, const TSInputEdit *edit,
+                             const TSNode *siblings, uint32_t count, TSTree *previous)
+{
+    uint32_t start = ts_node_start_byte(siblings[0]);
+    uint32_t end = ts_node_end_byte(siblings[count - 1]);
+    uint32_t length = end - start;
+    if (start >= edit->start_byte || edit->new_end_byte >= end ||
+        length > 4096 || length > syn->len / 64)
+        return false;
+    bool function = count == 1;
+    const char *bytes = syntax_bytes(syn, start, length);
+    if (!bytes) return false;
+    /* Incomplete statements need fresh error recovery. */
+    if (function && previous && syn->function_start == start) {
+        ts_edit_function(previous, siblings[0], *edit);
+    } else {
+        previous = NULL;
+    }
+    TSTree *local = ts_parser_parse_string(syn->parser, previous, bytes, length);
+    if (!local) return false;
+    TSNode unit = ts_tree_root_node(local);
+    bool same = ts_node_child_count(unit) == count;
+    for (uint32_t i = 0; same && i < count; ++i) {
+        TSTreeCursor a = ts_tree_cursor_new(siblings[i]);
+        TSTreeCursor b = ts_tree_cursor_new(ts_node_child(unit, i));
+        same = ts_same_subtree(&a, &b, start);
+        ts_tree_cursor_delete(&b);
+        ts_tree_cursor_delete(&a);
+    }
+    if (same && function) {
+        syn->function = local;
+        syn->function_start = start;
+    } else {
+        ts_tree_delete(local);
+    }
+    return same;
+}
+
 /* A top-level statement can be incomplete while the user types it. Include
- * both neighbors so the parser has the same boundaries for error recovery.
- * Verify every subtree before accepting a change to the identifier alone. */
+ * both neighbors when verifying ambiguous edits so the parser has
+ * the same boundaries for error recovery. */
 static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
                                bool had_structure, TSTree *previous)
 {
@@ -4094,39 +4166,10 @@ static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
     } else {
         return false;
     }
-    uint32_t start = ts_node_start_byte(siblings[0]);
-    uint32_t end = ts_node_end_byte(siblings[count - 1]);
-    uint32_t length = end - start;
-    if (start >= edit->start_byte || edit->new_end_byte >= end ||
-        length > 4096 || length > syn->len / 64)
+    if (!ts_ordinary_c_name(syn, edit, node) &&
+        !ts_check_context(syn, edit, siblings, count, previous))
         return false;
-    const char *bytes = syntax_bytes(syn, start, length);
-    if (!bytes) return false;
-    /* Reuse only the last verified, error-free function. Incomplete
-     * statements need fresh error recovery on every edit. */
-    if (function && previous && syn->function_start == start) {
-        ts_edit_function(previous, node, *edit);
-    } else {
-        previous = NULL;
-    }
-    TSTree *local = ts_parser_parse_string(syn->parser, previous, bytes, length);
-    if (!local) return false;
-    TSNode unit = ts_tree_root_node(local);
-    bool same = ts_node_child_count(unit) == count;
-    for (uint32_t i = 0; same && i < count; ++i) {
-        TSTreeCursor a = ts_tree_cursor_new(siblings[i]);
-        TSTreeCursor b = ts_tree_cursor_new(ts_node_child(unit, i));
-        same = ts_same_subtree(&a, &b, start);
-        ts_tree_cursor_delete(&b);
-        ts_tree_cursor_delete(&a);
-    }
-    if (same && function) {
-        syn->function = local;
-        syn->function_start = start;
-    } else {
-        ts_tree_delete(local);
-    }
-    if (same && had_structure) {
+    if (had_structure) {
         /* Names on the same line can change their text or starting column.
          * A body edit leaves the enclosing function's name intact. */
         TSPoint pos = ts_node_start_point(node);
@@ -4145,7 +4188,7 @@ static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
         }
         syn->structure_valid = lo == syn->sym_count || syn->symbols[lo].start_line > last;
     }
-    return same;
+    return true;
 }
 
 static bool ts_node_is_symbol_node(enum wsap_lang lang, TSNode node)
