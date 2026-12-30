@@ -381,12 +381,11 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
     wui_tk_surface_prepare(wui_tk_yasl_ui_surface(w));
     if (workspace && main_surf) wsap_ide_sync_tab_bars(&ctx->ide);
     else if (main_surf) wsap_panels_sync_dock_tab_bars(&ctx->ide);
-    wsap_term_grid_batch grids = { 0 };
-    wui_tk_widget *root = wui_tk_yasl_ui_root(w);
-    uint64_t term_layout_sig = 0u;
-    if (main_surf) {
-        wsap_terminal_view_collect_grids(root, &grids);
-        term_layout_sig = wsap_ide_term_layout_sig(&ctx->ide);
+    wsap_term_grid_batch grids;
+    grids.count = 0;
+    uint64_t term_layout_sig = main_surf ? wsap_ide_term_layout_sig(&ctx->ide) : 0u;
+    if (term_layout_sig) {
+        wsap_terminal_view_collect_grids(wui_tk_yasl_ui_root(w), &grids);
     }
     if (workspace && main_surf) {
         wui_tk_rect2i drag = wui_tk_widget_bounds(wui_tk_label_widget(ctx->ide.title_label));
@@ -414,7 +413,7 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         return;
     }
     if (main_surf && wsap_ide_term_layout_sig(&ctx->ide) != term_layout_sig) {
-        wsap_terminal_view_collect_grids(root, &grids);
+        wsap_terminal_view_collect_grids(wui_tk_yasl_ui_root(w), &grids);
     }
 
     bool use_gpu = main_surf && !ui.gpu_off && wui_tk_yasl_window_has_gpu(w) &&

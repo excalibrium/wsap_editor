@@ -1963,6 +1963,7 @@ static void test_font_controls(void)
     wsap_tab *settings = wsap_ide_open_special_tab(&ide, WSAP_ITEM_SETTINGS, "Settings", NULL);
     assert(first && second && settings);
 
+    assert(wsap_ide_term_layout_sig(&ide) == 0u);
     /* Exercise the terminal grid and the scene fallback without spawning shells. */
     ide.dock_terms = calloc(1, sizeof(*ide.dock_terms));
     assert(ide.dock_terms);
@@ -1972,7 +1973,19 @@ static void test_font_controls(void)
     assert(grid && split);
     wsap_terminal_view_init(grid, NULL, ide.theme, fonts, 14);
     wsap_terminal_view_init(split, NULL, ide.theme, fonts, 14);
+    uint64_t dock_sig = wsap_ide_term_layout_sig(&ide);
+    assert(dock_sig);
+    ide.dock_term_count = 0;
+    first->term_view = grid;
+    assert(wsap_ide_term_layout_sig(&ide) == 0u);
+    first->term_view = NULL;
+    settings->term_view = grid;
+    assert(wsap_ide_term_layout_sig(&ide) != 0u);
+    settings->term_view = NULL;
+    ide.dock_term_count = 1;
+    assert(wsap_ide_term_layout_sig(&ide) == dock_sig);
     grid->grid_enabled = true;
+    assert(wsap_ide_term_layout_sig(&ide) != dock_sig);
     wsap_terminal_view_sync_size(grid);
 
     press_button(find_widget_with_tooltip(font_controls(settings, "Terminal Font"), "Increase"));

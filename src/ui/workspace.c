@@ -8165,13 +8165,13 @@ static uint64_t mix_term_view_sig(uint64_t h, const wsap_terminal_view *tv)
     h = mix_sig64(h, (uint64_t)tv->grid_slot |
                      ((uint64_t)(tv->grid_enabled ? 1u : 0u) << 32) |
                      ((uint64_t)(wui_tk_widget_is_hidden(&tv->widget) ? 2u : 0u) << 32));
-    return h;
+    return h ? h : 1u;
 }
 
 uint64_t wsap_ide_term_layout_sig(const wsap_ide *ide)
 {
     if (!ide) return 0u;
-    uint64_t h = 0x243f6a8885a308d3ULL;
+    uint64_t h = 0u;
     for (size_t i = 0u; i < ide->dock_term_count; i++) {
         const wsap_dock_terminal *dt = &ide->dock_terms[i];
         h = mix_term_view_sig(h, dt->view);

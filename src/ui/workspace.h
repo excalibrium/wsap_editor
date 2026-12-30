@@ -1147,9 +1147,9 @@ bool wsap_ide_attach_term_wake(wsap_ide *ide, struct yasl_loop *loop);
  * Returns true if any visible terminal view needs a redraw. */
 bool wsap_ide_poll_terminals(wsap_ide *ide);
 
-/* Returns a lightweight signature covering live terminal view pointers,
- * bounds, visibility, and assigned grid slots for detecting deferred layout
- * changes across scene build without locking wsap_vtcore. */
+/* Returns zero when the docks and active tabs contain no terminal views.
+ * Otherwise, returns a nonzero signature of their identities, bounds, visibility,
+ * and grid slots so a scene build can detect deferred layout changes. */
 uint64_t wsap_ide_term_layout_sig(const wsap_ide *ide);
 
 /* Polls non-blocking PTY, LSP, and DAP file descriptors. Returns true if UI changed. */
