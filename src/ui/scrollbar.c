@@ -16,9 +16,9 @@ void wsap_scrollbar_paint_thumb(const wsap_scrollbar *bar, wui_tk_paint_context 
     /* The same sizes and opacities as the scrollbar parts in editor.css. */
     wui_tk_rect2i thumb = bar->thumb;
     bool hot = bar->hover || bar->dragging;
-    int thickness = wui_tk_widget_px(paint->widget, hot ? 6 : 2);
-    int radius = wui_tk_widget_px(paint->widget, hot ? 3 : 1);
-    int inset = wui_tk_widget_px(paint->widget, hot ? 1 : 0);
+    int thickness = wui_tk_widget_px(paint->widget, hot ? 6.0f : 2.0f);
+    int radius = wui_tk_widget_px(paint->widget, hot ? 3.0f : 1.0f);
+    int inset = wui_tk_widget_px(paint->widget, hot ? 1.0f : 0.0f);
     if (bar->horizontal) {
         thumb.y += thumb.height - inset - thickness;
         thumb.height = thickness;

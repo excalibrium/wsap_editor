@@ -262,7 +262,7 @@ bool wsap_icon_paint(wsap_icon_cache *cache, wui_tk_paint_context *paint,
     if (!color.a) return true;
     bool compact = id == WSAP_ICON_CHEVRON_DOWN_SMALL || id == WSAP_ICON_CHEVRON_RIGHT_SMALL ||
                    id == WSAP_ICON_LIGHTBULB;
-    wui_tk_rect2i dst = centered_icon(box, wui_tk_widget_px(paint->widget, compact ? 12 : 16));
+    wui_tk_rect2i dst = centered_icon(box, wui_tk_widget_px(paint->widget, compact ? 12.0f : 16.0f));
     wui_tk_image_ref mask;
     if (!wsap_icon_cache_get(cache, id, wui_tk_rgb(255, 255, 255), dst.width, &mask)) return false;
     wui_tk_cpu_image_options opt = { .tint = color };

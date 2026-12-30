@@ -353,7 +353,7 @@ static void check_diagnostics(wsap_editor_view *view, wui_tk_surface *surface, i
     assert(editor_diagnostics_add(view->diagnostics, &(struct editor_diagnostic){
         .range = { off, 4u }, .severity = EDITOR_SEVERITY_ERROR, .message = "wrong",
     }));
-    wsap_editor_view_set_hover_popup(view, NULL, "body", (uint32_t)count + 1u, off, off, off + 4u, true);
+    wsap_editor_view_set_hover_popup(view, NULL, "body", (uint32_t)count + 1u, 0u, off, off + 4u, true);
     build(surface, &scene);
     assert(view->popup_rect_valid && diag->rect.y > body->rect.y + body->rect.height);
     assert(diag->rect.y + diag->rect.height <= view->popup_anchor_rect.y);

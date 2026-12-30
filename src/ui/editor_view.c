@@ -1980,8 +1980,8 @@ static uint32_t open_change_at(const wsap_editor_view *view, uint32_t line)
     return block != WSAP_DIFF_NONE && view->changes->items[block].open ? block : WSAP_DIFF_NONE;
 }
 
-#define CHANGE_BAR_WIDTH 4
-#define CHANGE_BAR_HOT_WIDTH 6 /* Under the pointer. Ends where the breakpoints start. */
+#define CHANGE_BAR_WIDTH 4.0f
+#define CHANGE_BAR_HOT_WIDTH 6.0f /* Under the pointer. Ends where the breakpoints start. */
 
 /* Finds the changed line whose bar is under a point. */
 static bool change_bar_at(wsap_editor_view *view, wui_tk_vec2i pos, uint32_t *line)
@@ -2139,7 +2139,7 @@ static void update_scrollbar_layout(wsap_editor_view *view,
     if (vertical && track_height > min_track) {
         wsap_scrollbar_layout(&view->vbar, widget, (wui_tk_rect2i){0, 0, right, track_height},
                               false, (double)page * view->line_h, (double)rows->total * view->line_h,
-                              scroll_position_y(view, rows));
+                              (double)scroll_position_y(view, rows));
     } else {
         wsap_scrollbar_reset(&view->vbar, widget);
     }
@@ -5128,8 +5128,8 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
     /* Keep the bar off the border and the round corners. */
     int pad = editor_px(view, 4);
     wsap_scrollbar_paint(NULL, paint, th,
-                         (wui_tk_rect2i){ pr.x + 1, pr.y + pad, pr.width - 2, pr.height - 2 * pad }, false, vis,
-                         view->popup_filtered_count, view->popup_scroll);
+                         (wui_tk_rect2i){ pr.x + 1, pr.y + pad, pr.width - 2, pr.height - 2 * pad }, false, (double)vis,
+                         (double)view->popup_filtered_count, (double)view->popup_scroll);
     wui_tk_paint_pop_clip(paint);
 
     paint_item_preview(paint, view, th);
@@ -6037,7 +6037,7 @@ static void flush_guide(struct wsap_editor_paint_cache *pc, const wsap_editor_vi
     wui_tk_color line, background;
     guide_colors(guides, th, depth, span->active, &line, &background);
     int line_w = line.a > 0u
-        ? editor_px(view, (int)(span->active ? guides->active_line_width : guides->line_width)) : 0;
+        ? editor_px(view, (float)(int)(span->active ? guides->active_line_width : guides->line_width)) : 0;
     const struct { int x0, x1; wui_tk_color color; } parts[] = {
         { span->x + line_w, span->x + indent_w, background },
         { span->x, span->x + line_w, line },
@@ -7803,7 +7803,7 @@ static bool editor_scrollbar_event(wsap_editor_view *view, const wui_tk_ui_event
         const struct visual_rows *rows = editor_rows(view, top_line(view));
         if (!rows) return false;
         int64_t before = scroll_position_y(view, rows);
-        double offset = before;
+        double offset = (double)before;
         if (!wsap_scrollbar_event(&view->vbar, widget, ev, &offset)) return false;
         if (offset != before) {
             view->scroll_remainder_px.y = 0;
@@ -7863,7 +7863,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 size_t max_sc = count > view->popup_list_rows ? count - view->popup_list_rows : 0u;
                 float *rem = &view->popup_scroll_remainder_px;
                 int64_t next = (int64_t)view->popup_scroll +
-                    wui_tk_scroll_accumulate_steps(rem, delta.y, row_h);
+                    wui_tk_scroll_accumulate_steps(rem, delta.y, (float)row_h);
                 next = wui_tk_scroll_clamp(next, (int64_t)max_sc, rem);
                 if (view->popup_scroll != (size_t)next) {
                     view->popup_scroll = (size_t)next;

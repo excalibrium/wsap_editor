@@ -58,7 +58,7 @@ static void check_thumb(wui_tk_surface *surface, const wsap_theme *theme, int sc
 
 static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
 {
-    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(172 * scale, 228 * scale));
     wui_tk_surface_prepare(surface);
     wui_tk_widget *tree = wsap_panels_project_tree(ide);
@@ -78,7 +78,7 @@ static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
     check_thumb(surface, ide->theme, scale, box, false, REST);
     int x = box.x + 20 * scale, y = box.y + 10 * scale;
     pointer(surface, (wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_SCROLL, .pos = {x, y}, .scroll_x = 13 * scale, .scroll_y = -7 * scale,
+        .kind = WUI_TK_POINTER_SCROLL, .pos = {x, y}, .scroll_x = 13 * (float)scale, .scroll_y = -7 * (float)scale,
     });
     wui_tk_vec2i offset = wui_tk_widget_scroll_offset(tree);
     assert(offset.x == 13 * scale && offset.y == 7 * scale);
@@ -226,7 +226,7 @@ int main(void)
     wui_tk_surface_set_fonts(&surface, fonts);
     wui_tk_surface_set_sheet(&surface, &sheet);
     for (int scale = 1; scale <= 2; scale++) {
-        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_font_begin_frame(fonts, (float)scale);
         assert(wui_tk_surface_set_root(&surface, ide.dock_left_body));
         check_files(&ide, &surface, scale);
         assert(wui_tk_surface_set_root(&surface, NULL));
@@ -238,8 +238,8 @@ int main(void)
     wui_tk_surface_set_sheet(&surface, &large);
     assert(wui_tk_surface_set_root(&surface, ide.dock_left_body));
     for (int scale = 1; scale <= 2; scale++) {
-        wui_tk_font_begin_frame(fonts, scale);
-        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_font_begin_frame(fonts, (float)scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
         wui_tk_surface_resize(&surface, wui_tk_vec2i_make(360 * scale, 228 * scale));
         wui_tk_surface_prepare(&surface);
         wui_tk_widget *tree = wsap_panels_project_tree(&ide);

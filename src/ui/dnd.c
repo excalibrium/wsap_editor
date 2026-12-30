@@ -816,7 +816,7 @@ wui_tk_rect2i wsap_dnd_guide_rect(wui_tk_rect2i area, int dock, bool outer, floa
 {
     if (dock < 0 || dock > 4 || area.width <= 0 || area.height <= 0) return (wui_tk_rect2i){0};
     wui_tk_vec2i dir = directions[dock];
-    int size = wui_tk_snap_px(scale, outer ? 32 : 36);
+    int size = wui_tk_snap_px(scale, outer ? 32.0f : 36.0f);
     int step = size + wui_tk_snap_px(scale, 3);
     int inset = size / 2 + wui_tk_snap_px(scale, 10);
     return wui_tk_rect2i_make(area.x + (area.width - size) / 2 +

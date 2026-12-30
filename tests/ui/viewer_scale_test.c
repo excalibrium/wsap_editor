@@ -70,7 +70,7 @@ static void check_checkerboard(wui_tk_surface *surface, wui_tk_font_session *fon
         image.view_state.zoom = 32;
         assert(wui_tk_surface_set_root(surface, &image.widget));
         for (int scale = 1; scale <= 2; ++scale) {
-            wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+            wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
             wui_tk_surface_resize(surface, wui_tk_vec2i_make(200 * scale, 150 * scale));
             wui_tk_scene scene = {0};
             assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);

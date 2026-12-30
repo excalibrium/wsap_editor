@@ -1600,8 +1600,8 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
         }
 
         float cw = 258;
-        float graph_h = want_graph ? 34 : 0;
-        float graph_gap = (want_graph && nlines > 0u) ? 6 : 0;
+        float graph_h = want_graph ? 34.0f : 0.0f;
+        float graph_gap = (want_graph && nlines > 0u) ? 6.0f : 0.0f;
         float ch = pad_y * 2 + (float)nlines * line_h + graph_gap + graph_h;
         wui_tk_rect2f card = { sw - margin - cw, cur_y, cw, ch };
         dev_overlay_draw_card(ide, canvas, card);
@@ -8555,7 +8555,7 @@ static void bar_drop_target(const wsap_ide *ide, wui_tk_widget *bar, size_t item
 {
     wui_tk_rect2i bb = wui_tk_widget_bounds(bar);
     float scale = wui_tk_widget_scale(bar);
-    int32_t line_x = bb.x + wui_tk_snap_px(scale, pad_x);
+    int32_t line_x = bb.x + wui_tk_snap_px(scale, (float)pad_x);
     size_t index = 0;
     for (wui_tk_widget *ch = bar->first_child; ch && index < item_count; ch = ch->next_sibling) {
         wui_tk_rect2i cb = wui_tk_widget_bounds(ch);

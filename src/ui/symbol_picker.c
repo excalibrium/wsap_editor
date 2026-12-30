@@ -363,7 +363,7 @@ static bool preview_event(wui_tk_widget *widget, const wui_tk_custom_event *even
     float h = wui_tk_custom_bounds(widget).height;
     double offset = preview_offset(p, h, p->scroll);
     if (wsap_scrollbar_event(&p->scrollbar, widget, event->raw, &offset)) {
-        p->scroll = offset - preview_offset(p, h, 0);
+        p->scroll = (float)(offset - preview_offset(p, h, 0));
         return true;
     }
     if (event->raw->kind != WUI_TK_EVENT_POINTER ||

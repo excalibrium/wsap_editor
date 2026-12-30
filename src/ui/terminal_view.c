@@ -21,7 +21,7 @@
 
 #define TERM_SEARCH_MAX_MATCHES 4096u
 #define TERM_AUTOSCROLL_MS 45u
-#define TERM_WHEEL_LINES 3
+#define TERM_WHEEL_LINES 3.0f
 #define TERM_MAX_SCROLL_REPORTS 4096
 #define TERM_SEARCH_OPEN_MS 160.0f
 #define TERM_SEARCH_CLOSE_MS 120.0f
@@ -1181,12 +1181,12 @@ _Static_assert(((unsigned)WSAP_VTCORE_ATTR_EMOJI << 1) == (unsigned)WUI_TK_CELL_
                "EMOJI attribute bit must shift cleanly into wui_tk style bit");
 _Static_assert(((unsigned)WSAP_VTCORE_ATTR_TEXT << 1) == (unsigned)WUI_TK_CELL_STYLE_TEXT,
                "TEXT attribute bit must shift cleanly into wui_tk style bit");
-_Static_assert((int)WSAP_VTCORE_UNDERLINE_NONE == (int)WUI_TK_UNDERLINE_NONE &&
-               (int)WSAP_VTCORE_UNDERLINE_SINGLE == (int)WUI_TK_UNDERLINE_SINGLE &&
-               (int)WSAP_VTCORE_UNDERLINE_DOUBLE == (int)WUI_TK_UNDERLINE_DOUBLE &&
-               (int)WSAP_VTCORE_UNDERLINE_CURLY == (int)WUI_TK_UNDERLINE_CURLY &&
-               (int)WSAP_VTCORE_UNDERLINE_DOTTED == (int)WUI_TK_UNDERLINE_DOTTED &&
-               (int)WSAP_VTCORE_UNDERLINE_DASHED == (int)WUI_TK_UNDERLINE_DASHED,
+_Static_assert((unsigned)WSAP_VTCORE_UNDERLINE_NONE == (unsigned)WUI_TK_UNDERLINE_NONE &&
+               (unsigned)WSAP_VTCORE_UNDERLINE_SINGLE == (unsigned)WUI_TK_UNDERLINE_SINGLE &&
+               (unsigned)WSAP_VTCORE_UNDERLINE_DOUBLE == (unsigned)WUI_TK_UNDERLINE_DOUBLE &&
+               (unsigned)WSAP_VTCORE_UNDERLINE_CURLY == (unsigned)WUI_TK_UNDERLINE_CURLY &&
+               (unsigned)WSAP_VTCORE_UNDERLINE_DOTTED == (unsigned)WUI_TK_UNDERLINE_DOTTED &&
+               (unsigned)WSAP_VTCORE_UNDERLINE_DASHED == (unsigned)WUI_TK_UNDERLINE_DASHED,
                "wsap_vtcore underline enum must match wui_tk underline enum");
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2304,13 +2304,13 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 view->scroll_remainder = (wui_tk_vec2f){0};
             }
             float cw = view->mono.advance;
-            float step = p->notches && !app_mouse ? TERM_WHEEL_LINES : 1;
+            float step = p->notches && !app_mouse ? TERM_WHEEL_LINES : 1.0f;
             wui_tk_vec2f delta = wui_tk_scroll_delta_px(p, wui_tk_vec2f_make(cw, ch * step));
             if (delta.y == 0.0f && (!app_mouse || delta.x == 0.0f)) {
                 return false;
             }
             /* Scrollback offsets and wheel reports count upward. */
-            int rows = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.y, -delta.y, ch);
+            int rows = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.y, -delta.y, (float)ch);
             if (app_mouse) {
                 int cols = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.x, delta.x, cw);
                 struct wsap_vtcore_mouse_event mev = {

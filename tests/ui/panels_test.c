@@ -416,8 +416,8 @@ static void check_modified_project_tree(wsap_ide *ide, const char *repo)
     wui_tk_widget_set_class(ide->dock_left_body, "ide-root");
     assert(wui_tk_surface_set_root(&surface, ide->dock_left_body));
     for (int scale = 1; scale <= 2; scale++) {
-        wui_tk_font_begin_frame(fonts, scale);
-        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_font_begin_frame(fonts, (float)scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
         wui_tk_surface_resize(&surface, wui_tk_vec2i_make(268 * scale, 256 * scale));
         const wui_tk_widget *labels[] = { root, dir, file, badge };
         for (size_t i = 0; i < sizeof(labels) / sizeof(*labels); i++) {
@@ -509,8 +509,8 @@ static void test_git_panel_scrolls_wide_rows(const char *root)
     wui_tk_widget_set_class(body, "ide-root");
     assert(wui_tk_surface_set_root(&surface, body));
     for (int scale = 1; scale <= 2; scale++) {
-        wui_tk_font_begin_frame(fonts, scale);
-        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_font_begin_frame(fonts, (float)scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
         wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200 * scale, 600 * scale));
         wui_tk_surface_prepare(&surface);
         wui_tk_widget *list = ide.dock_left_list;
@@ -531,7 +531,7 @@ static void test_git_panel_scrolls_wide_rows(const char *root)
         }
 
         wui_tk_ui_event event = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-            .kind = WUI_TK_POINTER_SCROLL, .scroll_x = 24 * scale,
+            .kind = WUI_TK_POINTER_SCROLL, .scroll_x = 24 * (float)scale,
             .pos = { list->bounds.x + 20 * scale, list->bounds.y + 10 * scale },
         }, 1);
         assert(wui_tk_surface_dispatch(&surface, &event));
