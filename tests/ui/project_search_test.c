@@ -1,0 +1,418 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include "ui/dispatch.h"
+#include "ui/modals.h"
+#include "ui/panels.h"
+#include "../test_support.h"
+
+#include <time.h>
+
+static void type_field(wui_tk_surface *surface, wui_tk_input *input, const char *text)
+{
+    assert(input);
+    wui_tk_widget_focus(wui_tk_input_widget(input));
+    wui_tk_input_select_all(input);
+    wui_tk_ui_event event = wui_tk_ui_event_text(text, strlen(text), 1);
+    assert(wui_tk_surface_dispatch(surface, &event));
+    assert(!strcmp(wui_tk_input_text(input), text));
+}
+
+static void submit(wui_tk_surface *surface, wui_tk_input *input)
+{
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(input)));
+    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .action = WUI_TK_UI_KEY_PRESS
+    }, 2);
+    assert(wui_tk_surface_dispatch(surface, &event));
+}
+
+static void click_field(wui_tk_surface *surface, wui_tk_input *input)
+{
+    wui_tk_surface_prepare(surface);
+    wui_tk_widget *widget = wui_tk_input_widget(input);
+    wui_tk_rect2i bounds = wui_tk_widget_bounds(widget);
+    assert(bounds.width > 0 && bounds.height > 0);
+    wui_tk_pointer_event click = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {bounds.x + bounds.width / 2, bounds.y + bounds.height / 2},
+    };
+    wui_tk_ui_event event = wui_tk_ui_event_pointer(click, 3);
+    assert(wui_tk_surface_dispatch(surface, &event));
+    click.kind = WUI_TK_POINTER_RELEASE;
+    event = wui_tk_ui_event_pointer(click, 4);
+    (void)wui_tk_surface_dispatch(surface, &event);
+    assert(wui_tk_widget_has_focus(widget));
+}
+
+static void test_dock_focus(wsap_ide *ide, wui_tk_surface *surface)
+{
+    assert(wsap_ide_open_new_file(ide));
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    wui_tk_input *query = ide->dock_search_input;
+    wsap_tab *tab = wsap_ide_open_new_file(ide);
+    assert(tab && wui_tk_widget_has_focus(&tab->editor->widget));
+    click_field(surface, query);
+    assert(ide->focused_dock == WSAP_DOCK_LEFT && ide->focus_part == WSAP_FOCUS_SEARCH_PANEL);
+    /* Menu actions can run before any key event reconciles shortcut focus. */
+    assert(wsap_panels_invoke_menu(ide, WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE));
+    assert(ide->project_search_opts.case_sensitive && !ide->active_pane->search_opts.case_sensitive);
+    assert(wsap_panels_invoke_menu(ide, WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE));
+
+    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_FILES);
+    assert(ide->focused_dock == WSAP_DOCK_LEFT && ide->focus_part == WSAP_FOCUS_PROJECT_PANEL);
+    assert(wui_tk_surface_focused(surface));
+    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_SEARCH);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(query)));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REPLACE, NULL));
+    wui_tk_widget *replace = wui_tk_surface_focused(surface);
+    assert(wui_tk_input_of(replace) && replace != wui_tk_input_widget(query));
+    wsap_ide_move_dock_panel(ide, WSAP_PANEL_SEARCH, WSAP_DOCK_RIGHT, 0);
+    assert(ide->focused_dock == WSAP_DOCK_RIGHT && wui_tk_widget_has_focus(replace));
+    wsap_ide_move_dock_panel(ide, WSAP_PANEL_SEARCH, WSAP_DOCK_LEFT, 1);
+    assert(ide->focused_dock == WSAP_DOCK_LEFT && wui_tk_widget_has_focus(replace));
+    wsap_ide_focus_active_content(ide);
+    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_FILES);
+    assert(ide->focused_dock == -1 && wui_tk_widget_has_focus(&tab->editor->widget));
+    wsap_ide_close_all_tabs(ide, ide->active_pane);
+}
+
+static void await_results(wsap_ide *ide, wui_tk_surface *surface, size_t count)
+{
+    static uint64_t now = 100;
+    for (size_t i = 0; i < 3000 && !ide->project_hit_count; ++i) {
+        nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+        wui_tk_surface_tick(surface, now += 40);
+        wui_tk_surface_prepare(surface);
+    }
+    assert(ide->project_hit_count == count);
+}
+
+static void expect_file(const char *path, const char *expected)
+{
+    char *bytes = editor_file_read(path, NULL);
+    assert(bytes && !strcmp(bytes, expected));
+    free(bytes);
+}
+
+static void expect_editor(const wsap_editor_view *editor, const char *expected)
+{
+    char *bytes = editor_text_dup(editor_document_text(editor->doc), NULL);
+    assert(bytes && !strcmp(bytes, expected));
+    free(bytes);
+}
+
+static void expect_hit(const wsap_ide *ide, const char *path, size_t offset)
+{
+    size_t i = 0;
+    while (i < ide->project_hit_count && strcmp(ide->project_hits[i].path, path)) i++;
+    assert(i < ide->project_hit_count && ide->project_hits[i].offset == offset);
+}
+
+static void test_search_commands(wsap_ide *ide, wui_tk_surface *surface, wsap_editor_view *editor)
+{
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_INCLUDE_IGNORED, NULL));
+    await_results(ide, surface, 6);
+    assert(!ide->active_pane->search_opts.include_ignored);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_INCLUDE_IGNORED, NULL));
+    await_results(ide, surface, 5);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE, NULL));
+    await_results(ide, surface, 3);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_WHOLE_WORD, NULL));
+    await_results(ide, surface, 2);
+    assert(!ide->active_pane->search_opts.case_sensitive && !ide->active_pane->search_opts.whole_word);
+
+    const wsap_action_id actions[] = {
+        WSAP_ACT_SEARCH_SELECT_NEXT_MATCH, WSAP_ACT_SEARCH_SELECT_PREVIOUS_MATCH,
+        WSAP_ACT_SEARCH_SELECT_ALL_MATCHES, WSAP_ACT_SEARCH_TOGGLE_SELECTION,
+        WSAP_ACT_SEARCH_REPLACE_NEXT,
+    };
+    wsap_cursors_set(&editor->cursors, 3, 3);
+    for (size_t i = 0; i < sizeof(actions) / sizeof(*actions); i++) {
+        assert(wsap_dispatch_action(ide, actions[i], NULL));
+        const struct wsap_cursor *cursor = wsap_cursors_primary_const(&editor->cursors);
+        assert(cursor && cursor->anchor == 3 && cursor->head == 3);
+        assert(editor->cursors.count == 1 && !editor->search_match_count);
+        assert(!ide->active_pane->buffer_search_open && !ide->active_pane->buffer_replace_open);
+        assert(!ide->active_pane->search_opts.selection_only);
+        assert(ide->focus_part == WSAP_FOCUS_SEARCH_PANEL);
+    }
+    expect_editor(editor, "draft draft");
+}
+
+static void test_replace_confirmation(wsap_ide *ide, wui_tk_surface *surface, const char *path)
+{
+    wui_tk_input *query = ide->dock_search_input;
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_REPLACE_ALL, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT);
+    /* A queued search can finish before the user confirms the original query. */
+    wui_tk_input_select_all(query);
+    wui_tk_ui_event text = wui_tk_ui_event_text("beta", 4, 3);
+    assert(wui_tk_widget_event(wui_tk_input_widget(query), &text));
+    assert(!ide->project_hit_count);
+    wsap_panels_run_project_search(ide);
+    await_results(ide, surface, 1);
+    assert(!strcmp(ide->project_hits[0].path, path));
+    assert(wsap_modals_confirm(ide, false));
+    expect_file(path, "alpha ALPHA\nbeta\n");
+}
+
+static void test_retained_query(wsap_ide *ide, wui_tk_surface *surface, const char *path)
+{
+    wui_tk_input *query = ide->dock_search_input;
+    char long_query[514];
+    memset(long_query, 'x', sizeof(long_query) - 1);
+    long_query[sizeof(long_query) - 1] = '\0';
+    test_write_string(path, long_query);
+    type_field(surface, query, long_query);
+    wui_tk_input_select_all(query);
+    wsap_ide_move_dock_panel(ide, WSAP_PANEL_SEARCH, WSAP_DOCK_RIGHT, 0);
+    wui_tk_surface_resize(surface, (wui_tk_vec2i){800, 480});
+    wui_tk_surface_prepare(surface);
+    wsap_ide_apply_theme(ide, "One Light");
+    wui_tk_surface_resize(surface, (wui_tk_vec2i){1280, 800});
+    wui_tk_surface_prepare(surface);
+    assert(ide->dock_search_input == query && wui_tk_widget_has_focus(wui_tk_input_widget(query)));
+    size_t start, end;
+    assert(wui_tk_input_selection(query, &start, &end) && !start && end == strlen(long_query));
+    assert(wui_tk_input_command(query, WUI_TK_EDIT_UNDO));
+    assert(!strcmp(wui_tk_input_text(query), "alpha"));
+    assert(wui_tk_input_command(query, WUI_TK_EDIT_REDO));
+    assert(!strcmp(wui_tk_input_text(query), long_query));
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    assert(ide->project_hits[0].len == strlen(long_query));
+    wsap_ide_close_folder(ide, 0);
+    assert(!wsap_project_root_count(ide->project));
+    assert(!ide->project_hits && !ide->project_hit_count);
+    size_t history = ide->search_history.count;
+    type_field(surface, query, "no roots");
+    submit(surface, query);
+    assert(ide->search_history.count == history && !ide->project_hit_count);
+}
+
+static void test_project_search(wsap_ide *ide, wui_tk_surface *surface, const char *root)
+{
+    char dir[PATH_MAX], first[PATH_MAX], second[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "first");
+    test_mkdir_p(dir);
+    test_path_join(first, sizeof(first), dir, ".gitignore");
+    test_write_string(first, "ignored.txt\n");
+    test_path_join(first, sizeof(first), dir, "ignored.txt");
+    test_write_string(first, "alpha");
+    test_path_join(first, sizeof(first), dir, "one.txt");
+    test_write_string(first, "alpha ALPHA\nalphas\n");
+    wsap_ide_open_folder(ide, dir);
+    test_path_join(dir, sizeof(dir), root, "second");
+    test_mkdir_p(dir);
+    test_path_join(second, sizeof(second), dir, "two.txt");
+    test_write_string(second, "alpha ALPHA\nbeta\n");
+    wsap_editor_view *editor = wsap_ide_open_new_file(ide)->editor;
+    assert(editor_document_insert(editor->doc, 0, "draft draft", 11));
+    assert(wsap_ide_set_buffer_query(ide, "draft"));
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    wui_tk_input *query = ide->dock_search_input;
+    type_field(surface, query, "alpha");
+    submit(surface, query);
+    await_results(ide, surface, 3);
+    wsap_ide_open_folder(ide, dir);
+    assert(!ide->project_hits && !ide->project_hit_count);
+    submit(surface, query);
+    wsap_ide_focus_active_content(ide);
+    await_results(ide, surface, 5);
+    assert(wui_tk_widget_has_focus(&editor->widget));
+
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    test_search_commands(ide, surface, editor);
+    expect_hit(ide, first, 0);
+    expect_hit(ide, second, 0);
+    test_replace_confirmation(ide, surface, second);
+    expect_editor(editor, "draft draft");
+
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    assert(ide->dock_search_input == query);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_PREVIOUS_HISTORY_QUERY, NULL));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_PREVIOUS_HISTORY_QUERY, NULL));
+    assert(!strcmp(wui_tk_input_text(query), "alpha"));
+    assert(!ide->project_hit_count);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_NEXT_HISTORY_QUERY, NULL));
+    assert(!strcmp(wui_tk_input_text(query), "beta"));
+    assert(!strcmp(ide->active_pane->buffer_search_query, "draft"));
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    assert(!strcmp(ide->project_hits[0].path, second));
+    type_field(surface, query, "alpha");
+    assert(!ide->project_hits && !ide->project_hit_count);
+    submit(surface, query);
+    type_field(surface, query, "beta");
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    assert(!strcmp(ide->project_hits[0].path, second));
+    type_field(surface, query, "alpha");
+    submit(surface, query);
+    wsap_ide_close_folder(ide, 1);
+    assert(wsap_project_root_count(ide->project) == 1);
+    assert(!ide->project_hits && !ide->project_hit_count);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    expect_hit(ide, first, 0);
+    test_retained_query(ide, surface, first);
+}
+
+static void test_changed_file(wsap_ide *ide, wui_tk_surface *surface, const char *path)
+{
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    wui_tk_input *query = ide->dock_search_input;
+    type_field(surface, query, "original");
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    expect_hit(ide, path, 0);
+    if (!ide->project_search_show_filters)
+        assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_TOGGLE_FILTERS, NULL));
+    /* Exclude is the last input in the project search form. */
+    wui_tk_input *exclude = NULL;
+    wui_tk_widget *query_row = wui_tk_input_widget(query)->parent;
+    for (wui_tk_widget *row = query_row->next_sibling; row; row = row->next_sibling) {
+        wui_tk_input *input = wui_tk_input_of(row->first_child);
+        if (input) exclude = input;
+    }
+    const char *basename = strrchr(path, '/') + 1;
+    type_field(surface, exclude, basename);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_TOGGLE_FILTERS, NULL));
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(query)));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_TOGGLE_FILTERS, NULL));
+    assert(!strcmp(wui_tk_input_text(exclude), basename));
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_REPLACE_ALL, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_NONE);
+    type_field(surface, exclude, "*.log");
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_REPLACE_ALL, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT);
+    /* The file size and the matching byte range stay the same. */
+    test_write_string(path, "original edited");
+    assert(wsap_modals_confirm(ide, false));
+    expect_file(path, "original edited");
+}
+
+static void test_replace_files(wsap_ide *ide, wui_tk_surface *surface, const char *root)
+{
+    char dir[PATH_MAX], open[PATH_MAX], closed[PATH_MAX], external[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "replace");
+    test_mkdir_p(dir);
+    test_path_join(open, sizeof(open), dir, "open.txt");
+    test_path_join(closed, sizeof(closed), dir, "closed.txt");
+    char name[161];
+    memset(name, 'z', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    test_path_join(external, sizeof(external), dir, name);
+    test_write_string(open, "target");
+    test_write_string(closed, "target");
+    test_write_string(external, "original before");
+    wsap_ide_open_folder(ide, dir);
+    test_changed_file(ide, surface, external);
+    wsap_editor_view *editor = wsap_ide_open_file(ide, open, 0, 0)->editor;
+    assert(editor_document_insert(editor->doc, 0, "local ", 6));
+    assert(wsap_editor_view_notify_change(editor));
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    wui_tk_input *query = ide->dock_search_input;
+    type_field(surface, query, "local");
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    expect_hit(ide, open, 0);
+    type_field(surface, query, "target");
+    submit(surface, query);
+    await_results(ide, surface, 2);
+    expect_hit(ide, open, 6);
+    expect_hit(ide, closed, 0);
+
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REPLACE, NULL));
+    wui_tk_input *replacement = wui_tk_input_of(wui_tk_surface_focused(surface));
+    assert(replacement && replacement != query && !ide->active_pane->buffer_search_open);
+    type_field(surface, replacement, "first");
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REPLACE, NULL));
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(query)));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_REPLACE_ALL, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT);
+    wui_tk_input_select_all(replacement);
+    wui_tk_ui_event text = wui_tk_ui_event_text("changed", 7, 4);
+    assert(wui_tk_widget_event(wui_tk_input_widget(replacement), &text));
+    assert(wsap_modals_confirm(ide, false));
+    expect_file(closed, "target");
+    expect_editor(editor, "local target");
+
+    char value[512 + sizeof(" target")], expected[sizeof(value) + 6];
+    memset(value, 'y', 512);
+    memcpy(value + 512, " target", sizeof(" target"));
+    snprintf(expected, sizeof(expected), "local %s", value);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    type_field(surface, replacement, value);
+    wsap_panels_rebuild_all(ide);
+    submit(surface, replacement);
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT);
+    assert(wsap_modals_confirm(ide, false));
+    expect_file(closed, value);
+    expect_file(open, "target");
+    expect_editor(editor, expected);
+    await_results(ide, surface, 2);
+    expect_hit(ide, open, strlen(expected) - strlen("target"));
+    expect_hit(ide, closed, strlen(value) - strlen("target"));
+    assert(editor_document_undo(editor->doc, NULL));
+    expect_editor(editor, "local target");
+}
+
+static void test_debug_fields(wsap_ide *ide, wui_tk_surface *surface)
+{
+    wsap_ide_move_dock_panel(ide, WSAP_PANEL_DEBUG, WSAP_DOCK_LEFT, 0);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_DEBUG);
+    wui_tk_input *watch = ide->dock_watch_input;
+    type_field(surface, watch, "frame.value");
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_CONSOLE);
+    wui_tk_input *console = ide->dock_console_input;
+    assert(console && console != watch);
+    type_field(surface, console, "frame.index");
+    wsap_panels_rebuild_all(ide);
+    wui_tk_surface_prepare(surface);
+    assert(ide->dock_console_input == console && ide->dock_watch_input == watch);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(console)));
+    assert(!strcmp(wui_tk_input_text(watch), "frame.value"));
+    wsap_ide_focus_active_content(ide);
+    click_field(surface, watch);
+    assert(ide->focused_dock == WSAP_DOCK_LEFT && ide->focus_part == WSAP_FOCUS_DEBUG_PANEL);
+    submit(surface, watch);
+    assert(wsap_dap_watch_count(ide->dap) == 1);
+    assert(!strcmp(wsap_dap_watch_get(ide->dap, 0), "frame.value"));
+    assert(!wui_tk_input_text(watch)[0]);
+    assert(!strcmp(wui_tk_input_text(console), "frame.index"));
+    type_field(surface, watch, "frame.next");
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_CONSOLE);
+    submit(surface, console);
+    assert(!wui_tk_input_text(console)[0]);
+    assert(!strcmp(wui_tk_input_text(watch), "frame.next"));
+}
+
+int main(void)
+{
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "project-search");
+    test_env_isolate(root);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 800});
+    wsap_ide_apply_theme(&ide, "One Dark");
+    test_dock_focus(&ide, &surface);
+    test_project_search(&ide, &surface, root);
+    test_replace_files(&ide, &surface, root);
+    test_debug_fields(&ide, &surface);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    test_temp_dir_remove(root);
+    return 0;
+}

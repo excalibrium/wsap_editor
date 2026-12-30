@@ -3,8 +3,11 @@
 #undef NDEBUG
 #endif
 
+#include <math.h>
+#include <wui_tk/dpi.h>
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
+#include "ui/dnd.h"
 #include "ui/panels.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -89,32 +92,338 @@ static void check_workspace_scale(wsap_ide *ide)
     wui_tk_surface_destroy(&surface);
 }
 
+static void mount_workspace(wsap_ide *ide, wui_tk_surface *surface,
+                            wui_tk_css_sheet *sheet, float scale)
+{
+    assert(wsap_theme_build_css(ide->theme, "sans-serif", 14, sheet));
+    wui_tk_surface_init(surface, NULL, NULL);
+    wui_tk_surface_set_sheet(surface, sheet);
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    assert(wui_tk_surface_set_root(surface, ide->ui_root));
+}
+
+static wui_tk_ui_event press_sash(wui_tk_surface *surface, wui_tk_widget *sash)
+{
+    wui_tk_rect2i r = wui_tk_widget_bounds(sash);
+    assert(r.width && r.height);
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = { r.x + r.width / 2, r.y + r.height / 2 },
+    }, 1);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(wui_tk_widget_is_captured(sash));
+    return ev;
+}
+
+static void move_sash(wui_tk_surface *surface, wui_tk_ui_event *ev, int dx, int dy, bool release)
+{
+    ev->data.pointer.kind = release ? WUI_TK_POINTER_RELEASE : WUI_TK_POINTER_MOTION;
+    ev->data.pointer.pos.x += dx;
+    ev->data.pointer.pos.y += dy;
+    assert(wui_tk_surface_dispatch(surface, ev));
+    if (release) assert(!wui_tk_surface_captured(surface));
+    wui_tk_surface_prepare(surface);
+}
+
+static void escape_sash(wui_tk_surface *surface, wui_tk_ui_event drag)
+{
+    wui_tk_ui_event escape = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ESCAPE, .pressed = true, .action = WUI_TK_UI_KEY_PRESS,
+    }, 2);
+    assert(wui_tk_surface_dispatch(surface, &escape));
+    assert(!wui_tk_surface_captured(surface));
+    drag.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    (void)wui_tk_surface_dispatch(surface, &drag);
+    wui_tk_surface_prepare(surface);
+}
+
+static void check_split(wsap_pane_node *node, wui_tk_widget *widget)
+{
+    if (node->pane) {
+        assert(node->pane->root == widget);
+        return;
+    }
+    wui_tk_rect2i r = wui_tk_widget_bounds(widget);
+    wui_tk_rect2i a = wui_tk_widget_bounds(widget->first_child);
+    wui_tk_rect2i b = wui_tk_widget_bounds(widget->last_child);
+    wui_tk_rect2i sash = wui_tk_widget_bounds(widget->first_child->next_sibling);
+    assert(a.x == r.x && a.y == r.y && a.width > 0 && a.height > 0);
+    assert(b.width > 0 && b.height > 0);
+    assert(wui_tk_vec2i_eq(wui_tk_rect2i_end(b), wui_tk_rect2i_end(r)));
+    if (node->dir == WSAP_SPLIT_VERTICAL) {
+        assert(sash.height == wui_tk_widget_px(widget, 4) && sash.width == r.width);
+        assert(a.y + a.height == sash.y && sash.y + sash.height == b.y);
+        assert(fabsf(a.height - (r.height - sash.height) * node->ratio) <= 0.51f);
+    } else {
+        assert(sash.width == wui_tk_widget_px(widget, 4) && sash.height == r.height);
+        assert(a.x + a.width == sash.x && sash.x + sash.width == b.x);
+        assert(fabsf(a.width - (r.width - sash.width) * node->ratio) <= 0.51f);
+    }
+    check_split(node->first, widget->first_child);
+    check_split(node->second, widget->last_child);
+}
+
+static void test_split_resize(const char *root)
+{
+    char paths[4][PATH_MAX], json[4 * PATH_MAX + 768];
+    for (int i = 0; i < 4; ++i) {
+        char name[] = "1.txt";
+        name[0] += i;
+        test_path_join(paths[i], sizeof(paths[i]), root, name);
+        test_write_string(paths[i], "hello\n");
+    }
+    snprintf(json, sizeof(json),
+        "{\"docks\":{\"left_open\":true,\"right_open\":true,\"bottom_open\":false,"
+        "\"left_width\":144,\"right_width\":740},\"pane_tree\":{\"dir\":\"horizontal\",\"ratio\":0.2,"
+        "\"first\":{\"tabs\":[{\"kind\":1,\"path\":\"%s\"}]},"
+        "\"second\":{\"dir\":\"horizontal\",\"ratio\":0.7,"
+        "\"first\":{\"tabs\":[{\"kind\":1,\"path\":\"%s\"}]},"
+        "\"second\":{\"dir\":\"vertical\",\"ratio\":0.3,"
+        "\"first\":{\"tabs\":[{\"kind\":1,\"path\":\"%s\"}]},"
+        "\"second\":{\"tabs\":[{\"kind\":1,\"path\":\"%s\"}]}}}}}",
+        paths[0], paths[1], paths[2], paths[3]);
+    char *path = wsap_settings_session_path();
+    assert(path);
+    test_write_string(path, json);
+    free(path);
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    assert(wsap_ide_restore_session(&ide));
+    assert(ide.settings.left_dock_width == 144 && ide.settings.right_dock_width == 740);
+    assert(ide.pane_root->ratio == 0.2f && ide.pane_root->second->ratio == 0.7f);
+    assert(ide.pane_root->second->second->ratio == 0.3f);
+
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface;
+    mount_workspace(&ide, &surface, &sheet, 1);
+    const float scales[] = {1.25f, 2.0f, 1.0f};
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scales[i] });
+        wui_tk_surface_resize(&surface, (wui_tk_vec2i){2400, 1100});
+        check_split(ide.pane_root, ide.panes_host->first_child);
+        wsap_ide_rebuild_panes(&ide);
+        wui_tk_surface_prepare(&surface);
+        check_split(ide.pane_root, ide.panes_host->first_child);
+        wui_tk_surface_resize(&surface, (wui_tk_vec2i){620, 380});
+        assert(ide.center_area->bounds.width > 0);
+        assert(ide.dock_right->bounds.x + ide.dock_right->bounds.width == 620);
+        check_split(ide.pane_root, ide.panes_host->first_child);
+        assert(ide.settings.left_dock_width == 144 && ide.settings.right_dock_width == 740);
+    }
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){2400, 1100});
+    wui_tk_widget *split = ide.panes_host->first_child->last_child;
+    wui_tk_widget *sash = split->first_child->next_sibling;
+    int x = sash->bounds.x;
+    wui_tk_ui_event drag = press_sash(&surface, sash);
+    move_sash(&surface, &drag, -70, 0, false);
+    assert(sash->bounds.x == x - 70);
+    escape_sash(&surface, drag);
+    assert(sash->bounds.x == x && ide.pane_root->second->ratio == 0.7f);
+    drag = press_sash(&surface, sash);
+    move_sash(&surface, &drag, -70, 0, false);
+    /* The parent can move during a drag. Release can carry the final delta. */
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){2200, 1100});
+    move_sash(&surface, &drag, 5, 0, true);
+    assert(sash->bounds.x == x - 65);
+    float ratio = ide.pane_root->second->ratio;
+    check_split(ide.pane_root, ide.panes_host->first_child);
+    sash = split->last_child->first_child->next_sibling;
+    int y = sash->bounds.y;
+    drag = press_sash(&surface, sash);
+    move_sash(&surface, &drag, 0, 33, true);
+    assert(sash->bounds.y == y + 33);
+    float vertical = ide.pane_root->second->second->ratio;
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    ide.headless = false;
+    assert(wsap_ide_save_session(&ide));
+    ide.headless = true;
+    wsap_ide_destroy(&ide);
+    assert(wsap_ide_init(&ide, true));
+    assert(wsap_ide_restore_session(&ide));
+    assert(ide.pane_root->second->ratio == ratio);
+    assert(ide.pane_root->second->second->ratio == vertical);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_dock_resize(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wsap_ide_reset_dock_layout(&ide);
+    wsap_tab *file = wsap_ide_open_new_file(&ide);
+    assert(file && file->editor);
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface;
+    mount_workspace(&ide, &surface, &sheet, 1.25f);
+    wsap_ide_focus_active_content(&ide);
+    wsap_ide_activate_dock_panel(&ide, WSAP_PANEL_DIAGNOSTICS);
+    ide.settings.left_dock_width = 900;
+    ide.settings.right_dock_width = 700;
+    wsap_ide_sync_dock_sizes(&ide);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){850, 875});
+    assert(ide.dock_left->bounds.width == 350 && ide.dock_right->bounds.width == 350);
+    assert(ide.center_area->bounds.width == 150);
+    wsap_ide_resize_dock(&ide, WSAP_DOCK_LEFT, 20, false);
+    assert(ide.settings.left_dock_width == 900);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){2700, 875});
+    assert(ide.dock_left->bounds.width == 1125 && ide.dock_right->bounds.width == 875);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){850, 875});
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_DECREASE_OPEN_DOCKS_SIZE, "{\"px\":20}"));
+    wui_tk_surface_prepare(&surface);
+    assert(ide.dock_left->bounds.width == 325 && ide.dock_right->bounds.width == 325);
+    assert(ide.center_area->bounds.width == 200);
+    ide.settings.left_dock_width = 900;
+    ide.settings.right_dock_width = 700;
+    wsap_ide_sync_dock_sizes(&ide);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_ui_event drag = press_sash(&surface, ide.sash_left);
+    move_sash(&surface, &drag, -25, 0, true);
+    assert(ide.settings.left_dock_width == 260 && ide.dock_left->bounds.width == 325);
+    assert(ide.active_dock == WSAP_DOCK_LEFT);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_DECREASE_ACTIVE_DOCK_SIZE, "{\"px\":20}"));
+    wui_tk_surface_prepare(&surface);
+    assert(ide.dock_left->bounds.width == 300);
+    assert(ide.dock_right->bounds.width == 400);
+    drag = press_sash(&surface, ide.sash_right);
+    move_sash(&surface, &drag, 25, 0, false);
+    assert(ide.settings.right_dock_width == 300);
+    escape_sash(&surface, drag);
+    assert(ide.settings.right_dock_width == 700 && ide.dock_right->bounds.width == 400);
+    assert(ide.active_dock == WSAP_DOCK_LEFT && wui_tk_widget_has_focus(&file->editor->widget));
+    drag = press_sash(&surface, ide.sash_right);
+    move_sash(&surface, &drag, 25, 0, false);
+    wui_tk_surface_cancel_capture(&surface);
+    assert(!wui_tk_surface_captured(&surface));
+    assert(ide.settings.right_dock_width == 300 && ide.dock_right->bounds.width == 375);
+    assert(wui_tk_widget_has_focus(&file->editor->widget));
+
+    drag = press_sash(&surface, ide.sash_right);
+    move_sash(&surface, &drag, -10, 0, false);
+    ide.settings.right_dock_width = 275;
+    wsap_ide_sync_dock_sizes(&ide);
+    assert(!wui_tk_surface_captured(&surface));
+    drag.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    drag.data.pointer.pos.x -= 10;
+    (void)wui_tk_surface_dispatch(&surface, &drag);
+    assert(ide.settings.right_dock_width == 275);
+    drag = press_sash(&surface, ide.sash_right);
+    move_sash(&surface, &drag, 25, 0, false);
+    wsap_ide_resize_dock(&ide, WSAP_DOCK_RIGHT, 5, false);
+    assert(!wui_tk_surface_captured(&surface) && ide.settings.right_dock_width == 260);
+
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_OUTLINE, WSAP_DOCK_TOP, 0);
+    wsap_ide_activate_dock_panel(&ide, WSAP_PANEL_PROBLEMS);
+    ide.top_dock_height = 800;
+    ide.settings.bottom_dock_height = 800;
+    wsap_ide_sync_dock_sizes(&ide);
+    wui_tk_surface_prepare(&surface);
+    int top = ide.dock_top->bounds.height;
+    int bottom = ide.dock_bottom->bounds.height;
+    assert(top > 200 && bottom > 200 && top + bottom == ide.center_area->bounds.height);
+    wsap_ide_resize_dock(&ide, WSAP_DOCK_BOTTOM, -20, false);
+    wui_tk_surface_prepare(&surface);
+    assert(ide.dock_bottom->bounds.height == bottom - 25);
+    drag = press_sash(&surface, ide.dock_top->last_child);
+    move_sash(&surface, &drag, 0, -25, true);
+    assert(ide.dock_top->bounds.height == top);
+    assert(ide.panes_host->bounds.height == 25);
+
+    /* Fractional dock heights at 2.5x must round to the same shared sash edge. */
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 2.5f });
+    ide.top_dock_height = 216.6f;
+    ide.settings.bottom_dock_height = 515.9f;
+    wsap_ide_sync_dock_sizes(&ide);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){3000, 2000});
+    int left = ide.sash_left->bounds.x;
+    int edge = ide.sash_bottom->bounds.y;
+    drag = press_sash(&surface, ide.sash_left);
+    move_sash(&surface, &drag, 1, 0, false);
+    assert(ide.sash_left->bounds.x == left + 1);
+    escape_sash(&surface, drag);
+    assert(ide.sash_left->bounds.x == left);
+    drag = press_sash(&surface, ide.sash_bottom);
+    move_sash(&surface, &drag, 0, 1, false);
+    assert(ide.sash_bottom->bounds.y == edge + 1);
+    escape_sash(&surface, drag);
+    assert(ide.settings.bottom_dock_height == 515.9f && ide.sash_bottom->bounds.y == edge);
+    int chrome = 2000 - ide.body->bounds.height;
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){3000, chrome + 1829});
+    assert(ide.dock_top->bounds.height + ide.dock_bottom->bounds.height == 1829);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){3000, chrome + 3});
+    assert(ide.dock_top->last_child->bounds.height == ide.dock_top->bounds.height);
+    assert(ide.sash_bottom->bounds.height == ide.dock_bottom->bounds.height);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.25f });
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){850, 875});
+
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_SEARCH);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
+    wsap_ide_close_dock(&ide, WSAP_DOCK_RIGHT);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_TOGGLE_ZOOM, NULL));
+    assert(ide.zoomed && ide.focused_dock < 0 && wui_tk_widget_has_focus(&file->editor->widget));
+    assert(ide.settings.left_dock_open && wui_tk_widget_is_hidden(ide.dock_left));
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 680, true);
+    assert(!ide.chrome_left_dock_open);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_TOGGLE_LEFT_DOCK, NULL));
+    assert(!ide.zoomed && !wui_tk_widget_is_hidden(ide.dock_left));
+    assert(wui_tk_widget_is_hidden(ide.dock_right));
+    assert(!wui_tk_widget_is_hidden(ide.dock_top) && !wui_tk_widget_is_hidden(ide.dock_bottom));
+
+    wsap_ide_reset_dock_layout(&ide);
+    wui_tk_surface_prepare(&surface);
+    assert(!wsap_ide_tick_dock_anims(&ide, 10));
+    wsap_ide_toggle_dock(&ide, WSAP_DOCK_RIGHT);
+    assert(wsap_ide_tick_dock_anims(&ide, 11));
+    wui_tk_surface_prepare(&surface);
+    assert(ide.dock_right->bounds.width == 0);
+    assert(wsap_ide_tick_dock_anims(&ide, 65));
+    wui_tk_surface_prepare(&surface);
+    int width = ide.dock_right->bounds.width;
+    assert(width > 200 && width < 375);
+    drag = press_sash(&surface, ide.sash_right);
+    move_sash(&surface, &drag, 25, 0, true);
+    assert(abs(ide.dock_right->bounds.width - (width - 25)) <= 1);
+    assert(!wsap_ide_tick_dock_anims(&ide, 70));
+    wsap_ide_toggle_dock(&ide, WSAP_DOCK_RIGHT);
+    assert(wsap_ide_tick_dock_anims(&ide, 80));
+    assert(wsap_ide_tick_dock_anims(&ide, 100));
+    wui_tk_surface_prepare(&surface);
+    int closing = ide.dock_right->bounds.width;
+    assert(closing > 0 && closing < width - 25);
+    wsap_ide_toggle_dock(&ide, WSAP_DOCK_RIGHT);
+    assert(wsap_ide_tick_dock_anims(&ide, 101));
+    assert(!wsap_ide_tick_dock_anims(&ide, 350));
+    wui_tk_surface_prepare(&surface);
+    assert(!wui_tk_widget_is_hidden(ide.dock_right));
+    assert(abs(ide.dock_right->bounds.width - (width - 25)) <= 1);
+    assert(wsap_ide_toggle_float(&ide, WSAP_PANEL_FILES, true));
+    wsap_ide_focus_active_content(&ide);
+    wsap_ide_set_dock_open(&ide, WSAP_DOCK_LEFT, true);
+    assert(ide.settings.left_dock_open && wsap_ide_dock_of_panel(&ide, WSAP_PANEL_FILES) == WSAP_DOCK_LEFT);
+    assert(ide.focused_dock < 0 && wui_tk_widget_has_focus(&file->editor->widget));
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
+}
+
 static void check_bottom_dock_resize(wsap_ide *ide)
 {
     wui_tk_css_sheet sheet = { 0 };
-    assert(wsap_theme_build_css(ide->theme, "sans-serif", 14, &sheet));
     wui_tk_surface surface;
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_sheet(&surface, &sheet);
     const float scale = 1.25f;
-    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
-    assert(wui_tk_surface_set_root(&surface, ide->ui_root));
+    mount_workspace(ide, &surface, &sheet, scale);
     wsap_ide_focus_dock_panel(ide, WSAP_PANEL_PROBLEMS);
     wui_tk_widget *panel = wui_tk_surface_focused(&surface);
     assert(panel && panel != &wsap_ide_active_editor(ide)->widget);
     wui_tk_vec2i tall = wui_tk_vec2i_make(1600, 1800);
     wui_tk_surface_resize(&surface, tall);
-    wui_tk_rect2i sash = wui_tk_widget_bounds(ide->sash_bottom);
-    wui_tk_ui_event drag = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
-        .pos = {sash.x + sash.width / 2, sash.y + sash.height / 2},
-    }, 1);
-    assert(wui_tk_surface_dispatch(&surface, &drag));
-    drag.data.pointer.kind = WUI_TK_POINTER_MOTION;
-    drag.data.pointer.pos.y -= wui_tk_px(scale, 600);
-    assert(wui_tk_surface_dispatch(&surface, &drag));
-    drag.data.pointer.kind = WUI_TK_POINTER_RELEASE;
-    assert(wui_tk_surface_dispatch(&surface, &drag));
+    wui_tk_ui_event drag = press_sash(&surface, ide->sash_bottom);
+    move_sash(&surface, &drag, 0, -wui_tk_px(scale, 600), false);
+    move_sash(&surface, &drag, 0, 0, true);
     assert(wui_tk_widget_bounds(ide->dock_bottom).height == wui_tk_px(scale, 820));
     assert(wui_tk_surface_focused(&surface) == panel);
     assert(wsap_dispatch_action(ide, WSAP_ACT_WORKSPACE_INCREASE_ACTIVE_DOCK_SIZE, "{\"px\":300}"));
@@ -127,7 +436,7 @@ static void check_bottom_dock_resize(wsap_ide *ide)
     assert(dock.height > 0 && wui_tk_rect2i_end(dock).y == wui_tk_widget_bounds(ide->statusbar).y);
     wui_tk_rect2i center = wui_tk_widget_bounds(ide->center_area);
     assert(dock.y == center.y && dock.height == center.height);
-    sash = wui_tk_widget_bounds(ide->sash_bottom);
+    wui_tk_rect2i sash = wui_tk_widget_bounds(ide->sash_bottom);
     assert(sash.y == center.y && sash.height > 0);
     assert(wui_tk_widget_bounds(ide->panes_host).height == 0);
     wui_tk_surface_resize(&surface, tall);
@@ -165,6 +474,242 @@ static void check_tool_ownership(const wsap_ide *ide)
         assert(active || !ide->dock_panel_count[d]);
     }
     for (int id = 0; id < WSAP_PANEL_COUNT; ++id) assert(seen[id]);
+}
+
+static void test_live_dock_settings(void)
+{
+    char *config = wsap_settings_config_path();
+    char *session = wsap_settings_session_path();
+    assert(config && session);
+    test_write_string(config, "{\"left_dock_panel\":\"search\",\"left_dock_width\":425}");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    wsap_ide_build_ui(&ide);
+    wsap_tab *file = wsap_ide_open_new_file(&ide);
+    assert(file && file->editor);
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface;
+    mount_workspace(&ide, &surface, &sheet, 2);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){2800, 1600});
+    assert(ide.dock_left->bounds.width == 850 && ide.dock_search_input);
+    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_SEARCH);
+    assert(wui_tk_widget_is_hidden(ide.dock_right));
+    test_write_string(session, "{\"docks\":{\"panels\":[[0,1,2,3,4],[9,10],[6,5,7,8]]}}");
+    (void)wsap_ide_restore_session(&ide);
+    assert(ide.dock_search_input && ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_SEARCH);
+    test_write_string(session, "{\"docks\":{\"left_width\":725,\"right_width\":121,"
+                               "\"left_open\":true,\"right_open\":true,\"top_open\":true,"
+                               "\"panels\":[[0,1,2,3,4],[9,10],[5,6,7,8]],"
+                               "\"active_panel\":[3,9,6]}}");
+    assert(!wsap_ide_tick_dock_anims(&ide, 10));
+    wsap_ide_close_dock(&ide, WSAP_DOCK_LEFT);
+    assert(wsap_ide_tick_dock_anims(&ide, 11));
+    (void)wsap_ide_restore_session(&ide);
+    assert(!wsap_ide_tick_dock_anims(&ide, 20));
+    wui_tk_surface_prepare(&surface);
+    assert(!ide.top_dock_open && wui_tk_widget_is_hidden(ide.dock_top));
+    assert(ide.dock_left->bounds.width == 1450 && ide.dock_right->bounds.width == 242);
+    assert(!ide.dock_search_input && ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_OUTLINE);
+    assert(!ide.session_dirty && wui_tk_widget_has_focus(&file->editor->widget));
+
+    /* Only an explicit panel preference change overrides the session selection. */
+    test_write_string(config, "{\"left_dock_width\":425.25,\"bottom_dock_open\":true}");
+    assert(wsap_settings_load(&ide.settings));
+    wsap_ide_sync_dock_settings(&ide, false);
+    wui_tk_surface_prepare(&surface);
+    assert(ide.session_dirty && ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_OUTLINE);
+    assert(ide.dock_left->bounds.width == 851 && !wui_tk_widget_is_hidden(ide.dock_bottom));
+#if defined(__APPLE__) || defined(__linux__)
+    assert(ide.dock_term_count == 1 && ide.dock_term_view->widget.parent);
+#endif
+    assert(ide.focused_dock < 0 && wui_tk_widget_has_focus(&file->editor->widget));
+    test_write_string(config, "{\"left_dock_width\":425,\"left_dock_panel\":\"project\"}");
+    assert(wsap_settings_load(&ide.settings));
+    wsap_ide_sync_dock_settings(&ide, true);
+    wui_tk_surface_prepare(&surface);
+    assert(ide.dock_left->bounds.width == 850 && ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_FILES);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_SEARCH);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_search_input)));
+    wsap_ide_close_dock(&ide, WSAP_DOCK_RIGHT);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_INCREASE_ACTIVE_DOCK_SIZE, "{\"px\":4294967297}"));
+    assert(ide.settings.left_dock_width == WSAP_SIDE_DOCK_MAX_WIDTH);
+    test_write_string(config, "{\"left_dock_open\":false,\"right_dock_open\":false}");
+    assert(wsap_settings_load(&ide.settings));
+    wsap_ide_sync_dock_settings(&ide, false);
+    assert(ide.focused_dock < 0 && wui_tk_widget_has_focus(&file->editor->widget));
+    assert(wui_tk_widget_is_hidden(ide.dock_left) && wui_tk_widget_is_hidden(ide.dock_right));
+    float height = ide.settings.bottom_dock_height;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_DECREASE_ACTIVE_DOCK_SIZE, "{\"px\":20}"));
+    assert(ide.settings.bottom_dock_height == height - 20);
+    wsap_ide_set_zoom(&ide, true);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_RESET_ACTIVE_DOCK_SIZE, NULL));
+    assert(ide.settings.bottom_dock_height == height - 20);
+    assert(ide.settings.left_dock_width == WSAP_SIDE_DOCK_MAX_WIDTH);
+    ide.settings.right_dock_open = true;
+    wsap_ide_sync_dock_settings(&ide, false);
+    assert(ide.zoomed && wui_tk_widget_is_hidden(ide.dock_right));
+    assert(wsap_ide_save_session(&ide));
+    wsap_ide_set_zoom(&ide, false);
+    wsap_ide_reset_dock_layout(&ide);
+    (void)wsap_ide_restore_session(&ide);
+    assert(!ide.settings.left_dock_open && wui_tk_widget_is_hidden(ide.dock_left));
+    assert(ide.settings.right_dock_open && !wui_tk_widget_is_hidden(ide.dock_right));
+    assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_SEARCH);
+    assert(ide.settings.left_dock_width == WSAP_SIDE_DOCK_MAX_WIDTH);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_CLOSE_ACTIVE_DOCK, NULL));
+    assert(!ide.settings.right_dock_open && ide.settings.bottom_dock_open);
+    assert(wsap_ide_save_session(&ide) && !ide.session_dirty);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_ui_event drag = press_sash(&surface, ide.sash_bottom);
+    move_sash(&surface, &drag, 0, -20, false);
+    wui_tk_surface_cancel_capture(&surface);
+    assert(ide.session_dirty && ide.settings.bottom_dock_height == height - 10);
+    assert(wsap_ide_save_session(&ide));
+    (void)wsap_ide_restore_session(&ide);
+    assert(ide.settings.bottom_dock_height == height - 10);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
+    free(config);
+    free(session);
+}
+
+static wui_tk_rect2i check_visible_tab(wui_tk_widget *strip, size_t index)
+{
+    assert(strip);
+    wui_tk_rect2i bar = wui_tk_widget_bounds(strip);
+    wui_tk_rect2i tab = wui_tk_widget_bounds(wui_tk_widget_child_at(strip, index));
+    assert(tab.width > 0 && tab.x >= bar.x && tab.x + tab.width <= bar.x + bar.width);
+    return tab;
+}
+
+static void test_dock_tab_visibility(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wsap_ide_reset_dock_layout(&ide);
+    ide.settings.left_dock_width = WSAP_SIDE_DOCK_MIN_WIDTH;
+    wsap_ide_sync_dock_sizes(&ide);
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface;
+    mount_workspace(&ide, &surface, &sheet, 1);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1200, 850});
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_ROOTS);
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    wui_tk_widget *strip = ide.dock_left_body->first_child;
+    check_visible_tab(strip, 4);
+    assert(wui_tk_widget_scroll_offset(strip).x > 0);
+    wui_tk_widget_set_scroll_offset(strip, (wui_tk_vec2i){8, 0});
+    wsap_panels_rebuild_left(&ide);
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    strip = ide.dock_left_body->first_child;
+    assert(wui_tk_widget_scroll_offset(strip).x == 8);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){.dpi_scale = 1.25f});
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    check_visible_tab(strip, 4);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_FILES);
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    check_visible_tab(ide.dock_left_body->first_child, 0);
+
+    /* Terminal titles suffice for strip layout and drop testing without a shell. */
+    ide.dock_term_count = ide.dock_term_cap = 8;
+    ide.dock_terms = calloc(ide.dock_term_count, sizeof(*ide.dock_terms));
+    assert(ide.dock_terms);
+    for (size_t i = 0; i < ide.dock_term_count; ++i)
+        snprintf(ide.dock_terms[i].title, sizeof(ide.dock_terms[i].title), "Terminal %zu", i + 1);
+    ide.settings.left_dock_width = 280;
+    wsap_ide_sync_dock_sizes(&ide);
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_TERMINAL, WSAP_DOCK_LEFT, 0);
+    wsap_ide_select_dock_terminal(&ide, 7);
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    strip = wsap_panels_terminal_strip(&ide);
+    wui_tk_rect2i tab = check_visible_tab(strip, 7);
+    assert(wui_tk_widget_scroll_offset(strip).x > 0);
+    wsap_dnd_payload drag = {.kind = WSAP_DND_DOCK_TERM, .dock_term_idx = 0};
+    wsap_dnd_target drop;
+    wui_tk_vec2i point = {tab.x + tab.width / 3, tab.y + tab.height / 2};
+    assert(ide.dnd->cb.hit_test(&ide, point, &drag, &drop));
+    assert(drop.kind == WSAP_DND_TARGET_BOTTOM_TERM_BAR && drop.insert_idx == 7);
+    assert(wui_tk_rect2i_eq(drop.preview_rect, wui_tk_widget_bounds(strip)));
+    wui_tk_widget_set_scroll_offset(strip, (wui_tk_vec2i){0, 0});
+    wui_tk_ui_event wheel = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .pos = point, .scroll_y = -35,
+    }, 1);
+    assert(wui_tk_surface_dispatch(&surface, &wheel));
+    wsap_panels_rebuild_left(&ide);
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    assert(wui_tk_widget_scroll_offset(wsap_panels_terminal_strip(&ide)).x == 35);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_FILES);
+    assert(!wsap_panels_terminal_strip(&ide));
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_TERMINAL);
+    wui_tk_surface_prepare(&surface);
+    wsap_ide_sync_tab_bars(&ide);
+    check_visible_tab(wsap_panels_terminal_strip(&ide), 7);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_dock_drop_geometry(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.left_dock_open = true;
+    wsap_ide_set_zoom(&ide, true);
+    wsap_ide_build_ui(&ide);
+    assert(wui_tk_widget_is_hidden(ide.dock_left));
+    wsap_ide_reset_dock_layout(&ide);
+    ide.settings.left_dock_width = ide.settings.right_dock_width = 600;
+    ide.settings.right_dock_open = true;
+    wsap_ide_sync_dock_settings(&ide, false);
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface;
+    mount_workspace(&ide, &surface, &sheet, 1.25f);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1100, 900});
+    wsap_dnd_payload drag = {
+        .kind = WSAP_DND_DOCK_PANEL, .src_dock = WSAP_DOCK_LEFT, .whole_group = true,
+        .dock_panel_id = WSAP_PANEL_FILES, .dock_area = ide.body->bounds,
+    };
+    wsap_dnd_begin_candidate(ide.dnd, &drag, (wui_tk_vec2i){10, 70}, ide.dock_left->bounds);
+    assert(wsap_dnd_pointer_move(ide.dnd, (wui_tk_vec2i){500, 400}, 5));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1001, 895});
+    assert(wui_tk_rect2i_eq(wsap_dnd_active_payload(ide.dnd)->dock_area, ide.body->bounds));
+    wui_tk_rect2i tile = wsap_dnd_guide_rect(ide.body->bounds, WSAP_DOCK_TOP, false, 1.25f);
+    wui_tk_vec2i point = {tile.x + tile.width / 2, tile.y + tile.height / 2};
+    assert(wsap_dnd_pointer_move(ide.dnd, point, 10));
+    const wsap_dnd_target *target = wsap_dnd_active_target(ide.dnd);
+    assert(target && target->kind == WSAP_DND_TARGET_DOCK_HEADER && target->dst_dock == WSAP_DOCK_TOP);
+    wui_tk_rect2i preview = target->preview_rect;
+    assert(wsap_dnd_pointer_release(ide.dnd, point, 11));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_is_hidden(ide.dock_left));
+    assert(wui_tk_rect2i_eq(preview, ide.dock_top->bounds));
+#if defined(__APPLE__) || defined(__linux__)
+    /* A hidden Terminal panel still accepts tabs on its current edge. */
+    wsap_ide_move_dock_panel(&ide, WSAP_PANEL_TERMINAL, WSAP_DOCK_RIGHT, 0);
+    wsap_ide_close_dock(&ide, WSAP_DOCK_RIGHT);
+    assert(wsap_ide_open_terminal_tab(&ide, "exec cat", "Test"));
+    wui_tk_surface_prepare(&surface);
+    drag = (wsap_dnd_payload){ .kind = WSAP_DND_TAB };
+    wsap_dnd_target drop;
+    point = (wui_tk_vec2i){ide.body->bounds.width - 15, 650};
+    assert(ide.dnd->cb.hit_test(&ide, point, &drag, &drop));
+    assert(drop.kind == WSAP_DND_TARGET_BOTTOM_TERM_DOCK);
+    ide.dnd->cb.on_drop(&ide, &drag, &drop);
+    wui_tk_surface_prepare(&surface);
+    assert(ide.dock_term_count == 1 && ide.settings.right_dock_open);
+    assert(wui_tk_rect2i_eq(drop.preview_rect, ide.dock_right->bounds));
+#endif
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
 }
 
 static void test_dock_session(void)
@@ -206,6 +751,15 @@ static void test_dock_session(void)
     assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_SEARCH) == WSAP_DOCK_TOP);
     int right = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_DIAGNOSTICS);
     assert(right >= WSAP_DOCK_COUNT && right != group && ide.dock_panel_count[right] == 2);
+    /* Reapplying the saved layout must not treat a mounted window as a failed open. */
+    wui_tk_widget *mounted = f->root;
+    wsap_ide_resize_dock(&ide, group, -30, false);
+    assert(f->size.x == 535 && f->size.y == 400);
+    (void)wsap_ide_restore_session(&ide);
+    check_tool_ownership(&ide);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_GIT) == group);
+    assert(wsap_ide_dock_of_panel(&ide, WSAP_PANEL_DIAGNOSTICS) == right);
+    assert(f->root == mounted && f->size.x == 565 && f->size.y == 430);
     assert(wsap_ide_toggle_float(&ide, WSAP_PANEL_GIT, true));
     assert(ide.dock_panels[WSAP_DOCK_LEFT][1] == WSAP_PANEL_GIT);
     assert(ide.dock_panels[WSAP_DOCK_LEFT][2] == WSAP_PANEL_OUTLINE);
@@ -352,8 +906,13 @@ int main(void)
     assert(wsap_ide_restore_session(&ide));
     assert(ide.settings.bottom_dock_height == 1120);
     wsap_ide_destroy(&ide);
+    test_split_resize(root);
+    test_dock_resize();
     test_dock_session();
     test_empty_workspace(root);
+    test_live_dock_settings();
+    test_dock_tab_visibility();
+    test_dock_drop_geometry();
     test_temp_dir_remove(root);
     return 0;
 }

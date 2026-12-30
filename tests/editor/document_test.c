@@ -192,6 +192,41 @@ static void test_save_breaks_undo_group(const char *directory)
     unlink(path);
 }
 
+static void test_encoding_changes(const char *directory)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "encoding-dirty.txt");
+    test_write_string(path, "\xef\xbb\xbf" "A");
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_open(doc, path));
+    const struct editor_encoding_info original = editor_document_encoding(doc);
+    const struct editor_encoding_info plain = {EDITOR_ENCODING_UTF8, false};
+    const struct editor_encoding_info utf16 = {EDITOR_ENCODING_UTF16_LE, true};
+    assert(original.encoding == plain.encoding && original.bom);
+    editor_document_set_encoding(doc, plain);
+    assert(editor_document_modified(doc));
+    editor_document_set_encoding(doc, original);
+    assert(!editor_document_modified(doc));
+    editor_document_set_encoding(doc, utf16);
+    assert(editor_document_insert(doc, 1, "b", 1));
+    assert(editor_document_undo(doc, NULL));
+    assert(editor_document_modified(doc));
+    assert(editor_document_save(doc));
+    assert(!editor_document_modified(doc));
+    expect_file_bytes(path, "\xff\xfe" "A\0", 4);
+    editor_document_set_encoding(doc, plain);
+    assert(editor_document_modified(doc));
+    test_write_string(path, "newer");
+    assert(!editor_document_save(doc) && errno == ESTALE);
+    assert(editor_document_modified(doc));
+    assert(editor_document_reload(doc));
+    assert(!editor_document_modified(doc));
+    editor_document_set_encoding(doc, utf16);
+    assert(editor_document_open(doc, NULL) && !editor_document_modified(doc));
+    editor_document_destroy(doc);
+    unlink(path);
+}
+
 static void test_external_change(const char *directory)
 {
     char path[PATH_MAX];
@@ -262,20 +297,24 @@ static void test_journal_grouped_insertions(const char *directory)
     assert(doc && editor_document_open(doc, path));
     assert(editor_document_journal_attach(doc, journal));
     uint64_t revision = editor_document_revision(doc);
-    const struct editor_insertion edits[] = {
-        {0, "[", 1}, {2, "]", 1}, {3, "[", 1}, {5, "]", 1},
+    const struct editor_replacement edits[] = {
+        {0, 0, "[", 1}, {2, 0, "]", 1}, {3, 0, "[", 1}, {5, 0, "]", 1},
     };
-    assert(editor_document_insert_many(doc, edits, 4));
+    assert(editor_document_replace_many(doc, edits, 4));
     assert(editor_document_revision(doc) == revision + 1);
     assert(editor_document_modified(doc) && editor_document_journal_ok(doc));
     expect_document(doc, "[aa] [bb]\n");
+    const struct editor_replacement mixed[] = {{1, 2, "first", 5}, {6, 2, NULL, 0}};
+    assert(editor_document_replace_many(doc, mixed, 2));
+    assert(editor_document_revision(doc) == revision + 2 && editor_document_journal_ok(doc));
+    expect_document(doc, "[first] []\n");
     editor_document_destroy(doc);
     expect_file(path, "aa bb\n");
     doc = editor_document_create();
     assert(editor_document_restore(doc, journal, NULL, NULL) == EDITOR_JOURNAL_OK);
-    expect_document(doc, "[aa] [bb]\n");
+    expect_document(doc, "[first] []\n");
     assert(editor_document_save(doc));
-    expect_file(path, "[aa] [bb]\n");
+    expect_file(path, "[first] []\n");
     editor_document_destroy(doc);
     unlink(journal);
     unlink(path);
@@ -712,6 +751,7 @@ int main(void)
     test_save_and_reload(directory);
     test_crlf_round_trip(directory);
     test_save_breaks_undo_group(directory);
+    test_encoding_changes(directory);
     test_undo_groups(directory);
     test_external_change(directory);
     test_permissions(directory);

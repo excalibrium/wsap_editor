@@ -1519,8 +1519,8 @@
     "context": "SettingsWindow",
     "use_key_equivalents": true,
     "bindings": {
-      "ctrl-w": "workspace::CloseWindow",
-      "escape": "workspace::CloseWindow",
+      "ctrl-w": "pane::CloseActiveItem",
+      "escape": "settings_editor::Minimize",
       "ctrl-m": "settings_editor::Minimize",
       "ctrl-f": "search::FocusSearch",
       "ctrl-,": "settings_editor::OpenCurrentFile",

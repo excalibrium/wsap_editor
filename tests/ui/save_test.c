@@ -19,6 +19,7 @@
 
 #include "editor/document.h"
 #include "ui/dispatch.h"
+#include "ui/dnd.h"
 #include "ui/git_blame.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
@@ -26,6 +27,7 @@
 
 static void set_modal_query(wsap_ide *ide, const char *text)
 {
+    if (ide->modal_input) wui_tk_input_set_text(ide->modal_input, text);
     size_t cap = sizeof(ide->modal_query);
     size_t len = strlen(text);
     if (len >= cap) len = cap - 1u;
@@ -282,7 +284,8 @@ static int fake_lsp_server(int argc, char **argv)
                      "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":{}}}",
                      id);
             write_frame(stdout, reply);
-        } else if (strstr(body, "\"method\":\"textDocument/formatting\"") &&
+        } else if ((strstr(body, "\"method\":\"textDocument/formatting\"") ||
+                    strstr(body, "\"method\":\"textDocument/rangeFormatting\"")) &&
                    strcmp(mode, "silent") != 0) {
             char reply[512];
             snprintf(reply, sizeof(reply),
@@ -472,6 +475,62 @@ static void test_external_save_conflict(const char *root)
     wsap_ide_poll_io(&ide);
     assert(editor_document_revision(tab->editor->doc) == rev);
     assert(editor_document_can_undo(tab->editor->doc));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_save_as_alias(const char *root)
+{
+    char path[PATH_MAX], alias[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "opened.txt");
+    test_path_join(alias, sizeof(alias), root, "alias.txt");
+    test_write_string(path, "original");
+    assert(link(path, alias) == 0);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_tab *opened = wsap_ide_open_file(&ide, path, 0, 0);
+    edit_append(opened, " local");
+    wsap_tab *draft = wsap_ide_open_new_file(&ide);
+    edit_append(draft, "other");
+    assert(!wsap_ide_save_tab(&ide, draft, false));
+    set_modal_query(&ide, alias);
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(!ide.overwrite_target && ide.modal_kind == WSAP_MODAL_NONE);
+    assert(!draft->path && editor_document_modified(draft->editor->doc));
+    check_versions(opened, "original local", "original");
+    wsap_ide_destroy(&ide);
+}
+
+static void test_encoding_picker(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "encode.txt");
+    test_write_string(path, "abc");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 0, 0);
+    assert(tab && !tab->shown_dirty);
+    wsap_modals_open(&ide, WSAP_MODAL_ENCODINGS);
+    size_t utf16 = 0;
+    while (utf16 < ide.picker_count && strcmp(ide.picker_items[utf16].label, "UTF-16 LE")) utf16++;
+    assert(utf16 < ide.picker_count);
+    ide.picker_selected = utf16;
+    assert(wsap_modals_confirm(&ide, false));
+    assert(tab->shown_dirty && wsap_ide_has_dirty_tabs(&ide));
+    assert(wsap_ide_save_all(&ide));
+    assert(!tab->shown_dirty && !wsap_ide_has_dirty_tabs(&ide));
+    size_t length = 0;
+    char *bytes = editor_file_read(path, &length);
+    assert(bytes && length == 8 && !memcmp(bytes, "\xff\xfe" "a\0b\0c\0", 8));
+    free(bytes);
+    wsap_modals_open(&ide, WSAP_MODAL_ENCODINGS);
+    wsap_tab *other = wsap_ide_open_new_file(&ide);
+    ide.picker_selected = utf16;
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(editor_document_encoding(other->editor->doc).encoding == EDITOR_ENCODING_UTF8);
+    assert(!wsap_ide_has_dirty_tabs(&ide));
     wsap_ide_destroy(&ide);
 }
 
@@ -737,6 +796,70 @@ static void test_save_all_format_background_lsp(const char *root, const char *se
     wsap_ide_destroy(&ide);
 }
 
+static void wait_for_reply(wsap_lsp_client *client)
+{
+    for (int i = 0; i < 400; ++i) {
+        int count = wsap_lsp_poll(client);
+        assert(count >= 0);
+        if (count > 0) return;
+        nanosleep(&(struct timespec){0, 5000000L}, NULL);
+    }
+    assert(0 && "missing format response");
+}
+
+static void test_save_all_stops_formatter(const char *root, const char *self_exe)
+{
+    char path[PATH_MAX], config_path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "format-and-disable.c");
+    test_path_join(config_path, sizeof(config_path), root, "settings.json");
+    test_write_string(path, "code");
+    test_write_string(config_path, "");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    free(ide.settings_file.path);
+    ide.settings_file.path = strdup(config_path);
+    assert(editor_file_state_get(config_path, &ide.settings_file.disk));
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 0, 0);
+    wsap_tab *config = wsap_ide_open_file(&ide, config_path, 0, 0);
+    edit_append(tab, " local");
+    edit_append(config, "{\"lsp_enabled\":false}");
+    ide.settings.lsp_enabled = true;
+    ide.settings.format_on_save = true;
+    wsap_lsp_client *client = start_fake_lsp(self_exe, "format", root);
+    attach_lsp_slot(&ide.lsp_pool[0], client, "c");
+    assert(wsap_ide_save_all(&ide) && ide.fmt_save_pending);
+    /* The response saves the C file, then settings.json disables the
+     * server that is still dispatching the response. */
+    wait_for_reply(client);
+    assert(!ide.settings.lsp_enabled && !ide.lsp_pool[0].primary);
+    assert(!ide.fmt_save_pending && !ide.save_all_active && !wsap_ide_has_dirty_tabs(&ide));
+    check_versions(tab, "Fcode local", "Fcode local");
+    wsap_ide_destroy(&ide);
+}
+
+static void test_disable_pending_formatter(const char *root, const char *self_exe)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "disabled.c");
+    test_write_string(path, "code");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 0, 0);
+    edit_append(tab, " local");
+    ide.settings.lsp_enabled = true;
+    ide.settings.format_on_save = true;
+    wsap_lsp_client *client = start_fake_lsp(self_exe, "format", root);
+    attach_lsp_slot(&ide.lsp_pool[0], client, "c");
+    assert(wsap_ide_save_all(&ide) && ide.fmt_save_pending);
+    wsap_ide_set_lsp_enabled(&ide, false);
+    wsap_ide_poll_io(&ide);
+    assert(!ide.fmt_save_pending && !ide.save_all_active);
+    check_versions(tab, "code local", "code local");
+    wsap_ide_destroy(&ide);
+}
+
 static void test_late_format_from_another_session(const char *root, const char *self_exe)
 {
     char first[PATH_MAX], second[PATH_MAX];
@@ -764,18 +887,88 @@ static void test_late_format_from_another_session(const char *root, const char *
     assert(ide.fmt_save_req_id == id && ide.fmt_save_session_id == wsap_lsp_client_session_id(cpp));
 
     /* Deliver the closed C tab's reply while the C++ server owns the same ID. */
-    int dispatched = 0;
-    for (int i = 0; i < 400 && !dispatched; ++i) {
-        dispatched = wsap_lsp_poll(c);
-        if (!dispatched) nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
-    }
-    assert(dispatched > 0 && ide.fmt_save_pending && ide.fmt_save_tab == b);
+    wait_for_reply(c);
+    assert(ide.fmt_save_pending && ide.fmt_save_tab == b);
     assert(editor_document_modified(b->editor->doc));
     ide.fmt_save_deadline_ms = 1u;
     wsap_ide_poll_io(&ide);
     char *text = read_text(second);
     assert(strcmp(text, "b2") == 0);
     free(text);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_format_command_target(const char *root, const char *self_exe)
+{
+    char first[PATH_MAX], second[PATH_MAX];
+    test_path_join(first, sizeof(first), root, "target.c");
+    test_path_join(second, sizeof(second), root, "unrelated.c");
+    test_write_string(first, "first");
+    test_write_string(second, "second");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_tab *target = wsap_ide_open_file(&ide, first, 0, 0);
+    wsap_tab *other = wsap_ide_open_file(&ide, second, 0, 0);
+    assert(target && other);
+    wsap_lsp_client *client = start_fake_lsp(self_exe, "format", root);
+    attach_lsp_slot(&ide.lsp_pool[0], client, "c");
+    ide.lsp_pool_active = 0;
+    ide.lsp = client;
+    ide.lsp_initialized = true;
+
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_FORMAT, NULL));
+    wsap_ide_activate_tab(&ide, ide.active_pane, 1);
+    wait_for_reply(client);
+    check_versions(target, "Ffirst", "first");
+    check_versions(other, "second", "second");
+    wsap_cursors_set(&other->editor->cursors, 0, 3);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_FORMAT_SELECTIONS, NULL));
+    edit_append(other, "+edit");
+    wait_for_reply(client);
+    check_versions(other, "second+edit", "second");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_FORMAT, NULL));
+    wait_for_reply(client);
+    check_versions(other, "Fsecond+edit", "second");
+    wsap_ide_destroy(&ide);
+}
+
+static void test_superseded_format_save(const char *root, const char *self_exe)
+{
+    char original[PATH_MAX], copy[PATH_MAX];
+    test_path_join(original, sizeof(original), root, "pending.c");
+    test_path_join(copy, sizeof(copy), root, "saved-as.txt");
+    test_write_string(original, "original");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.format_on_save = true;
+    wsap_tab *tab = wsap_ide_open_file(&ide, original, 0, 0);
+    wsap_lsp_client *client = start_fake_lsp(self_exe, "format", root);
+    attach_lsp_slot(&ide.lsp_pool[0], client, "c");
+
+    edit_append(tab, "+manual");
+    assert(wsap_ide_save_tab(&ide, tab, true) && ide.fmt_save_pending);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SAVE_WITHOUT_FORMAT, NULL));
+    assert(!ide.fmt_save_pending);
+    wait_for_reply(client);
+    check_versions(tab, "original+manual", "original+manual");
+    assert(wsap_ide_save_tab(&ide, tab, true) && ide.fmt_save_pending);
+    int64_t earlier = ide.fmt_save_req_id;
+    edit_append(tab, "+latest");
+    assert(wsap_ide_save_tab(&ide, tab, true) && ide.fmt_save_pending);
+    assert(ide.fmt_save_req_id != earlier);
+    wait_for_reply(client);
+    if (ide.fmt_save_pending) wait_for_reply(client);
+    assert(!ide.fmt_save_pending);
+    check_versions(tab, "Foriginal+manual+latest", "Foriginal+manual+latest");
+    edit_append(tab, "+copy");
+    assert(wsap_ide_save_tab(&ide, tab, true) && ide.fmt_save_pending);
+    assert(wsap_ide_confirm_save_as(&ide, copy));
+    assert(!ide.fmt_save_pending);
+    wait_for_reply(client);
+    check_versions(tab, "Foriginal+manual+latest+copy", "Foriginal+manual+latest+copy");
     wsap_ide_destroy(&ide);
 }
 
@@ -810,6 +1003,460 @@ static void test_save_all_format_timeout(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void test_autosave_during_quit(const char *root)
+{
+    char first[PATH_MAX], second[PATH_MAX];
+    test_path_join(first, sizeof(first), root, "discard.txt");
+    test_path_join(second, sizeof(second), root, "cancel.txt");
+    test_write_string(first, "first");
+    test_write_string(second, "second");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *a = wsap_ide_open_file(&ide, first, 0, 0);
+    wsap_tab *b = wsap_ide_open_file(&ide, second, 0, 0);
+    edit_append(a, "+discard");
+    edit_append(b, "+cancel");
+    wsap_ide_request_quit(&ide);
+    assert(ide.pending_close_tab == a && wsap_modals_confirm(&ide, true));
+    assert(ide.pending_close_tab == b);
+    ide.settings.autosave_ms = 5;
+    ide.autosave_last_ms = 1;
+    wsap_ide_poll_io(&ide);
+    check_versions(a, "first+discard", "first");
+    check_versions(b, "second+cancel", "second");
+    wsap_modals_close(&ide);
+    assert(!ide.quit_requested && !ide.pending_close_tab);
+    ide.autosave_last_ms = 1;
+    wsap_ide_poll_io(&ide);
+    check_versions(a, "first+discard", "first+discard");
+    check_versions(b, "second+cancel", "second+cancel");
+    wsap_ide_destroy(&ide);
+}
+
+static void test_long_prompt_paths(const char *root)
+{
+    char parent[PATH_MAX], folder[PATH_MAX], file[PATH_MAX], renamed[PATH_MAX], other[PATH_MAX];
+    char component[133];
+    memset(component, 'a', sizeof(component) - 1);
+    component[sizeof(component) - 1] = '\0';
+    test_path_join(parent, sizeof(parent), root, component);
+    test_path_join(folder, sizeof(folder), parent, component);
+    test_mkdir_p(folder);
+    test_path_join(file, sizeof(file), folder, "draft.txt");
+    test_path_join(renamed, sizeof(renamed), folder, "renamed.txt");
+    test_path_join(other, sizeof(other), folder, "created.txt");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *tab = wsap_ide_open_new_file(&ide);
+    edit_append(tab, "preserve");
+    assert(!wsap_ide_save_tab(&ide, tab, false));
+    set_modal_query(&ide, file);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(file, tab->path));
+    check_versions(tab, "preserve", "preserve");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SAVE_AS, NULL));
+    assert(!strcmp(wui_tk_input_text(ide.modal_input), file));
+    wsap_modals_close(&ide);
+    wsap_modals_open_prompt(&ide, WSAP_PROMPT_RENAME_FILE, "Rename", file);
+    set_modal_query(&ide, renamed);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(renamed, tab->path) && access(file, F_OK) != 0);
+    check_versions(tab, "preserve", "preserve");
+    wsap_modals_open_prompt(&ide, WSAP_PROMPT_NEW_FILE, "New File", other);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
+    wsap_ide_destroy(&ide);
+
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_modals_open_prompt(&ide, WSAP_PROMPT_OPEN_FILE, "Open", renamed);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, renamed));
+    wsap_ide_destroy(&ide);
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+static void test_long_manual_launch(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    wsap_ide_build_ui(&ide);
+    char cmd[768] = "true ";
+    memset(cmd + 5, 'a', sizeof(cmd) - 6);
+    wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
+    set_modal_query(&ide, cmd);
+    assert(wsap_modals_confirm(&ide, false));
+    wsap_tab *initial = wsap_ide_active_tab(&ide);
+    assert(initial && initial->term && !strcmp(initial->term->last_command, cmd));
+    assert(ide.last_task_cmd && !strcmp(ide.last_task_cmd, cmd));
+    wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
+    set_modal_query(&ide, "");
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TASK_RERUN, NULL));
+    wsap_tab *rerun = wsap_ide_active_tab(&ide);
+    assert(rerun && rerun != initial && rerun->term && !strcmp(rerun->term->last_command, cmd));
+    wsap_ide_destroy(&ide);
+}
+#endif
+
+static void test_character_palette_target(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *first = wsap_ide_open_new_file(&ide);
+    assert(first);
+    wsap_modals_open_char_palette(&ide);
+    wsap_tab *second = wsap_ide_open_new_file(&ide);
+    assert(second && !wsap_modals_confirm(&ide, false));
+    assert(!editor_document_modified(first->editor->doc));
+    assert(!editor_document_modified(second->editor->doc));
+    wsap_modals_open_char_palette(&ide);
+    wsap_ide_close_tab(&ide, ide.active_pane, 1, true);
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(!editor_document_modified(first->editor->doc));
+    wsap_modals_open_char_palette(&ide);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(editor_document_modified(first->editor->doc));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_recent_project_reload(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    char first[PATH_MAX], second[PATH_MAX], third[PATH_MAX];
+    test_path_join(first, sizeof(first), root, "first/recent");
+    test_path_join(second, sizeof(second), root, "second/recent");
+    test_path_join(third, sizeof(third), root, "third/recent");
+    assert(wsap_settings_add_recent_project(&ide.settings, first));
+    assert(wsap_settings_add_recent_project(&ide.settings, second));
+    wsap_modals_open(&ide, WSAP_MODAL_RECENT_PROJECTS);
+    set_modal_query(&ide, "recent");
+    wsap_modals_refresh(&ide);
+    assert(ide.picker_count >= 2 && !strcmp(ide.picker_items[1].payload, first));
+    ide.picker_selected = 1;
+    assert(wsap_settings_add_recent_project(&ide.settings, third));
+    wsap_modals_reload_picker(&ide, WSAP_MODAL_RECENT_PROJECTS);
+    assert(!strcmp(ide.modal_query, "recent"));
+    assert(!strcmp(ide.picker_items[ide.picker_selected].payload, first));
+    assert(wsap_settings_remove_recent_project(&ide.settings, first));
+    wsap_modals_reload_picker(&ide, WSAP_MODAL_RECENT_PROJECTS);
+    assert(ide.picker_selected == 0 && !strcmp(ide.picker_items[0].payload, third));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_project_prompt_targets(const char *root)
+{
+    char first[PATH_MAX], second[PATH_MAX], sub[PATH_MAX], moved[PATH_MAX], path[PATH_MAX];
+    test_path_join(first, sizeof(first), root, "prompt-first");
+    test_path_join(second, sizeof(second), root, "prompt-second");
+    test_path_join(sub, sizeof(sub), second, "src");
+    test_path_join(moved, sizeof(moved), second, "renamed");
+    test_mkdir_p(first);
+    test_mkdir_p(sub);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    assert(wsap_project_add_root(ide.project, first));
+    assert(wsap_project_add_root(ide.project, second));
+    assert(wsap_ide_reveal_path_in_tree(&ide, sub, false));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_PANEL_NEW_FILE, NULL));
+    assert(wsap_ide_reveal_path_in_tree(&ide, first, false));
+    set_modal_query(&ide, "created.c");
+    assert(wsap_modals_confirm(&ide, false));
+    test_path_join(path, sizeof(path), sub, "created.c");
+    wsap_tab *tab = wsap_ide_active_tab(&ide);
+    assert(tab && !strcmp(tab->path, path));
+    assert(wsap_ide_reveal_path_in_tree(&ide, path, false));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_PANEL_RENAME, NULL));
+    set_modal_query(&ide, "src/renamed.c");
+    assert(wsap_modals_confirm(&ide, false));
+    test_path_join(path, sizeof(path), sub, "renamed.c");
+    assert(!strcmp(tab->path, path));
+    assert(wsap_ide_reveal_path_in_tree(&ide, sub, false));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_PANEL_NEW_DIRECTORY, NULL));
+    assert(rename(sub, moved) == 0 && mkdir(sub, 0755) == 0);
+    set_modal_query(&ide, "nested");
+    assert(!wsap_modals_confirm(&ide, false));
+    test_path_join(path, sizeof(path), sub, "nested");
+    assert(access(path, F_OK) != 0);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_close_with_save_as(const char *root)
+{
+    char out[PATH_MAX], missing[PATH_MAX];
+    test_path_join(out, sizeof(out), root, "closed.txt");
+    test_path_join(missing, sizeof(missing), root, "missing/closed.txt");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *draft = wsap_ide_open_new_file(&ide);
+    edit_append(draft, "first draft");
+    wsap_tab *other = wsap_ide_open_new_file(&ide);
+    assert(other);
+    wsap_pane *pane = ide.active_pane;
+
+    wsap_ide_close_tab(&ide, pane, 0, false);
+    assert(wsap_modals_confirm(&ide, false) && ide.save_as_target == draft);
+    wsap_modals_close(&ide);
+    assert(!ide.pending_close_tab && !ide.save_as_target && pane->tab_count == 2);
+    wsap_ide_close_tab(&ide, pane, 0, false);
+    assert(wsap_modals_confirm(&ide, false));
+    set_modal_query(&ide, missing);
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(!ide.pending_close_tab && pane->tab_count == 2 && !draft->path);
+
+    wsap_ide_close_tab(&ide, pane, 0, false);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(ide.save_as_target == draft);
+    wsap_ide_request_quit(&ide);
+    assert(ide.save_as_target == draft && ide.prompt_kind == WSAP_PROMPT_SAVE_AS);
+    set_modal_query(&ide, out);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!ide.pending_close_tab && !ide.quit_requested);
+    assert(pane->tab_count == 1 && wsap_ide_active_tab(&ide) == other);
+    char *saved = read_text(out);
+    assert(!strcmp(saved, "first draft"));
+    free(saved);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_close_group_decisions(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *one = wsap_ide_open_new_file(&ide);
+    wsap_tab *two = wsap_ide_open_new_file(&ide);
+    wsap_tab *three = wsap_ide_open_new_file(&ide);
+    wsap_pane *pane = ide.active_pane;
+    edit_append(two, "two");
+    edit_append(three, "three");
+    wsap_ide_activate_tab(&ide, pane, 0);
+    wsap_ide_close_side_tabs(&ide, pane, true);
+    assert(ide.dirty_prompt_active);
+    wsap_ide_activate_tab(&ide, pane, 1);
+    edit_append(two, " changed");
+    assert(wsap_modals_confirm(&ide, true));
+    assert(ide.pending_close_tab == two && pane->tab_count == 3);
+    assert(wsap_modals_confirm(&ide, true));
+    assert(ide.pending_close_tab == three && pane->tab_count == 3);
+    wsap_modals_close(&ide);
+    assert(!ide.pending_close_tab && pane->tab_count == 3);
+    assert(editor_document_modified(two->editor->doc));
+
+    wsap_ide_activate_tab(&ide, pane, 0);
+    wsap_ide_close_side_tabs(&ide, pane, true);
+    wsap_ide_activate_tab(&ide, pane, 2);
+    assert(wsap_modals_confirm(&ide, true) && ide.pending_close_tab == three);
+    edit_append(two, " again");
+    assert(wsap_modals_confirm(&ide, true) && ide.pending_close_tab == two);
+    assert(wsap_modals_confirm(&ide, true));
+    assert(pane->tab_count == 1 && wsap_ide_active_tab(&ide) == one);
+
+    edit_append(one, "pinned");
+    one->pinned = true;
+    wsap_ide_close_all_tabs(&ide, pane);
+    assert(!ide.dirty_prompt_active && pane->tab_count == 1);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM, "{\"close_pinned\":true}"));
+    assert(ide.dirty_prompt_active && pane->tab_count == 1);
+    wsap_modals_close(&ide);
+
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *right = wsap_ide_active_tab(&ide);
+    edit_append(right, "quit");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_CLOSE_INACTIVE_TABS_AND_PANES,
+                                "{\"close_pinned\":true}"));
+    assert(ide.pending_close_tab == one && wsap_modals_confirm(&ide, true));
+    assert(ide.pane_root->pane == ide.active_pane && wsap_ide_active_tab(&ide) == right);
+    char out[PATH_MAX];
+    test_path_join(out, sizeof(out), root, "quit.txt");
+    wsap_ide_request_quit(&ide);
+    assert(wsap_modals_confirm(&ide, false) && ide.save_as_target == right);
+    set_modal_query(&ide, out);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(ide.quit_requested && !ide.pending_close_tab && !wsap_ide_has_dirty_tabs(&ide));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_close_overwrite(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "overwrite.txt");
+    test_write_string(path, "version 1");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 0, 0);
+    edit_append(tab, " edited");
+    test_write_string(path, "second version");
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, false);
+    assert(wsap_modals_confirm(&ide, false) && ide.overwrite_target == tab);
+    wsap_modals_close(&ide);
+    assert(!ide.pending_close_tab && !ide.overwrite_target);
+    check_versions(tab, "version 1 edited", "second version");
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, false);
+    assert(wsap_modals_confirm(&ide, false) && ide.overwrite_target == tab);
+    test_write_string(path, "third");
+    assert(wsap_modals_confirm(&ide, false) && ide.overwrite_target == tab);
+    check_versions(tab, "version 1 edited", "third");
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!ide.pending_close_tab && !ide.overwrite_target && !ide.active_pane->tab_count);
+    char *saved = read_text(path);
+    assert(!strcmp(saved, "version 1 edited"));
+    free(saved);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_save_as_overwrite(const char *root)
+{
+    char original[PATH_MAX], out[PATH_MAX];
+    test_path_join(original, sizeof(original), root, "source.txt");
+    test_path_join(out, sizeof(out), root, "existing.txt");
+    test_write_string(original, "source");
+    test_write_string(out, "external");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *other = wsap_ide_open_new_file(&ide);
+    wsap_tab *source = wsap_ide_open_file(&ide, original, 0, 0);
+    edit_append(source, " edited");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_SAVE_AS, NULL));
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0);
+    assert(ide.save_as_target == source);
+    set_modal_query(&ide, out);
+    assert(!wsap_modals_confirm(&ide, false) && ide.overwrite_target == source);
+    assert(!strcmp(source->path, original) && !other->path);
+    test_write_string(out, "new");
+    assert(wsap_modals_confirm(&ide, false) && ide.overwrite_target == source);
+    char *saved = read_text(out);
+    assert(!strcmp(saved, "new"));
+    free(saved);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(source->path, out) && !other->path);
+    assert(wsap_ide_active_tab(&ide) == other);
+    check_versions(source, "source edited", "source edited");
+
+    edit_append(other, "draft");
+    assert(!wsap_ide_save_all(&ide));
+    set_modal_query(&ide, out);
+    assert(!wsap_modals_confirm(&ide, false) && !ide.save_all_active);
+    assert(!ide.overwrite_target && !other->path);
+    assert(!wsap_ide_save_all(&ide));
+    set_modal_query(&ide, original);
+    assert(!wsap_modals_confirm(&ide, false) && ide.overwrite_target == other);
+    wsap_modals_close(&ide);
+    assert(!ide.save_all_active && !ide.overwrite_target && !other->path);
+    assert(!wsap_ide_save_all(&ide));
+    set_modal_query(&ide, original);
+    assert(!wsap_modals_confirm(&ide, false) && ide.overwrite_target == other);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!ide.save_all_active && !strcmp(other->path, original));
+    check_versions(other, "draft", "draft");
+    wsap_ide_destroy(&ide);
+}
+
+static void test_move_and_save(const char *root)
+{
+    char dir[PATH_MAX], moved[PATH_MAX], source[PATH_MAX], other[PATH_MAX], renamed[PATH_MAX];
+    char nested[PATH_MAX], pasted[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "moves");
+    test_path_join(moved, sizeof(moved), root, "renamed");
+    test_path_join(source, sizeof(source), dir, "first.txt");
+    test_path_join(other, sizeof(other), dir, "second.txt");
+    test_path_join(renamed, sizeof(renamed), dir, "first.c");
+    test_path_join(nested, sizeof(nested), dir, "subfolder");
+    test_path_join(pasted, sizeof(pasted), nested, "first.c");
+    test_mkdir_p(nested);
+    test_write_string(source, "original");
+    test_write_string(other, "other");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_ide_open_folder(&ide, dir);
+    wsap_tab *tab = wsap_ide_open_file(&ide, source, 0, 0);
+    edit_append(tab, " changed");
+    struct editor_document *doc = tab->editor->doc;
+    uint64_t revision = editor_document_revision(doc);
+    assert(wsap_project_expand_all(ide.project));
+    ide.project_selected = (size_t)wsap_project_find_entry(ide.project, source);
+    assert(ide.project_selected != SIZE_MAX);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_PANEL_RENAME, NULL));
+    ide.project_selected = (size_t)wsap_project_find_entry(ide.project, other);
+    set_modal_query(&ide, "first.c");
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(tab->path, renamed) && !strcmp(editor_document_path(doc), renamed));
+    assert(access(other, F_OK) == 0 && access(source, F_OK) != 0);
+    assert(editor_document_modified(doc) && editor_document_revision(doc) == revision);
+    check_versions(tab, "original changed", "original");
+    assert(wsap_ide_save_tab(&ide, tab, false));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_PANEL_UNDO, NULL));
+    assert(!strcmp(tab->path, source) && !strcmp(editor_document_path(doc), source));
+    assert(editor_document_can_undo(doc) && editor_document_revision(doc) == revision);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PROJECT_PANEL_REDO, NULL));
+    assert(!strcmp(tab->path, renamed) && !strcmp(editor_document_path(doc), renamed));
+
+    edit_append(tab, " again");
+    wsap_ide_request_quit(&ide);
+    assert(ide.dirty_prompt_active);
+    assert(wsap_project_clipboard_cut(ide.project, renamed));
+    assert(wsap_project_clipboard_paste(ide.project, nested, NULL));
+    assert(ide.modal_kind == WSAP_MODAL_NONE && !ide.pending_close_tab && !ide.quit_requested);
+    assert(!strcmp(editor_document_path(doc), pasted));
+    test_write_string(pasted, "external");
+    assert(!wsap_ide_save_tab(&ide, tab, false) && ide.overwrite_target == tab);
+    assert(wsap_project_undo(ide.project));
+    assert(!ide.overwrite_target && ide.modal_kind == WSAP_MODAL_NONE);
+    assert(!strcmp(editor_document_path(doc), renamed));
+    check_versions(tab, "original changed again", "external");
+    assert(editor_document_disk_changed(doc));
+    assert(!wsap_ide_save_tab(&ide, tab, false) && ide.overwrite_target == tab);
+    assert(wsap_modals_confirm(&ide, false));
+
+    wsap_dnd_payload payload = { .kind = WSAP_DND_FILE };
+    wsap_dnd_target target = { .kind = WSAP_DND_TARGET_TREE_DIR };
+    snprintf(payload.path, sizeof(payload.path), "%s", renamed);
+    snprintf(target.target_path, sizeof(target.target_path), "%s", nested);
+    ide.dnd->cb.on_drop(ide.dnd->cb.ud, &payload, &target);
+    assert(!strcmp(tab->path, pasted) && !strcmp(editor_document_path(doc), pasted));
+    assert(!editor_document_disk_changed(doc));
+    check_versions(tab, "original changed again", "original changed again");
+    assert(wsap_project_undo(ide.project));
+    assert(!strcmp(tab->path, renamed) && !strcmp(editor_document_path(doc), renamed));
+
+    wsap_tab *draft = wsap_ide_open_new_file(&ide);
+    edit_append(draft, "draft");
+    assert(wsap_project_rename(ide.project, dir, moved));
+    assert(!strcmp(wsap_project_root_path(ide.project, 0), moved));
+    assert(!strcmp(draft->untitled_root, moved));
+    test_path_join(renamed, sizeof(renamed), moved, "first.c");
+    assert(!strcmp(tab->path, renamed) && !strcmp(editor_document_path(doc), renamed));
+    wsap_ide_close_folder(&ide, 0);
+    assert(ide.pending_close_tab == draft && wsap_modals_confirm(&ide, false));
+    set_modal_query(&ide, "draft.txt");
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!ide.pending_close_tab && !ide.pending_close_root);
+    assert(!wsap_project_root_count(ide.project));
+    test_path_join(source, sizeof(source), moved, "draft.txt");
+    assert(!strcmp(draft->path, source));
+    check_versions(draft, "draft", "draft");
+    wsap_ide_destroy(&ide);
+}
+
 static void test_dirty_split_close(void)
 {
     wsap_ide ide;
@@ -831,7 +1478,7 @@ static void test_dirty_split_close(void)
     wsap_ide_close_all_tabs(&ide, ide.active_pane);
     assert(ide.dirty_prompt_active);
     assert(wsap_modals_confirm(&ide, true)); /* Discard. */
-    assert(!ide.dirty_prompt_active && !ide.pending_close_pane);
+    assert(!ide.dirty_prompt_active && !ide.pending_close_tab);
     assert(ide.pane_root->pane == ide.active_pane && wsap_ide_active_tab(&ide) == left);
     wsap_ide_destroy(&ide);
 }
@@ -861,6 +1508,30 @@ static void test_save_as_target_closed_lifetime(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_save_many_panes(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "last-pane.txt");
+    test_write_string(path, "");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_ide_open_new_file(&ide));
+    for (int i = 0; i < 33; i++) wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *last = wsap_ide_open_file(&ide, path, 0, 0);
+    assert(last && last->editor);
+    edit_append(last, "keep this");
+    assert(wsap_ide_has_dirty_tabs(&ide));
+    assert(wsap_ide_save_all(&ide));
+    assert(!editor_document_modified(last->editor->doc));
+    assert(!wsap_ide_has_dirty_tabs(&ide));
+    size_t length;
+    char *text = editor_file_read(path, &length);
+    assert(text && length == 9 && !memcmp(text, "keep this", length));
+    free(text);
+    wsap_ide_destroy(&ide);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
@@ -870,10 +1541,15 @@ int main(int argc, char **argv)
     test_temp_dir_create(root, sizeof(root), "save");
     test_env_isolate(root);
     assert(realpath(argv[0], self_exe) != NULL);
+    test_save_all_stops_formatter(root, self_exe);
+    test_disable_pending_formatter(root, self_exe);
 
 #if defined(__APPLE__) || defined(__linux__)
     test_watch_reload(root);
+    test_long_manual_launch();
 #endif
+    test_save_as_alias(root);
+    test_encoding_picker(root);
     test_external_save_conflict(root);
     test_save_all_named_and_clean_external(root);
     test_new_file_save_location(root);
@@ -881,9 +1557,22 @@ int main(int argc, char **argv)
     test_save_all_failures(root);
     test_save_all_format_background_lsp(root, self_exe);
     test_late_format_from_another_session(root, self_exe);
+    test_format_command_target(root, self_exe);
+    test_superseded_format_save(root, self_exe);
     test_save_all_format_timeout(root, self_exe);
+    test_autosave_during_quit(root);
+    test_long_prompt_paths(root);
+    test_character_palette_target();
+    test_recent_project_reload(root);
+    test_project_prompt_targets(root);
     test_save_as_target_closed_lifetime(root);
+    test_close_with_save_as(root);
+    test_close_group_decisions(root);
+    test_close_overwrite(root);
+    test_save_as_overwrite(root);
+    test_move_and_save(root);
     test_dirty_split_close();
+    test_save_many_panes(root);
 #ifdef WSAP_HAS_LIBGIT2
     test_background_blame(root);
 #endif

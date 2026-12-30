@@ -102,10 +102,15 @@ typedef struct wsap_modal_extra {
     void *dirty_ud;
     void (*action_cb)(void *ud);
     void *action_ud;
+    char *project_path;
+    dev_t project_device;
+    ino_t project_inode;
+    bool project_bound;
+    char *long_prompt;
 
     wsap_km_form_mode km_mode;
     size_t km_edit_index;
-    char km_keys_draft[128];
+    char km_keys_draft[256];
     char km_action_draft[128];
     char km_context_draft[256];
 
@@ -116,12 +121,11 @@ typedef struct wsap_modal_extra {
 
     bool char_palette_active;
     bool force_char_target_term;
-    wsap_focus_part char_target_focus;
-    wsap_editor_view *char_target_ev;
+    uint64_t target_tab_id;
+    uint64_t target_revision;
     wsap_terminal_view *char_target_tv;
 
     bool snippet_picker_active;
-    wsap_editor_view *snippet_target_ev;
     wsap_snippet_list snippet_items;
 
     wsap_theme_job *theme_job;
@@ -241,6 +245,11 @@ static void modal_extra_reset_state(wsap_modal_extra *ex)
     ex->dirty_ud = NULL;
     ex->action_cb = NULL;
     ex->action_ud = NULL;
+    free(ex->project_path);
+    ex->project_path = NULL;
+    ex->project_bound = false;
+    free(ex->long_prompt);
+    ex->long_prompt = NULL;
     ex->km_mode = WSAP_KM_MODE_NONE;
     ex->km_edit_index = 0u;
     ex->km_keys_draft[0] = '\0';
@@ -252,17 +261,29 @@ static void modal_extra_reset_state(wsap_modal_extra *ex)
     ex->text_prompt_ud = NULL;
     ex->char_palette_active = false;
     ex->force_char_target_term = false;
-    ex->char_target_focus = WSAP_FOCUS_EDITOR;
-    ex->char_target_ev = NULL;
+    ex->target_tab_id = ex->target_revision = 0;
     ex->char_target_tv = NULL;
     ex->snippet_picker_active = false;
-    ex->snippet_target_ev = NULL;
     ex->extensions_active = false;
     ex->preview_open = false;
     ex->lsp_args_payload[0] = '\0';
     if (ide) {
         ide->lsp_args_focused = false;
         ide->lsp_args_query[0] = '\0';
+    }
+}
+
+static void modal_prepare_open(wsap_ide *ide, wsap_modal_extra *ex)
+{
+    /* A replacement dialog dismisses an unresolved save or close prompt. */
+    if (ide->prompt_kind == WSAP_PROMPT_SAVE_AS || (ex && ex->confirm_active && ex->dirty_cb))
+        wsap_modals_close(ide);
+    else
+        modal_extra_reset_state(ex);
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    if (ex && tab) {
+        ex->target_tab_id = tab->id;
+        if (tab->editor) ex->target_revision = editor_document_revision(tab->editor->doc);
     }
 }
 
@@ -289,23 +310,6 @@ static void set_modal_input_hidden(wsap_ide *ide, bool hidden)
     if (ide && ide->modal_input) {
         wui_tk_widget_set_hidden(wui_tk_input_widget(ide->modal_input), hidden);
     }
-}
-
-static void rebuild_active_keymap_tab(wsap_ide *ide)
-{
-    if (!ide) return;
-    wsap_tab *tab = wsap_ide_active_tab(ide);
-    if (!tab || tab->kind != WSAP_ITEM_KEYMAP) return;
-    wui_tk_widget *next = wsap_panels_build_keymap_view(ide);
-    if (!next) return;
-    if (tab->custom_root) {
-        if (tab->custom_root->parent) {
-            wui_tk_widget_remove_child(tab->custom_root->parent, tab->custom_root);
-        }
-        wui_tk_widget_destroy(tab->custom_root);
-    }
-    tab->custom_root = next;
-    wsap_ide_rebuild_panes(ide);
 }
 
 static void trim_inplace(char *s)
@@ -337,7 +341,7 @@ static bool keymap_has_conflict_for(const wsap_keymap *km,
     for (size_t i = 0u; i < total; i++) {
         if (has_ignore && i == ignore_idx) continue;
         const wsap_keybinding *kb = wsap_keymap_get(km, i);
-        if (!kb || kb->is_unbind || kb->stroke_count != scount) continue;
+        if (!kb || !kb->is_user || kb->is_unbind || kb->stroke_count != scount) continue;
         const char *kb_ctx = kb->context ? kb->context : "";
         if (strcmp(kb_ctx, ctx) != 0) continue;
         bool same = true;
@@ -396,6 +400,12 @@ static bool km_form_submit(wsap_ide *ide)
 {
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (!ex || ex->km_mode == WSAP_KM_MODE_NONE || !ide->keymap) return false;
+    if ((ex->km_keys_in && strlen(wui_tk_input_text(ex->km_keys_in)) >= sizeof(ex->km_keys_draft)) ||
+        (ex->km_action_in && strlen(wui_tk_input_text(ex->km_action_in)) >= sizeof(ex->km_action_draft)) ||
+        (ex->km_context_in && strlen(wui_tk_input_text(ex->km_context_in)) >= sizeof(ex->km_context_draft))) {
+        wui_tk_label_set_text(ex->km_conflict_lbl, "A binding field is too long");
+        return false;
+    }
 
     if (ex->km_keys_in) {
         const char *t = wui_tk_input_text(ex->km_keys_in);
@@ -422,13 +432,18 @@ static bool km_form_submit(wsap_ide *ide)
 
     const char *act_arg = (action[0] && strcmp(action, "(unbind)") != 0) ? action : NULL;
     const char *ctx_arg = ctx[0] ? ctx : NULL;
+    if (act_arg && wsap_action_find(act_arg) == WSAP_ACT_NONE) {
+        wui_tk_label_set_text(ex->km_conflict_lbl, "Unknown action name");
+        return false;
+    }
     bool is_create = (ex->km_mode == WSAP_KM_MODE_CREATE);
     size_t target_idx = ex->km_edit_index;
     bool ok = false;
     if (is_create) {
         ok = wsap_keymap_add_binding(ide->keymap, ctx_arg, keys, act_arg, NULL, true, &target_idx);
     } else {
-        ok = wsap_keymap_edit_binding(ide->keymap, ex->km_edit_index, ctx_arg, keys, act_arg, NULL);
+        ok = wsap_keymap_update_user_binding(ide->keymap, ex->km_edit_index, ctx_arg,
+                                             keys, act_arg, &target_idx);
     }
     if (!ok) {
         if (ex->km_conflict_lbl) {
@@ -439,20 +454,11 @@ static bool km_form_submit(wsap_ide *ide)
         return false;
     }
 
-    size_t conflicts[256];
-    size_t ccount = wsap_keymap_find_conflicts(ide->keymap, conflicts, 256u);
-    bool has_conflict = false;
-    size_t check_n = ccount < 256u ? ccount : 256u;
-    for (size_t i = 0u; i < check_n; i++) {
-        if (conflicts[i] == target_idx) {
-            has_conflict = true;
-            break;
-        }
-    }
-
-    ide->keymap_selected = target_idx;
+    size_t previous = is_create ? SIZE_MAX : ex->km_edit_index;
+    bool has_conflict = act_arg && keymap_has_conflict_for(ide->keymap, keys, ctx, true,
+                                                           target_idx, NULL, 0);
     wsap_modals_close(ide);
-    rebuild_active_keymap_tab(ide);
+    wsap_panels_keymap_changed(ide, previous, target_idx);
     if (has_conflict) {
         wsap_ide_show_toast(ide,
                             is_create ? "Created keybinding (conflict detected)"
@@ -558,6 +564,7 @@ static void km_action_changed(wui_tk_input *in, void *ud)
     if (!ex) return;
     const char *text = in ? wui_tk_input_text(in) : NULL;
     snprintf(ex->km_action_draft, sizeof(ex->km_action_draft), "%s", text ? text : "");
+    km_update_conflict_label(ide);
 }
 
 static void km_context_changed(wui_tk_input *in, void *ud)
@@ -588,19 +595,36 @@ static void km_cancel_click(wui_tk_button *btn, void *ud)
     wsap_modals_close(ud);
 }
 
-static void open_keymap_form(wsap_ide *ide, wsap_km_form_mode mode, size_t edit_idx,
-                             const char *keys, const char *action, const char *context)
+void wsap_modals_cancel_keymap_edit(wsap_ide *ide)
 {
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex && ex->km_mode == WSAP_KM_MODE_EDIT) wsap_modals_close(ide);
+}
+
+void wsap_modals_open_keybinding(wsap_ide *ide, size_t edit_idx)
+{
+    if (!ide) return;
     wsap_modal_extra *ex = modal_extra_ensure(ide);
     if (!ex) return;
+    wsap_km_form_mode mode = edit_idx == SIZE_MAX ? WSAP_KM_MODE_CREATE : WSAP_KM_MODE_EDIT;
+    const wsap_keybinding *kb = wsap_keymap_get(ide->keymap, edit_idx);
+    if (!kb && mode == WSAP_KM_MODE_EDIT) return;
+    const char *action = kb ? (kb->is_unbind ? "(unbind)" : kb->action_name) : "";
+    const char *context = kb ? (kb->context ? kb->context : "") : "Editor";
+    if (strlen(action) >= sizeof(ex->km_action_draft) || strlen(context) >= sizeof(ex->km_context_draft)) {
+        wsap_ide_show_toast(ide, "Edit this long binding in keymap.json", NULL);
+        return;
+    }
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
-    modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     ex->km_mode = mode;
     ex->km_edit_index = edit_idx;
-    snprintf(ex->km_keys_draft, sizeof(ex->km_keys_draft), "%s", keys ? keys : "");
-    snprintf(ex->km_action_draft, sizeof(ex->km_action_draft), "%s", action ? action : "");
-    snprintf(ex->km_context_draft, sizeof(ex->km_context_draft), "%s", context ? context : "");
+    if (kb) wsap_binding_format_keys(kb->strokes, kb->stroke_count,
+                                     ex->km_keys_draft, sizeof(ex->km_keys_draft));
+    else ex->km_keys_draft[0] = '\0';
+    snprintf(ex->km_action_draft, sizeof(ex->km_action_draft), "%s", action);
+    snprintf(ex->km_context_draft, sizeof(ex->km_context_draft), "%s", context);
     ide->modal_kind = WSAP_MODAL_PROMPT;
     ide->prompt_kind = WSAP_PROMPT_NONE;
     ide->keystroke_recording = false;
@@ -620,7 +644,8 @@ static void confirm_resolve(wsap_ide *ide, enum wsap_dirty_choice choice)
 {
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (!ex || !ex->confirm_active) return;
-    bool is_dirty = ex->confirm_is_dirty;
+    if (!ex->confirm_is_dirty && choice == WSAP_DIRTY_DISCARD)
+        choice = WSAP_DIRTY_CANCEL;
     wsap_dirty_cb dcb = ex->dirty_cb;
     void *dud = ex->dirty_ud;
     void (*acb)(void *) = ex->action_cb;
@@ -630,8 +655,8 @@ static void confirm_resolve(wsap_ide *ide, enum wsap_dirty_choice choice)
     modal_extra_reset_state(ex);
     wsap_modals_close(ide);
 
-    if (is_dirty) {
-        if (dcb) dcb(choice, dud);
+    if (dcb) {
+        dcb(choice, dud);
     } else if (choice == WSAP_DIRTY_SAVE && acb) {
         acb(aud);
     }
@@ -1015,10 +1040,13 @@ static void open_confirm_dialog(wsap_ide *ide, bool is_dirty,
                                 void (*action_cb)(void *ud), void *action_ud)
 {
     wsap_modal_extra *ex = modal_extra_ensure(ide);
-    if (!ex) return;
+    if (!ex) {
+        if (dirty_cb) dirty_cb(WSAP_DIRTY_CANCEL, dirty_ud);
+        return;
+    }
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
-    modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     ex->confirm_active = true;
     ex->confirm_is_dirty = is_dirty;
     snprintf(ex->confirm_title, sizeof(ex->confirm_title), "%s",
@@ -1056,6 +1084,9 @@ static const wsap_encoding_item WSAP_ENCODING_ITEMS[] = {
     { EDITOR_ENCODING_UTF16_BE, true, "UTF-16 BE", "Unicode (UTF-16 Big Endian, BOM)" },
     { EDITOR_ENCODING_LATIN1, false, "Latin-1 / ISO-8859-1", "Western European (ISO-8859-1)" },
     { EDITOR_ENCODING_WINDOWS_1252, false, "Windows-1252", "Western European (CP1252)" },
+    { EDITOR_ENCODING_UTF8, true, "UTF-8 with BOM", "Unicode (UTF-8, BOM)" },
+    { EDITOR_ENCODING_UTF16_LE, false, "UTF-16 LE without BOM", "Unicode (UTF-16 Little Endian)" },
+    { EDITOR_ENCODING_UTF16_BE, false, "UTF-16 BE without BOM", "Unicode (UTF-16 Big Endian)" },
 };
 
 typedef struct wsap_lsp_cmd_item {
@@ -1090,20 +1121,7 @@ static const char *basename_of(const char *path)
 
 static const char *relative_to_root(const wsap_ide *ide, const char *path)
 {
-    if (!path) return "";
-    if (!ide || !ide->project) return path;
-    size_t root_count = wsap_project_root_count(ide->project);
-    for (size_t i = 0u; i < root_count; i++) {
-        const char *root = wsap_project_root_path(ide->project, i);
-        if (!root || !root[0]) continue;
-        size_t rlen = strlen(root);
-        if (strncmp(path, root, rlen) == 0 && (path[rlen] == '/' || path[rlen] == '\0')) {
-            const char *rel = path + rlen;
-            while (*rel == '/') rel++;
-            return rel[0] ? rel : path;
-        }
-    }
-    return path;
+    return wsap_project_relative_path(ide->project, path, path ? path : "");
 }
 
 static const char *symbol_kind_name(uint8_t kind)
@@ -1534,25 +1552,6 @@ static void parent_dir_of(const char *path, char *out, size_t cap)
     if (len >= cap) len = cap - 1u;
     memcpy(out, path, len);
     out[len] = '\0';
-}
-
-static bool jump_editor_to_line_col(wsap_editor_view *ev, uint32_t line_1based, uint32_t col_1based)
-{
-    if (!ev || !ev->doc || line_1based == 0u) return false;
-    const struct editor_text *text = editor_document_text(ev->doc);
-    uint32_t line_count = editor_text_line_count(text);
-    if (line_count == 0u) return false;
-    uint32_t target_line = line_1based - 1u;
-    if (target_line >= line_count) target_line = line_count - 1u;
-    struct editor_line li;
-    if (!editor_text_line(text, target_line, &li)) return false;
-    uint64_t col = col_1based > 0u ? (uint64_t)(col_1based - 1u) : 0u;
-    if (col > li.length) col = li.length;
-    uint64_t off = li.start + col;
-    wsap_cursors_set(&ev->cursors, off, off);
-    wsap_editor_view_scroll_to_caret(ev);
-    wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    return true;
 }
 
 static size_t modal_visible_count(const wsap_ide *ide)
@@ -2285,7 +2284,7 @@ bool wsap_modals_theme_pending(const wsap_ide *ide)
 static void select_theme(wsap_ide *ide, const char *key, bool installed)
 {
     wsap_ide_apply_theme(ide, key);
-    if (!wsap_settings_save(&ide->settings)) {
+    if (!wsap_ide_save_settings(ide)) {
         wsap_ide_show_toast(ide, "Theme applied, but settings could not be saved", NULL);
     } else if (installed) {
         char message[192];
@@ -2645,10 +2644,10 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
                          dirty ? " *" : "");
                 const char *detail = t->path ? relative_to_root(ide, t->path) :
                                      (i == ide->active_pane->active_index ? "active" : "");
-                char payload[32];
-                snprintf(payload, sizeof(payload), "%zu", i);
-                if (picker_push(&items, &count, &cap, label, detail, payload, (int)i))
+                if (picker_push(&items, &count, &cap, label, detail, "", (int)i)) {
                     items[count - 1u].pinned = t->pinned;
+                    items[count - 1u].tab_id = t->id;
+                }
             }
         }
         break;
@@ -2876,13 +2875,13 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
         for (size_t i = 0u; i < ne; i++) {
             const wsap_encoding_item *it = &WSAP_ENCODING_ITEMS[i];
             char detail[96];
-            if (ev && cur.encoding == it->encoding) {
+            if (ev && cur.encoding == it->encoding && cur.bom == it->bom) {
                 snprintf(detail, sizeof(detail), "%s · current", it->detail);
             } else {
                 snprintf(detail, sizeof(detail), "%s", it->detail);
             }
             char payload[16];
-            snprintf(payload, sizeof(payload), "%d", (int)it->encoding);
+            snprintf(payload, sizeof(payload), "%zu", i);
             picker_push(&items, &count, &cap, it->label, detail, payload, (int)i);
         }
         break;
@@ -2991,7 +2990,6 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
     case WSAP_MODAL_KEYSTROKE:
         snprintf(ide->modal_title, sizeof(ide->modal_title), "Record Keystroke");
         ide->keystroke_recording = true;
-        ide->keystroke_rec[0] = '\0';
         break;
 
     case WSAP_MODAL_NEW_PROCESS: {
@@ -3025,6 +3023,40 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
     picker_mark_items_changed(ide);
 }
 
+void wsap_modals_reload_picker(wsap_ide *ide, wsap_modal_kind kind)
+{
+    if (!ide || ide->modal_kind != kind) return;
+    if (kind == WSAP_MODAL_DIAGNOSTICS || kind == WSAP_MODAL_OUTLINE) {
+        wsap_tab *tab = wsap_ide_active_tab(ide);
+        wsap_modal_extra *ex = modal_extra_get(ide);
+        if (!ex || !tab || !tab->editor || tab->id != ex->target_tab_id) return;
+        ex->target_revision = editor_document_revision(tab->editor->doc);
+    }
+    size_t selected = ide->picker_selected;
+    char *label = NULL, *payload = NULL;
+    if (selected < ide->picker_count) {
+        wsap_picker_entry *entry = &ide->picker_items[selected];
+        label = entry->label;
+        payload = entry->payload;
+        entry->label = entry->payload = NULL;
+    }
+    populate_picker(ide, kind);
+    if (label) {
+        score_and_sort_items(ide);
+        size_t visible = modal_visible_count(ide);
+        for (size_t i = 0; i < visible; ++i) {
+            const wsap_picker_entry *entry = &ide->picker_items[i];
+            if (strcmp(entry->label, label) ||
+                strcmp(entry->payload ? entry->payload : "", payload ? payload : "")) continue;
+            ide->picker_selected = i;
+            if (i >= selected) break;
+        }
+    }
+    free(label);
+    free(payload);
+    wsap_modals_refresh(ide);
+}
+
 static void new_process_tab_click(wui_tk_button *btn, void *ud)
 {
     wsap_ide *ide = ud;
@@ -3046,7 +3078,10 @@ static void modal_input_changed(wui_tk_input *in, void *ud)
 {
     wsap_ide *ide = ud;
     if (!ide || !in || ide->modal_kind == WSAP_MODAL_NONE) return;
-    if (ide->modal_kind == WSAP_MODAL_KEYSTROKE && ide->keystroke_recording) return;
+    if (ide->modal_kind == WSAP_MODAL_KEYSTROKE && ide->keystroke_recording) {
+        wui_tk_input_set_text(in, ide->modal_query);
+        return;
+    }
     const char *text = wui_tk_input_text(in);
     snprintf(ide->modal_query, sizeof(ide->modal_query), "%s", text ? text : "");
     ide->picker_selected = 0u;
@@ -3075,55 +3110,24 @@ static void modal_input_submitted(wui_tk_input *in, void *ud)
     wsap_modals_confirm(ide, false);
 }
 
-static bool event_to_keystroke(const wui_tk_key_event *ev, wsap_keystroke *out)
+void wsap_modals_keystroke_action(wsap_ide *ide, wsap_action_id action)
 {
-    memset(out, 0, sizeof(*out));
-    if (ev->mods & WUI_TK_UI_MOD_SHIFT) out->mods |= WSAP_MOD_SHIFT;
-    if (ev->mods & WUI_TK_UI_MOD_CTRL) out->mods |= WSAP_MOD_CTRL;
-    if (ev->mods & WUI_TK_UI_MOD_ALT) out->mods |= WSAP_MOD_ALT;
-    if (ev->mods & WUI_TK_UI_MOD_SUPER) out->mods |= WSAP_MOD_SUPER;
-
-    switch ((wui_tk_ui_key)ev->key) {
-    case WUI_TK_UI_KEY_ENTER:
-    case WUI_TK_UI_KEY_KP_ENTER: out->key_kind = WSAP_KEY_ENTER; return true;
-    case WUI_TK_UI_KEY_ESCAPE: out->key_kind = WSAP_KEY_ESCAPE; return true;
-    case WUI_TK_UI_KEY_TAB: out->key_kind = WSAP_KEY_TAB; return true;
-    case WUI_TK_UI_KEY_BACKSPACE: out->key_kind = WSAP_KEY_BACKSPACE; return true;
-    case WUI_TK_UI_KEY_DELETE: out->key_kind = WSAP_KEY_DELETE; return true;
-    case WUI_TK_UI_KEY_INSERT: out->key_kind = WSAP_KEY_INSERT; return true;
-    case WUI_TK_UI_KEY_UP: out->key_kind = WSAP_KEY_UP; return true;
-    case WUI_TK_UI_KEY_DOWN: out->key_kind = WSAP_KEY_DOWN; return true;
-    case WUI_TK_UI_KEY_LEFT: out->key_kind = WSAP_KEY_LEFT; return true;
-    case WUI_TK_UI_KEY_RIGHT: out->key_kind = WSAP_KEY_RIGHT; return true;
-    case WUI_TK_UI_KEY_HOME: out->key_kind = WSAP_KEY_HOME; return true;
-    case WUI_TK_UI_KEY_END: out->key_kind = WSAP_KEY_END; return true;
-    case WUI_TK_UI_KEY_PAGE_UP: out->key_kind = WSAP_KEY_PAGE_UP; return true;
-    case WUI_TK_UI_KEY_PAGE_DOWN: out->key_kind = WSAP_KEY_PAGE_DOWN; return true;
-    case WUI_TK_UI_KEY_F1: out->key_kind = WSAP_KEY_F1; return true;
-    case WUI_TK_UI_KEY_F2: out->key_kind = WSAP_KEY_F2; return true;
-    case WUI_TK_UI_KEY_F3: out->key_kind = WSAP_KEY_F3; return true;
-    case WUI_TK_UI_KEY_F4: out->key_kind = WSAP_KEY_F4; return true;
-    case WUI_TK_UI_KEY_F5: out->key_kind = WSAP_KEY_F5; return true;
-    case WUI_TK_UI_KEY_F6: out->key_kind = WSAP_KEY_F6; return true;
-    case WUI_TK_UI_KEY_F7: out->key_kind = WSAP_KEY_F7; return true;
-    case WUI_TK_UI_KEY_F8: out->key_kind = WSAP_KEY_F8; return true;
-    case WUI_TK_UI_KEY_F9: out->key_kind = WSAP_KEY_F9; return true;
-    case WUI_TK_UI_KEY_F10: out->key_kind = WSAP_KEY_F10; return true;
-    case WUI_TK_UI_KEY_F11: out->key_kind = WSAP_KEY_F11; return true;
-    case WUI_TK_UI_KEY_F12: out->key_kind = WSAP_KEY_F12; return true;
+    if (!ide || ide->modal_kind != WSAP_MODAL_KEYSTROKE) return;
+    switch (action) {
+    case WSAP_ACT_KEYSTROKE_INPUT_CLEAR_KEYSTROKES:
+        ide->modal_query[0] = '\0';
+        if (ide->modal_input) wui_tk_input_set_text(ide->modal_input, "");
+        break;
+    case WSAP_ACT_KEYSTROKE_INPUT_START_RECORDING:
+        ide->keystroke_recording = true;
+        break;
+    case WSAP_ACT_KEYSTROKE_INPUT_STOP_RECORDING:
+        ide->keystroke_recording = false;
+        break;
     default:
-        if (ev->text == ' ') {
-            out->key_kind = WSAP_KEY_SPACE;
-            out->codepoint = ' ';
-            return true;
-        }
-        if (ev->text >= 0x21u && ev->text <= 0x10FFFFu) {
-            out->key_kind = WSAP_KEY_CHAR;
-            out->codepoint = (ev->text < 0x80u) ? (uint32_t)tolower((int)ev->text) : ev->text;
-            return true;
-        }
-        return false;
+        return;
     }
+    wsap_modals_refresh(ide);
 }
 
 #ifdef __APPLE__
@@ -3182,17 +3186,18 @@ static bool modal_input_key_capture(wui_tk_widget *widget, const wui_tk_ui_event
     }
 
     if (ide->modal_kind == WSAP_MODAL_KEYSTROKE && ide->keystroke_recording) {
-        if (ke->key == WUI_TK_UI_KEY_ENTER || ke->key == WUI_TK_UI_KEY_KP_ENTER) {
+        if (!mods && ke->key == WUI_TK_UI_KEY_DELETE) {
+            wsap_modals_keystroke_action(ide, WSAP_ACT_KEYSTROKE_INPUT_CLEAR_KEYSTROKES);
+            return true;
+        }
+        if (!mods && (ke->key == WUI_TK_UI_KEY_ENTER || ke->key == WUI_TK_UI_KEY_KP_ENTER)) {
             wsap_modals_confirm(ide, false);
             return true;
         }
         wsap_keystroke ks;
-        if (event_to_keystroke(ke, &ks)) {
-            char fmt[64];
-            if (wsap_keystroke_format(&ks, fmt, sizeof(fmt)) > 0u) {
-                snprintf(ide->keystroke_rec, sizeof(ide->keystroke_rec), "%s", fmt);
-                snprintf(ide->modal_query, sizeof(ide->modal_query), "%s", fmt);
-                if (ide->modal_input) wui_tk_input_set_text(ide->modal_input, fmt);
+        if (wsap_ide_key_to_stroke(ke, &ks)) {
+            if (wsap_keystroke_format(&ks, ide->modal_query, sizeof(ide->modal_query)) > 0u) {
+                if (ide->modal_input) wui_tk_input_set_text(ide->modal_input, ide->modal_query);
                 wsap_modals_refresh(ide);
             }
             return true;
@@ -3472,23 +3477,11 @@ void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
         wsap_modals_open_prompt(ide, ide->prompt_kind, ide->modal_title, ide->modal_query);
         return;
     }
-    if (kind == WSAP_MODAL_KEYSTROKE && !ide->keymap_keystroke_search &&
-        ide->keymap && ide->keymap_selected < wsap_keymap_count(ide->keymap)) {
-        const wsap_keybinding *kb = wsap_keymap_get(ide->keymap, ide->keymap_selected);
-        if (kb) {
-            char keys[128] = { 0 };
-            wsap_binding_format_keys(kb->strokes, kb->stroke_count, keys, sizeof(keys));
-            const char *act = kb->is_unbind ? "(unbind)" : (kb->action_name ? kb->action_name : "");
-            open_keymap_form(ide, WSAP_KM_MODE_EDIT, ide->keymap_selected,
-                             keys, act, kb->context ? kb->context : "");
-            return;
-        }
-    }
-    wsap_modal_extra *ex = modal_extra_get(ide);
-    if (ex) modal_extra_reset_state(ex);
+    wsap_modal_extra *ex = modal_extra_ensure(ide);
+    if (!ex) return;
+    modal_prepare_open(ide, ex);
     if (kind == WSAP_MODAL_LSP_COMMANDS) {
-        wsap_modal_extra *lex = modal_extra_ensure(ide);
-        if (lex) lex->lsp_args_payload[0] = '\0';
+        ex->lsp_args_payload[0] = '\0';
         ide->lsp_args_focused = false;
         ide->lsp_args_query[0] = '\0';
     }
@@ -3573,7 +3566,7 @@ void wsap_modals_open_references(wsap_ide *ide,
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
     wsap_modal_extra *ex = modal_extra_get(ide);
-    if (ex) modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     set_modal_input_hidden(ide, false);
     ide->prompt_kind = WSAP_PROMPT_NONE;
     ide->keystroke_recording = false;
@@ -3596,6 +3589,7 @@ static const char *prompt_placeholder_for(wsap_prompt_kind kind)
     case WSAP_PROMPT_NEW_DIR: return "New folder name...";
     case WSAP_PROMPT_RENAME_FILE: return "New file or folder name...";
     case WSAP_PROMPT_RENAME_SYMBOL: return "New symbol name...";
+    case WSAP_PROMPT_GIT_AMEND:
     case WSAP_PROMPT_GIT_COMMIT: return "Commit message...";
     case WSAP_PROMPT_ADD_WATCH: return "Watch expression...";
     case WSAP_PROMPT_EDIT_VAR: return "New value...";
@@ -3657,42 +3651,81 @@ static void read_word_at_caret(const wsap_ide *ide, char *out, size_t out_cap)
     out[n] = '\0';
 }
 
-void wsap_modals_open_prompt(wsap_ide *ide, wsap_prompt_kind prompt_kind,
-                             const char *title, const char *initial_text)
+static void activate_prompt(wsap_ide *ide, const char *placeholder, const char *initial)
 {
-    if (!ide) return;
-    if (prompt_kind == WSAP_PROMPT_KEYBINDING_FILTER &&
-        title && strcmp(title, "Create Keybinding") == 0) {
-        open_keymap_form(ide, WSAP_KM_MODE_CREATE, 0u, initial_text, "", "Editor");
-        return;
-    }
-    picker_clear(ide);
-    wsap_modal_extra *ex = modal_extra_ensure(ide);
-    if (ex) modal_extra_reset_state(ex);
-    set_modal_input_hidden(ide, false);
-    ide->keystroke_recording = false;
-    ide->modal_kind = WSAP_MODAL_PROMPT;
-    ide->prompt_kind = prompt_kind;
-    snprintf(ide->modal_title, sizeof(ide->modal_title), "%s",
-             (title && title[0]) ? title : "Prompt");
-    if (initial_text && initial_text[0]) {
-        snprintf(ide->modal_query, sizeof(ide->modal_query), "%s", initial_text);
-    } else if (prompt_kind == WSAP_PROMPT_RENAME_SYMBOL) {
-        read_word_at_caret(ide, ide->modal_query, sizeof(ide->modal_query));
-    } else {
-        ide->modal_query[0] = '\0';
+    if (!initial) initial = "";
+    if (initial != ide->modal_query) {
+        snprintf(ide->modal_query, sizeof(ide->modal_query), "%s", initial);
     }
     ide->focus_part = WSAP_FOCUS_MODAL;
     if (ide->modal_input) {
         bind_modal_input(ide);
-        wui_tk_input_set_placeholder(ide->modal_input, prompt_placeholder_for(prompt_kind));
-        wui_tk_input_set_text(ide->modal_input, ide->modal_query);
+        wui_tk_input_set_placeholder(ide->modal_input, placeholder);
+        wui_tk_input_set_text(ide->modal_input, initial);
         wui_tk_input_select_all(ide->modal_input);
+    } else if (strlen(initial) >= sizeof(ide->modal_query)) {
+        /* A headless prompt has no input widget to retain a long initial path. */
+        wsap_modal_extra *ex = modal_extra_get(ide);
+        if (!ex || !(ex->long_prompt = strdup(initial))) ide->modal_query[0] = '\0';
     }
     wsap_modals_refresh(ide);
+    if (ide->modal_input) wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
+}
+
+static char *copy_prompt_text(wsap_ide *ide)
+{
+    const char *text = ide->modal_query;
+    wsap_modal_extra *ex = modal_extra_get(ide);
     if (ide->modal_input) {
-        wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
+        text = wui_tk_input_text(ide->modal_input);
+    } else if (ex && ex->long_prompt &&
+               !strncmp(text, ex->long_prompt, sizeof(ide->modal_query) - 1)) {
+        text = ex->long_prompt;
     }
+    return strdup(text ? text : "");
+}
+
+void wsap_modals_open_prompt(wsap_ide *ide, wsap_prompt_kind prompt_kind,
+                             const char *title, const char *initial_text)
+{
+    if (!ide) return;
+    picker_clear(ide);
+    wsap_modal_extra *ex = modal_extra_ensure(ide);
+    modal_prepare_open(ide, ex);
+    set_modal_input_hidden(ide, false);
+    ide->keystroke_recording = false;
+    ide->modal_kind = WSAP_MODAL_PROMPT;
+    ide->prompt_kind = prompt_kind;
+    if (prompt_kind == WSAP_PROMPT_SAVE_AS) {
+        ide->save_as_target = wsap_ide_active_tab(ide);
+        ide->save_as_target_lost = !ide->save_as_target;
+        ide->save_as_from_save_all = false;
+    } else if (ex && (prompt_kind == WSAP_PROMPT_RENAME_FILE ||
+                      prompt_kind == WSAP_PROMPT_NEW_FILE || prompt_kind == WSAP_PROMPT_NEW_DIR)) {
+        const char *path = NULL;
+        if (prompt_kind == WSAP_PROMPT_RENAME_FILE) {
+            const wsap_project_entry *entry = wsap_project_entry_get(ide->project, ide->project_selected);
+            const wsap_tab *tab = wsap_ide_active_tab(ide);
+            path = entry ? entry->path : tab ? tab->path : NULL;
+        } else if (initial_text && *initial_text && initial_text[strlen(initial_text) - 1] == '/') {
+            path = initial_text;
+        }
+        struct stat st;
+        ex->project_bound = path && wsap_project_root_for_path(ide->project, path);
+        if (path && lstat(path, &st) == 0) {
+            ex->project_path = strdup(path);
+            ex->project_device = st.st_dev;
+            ex->project_inode = st.st_ino;
+        }
+    }
+    if (title != ide->modal_title)
+        snprintf(ide->modal_title, sizeof(ide->modal_title), "%s",
+                 (title && title[0]) ? title : "Prompt");
+    if ((!initial_text || !initial_text[0]) && prompt_kind == WSAP_PROMPT_RENAME_SYMBOL) {
+        read_word_at_caret(ide, ide->modal_query, sizeof(ide->modal_query));
+        initial_text = ide->modal_query;
+    }
+    activate_prompt(ide, prompt_placeholder_for(prompt_kind), initial_text);
 }
 
 void wsap_modals_confirm_dirty(wsap_ide *ide, const char *title,
@@ -3700,6 +3733,14 @@ void wsap_modals_confirm_dirty(wsap_ide *ide, const char *title,
 {
     if (!ide || !cb) return;
     open_confirm_dialog(ide, true, title, message, "Save", cb, ud, NULL, NULL);
+}
+
+void wsap_modals_confirm_overwrite(wsap_ide *ide, const char *title,
+                                   const char *message, const char *confirm_label,
+                                   wsap_dirty_cb cb, void *ud)
+{
+    if (!ide || !cb) return;
+    open_confirm_dialog(ide, false, title, message, confirm_label, cb, ud, NULL, NULL);
 }
 
 void wsap_modals_confirm_action(wsap_ide *ide, const char *title,
@@ -3722,7 +3763,7 @@ void wsap_modals_prompt_text(wsap_ide *ide,
     if (!ex) return;
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
-    modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     ex->text_prompt_active = true;
     snprintf(ex->text_prompt_placeholder, sizeof(ex->text_prompt_placeholder), "%s",
              (placeholder && placeholder[0]) ? placeholder
@@ -3735,19 +3776,7 @@ void wsap_modals_prompt_text(wsap_ide *ide,
     ide->prompt_kind = WSAP_PROMPT_NONE;
     snprintf(ide->modal_title, sizeof(ide->modal_title), "%s",
              (title && title[0]) ? title : "Prompt");
-    snprintf(ide->modal_query, sizeof(ide->modal_query), "%s",
-             initial_text ? initial_text : "");
-    ide->focus_part = WSAP_FOCUS_MODAL;
-    if (ide->modal_input) {
-        bind_modal_input(ide);
-        wui_tk_input_set_placeholder(ide->modal_input, ex->text_prompt_placeholder);
-        wui_tk_input_set_text(ide->modal_input, ide->modal_query);
-        wui_tk_input_select_all(ide->modal_input);
-    }
-    wsap_modals_refresh(ide);
-    if (ide->modal_input) {
-        wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
-    }
+    activate_prompt(ide, ex->text_prompt_placeholder, initial_text);
 }
 
 void wsap_modals_open_char_palette(wsap_ide *ide)
@@ -3755,20 +3784,20 @@ void wsap_modals_open_char_palette(wsap_ide *ide)
     if (!ide) return;
     wsap_modal_extra *ex = modal_extra_ensure(ide);
     if (!ex) return;
+    bool terminal = ex->force_char_target_term || ide->focus_part == WSAP_FOCUS_TERMINAL;
+    wsap_terminal_view *tv = terminal ? wsap_ide_active_term_view(ide) : NULL;
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    if ((terminal && !tv) || (!terminal && (!tab || !tab->editor || tab->editor->read_only))) {
+        wsap_ide_show_toast(ide, terminal ? "No active terminal" : "No editable buffer", NULL);
+        return;
+    }
+    uint64_t target = tab && (!tv || tab->term_view == tv) ? tab->id : 0;
+
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
-
-    bool force_term = ex->force_char_target_term;
-    wsap_focus_part prev_focus = force_term ? WSAP_FOCUS_TERMINAL : ide->focus_part;
-    wsap_terminal_view *tv = (prev_focus == WSAP_FOCUS_TERMINAL)
-        ? wsap_ide_active_term_view(ide)
-        : NULL;
-    wsap_editor_view *ev = (!tv) ? wsap_ide_active_editor(ide) : NULL;
-
-    modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     ex->char_palette_active = true;
-    ex->char_target_focus = tv ? WSAP_FOCUS_TERMINAL : prev_focus;
-    ex->char_target_ev = ev;
+    ex->target_tab_id = target;
     ex->char_target_tv = tv;
 
     size_t n = sizeof(WSAP_CHAR_PALETTE_ITEMS) / sizeof(WSAP_CHAR_PALETTE_ITEMS[0]);
@@ -3802,11 +3831,13 @@ void wsap_modals_open_snippets(wsap_ide *ide)
     if (!ide) return;
     wsap_modal_extra *ex = modal_extra_ensure(ide);
     if (!ex) return;
-    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    wsap_tab *target = wsap_ide_active_tab(ide);
+    wsap_editor_view *ev = target ? target->editor : NULL;
     if (!ev) {
         wsap_ide_show_toast(ide, "No active editor", NULL);
         return;
     }
+    uint64_t target_id = target->id;
     char err[128] = { 0 };
     wsap_snippet_list list;
     if (!wsap_snippets_load(&list, err, sizeof(err))) {
@@ -3856,9 +3887,9 @@ void wsap_modals_open_snippets(wsap_ide *ide)
 
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
-    modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     ex->snippet_picker_active = true;
-    ex->snippet_target_ev = ev;
+    ex->target_tab_id = target_id;
     ex->snippet_items = list;
 
     set_modal_input_hidden(ide, false);
@@ -3886,7 +3917,7 @@ void wsap_modals_open_extensions(wsap_ide *ide)
     if (!ex) return;
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
-    modal_extra_reset_state(ex);
+    modal_prepare_open(ide, ex);
     ex->extensions_active = true;
 
     set_modal_input_hidden(ide, true);
@@ -4422,7 +4453,7 @@ void wsap_modals_close(wsap_ide *ide)
     wsap_dirty_cb cancel_cb = NULL;
     void *cancel_ud = NULL;
     if (ex) {
-        if (ex->confirm_active && ex->confirm_is_dirty && ex->dirty_cb) {
+        if (ex->confirm_active && ex->dirty_cb) {
             cancel_cb = ex->dirty_cb;
             cancel_ud = ex->dirty_ud;
         }
@@ -4492,7 +4523,6 @@ void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (ide->picker_selected != prev) update_picker_preview(ide, ex, visible);
     if (ex && ex->picker_list) {
-        ex->picker_list->ensure_selected_visible = true;
         picker_list_scroll_to_selected(ex->picker_list);
         if (ide->picker_selected != prev || delta != 0 || edge != 0) {
             wui_tk_widget_invalidate_flags(&ex->picker_list->widget,
@@ -4526,34 +4556,25 @@ static bool confirm_go_to_line(wsap_ide *ide)
     if (*end == ':') {
         end++;
         while (*end && isspace((unsigned char)*end)) end++;
-        if (*end) {
-            if (!isdigit((unsigned char)*end)) {
-                wsap_ide_show_toast(ide, "Invalid column number", NULL);
-                return false;
-            }
-            errno = 0;
-            char *col_end = NULL;
-            unsigned long parsed_col = strtoul(end, &col_end, 10);
-            if (errno != 0 || col_end == end || parsed_col == 0u || parsed_col > UINT32_MAX) {
-                wsap_ide_show_toast(ide, "Invalid column number", NULL);
-                return false;
-            }
-            col = parsed_col;
+        errno = 0;
+        col = isdigit((unsigned char)*end) ? strtoul(end, &end, 10) : 0;
+        if (errno || !col || col > UINT32_MAX) {
+            wsap_ide_show_toast(ide, "Invalid column number", NULL);
+            return false;
         }
+        while (*end && isspace((unsigned char)*end)) end++;
     }
-    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    if (*end) {
+        wsap_ide_show_toast(ide, "Enter a line or line:column", NULL);
+        return false;
+    }
     wsap_modals_close(ide);
-    if (!ev || !ev->doc) return false;
-    if (jump_editor_to_line_col(ev, (uint32_t)line, (uint32_t)col)) {
-        wsap_ide_update_statusbar(ide);
-        return true;
-    }
-    return false;
+    return wsap_ide_jump_to(ide, (uint32_t)line, (uint32_t)col);
 }
 
-static void normalize_path_input(char *buf, size_t cap)
+static bool normalize_path_input(char **value)
 {
-    if (!buf || cap == 0u) return;
+    char *buf = *value;
     size_t len = strlen(buf);
     size_t start = 0u;
     while (start < len && isspace((unsigned char)buf[start])) start++;
@@ -4569,32 +4590,68 @@ static void normalize_path_input(char *buf, size_t cap)
     if (buf[0] == '~' && (buf[1] == '/' || buf[1] == '\0')) {
         const char *home = getenv("HOME");
         if (home && home[0]) {
-            char expanded[1024];
-            int n = snprintf(expanded, sizeof(expanded), "%s%s", home, buf + 1);
-            if (n > 0 && (size_t)n < sizeof(expanded)) {
-                size_t copy = (size_t)n < cap - 1u ? (size_t)n : cap - 1u;
-                memcpy(buf, expanded, copy);
-                buf[copy] = '\0';
-            }
+            size_t size = strlen(home) + strlen(buf);
+            char *expanded = malloc(size);
+            if (!expanded) return false;
+            snprintf(expanded, size, "%s%s", home, buf + 1);
+            free(buf);
+            *value = expanded;
         }
     }
+    return true;
 }
 
-static bool confirm_prompt(wsap_ide *ide)
+static bool confirm_project_prompt(wsap_ide *ide, wsap_prompt_kind prompt, const char *name)
+{
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    char *original = ex ? ex->project_path : NULL;
+    if (ex) ex->project_path = NULL;
+    const char *root = wsap_project_root_for_path(ide->project, original);
+    struct stat st;
+    bool renaming = prompt == WSAP_PROMPT_RENAME_FILE;
+    bool valid = name[0] && ex && (!renaming || original) && (!ex->project_bound || root) &&
+                 (!original || (lstat(original, &st) == 0 &&
+                   st.st_dev == ex->project_device && st.st_ino == ex->project_inode));
+    char parent[PATH_MAX], full[PATH_MAX];
+    const char *base = original;
+    if (valid && renaming) {
+        parent_dir_of(original, parent, sizeof(parent));
+        base = root && strchr(name, '/') ? root : parent;
+    }
+    valid = valid && resolve_path(ide, name, base, full, sizeof(full));
+    wsap_modals_close(ide);
+    if (renaming) {
+        bool ok = valid && wsap_project_rename(ide->project, original, full);
+        free(original);
+        wsap_ide_show_toast(ide, ok ? "Renamed file" : "Rename failed", NULL);
+        return ok;
+    }
+    free(original);
+    bool folder = prompt == WSAP_PROMPT_NEW_DIR;
+    if (!valid || !(folder ? wsap_project_new_dir(ide->project, full) :
+                             wsap_project_new_file(ide->project, full))) {
+        wsap_ide_show_toast(ide, folder ? "Failed to create directory" : "Failed to create file", NULL);
+        return false;
+    }
+    file_cache_invalidate(ide);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
+    if (!folder) wsap_ide_open_file(ide, full, 0u, 0u);
+    wsap_ide_show_toast(ide, folder ? "Created directory" : "Created file", NULL);
+    return true;
+}
+
+static bool confirm_prompt(wsap_ide *ide, char *val)
 {
     wsap_prompt_kind prompt = ide->prompt_kind;
-    char val[sizeof(ide->modal_query)];
-    snprintf(val, sizeof(val), "%s", ide->modal_query);
+    if (prompt == WSAP_PROMPT_RENAME_FILE || prompt == WSAP_PROMPT_NEW_FILE ||
+        prompt == WSAP_PROMPT_NEW_DIR)
+        return confirm_project_prompt(ide, prompt, val);
     if (prompt == WSAP_PROMPT_RENAME_SYMBOL) {
         if (!val[0]) {
             wsap_modals_close(ide);
             return false;
         }
         if (ide->modal_input) {
-            const char *cur = wui_tk_input_text(ide->modal_input);
-            if (!cur || strcmp(cur, val) != 0) {
-                wui_tk_input_set_text(ide->modal_input, val);
-            }
             bool ok = wsap_dispatch_action(ide, WSAP_ACT_EDITOR_CONFIRM_RENAME, NULL);
             if (ide->modal_kind != WSAP_MODAL_NONE) {
                 wsap_modals_close(ide);
@@ -4614,83 +4671,9 @@ static bool confirm_prompt(wsap_ide *ide)
     case WSAP_PROMPT_SAVE_AS:
         return wsap_ide_confirm_save_as(ide, val);
 
-    case WSAP_PROMPT_NEW_FILE: {
-        if (!val[0]) return false;
-        char full[1024];
-        if (!resolve_path(ide, val, NULL, full, sizeof(full))) return false;
-        if (wsap_project_new_file(ide->project, full)) {
-            file_cache_invalidate(ide);
-            wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
-            wsap_ide_open_file(ide, full, 0u, 0u);
-            wsap_ide_show_toast(ide, "Created file", NULL);
-            return true;
-        }
-        wsap_ide_show_toast(ide, "Failed to create file", NULL);
-        return false;
-    }
-
-    case WSAP_PROMPT_NEW_DIR: {
-        if (!val[0]) return false;
-        char full[1024];
-        if (!resolve_path(ide, val, NULL, full, sizeof(full))) return false;
-        if (wsap_project_new_dir(ide->project, full)) {
-            file_cache_invalidate(ide);
-            wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
-            wsap_ide_show_toast(ide, "Created directory", NULL);
-            return true;
-        }
-        wsap_ide_show_toast(ide, "Failed to create directory", NULL);
-        return false;
-    }
-
-    case WSAP_PROMPT_RENAME_FILE: {
-        if (!val[0]) return false;
-        const char *old_path = NULL;
-        const wsap_project_entry *sel = wsap_project_entry_get(ide->project, ide->project_selected);
-        if (sel && sel->path) {
-            old_path = sel->path;
-        } else {
-            wsap_tab *tab = wsap_ide_active_tab(ide);
-            if (tab) old_path = tab->path;
-        }
-        if (!old_path || !old_path[0]) return false;
-        char base[1024];
-        parent_dir_of(old_path, base, sizeof(base));
-        char new_path[1024];
-        if (!resolve_path(ide, val, strchr(val, '/') ? NULL : base, new_path, sizeof(new_path))) {
-            return false;
-        }
-        if (wsap_project_rename(ide->project, old_path, new_path)) {
-            file_cache_invalidate(ide);
-            struct stat st;
-            bool moved_dir = stat(new_path, &st) == 0 && S_ISDIR(st.st_mode);
-            wsap_ide_update_open_tabs_after_move(ide, old_path, new_path, moved_dir);
-            wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
-            wsap_ide_rebuild_panes(ide);
-            wsap_ide_update_title(ide);
-            wsap_ide_show_toast(ide, "Renamed file", NULL);
-            return true;
-        }
-        wsap_ide_show_toast(ide, "Rename failed", NULL);
-        return false;
-    }
-
-    case WSAP_PROMPT_GIT_COMMIT: {
-        if (!ide->git || !val[0]) return false;
-        snprintf(ide->git_commit_msg, sizeof(ide->git_commit_msg), "%s", val);
-        char hash[41] = { 0 };
-        if (wsap_git_commit(ide->git, val, false, hash) == WSAP_GIT_OK) {
-            char msg[96];
-            snprintf(msg, sizeof(msg), "Committed %.7s", hash);
-            wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
-            wsap_ide_refresh_git_for_active(ide);
-            wsap_ide_show_toast(ide, msg, NULL);
-            return true;
-        }
-        const char *err = wsap_git_last_error(ide->git);
-        wsap_ide_show_toast(ide, (err && err[0]) ? err : "Commit failed", NULL);
-        return false;
-    }
+    case WSAP_PROMPT_GIT_COMMIT:
+    case WSAP_PROMPT_GIT_AMEND:
+        return wsap_panels_git_commit(ide, prompt == WSAP_PROMPT_GIT_AMEND, val);
 
     case WSAP_PROMPT_ADD_WATCH: {
         if (!ide->dap || !val[0]) return false;
@@ -4721,31 +4704,22 @@ static bool confirm_prompt(wsap_ide *ide)
 
     case WSAP_PROMPT_ADD_TOOLCHAIN: {
         if (!val[0]) return false;
-        char name[256];
-        char path[512];
-        char lang[64] = { 0 };
-        const char *eq = strchr(val, '=');
+        const char *name = basename_of(val);
+        char *path = val;
+        char *lang = NULL;
+        char *eq = strchr(val, '=');
         if (eq) {
-            size_t nlen = (size_t)(eq - val);
-            if (nlen >= sizeof(name)) nlen = sizeof(name) - 1u;
-            memcpy(name, val, nlen);
-            name[nlen] = '\0';
-            const char *rest = eq + 1;
-            const char *colon = strchr(rest, ':');
+            *eq = '\0';
+            name = val;
+            path = eq + 1;
+            char *colon = strchr(path, ':');
             if (colon) {
-                size_t plen = (size_t)(colon - rest);
-                if (plen >= sizeof(path)) plen = sizeof(path) - 1u;
-                memcpy(path, rest, plen);
-                path[plen] = '\0';
-                snprintf(lang, sizeof(lang), "%s", colon + 1);
-            } else {
-                snprintf(path, sizeof(path), "%s", rest);
+                *colon = '\0';
+                if (colon[1]) lang = colon + 1;
             }
-        } else {
-            snprintf(path, sizeof(path), "%s", val);
-            snprintf(name, sizeof(name), "%s", basename_of(val));
         }
-        if (wsap_toolchains_add(&ide->toolchains, name, path, lang[0] ? lang : NULL)) {
+        if (wsap_toolchains_add(&ide->toolchains, name, path, lang)) {
+            wsap_panels_refresh_settings(ide);
             wsap_ide_show_toast(ide, "Toolchain added", NULL);
             return true;
         }
@@ -4758,7 +4732,6 @@ static bool confirm_prompt(wsap_ide *ide)
         return false;
 
     case WSAP_PROMPT_OPEN_FOLDER: {
-        normalize_path_input(val, sizeof(val));
         if (!val[0]) return false;
         struct stat st;
         if (stat(val, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -4786,31 +4759,25 @@ static bool confirm_prompt(wsap_ide *ide)
 
     case WSAP_PROMPT_WORKTREE_ADD: {
         if (!ide->git || !val[0]) return false;
-        char name[256];
-        char wt_path[1024];
-        const char *space = strchr(val, ' ');
+        const char *name = val;
+        char fallback[PATH_MAX];
+        const char *wt_path = name;
+        char *space = strchr(val, ' ');
         if (space) {
-            size_t nlen = (size_t)(space - val);
-            if (nlen >= sizeof(name)) nlen = sizeof(name) - 1u;
-            memcpy(name, val, nlen);
-            name[nlen] = '\0';
+            *space++ = '\0';
             while (*space == ' ') space++;
-            snprintf(wt_path, sizeof(wt_path), "%s", space);
+            wt_path = space;
         } else {
-            snprintf(name, sizeof(name), "%.*s", (int)(sizeof(name) - 1u), val);
             const char *wd = wsap_git_workdir(ide->git);
             if (wd && wd[0]) {
-                char clean[1024];
-                snprintf(clean, sizeof(clean), "%s", wd);
-                size_t clen = strlen(clean);
-                while (clen > 1u && clean[clen - 1u] == '/') clean[--clen] = '\0';
-                int wn = snprintf(wt_path, sizeof(wt_path), "%s-%s", clean, name);
-                if (wn < 0 || (size_t)wn >= sizeof(wt_path)) {
+                size_t clen = strlen(wd);
+                while (clen > 1u && wd[clen - 1u] == '/') --clen;
+                int wn = snprintf(fallback, sizeof(fallback), "%.*s-%s", (int)clen, wd, name);
+                if (wn < 0 || (size_t)wn >= sizeof(fallback)) {
                     wsap_ide_show_toast(ide, "Worktree path too long", NULL);
                     return false;
                 }
-            } else {
-                snprintf(wt_path, sizeof(wt_path), "%s", name);
+                wt_path = fallback;
             }
         }
         if (wsap_git_add_worktree(ide->git, name, wt_path, NULL) == WSAP_GIT_OK) {
@@ -4822,17 +4789,13 @@ static bool confirm_prompt(wsap_ide *ide)
         return false;
     }
 
-    case WSAP_PROMPT_KEYBINDING_FILTER: {
-        snprintf(ide->keymap_filter_query, sizeof(ide->keymap_filter_query),
-                 "%.*s", (int)(sizeof(ide->keymap_filter_query) - 1u), val);
-        rebuild_active_keymap_tab(ide);
+    case WSAP_PROMPT_KEYBINDING_FILTER:
+        wsap_panels_set_keymap_filter(ide, val);
         return true;
-    }
 
     case WSAP_PROMPT_OPEN_FILE: {
-        normalize_path_input(val, sizeof(val));
         if (!val[0]) return false;
-        char full[1024];
+        char full[PATH_MAX];
         if (!resolve_path(ide, val, NULL, full, sizeof(full))) return false;
         struct stat st;
         if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -4843,12 +4806,11 @@ static bool confirm_prompt(wsap_ide *ide)
     }
 
     case WSAP_PROMPT_PYTHON_VENV: {
-        normalize_path_input(val, sizeof(val));
         if (!val[0]) {
             wsap_ide_set_python_venv(ide, NULL);
             return true;
         }
-        char full[1024];
+        char full[PATH_MAX];
         if (!resolve_path(ide, val, NULL, full, sizeof(full))) return false;
         char *norm = wsap_python_normalize_venv(full);
         if (!norm) {
@@ -4874,19 +4836,7 @@ static bool confirm_prompt(wsap_ide *ide)
 
 static bool confirm_debug_config(wsap_ide *ide, size_t idx)
 {
-    if (!ide->dap) return false;
-    const wsap_dap_config *cfg = wsap_dap_config_get(ide->dap, idx);
-    if (!cfg) return false;
-    bool ok = wsap_dap_start(ide->dap,
-                             cfg->adapter,
-                             (const char *const *)cfg->adapter_args,
-                             cfg->adapter_arg_count,
-                             cfg->program,
-                             (const char *const *)cfg->args,
-                             cfg->arg_count,
-                             cfg->cwd,
-                             cfg->attach_pid);
-    if (ok) {
+    if (wsap_dap_start_config(ide->dap, idx)) {
         wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
         wsap_ide_show_toast(ide, "Debug session started", NULL);
         return true;
@@ -4895,58 +4845,26 @@ static bool confirm_debug_config(wsap_ide *ide, size_t idx)
     return false;
 }
 
-static bool confirm_task(wsap_ide *ide, size_t idx)
+static bool apply_settings_profile(wsap_ide *ide, const char *name)
 {
-    if (idx >= ide->tasks.count) return false;
-    const wsap_task *t = &ide->tasks.items[idx];
-    char cmd[512];
-    if (!wsap_tasks_build_cmdline(t, cmd, sizeof(cmd))) {
-        wsap_ide_show_toast(ide, "Task command too long", NULL);
-        return false;
+    const wsap_settings_profile *profile = NULL;
+    if (name && *name) {
+        for (size_t i = 0; i < ide->settings.profile_count; ++i) {
+            const wsap_settings_profile *p = &ide->settings.profiles[i];
+            if (p->name && !strcmp(p->name, name)) {
+                profile = p;
+                break;
+            }
+        }
+        if (!profile) return false;
     }
-    wsap_tasks_set_last_index(&ide->tasks, idx);
-    snprintf(ide->last_task_cmd, sizeof(ide->last_task_cmd), "%s", cmd);
-    wsap_ide_open_terminal_tab(ide, cmd, t->label ? t->label : cmd);
+    if (!wsap_settings_apply_profile(&ide->settings, profile)) return false;
+    wsap_ide_apply_theme(ide, ide->settings.theme_name);
+    wsap_ide_sync_settings(ide);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Profile: %s", ide->settings.profile_name);
+    wsap_ide_show_toast(ide, msg, NULL);
     return true;
-}
-
-static void apply_settings_profile(wsap_ide *ide, const char *name)
-{
-    if (!ide) return;
-    if (!name || !name[0]) {
-        free(ide->settings.profile_name);
-        ide->settings.profile_name = strdup("Default");
-        wsap_ide_show_toast(ide, "Profile: Default", NULL);
-        return;
-    }
-    for (size_t i = 0u; i < ide->settings.profile_count; i++) {
-        const wsap_settings_profile *p = &ide->settings.profiles[i];
-        if (!p->name || strcmp(p->name, name) != 0) continue;
-        free(ide->settings.profile_name);
-        ide->settings.profile_name = strdup(p->name);
-        ide->settings.dark_mode = p->dark_mode;
-        if (p->ui_font_size > 0.0f) ide->settings.ui_font_size = p->ui_font_size;
-        if (p->buffer_font_size > 0.0f) ide->settings.buffer_font_size = p->buffer_font_size;
-        ide->settings.vim_mode = p->vim_mode;
-        ide->settings.soft_wrap = p->soft_wrap;
-        ide->settings.line_numbers = p->line_numbers;
-        if (p->theme_name && p->theme_name[0]) {
-            wsap_ide_apply_theme(ide, p->theme_name);
-        } else {
-            wsap_ide_refresh_style(ide);
-        }
-        wsap_ide_sync_fonts(ide);
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev) {
-            ev->soft_wrap = p->soft_wrap;
-            ev->line_numbers = p->line_numbers;
-            wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        }
-        char msg[128];
-        snprintf(msg, sizeof(msg), "Profile: %s", p->name);
-        wsap_ide_show_toast(ide, msg, NULL);
-        return;
-    }
 }
 
 static bool confirm_snippet_selection(wsap_ide *ide, wsap_modal_extra *ex)
@@ -4960,8 +4878,8 @@ static bool confirm_snippet_selection(wsap_ide *ide, wsap_modal_extra *ex)
         return false;
     }
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    if (!ev || !ev->doc || ev != ex->snippet_target_ev) {
-        wsap_ide_show_toast(ide, "No active editor", NULL);
+    if (!ev || !ev->doc || wsap_ide_active_tab(ide)->id != ex->target_tab_id) {
+        wsap_ide_show_toast(ide, "The original editor is no longer active", NULL);
         return false;
     }
     if (ev->read_only) {
@@ -5060,11 +4978,30 @@ static bool confirm_snippet_selection(wsap_ide *ide, wsap_modal_extra *ex)
     return true;
 }
 
+static bool modal_target_current(const wsap_ide *ide, const wsap_modal_extra *ex)
+{
+    wsap_modal_kind kind = ide->modal_kind;
+    bool positions = kind == WSAP_MODAL_DIAGNOSTICS || kind == WSAP_MODAL_OUTLINE;
+    if (!positions && kind != WSAP_MODAL_GO_TO_LINE && kind != WSAP_MODAL_LANGUAGES &&
+        kind != WSAP_MODAL_ENCODINGS && kind != WSAP_MODAL_LSP_COMMANDS &&
+        kind != WSAP_MODAL_KEYSTROKE && ide->prompt_kind != WSAP_PROMPT_KEYBINDING_FILTER)
+        return true;
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    return ex && ex->target_tab_id == (tab ? tab->id : 0) &&
+           (!positions || (tab && tab->editor &&
+                           ex->target_revision == editor_document_revision(tab->editor->doc)));
+}
+
 bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
 {
     if (!ide || ide->modal_kind == WSAP_MODAL_NONE) return false;
 
     wsap_modal_extra *ex = modal_extra_get(ide);
+    if (!modal_target_current(ide, ex)) {
+        wsap_modals_close(ide);
+        wsap_ide_show_toast(ide, "The original tab changed. Reopen the dialog.", NULL);
+        return false;
+    }
     if (ex && ex->confirm_active) {
         confirm_resolve(ide, secondary ? WSAP_DIRTY_DISCARD : WSAP_DIRTY_SAVE);
         return true;
@@ -5085,55 +5022,38 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         const char *glyph_src = sel->payload ? sel->payload : "";
         char glyph[32];
         snprintf(glyph, sizeof(glyph), "%s", glyph_src);
-        wsap_focus_part target_focus = ex->char_target_focus;
-        wsap_editor_view *target_ev = ex->char_target_ev;
+        uint64_t target = ex->target_tab_id;
         wsap_terminal_view *target_tv = ex->char_target_tv;
         wsap_modals_close(ide);
         if (!glyph[0]) return false;
-        size_t glen = strlen(glyph);
-        if (target_focus == WSAP_FOCUS_TERMINAL && target_tv &&
-            target_tv == wsap_ide_active_term_view(ide)) {
-            wsap_terminal_view_send_text(target_tv, glyph, glen);
-            ide->focus_part = WSAP_FOCUS_TERMINAL;
-            wui_tk_widget_focus(&target_tv->widget);
+        wsap_tab *tab = wsap_ide_active_tab(ide);
+        bool current = tab && tab->id == target;
+        wsap_terminal_view *tv = target ? NULL : ide->dock_term_view;
+        if (current) tv = tab->term_view;
+        if (target_tv && target_tv == tv) {
+            wsap_terminal_view_send_text(target_tv, glyph, strlen(glyph));
+            if (!target) wsap_ide_refocus_dock(ide, wsap_ide_dock_of_panel(ide, WSAP_PANEL_TERMINAL));
             return true;
         }
-        if (target_ev && target_ev == wsap_ide_active_editor(ide)) {
-            wsap_editor_view_insert_text(target_ev, glyph, glen);
+        if (!target_tv && current && tab->editor && !tab->editor->read_only) {
+            wsap_editor_view_insert_text(tab->editor, glyph, strlen(glyph));
             return true;
         }
-        wsap_terminal_view *fallback_tv = (target_focus == WSAP_FOCUS_TERMINAL)
-            ? wsap_ide_active_term_view(ide)
-            : NULL;
-        if (fallback_tv) {
-            wsap_terminal_view_send_text(fallback_tv, glyph, glen);
-            ide->focus_part = WSAP_FOCUS_TERMINAL;
-            wui_tk_widget_focus(&fallback_tv->widget);
-            return true;
-        }
-        wsap_editor_view *fallback_ev = wsap_ide_active_editor(ide);
-        if (fallback_ev) {
-            wsap_editor_view_insert_text(fallback_ev, glyph, glen);
-            return true;
-        }
+        wsap_ide_show_toast(ide, "The original destination is no longer active", NULL);
         return false;
     }
     if (ex && ex->snippet_picker_active) {
         return confirm_snippet_selection(ide, ex);
     }
     if (ex && ex->text_prompt_active) {
-        char val[sizeof(ide->modal_query)];
-        if (ide->modal_input) {
-            const char *cur = wui_tk_input_text(ide->modal_input);
-            snprintf(val, sizeof(val), "%s", cur ? cur : "");
-        } else {
-            snprintf(val, sizeof(val), "%s", ide->modal_query);
-        }
+        char *val = copy_prompt_text(ide);
+        if (!val) return false;
         wsap_prompt_text_cb cb = ex->text_prompt_cb;
         void *ud = ex->text_prompt_ud;
         modal_extra_reset_state(ex);
         wsap_modals_close(ide);
         if (cb) cb(val, ud);
+        free(val);
         return true;
     }
 
@@ -5144,33 +5064,46 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         return confirm_go_to_line(ide);
     }
     if (ide->modal_kind == WSAP_MODAL_KEYSTROKE) {
-        char rec[sizeof(ide->keystroke_rec)];
-        snprintf(rec, sizeof(rec), "%s", ide->keystroke_rec);
+        char rec[sizeof(ide->modal_query)];
+        snprintf(rec, sizeof(rec), "%s", ide->modal_query);
         wsap_modals_close(ide);
         if (!rec[0]) return false;
-        if (ide->keymap_keystroke_search) {
-            snprintf(ide->keymap_filter_query, sizeof(ide->keymap_filter_query), "%s", rec);
-        }
+        wsap_panels_set_keymap_filter(ide, rec);
         char msg[192];
-        snprintf(msg, sizeof(msg), "Recorded: %s", rec);
+        snprintf(msg, sizeof(msg), "Recorded: %.176s", rec);
         wsap_ide_show_toast(ide, msg, NULL);
         return true;
     }
     if (ide->modal_kind == WSAP_MODAL_PROMPT) {
-        return confirm_prompt(ide);
+        char *val = copy_prompt_text(ide);
+        if (!val) return false;
+        bool normalize = ide->prompt_kind == WSAP_PROMPT_OPEN_FILE ||
+                         ide->prompt_kind == WSAP_PROMPT_OPEN_FOLDER ||
+                         ide->prompt_kind == WSAP_PROMPT_PYTHON_VENV;
+        bool ok = (!normalize || normalize_path_input(&val)) && confirm_prompt(ide, val);
+        free(val);
+        return ok;
     }
     if (ide->modal_kind == WSAP_MODAL_NEW_PROCESS) {
         if (ide->new_process_tab == 0) {
-            char cmd[sizeof(ide->modal_query)];
-            snprintf(cmd, sizeof(cmd), "%s", ide->modal_query);
+            char *cmd = copy_prompt_text(ide);
+            if (!cmd) return false;
             wsap_modals_close(ide);
-            if (!cmd[0]) return false;
-            snprintf(ide->last_task_cmd, sizeof(ide->last_task_cmd), "%s", cmd);
-            return wsap_ide_open_terminal_tab(ide, cmd, cmd) != NULL;
+            if (!cmd[0] || !wsap_ide_open_terminal_tab(ide, cmd, cmd)) {
+                free(cmd);
+                return false;
+            }
+            ide->tasks.last_index = SIZE_MAX;
+            free(ide->last_task_cmd);
+            ide->last_task_cmd = cmd;
+            return true;
         }
         if (ide->new_process_tab == 1) {
+            char *text = copy_prompt_text(ide);
+            if (!text) return false;
             int64_t pid = 0;
-            bool ok = parse_int64_arg(ide->modal_query, &pid) && pid > 0 && pid <= INT_MAX;
+            bool ok = parse_int64_arg(text, &pid) && pid > 0 && pid <= INT_MAX;
+            free(text);
             wsap_modals_close(ide);
             if (!ok || !ide->dap) {
                 wsap_ide_show_toast(ide, "Invalid PID", NULL);
@@ -5221,6 +5154,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
             : ide->lsp_args_query;
         snprintf(lsp_args, sizeof(lsp_args), "%s", args ? args : "");
     }
+    uint64_t tab_id = sel->tab_id;
     uint32_t symbol_line = sel->line, symbol_col = sel->col;
     char *payload = sel->payload ? strdup(sel->payload) : strdup("");
     if (!payload) return false;
@@ -5282,13 +5216,14 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_OUTLINE:
     case WSAP_MODAL_REFERENCES:
         ok = *payload ? wsap_ide_open_file(ide, payload, symbol_line, symbol_col) != NULL
-                      : jump_editor_to_line_col(wsap_ide_active_editor(ide), symbol_line, symbol_col);
+                      : wsap_ide_jump_to(ide, symbol_line, symbol_col);
         break;
 
     case WSAP_MODAL_TAB_SWITCHER: {
-        size_t idx = 0u;
-        if (parse_size_arg(payload, &idx) && ide->active_pane && idx < ide->active_pane->tab_count) {
-            wsap_ide_activate_tab(ide, ide->active_pane, idx);
+        wsap_pane *pane;
+        size_t idx;
+        if (wsap_ide_tab_by_id(ide, tab_id, &pane, &idx)) {
+            wsap_ide_activate_tab(ide, pane, idx);
             ok = true;
         }
         break;
@@ -5365,8 +5300,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         size_t lv = 0u;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && parse_size_arg(payload, &lv) && lv < (size_t)WSAP_LANG_COUNT) {
-            wsap_editor_view_set_lang(ev, (enum wsap_lang)lv);
-            wsap_ide_update_statusbar(ide);
+            wsap_ide_set_active_language(ide, (enum wsap_lang)lv);
             char msg[96];
             snprintf(msg, sizeof(msg), "Language: %s", wsap_lang_name((enum wsap_lang)lv));
             wsap_ide_show_toast(ide, msg, NULL);
@@ -5414,36 +5348,26 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_ENCODINGS: {
         size_t ev_idx = 0u;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && parse_size_arg(payload, &ev_idx)) {
-            size_t ne = sizeof(WSAP_ENCODING_ITEMS) / sizeof(WSAP_ENCODING_ITEMS[0]);
-            for (size_t i = 0u; i < ne; i++) {
-                if ((size_t)WSAP_ENCODING_ITEMS[i].encoding == ev_idx) {
-                    struct editor_encoding_info info = {
-                        .encoding = WSAP_ENCODING_ITEMS[i].encoding,
-                        .bom = WSAP_ENCODING_ITEMS[i].bom,
-                    };
-                    editor_document_set_encoding(ev->doc, info);
-                    wsap_ide_update_statusbar(ide);
-                    char msg[96];
-                    snprintf(msg, sizeof(msg), "Encoding: %s", WSAP_ENCODING_ITEMS[i].label);
-                    wsap_ide_show_toast(ide, msg, NULL);
-                    ok = true;
-                    break;
-                }
-            }
+        size_t count = sizeof(WSAP_ENCODING_ITEMS) / sizeof(WSAP_ENCODING_ITEMS[0]);
+        if (ev && ev->doc && !ev->read_only && parse_size_arg(payload, &ev_idx) && ev_idx < count) {
+            const wsap_encoding_item *item = &WSAP_ENCODING_ITEMS[ev_idx];
+            editor_document_set_encoding(ev->doc, (struct editor_encoding_info){item->encoding, item->bom});
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Encoding: %s", item->label);
+            wsap_ide_show_toast(ide, msg, NULL);
+            ok = true;
         }
         break;
     }
 
     case WSAP_MODAL_PROFILES:
-        apply_settings_profile(ide, payload);
-        ok = true;
+        ok = apply_settings_profile(ide, payload);
         break;
 
     case WSAP_MODAL_TASKS: {
         size_t idx = 0u;
         if (parse_size_arg(payload, &idx)) {
-            ok = confirm_task(ide, idx);
+            ok = wsap_ide_run_task(ide, idx);
         }
         break;
     }
@@ -5509,7 +5433,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         size_t idx = 0u;
         if (parse_size_arg(payload, &idx)) {
             if (np_tab == 2) ok = confirm_debug_config(ide, idx);
-            else if (np_tab == 3) ok = confirm_task(ide, idx);
+            else if (np_tab == 3) ok = wsap_ide_run_task(ide, idx);
         }
         break;
     }
@@ -5532,7 +5456,7 @@ void wsap_modals_remove_selected(wsap_ide *ide)
 
     if (ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS) {
         if (!sel->payload || !sel->payload[0]) return;
-        wsap_settings_remove_recent_project(&ide->settings, sel->payload);
+        wsap_ide_forget_project(ide, sel->payload);
         populate_picker(ide, WSAP_MODAL_RECENT_PROJECTS);
         if (saved_sel >= ide->picker_count && ide->picker_count > 0u) {
             ide->picker_selected = ide->picker_count - 1u;
@@ -5544,9 +5468,11 @@ void wsap_modals_remove_selected(wsap_ide *ide)
     }
 
     if (ide->modal_kind == WSAP_MODAL_TAB_SWITCHER) {
-        size_t tab_idx = 0u;
-        if (!ide->active_pane || !parse_size_arg(sel->payload, &tab_idx)) return;
-        wsap_ide_close_tab(ide, ide->active_pane, tab_idx, false);
+        wsap_pane *pane;
+        size_t tab_idx;
+        if (wsap_ide_tab_by_id(ide, sel->tab_id, &pane, &tab_idx))
+            wsap_ide_close_tab(ide, pane, tab_idx, false);
+        if (ide->modal_kind != WSAP_MODAL_TAB_SWITCHER) return;
         populate_picker(ide, WSAP_MODAL_TAB_SWITCHER);
         if (saved_sel >= ide->picker_count && ide->picker_count > 0u) {
             ide->picker_selected = ide->picker_count - 1u;
@@ -5557,45 +5483,33 @@ void wsap_modals_remove_selected(wsap_ide *ide)
     }
 }
 
-static void picker_list_clamp_scroll_h(wsap_picker_list *pl, float vp_h)
+static void picker_list_sync_scroll(wsap_picker_list *pl, wui_tk_rect2f bounds,
+                                    size_t visible, float row_h)
 {
-    if (!pl || !pl->ide) return;
-    size_t visible = modal_visible_count(pl->ide);
-    float row_h = wsap_picker_row_height(pl->ide);
     float content_h = (float)visible * row_h;
-    float max_scroll = (content_h > vp_h && vp_h > 0.0f) ? (content_h - vp_h) : 0.0f;
-    if (pl->scroll_y < 0.0f) pl->scroll_y = 0.0f;
-    if (pl->scroll_y > max_scroll) pl->scroll_y = max_scroll;
+    if (pl->ensure_selected_visible && bounds.height > 0) {
+        float top = (float)pl->ide->picker_selected * row_h;
+        float bottom = top + row_h;
+        if (top < pl->scroll_y) pl->scroll_y = top;
+        else if (bottom > pl->scroll_y + bounds.height) pl->scroll_y = bottom - bounds.height;
+        pl->ensure_selected_visible = false;
+    }
+    if (bounds.height > 0 || !visible)
+        pl->scroll_y = wui_tk_clamp_f(pl->scroll_y, 0, fmaxf(0, content_h - bounds.height));
+    wsap_scrollbar_layout_vertical(&pl->scrollbar, &pl->widget, bounds, content_h, pl->scroll_y);
 }
 
-static void picker_list_scroll_to_selected_h(wsap_picker_list *pl, float vp_h)
+static void picker_list_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
 {
-    if (!pl || !pl->ide) return;
-    size_t visible = modal_visible_count(pl->ide);
-    if (visible == 0u) {
-        pl->scroll_y = 0.0f;
-        return;
-    }
-    float row_h = wsap_picker_row_height(pl->ide);
-    if (vp_h <= 0.0f) return; /* Layout will scroll after the overlay gets its size. */
-    float sel_top = (float)pl->ide->picker_selected * row_h;
-    float sel_bot = sel_top + row_h;
-    if (sel_top < pl->scroll_y) {
-        pl->scroll_y = sel_top;
-    } else if (sel_bot > pl->scroll_y + vp_h) {
-        pl->scroll_y = sel_bot - vp_h;
-    }
-    picker_list_clamp_scroll_h(pl, vp_h);
+    wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, wsap_picker_list, widget);
+    if (!pl->ide) return;
+    picker_list_sync_scroll(pl, bounds, modal_visible_count(pl->ide), wsap_picker_row_height(pl->ide));
 }
 
 static void picker_list_scroll_to_selected(wsap_picker_list *pl)
 {
-    if (!pl) return;
-    float vp_h = wui_tk_custom_bounds(&pl->widget).height;
-    picker_list_scroll_to_selected_h(pl, vp_h);
-    if (vp_h > 0.0f) {
-        pl->ensure_selected_visible = false;
-    }
+    pl->ensure_selected_visible = true;
+    picker_list_layout(&pl->widget, wui_tk_custom_bounds(&pl->widget));
 }
 
 static ptrdiff_t picker_list_row_at(const wsap_picker_list *pl, wui_tk_vec2f pos)
@@ -5608,13 +5522,7 @@ static ptrdiff_t picker_list_row_at(const wsap_picker_list *pl, wui_tk_vec2f pos
     size_t visible = modal_visible_count(pl->ide);
     if (visible == 0u) return -1;
     float row_h = wsap_picker_row_height(pl->ide);
-    float content_h = (float)visible * row_h;
-    float max_scroll = (content_h > bounds.height && bounds.height > 0.0f)
-        ? (content_h - bounds.height) : 0.0f;
-    float sy = pl->scroll_y;
-    if (sy < 0.0f) sy = 0.0f;
-    if (sy > max_scroll) sy = max_scroll;
-
+    float sy = wui_tk_clamp_f(pl->scroll_y, 0, fmaxf(0, visible * row_h - bounds.height));
     float doc_y = pos.y + sy;
     if (doc_y < 0.0f) return -1;
     size_t idx = (size_t)floorf(doc_y / row_h);
@@ -5714,17 +5622,6 @@ static wui_tk_vec2f picker_list_measure(const wui_tk_widget *widget,
     return limits.min;
 }
 
-static void picker_list_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
-{
-    wsap_picker_list *pl = WUI_TK_CONTAINER_OF(widget, wsap_picker_list, widget);
-    if (pl->ensure_selected_visible && bounds.height > 0.0f) {
-        picker_list_scroll_to_selected_h(pl, bounds.height);
-        pl->ensure_selected_visible = false;
-    } else {
-        picker_list_clamp_scroll_h(pl, bounds.height);
-    }
-}
-
 static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_picker_list *pl = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_picker_list, widget);
@@ -5745,8 +5642,8 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     float row_h = wsap_picker_row_height(ide);
     size_t visible = modal_visible_count(ide);
 
+    picker_list_sync_scroll(pl, bounds, visible, row_h);
     if (visible == 0u) {
-        pl->scrollbar.track = (wui_tk_rect2i){0};
         const char *msg = "No matching items";
         if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS)
             msg = ide->sym_scanning ? "Searching project symbols..." : "No matching symbols";
@@ -5763,11 +5660,7 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     }
 
     float content_h = (float)visible * row_h;
-    float max_scroll = content_h > bounds.height ? (content_h - bounds.height) : 0.0f;
     float sy = pl->scroll_y;
-    if (sy < 0.0f) sy = 0.0f;
-    if (sy > max_scroll) sy = max_scroll;
-
     size_t first_row = (size_t)floorf(sy / row_h);
     if (first_row > visible) first_row = visible;
     size_t vis_rows = (size_t)ceilf(bounds.height / row_h) + 1u;
@@ -5836,7 +5729,7 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
         wui_tk_canvas_pop_clip(canvas);
     }
 
-    wsap_scrollbar_vertical(&pl->scrollbar, canvas, th, bounds, content_h, sy);
+    wsap_scrollbar_paint_thumb(&pl->scrollbar, canvas->pixels, th);
     wui_tk_canvas_pop_clip(canvas);
 }
 
@@ -5846,7 +5739,9 @@ static bool picker_list_event(wui_tk_widget *widget, const wui_tk_custom_event *
     wsap_ide *ide = pl->ide;
     const wui_tk_ui_event *ev = event ? event->raw : NULL;
     if (!ide || !ev || ide->modal_kind == WSAP_MODAL_NONE) return false;
-    if (wsap_scrollbar_event(&pl->scrollbar, widget, ev, &pl->scroll_y)) {
+    double offset = pl->scroll_y;
+    if (wsap_scrollbar_event(&pl->scrollbar, widget, ev, &offset)) {
+        pl->scroll_y = (float)offset;
         pl->hovered = -1;
         if (ev->data.pointer.kind == WUI_TK_POINTER_PRESS) pl->ensure_selected_visible = false;
         return true;
@@ -5865,9 +5760,7 @@ static bool picker_list_event(wui_tk_widget *widget, const wui_tk_custom_event *
         float dy = wui_tk_scroll_delta(event, wui_tk_vec2f_splat(step)).y;
         if (dy == 0.0f) return false;
         if (max_scroll > 0.0f) {
-            float next = pl->scroll_y + dy;
-            if (next < 0.0f) next = 0.0f;
-            if (next > max_scroll) next = max_scroll;
+            float next = wui_tk_clamp_f(pl->scroll_y + dy, 0, max_scroll);
             pl->ensure_selected_visible = false;
             if (next != pl->scroll_y) {
                 pl->scroll_y = next;
@@ -6073,6 +5966,7 @@ static void ensure_picker_ui(wsap_ide *ide)
 static void modal_show_overlay(wsap_ide *ide)
 {
     if (!ide || !ide->modal_overlay) return;
+    wsap_ide_cancel_chord(ide);
     if (ide->modal_backdrop) {
         if (ide->modal_open_visual && !ide->modal_closing &&
             ide->modal_progress >= 1.0f &&
@@ -6156,7 +6050,6 @@ void wsap_modals_refresh(wsap_ide *ide)
         if (ex && ex->picker_list) {
             wsap_picker_list *pl = ex->picker_list;
             pl->hovered = -1;
-            pl->ensure_selected_visible = true;
             picker_list_scroll_to_selected(pl);
             wui_tk_widget_invalidate_flags(&pl->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
@@ -6442,9 +6335,11 @@ void wsap_modals_refresh(wsap_ide *ide)
 
     if (ide->modal_kind == WSAP_MODAL_KEYSTROKE) {
         char info[192];
-        if (ide->keystroke_rec[0]) {
-            snprintf(info, sizeof(info), "Captured: %s  (Enter to confirm, Esc to cancel)",
-                     ide->keystroke_rec);
+        if (!ide->keystroke_recording) {
+            snprintf(info, sizeof(info), "Enter a shortcut (Enter to confirm, Esc to cancel)");
+        } else if (ide->modal_query[0]) {
+            snprintf(info, sizeof(info), "Captured: %.128s  (Enter to confirm, Del to clear, Esc to cancel)",
+                     ide->modal_query);
         } else {
             snprintf(info, sizeof(info), "Press any key combination (Esc to cancel)");
         }

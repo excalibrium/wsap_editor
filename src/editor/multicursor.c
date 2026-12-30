@@ -2075,15 +2075,15 @@ bool wsap_edit_try_wrap(struct wsap_cursors *cursors, struct editor_document *do
 bool wsap_edit_wrap_selections(struct wsap_cursor *items, size_t count,
                                struct editor_document *doc, char open, char close)
 {
-    struct editor_insertion single[2];
+    struct editor_replacement single[2];
     if (!items || !count || count > SIZE_MAX / sizeof(single)) return false;
-    struct editor_insertion *edits = count == 1u ? single : malloc(count * sizeof(single));
+    struct editor_replacement *edits = count == 1u ? single : malloc(count * sizeof(single));
     if (!edits) return false;
     for (size_t i = 0; i < count; ++i) {
-        edits[2 * i] = (struct editor_insertion){wsap_cursor_start(items[i]), &open, 1};
-        edits[2 * i + 1] = (struct editor_insertion){wsap_cursor_end(items[i]), &close, 1};
+        edits[2 * i] = (struct editor_replacement){wsap_cursor_start(items[i]), 0, &open, 1};
+        edits[2 * i + 1] = (struct editor_replacement){wsap_cursor_end(items[i]), 0, &close, 1};
     }
-    bool ok = editor_document_insert_many(doc, edits, 2 * count);
+    bool ok = editor_document_replace_many(doc, edits, 2 * count);
     if (edits != single) free(edits);
     if (!ok) return false;
 

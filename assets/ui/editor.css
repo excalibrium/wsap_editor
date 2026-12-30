@@ -13,8 +13,10 @@
 .ide-menu-btn:active { background: var(--control-active-bg); color: var(--fg); }
 .ide-body { flex-direction: row; height: grow; min-height: 0; width: grow; overflow: clip; align-items: stretch; background: var(--surface); }
 .ide-dock-left { flex-direction: row; height: grow; background: var(--panel); align-items: stretch; }
+.ide-settings-root { flex-direction: row; height: grow; min-height: 0; width: grow; min-width: 0; overflow-x: auto; overflow-y: clip; align-items: stretch; background: var(--surface); }
 .ide-settings-sidebar { flex-direction: row; align-items: stretch; width: 200px; min-width: 108px; max-width: 32%; height: grow; }
-.ide-settings-nav { flex-direction: column; width: grow; height: grow; background: var(--surface); border-color: var(--border); border-right-width: 1px; align-items: stretch; padding: 10px 0; gap: 2px; }
+.ide-settings-nav { flex-direction: column; width: grow; height: grow; min-height: 0; overflow-y: auto; background: var(--surface); border-color: var(--border); border-right-width: 1px; align-items: stretch; padding: 10px 0; gap: 2px; }
+.ide-settings-nav.focused { border-left-width: 2px; border-color: var(--accent); }
 .ide-settings-nav-title { color: var(--muted); padding: 4px 14px 8px 14px; font-size: 11px; flex-shrink: 0; }
 .ide-settings-nav-item { flex-direction: row; align-items: center; justify-content: flex-start; width: grow; min-height: 30px; padding: 5px 10px; background: transparent; color: var(--muted); border-width: 0; border-left-width: 2px; border-color: transparent; border-radius: 0; cursor: hand; flex-shrink: 0; transition-duration: 120ms; }
 .ide-settings-nav-item:hover { background: var(--control-hover-bg); color: var(--fg); }
@@ -22,8 +24,9 @@
 .ide-settings-nav-item:focus-visible { border-color: var(--accent); }
 .ide-settings-nav-item.active { background: var(--control-active-bg); color: var(--fg); border-color: var(--accent); }
 .ide-settings-nav-item.active:hover { background: var(--control-active-bg); color: var(--fg); border-color: var(--accent); }
-.ide-settings-page { width: grow; height: grow; min-width: 0; align-items: stretch; }
-.ide-settings-hdr { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; width: grow; min-height: 52px; padding: 12px 22px; gap: 10px; background: var(--panel); border-color: var(--border); border-bottom-width: 1px; flex-shrink: 0; }
+.ide-settings-page { width: grow; height: grow; min-width: 232px; align-items: stretch; }
+.ide-settings-main { flex-direction: column; width: grow; height: grow; min-width: 0; align-items: stretch; background: var(--editor-bg); }
+.ide-settings-hdr { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; width: grow; max-height: 50%; overflow-y: auto; padding: 12px 22px; gap: 10px; background: var(--panel); border-color: var(--border); border-bottom-width: 1px; flex-shrink: 0; }
 .ide-settings-hdr-meta { flex-direction: column; align-items: stretch; width: grow; gap: 2px; }
 .ide-settings-hdr-title { color: var(--fg); font-size: 15px; flex-shrink: 0; }
 .ide-settings-hdr-sub { color: var(--muted); font-size: 12px; flex-shrink: 0; }
@@ -38,6 +41,11 @@
 .ide-font-controls { flex-wrap: wrap; justify-content: flex-end; }
 .ide-font-controls .ide-font-choice { min-width: 166px; max-width: 100%; padding: 0 10px; min-height: 28px; cursor: hand; }
 .ide-settings-list-row { flex-direction: row; align-items: center; width: grow; min-height: 32px; padding: 6px 0; gap: 10px; color: var(--fg); border-width: 0; border-bottom-width: 1px; border-color: var(--border); flex-shrink: 0; }
+.ide-settings-metrics { flex-direction: column; width: grow; align-items: stretch; padding-left: 16px; gap: 3px; flex-shrink: 0; }
+.ide-settings-presets { flex-wrap: wrap; }
+.ide-settings-presets .ide-seg-group { max-width: 100%; }
+.ide-settings-metric-grid { flex-direction: row; width: grow; flex-wrap: wrap; }
+.ide-settings-metric-column { min-width: 155px; }
 .ide-stepper { flex-direction: row; align-items: center; gap: 0; border-width: 1px; border-color: var(--border); border-radius: 5px; background: var(--surface); }
 .ide-stepper-btn { border-width: 0; border-radius: 4px; background: transparent; color: var(--fg); padding: 0; width: 28px; height: 26px; transition-duration: 110ms; }
 .ide-stepper-btn:hover { background: var(--control-hover-bg); }
@@ -52,17 +60,15 @@
 .ide-dock-right { flex-direction: row; height: grow; background: var(--panel); align-items: stretch; }
 .ide-dock-left, .ide-dock-right, .ide-dock-bottom { overflow: clip; }
 .ide-dock-bottom { flex-direction: column; width: grow; background: var(--panel); align-items: stretch; }
-.ide-sash-left { width: 4px; height: grow; background: transparent; border-color: var(--border); border-right-width: 1px; cursor: col-resize; transition-duration: 140ms; }
-.ide-sash-left:hover, .ide-sash-left:active { background: var(--accent); border-color: var(--accent); }
-.ide-sash-right { width: 4px; height: grow; background: transparent; border-color: var(--border); border-left-width: 1px; cursor: col-resize; transition-duration: 140ms; }
-.ide-sash-right:hover, .ide-sash-right:active { background: var(--accent); border-color: var(--accent); }
-.ide-sash-top { height: 4px; width: grow; background: transparent; border-color: var(--border); border-bottom-width: 1px; cursor: row-resize; transition-duration: 140ms; }
-.ide-sash-top:hover, .ide-sash-top:active { background: var(--accent); border-color: var(--accent); }
-.ide-sash-bottom { height: 4px; width: grow; background: transparent; border-color: var(--border); border-top-width: 1px; cursor: row-resize; transition-duration: 140ms; }
-.ide-sash-bottom:hover, .ide-sash-bottom:active { background: var(--accent); border-color: var(--accent); }
-.ide-split-sash-h { width: 4px; height: grow; background: transparent; border-color: var(--border); border-right-width: 1px; cursor: col-resize; transition-duration: 140ms; }
-.ide-split-sash-h:hover, .ide-split-sash-h:active { background: var(--accent); border-color: var(--accent); }
-.ide-split-sash-v { height: 4px; width: grow; background: transparent; border-color: var(--border); border-bottom-width: 1px; cursor: row-resize; transition-duration: 140ms; }
+.ide-sash-left, .ide-sash-right, .ide-split-sash-h { width: 4px; max-width: 100%; height: grow; background: transparent; border-color: var(--border); cursor: col-resize; transition-duration: 140ms; }
+.ide-sash-top, .ide-sash-bottom, .ide-split-sash-v { height: 4px; max-height: 100%; width: grow; background: transparent; border-color: var(--border); cursor: row-resize; transition-duration: 140ms; }
+.ide-sash-left, .ide-split-sash-h { border-right-width: 1px; }
+.ide-sash-right { border-left-width: 1px; }
+.ide-sash-top, .ide-split-sash-v { border-bottom-width: 1px; }
+.ide-sash-bottom { border-top-width: 1px; }
+.ide-sash-left:hover, .ide-sash-left:active, .ide-sash-right:hover, .ide-sash-right:active,
+.ide-sash-top:hover, .ide-sash-top:active, .ide-sash-bottom:hover, .ide-sash-bottom:active,
+.ide-split-sash-h:hover, .ide-split-sash-h:active,
 .ide-split-sash-v:hover, .ide-split-sash-v:active { background: var(--accent); border-color: var(--accent); }
 .ide-tool-caption { flex-direction: row; align-items: center; width: grow; height: 34px; padding: 0 10px 0 90px; flex-shrink: 0; overflow: clip; background: var(--panel); color: var(--fg); border-color: var(--border); border-bottom-width: 1px; }
 .ide-dock-grip { width: grow; height: 20px; min-width: 12px; }
@@ -213,8 +219,11 @@
 .ide-which-key { width: 460px; max-height: 280px; background: var(--elevated); color: var(--fg); border-color: var(--border); border-width: 1px; border-radius: 8px; padding: 8px; flex-direction: column; align-items: stretch; gap: 4px; box-shadow: 0 8px 16px #00000099; }
 .ide-wk-key { width: 120px; color: var(--accent); }
 .ide-wk-desc { width: grow; color: var(--fg); }
-.ide-km-key { width: 170px; color: var(--accent); }
-.ide-km-action { width: grow; color: var(--fg); }
+.ide-keymap-header { flex-wrap: wrap; max-height: 50%; overflow-y: auto; }
+.ide-keymap-header .text-input { min-width: 150px; }
+.ide-keymap-rows { width: grow; min-width: 300px; flex-shrink: 0; align-items: stretch; }
+.ide-km-key { width: 136px; color: var(--accent); }
+.ide-km-action { width: grow; min-width: 0; color: var(--fg); }
 .ide-git-badge { width: 18px; color: var(--accent); }
 .ide-git-tab.active { border-width: 0; border-bottom-width: 2px; border-color: var(--accent); padding: 2px 3px 0 3px; }
 .ide-git-commit { flex-direction: column; align-items: stretch; width: grow; flex-shrink: 0; gap: 3px; padding: 6px 10px; border-left-width: 2px; border-color: transparent; background: transparent; cursor: hand; }

@@ -185,6 +185,14 @@ static void test_vim_shortcuts(const char *root)
     assert(ide.active_pane == lower);
     press_key(wsap_ide_active_editor(&ide), WUI_TK_UI_KEY_CHAR, 'k', mods);
     assert(ide.active_pane == upper);
+    wsap_ide_swap_pane_dir(&ide, 1, 0);
+    assert(ide.pane_root->second->first->pane == upper);
+    wsap_ide_swap_pane_dir(&ide, 0, 1);
+    assert(ide.pane_root->second->second->pane == upper && ide.active_pane == upper);
+    wsap_ide_swap_pane_dir(&ide, -1, 0);
+    assert(ide.pane_root->first->pane == upper);
+    assert(ide.pane_root->second->first->pane == lower);
+    assert(ide.pane_root->second->second->pane == left);
     wsap_ide_destroy(&ide);
 }
 
@@ -454,13 +462,13 @@ static void test_search_shortcuts(const char *root)
     wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
     wsap_pane *pane = ide.active_pane;
     assert(tab && pane->search_input && !pane->buffer_search_open);
-    ide.search_opts.regex = true;
+    ide.active_pane->search_opts.regex = true;
     wui_tk_ui_event star = wui_tk_ui_event_text("*", 1, 1);
     assert(wui_tk_surface_dispatch(&surface, &star));
     assert(pane->buffer_search_open && !wui_tk_widget_is_hidden(pane->search_bar));
     assert(!strcmp(wui_tk_input_text(pane->search_input), "word"));
     assert(!strcmp(wui_tk_label_text(pane->search_count_lbl), "2 of 3"));
-    assert(ide.search_opts.case_sensitive && ide.search_opts.whole_word && !ide.search_opts.regex);
+    assert(ide.active_pane->search_opts.case_sensitive && ide.active_pane->search_opts.whole_word && !ide.active_pane->search_opts.regex);
     assert(wui_tk_widget_has_focus(&tab->editor->widget));
     wui_tk_ui_event next = wui_tk_ui_event_text("n", 1, 2);
     assert(wui_tk_surface_dispatch(&surface, &next));
@@ -489,7 +497,7 @@ static void test_search_shortcuts(const char *root)
     assert(!ide.project_search_opts.whole_word && !ide.project_search_opts.case_sensitive);
     wui_tk_ui_event query = wui_tk_ui_event_text("abc", 3, 3);
     assert(wui_tk_surface_dispatch(&surface, &query));
-    assert(!strcmp(ide.project_search_query, "abc"));
+    assert(!strcmp(wui_tk_input_text(ide.dock_search_input), "abc"));
     ide.settings.zed_shortcuts = true;
     wsap_ide_move_dock_panel(&ide, WSAP_PANEL_SEARCH, WSAP_DOCK_RIGHT, 0u);
     assert(wui_tk_surface_dispatch(&surface, &project));
@@ -506,7 +514,7 @@ static void test_search_shortcuts(const char *root)
     assert(editor_document_insert(scratch->editor->doc, 0, word, 300));
     assert(wui_tk_surface_dispatch(&surface, &star));
     assert(!strcmp(wui_tk_input_text(pane->search_input), word));
-    assert(!strcmp(ide.buffer_search_query, word));
+    assert(!strcmp(ide.active_pane->buffer_search_query, word));
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
 }
@@ -661,6 +669,51 @@ static wsap_terminal_view *test_terminal_view(struct wsap_term **term, int fd)
     return view;
 }
 
+static void test_move_split_terminal(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 720});
+    wsap_tab *file = wsap_ide_open_new_file(&ide);
+    wsap_dock_terminal *session = calloc(1, sizeof(*session));
+    assert(session);
+    ide.dock_terms = session;
+    ide.dock_term_count = ide.dock_term_cap = 1;
+    wsap_terminal_view *a = session->view = test_terminal_view(&session->term, -1);
+    wsap_terminal_view *b = session->split_view = test_terminal_view(&session->split_term, -1);
+    session->active_side = 1;
+    session->split_dir = WSAP_SPLIT_HORIZONTAL;
+    wsap_ide_select_dock_terminal(&ide, 0);
+    assert(ide.dock_term_view == b && wui_tk_widget_has_focus(&b->widget));
+
+    wsap_dnd_payload drag = { .kind = WSAP_DND_DOCK_TERM, .dock_term_idx = 0 };
+    wsap_dnd_target drop = { .kind = WSAP_DND_TARGET_TAB_BAR, .insert_idx = 0 };
+    ide.dnd->cb.on_drop(&ide, &drag, &drop);
+    wsap_pane *pane = ide.active_pane;
+    assert(pane->tab_count == 3 && pane->tabs[2] == file);
+    assert(pane->tabs[0]->term_view == a && pane->tabs[1]->term_view == b);
+    assert(!a->has_split_state && !b->has_split_state);
+    assert(!ide.dock_term_count && !ide.dock_term_view && !ide.settings.bottom_dock_open);
+    assert(wsap_ide_active_term_view(&ide) == b && wui_tk_widget_has_focus(&b->widget));
+
+    drag = (wsap_dnd_payload){ .kind = WSAP_DND_TAB, .src_tab_idx = 1 };
+    drop = (wsap_dnd_target){ .kind = WSAP_DND_TARGET_BOTTOM_TERM_DOCK };
+    ide.dnd->cb.on_drop(&ide, &drag, &drop);
+    assert(ide.dock_term_count == 1 && ide.dock_term_view == b && !b->has_split_state);
+    assert(ide.dock_terms[0].split_dir == WSAP_SPLIT_NONE && wui_tk_widget_has_focus(&b->widget));
+    assert(pane->tab_count == 2 && pane->tabs[0]->term_view == a);
+    wsap_ide_activate_tab(&ide, pane, 0);
+    ide.ctx_term_view = a;
+    wsap_ide_close_tab(&ide, pane, 0, true);
+    assert(!ide.ctx_term_view && wsap_ide_active_tab(&ide) == file);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
 static void test_bottom_dock_focus(void)
 {
     wsap_ide ide;
@@ -716,7 +769,7 @@ static void test_bottom_dock_focus(void)
     assert(wui_tk_surface_dispatch(&surface, &toggle));
     assert(wui_tk_surface_dispatch(&surface, &toggle));
     assert(wui_tk_surface_dispatch(&surface, &text));
-    assert(ide.dock_watch_input && !strcmp(wui_tk_input_text(ide.dock_watch_input), "abc"));
+    assert(ide.dock_console_input && !strcmp(wui_tk_input_text(ide.dock_console_input), "abc"));
     wui_tk_ui_event terminal = make_key_press(WUI_TK_UI_KEY_CHAR, '`', WUI_TK_UI_MOD_CTRL);
     assert(wui_tk_surface_dispatch(&surface, &terminal));
     assert(wui_tk_widget_has_focus(&session->split_view->widget));
@@ -726,6 +779,56 @@ static void test_bottom_dock_focus(void)
     wui_tk_css_sheet_destroy(&sheet);
     wsap_ide_destroy(&ide);
     close(fds[0]);
+}
+
+static bool deliver_paste(wui_tk_surface *surface, const char *text)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_paste(text, strlen(text), 0);
+    return wui_tk_surface_dispatch(surface, &event);
+}
+
+struct clipboard_probe {
+    unsigned requests;
+    bool copied;
+};
+
+static void request_paste(void *ud)
+{
+    ((struct clipboard_probe *)ud)->requests++;
+}
+
+static void test_paste_target(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    struct clipboard_probe clipboard = {0};
+    wui_tk_surface_init(&surface, &(wui_tk_surface_host){ .paste_text = request_paste }, &clipboard);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    wsap_tab *first = wsap_ide_open_new_file(&ide);
+    wsap_tab *second = wsap_ide_open_new_file(&ide);
+    assert(first && second);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_PASTE, NULL) && clipboard.requests == 1);
+    assert(deliver_paste(&surface, "second"));
+    check_editor(second->editor, "second", 6);
+
+#ifdef WUI_TK_HAS_CANCEL_PASTE
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_PASTE, NULL) && clipboard.requests == 2);
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0);
+    assert(!deliver_paste(&surface, "stale"));
+    check_editor(first->editor, "", 0);
+    check_editor(second->editor, "second", 6);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_SEARCH);
+    assert(wui_tk_surface_paste_text(&surface));
+    wsap_ide_focus_active_content(&ide);
+    assert(deliver_paste(&surface, "query"));
+    assert(!strcmp(wui_tk_input_text(ide.dock_search_input), "query"));
+    check_editor(first->editor, "", 0);
+#endif
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
 }
 
 static void test_focused_tab_shortcuts(void)
@@ -846,7 +949,7 @@ static void test_focused_tab_shortcuts(void)
     assert(wui_tk_surface_dispatch(&main, &next));
     assert(right->active_index == 0 && binding(&ide, "ctrl-tab") == WSAP_ACT_TAB_SWITCHER_TOGGLE);
     wsap_ide_refocus_dock(&ide, slot);
-    wsap_ide_on_paste(&ide, "must not land in the editor", 27);
+    (void)deliver_paste(&tool, "must not land in the editor");
     check_editor(wsap_ide_active_editor(&ide), "", 0);
     assert(wui_tk_surface_finish(&tool));
     assert(wui_tk_surface_finish(&main));
@@ -858,7 +961,7 @@ static void run_dock_command(wsap_ide *ide, const char *label);
 static void copy_query(void *ud, wui_tk_str text)
 {
     assert(text.len == 5 && !memcmp(text.data, "alpha", 5));
-    *(bool *)ud = true;
+    ((struct clipboard_probe *)ud)->copied = true;
 }
 
 static void test_terminal_commands(const char *root)
@@ -867,8 +970,10 @@ static void test_terminal_commands(const char *root)
     assert(wsap_ide_init(&ide, true));
     wsap_ide_build_ui(&ide);
     wui_tk_surface main;
-    bool copied = false;
-    wui_tk_surface_init(&main, &(wui_tk_surface_host){ .copy_text = copy_query }, &copied);
+    struct clipboard_probe clipboard = {0};
+    wui_tk_surface_init(&main, &(wui_tk_surface_host){
+        .copy_text = copy_query, .paste_text = request_paste, .paste_primary = request_paste,
+    }, &clipboard);
     assert(wui_tk_surface_set_root(&main, ide.ui_root));
     wui_tk_surface_resize(&main, wui_tk_vec2i_make(1280, 720));
     wsap_tab *doc = wsap_ide_open_new_file(&ide);
@@ -922,7 +1027,8 @@ static void test_terminal_commands(const char *root)
      * clipboard commands and terminal bindings that would write to the PTY. */
     assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DEPLOY, NULL));
     assert(side->search_open && !tabs[1].view->search_open);
-    wsap_ide_on_paste(&ide, "alpha", 5);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_PASTE, NULL) && clipboard.requests == 1);
+    assert(deliver_paste(&main, "alpha"));
     assert(!strcmp(side->search_query, "alpha") && side->search_match_count == 2);
     size_t match = side->search_current;
     assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_SELECT_NEXT_MATCH, NULL));
@@ -931,12 +1037,13 @@ static void test_terminal_commands(const char *root)
     assert(match == side->search_current);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_ALL, NULL));
     assert(side->search_selected && !side->term->has_selection);
-    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_COPY, NULL) && copied);
-    copied = false;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_COPY, NULL) && clipboard.copied);
+    clipboard.copied = false;
     wui_tk_ui_event cut = make_key_press(WUI_TK_UI_KEY_CHAR, 'x', ACCEL);
     assert(wui_tk_surface_dispatch(&main, &cut));
-    assert(copied && !side->search_selected && !side->search_query_len);
-    wsap_ide_on_paste(&ide, "alpha", 5);
+    assert(clipboard.copied && !side->search_selected && !side->search_query_len);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_PASTE, NULL) && clipboard.requests == 2);
+    assert(deliver_paste(&main, "alpha"));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_ALL, NULL));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE_TEXT, "\"beta\""));
     assert(!strcmp(side->search_query, "beta"));
@@ -948,7 +1055,18 @@ static void test_terminal_commands(const char *root)
     assert(read(fds[0], bytes, sizeof(bytes)) < 0);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DISMISS, NULL));
     assert(!side->search_open);
-    wsap_ide_on_paste(&ide, "hi", 2);
+#ifdef WUI_TK_HAS_CANCEL_PASTE
+    assert(wsap_terminal_view_request_paste(side, true));
+    wsap_terminal_view_set_search_open(side, true);
+    assert(!deliver_paste(&main, "shell text"));
+    assert(strcmp(side->search_query, "shell text"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE, NULL));
+    wsap_terminal_view_set_search_open(side, false);
+    assert(!deliver_paste(&main, "find text"));
+    assert(read(fds[0], bytes, sizeof(bytes)) < 0);
+#endif
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE, NULL));
+    assert(deliver_paste(&main, "hi"));
     assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "hi", 2));
 
     /* A tab swap must preserve the active side. Swapping panes moves the
@@ -1192,9 +1310,9 @@ static void test_targeted_behavior(const char *root)
     assert(ide.active_pane->active_index == 1u);
 
     /* Search toggles. */
-    bool orig_case = ide.search_opts.case_sensitive;
+    bool orig_case = ide.active_pane->search_opts.case_sensitive;
     assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE, NULL));
-    assert(ide.search_opts.case_sensitive == !orig_case);
+    assert(ide.active_pane->search_opts.case_sensitive == !orig_case);
 
     /* Theme toggle. */
     bool orig_dark = ide.theme->dark;
@@ -1277,7 +1395,9 @@ int main(void)
     test_vim_append_to_lines(root);
     test_tab_focus(root);
     test_empty_splits();
+    test_move_split_terminal();
     test_bottom_dock_focus();
+    test_paste_target();
     test_focused_tab_shortcuts();
     test_terminal_commands(root);
     test_floating_commands();

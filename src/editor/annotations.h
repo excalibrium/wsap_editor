@@ -35,7 +35,9 @@ struct editor_diagnostic {
 /* A set of diagnostics. The set copies the strings that it is given. */
 struct editor_diagnostics;
 
+/* Returns an empty set or NULL if allocation fails. */
 struct editor_diagnostics *editor_diagnostics_create(void);
+/* Frees the set and all its copied strings. Accepts NULL. */
 void editor_diagnostics_destroy(struct editor_diagnostics *diagnostics);
 
 /* Removes all diagnostics. */
@@ -43,9 +45,15 @@ void editor_diagnostics_clear(struct editor_diagnostics *diagnostics);
 /* Removes the diagnostics whose source equals `source`, ignoring ASCII case. */
 void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
                                       const char *source);
+/* Moves report into the set, replacing the previous report from the same
+ * nonzero provider. A NULL report removes that provider. Returns false and
+ * leaves both sets unchanged on invalid input or allocation failure. */
+bool editor_diagnostics_replace_provider(struct editor_diagnostics *diagnostics,
+                                         uint64_t provider, struct editor_diagnostics *report);
 /* Adds one diagnostic. Returns false on failure. */
 bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
                             const struct editor_diagnostic *diagnostic);
+/* Returns the number of diagnostics across all providers, or zero for NULL. */
 size_t editor_diagnostics_count(const struct editor_diagnostics *diagnostics);
 /* Reads one diagnostic. Returns false past the last one. */
 bool editor_diagnostics_get(const struct editor_diagnostics *diagnostics, size_t index,

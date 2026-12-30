@@ -158,26 +158,48 @@ fail:
     return false;
 }
 
+static void close_empty_float(wsap_floating_dock *f)
+{
+    if (f->window) {
+        wui_tk_yasl_window_close(f->window);
+    } else if (f->root) {
+        wui_tk_widget_destroy(f->root);
+        *f = (wsap_floating_dock){0};
+    }
+}
+
 static void redock(wsap_ide *ide, int slot, wsap_dock_panel_id panel, bool group)
 {
     wsap_floating_dock *f = &ide->floating[slot - WSAP_DOCK_COUNT];
     int dst = f->home >= 0 && f->home < WSAP_DOCK_COUNT ? f->home : WSAP_DOCK_LEFT;
     if (group) panel = ide->dock_active_panel[slot];
     wsap_dock_transfer(ide, panel, group, dst, f->home_index);
-    if (ide->headless && !ide->dock_panel_count[slot] && f->root) {
-        wui_tk_widget_destroy(f->root);
-        *f = (wsap_floating_dock){0};
-    }
+    if (ide->headless && !ide->dock_panel_count[slot]) close_empty_float(f);
 }
 
 bool wsap_ide_restore_float(wsap_ide *ide, int slot)
 {
-    if (!ide || !wsap_is_float(slot) || !ide->dock_panel_count[slot]) return false;
+    if (!ide || !wsap_is_float(slot)) return false;
+    wsap_floating_dock *f = &ide->floating[slot - WSAP_DOCK_COUNT];
+    if (!ide->dock_panel_count[slot]) {
+        close_empty_float(f);
+        return false;
+    }
+    if (f->root && (ide->headless || (f->window && !wui_tk_yasl_window_closed(f->window)))) {
+        f->close_requested = false;
+        if (f->window) {
+            yasl_surface *surface = wui_tk_yasl_window_surface(f->window);
+            yasl_surface_request_size(surface, f->size.x, f->size.y);
+#ifdef __APPLE__
+            wsap_macos_tool_window(surface, f->has_position, f->position.x, f->position.y);
+#endif
+        }
+        return true;
+    }
     if (!mount_float(ide, slot, ide->dock_active_panel[slot], false)) {
         redock(ide, slot, ide->dock_active_panel[slot], true);
         return false;
     }
-    wsap_panels_rebuild_slot(ide, slot);
     return true;
 }
 
@@ -270,12 +292,7 @@ void wsap_ide_service_floats(wsap_ide *ide)
             redock(ide, slot, ide->dock_active_panel[slot], true);
         }
         if (!ide->dock_panel_count[slot]) {
-            if (f->window) {
-                if (!wui_tk_yasl_window_closed(f->window)) wui_tk_yasl_window_close(f->window);
-            } else if (f->root) {
-                wui_tk_widget_destroy(f->root);
-                *f = (wsap_floating_dock){0};
-            }
+            close_empty_float(f);
             continue;
         }
         if (!f->window) continue;
@@ -310,14 +327,18 @@ void wsap_ide_service_floats(wsap_ide *ide)
         }
 #endif
         struct yasl_surface_info info = yasl_surface_get_info(surface);
-        if (!info.width || !info.height || (info.state & YASL_STATE_FULLSCREEN)) continue;
+        if (!info.width || !info.height ||
+            (info.state & (YASL_STATE_FULLSCREEN | YASL_STATE_MAXIMIZED | YASL_STATE_MINIMIZED)))
+            continue;
         wui_tk_vec2i pos = f->position, size = { info.width, info.height };
         bool placed = !yasl_surface_get_position(surface, &pos.x, &pos.y);
         if (!wui_tk_vec2i_eq(f->size, size) ||
             (placed && (!f->has_position || !wui_tk_vec2i_eq(f->position, pos)))) {
             f->size = size;
-            f->position = pos;
-            f->has_position = placed;
+            if (placed) {
+                f->position = pos;
+                f->has_position = true;
+            }
             wsap_ide_mark_session_dirty(ide);
         }
     }

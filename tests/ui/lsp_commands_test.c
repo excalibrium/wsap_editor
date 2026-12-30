@@ -21,6 +21,7 @@
 #include "ide/lsp.h"
 #include "ui/call_preview.h"
 #include "ui/dispatch.h"
+#include "ui/docking.h"
 #include "ui/panels.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
@@ -56,6 +57,31 @@ static int fake_action_server(const char *name)
             assert(n > 0 && (size_t)n < sizeof(reply));
             printf("Content-Length: %d\r\n\r\n%s", n, reply);
             fflush(stdout);
+        } else if (id && (strstr(body, "\"textDocument/signatureHelp\"") ||
+                          strstr(body, "\"textDocument/completion\""))) {
+            bool signature = strstr(body, "signatureHelp") != NULL;
+            const char *result = signature ?
+                "{\"signatures\":[{\"label\":\"one()\"},{\"label\":\"two()\"}]}" :
+                "[{\"label\":\"example\"}]";
+            char reply[256];
+            int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":%s}",
+                             strtoll(id + 5, NULL, 10), result);
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
+        } else if (id && strstr(body, "\"textDocument/documentSymbol\"")) {
+            if (strstr(body, "outline-wait.c")) {
+                free(body);
+                continue;
+            }
+            char reply[512];
+            int n = snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"name\":\"remote\",\"kind\":12,"
+                "\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":7}},"
+                "\"selectionRange\":{\"start\":{\"line\":1,\"character\":5},"
+                "\"end\":{\"line\":1,\"character\":6}}}]}", strtoll(id + 5, NULL, 10));
+            assert(n > 0 && (size_t)n < sizeof(reply));
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
         } else if (id && (strstr(body, "prepareCallHierarchy") ||
                           strstr(body, "callHierarchy/"))) {
             bool prepare = strstr(body, "prepareCallHierarchy") != NULL;
@@ -70,6 +96,35 @@ static int fake_action_server(const char *name)
                 prepare ? "Root" : "Edge", name, prepare ? "" :
                 ",\"fromRanges\":[{\"start\":{\"line\":5,\"character\":11},"
                 "\"end\":{\"line\":5,\"character\":14}}]}");
+            assert(n > 0 && (size_t)n < sizeof(reply));
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
+        } else if (id && (strstr(body, "\"textDocument/hover\"") ||
+                          strstr(body, "\"textDocument/inlayHint\"") ||
+                          strstr(body, "\"textDocument/foldingRange\""))) {
+            bool first = strstr(body, "feature-first.c") != NULL;
+            char payload[256], reply[512];
+            if (strstr(body, "\"textDocument/hover\"")) {
+                /* Leave the second word pending while the first reply is being read. */
+                if (strstr(body, "\"character\":4")) {
+                    free(body);
+                    continue;
+                }
+                snprintf(payload, sizeof(payload), "\"result\":{\"contents\":\"%s\"}", name);
+            } else if (!strcmp(name, "unsupported")) {
+                snprintf(payload, sizeof(payload), "\"error\":{\"code\":-32601,\"message\":\"missing\"}");
+            } else if (strstr(body, "\"textDocument/inlayHint\"")) {
+                const char *start = strstr(body, "\"start\":{\"line\":");
+                unsigned line = 0;
+                assert(start && sscanf(start, "\"start\":{\"line\":%u", &line) == 1);
+                snprintf(payload, sizeof(payload), "\"result\":[{\"position\":{\"line\":%u,"
+                         "\"character\":3},\"label\":\"%s\"}]", line, first ? "first" : "second");
+            } else {
+                snprintf(payload, sizeof(payload), "\"result\":[{\"startLine\":0,\"endLine\":%d}]",
+                         first ? 2 : 3);
+            }
+            int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,%s}",
+                             strtoll(id + 5, NULL, 10), payload);
             assert(n > 0 && (size_t)n < sizeof(reply));
             printf("Content-Length: %d\r\n\r\n%s", n, reply);
             fflush(stdout);
@@ -424,6 +479,14 @@ static void test_edit_notifications(const char *root, const char *self_exe)
     assert(!strstr(next, "textDocument/didChange"));
     assert(!ev->popup_visible);
     free(log);
+    test_path_join(path, sizeof(path), root, "saved-as.c");
+    assert(wsap_ide_confirm_save_as(&ide, path));
+    log = wait_log_contains(log_path, "saved-as.c");
+    const char *closed = strstr(log, "textDocument/didClose");
+    assert(closed && strstr(closed, uri));
+    const char *opened = strstr(closed, "textDocument/didOpen");
+    assert(opened && strstr(opened, "saved-as.c"));
+    free(log);
     free(uri);
     wsap_ide_destroy(&ide);
 }
@@ -478,12 +541,376 @@ static void test_rename_uses_typed_args(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
-static void pump(wsap_lsp_client *client)
+static void pump(wsap_lsp_client *client, int expected)
 {
-    for (int i = 0; i < 60; i++) {
-        assert(wsap_lsp_poll(client) >= 0);
+    for (int i = 0; i < 400; i++) {
+        int count = wsap_lsp_poll(client);
+        assert(count >= 0);
+        expected -= count;
+        if (expected <= 0) return;
         nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
     }
+    assert(0 && "Timed out waiting for mock language server responses");
+}
+
+static bool has_remote_symbol(const wsap_ide *ide)
+{
+    wui_tk_widget *row = ide->dock_left_list->first_child;
+    for (wui_tk_widget *w = row ? row->first_child : NULL; w; w = w->next_sibling) {
+        wui_tk_str text = wui_tk_widget_text(w);
+        if (text.len >= 6 && !memcmp(text.data + text.len - 6, "remote", 6)) return true;
+    }
+    return false;
+}
+
+static void test_outline_delivery(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){960, 540});
+    wsap_ide_apply_theme(&ide, "One Dark");
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "outline-wait.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    test_path_join(path, sizeof(path), root, "outline-live.c");
+    test_write_string(path, "//\n// é xyz\n");
+    wsap_tab *second = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(second);
+    wsap_lsp_client *client;
+    const char *args[] = {"--fake-actions", "outline"};
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    install_pool_client(&ide, client, ".");
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    ide.settings.lsp_enabled = true;
+
+    /* A pending request for the first tab must not block the next tab. */
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_OUTLINE);
+    wsap_ide_activate_tab(&ide, ide.active_pane, 1);
+    pump(client, 1);
+    assert(has_remote_symbol(&ide));
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_OUTLINE);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_OUTLINE_PANEL_OPEN_SELECTED_ENTRY, NULL));
+    assert(wui_tk_widget_has_focus(&second->editor->widget));
+    assert(wsap_cursors_primary_const(&second->editor->cursors)->head == strlen("//\n// é "));
+
+    /* Discard a response that arrived after another edit. */
+    assert(editor_document_insert(second->editor->doc, 0, " ", 1));
+    assert(wsap_editor_view_notify_change(second->editor));
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_OUTLINE);
+    assert(!has_remote_symbol(&ide));
+    assert(editor_document_insert(second->editor->doc, 0, " ", 1));
+    assert(wsap_editor_view_notify_change(second->editor));
+    pump(client, 1);
+    assert(!has_remote_symbol(&ide));
+    wui_tk_surface_tick(&surface, 100);
+    wui_tk_surface_tick(&surface, 400);
+    pump(client, 1);
+    assert(has_remote_symbol(&ide));
+
+    wsap_ide_set_lsp_enabled(&ide, false);
+    wui_tk_surface_tick(&surface, 500);
+    wui_tk_surface_tick(&surface, 800);
+    assert(!has_remote_symbol(&ide));
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
+static void send_hover(wsap_editor_view *ev)
+{
+    ev->hover_has_sent = true;
+    ev->hover_word_start = 0;
+    ev->hover_word_end = 3;
+    ev->on_hover_request(ev->cb_ud, ev, 0, 0, 0, 0, 3);
+}
+
+static void test_doc_feature_delivery(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.inlay_hints = false;
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "feature-first.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    wsap_tab *first = wsap_ide_open_file(&ide, path, 1, 1);
+    test_path_join(path, sizeof(path), root, "feature-second.c");
+    char long_source[32 * (sizeof(SAMPLE_SOURCE) - 1)];
+    size_t length = 0;
+    for (int i = 0; i < 32; ++i) {
+        memcpy(long_source + length, SAMPLE_SOURCE, sizeof(SAMPLE_SOURCE) - 1);
+        length += sizeof(SAMPLE_SOURCE) - 1;
+    }
+    test_write_file(path, long_source, length);
+    wsap_tab *second = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(first && second && first != second);
+    assert(editor_document_revision(first->editor->doc) == editor_document_revision(second->editor->doc));
+
+    wsap_lsp_client *primary = NULL, *aux = NULL;
+    const char *a[] = { "--fake-actions", "unsupported" };
+    const char *b[] = { "--fake-actions", "auxiliary" };
+    assert(wsap_lsp_start(self_exe, a, 2, root, NULL, &primary));
+    assert(wsap_lsp_start(self_exe, b, 2, root, NULL, &aux));
+    install_pool_client(&ide, primary, ".");
+    wsap_lsp_pool_slot *slot = &ide.lsp_pool[0];
+    slot->initialized = ide.lsp_initialized = true;
+    slot->aux = ide.lsp_aux = aux;
+    slot->aux_initialized = ide.lsp_aux_initialized = true;
+    ide.settings.lsp_enabled = true;
+
+    /* The two servers start with the same request number. Poll the old server first. */
+    wsap_pane *pane = ide.active_pane;
+    wsap_ide_activate_tab(&ide, pane, 0);
+    send_hover(first->editor);
+    wsap_ide_activate_tab(&ide, pane, 1);
+    slot->initialized = ide.lsp_initialized = false;
+    send_hover(second->editor);
+    pump(primary, 1);
+    assert(!first->editor->popup_visible && !second->editor->popup_visible);
+    pump(aux, 1);
+    assert(second->editor->popup_visible && !strcmp(second->editor->popup_text.text, "auxiliary"));
+    wsap_editor_view_dismiss_hover(second->editor);
+    send_hover(second->editor);
+    wsap_editor_view_dismiss_hover(second->editor);
+    pump(aux, 1);
+    assert(!second->editor->popup_visible);
+
+    send_hover(second->editor);
+    second->editor->hover_word_start = 4;
+    second->editor->hover_word_end = 7;
+    second->editor->on_hover_request(second->editor->cb_ud, second->editor, 0, 4, 4, 4, 7);
+    pump(aux, 1);
+    assert(!second->editor->popup_visible);
+
+    /* An old MethodNotFound response cannot disable the replacement server. */
+    slot->initialized = ide.lsp_initialized = true;
+    ide.settings.inlay_hints = true;
+    wsap_ide_sync_settings(&ide);
+    (void)wsap_ide_poll_io(&ide);
+    assert(first->inlay_request.id > 0 && first->fold_request.id > 0);
+    slot->initialized = ide.lsp_initialized = false;
+    pump(primary, 4);
+    assert(!slot->aux_no_inlay && !slot->aux_no_folding);
+    ide.settings.inlay_hints = false;
+    wsap_ide_sync_settings(&ide);
+    ide.settings.inlay_hints = true;
+    wsap_ide_sync_settings(&ide);
+    (void)wsap_ide_poll_io(&ide);
+    pump(aux, 4);
+    assert(first->editor->inlay_hints.count == 1 && second->editor->inlay_hints.count == 1);
+    assert(!strcmp(first->editor->inlay_hints.items[0].label, "first"));
+    assert(!strcmp(second->editor->inlay_hints.items[0].label, "second"));
+    assert(first->editor->fold_candidate_count == 1 && second->editor->fold_candidate_count == 1);
+    assert(first->editor->fold_candidates[0].end_line == 2);
+    assert(second->editor->fold_candidates[0].end_line == 3);
+
+    /* Moving within the prefetched lines does not require a request. Crossing
+     * the margin schedules a refresh only for the visible tab. */
+    second->editor->scroll_y_lines = 3;
+    (void)wsap_ide_poll_io(&ide);
+    assert(!second->lsp_features_due_ms);
+    second->editor->scroll_y_lines = 150;
+    (void)wsap_ide_poll_io(&ide);
+    assert(second->lsp_features_due_ms && !first->lsp_features_due_ms);
+    ide.lsp_features_due_ms = second->lsp_features_due_ms = 1;
+    (void)wsap_ide_poll_io(&ide);
+    pump(aux, 1);
+    assert(second->editor->inlay_hints.count == 1);
+    assert(second->editor->inlay_hints.items[0].line > 0);
+    assert(first->editor->inlay_hints.items[0].line == 0);
+    second->editor->scroll_y_lines = 0;
+    (void)wsap_ide_poll_io(&ide);
+    assert(second->lsp_features_due_ms);
+    ide.lsp_features_due_ms = second->lsp_features_due_ms = 1;
+    (void)wsap_ide_poll_io(&ide);
+    pump(aux, 1);
+    assert(second->editor->inlay_hints.count == 1);
+    assert(second->editor->inlay_hints.items[0].line == 0);
+
+    send_hover(second->editor);
+    assert(editor_document_replace(second->editor->doc, 0, 3, "let", 3));
+    pump(aux, 1);
+    assert(!second->editor->popup_visible);
+
+    send_hover(second->editor);
+    test_path_join(path, sizeof(path), root, "feature-renamed.c");
+    assert(wsap_ide_confirm_save_as(&ide, path));
+    pump(aux, 1);
+    assert(!second->editor->popup_visible && !second->editor->inlay_hints.count);
+    assert(!second->editor->fold_candidate_count);
+
+    /* A reply must not revive a hidden feature or refer to a closed tab. */
+    ide.settings.inlay_hints = false;
+    wsap_ide_sync_settings(&ide);
+    ide.settings.inlay_hints = true;
+    wsap_ide_sync_settings(&ide);
+    (void)wsap_ide_poll_io(&ide);
+    wsap_ide_close_tab(&ide, pane, 0, true);
+    ide.settings.inlay_hints = false;
+    wsap_ide_sync_settings(&ide);
+    pump(aux, 3);
+    assert(!second->editor->inlay_hints.count);
+    assert(second->editor->fold_candidate_count == 1);
+    wsap_ide_set_lsp_enabled(&ide, false);
+    assert(!second->editor->fold_candidate_count);
+    wsap_ide_destroy(&ide);
+}
+
+static const char *problems_tooltip(wsap_ide *ide)
+{
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_PROBLEMS);
+    assert(dock >= 0);
+    wui_tk_widget *body = wsap_dock_body_for(ide, dock);
+    assert(body && body->first_child);
+    wui_tk_widget *tab = body->first_child->first_child;
+    for (size_t i = 0; i < ide->dock_panel_count[dock]; ++i, tab = tab->next_sibling) {
+        assert(tab);
+        if (ide->dock_panels[dock][i] == WSAP_PANEL_PROBLEMS) return wui_tk_widget_tooltip(tab);
+    }
+    return NULL;
+}
+
+static void test_diagnostic_refresh(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 560});
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "problems.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    char *uri = wsap_lsp_path_to_uri(path);
+    wsap_tab *file = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(uri && file && file->editor);
+    wsap_pane *left = ide.active_pane;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_DEPLOY, NULL));
+    wui_tk_widget *a = wsap_ide_active_tab(&ide)->custom_root;
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_DEPLOY, NULL));
+    wsap_pane *right = ide.active_pane;
+    wui_tk_widget *b = wsap_ide_active_tab(&ide)->custom_root;
+    assert(a && b && a != b && left != right);
+    wui_tk_widget *list = b->last_child;
+    wui_tk_widget *focus = b->first_child->last_child;
+    wui_tk_widget_focus(focus);
+    assert(wui_tk_widget_has_focus(focus));
+
+    wsap_lsp_client *clients[2];
+    const char *args[] = { "--fake-actions", "none" };
+    for (int i = 0; i < 2; ++i)
+        assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &clients[i]));
+    install_pool_client(&ide, clients[0], ".");
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    ide.lsp_pool[0].aux = ide.lsp_aux = clients[1];
+    ide.lsp_pool[0].aux_initialized = ide.lsp_aux_initialized = true;
+    ide.settings.lsp_enabled = true;
+    wsap_lsp_slot_cb_ctx *primary = &ide.lsp_pool_cb_ctx[0][0];
+    wsap_lsp_slot_cb_ctx *aux = &ide.lsp_pool_cb_ctx[0][1];
+    wsap_lsp_slot_cb_ctx *related = &ide.lsp_pool_cb_ctx[1][0];
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &ide.lsp_pool[1].primary));
+    wsap_lsp_diagnostic errors[20];
+    for (int i = 0; i < 20; ++i) errors[i] = (wsap_lsp_diagnostic){
+        .range = { .end = {0, 3} }, .severity = 1, .source = "shared", .message = "test error",
+    };
+    wsap_lsp_diagnostic warning = errors[0];
+    warning.severity = 2;
+    warning.message = "test warning";
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 20, primary);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_set_scroll_offset(list, (wui_tk_vec2i){0, 96}) == WUI_TK_OK);
+    wsap_ide_lsp_diagnostics_cb(uri, &warning, 1, aux);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_has_focus(focus) && wui_tk_widget_scroll_offset(list).y == 96);
+    assert(ide.active_pane == right && right->tabs[1]->custom_root == b);
+    assert(strstr(wui_tk_label_text(a->userdata), "20 errors, 1 warning"));
+    assert(!strcmp(wui_tk_label_text(a->userdata), wui_tk_label_text(b->userdata)));
+    assert(!strcmp(problems_tooltip(&ide), "Problems (21)"));
+    assert(!strcmp(wui_tk_label_text(ide.status_errors), "20"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_DEPLOY, NULL));
+    assert(wsap_ide_active_tab(&ide)->custom_root == b && b->last_child == list);
+    assert(wui_tk_widget_has_focus(focus) && wui_tk_widget_scroll_offset(list).y == 96);
+
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 4, primary);
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 2, primary);
+    wsap_ide_lsp_diagnostics_cb(uri, &warning, 1, related);
+    wsap_ide_lsp_diagnostics_cb(uri, NULL, 0, aux);
+    assert(editor_diagnostics_count(file->editor->diagnostics) == 21);
+    assert(strstr(wui_tk_label_text(a->userdata), "Paused"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(editor_diagnostics_count(file->editor->diagnostics) == 3);
+    assert(strstr(wui_tk_label_text(a->userdata), "2 errors, 1 warning"));
+    wsap_ide_lsp_diagnostics_cb(uri, NULL, 0, related);
+    assert(editor_diagnostics_count(file->editor->diagnostics) == 2);
+    assert(strstr(wui_tk_label_text(a->userdata), "2 errors, 0 warnings"));
+    assert(!strcmp(problems_tooltip(&ide), "Problems (2)"));
+    wsap_ide_activate_tab(&ide, left, 0);
+    wsap_ide_activate_dock_panel(&ide, WSAP_PANEL_DIAGNOSTICS);
+    wsap_ide_set_zoom(&ide, true);
+    wsap_ide_lsp_diagnostics_cb(uri, &warning, 1, aux);
+    wsap_ide_set_zoom(&ide, false);
+    int dock = wsap_ide_dock_of_panel(&ide, WSAP_PANEL_DIAGNOSTICS);
+    wui_tk_widget *cards = wsap_dock_body_for(&ide, dock)->last_child->first_child;
+    assert(cards->first_child && cards->first_child->next_sibling &&
+           cards->first_child->next_sibling->next_sibling == cards->last_child);
+    wsap_ide_lsp_diagnostics_cb(uri, NULL, 0, aux);
+    wsap_modals_open(&ide, WSAP_MODAL_DIAGNOSTICS);
+    assert(ide.picker_count == 2);
+    strcpy(ide.modal_query, "test");
+    ide.picker_selected = 1;
+    wsap_ide_lsp_diagnostics_cb(uri, &warning, 1, aux);
+    assert(!strcmp(ide.modal_query, "test") && ide.picker_count == 3 && ide.picker_selected == 1);
+    wsap_modals_close(&ide);
+
+    /* A pending report cannot survive an edit or an LSP shutdown. */
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 12, primary);
+    assert(editor_document_replace(file->editor->doc, 0, 3, "let", 3));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(editor_diagnostics_count(file->editor->diagnostics) == 3);
+
+    test_path_join(path, sizeof(path), root, "problems-renamed.c");
+    assert(wsap_ide_confirm_save_as(&ide, path));
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 4, primary);
+    assert(!editor_diagnostics_count(file->editor->diagnostics));
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    free(uri);
+    uri = wsap_lsp_path_to_uri(path);
+    assert(uri);
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 3, primary);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (3)"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    wsap_ide_lsp_diagnostics_cb(uri, errors, 12, primary);
+    wsap_ide_set_lsp_enabled(&ide, false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(!editor_diagnostics_count(file->editor->diagnostics));
+    assert(strstr(wui_tk_label_text(a->userdata), "0 errors, 0 warnings"));
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    assert(wui_tk_widget_has_focus(&file->editor->widget));
+    assert(editor_diagnostics_add(file->editor->diagnostics,
+                                  &(struct editor_diagnostic){ .message = "local" }));
+    wsap_ide_refresh_diagnostics(&ide);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
+    wsap_ide_close_tab(&ide, left, 0, true);
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    assert(strstr(wui_tk_label_text(b->userdata), "0 errors, 0 warnings"));
+    free(uri);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
 }
 
 static wui_tk_widget *hierarchy_row(wui_tk_widget *widget, const char *name)
@@ -527,7 +954,7 @@ static void test_call_preview(const char *root, const char *self_exe, bool incom
     ide.call_hier_open = true;
     ide.call_hier_incoming = incoming;
     wsap_panels_rebuild_right(&ide);
-    pump(client);
+    pump(client, 2);
     wui_tk_widget *row = hierarchy_row(ide.dock_right_body, "Edge");
     assert(row && hierarchy_row(ide.dock_right_body, "Root"));
     row->bounds = wui_tk_rect2i_make(0, 0, 340, 28);
@@ -589,7 +1016,7 @@ static void test_vim_definition(const char *root, const char *self_exe)
     ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
     wui_tk_ui_event text = wui_tk_ui_event_text("gd", 2, 0);
     assert(wui_tk_widget_event(&ev->widget, &text));
-    pump(client);
+    pump(client, 1);
     /* UTF-16 column 6 follows seven bytes of UTF-8. */
     assert(wsap_cursors_primary_const(&ev->cursors)->head == 7);
     wui_tk_key_event control = { .key = WUI_TK_UI_KEY_CHAR, .text = 15,
@@ -600,6 +1027,168 @@ static void test_vim_definition(const char *root, const char *self_exe)
     assert(wsap_ide_handle_key(&ide, &control));
     assert(wsap_cursors_primary_const(&ev->cursors)->head == 7);
     assert(ide.nav_count == 2 && !editor_document_modified(ev->doc));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_edit_group(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_tab *tab = wsap_ide_open_new_file(&ide);
+    wsap_editor_view *ev = tab->editor;
+    const char *source = "😀x abc y";
+    assert(editor_document_insert(ev->doc, 0, source, strlen(source)));
+    uint64_t revision = editor_document_revision(ev->doc);
+    wsap_cursors_set(&ev->cursors, 9, 6);
+    const wsap_lsp_text_edit edits[] = {
+        { .range = {{0, 8}, {0, 9}}, .new_text = "z" },
+        { .range = {{0, 2}, {0, 3}}, .new_text = "first" },
+        { .range = {{0, 0}, {0, 0}}, .new_text = "prefix " },
+    };
+    assert(wsap_dispatch_apply_lsp_edits(&ide, ev, edits, 3));
+    assert(editor_document_revision(ev->doc) == revision + 1);
+    char *text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    assert(!strcmp(text, "prefix 😀first abc z"));
+    free(text);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&ev->cursors);
+    assert(cursor->anchor == 20 && cursor->head == 17);
+    assert(editor_document_undo(ev->doc, NULL));
+    text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    assert(!strcmp(text, source));
+    free(text);
+    const wsap_lsp_text_edit invalid[] = {
+        { .range = {{0, 0}, {0, 1}}, .new_text = "invalid surrogate" },
+        { .range = {{0, 2}, {0, 3}}, .new_text = "valid" },
+    };
+    revision = editor_document_revision(ev->doc);
+    assert(!wsap_dispatch_apply_lsp_edits(&ide, ev, invalid, 2));
+    assert(editor_document_revision(ev->doc) == revision && editor_document_can_redo(ev->doc));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_language_and_root(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    char paths[2][PATH_MAX], dirs[2][PATH_MAX], logs[2][PATH_MAX];
+    wsap_tab *tabs[2];
+    wsap_lsp_client *clients[2];
+    for (size_t i = 0; i < 2; ++i) {
+        test_path_join(dirs[i], sizeof(dirs[i]), root, i ? "root-b" : "root-a");
+        test_mkdir_p(dirs[i]);
+        test_path_join(paths[i], sizeof(paths[i]), dirs[i], "example.c");
+        test_path_join(logs[i], sizeof(logs[i]), dirs[i], "server.log");
+        test_write_string(paths[i], "int n;");
+        wsap_ide_open_folder(&ide, dirs[i]);
+        tabs[i] = wsap_ide_open_file(&ide, paths[i], 1, 1);
+        assert(tabs[i]);
+        const char *args[] = { "--fake-lsp", logs[i] };
+        assert(wsap_lsp_start(self_exe, args, 2, dirs[i], NULL, &clients[i]));
+        wsap_lsp_pool_slot *slot = &ide.lsp_pool[i];
+        slot->primary = clients[i];
+        slot->initialized = true;
+        slot->lang = strdup("c");
+        slot->name = strdup("fake");
+        slot->root = strdup(wsap_project_root_path(ide.project, i));
+    }
+    ide.settings.lsp_enabled = true;
+    for (size_t i = 0; i < 2; ++i) {
+        wsap_ide_activate_tab(&ide, ide.active_pane, i);
+        assert(ide.lsp == clients[i]);
+    }
+    wsap_editor_view_insert_text(tabs[0]->editor, "A", 1);
+    wsap_editor_view_insert_text(tabs[1]->editor, "B", 1);
+    for (size_t i = 0; i < 2; ++i) {
+        char *log = wait_log_contains(logs[i], "textDocument/didChange");
+        assert(strstr(log, i ? "Bint n;" : "Aint n;"));
+        assert(!strstr(log, i ? "root-a" : "root-b"));
+        free(log);
+    }
+    char *uri = wsap_lsp_path_to_uri(paths[1]);
+    wsap_lsp_diagnostic error = { .range = {{0, 0}, {0, 1}}, .severity = 1, .message = "example" };
+    wsap_ide_lsp_diagnostics_cb(uri, &error, 1, &ide.lsp_pool_cb_ctx[0][0]);
+    assert(!editor_diagnostics_count(tabs[1]->editor->diagnostics));
+    wsap_ide_lsp_diagnostics_cb(uri, &error, 1, &ide.lsp_pool_cb_ctx[1][0]);
+    assert(editor_diagnostics_count(tabs[1]->editor->diagnostics) == 1);
+    wsap_ide_set_active_language(&ide, WSAP_LANG_PLAIN);
+    assert(!ide.lsp && !editor_diagnostics_count(tabs[1]->editor->diagnostics));
+    wsap_ide_lsp_diagnostics_cb(uri, &error, 1, &ide.lsp_pool_cb_ctx[1][0]);
+    assert(!editor_diagnostics_count(tabs[1]->editor->diagnostics));
+    char *closed = wait_log_contains(logs[1], "textDocument/didClose");
+    free(closed);
+    wsap_ide_set_active_language(&ide, WSAP_LANG_C);
+    assert(ide.lsp == clients[1] && editor_document_modified(tabs[1]->editor->doc));
+    free(uri);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_command_origin(const char *root, const char *self_exe)
+{
+    char path[PATH_MAX], other[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "lookup.c");
+    test_path_join(other, sizeof(other), root, "elsewhere.c");
+    test_write_string(path, "int first;");
+    test_write_string(other, "int second;");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_tab *first = wsap_ide_open_file(&ide, path, 1, 1);
+    wsap_tab *second = wsap_ide_open_file(&ide, other, 1, 1);
+    assert(first && second);
+    wsap_pane *pane = ide.active_pane;
+    wsap_ide_activate_tab(&ide, pane, 0);
+    char *uri = wsap_lsp_path_to_uri(other);
+    const char *args[] = { "--fake-actions", uri };
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    free(uri);
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_HOVER, NULL));
+    wsap_ide_activate_tab(&ide, pane, 1);
+    pump(client, 1);
+    assert(!second->editor->popup_visible && !first->editor->popup_visible);
+    wsap_ide_activate_tab(&ide, pane, 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SHOW_SIGNATURE_HELP, NULL));
+    wsap_cursors_set(&first->editor->cursors, 1, 1);
+    pump(client, 1);
+    assert(!first->editor->popup_visible);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_GO_TO_DEFINITION_SPLIT, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_CANCEL, NULL));
+    pump(client, 1);
+    assert(ide.active_pane == pane && !wsap_ide_pane_at(&ide, 1));
+    wsap_dispatch_trigger_completion(&ide, 0, true);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_CANCEL, NULL));
+    pump(client, 1);
+    assert(!first->editor->popup_visible);
+
+    /* Requests in one window must survive commands in other windows. */
+    wsap_dispatch_trigger_completion(&ide, 0, true);
+    wsap_ide *windows = calloc(5, sizeof(*windows));
+    assert(windows);
+    for (size_t i = 0; i < 5; ++i) {
+        assert(wsap_ide_init(&windows[i], true));
+        assert(wsap_ide_open_new_file(&windows[i]));
+        assert(wsap_dispatch_action(&windows[i], WSAP_ACT_EDITOR_SHOW_SIGNATURE_HELP, NULL));
+    }
+    pump(client, 1);
+    assert(first->editor->popup_visible && first->editor->popup_item_count == 1);
+    for (size_t i = 0; i < 5; ++i) wsap_ide_destroy(&windows[i]);
+    free(windows);
+    wsap_editor_view_popup_dismiss(first->editor);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SHOW_SIGNATURE_HELP, NULL));
+    pump(client, 1);
+    assert(first->editor->popup_visible && strstr(first->editor->popup_title, "(1/2)"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SIGNATURE_HELP_NEXT, NULL));
+    assert(strstr(first->editor->popup_title, "(2/2)"));
+    wsap_editor_view_popup_dismiss(first->editor);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_GO_TO_DEFINITION_SPLIT, NULL));
+    pump(client, 1);
+    assert(ide.active_pane != pane && ide.active_pane->tab_count == 1);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
+    assert(wsap_cursors_primary_const(&wsap_ide_active_editor(&ide)->cursors)->head == 6);
     wsap_ide_destroy(&ide);
 }
 
@@ -630,9 +1219,9 @@ static void test_code_actions_of_both_servers(const char *root, const char *self
 
     bool has_primary = strcmp(primary, "none") != 0, has_aux = strcmp(aux, "none") != 0;
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_TOGGLE_CODE_ACTIONS, NULL));
-    pump(clients[1]);
+    pump(clients[1], 1);
     assert(ev->popup_visible == has_aux && !ide.toast_text[0]);
-    pump(clients[0]);
+    pump(clients[0], 1);
     assert(ev->popup_visible == (has_primary || has_aux));
     assert((strstr(ide.toast_text, "No code actions") != NULL) == !ev->popup_visible);
     assert(ev->popup_item_count == (size_t)has_primary + (size_t)has_aux || !ev->popup_visible);
@@ -643,10 +1232,10 @@ static void test_code_actions_of_both_servers(const char *root, const char *self
 
         /* A response that arrives after the menu closed does not reopen it. */
         assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_TOGGLE_CODE_ACTIONS, NULL));
-        pump(clients[1]);
+        pump(clients[1], 1);
         assert(ev->popup_visible);
         wsap_editor_view_popup_dismiss(ev);
-        pump(clients[0]);
+        pump(clients[0], 1);
         assert(!ev->popup_visible);
     }
     wsap_ide_destroy(&ide);
@@ -673,8 +1262,14 @@ int main(int argc, char **argv)
     test_focus_state();
     test_workspace_symbols_uses_typed_args(root);
     test_vim_definition(root, self_exe);
+    test_edit_group();
+    test_language_and_root(root, self_exe);
+    test_command_origin(root, self_exe);
     test_restart_clears_pool(root, self_exe);
     test_edit_notifications(root, self_exe);
+    test_outline_delivery(root, self_exe);
+    test_doc_feature_delivery(root, self_exe);
+    test_diagnostic_refresh(root, self_exe);
     test_rename_uses_typed_args(root, self_exe);
     test_code_actions_of_both_servers(root, self_exe, "Organize", "Fix");
     test_code_actions_of_both_servers(root, self_exe, "none", "Fix");

@@ -24,11 +24,14 @@ void editor_document_destroy(struct editor_document *document);
 bool editor_document_open(struct editor_document *document, const char *path);
 /* Reloads an existing file. On failure, including deletion, keeps the buffer. */
 bool editor_document_reload(struct editor_document *document);
+/* Follows a file move without reloading text or clearing undo history. The
+ * next save still checks the disk version seen before the move. Returns
+ * false without changing the binding if the new path cannot be copied. */
+bool editor_document_moved(struct editor_document *document, const char *new_path);
 
 const char *editor_document_path(const struct editor_document *document);
-/* A count that changes with each change of the text: an edit, an undo, a
- * redo, a load, and a restore. A caller compares two reads to find a text
- * change. */
+/* Returns a counter that changes on edits, undo, redo, load, restore, and
+ * changes to the encoding or byte order mark. */
 uint64_t editor_document_revision(const struct editor_document *document);
 const struct editor_text *editor_document_text(const struct editor_document *document);
 
@@ -42,6 +45,8 @@ void editor_document_set_snippets(struct editor_document *document,
 /* How the file holds the text. The document text stays UTF-8, and a save
  * converts it back. A load sets it from the byte order mark or the bytes. */
 struct editor_encoding_info editor_document_encoding(const struct editor_document *document);
+/* Sets the encoding for the next save. Ignores unknown encodings and
+ * suppresses the byte order mark for single-byte encodings. */
 void editor_document_set_encoding(struct editor_document *document,
                                  struct editor_encoding_info encoding);
 
@@ -52,9 +57,10 @@ bool editor_document_replace(struct editor_document *document, uint64_t offset,
                              size_t insert_length);
 bool editor_document_insert(struct editor_document *document, uint64_t offset,
                             const char *bytes, size_t length);
-/* Insert in ascending original byte-offset order with one revision and undo step. */
-bool editor_document_insert_many(struct editor_document *document,
-                                 const struct editor_insertion *items, size_t count);
+/* Applies nonoverlapping edits in ascending original byte order, recording
+ * one revision and undo step. The caller retains the input buffers. */
+bool editor_document_replace_many(struct editor_document *document,
+                                 const struct editor_replacement *items, size_t count);
 bool editor_document_delete(struct editor_document *document, uint64_t offset,
                             uint64_t length);
 
@@ -66,7 +72,8 @@ bool editor_document_redo(struct editor_document *document,
                           struct editor_edit_range *range);
 bool editor_document_can_undo(const struct editor_document *document);
 bool editor_document_can_redo(const struct editor_document *document);
-/* True when the text differs from the last load or save. */
+/* Returns true when the text, encoding, or byte order mark differs from
+ * the last load or successful save. */
 bool editor_document_modified(const struct editor_document *document);
 
 /* True when the load could not keep every byte of the file. The text holds
@@ -91,11 +98,16 @@ bool editor_document_save(struct editor_document *document);
  * causes another ESTALE instead of overwriting that newer version. */
 bool editor_document_save_confirmed(struct editor_document *document,
                                     const struct editor_file_state *confirmed);
-/* Writes the text to the file at `path`, as editor_document_save does, and
- * makes `path` the document path. On failure the document keeps its old
- * path, and errno holds the cause. */
+/* Writes the text to path, replacing any existing file without a version
+ * check. Only a successful write changes the document path and saved state. */
 bool editor_document_save_as(struct editor_document *document,
                              const char *path);
+/* Saves at path if its disk version matches expected. An absent version
+ * requires a new file. A mismatch sets errno to ESTALE and preserves the
+ * document path and saved state. */
+bool editor_document_save_as_checked(struct editor_document *document,
+                                     const char *path,
+                                     const struct editor_file_state *expected);
 /* True when the file changed on disk since the last load or save. */
 bool editor_document_disk_changed(const struct editor_document *document);
 

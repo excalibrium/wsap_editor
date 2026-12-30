@@ -81,6 +81,7 @@ static void update_cell_metrics(wsap_terminal_view *view)
             return;
         }
     }
+    if (view->grid_metrics_valid) view->mono.size_px = 0;
     view->grid_metrics_valid = false;
     if (!wsap_mono_sync(&view->mono, &view->widget, view->fonts, view->font_size_px)) return;
     view->scroll_remainder = (wui_tk_vec2f){0};
@@ -96,7 +97,7 @@ static void update_cell_metrics(wsap_terminal_view *view)
 
 static int col_to_x(const wsap_terminal_view *view, int col)
 {
-    if (view->grid_enabled && view->cell_w > 0) {
+    if (view->grid_metrics_valid && view->cell_w > 0) {
         return view->pad_x + col * view->cell_w;
     }
     return view->pad_x + (int)((float)col * view->mono.advance + 0.5f);
@@ -107,7 +108,7 @@ static int col_to_x(const wsap_terminal_view *view, int col)
 static int x_to_col(const wsap_terminal_view *view, int x)
 {
     if (x <= view->pad_x) return 0;
-    if (view->grid_enabled && view->cell_w > 0) {
+    if (view->grid_metrics_valid && view->cell_w > 0) {
         return (x - view->pad_x) / view->cell_w;
     }
     int col = (int)((float)(x - view->pad_x) / view->mono.advance);
@@ -182,6 +183,15 @@ static uint32_t key_event_cp(const wui_tk_key_event *k)
     return cp;
 }
 
+static void set_search_target(wsap_terminal_view *view, bool open)
+{
+#ifdef WUI_TK_HAS_CANCEL_PASTE
+    /* The Find field and shell share a widget. A delayed Find paste must
+     * never reach the shell after the user closes Find. */
+    if (view->search_open != open) wui_tk_widget_cancel_paste(&view->widget);
+#endif
+    view->search_open = open;
+}
 
 static bool handle_vi_char(wsap_terminal_view *view, uint32_t cp, bool ctrl)
 {
@@ -228,8 +238,9 @@ static bool handle_vi_char(wsap_terminal_view *view, uint32_t cp, bool ctrl)
         wsap_term_vi_set_visual(view->term, view->term->vi_visual == 2 ? 0 : 2);
         return true;
     case '/':
+        view->search_retained = false;
         view->search_from_vi = true;
-        view->search_open = true;
+        set_search_target(view, true);
         view->search_selected = false;
         view->search_closing = false;
         view->search_anim_active = true;
@@ -239,6 +250,8 @@ static bool handle_vi_char(wsap_terminal_view *view, uint32_t cp, bool ctrl)
         view->search_query_len = 0u;
         view->search_match_count = 0u;
         view->search_current = 0u;
+        view->search_truncated = false;
+        view->search_hover_btn = 0;
         return true;
     case 'n': wsap_terminal_view_search_step(view, 1); return true;
     case 'N': wsap_terminal_view_search_step(view, -1); return true;
@@ -944,9 +957,12 @@ static bool term_render_cache_prepare(wsap_terminal_view *view,
     return true;
 }
 
-static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest)
+static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest,
+                                const struct wsap_vtcore_view *snapshot)
 {
-    if (!view || !view->term) {
+    if (!view || !view->term || (!view->search_open && !view->search_retained)) return;
+    if (view->search_retained && !view->term->vi_mode) {
+        wsap_terminal_view_set_search_open(view, false);
         return;
     }
     if (view->search_query_len == 0u || view->search_query[0] == '\0') {
@@ -955,6 +971,13 @@ static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest)
         view->search_truncated = false;
         return;
     }
+    if (!snapshot) {
+        const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(view->term);
+        if (snap) snapshot = wsap_vtcore_snapshot_view(snap);
+    }
+    /* The viewport can stay still while output arrives below a scrolled view. */
+    if (!jump_to_nearest && snapshot && view->search_version == snapshot->version &&
+        view->search_feed_seq == view->term->snapshot_feed_seq) return;
     if (!view->search_matches) {
         view->search_matches = malloc(TERM_SEARCH_MAX_MATCHES * sizeof(*view->search_matches));
         if (!view->search_matches) {
@@ -963,6 +986,8 @@ static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest)
         }
         view->search_match_cap = TERM_SEARCH_MAX_MATCHES;
     }
+    view->search_version = snapshot ? snapshot->version : UINT64_MAX;
+    view->search_feed_seq = view->term->snapshot_feed_seq;
     view->search_match_count = wsap_term_search_scrollback(
         view->term, view->search_query, false,
         view->search_matches, view->search_match_cap,
@@ -996,7 +1021,10 @@ static void term_search_refresh(wsap_terminal_view *view, bool jump_to_nearest)
 
 void wsap_terminal_view_search_step(wsap_terminal_view *view, int delta)
 {
-    if (!view || !view->term || view->search_match_count == 0u) {
+    if (!view || !view->term) return;
+    term_search_refresh(view, false, NULL);
+    if (!view->search_match_count) {
+        wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         return;
     }
     if (delta >= 0) {
@@ -1698,6 +1726,25 @@ static uint32_t blend_over_opaque(wui_tk_color src, uint32_t dst_argb)
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
+static void clear_hover_link(wsap_terminal_view *view);
+
+static bool layout_term_scrollbar(wsap_terminal_view *view, int rows)
+{
+    wui_tk_rect2i bounds = { 0, 0, view->widget.bounds.width, view->widget.bounds.height };
+    struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(view->term->core);
+    if (wsap_term_mouse_reporting(view->term)) sb.total = 0;
+    /* History offsets count up from the live screen. Only the terminal margin
+     * should accept clicks on the track. */
+    wsap_scrollbar *bar = &view->scrollbar;
+    bool changed = wsap_scrollbar_layout(bar, &view->widget, bounds, false, rows,
+                                         (double)rows + sb.total, sb.total - sb.offset);
+    if (bar->track.width > view->pad_x) {
+        bar->track.x += bar->track.width - view->pad_x;
+        bar->track.width = view->pad_x;
+    }
+    return changed;
+}
+
 static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 {
     wsap_terminal_view *view = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
@@ -1720,6 +1767,12 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         return;
     }
 
+    term_search_refresh(view, false, v);
+    if (view->hover_link_valid && !view->link_pressed &&
+        (view->hover_link_version != v->version || view->hover_link_offset != v->scroll_offset)) {
+        clear_hover_link(view);
+    }
+
     int cw = view->cell_w;
     int ch = view->cell_h;
     int pad_x = view->pad_x;
@@ -1727,7 +1780,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     float scale = view->mono.scale;
     int stroke = wui_tk_px(scale, 1);
     int thick = wui_tk_px(scale, 2);
-    bool use_grid_slot = view->grid_enabled &&
+    bool use_grid_slot = view->grid_enabled && view->grid_metrics_valid &&
                          view->grid_slot != WSAP_TERM_GRID_SLOT_NONE &&
                          cw > 0 && ch > 0;
     bool active = wsap_caret_active(&view->caret, widget);
@@ -1919,16 +1972,8 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
         }
     }
 
-    /* Keep the thumb in the margin on both the grid and text rendering paths.
-     * History offsets count up from the live screen, unlike the scrollbar. */
-    struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(view->term->core);
-    if (wsap_term_mouse_reporting(view->term)) sb.total = 0;
-    wsap_scrollbar_paint(&view->scrollbar, paint, th, bounds, false, v->size.y,
-                         (float)v->size.y + sb.total, sb.total - sb.offset);
-    if (view->scrollbar.track.width > pad_x) {
-        view->scrollbar.track.x += view->scrollbar.track.width - pad_x;
-        view->scrollbar.track.width = pad_x;
-    }
+    layout_term_scrollbar(view, v->size.y);
+    wsap_scrollbar_paint_thumb(&view->scrollbar, paint, th);
 
     if (view->search_open || view->search_closing) {
         paint_search_bar(view, paint, bounds, th, cw, ch);
@@ -2050,7 +2095,7 @@ static void search_query_backspace(wsap_terminal_view *view)
     }
     view->search_query[i] = '\0';
     view->search_query_len = i;
-    term_search_refresh(view, true);
+    term_search_refresh(view, true, NULL);
 }
 
 static void search_query_append(wsap_terminal_view *view, const char *utf8, size_t len)
@@ -2069,7 +2114,7 @@ static void search_query_append(wsap_terminal_view *view, const char *utf8, size
     view->search_selected = false;
     view->search_query_len = start + wrote;
     view->search_query[view->search_query_len] = '\0';
-    term_search_refresh(view, true);
+    term_search_refresh(view, true, NULL);
 }
 
 static bool same_link(const wsap_terminal_link *a, const wsap_terminal_link *b)
@@ -2120,36 +2165,41 @@ static bool update_hover_link(wsap_terminal_view *view, int col, int row, bool m
     return true;
 }
 
-static void apply_drag_autoscroll(wsap_terminal_view *view, wui_tk_vec2i pos)
+static int selection_scroll(const wsap_terminal_view *view, int y)
 {
     int ch = view->cell_h;
-    int rows = view->term->rows > 0 ? view->term->rows : 1;
-    int top_y = view->widget.bounds.y + view->pad_y;
-    int bot_y = top_y + rows * ch;
-    int dir = 0;
-    int delta_px = 0;
-    if (pos.y < top_y) {
-        dir = 1;
-        delta_px = top_y - pos.y;
-    } else if (pos.y >= bot_y) {
-        dir = -1;
-        delta_px = pos.y - bot_y + 1;
-    }
-    if (dir == 0) {
-        return;
-    }
-    int lines = 1 + delta_px / (ch * 2);
-    if (lines > 3) lines = 3;
-    wsap_term_scroll_lines(view->term, dir * lines);
-    int edge_row = (dir > 0) ? 0 : (rows - 1);
+    int64_t top = (int64_t)view->widget.bounds.y + view->pad_y;
+    int64_t bottom = top + (int64_t)wui_tk_max_i32(1, view->term->rows) * ch;
+    if (y >= top && y < bottom) return 0;
+    int64_t distance = y < top ? top - y : y - bottom + 1;
+    int lines = wui_tk_min_i32(3, 1 + (int)(distance / (ch * 2)));
+    return y < top ? lines : -lines;
+}
+
+static void extend_selection(wsap_terminal_view *view, int row, int scroll, uint64_t now_ms)
+{
     if (!view->sel_drag_started) {
+        if (!scroll && view->sel_last_col == view->sel_anchor_col && row == view->sel_anchor_row &&
+            view->sel_last_right_half == view->sel_anchor_right_half) return;
+        clear_hover_link(view);
         wsap_term_select_start(view->term, view->sel_anchor_col, view->sel_anchor_row,
                                view->sel_anchor_right_half, WSAP_VTCORE_SELECT_CELL);
         view->sel_drag_started = true;
     }
-    wsap_term_select_extend(view->term, view->sel_last_col, edge_row,
-                            view->sel_last_right_half);
+    if (scroll) {
+        wsap_term_scroll_lines(view->term, scroll);
+        row = scroll > 0 ? 0 : wui_tk_max_i32(0, view->term->rows - 1);
+        view->next_autoscroll_ms = now_ms + TERM_AUTOSCROLL_MS;
+    }
+    wsap_term_select_extend(view->term, view->sel_last_col, row, view->sel_last_right_half);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+static void end_selection(wsap_terminal_view *view)
+{
+    if (view->selecting) wui_tk_widget_release_pointer(&view->widget);
+    view->selecting = view->sel_drag_started = view->link_pressed = false;
+    view->next_autoscroll_ms = 0;
 }
 
 static enum wsap_vtcore_mouse_button map_mouse_btn(uint8_t btn)
@@ -2175,19 +2225,30 @@ static bool term_scrollbar_event(wsap_terminal_view *view, const wui_tk_ui_event
 {
     wui_tk_widget *widget = &view->widget;
     wsap_scrollbar *bar = &view->scrollbar;
+    if (bar->track.width && wsap_term_mouse_reporting(view->term)) {
+        bool dragging = bar->dragging;
+        wsap_scrollbar_reset(bar, widget);
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        return dragging && ev->kind == WUI_TK_EVENT_POINTER;
+    }
     if (!bar->dragging) {
         if (ev->kind != WUI_TK_EVENT_POINTER || ev->data.pointer.kind == WUI_TK_POINTER_SCROLL ||
             view->selecting) return false;
         wui_tk_vec2i pos = wui_tk_widget_to_local(widget, ev->data.pointer.pos);
         if (!bar->hover && !wui_tk_rect2i_contains(bar->track, pos)) return false;
-        if (view->search_open && wui_tk_rect2i_contains(view->search_bar_rect, pos)) return false;
-        if (wsap_term_mouse_reporting(view->term)) return false;
+        if (view->search_open && wui_tk_rect2i_contains(view->search_bar_rect, pos)) {
+            if (bar->hover) {
+                bar->hover = false;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
+            return false;
+        }
     }
     struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(view->term->core);
-    float offset = sb.total - sb.offset;
+    double offset = sb.total - sb.offset;
     if (!wsap_scrollbar_event(bar, widget, ev, &offset)) return false;
     if (ev->data.pointer.kind == WUI_TK_POINTER_PRESS) wui_tk_widget_focus(widget);
-    int delta = sb.total - sb.offset - (int)roundf(offset);
+    int delta = sb.total - sb.offset - (int)round(offset);
     if (delta) {
         wsap_term_scroll_lines(view->term, delta);
         view->scroll_remainder.y = 0;
@@ -2207,8 +2268,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     int ch = view->cell_h;
     switch (ev->kind) {
     case WUI_TK_EVENT_CAPTURE_LOST:
-        view->selecting = view->link_pressed = false;
-        view->next_autoscroll_ms = 0;
+        end_selection(view);
         return false;
     case WUI_TK_EVENT_FOCUS_IN:
     case WUI_TK_EVENT_FOCUS_OUT:
@@ -2322,11 +2382,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return false;
             }
             if (p->button == WUI_TK_POINTER_BUTTON_MIDDLE) {
-                if (view->on_paste_request) {
-                    view->on_paste_request(view->cb_ud, view, true);
-                    return true;
-                }
-                return false;
+                return wsap_terminal_view_request_paste(view, true);
             }
             if (p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
                 uint64_t dt = ev->time_ms >= view->last_click_ms
@@ -2372,6 +2428,15 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             return false;
         }
+        bool release = p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY;
+        if (view->selecting && (p->kind == WUI_TK_POINTER_MOTION ||
+                                (release && !wui_tk_vec2i_eq(p->pos, view->sel_last_pos)))) {
+            view->sel_last_pos = p->pos;
+            view->sel_last_col = col;
+            view->sel_last_right_half = right_half;
+            extend_selection(view, row, selection_scroll(view, p->pos.y), ev->time_ms);
+            if (!release) return true;
+        }
         if (p->kind == WUI_TK_POINTER_MOTION) {
             wui_tk_vec2i local_pos = { p->pos.x - widget->bounds.x, p->pos.y - widget->bounds.y };
             if (view->search_open) {
@@ -2383,34 +2448,6 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     view->search_hover_btn = hb;
                     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
                 }
-            }
-            if (view->selecting) {
-                view->sel_last_pos = p->pos;
-                view->sel_last_col = col;
-                view->sel_last_right_half = right_half;
-                if (!view->sel_drag_started) {
-                    if (col == view->sel_anchor_col && row == view->sel_anchor_row &&
-                        right_half == view->sel_anchor_right_half) {
-                        return true;
-                    }
-                    clear_hover_link(view);
-                    wsap_term_select_start(view->term, view->sel_anchor_col,
-                                           view->sel_anchor_row,
-                                           view->sel_anchor_right_half,
-                                           WSAP_VTCORE_SELECT_CELL);
-                    view->sel_drag_started = true;
-                }
-                int rows = view->term->rows > 0 ? view->term->rows : 1;
-                int top_y = widget->bounds.y + view->pad_y;
-                int bot_y = top_y + rows * ch;
-                if (p->pos.y < top_y || p->pos.y >= bot_y) {
-                    apply_drag_autoscroll(view, p->pos);
-                    view->next_autoscroll_ms = ev->time_ms + TERM_AUTOSCROLL_MS;
-                } else {
-                    wsap_term_select_extend(view->term, col, row, right_half);
-                    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-                }
-                return true;
             }
             if (view->search_open && wui_tk_rect2i_contains(view->search_bar_rect, local_pos)) {
                 clear_hover_link(view);
@@ -2436,9 +2473,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 bool follow = view->link_pressed && !view->sel_drag_started &&
                     view->hover_link_valid && detect_link_at(view, link_col, row, &link) &&
                     same_link(&link, &view->hover_link);
-                view->selecting = view->link_pressed = false;
-                view->next_autoscroll_ms = 0u;
-                wui_tk_widget_release_pointer(widget);
+                end_selection(view);
                 if (follow) {
                     view->click_count = 0;
                     if (link.is_url) {
@@ -2483,19 +2518,20 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return true;
             }
             if (k->key == WUI_TK_UI_KEY_ENTER || k->key == WUI_TK_UI_KEY_KP_ENTER) {
-                if (view->search_match_count > 0u) {
-                    if (view->search_from_vi) {
+                if (view->search_from_vi) {
+                    term_search_refresh(view, false, NULL);
+                    if (view->search_match_count) {
                         const struct wsap_term_match *m = &view->search_matches[view->search_current];
                         wsap_term_vi_goto_hist(view->term, m->hist_row, m->start_col);
-                        view->search_open = false;
-                        view->search_from_vi = false;
-                        view->search_hover_btn = 0;
-                    } else {
-                        wsap_terminal_view_search_step(view, shift ? -1 : 1);
                     }
-                } else if (view->search_from_vi) {
-                    view->search_open = false;
+                    view->search_retained = view->search_query_len > 0;
+                    set_search_target(view, false);
                     view->search_from_vi = false;
+                    view->search_hover_btn = 0;
+                    view->search_anim_active = false;
+                    view->search_anim = 0;
+                } else {
+                    wsap_terminal_view_search_step(view, shift ? -1 : 1);
                 }
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
                 return true;
@@ -2659,15 +2695,10 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     if (view->selecting) {
-        int ch = view->cell_h;
-        int rows = view->term->rows > 0 ? view->term->rows : 1;
-        int top_y = widget->bounds.y + view->pad_y;
-        int bot_y = top_y + rows * ch;
-        if (view->sel_last_pos.y < top_y || view->sel_last_pos.y >= bot_y) {
-            if (view->next_autoscroll_ms == 0u || now_ms >= view->next_autoscroll_ms) {
-                apply_drag_autoscroll(view, view->sel_last_pos);
-                view->next_autoscroll_ms = now_ms + TERM_AUTOSCROLL_MS;
-            }
+        int scroll = selection_scroll(view, view->sel_last_pos.y);
+        if (scroll) {
+            if (!view->next_autoscroll_ms || now_ms >= view->next_autoscroll_ms)
+                extend_selection(view, 0, scroll, now_ms);
             if (next == 0u || view->next_autoscroll_ms < next) {
                 next = view->next_autoscroll_ms;
             }
@@ -2807,13 +2838,31 @@ void wsap_terminal_view_sync_size(wsap_terminal_view *view)
     update_cell_metrics(view);
     struct wsap_term *term = view->term;
     wui_tk_rect2i bounds = view->widget.bounds;
-    if (!term || bounds.width <= 0 || bounds.height <= 0) return;
+    if (!term || bounds.width <= 0 || bounds.height <= 0) {
+        wsap_scrollbar_reset(&view->scrollbar, &view->widget);
+        end_selection(view);
+        return;
+    }
     int cols = wui_tk_max_i32(10, x_to_col(view, bounds.width - view->pad_x));
     int rows = wui_tk_max_i32(4, (bounds.height - 2 * view->pad_y) / view->cell_h);
     if (cols != term->cols || rows != term->rows ||
         view->cell_w != term->cell_w || view->cell_h != term->cell_h) {
-        wsap_term_resize(term, cols, rows, view->cell_w, view->cell_h);
+        if (!wsap_term_resize(term, cols, rows, view->cell_w, view->cell_h)) return;
+        view->search_version = UINT64_MAX;
+        view->search_hover_btn = 0;
+        clear_hover_link(view);
+        view->click_count = 0;
+        end_selection(view);
     }
+    if (layout_term_scrollbar(view, term->rows))
+        wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+bool wsap_terminal_view_request_paste(wsap_terminal_view *view, bool primary)
+{
+    if (!view || !wui_tk_widget_has_focus(&view->widget)) return false;
+    wui_tk_surface *surface = wui_tk_widget_surface(&view->widget);
+    return primary ? wui_tk_surface_paste_primary(surface) : wui_tk_surface_paste_text(surface);
 }
 
 void wsap_terminal_view_paste(wsap_terminal_view *view,
@@ -2870,11 +2919,12 @@ void wsap_terminal_view_set_search_open(struct wsap_terminal_view *tv,
         return;
     }
     tv->search_hover_btn = 0;
+    tv->search_retained = false;
+    tv->search_from_vi = false;
     tv->search_selected = open && tv->search_query_len > 0u;
     if (!open) {
         bool was_open = tv->search_open;
-        tv->search_open = false;
-        tv->search_from_vi = false;
+        set_search_target(tv, false);
         tv->search_match_count = 0u;
         tv->search_current = 0u;
         tv->search_truncated = false;
@@ -2888,7 +2938,7 @@ void wsap_terminal_view_set_search_open(struct wsap_terminal_view *tv,
             tv->search_anim = 0.0f;
         }
     } else {
-        tv->search_open = true;
+        set_search_target(tv, true);
         tv->search_closing = false;
         tv->search_anim_active = true;
         tv->search_anim_start_ms = 0u;
@@ -2896,7 +2946,7 @@ void wsap_terminal_view_set_search_open(struct wsap_terminal_view *tv,
             tv->search_anim = 0.2f;
         }
         if (tv->search_query_len > 0u) {
-            term_search_refresh(tv, true);
+            term_search_refresh(tv, true, NULL);
         }
     }
     wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -2914,116 +2964,91 @@ void wsap_terminal_view_send_text(struct wsap_terminal_view *tv,
     wsap_terminal_view_paste(tv, utf8, len);
 }
 
-void wsap_terminal_view_set_active(struct wsap_terminal_view *tv, bool active)
+static void set_split_state(wsap_terminal_view *tv, bool split, bool active)
 {
-    if (!tv) {
-        return;
-    }
-    if (tv->has_split_state && tv->is_active_pane == active) {
-        return;
-    }
-    tv->has_split_state = true;
+    if (!tv || (tv->has_split_state == split && tv->is_active_pane == active)) return;
+    tv->has_split_state = split;
     tv->is_active_pane = active;
     wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-static void collect_visible_term_views(wui_tk_widget *w,
-                                       wsap_terminal_view **out,
-                                       size_t *count,
-                                       size_t cap)
+void wsap_terminal_view_set_active(struct wsap_terminal_view *tv, bool active)
 {
-    if (!w || *count >= cap || wui_tk_widget_is_destroyed(w) ||
-        wui_tk_widget_is_hidden(w)) {
-        return;
-    }
+    set_split_state(tv, true, active);
+}
+
+void wsap_terminal_view_clear_split(wsap_terminal_view *view)
+{
+    set_split_state(view, false, true);
+}
+
+static void use_text_rendering(wsap_terminal_view *tv)
+{
+    if (!tv->grid_enabled && tv->grid_slot == WSAP_TERM_GRID_SLOT_NONE) return;
+    tv->grid_enabled = false;
+    tv->grid_slot = WSAP_TERM_GRID_SLOT_NONE;
+    wsap_terminal_view_sync_size(tv);
+    wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+struct grid_slots {
+    wsap_terminal_view *assigned[WSAP_TERM_MAX_GRID_SLOTS];
+    wsap_terminal_view *waiting[WSAP_TERM_MAX_GRID_SLOTS];
+    size_t count;
+};
+
+/* Existing visible slots have priority. Every other visible view must switch
+ * back to text if its old slot was claimed while the view was hidden. */
+static void collect_visible_term_views(wui_tk_widget *w, struct grid_slots *slots)
+{
+    if (!w || wui_tk_widget_is_destroyed(w) || wui_tk_widget_is_hidden(w)) return;
     if (w->ops == &WSAP_TERMINAL_VIEW_OPS) {
         wsap_terminal_view *tv = WUI_TK_CONTAINER_OF(w, wsap_terminal_view, widget);
-        if (tv->fonts) {
-            out[(*count)++] = tv;
+        uint32_t prev = tv->grid_slot;
+        if (!tv->fonts || !tv->term || w->bounds.width <= 0 || w->bounds.height <= 0) {
+            use_text_rendering(tv);
+        } else if (prev < WSAP_TERM_MAX_GRID_SLOTS && !slots->assigned[prev]) {
+            slots->assigned[prev] = tv;
+        } else if (slots->count < WSAP_TERM_MAX_GRID_SLOTS) {
+            slots->waiting[slots->count++] = tv;
+        } else {
+            use_text_rendering(tv);
         }
         return;
     }
     for (wui_tk_widget *child = w->first_child; child; child = child->next_sibling) {
-        collect_visible_term_views(child, out, count, cap);
-        if (*count >= cap) {
-            return;
-        }
+        collect_visible_term_views(child, slots);
     }
 }
 
 void wsap_terminal_view_collect_grids(wui_tk_widget *root,
                                       wsap_term_grid_batch *batch)
 {
-    if (!batch) {
-        return;
-    }
+    if (!batch) return;
     memset(batch, 0, sizeof(*batch));
-    if (!root) {
-        return;
+    struct grid_slots slots = {0};
+    collect_visible_term_views(root, &slots);
+    size_t next = 0u;
+    for (uint32_t i = 0; i < WSAP_TERM_MAX_GRID_SLOTS && next < slots.count; i++) {
+        if (!slots.assigned[i]) slots.assigned[i] = slots.waiting[next++];
     }
-    wsap_terminal_view *found[WSAP_TERM_MAX_GRID_SLOTS * 2u];
-    size_t n = 0u;
-    collect_visible_term_views(root, found, &n, sizeof(found) / sizeof(found[0]));
-    if (n == 0u) {
-        return;
-    }
-
-    bool used[WSAP_TERM_MAX_GRID_SLOTS] = {0};
-    uint32_t assigned[WSAP_TERM_MAX_GRID_SLOTS * 2u];
-    for (size_t i = 0u; i < n; i++) {
-        assigned[i] = WSAP_TERM_GRID_SLOT_NONE;
-        uint32_t prev = found[i]->grid_slot;
-        if (prev < WSAP_TERM_MAX_GRID_SLOTS && !used[prev]) {
-            used[prev] = true;
-            assigned[i] = prev;
-        }
-    }
-    for (size_t i = 0u; i < n; i++) {
-        if (assigned[i] != WSAP_TERM_GRID_SLOT_NONE) {
-            continue;
-        }
-        for (uint32_t s = 0u; s < WSAP_TERM_MAX_GRID_SLOTS; s++) {
-            if (!used[s]) {
-                used[s] = true;
-                assigned[i] = s;
-                break;
-            }
-        }
-    }
+    while (next < slots.count) use_text_rendering(slots.waiting[next++]);
 
     uint32_t max_slot_plus_one = 0u;
-    for (size_t i = 0u; i < n; i++) {
-        wsap_terminal_view *tv = found[i];
-        uint32_t slot = assigned[i];
-        if (slot == WSAP_TERM_GRID_SLOT_NONE) {
-            if (tv->grid_slot != WSAP_TERM_GRID_SLOT_NONE) {
-                tv->grid_slot = WSAP_TERM_GRID_SLOT_NONE;
-                wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
-            continue;
-        }
-        bool was_enabled = tv->grid_enabled;
-        uint32_t prev_slot = tv->grid_slot;
-        bool changed = !was_enabled || prev_slot != slot;
+    for (uint32_t slot = 0; slot < WSAP_TERM_MAX_GRID_SLOTS; slot++) {
+        wsap_terminal_view *tv = slots.assigned[slot];
+        if (!tv) continue;
+        bool changed = !tv->grid_enabled || tv->grid_slot != slot;
+        uint64_t epoch = tv->grid_font_epoch;
         tv->grid_enabled = true;
         tv->grid_slot = slot;
-        if (changed) {
-            wsap_terminal_view_sync_size(tv);
-            wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        } else {
-            update_cell_metrics(tv);
-        }
+        wsap_terminal_view_sync_size(tv);
         if (!tv->grid_metrics_valid) {
-            tv->grid_enabled = false;
-            tv->grid_slot = WSAP_TERM_GRID_SLOT_NONE;
-            if (was_enabled) {
-                wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
+            use_text_rendering(tv);
             continue;
         }
-        if (!tv->term || tv->widget.bounds.width <= 0 || tv->widget.bounds.height <= 0 ||
-            tv->cell_w <= 0 || tv->cell_h <= 0) {
-            continue;
+        if (changed || tv->grid_font_epoch != epoch) {
+            wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
         const struct wsap_vtcore_snapshot *snap = wsap_term_snapshot(tv->term);
         if (!snap) {
@@ -3041,7 +3066,7 @@ void wsap_terminal_view_collect_grids(wui_tk_widget *root,
         uint32_t def_bg = pal[WSAP_VTCORE_PALETTE_BG]
             ? (pal[WSAP_VTCORE_PALETTE_BG] | 0xFF000000u)
             : wui_tk_color_to_argb32(th->panel);
-        if (tv->last_margin_bg != def_bg) {
+        if (layout_term_scrollbar(tv, v->size.y) || tv->last_margin_bg != def_bg) {
             tv->last_margin_bg = def_bg;
             wui_tk_widget_invalidate_flags(&tv->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }

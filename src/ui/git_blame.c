@@ -195,13 +195,13 @@ bool wsap_tab_blame_pending(const wsap_tab *tab)
     return job && (job->due_ms || job->snapshot);
 }
 
-static bool poll_mappings(wsap_ide *ide, wsap_pane **panes, size_t count)
+static bool poll_mappings(wsap_ide *ide)
 {
     bool changed = false;
     uint64_t now = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0;
-    for (size_t i = 0; i < count; ++i) {
-        for (size_t j = 0; j < panes[i]->tab_count; ++j) {
-            wsap_tab *tab = panes[i]->tabs[j];
+    for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
+        for (size_t j = 0; j < leaf->pane->tab_count; ++j) {
+            wsap_tab *tab = leaf->pane->tabs[j];
             struct wsap_blame_job *job = tab->blame_cache;
             if (!job) continue;
             if (job->snapshot && atomic_load(&job->done)) {
@@ -281,10 +281,10 @@ void wsap_ide_request_blame(wsap_ide *ide)
     wsap_blame_job_release(job);
 }
 
-bool wsap_ide_poll_blame(wsap_ide *ide, wsap_pane **panes, size_t count)
+bool wsap_ide_poll_blame(wsap_ide *ide)
 {
     if (!ide) return false;
-    bool changed = poll_mappings(ide, panes, count);
+    bool changed = poll_mappings(ide);
     struct wsap_blame_job *job = ide->blame_job;
     if (!job || !atomic_load(&job->done)) return changed;
     ide->blame_job = NULL;
@@ -293,9 +293,10 @@ bool wsap_ide_poll_blame(wsap_ide *ide, wsap_pane **panes, size_t count)
     wsap_tab *target = NULL;
     if (same_revision(job, ide->git)) {
         if (matches_tab(job, active)) target = active;
-        for (size_t i = 0; !target && i < count; i++) {
-            for (size_t j = 0; j < panes[i]->tab_count; j++) {
-                wsap_tab *tab = panes[i]->tabs[j];
+        for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf && !target;
+             leaf = wsap_pane_next_leaf(leaf)) {
+            for (size_t j = 0; j < leaf->pane->tab_count; j++) {
+                wsap_tab *tab = leaf->pane->tabs[j];
                 if (matches_tab(job, tab)) {
                     target = tab;
                     break;

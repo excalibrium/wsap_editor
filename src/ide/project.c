@@ -29,12 +29,38 @@ typedef enum undo_op_kind {
     UNDO_COPY,
 } undo_op_kind;
 
+typedef struct file_identity {
+    dev_t device;
+    ino_t inode;
+    mode_t type;
+} file_identity;
+
+typedef struct copied_file {
+    char *path;
+    file_identity id;
+    struct timespec mtime;
+    off_t size;
+    size_t children;
+} copied_file;
+
+typedef struct copy_list {
+    copied_file *items;
+    size_t count, cap;
+} copy_list;
+
 typedef struct undo_record {
     undo_op_kind kind;
     char *src;
     char *dst;
     bool is_dir;
+    file_identity id;
+    copy_list copied;
 } undo_record;
+
+typedef struct undo_stack {
+    undo_record *items;
+    size_t count, cap;
+} undo_stack;
 
 typedef struct str_set {
     char **items;
@@ -50,20 +76,18 @@ struct wsap_project {
     wsap_project_entry *entries;
     size_t entry_count;
     size_t entry_cap;
+    size_t *selected;
 
     str_set expanded;
     str_set marked;
 
     char *clipboard_path;
+    file_identity clipboard_id;
     bool clipboard_is_cut;
+    wsap_project_move_cb on_move;
+    void *move_user;
 
-    undo_record *undo_stack;
-    size_t undo_count;
-    size_t undo_cap;
-
-    undo_record *redo_stack;
-    size_t redo_count;
-    size_t redo_cap;
+    undo_stack undo, redo;
 };
 
 static char *dup_str_n(const char *s, size_t n)
@@ -122,6 +146,12 @@ static char *path_join(const char *dir, const char *name)
     memcpy(out + pos, name, nlen);
     out[pos + nlen] = '\0';
     return out;
+}
+
+char *wsap_project_resolve_path(const char *root, const char *path)
+{
+    if (!path || !*path) return dup_str(root ? root : path);
+    return root && *root && path[0] != '/' ? path_join(root, path) : dup_str(path);
 }
 
 static char *strip_trailing_slashes(const char *path)
@@ -207,83 +237,186 @@ static void set_remove(str_set *set, const char *s)
     }
 }
 
-static void set_rename_prefix(str_set *set, const char *old_p, const char *new_p)
+void wsap_project_set_move_callback(wsap_project *proj, wsap_project_move_cb cb, void *user)
 {
-    size_t olen = strlen(old_p);
-    for (size_t i = 0u; i < set->count; i++) {
-        if (strcmp(set->items[i], old_p) == 0) {
-            char *np = dup_str(new_p);
-            if (np) {
-                free(set->items[i]);
-                set->items[i] = np;
-            }
-        } else if (new_p && strncmp(set->items[i], old_p, olen) == 0 &&
-                   set->items[i][olen] == '/') {
-            const char *rest = set->items[i] + olen;
-            size_t nlen = strlen(new_p) + strlen(rest) + 1u;
-            char *np = malloc(nlen);
-            if (np) {
-                snprintf(np, nlen, "%s%s", new_p, rest);
-                free(set->items[i]);
-                set->items[i] = np;
-            }
-        }
-    }
+    if (!proj) return;
+    proj->on_move = cb;
+    proj->move_user = user;
 }
 
-/* ---------- Undo / redo stack helpers ---------- */
-
-static void undo_free_record(undo_record *r)
+char *wsap_project_moved_path(const char *path, const char *old_path,
+                              const char *new_path, bool directory)
 {
-    free(r->src);
-    free(r->dst);
-    r->src = NULL;
-    r->dst = NULL;
+    if (!path || !old_path || !*old_path || !new_path || !*new_path) return NULL;
+    size_t len = strlen(old_path);
+    while (len > 1 && old_path[len - 1] == '/') len--;
+    if (strncmp(path, old_path, len) || (path[len] && (!directory || path[len] != '/'))) return NULL;
+    if (!path[len]) return dup_str(new_path);
+    return path_join(new_path, path + len + 1);
 }
 
-static void undo_clear_stack(undo_record **stack, size_t *count, size_t *cap)
+static bool update_paths(char **paths, size_t count, const char *src, const char *dst, bool dir)
 {
-    for (size_t i = 0u; i < *count; i++) {
-        undo_free_record(&(*stack)[i]);
+    bool changed = false;
+    for (size_t i = 0; i < count; i++) {
+        char *path = wsap_project_moved_path(paths[i], src, dst, dir);
+        if (!path) continue;
+        free(paths[i]);
+        paths[i] = path;
+        changed = true;
     }
-    free(*stack);
-    *stack = NULL;
-    *count = 0u;
-    *cap = 0u;
+    return changed;
 }
 
-static bool undo_push_raw(undo_record **stack, size_t *count, size_t *cap,
-                          undo_op_kind kind, const char *src, const char *dst,
-                          bool is_dir)
+static bool finish_move(wsap_project *proj, const char *src, const char *dst, bool dir)
 {
-    if (*count == *cap) {
-        size_t ncap = *cap ? *cap * 2u : 16u;
-        undo_record *ns = realloc(*stack, ncap * sizeof(*ns));
-        if (!ns) {
-            return false;
-        }
-        *stack = ns;
-        *cap = ncap;
-    }
-    undo_record *r = &(*stack)[*count];
-    r->kind = kind;
-    r->src = src ? dup_str(src) : NULL;
-    r->dst = dst ? dup_str(dst) : NULL;
-    r->is_dir = is_dir;
-    if ((src && !r->src) || (dst && !r->dst)) {
-        undo_free_record(r);
-        return false;
-    }
-    (*count)++;
+    update_paths(proj->expanded.items, proj->expanded.count, src, dst, dir);
+    update_paths(proj->marked.items, proj->marked.count, src, dst, dir);
+    update_paths(&proj->clipboard_path, 1, src, dst, dir);
+    bool roots_changed = update_paths(proj->roots, proj->root_count, src, dst, dir);
+    bool ok = wsap_project_refresh(proj);
+    if (proj->on_move) proj->on_move(proj->move_user, src, dst, dir, roots_changed);
+    return ok;
+}
+
+static file_identity file_id(const struct stat *st)
+{
+    return (file_identity){ st->st_dev, st->st_ino, st->st_mode & S_IFMT };
+}
+
+static bool same_file(file_identity a, file_identity b)
+{
+    return a.device == b.device && a.inode == b.inode && a.type == b.type;
+}
+
+static bool path_matches(const char *path, file_identity id)
+{
+    struct stat st;
+    return lstat(path, &st) == 0 && same_file(id, file_id(&st));
+}
+
+static struct timespec file_mtime(const struct stat *st)
+{
+#ifdef __APPLE__
+    return st->st_mtimespec;
+#else
+    return st->st_mtim;
+#endif
+}
+
+static void clear_copies(copy_list *list)
+{
+    for (size_t i = 0; i < list->count; ++i) free(list->items[i].path);
+    free(list->items);
+    *list = (copy_list){0};
+}
+
+static void free_record(undo_record *rec)
+{
+    free(rec->src);
+    free(rec->dst);
+    clear_copies(&rec->copied);
+}
+
+static void clear_history(undo_stack *stack)
+{
+    for (size_t i = 0; i < stack->count; ++i) free_record(&stack->items[i]);
+    free(stack->items);
+    *stack = (undo_stack){0};
+}
+
+static bool reserve_history(undo_stack *stack)
+{
+    if (stack->count < stack->cap) return true;
+    size_t cap = stack->cap ? stack->cap * 2 : 16;
+    undo_record *items = realloc(stack->items, cap * sizeof(*items));
+    if (!items) return false;
+    stack->items = items;
+    stack->cap = cap;
     return true;
 }
 
 static void record_undo(wsap_project *proj, undo_op_kind kind,
-                        const char *src, const char *dst, bool is_dir)
+                        const char *src, const char *dst, bool is_dir, copy_list *copied)
 {
-    undo_clear_stack(&proj->redo_stack, &proj->redo_count, &proj->redo_cap);
-    (void)undo_push_raw(&proj->undo_stack, &proj->undo_count, &proj->undo_cap,
-                        kind, src, dst, is_dir);
+    clear_history(&proj->redo);
+    struct stat st;
+    char *from = dup_str(src);
+    char *to = dup_str(dst);
+    if (!to || (src && !from) || !reserve_history(&proj->undo) ||
+        lstat(kind == UNDO_COPY ? src : dst, &st) != 0) {
+        free(from);
+        free(to);
+        if (copied) clear_copies(copied);
+        return;
+    }
+    proj->undo.items[proj->undo.count++] = (undo_record){
+        .kind = kind, .src = from, .dst = to, .is_dir = is_dir, .id = file_id(&st),
+        .copied = copied ? *copied : (copy_list){0},
+    };
+}
+
+static bool remember_copy(copy_list *list, const char *path, size_t children)
+{
+    if (list->count == list->cap) {
+        size_t cap = list->cap ? list->cap * 2 : 8;
+        copied_file *items = realloc(list->items, cap * sizeof(*items));
+        if (!items) return false;
+        list->items = items;
+        list->cap = cap;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    char *name = dup_str(path);
+    if (!name) return false;
+    list->items[list->count++] = (copied_file){
+        .path = name, .id = file_id(&st), .mtime = file_mtime(&st),
+        .size = st.st_size, .children = children,
+    };
+    return true;
+}
+
+static bool copy_unchanged(const copied_file *file)
+{
+    struct stat st;
+    if (lstat(file->path, &st) != 0 || !same_file(file->id, file_id(&st))) return false;
+    if (!S_ISDIR(st.st_mode)) {
+        struct timespec mtime = file_mtime(&st);
+        return st.st_size == file->size && mtime.tv_sec == file->mtime.tv_sec &&
+               mtime.tv_nsec == file->mtime.tv_nsec;
+    }
+    /* Undoing a later operation can change the directory timestamp while
+     * restoring its original children. Each recorded child has its own check. */
+    DIR *dir = opendir(file->path);
+    if (!dir) return false;
+    size_t count = 0;
+    errno = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) ++count;
+    }
+    bool ok = !errno && count == file->children;
+    closedir(dir);
+    return ok;
+}
+
+static bool remove_copy(const copy_list *copied, bool incomplete)
+{
+    /* Check the entire tree before removing any entry. The list contains
+     * children before their parents and excludes files added after copying. */
+    if (!incomplete) {
+        for (size_t i = copied->count; i-- > 0;)
+            if (!copy_unchanged(&copied->items[i])) return false;
+    }
+    for (size_t i = 0; i < copied->count; ++i) {
+        const copied_file *item = &copied->items[i];
+        if (S_ISDIR(item->id.type)) {
+            if (!path_matches(item->path, item->id) || rmdir(item->path) != 0) return false;
+        } else if (!copy_unchanged(item) || unlink(item->path) != 0) {
+            return false;
+        }
+    }
+    return copied->count != 0;
 }
 
 /* ---------- Recursive filesystem helpers ---------- */
@@ -398,7 +531,7 @@ static bool copy_file_raw(const char *src, const char *dst, mode_t mode)
 
 #define WSAP_PROJECT_MAX_COPY_DEPTH 64
 
-static bool copy_recursive_depth(const char *src, const char *dst, int depth)
+static bool copy_recursive_depth(const char *src, const char *dst, int depth, copy_list *copied)
 {
     if (depth > WSAP_PROJECT_MAX_COPY_DEPTH) {
         return false;
@@ -408,16 +541,16 @@ static bool copy_recursive_depth(const char *src, const char *dst, int depth)
         return false;
     }
     if (S_ISREG(st.st_mode)) {
-        return copy_file_raw(src, dst, st.st_mode);
+        return copy_file_raw(src, dst, st.st_mode) && remember_copy(copied, dst, 0);
     }
     if (S_ISLNK(st.st_mode)) {
         char target[4096];
-        ssize_t n = readlink(src, target, sizeof(target) - 1u);
-        if (n < 0) {
+        ssize_t n = readlink(src, target, sizeof(target));
+        if (n < 0 || (size_t)n == sizeof(target)) {
             return false;
         }
         target[n] = '\0';
-        return symlink(target, dst) == 0;
+        return symlink(target, dst) == 0 && remember_copy(copied, dst, 0);
     }
     if (!S_ISDIR(st.st_mode)) {
         return false;
@@ -427,32 +560,42 @@ static bool copy_recursive_depth(const char *src, const char *dst, int depth)
     }
     DIR *dir = opendir(src);
     if (!dir) {
+        rmdir(dst);
         return false;
     }
     bool ok = true;
-    struct dirent *ent = NULL;
-    while ((ent = readdir(dir)) != NULL) {
+    size_t children = 0;
+    while (ok) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (!ent) {
+            ok = errno == 0;
+            break;
+        }
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
         }
         char *sc = path_join(src, ent->d_name);
         char *dc = path_join(dst, ent->d_name);
-        if (!sc || !dc || !copy_recursive_depth(sc, dc, depth + 1)) {
+        ++children;
+        if (!sc || !dc || !copy_recursive_depth(sc, dc, depth + 1, copied)) {
             ok = false;
         }
         free(sc);
         free(dc);
-        if (!ok) {
-            break;
-        }
     }
     closedir(dir);
-    return ok;
+    return remember_copy(copied, dst, children) && ok;
 }
 
-static bool copy_recursive(const char *src, const char *dst)
+static bool copy_recursive(const char *src, const char *dst, copy_list *copied)
 {
-    return copy_recursive_depth(src, dst, 0);
+    copy_list list = {0};
+    bool ok = copy_recursive_depth(src, dst, 0, &list);
+    if (!ok) remove_copy(&list, true);
+    if (ok && copied) *copied = list;
+    else clear_copies(&list);
+    return ok;
 }
 
 static bool path_is_same_or_descendant(const char *cand, const char *ancestor)
@@ -682,27 +825,56 @@ void wsap_project_destroy(wsap_project *proj)
     set_clear(&proj->expanded);
     set_clear(&proj->marked);
     free(proj->clipboard_path);
-    undo_clear_stack(&proj->undo_stack, &proj->undo_count, &proj->undo_cap);
-    undo_clear_stack(&proj->redo_stack, &proj->redo_count, &proj->redo_cap);
+    clear_history(&proj->undo);
+    clear_history(&proj->redo);
     free(proj);
+}
+
+void wsap_project_track_selection(wsap_project *proj, size_t *index)
+{
+    if (proj) proj->selected = index;
+}
+
+static size_t visible_ancestor(const wsap_project *proj, const char *path)
+{
+    size_t best = 0, selected = 0;
+    for (size_t i = 0; i < proj->entry_count; ++i) {
+        const wsap_project_entry *entry = &proj->entries[i];
+        if (!strcmp(entry->path, path)) return i;
+        if (!entry->is_dir) continue;
+        size_t n = strlen(entry->path);
+        if (n > best && !strncmp(entry->path, path, n) && (path[n] == '/' || n == 1)) {
+            selected = i;
+            best = n;
+        }
+    }
+    return selected;
 }
 
 bool wsap_project_refresh(wsap_project *proj)
 {
-    if (!proj) {
-        return false;
+    if (!proj) return false;
+    /* Keep the previous rows available until the new tree is complete. */
+    wsap_project next = *proj;
+    next.entries = NULL;
+    next.entry_count = next.entry_cap = 0;
+    for (size_t r = 0; r < proj->root_count; ++r) {
+        const char *rp = proj->roots[r];
+        bool expanded = set_contains(&proj->expanded, rp);
+        if (!push_entry(&next, rp, path_basename(rp), 0, true, expanded, r) ||
+            (expanded && !build_dir_rows(&next, rp, 1, r))) {
+            free_entries(&next);
+            return false;
+        }
+    }
+    if (proj->selected) {
+        const wsap_project_entry *entry = wsap_project_entry_get(proj, *proj->selected);
+        *proj->selected = entry ? visible_ancestor(&next, entry->path) : 0;
     }
     free_entries(proj);
-    for (size_t r = 0u; r < proj->root_count; r++) {
-        const char *rp = proj->roots[r];
-        bool exp = set_contains(&proj->expanded, rp);
-        if (!push_entry(proj, rp, path_basename(rp), 0u, true, exp, r)) {
-            return false;
-        }
-        if (exp && !build_dir_rows(proj, rp, 1u, r)) {
-            return false;
-        }
-    }
+    proj->entries = next.entries;
+    proj->entry_count = next.entry_count;
+    proj->entry_cap = next.entry_cap;
     return true;
 }
 
@@ -737,17 +909,70 @@ bool wsap_project_add_root(wsap_project *proj, const char *path)
     return wsap_project_refresh(proj);
 }
 
+static bool root_contains(const char *root, const char *path)
+{
+    if (!path || !*path) return false;
+    size_t len = strlen(root);
+    return !strncmp(root, path, len) &&
+           (!path[len] || path[len] == '/' || (len == 1 && root[0] == '/'));
+}
+
+static bool left_project(const wsap_project *proj, const char *removed, const char *path)
+{
+    return root_contains(removed, path) && !wsap_project_root_for_path(proj, path);
+}
+
+static void prune_paths(const wsap_project *proj, const char *removed, str_set *set)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < set->count; ++i) {
+        char *path = set->items[i];
+        if (left_project(proj, removed, path)) free(path);
+        else set->items[count++] = path;
+    }
+    set->count = count;
+}
+
+static void prune_history(const wsap_project *proj, const char *removed, undo_stack *stack)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < stack->count; ++i) {
+        undo_record *rec = &stack->items[i];
+        if (left_project(proj, removed, rec->src) || left_project(proj, removed, rec->dst))
+            free_record(rec);
+        else
+            stack->items[count++] = *rec;
+    }
+    stack->count = count;
+}
+
+static void forget_paths(wsap_project *proj, const char *removed, bool closing_root)
+{
+    const wsap_project *remaining = closing_root ? proj : NULL;
+    prune_paths(remaining, removed, &proj->expanded);
+    prune_paths(remaining, removed, &proj->marked);
+    prune_history(remaining, removed, &proj->undo);
+    prune_history(remaining, removed, &proj->redo);
+    if (left_project(remaining, removed, proj->clipboard_path)) {
+        free(proj->clipboard_path);
+        proj->clipboard_path = NULL;
+        proj->clipboard_is_cut = false;
+    }
+}
+
 bool wsap_project_remove_root(wsap_project *proj, size_t root_index)
 {
     if (!proj || root_index >= proj->root_count) {
         return false;
     }
-    free(proj->roots[root_index]);
+    char *removed = proj->roots[root_index];
     if (root_index + 1u < proj->root_count) {
         memmove(&proj->roots[root_index], &proj->roots[root_index + 1u],
                 (proj->root_count - root_index - 1u) * sizeof(char *));
     }
     proj->root_count--;
+    forget_paths(proj, removed, true);
+    free(removed);
     return wsap_project_refresh(proj);
 }
 
@@ -762,6 +987,26 @@ const char *wsap_project_root_path(const wsap_project *proj, size_t root_index)
         return NULL;
     }
     return proj->roots[root_index];
+}
+
+const char *wsap_project_root_for_path(const wsap_project *proj, const char *path)
+{
+    const char *best = NULL;
+    for (size_t i = 0; i < wsap_project_root_count(proj); ++i) {
+        const char *root = proj->roots[i];
+        if ((!best || strlen(root) > strlen(best)) && root_contains(root, path)) best = root;
+    }
+    return best;
+}
+
+const char *wsap_project_relative_path(const wsap_project *proj, const char *path,
+                                       const char *fallback)
+{
+    const char *root = wsap_project_root_for_path(proj, path);
+    if (!root) return fallback;
+    path += strlen(root);
+    while (*path == '/') ++path;
+    return *path ? path : ".";
 }
 
 size_t wsap_project_entry_count(const wsap_project *proj)
@@ -867,15 +1112,12 @@ bool wsap_project_toggle_mark(wsap_project *proj, size_t entry_index)
         return false;
     }
     const char *p = proj->entries[entry_index].path;
-    if (set_contains(&proj->marked, p)) {
-        set_remove(&proj->marked, p);
-        proj->entries[entry_index].is_marked = false;
-    } else {
-        if (!set_add(&proj->marked, p)) {
-            return false;
-        }
-        proj->entries[entry_index].is_marked = true;
-    }
+    bool marked = !set_contains(&proj->marked, p);
+    if (marked && !set_add(&proj->marked, p)) return false;
+    if (!marked) set_remove(&proj->marked, p);
+    /* Overlapping roots can show the same file more than once. */
+    for (size_t i = 0; i < proj->entry_count; ++i)
+        if (!strcmp(proj->entries[i].path, p)) proj->entries[i].is_marked = marked;
     return true;
 }
 
@@ -923,7 +1165,7 @@ bool wsap_project_new_file(wsap_project *proj, const char *path)
         return false;
     }
     close(fd);
-    record_undo(proj, UNDO_CREATE_FILE, NULL, path, false);
+    record_undo(proj, UNDO_CREATE_FILE, NULL, path, false, NULL);
     return wsap_project_refresh(proj);
 }
 
@@ -935,7 +1177,7 @@ bool wsap_project_new_dir(wsap_project *proj, const char *path)
     if (mkdir(path, 0755) != 0) {
         return false;
     }
-    record_undo(proj, UNDO_CREATE_DIR, NULL, path, true);
+    record_undo(proj, UNDO_CREATE_DIR, NULL, path, true, NULL);
     return wsap_project_refresh(proj);
 }
 
@@ -949,14 +1191,20 @@ bool wsap_project_rename(wsap_project *proj,
     if (path_exists(new_path)) {
         return false;
     }
+    /* Either argument can point into the project rows that a move replaces. */
+    char *src = dup_str(old_path);
+    char *dst = dup_str(new_path);
     bool is_dir = path_is_dir(old_path);
-    if (rename(old_path, new_path) != 0) {
+    if (!src || !dst || rename(src, dst) != 0) {
+        free(src);
+        free(dst);
         return false;
     }
-    set_rename_prefix(&proj->expanded, old_path, new_path);
-    set_rename_prefix(&proj->marked, old_path, new_path);
-    record_undo(proj, UNDO_RENAME, old_path, new_path, is_dir);
-    return wsap_project_refresh(proj);
+    record_undo(proj, UNDO_RENAME, src, dst, is_dir, NULL);
+    bool ok = finish_move(proj, src, dst, is_dir);
+    free(src);
+    free(dst);
+    return ok;
 }
 
 bool wsap_project_duplicate(wsap_project *proj,
@@ -976,11 +1224,12 @@ bool wsap_project_duplicate(wsap_project *proj,
         return false;
     }
     bool is_dir = path_is_dir(src_path);
-    if (!copy_recursive(src_path, dst)) {
+    copy_list copied = {0};
+    if (!copy_recursive(src_path, dst, &copied)) {
         free(dst);
         return false;
     }
-    record_undo(proj, UNDO_COPY, src_path, dst, is_dir);
+    record_undo(proj, UNDO_COPY, src_path, dst, is_dir, &copied);
     bool ok = wsap_project_refresh(proj);
     if (out_dst_path) {
         *out_dst_path = dst;
@@ -990,17 +1239,33 @@ bool wsap_project_duplicate(wsap_project *proj,
     return ok;
 }
 
+static char *absolute_entry_path(const char *path)
+{
+    if (!path || !*path) return NULL;
+    char *clean = strip_trailing_slashes(path);
+    if (!clean) return NULL;
+    const char *name = path_basename(clean);
+    char *entry = NULL;
+    if (strcmp(name, ".") && strcmp(name, "..") && strcmp(name, "/")) {
+        /* Resolve the parent alone so removing a link never removes its target. */
+        char *dir = path_dirname(clean);
+        char *parent = dir ? realpath(dir, NULL) : NULL;
+        if (parent) entry = path_join(parent, name);
+        free(parent);
+        free(dir);
+    }
+    free(clean);
+    return entry;
+}
+
 bool wsap_project_delete_permanent(wsap_project *proj, const char *path)
 {
-    if (!proj || !path || !path[0]) {
-        return false;
-    }
-    if (!remove_recursive(path)) {
-        return false;
-    }
-    set_remove(&proj->expanded, path);
-    set_remove(&proj->marked, path);
-    return wsap_project_refresh(proj);
+    if (!proj) return false;
+    char *entry = absolute_entry_path(path);
+    bool ok = entry && remove_recursive(entry);
+    if (ok) forget_paths(proj, entry, false);
+    free(entry);
+    return ok && wsap_project_refresh(proj);
 }
 
 static char *xdg_trash_root(void)
@@ -1058,145 +1323,102 @@ static char *percent_encode_path(const char *path)
     return out;
 }
 
-bool wsap_project_trash(wsap_project *proj, const char *path)
+static int reserve_trash_entry(const char *base, char **dest, char **info)
 {
-    if (!proj || !path || !path[0] || !path_exists(path)) {
-        return false;
-    }
-    char *abs_path = realpath(path, NULL);
-    if (!abs_path) {
-        return false;
-    }
     char *trash = xdg_trash_root();
-    if (!trash) {
-        free(abs_path);
-        return false;
-    }
-    char *files_dir = path_join(trash, "files");
-    char *info_dir = path_join(trash, "info");
+    if (!trash) return -1;
+    char *files = path_join(trash, "files");
+    char *meta = path_join(trash, "info");
     free(trash);
-    if (!files_dir || !info_dir || !mkdir_p(files_dir) || !mkdir_p(info_dir)) {
-        free(files_dir);
-        free(info_dir);
-        free(abs_path);
-        return false;
-    }
-
-    const char *base = path_basename(abs_path);
-    char *dest_name = dup_str(base);
-    char *dest_file = dest_name ? path_join(files_dir, dest_name) : NULL;
-    for (unsigned n = 2u; dest_file && path_exists(dest_file) && n < 10000u; n++) {
-        free(dest_name);
-        free(dest_file);
-        char buf[1024];
-        snprintf(buf, sizeof(buf), "%s.%u", base, n);
-        dest_name = dup_str(buf);
-        dest_file = dest_name ? path_join(files_dir, dest_name) : NULL;
-    }
-    free(files_dir);
-    if (!dest_name || !dest_file || path_exists(dest_file)) {
-        free(dest_name);
-        free(dest_file);
-        free(info_dir);
-        free(abs_path);
-        return false;
-    }
-
-    size_t iname_len = strlen(dest_name) + sizeof(".trashinfo");
-    char *info_name = malloc(iname_len);
-    char *info_path = NULL;
-    if (info_name) {
-        snprintf(info_name, iname_len, "%s.trashinfo", dest_name);
-        info_path = path_join(info_dir, info_name);
-    }
-    free(info_name);
-    free(info_dir);
-    free(dest_name);
-    if (!info_path) {
-        free(dest_file);
-        free(abs_path);
-        return false;
-    }
-
-    char *enc = percent_encode_path(abs_path);
-    time_t now = time(NULL);
-    struct tm tm_buf;
-    char ts[32];
-    if (localtime_r(&now, &tm_buf)) {
-        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm_buf);
-    } else {
-        snprintf(ts, sizeof(ts), "1970-01-01T00:00:00");
-    }
-
-    FILE *fp = enc ? fopen(info_path, "wb") : NULL;
-    bool info_ok = false;
-    if (fp) {
-        int written = fprintf(fp, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", enc, ts);
-        info_ok = (written > 0 && fclose(fp) == 0);
-    }
-    free(enc);
-    if (!info_ok) {
-        unlink(info_path);
-        free(info_path);
-        free(dest_file);
-        free(abs_path);
-        return false;
-    }
-
-    bool moved = (rename(abs_path, dest_file) == 0);
-    if (!moved && errno == EXDEV) {
-        if (copy_recursive(abs_path, dest_file) && remove_recursive(abs_path)) {
-            moved = true;
-        } else {
-            remove_recursive(dest_file);
+    int fd = -1;
+    size_t length = strlen(base) + sizeof(".9999.trashinfo");
+    char *name = malloc(length);
+    if (name && files && meta && mkdir_p(files) && mkdir_p(meta)) {
+        for (unsigned i = 1; i < 10000; ++i) {
+            if (i == 1) strcpy(name, base);
+            else snprintf(name, length, "%s.%u", base, i);
+            char *file = path_join(files, name);
+            if (!file) break;
+            if (path_exists(file)) {
+                free(file);
+                continue;
+            }
+            strcat(name, ".trashinfo");
+            char *record = path_join(meta, name);
+            if (record) fd = open(record, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                *dest = file;
+                *info = record;
+                break;
+            }
+            int error = errno;
+            free(record);
+            free(file);
+            if (error != EEXIST) break;
         }
     }
-    if (!moved) {
-        unlink(info_path);
-        free(info_path);
-        free(dest_file);
-        free(abs_path);
+    free(name);
+    free(files);
+    free(meta);
+    return fd;
+}
+
+bool wsap_project_trash(wsap_project *proj, const char *path)
+{
+    if (!proj) return false;
+    char *entry = absolute_entry_path(path);
+    if (!entry || !path_exists(entry)) {
+        free(entry);
         return false;
     }
+    char *dest = NULL, *info = NULL;
+    int fd = reserve_trash_entry(path_basename(entry), &dest, &info);
+    if (fd < 0) {
+        free(entry);
+        return false;
+    }
+    char *enc = percent_encode_path(entry);
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    char ts[32] = "1970-01-01T00:00:00";
+    if (localtime_r(&now, &tm_buf))
+        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tm_buf);
+    bool written = enc && dprintf(fd, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", enc, ts) > 0;
+    if (close(fd) != 0) written = false;
+    free(enc);
+    bool moved = written && rename(entry, dest) == 0;
+    bool copied = !moved && written && errno == EXDEV && copy_recursive(entry, dest, NULL);
+    if (copied) moved = remove_recursive(entry);
+    /* A partial source removal can leave the complete copy only in Trash. */
+    if (!moved && !copied) unlink(info);
+    if (moved) forget_paths(proj, entry, false);
+    free(info);
+    free(dest);
+    free(entry);
+    return moved && wsap_project_refresh(proj);
+}
 
-    set_remove(&proj->expanded, path);
-    set_remove(&proj->marked, path);
-    set_remove(&proj->expanded, abs_path);
-    set_remove(&proj->marked, abs_path);
-    free(info_path);
-    free(dest_file);
-    free(abs_path);
-    return wsap_project_refresh(proj);
+static bool set_clipboard(wsap_project *proj, const char *path, bool cut)
+{
+    struct stat st;
+    if (!proj || !path || lstat(path, &st) != 0) return false;
+    char *copy = dup_str(path);
+    if (!copy) return false;
+    free(proj->clipboard_path);
+    proj->clipboard_path = copy;
+    proj->clipboard_id = file_id(&st);
+    proj->clipboard_is_cut = cut;
+    return true;
 }
 
 bool wsap_project_clipboard_cut(wsap_project *proj, const char *path)
 {
-    if (!proj || !path || !path[0]) {
-        return false;
-    }
-    char *copy = dup_str(path);
-    if (!copy) {
-        return false;
-    }
-    free(proj->clipboard_path);
-    proj->clipboard_path = copy;
-    proj->clipboard_is_cut = true;
-    return true;
+    return set_clipboard(proj, path, true);
 }
 
 bool wsap_project_clipboard_copy(wsap_project *proj, const char *path)
 {
-    if (!proj || !path || !path[0]) {
-        return false;
-    }
-    char *copy = dup_str(path);
-    if (!copy) {
-        return false;
-    }
-    free(proj->clipboard_path);
-    proj->clipboard_path = copy;
-    proj->clipboard_is_cut = false;
-    return true;
+    return set_clipboard(proj, path, false);
 }
 
 bool wsap_project_clipboard_paste(wsap_project *proj,
@@ -1206,8 +1428,8 @@ bool wsap_project_clipboard_paste(wsap_project *proj,
     if (!proj || !proj->clipboard_path || !dest_dir || !path_is_dir(dest_dir)) {
         return false;
     }
-    const char *src = proj->clipboard_path;
-    if (!path_exists(src)) {
+    char *src = proj->clipboard_path;
+    if (!path_matches(src, proj->clipboard_id)) {
         return false;
     }
     bool is_dir = path_is_dir(src);
@@ -1215,37 +1437,34 @@ bool wsap_project_clipboard_paste(wsap_project *proj,
         return false;
     }
     char *dst = NULL;
+    bool ok;
     if (proj->clipboard_is_cut) {
         dst = path_join(dest_dir, path_basename(src));
         if (!dst || path_exists(dst)) {
             free(dst);
             return false;
         }
-        if (rename(src, dst) != 0) {
-            if (errno == EXDEV && copy_recursive(src, dst) && remove_recursive(src)) {
-                /* Cross-device move completed via copy and delete. */
-            } else {
-                remove_recursive(dst);
-                free(dst);
-                return false;
-            }
-        }
-        set_rename_prefix(&proj->expanded, src, dst);
-        set_rename_prefix(&proj->marked, src, dst);
-        record_undo(proj, UNDO_RENAME, src, dst, is_dir);
-        free(proj->clipboard_path);
-        proj->clipboard_path = NULL;
-        proj->clipboard_is_cut = false;
-    } else {
-        dst = unique_copy_path(src, dest_dir);
-        if (!dst || !copy_recursive(src, dst)) {
+        if (rename(src, dst) != 0 &&
+            (errno != EXDEV || !copy_recursive(src, dst, NULL) || !remove_recursive(src))) {
             free(dst);
             return false;
         }
-        record_undo(proj, UNDO_COPY, src, dst, is_dir);
+        record_undo(proj, UNDO_RENAME, src, dst, is_dir, NULL);
+        proj->clipboard_path = NULL;
+        proj->clipboard_is_cut = false;
+        ok = finish_move(proj, src, dst, is_dir);
+        free(src);
+    } else {
+        dst = unique_copy_path(src, dest_dir);
+        copy_list copied = {0};
+        if (!dst || !copy_recursive(src, dst, &copied)) {
+            free(dst);
+            return false;
+        }
+        record_undo(proj, UNDO_COPY, src, dst, is_dir, &copied);
+        ok = wsap_project_refresh(proj);
     }
 
-    bool ok = wsap_project_refresh(proj);
     if (out_dst_path) {
         *out_dst_path = dst;
     } else {
@@ -1256,89 +1475,104 @@ bool wsap_project_clipboard_paste(wsap_project *proj,
 
 bool wsap_project_can_undo(const wsap_project *proj)
 {
-    return proj && proj->undo_count > 0u;
+    return proj && proj->undo.count > 0;
 }
 
 bool wsap_project_can_redo(const wsap_project *proj)
 {
-    return proj && proj->redo_count > 0u;
+    return proj && proj->redo.count > 0;
+}
+
+static bool move_recorded_path(const char *src, const char *dst, file_identity id)
+{
+    /* Saving the moved document in place can change its size and timestamp. */
+    struct stat st;
+    return path_matches(src, id) && lstat(dst, &st) != 0 && errno == ENOENT &&
+           rename(src, dst) == 0;
 }
 
 bool wsap_project_undo(wsap_project *proj)
 {
-    if (!proj || proj->undo_count == 0u) {
-        return false;
-    }
-    undo_record rec = proj->undo_stack[--proj->undo_count];
+    if (!wsap_project_can_undo(proj) || !reserve_history(&proj->redo)) return false;
+    undo_record rec = proj->undo.items[proj->undo.count - 1];
     bool ok = false;
+    struct stat st;
     switch (rec.kind) {
     case UNDO_CREATE_FILE:
+        ok = lstat(rec.dst, &st) == 0 && same_file(rec.id, file_id(&st)) &&
+             S_ISREG(st.st_mode) && st.st_size == 0 && unlink(rec.dst) == 0;
+        break;
     case UNDO_CREATE_DIR:
+        ok = path_matches(rec.dst, rec.id) && rmdir(rec.dst) == 0;
+        break;
     case UNDO_COPY:
-        ok = remove_recursive(rec.dst);
-        if (ok) {
-            set_remove(&proj->expanded, rec.dst);
-            set_remove(&proj->marked, rec.dst);
-        }
+        ok = remove_copy(&rec.copied, false);
         break;
     case UNDO_RENAME:
-        if (!path_exists(rec.src) && rename(rec.dst, rec.src) == 0) {
-            set_rename_prefix(&proj->expanded, rec.dst, rec.src);
-            set_rename_prefix(&proj->marked, rec.dst, rec.src);
-            ok = true;
-        }
+        ok = move_recorded_path(rec.dst, rec.src, rec.id);
         break;
     }
-    if (ok) {
-        (void)undo_push_raw(&proj->redo_stack, &proj->redo_count, &proj->redo_cap,
-                            rec.kind, rec.src, rec.dst, rec.is_dir);
-        undo_free_record(&rec);
-        return wsap_project_refresh(proj);
+    if (!ok) return false;
+    --proj->undo.count;
+    proj->redo.items[proj->redo.count++] = rec;
+    if (rec.kind == UNDO_RENAME) return finish_move(proj, rec.dst, rec.src, rec.is_dir);
+    prune_paths(NULL, rec.dst, &proj->expanded);
+    prune_paths(NULL, rec.dst, &proj->marked);
+    return wsap_project_refresh(proj);
+}
+
+static void rebind_redo(undo_stack *redo, file_identity old, file_identity current)
+{
+    /* Redoing a creation gives later moves of the same file a new inode. */
+    for (size_t i = 0; i + 1 < redo->count; ++i) {
+        undo_record *next = &redo->items[i];
+        if (next->src && same_file(next->id, old)) next->id = current;
     }
-    proj->undo_stack[proj->undo_count++] = rec;
-    return false;
 }
 
 bool wsap_project_redo(wsap_project *proj)
 {
-    if (!proj || proj->redo_count == 0u) {
-        return false;
-    }
-    undo_record rec = proj->redo_stack[--proj->redo_count];
-    bool ok = false;
+    if (!wsap_project_can_redo(proj) || !reserve_history(&proj->undo)) return false;
+    undo_record rec = proj->redo.items[proj->redo.count - 1];
     switch (rec.kind) {
-    case UNDO_CREATE_FILE: {
-        int fd = open(rec.dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd >= 0) {
+    case UNDO_CREATE_FILE:
+    case UNDO_CREATE_DIR: {
+        if (rec.kind == UNDO_CREATE_FILE) {
+            int fd = open(rec.dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (fd < 0) return false;
             close(fd);
-            ok = true;
+        } else if (mkdir(rec.dst, 0755) != 0) {
+            return false;
         }
+        struct stat st;
+        if (lstat(rec.dst, &st) != 0) return false;
+        rebind_redo(&proj->redo, rec.id, file_id(&st));
+        rec.id = file_id(&st);
         break;
     }
-    case UNDO_CREATE_DIR:
-        ok = (mkdir(rec.dst, 0755) == 0);
-        break;
-    case UNDO_COPY:
-        if (!path_exists(rec.dst)) {
-            ok = copy_recursive(rec.src, rec.dst);
+    case UNDO_COPY: {
+        copy_list copied = {0};
+        if (!path_matches(rec.src, rec.id) || path_exists(rec.dst) ||
+            !copy_recursive(rec.src, rec.dst, &copied)) return false;
+        if (proj->redo.count > 1) {
+            for (size_t i = 0; i < rec.copied.count; ++i) {
+                const copied_file *old = &rec.copied.items[i];
+                struct stat st;
+                if (lstat(old->path, &st) == 0) rebind_redo(&proj->redo, old->id, file_id(&st));
+            }
         }
+        clear_copies(&rec.copied);
+        rec.copied = copied;
         break;
+    }
     case UNDO_RENAME:
-        if (!path_exists(rec.dst) && rename(rec.src, rec.dst) == 0) {
-            set_rename_prefix(&proj->expanded, rec.src, rec.dst);
-            set_rename_prefix(&proj->marked, rec.src, rec.dst);
-            ok = true;
-        }
+        if (!move_recorded_path(rec.src, rec.dst, rec.id)) return false;
         break;
     }
-    if (ok) {
-        (void)undo_push_raw(&proj->undo_stack, &proj->undo_count, &proj->undo_cap,
-                            rec.kind, rec.src, rec.dst, rec.is_dir);
-        undo_free_record(&rec);
-        return wsap_project_refresh(proj);
-    }
-    proj->redo_stack[proj->redo_count++] = rec;
-    return false;
+    --proj->redo.count;
+    proj->undo.items[proj->undo.count++] = rec;
+    return rec.kind == UNDO_RENAME ? finish_move(proj, rec.src, rec.dst, rec.is_dir)
+                                   : wsap_project_refresh(proj);
 }
 
 /* ---------- Recursive file listing with .gitignore ---------- */

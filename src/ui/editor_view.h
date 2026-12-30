@@ -17,6 +17,7 @@
 #include "ide/settings.h"
 #include "ui/caret.h"
 #include "ui/mono.h"
+#include "ui/scrollbar.h"
 #include "ui/theme.h"
 
 /* Operating mode of the inline editor popup overlay. */
@@ -43,6 +44,7 @@ struct wsap_popup_card {
     wui_tk_rect2i rect;  /* Empty while the card is absent. */
     wui_tk_rect2i body;  /* Viewport of the rows. */
     int scroll_px;
+    float scroll_remainder_px;
     int scroll_max;      /* 0 when every row fits. */
 };
 
@@ -204,7 +206,8 @@ typedef struct wsap_editor_view {
     size_t popup_filtered_count;
     size_t popup_selected;
     size_t popup_scroll;
-    float popup_scroll_remainder_px; /* Shared by the list and the text popup. */
+    size_t popup_list_rows;
+    float popup_scroll_remainder_px;
     size_t popup_hover_idx;
     bool popup_hover_valid;
     uint64_t popup_filter_anchor;
@@ -263,23 +266,12 @@ typedef struct wsap_editor_view {
     /* Cached overlay scrollbar metrics, geometry (widget-local), and drag state. */
     int cached_max_line_w;
     uint64_t cached_max_line_rev;
-    uint32_t cached_max_line_tab_sz;
+    uint64_t cached_max_line_layout;
     int cached_wrap_w_px;
     uint32_t cached_wrap_total_rows;
     bool cached_wrap_rows_valid;
-    int cached_scroll_y_max;
     int cached_scroll_x_max;
-    bool vbar_visible;
-    bool hbar_visible;
-    bool vbar_hover;
-    bool hbar_hover;
-    bool vbar_dragging;
-    bool hbar_dragging;
-    int scrollbar_drag_offset;
-    wui_tk_rect2i vbar_track_rect;
-    wui_tk_rect2i vbar_thumb_rect;
-    wui_tk_rect2i hbar_track_rect;
-    wui_tk_rect2i hbar_thumb_rect;
+    wsap_scrollbar vbar, hbar;
 
     /* Code-action lightbulb indicator state. */
     bool has_code_actions;
@@ -349,6 +341,7 @@ typedef struct wsap_editor_view {
     bool debug_hover_expandable;
     bool debug_hover_expanded;
     int debug_hover_selected;
+    int debug_hover_first;
     char debug_hover_expr[128];
     char debug_hover_value[1024];
 
@@ -451,6 +444,9 @@ void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta);
 
 /* Returns the visible row count fitting inside the current widget bounds. */
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view);
+
+/* Returns the last visible document line, estimating one page before layout. */
+uint32_t wsap_editor_view_last_visible_line(const wsap_editor_view *view);
 
 /* Toggles folding on line, returning true if a fold changed. */
 bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line);

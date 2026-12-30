@@ -98,6 +98,12 @@ char *editor_file_read(const char *path, size_t *length)
 
 char *editor_file_read_state(const char *path, size_t *length, struct editor_file_state *state)
 {
+    return editor_file_read_limited(path, SIZE_MAX, length, state);
+}
+
+char *editor_file_read_limited(const char *path, size_t limit, size_t *length,
+                               struct editor_file_state *state)
+{
     if (!path)
         return NULL;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -111,7 +117,7 @@ char *editor_file_read_state(const char *path, size_t *length, struct editor_fil
         return NULL;
     }
     uint64_t size = (uint64_t)st.st_size;
-    if (size >= SIZE_MAX) {
+    if (size >= SIZE_MAX || size > limit) {
         close(fd);
         errno = EFBIG;
         return NULL;
@@ -133,15 +139,19 @@ char *editor_file_read_state(const char *path, size_t *length, struct editor_fil
             errno = error;
             return NULL;
         }
-        if (got == 0)
-            break;
+        if (got == 0) {
+            free(bytes);
+            close(fd);
+            errno = EAGAIN;
+            return NULL;
+        }
         done += (size_t)got;
     }
     if (state) {
         *state = file_state(&st);
         /* Never associate bytes read from one inode with the state of a
          * replacement that arrived while the file was being read. */
-        bool stable = done == size && fstat(fd, &st) == 0;
+        bool stable = fstat(fd, &st) == 0;
         struct editor_file_state after = file_state(&st);
         if (!stable || !editor_file_state_equal(state, &after)) {
             free(bytes);

@@ -7,8 +7,14 @@
 #include <string.h>
 #include <strings.h>
 
+/* Two servers can publish the same source label, or several labels each. */
+struct diagnostic_entry {
+    struct editor_diagnostic diagnostic;
+    uint64_t provider;
+};
+
 struct editor_diagnostics {
-    struct editor_diagnostic *items;
+    struct diagnostic_entry *items;
     size_t count;
     size_t capacity;
     uint64_t generation;
@@ -50,28 +56,68 @@ void editor_diagnostics_clear(struct editor_diagnostics *diagnostics)
     if (diagnostics->count == 0)
         return;
     for (size_t i = 0; i < diagnostics->count; i++)
-        diagnostic_free(&diagnostics->items[i]);
+        diagnostic_free(&diagnostics->items[i].diagnostic);
     diagnostics->count = 0;
     diagnostics->generation++;
 }
 
-void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
-                                      const char *source)
+static void remove_diagnostics(struct editor_diagnostics *diagnostics,
+                               const char *source, uint64_t provider)
 {
-    if (!diagnostics || !source)
-        return;
     size_t kept = 0;
     for (size_t i = 0; i < diagnostics->count; i++) {
-        struct editor_diagnostic *item = &diagnostics->items[i];
-        if (item->source && strcasecmp(item->source, source) == 0)
+        struct editor_diagnostic *item = &diagnostics->items[i].diagnostic;
+        if (source ? item->source && strcasecmp(item->source, source) == 0
+                   : diagnostics->items[i].provider == provider)
             diagnostic_free(item);
         else
-            diagnostics->items[kept++] = *item;
+            diagnostics->items[kept++] = diagnostics->items[i];
     }
     if (kept != diagnostics->count) {
         diagnostics->count = kept;
         diagnostics->generation++;
     }
+}
+
+void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
+                                      const char *source)
+{
+    if (diagnostics && source) remove_diagnostics(diagnostics, source, 0);
+}
+
+static bool reserve_diagnostics(struct editor_diagnostics *diagnostics, size_t count)
+{
+    if (count <= diagnostics->capacity) return true;
+    if (count > SIZE_MAX / sizeof(*diagnostics->items)) return false;
+    size_t capacity = diagnostics->capacity ? diagnostics->capacity : 16u;
+    while (capacity < count && capacity <= SIZE_MAX / 2 / sizeof(*diagnostics->items)) {
+        capacity *= 2u;
+    }
+    if (capacity < count) capacity = count;
+    struct diagnostic_entry *grown = realloc(diagnostics->items, capacity * sizeof(*grown));
+    if (!grown) return false;
+    diagnostics->items = grown;
+    diagnostics->capacity = capacity;
+    return true;
+}
+
+bool editor_diagnostics_replace_provider(struct editor_diagnostics *diagnostics,
+                                         uint64_t provider, struct editor_diagnostics *report)
+{
+    if (!diagnostics || !provider || diagnostics == report) return false;
+    size_t count = report ? report->count : 0;
+    if (!reserve_diagnostics(diagnostics, diagnostics->count + count)) return false;
+    remove_diagnostics(diagnostics, NULL, provider);
+    if (count) {
+        for (size_t i = 0; i < count; ++i) {
+            report->items[i].provider = provider;
+            diagnostics->items[diagnostics->count++] = report->items[i];
+        }
+        diagnostics->generation++;
+        report->count = 0;
+        report->generation++;
+    }
+    return true;
 }
 
 void editor_diagnostics_destroy(struct editor_diagnostics *diagnostics)
@@ -88,17 +134,7 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
 {
     if (!diagnostics || !diagnostic)
         return false;
-    if (diagnostics->count == diagnostics->capacity) {
-        if (diagnostics->capacity > SIZE_MAX / 2u / sizeof(*diagnostics->items))
-            return false;
-        size_t capacity = diagnostics->capacity ? diagnostics->capacity * 2u : 16u;
-        struct editor_diagnostic *grown =
-            realloc(diagnostics->items, capacity * sizeof(*grown));
-        if (!grown)
-            return false;
-        diagnostics->items = grown;
-        diagnostics->capacity = capacity;
-    }
+    if (!reserve_diagnostics(diagnostics, diagnostics->count + 1)) return false;
     struct editor_diagnostic copy = *diagnostic;
     copy.source = string_copy(diagnostic->source);
     copy.message = string_copy(diagnostic->message);
@@ -109,7 +145,7 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
         diagnostic_free(&copy);
         return false;
     }
-    diagnostics->items[diagnostics->count++] = copy;
+    diagnostics->items[diagnostics->count++] = (struct diagnostic_entry){ .diagnostic = copy };
     diagnostics->generation++;
     return true;
 }
@@ -130,7 +166,7 @@ bool editor_diagnostics_get(const struct editor_diagnostics *diagnostics, size_t
     if (!diagnostics || index >= diagnostics->count)
         return false;
     if (diagnostic)
-        *diagnostic = diagnostics->items[index];
+        *diagnostic = diagnostics->items[index].diagnostic;
     return true;
 }
 
@@ -140,7 +176,7 @@ bool editor_diagnostics_at(const struct editor_diagnostics *diagnostics, uint64_
     if (!diagnostics)
         return false;
     for (size_t i = 0; i < diagnostics->count; i++) {
-        const struct editor_diagnostic *item = &diagnostics->items[i];
+        const struct editor_diagnostic *item = &diagnostics->items[i].diagnostic;
         if (offset >= item->range.start &&
             offset - item->range.start < item->range.length) {
             if (diagnostic)
@@ -158,7 +194,7 @@ size_t editor_diagnostics_count_severity(const struct editor_diagnostics *diagno
         return 0;
     size_t count = 0;
     for (size_t i = 0; i < diagnostics->count; i++) {
-        if (diagnostics->items[i].severity == severity)
+        if (diagnostics->items[i].diagnostic.severity == severity)
             count++;
     }
     return count;

@@ -29,6 +29,7 @@ struct editor_document {
     bool journal_ok;
     /* How the file holds the text. The document text stays UTF-8. */
     struct editor_encoding_info encoding;
+    struct editor_encoding_info saved_encoding;
     /* Unedited bytes at both ends since the last UTF-8 validation. */
     size_t utf8_prefix;
     size_t utf8_suffix;
@@ -55,18 +56,6 @@ static bool ignores_mark(const char *bytes, size_t length,
 {
     return bytes && length >= 3 && memcmp(bytes, "\xEF\xBB\xBF", 3) == 0 &&
            encoding.encoding != EDITOR_ENCODING_UTF8;
-}
-
-static char *string_copy(const char *text)
-{
-    if (!text)
-        return NULL;
-    size_t length = strlen(text);
-    char *copy = malloc(length + 1);
-    if (!copy)
-        return NULL;
-    memcpy(copy, text, length + 1);
-    return copy;
 }
 
 static void journal_close(struct editor_document *document, bool remove)
@@ -96,7 +85,7 @@ static bool journal_start(struct editor_document *document, const char *path)
     document->journal = editor_journal_create(path, &session);
     if (!document->journal)
         return false;
-    document->journal_path = string_copy(path);
+    document->journal_path = strdup(path);
     if (!document->journal_path) {
         journal_close(document, true);
         return false;
@@ -118,6 +107,18 @@ static bool journal_start(struct editor_document *document, const char *path)
     if (!ok)
         document->journal_ok = false;
     return ok;
+}
+
+static void journal_restart(struct editor_document *document)
+{
+    if (!document->journal_path) return;
+    char *path = strdup(document->journal_path);
+    if (path) {
+        journal_start(document, path);
+        free(path);
+    } else {
+        document->journal_ok = false;
+    }
 }
 
 struct editor_document *editor_document_create(void)
@@ -173,7 +174,7 @@ static bool open_document(struct editor_document *document, const char *path, bo
         if (!editor_text_set(document->text, "", 0))
             return false;
         snippets_clear(document);
-        document->encoding = (struct editor_encoding_info){0};
+        document->encoding = document->saved_encoding = (struct editor_encoding_info){0};
         document->lossy = false;
         document->mark_ignored = false;
         document->revision++;
@@ -210,7 +211,7 @@ static bool open_document(struct editor_document *document, const char *path, bo
         decoded = editor_encoding_decode(text, length, encoding, &text_length, &lossy);
         text = decoded;
     }
-    char *new_path = string_copy(path);
+    char *new_path = strdup(path);
     if (!new_path || !text || !editor_text_set(document->text, text, text_length)) {
         free(new_path);
         free(decoded);
@@ -219,7 +220,7 @@ static bool open_document(struct editor_document *document, const char *path, bo
     }
     snippets_clear(document);
     document->revision++;
-    document->encoding = encoding;
+    document->encoding = document->saved_encoding = encoding;
     document->lossy = lossy;
     document->mark_ignored = ignores_mark(bytes, length, encoding);
     free(document->path);
@@ -233,13 +234,7 @@ static bool open_document(struct editor_document *document, const char *path, bo
     editor_undo_clear(document->undo);
     free(decoded);
     free(bytes);
-    if (document->journal_path) {
-        char *journal_path = string_copy(document->journal_path);
-        if (journal_path) {
-            journal_start(document, journal_path);
-            free(journal_path);
-        }
-    }
+    journal_restart(document);
     return true;
 }
 
@@ -251,6 +246,17 @@ bool editor_document_open(struct editor_document *document, const char *path)
 bool editor_document_reload(struct editor_document *document)
 {
     return document && document->path && open_document(document, document->path, false);
+}
+
+bool editor_document_moved(struct editor_document *document, const char *new_path)
+{
+    if (!document || !document->path || !new_path || !*new_path) return false;
+    char *copy = strdup(new_path);
+    if (!copy) return false;
+    free(document->path);
+    document->path = copy;
+    journal_restart(document);
+    return true;
 }
 
 uint64_t editor_document_revision(const struct editor_document *document)
@@ -282,6 +288,11 @@ struct editor_encoding_info editor_document_encoding(const struct editor_documen
     return document->encoding;
 }
 
+static bool same_encoding(struct editor_encoding_info a, struct editor_encoding_info b)
+{
+    return a.encoding == b.encoding && a.bom == b.bom;
+}
+
 void editor_document_set_encoding(struct editor_document *document,
                                  struct editor_encoding_info encoding)
 {
@@ -290,7 +301,12 @@ void editor_document_set_encoding(struct editor_document *document,
     if (encoding.encoding < EDITOR_ENCODING_UTF8 ||
         encoding.encoding > EDITOR_ENCODING_WINDOWS_1252)
         return;
-    document->encoding = encoding;
+    if (encoding.encoding == EDITOR_ENCODING_LATIN1 || encoding.encoding == EDITOR_ENCODING_WINDOWS_1252)
+        encoding.bom = false;
+    if (!same_encoding(document->encoding, encoding)) {
+        document->encoding = encoding;
+        document->revision++;
+    }
 }
 
 static void note_edit(struct editor_document *document, uint64_t total, uint64_t offset,
@@ -331,17 +347,17 @@ bool editor_document_insert(struct editor_document *document, uint64_t offset,
     return editor_document_replace(document, offset, 0, bytes, length);
 }
 
-bool editor_document_insert_many(struct editor_document *document,
-                                 const struct editor_insertion *items, size_t count)
+bool editor_document_replace_many(struct editor_document *document,
+                                 const struct editor_replacement *items, size_t count)
 {
     if (!document) return false;
     uint64_t total = editor_text_length(document->text);
-    if (!editor_undo_insert_many(document->undo, document->text, items, count)) return false;
+    if (!editor_undo_replace_many(document->undo, document->text, items, count)) return false;
     /* Replay the same descending offsets for snippets and journal recovery. */
     for (size_t i = count; i > 0; --i) {
-        const struct editor_insertion *item = &items[i - 1];
-        note_edit(document, total, item->offset, 0, item->bytes, item->length);
-        total += item->length;
+        const struct editor_replacement *item = &items[i - 1];
+        note_edit(document, total, item->offset, item->remove, item->bytes, item->length);
+        total = total - item->remove + item->length;
     }
     document->revision++;
     return true;
@@ -427,7 +443,8 @@ bool editor_document_can_redo(const struct editor_document *document)
 
 bool editor_document_modified(const struct editor_document *document)
 {
-    return document && editor_undo_modified(document->undo);
+    return document && (editor_undo_modified(document->undo) ||
+                        !same_encoding(document->encoding, document->saved_encoding));
 }
 
 bool editor_document_lossy(const struct editor_document *document)
@@ -496,6 +513,7 @@ static bool save_document(struct editor_document *document,
         document->mark_ignored = ignores_mark(file_bytes, file_length,
                                               document->encoding);
         document->base = state;
+        document->saved_encoding = document->encoding;
         document->base_hash_pending = direct;
         if (direct) {
             editor_text_rebase(document->text, file_bytes);
@@ -509,15 +527,7 @@ static bool save_document(struct editor_document *document,
         /* The saved group ends here. An edit after the save is a new change
          * that the modified flag reports. */
         editor_undo_break(document->undo);
-        if (document->journal_path) {
-            char *journal_path = string_copy(document->journal_path);
-            if (journal_path) {
-                journal_start(document, journal_path);
-                free(journal_path);
-            } else {
-                document->journal_ok = false;
-            }
-        }
+        journal_restart(document);
     }
     free(file_bytes);
     if (!ok) errno = error;
@@ -535,21 +545,21 @@ bool editor_document_save_confirmed(struct editor_document *document,
     return confirmed && save_document(document, confirmed);
 }
 
-bool editor_document_save_as(struct editor_document *document,
-                             const char *path)
+static bool save_as(struct editor_document *document, const char *path,
+                    const struct editor_file_state *expected)
 {
     if (!document || !path || !*path) {
         errno = EINVAL;
         return false;
     }
-    char *copy = string_copy(path);
+    char *copy = strdup(path);
     if (!copy) {
         errno = ENOMEM;
         return false;
     }
     char *old = document->path;
     document->path = copy;
-    if (save_document(document, NULL)) {
+    if (save_document(document, expected)) {
         free(old);
         return true;
     }
@@ -558,6 +568,22 @@ bool editor_document_save_as(struct editor_document *document,
     document->path = old;
     errno = error;
     return false;
+}
+
+bool editor_document_save_as(struct editor_document *document, const char *path)
+{
+    return save_as(document, path, NULL);
+}
+
+bool editor_document_save_as_checked(struct editor_document *document,
+                                     const char *path,
+                                     const struct editor_file_state *expected)
+{
+    if (!expected) {
+        errno = EINVAL;
+        return false;
+    }
+    return save_as(document, path, expected);
 }
 
 bool editor_document_disk_changed(const struct editor_document *document)
@@ -638,7 +664,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     if (document->path)
         editor_file_state_get(document->path, &document->base);
     /* Keep the encoding of the file, so a save writes the same bytes. */
-    document->encoding = recovery.encoding;
+    document->encoding = document->saved_encoding = recovery.encoding;
     document->lossy = recovery.lossy;
     document->mark_ignored = recovery.mark_ignored;
     document->base_hash = recovery.base_hash;
@@ -655,13 +681,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
         *caret = recovery.caret;
     if (anchor)
         *anchor = recovery.anchor;
-    if (document->journal_path) {
-        char *journal_path = string_copy(document->journal_path);
-        if (journal_path) {
-            journal_start(document, journal_path);
-            free(journal_path);
-        }
-    }
+    journal_restart(document);
     editor_recovery_destroy(&recovery);
     return EDITOR_JOURNAL_OK;
 }

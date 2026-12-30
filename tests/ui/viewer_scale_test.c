@@ -136,6 +136,26 @@ static bool scroll_view(wui_tk_surface *surface, float x, float y, bool notches,
     return wui_tk_surface_dispatch(surface, &ev);
 }
 
+static void press_key(wui_tk_surface *surface, wui_tk_ui_key key)
+{
+    wui_tk_ui_event ev = wui_tk_ui_event_key((wui_tk_key_event){ .pressed = true, .key = key }, 3);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+}
+
+static void expand_past_thumb(wui_tk_surface *surface, wsap_scrollbar *bar, wui_tk_vec2i viewport)
+{
+    assert(bar->thumb.width > 2 && bar->thumb.height > 2);
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {bar->thumb.x + 1, bar->thumb.y + 1},
+    }, 1);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    assert(bar->dragging && wui_tk_surface_captured(surface));
+    wui_tk_surface_resize(surface, viewport);
+    /* The host can deliver more input before it repaints the new viewport. */
+    assert(!bar->dragging && !bar->track.width && !wui_tk_surface_captured(surface));
+}
+
 static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, float scale)
 {
     wui_tk_font_begin_frame(fonts, scale);
@@ -171,6 +191,26 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     wsap_md_view_scroll_edge(&md, true);
     assert(md.scroll_y_px > 0 && md.scroll_y_px == md.content_h_px - 200);
     wui_tk_scene_destroy(&scene);
+
+    wsap_tab tab = { .kind = WSAP_ITEM_MARKDOWN, .md_view = &md };
+    wsap_tab *tabs[] = { &tab };
+    wsap_pane pane = { .tabs = tabs, .tab_count = 1 };
+    wsap_ide ide = { .active_pane = &pane };
+    const wui_tk_vec2i short_pane = { viewport.x, wui_tk_snap_px(scale, 64) };
+    wui_tk_surface_resize(surface, short_pane);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    click(surface, 20, 20);
+    assert(wui_tk_surface_focused(surface) == &md.widget);
+    press_key(surface, WUI_TK_UI_KEY_HOME);
+    press_key(surface, WUI_TK_UI_KEY_PAGE_DOWN);
+    int md_page = md.scroll_y_px;
+    assert(md_page > 0 && md_page <= 64);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_MARKDOWN_SCROLL_PAGE_UP, NULL));
+    assert(md.scroll_y_px == 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_MARKDOWN_SCROLL_PAGE_DOWN, NULL));
+    assert(md.scroll_y_px == md_page);
+    wui_tk_surface_resize(surface, viewport);
 
     const char csv[] = "a,b,c\nd,e,f\ng,h,i\n";
     wsap_table_view table;
@@ -218,7 +258,26 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(scroll_view(surface, -5 * scale, 4 * scale, false, 0));
     assert(table.scroll_col == 0 && table.scroll_in_cell.x == 135);
     assert(table.scroll_row == 0 && table.scroll_in_cell.y == 25);
-    wui_tk_surface_resize(surface, viewport);
+    assert(wui_tk_surface_focused(surface) == &table.widget);
+    tab = (wsap_tab){ .kind = WSAP_ITEM_TABLE, .table_view = &table };
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(wui_tk_snap_px(scale, 180), short_pane.y));
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    press_key(surface, WUI_TK_UI_KEY_PAGE_DOWN);
+    assert(table.doc.focus_row == 2);
+    press_key(surface, WUI_TK_UI_KEY_PAGE_UP);
+    assert(table.doc.focus_row == 1);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TABULAR_DATA_MOVE_FOCUSED_CELL,
+                                "{\"direction\":\"up\",\"unit\":\"page\"}"));
+    assert(table.doc.focus_row == 0 && table.scroll_row == 0 && table.scroll_in_cell.y == 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TABULAR_DATA_EXTEND_SELECTION,
+                                "{\"direction\":\"down\",\"unit\":\"page\"}"));
+    assert(table.doc.focus_row == 1 && table.doc.anchor_row == 0 && table.scroll_in_cell.y > 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TABULAR_DATA_MOVE_FOCUSED_CELL,
+                                "{\"direction\":\"right\",\"unit\":\"edge\"}"));
+    assert(table.doc.focus_col == 2 && table.scroll_col > 0 && !table.doc.has_selection);
+    expand_past_thumb(surface, &table.hbar, viewport);
+    assert(!table.scroll_col && !table.scroll_in_cell.x && !table.scroll_in_cell.y);
 
     wsap_notebook_view nb;
     wsap_notebook_view_init(&nb, NULL, NULL, fonts, 13);
@@ -250,13 +309,22 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(scroll_view(surface, 0, -0.5f * scale, false, 0));
     assert(scroll_view(surface, 0, -0.5f * scale, false, 0));
     assert(nb.scroll_y_px == 1);
-    wui_tk_surface_focus(surface, &nb.widget);
-    wui_tk_ui_event end = wui_tk_ui_event_key((wui_tk_key_event){
-        .pressed = true, .key = WUI_TK_UI_KEY_END,
-    }, 3);
-    assert(wui_tk_surface_dispatch(surface, &end));
+    assert(wui_tk_surface_focused(surface) == &nb.widget);
+    press_key(surface, WUI_TK_UI_KEY_END);
     assert(nb.scroll_y_px > 0);
-    wui_tk_surface_resize(surface, viewport);
+    assert(scroll_view(surface, 0, -0.5f * scale, false, 0));
+    assert(nb.scroll_remainder == 0);
+    wui_tk_surface_resize(surface, short_pane);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    press_key(surface, WUI_TK_UI_KEY_HOME);
+    press_key(surface, WUI_TK_UI_KEY_PAGE_DOWN);
+    assert(nb.scroll_y_px > 0 && nb.scroll_y_px <= 64);
+    press_key(surface, WUI_TK_UI_KEY_PAGE_UP);
+    assert(nb.scroll_y_px == 0);
+    press_key(surface, WUI_TK_UI_KEY_END);
+    expand_past_thumb(surface, &nb.scrollbar, viewport);
+    assert(!nb.scroll_y_px);
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
     wui_tk_rect2i resized = text_bounds(&scene, "prose", 13 * scale);
     assert(nb.scroll_y_px == 0 && resized.y == prose.y);
@@ -306,6 +374,25 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(text_bounds(&scene, "second", 13 * scale).y == wui_tk_snap_px(scale, 26 + 26 + 5.5f - 8));
     click(surface, summary.x, wui_tk_snap_px(scale, 26 + 26 - 8));
     assert(graph.selected == 1 && opened == graph.commits[1].hash);
+    opened = NULL;
+    expand_past_thumb(surface, &graph.scrollbar, viewport);
+    assert(!graph.scroll_row && !graph.scroll_in_row);
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(viewport.x, wui_tk_snap_px(scale, 84)));
+    assert(scroll_view(surface, 0, -8 * scale, false, 0));
+    wui_tk_pointer_event press = {
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {summary.x, wui_tk_snap_px(scale, 26 + 26 - 8)},
+    };
+    wui_tk_ui_event commit = wui_tk_ui_event_pointer(press, 1);
+    assert(wui_tk_surface_dispatch(surface, &commit));
+    assert(wui_tk_surface_captured(surface) == &graph.widget);
+    wsap_git_graph_view_set_commits(&graph, graph.commits + 1, graph.commit_count - 1);
+    assert(!wui_tk_surface_captured(surface));
+    assert(graph.commit_count == 2 && !strcmp(graph.commits[0].summary, "second"));
+    press.kind = WUI_TK_POINTER_RELEASE;
+    commit = wui_tk_ui_event_pointer(press, 2);
+    wui_tk_surface_dispatch(surface, &commit);
+    assert(!opened);
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_resize(surface, viewport);
 
@@ -328,14 +415,15 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     wui_tk_ui_event pan = wui_tk_ui_event_pointer(drag, 4);
     assert(wui_tk_surface_dispatch(surface, &pan));
     drag.kind = WUI_TK_POINTER_MOTION;
-    drag.pos = wui_tk_vec2i_make(27, 17);
+    drag.pos = wui_tk_vec2i_make(25, 16);
     pan = wui_tk_ui_event_pointer(drag, 5);
     assert(wui_tk_surface_dispatch(surface, &pan));
-    assert(image.pan_x == 7 && image.pan_y == -3);
+    assert(image.pan_x == 5 && image.pan_y == -4);
     drag.kind = WUI_TK_POINTER_RELEASE;
+    drag.pos = wui_tk_vec2i_make(27, 17);
     pan = wui_tk_ui_event_pointer(drag, 6);
     assert(wui_tk_surface_dispatch(surface, &pan));
-    assert(!image.dragging);
+    assert(!image.dragging && image.pan_x == 7 && image.pan_y == -3);
     double zoom = image.view_state.zoom;
     assert(scroll_view(surface, 1.5f, -2.5f, false, 0));
     assert(image.pan_x == 5.5f && image.pan_y == -5.5f && image.view_state.zoom == zoom);
@@ -348,14 +436,36 @@ static void check_viewers(wui_tk_surface *surface, wui_tk_font_session *fonts, f
     assert(scroll_view(surface, 0, -32 * scale, false, WUI_TK_UI_MOD_CTRL));
     assert(fabs(image.view_state.zoom - zoom) < 1e-10);
 
-    wsap_tab tab = { .kind = WSAP_ITEM_IMAGE, .img_view = &image };
-    wsap_tab *tabs[] = { &tab };
-    wsap_pane pane = { .tabs = tabs, .tab_count = 1 };
-    wsap_ide ide = { .active_pane = &pane };
+    tab = (wsap_tab){ .kind = WSAP_ITEM_IMAGE, .img_view = &image };
     wsap_image_view_zoom_in(&image.view_state);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_IMAGE_VIEWER_FIT_TO_VIEW, NULL));
     assert(image.view_state.zoom == (double)canvas_h / image.image.height);
     assert(image.pan_x == 0 && image.pan_y == 0);
+    wui_tk_scene_destroy(&scene);
+
+    const wui_tk_vec2i narrow = { wui_tk_snap_px(scale, 240), viewport.y };
+    wui_tk_surface_resize(surface, narrow);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(image.view_state.zoom == (double)narrow.x / image.image.width);
+    wui_tk_scene_destroy(&scene);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_IMAGE_VIEWER_ZOOM_IN, NULL));
+    zoom = image.view_state.zoom;
+    wui_tk_surface_resize(surface, viewport);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(image.view_state.zoom == zoom);
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_dispatch(surface, &fit));
+    wui_tk_surface_resize(surface, narrow);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(image.view_state.zoom == (double)narrow.x / image.image.width);
+    wui_tk_scene_destroy(&scene);
+    assert(scroll_view(surface, 1.5f, -2.5f, false, 0));
+    wui_tk_surface_resize(surface, viewport);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(image.view_state.zoom == (double)narrow.x / image.image.width);
+    assert(image.pan_x != 0 && image.pan_y != 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_IMAGE_VIEWER_ZOOM_TO_ACTUAL_SIZE, NULL));
+    assert(image.view_state.zoom == 1 && image.pan_x == 0 && image.pan_y == 0);
     wui_tk_scene_destroy(&scene);
 
     /* Buffer zoom updates both attached and background preview tabs. */

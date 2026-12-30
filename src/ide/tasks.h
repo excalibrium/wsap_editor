@@ -87,10 +87,14 @@ void wsap_tasks_free(wsap_task_list *list);
  * and appends parsed tasks to list. Returns true on success. */
 bool wsap_tasks_load_file(wsap_task_list *list, const char *path);
 
+/* Appends .zed/tasks.json from a trusted root. Resolves relative working
+ * directories against the root. Returns false if the file cannot be loaded. */
+bool wsap_tasks_load_root(wsap_task_list *list, const char *root);
+
 /* Loads tasks from <workspace_root>/.zed/tasks.json and
  * $XDG_CONFIG_HOME/wsap_editor/tasks.json (falling back to
- * $HOME/.config/wsap_editor/tasks.json). Returns true if at least one file
- * loaded without parse errors. */
+ * $HOME/.config/wsap_editor/tasks.json). Pass NULL for user tasks only.
+ * Returns true if at least one file loaded without parse errors. */
 bool wsap_tasks_load_workspace(wsap_task_list *list,
                                const char *workspace_root);
 

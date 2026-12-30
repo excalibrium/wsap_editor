@@ -8,7 +8,8 @@
 /* Copy known totals immediately, and queue any remaining commits in display order. */
 void wsap_history_request(wsap_ide *ide, wsap_git_commit_info *commits, size_t count);
 bool wsap_history_pending(const wsap_ide *ide);
-bool wsap_history_poll(wsap_ide *ide, wsap_pane **panes, size_t count);
+/* Applies newly available commit totals to all graph tabs and the Git panel. */
+bool wsap_history_poll(wsap_ide *ide);
 void wsap_history_clear(wsap_ide *ide);
 
 #endif

@@ -17,9 +17,10 @@ struct editor_edit_range {
     uint64_t length;
 };
 
-/* One insertion at a byte offset in the original text. */
-struct editor_insertion {
-    uint64_t offset;
+/* Replaces remove bytes at offset in the original text with length bytes
+ * from bytes. The caller retains ownership of the replacement text. */
+struct editor_replacement {
+    uint64_t offset, remove;
     const char *bytes;
     size_t length;
 };
@@ -46,10 +47,11 @@ bool editor_undo_replace(struct editor_undo *undo, struct editor_text *text,
                          uint64_t remove, const char *insert,
                          size_t insert_length);
 
-/* Apply nonempty insertions sorted by increasing offset as one command.
- * Insertions at the same offset appear in the supplied order. */
-bool editor_undo_insert_many(struct editor_undo *undo, struct editor_text *text,
-                             const struct editor_insertion *items, size_t count);
+/* Applies nonoverlapping edits in ascending original byte order as one undo
+ * step. Insertions at the same offset appear in the supplied order. Rejects
+ * invalid and overlapping ranges before modifying the text or undo history. */
+bool editor_undo_replace_many(struct editor_undo *undo, struct editor_text *text,
+                             const struct editor_replacement *items, size_t count);
 
 /* Reverses the last group. `range` is optional: it reports the text range that
  * the operation changed. */

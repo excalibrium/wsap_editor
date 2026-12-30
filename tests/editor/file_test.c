@@ -65,6 +65,11 @@ static void test_read_and_save(const char *directory)
     assert(length == sizeof(bytes) - 1);
     assert(memcmp(read, bytes, length) == 0);
     assert(read[length] == '\0');
+    struct editor_file_state after;
+    assert(!editor_file_read_limited(path, length - 1, NULL, &after) && errno == EFBIG);
+    char *exact = editor_file_read_limited(path, length, NULL, &after);
+    assert(exact && !memcmp(exact, read, length + 1) && editor_file_state_equal(&state, &after));
+    free(exact);
     free(read);
     unlink(path);
 }

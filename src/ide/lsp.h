@@ -335,8 +335,9 @@ bool wsap_lsp_start_lang(const char *lang, const char *root_path,
                          const wsap_lsp_callbacks *callbacks,
                          wsap_lsp_client **out_client);
 
-/* Sends an exit notification if still connected, closes pipes, terminates the
- * child process, and frees client. Safe to call with NULL. */
+/* Stops the server and releases client. Accepts NULL. Calling from a client's
+ * callback cancels subsequent callbacks and defers release until the callback
+ * returns. Do not use client again after requesting destruction. */
 void wsap_lsp_destroy(wsap_lsp_client *client);
 
 /* Returns the non-blocking stdout file descriptor suitable for polling in an
@@ -355,10 +356,9 @@ bool wsap_lsp_is_alive(const wsap_lsp_client *client);
  * replaced server. */
 uint64_t wsap_lsp_client_session_id(const wsap_lsp_client *client);
 
-/* Flushes pending outbound bytes, drains stdout without blocking, parses
- * complete Content-Length framed JSON-RPC messages, and dispatches responses
- * and notifications. Returns the number of messages dispatched, or -1 on EOF
- * or fatal read error. */
+/* Flushes pending output and dispatches complete messages without blocking.
+ * Returns the number dispatched, 0 for a nested poll from a callback on the
+ * same client, or -1 on a fatal read error or EOF without a final message. */
 int wsap_lsp_poll(wsap_lsp_client *client);
 
 /* Sends the LSP initialize request for client's root path. Returns the assigned

@@ -2,6 +2,8 @@
 
 #include "ide/search.h"
 #include "ide/glob_internal.h"
+#include "editor/document.h"
+#include "editor/file.h"
 
 #include <dirent.h>
 #include <limits.h>
@@ -17,7 +19,6 @@
 #include <pcre2.h>
 #endif
 
-#define WSAP_SEARCH_MAX_FILE_BYTES (8u * 1024u * 1024u)
 #define WSAP_SEARCH_BINARY_PROBE_BYTES 4096u
 #define WSAP_SEARCH_DEFAULT_MAX_HITS 10000u
 #define WSAP_SEARCH_PREVIEW_MAX 240u
@@ -968,12 +969,20 @@ static bool gitignore_is_ignored(const gitignore_stack *st,
 
 /* ---------- Recursive project search ---------- */
 
+typedef struct search_snapshot {
+    uint64_t device, inode;
+    char *text;
+    size_t length;
+} search_snapshot;
+
 typedef struct project_search_ctx {
     const char *root;
     size_t root_len;
     const char *query;
     wsap_search_options opts;
     size_t max_hits;
+    const search_snapshot *snapshots;
+    size_t snapshot_count;
     const _Atomic bool *cancel_atomic;
     const volatile bool *cancel;
 #ifdef WSAP_HAS_PCRE2
@@ -1046,37 +1055,9 @@ static char *extract_preview(const char *data, size_t len, size_t offset,
     return dup_str_n(data + start, plen);
 }
 
-static void search_one_file(project_search_ctx *ctx, const char *path, size_t size)
+static void search_text(project_search_ctx *ctx, const char *path, const char *buf, size_t got)
 {
-    if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
-        return;
-    }
-    if (size == 0u || size > WSAP_SEARCH_MAX_FILE_BYTES) {
-        return;
-    }
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        return;
-    }
-    unsigned char probe[WSAP_SEARCH_BINARY_PROBE_BYTES];
-    size_t plen = fread(probe, 1u, sizeof(probe), fp);
-    if (memchr(probe, '\0', plen) != NULL) {
-        fclose(fp);
-        return;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return;
-    }
-    char *buf = malloc(size + 1u);
-    if (!buf) {
-        fclose(fp);
-        return;
-    }
-    size_t got = fread(buf, 1u, size, fp);
-    fclose(fp);
-    buf[got] = '\0';
-
+    if (!got || got > WSAP_SEARCH_MAX_FILE_BYTES) return;
     wsap_search_match *matches = NULL;
     size_t mc = 0u;
     size_t remaining = ctx->max_hits - ctx->count;
@@ -1090,7 +1071,8 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
         ok = search_literal(buf, got, ctx->query, &ctx->opts, 0u, remaining, &matches, &mc);
     }
 
-    if (ok) {
+    if (ok && mc) {
+        uint64_t content_hash = editor_file_hash(buf, got);
         line_cursor lcur = { .offset = 0u, .line = 1u, .line_start = 0u };
         for (size_t i = 0u; i < mc && ctx->count < ctx->max_hits; i++) {
             if (search_cancelled(ctx)) {
@@ -1122,11 +1104,36 @@ static void search_one_file(project_search_ctx *ctx, const char *path, size_t si
             hit->offset = matches[i].start;
             hit->len = (uint32_t)(matches[i].end - matches[i].start);
             hit->preview = preview;
+            hit->content_hash = content_hash;
         }
     }
 
     free(matches);
+}
+
+static void search_one_file(project_search_ctx *ctx, const char *path, const struct stat *st)
+{
+    if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) return;
+    for (size_t i = 0; i < ctx->snapshot_count; ++i) {
+        const search_snapshot *s = &ctx->snapshots[i];
+        if (s->inode == (uint64_t)st->st_ino && s->device == (uint64_t)st->st_dev) {
+            search_text(ctx, path, s->text, s->length);
+            return;
+        }
+    }
+    if (st->st_size <= 0 || (uint64_t)st->st_size > WSAP_SEARCH_MAX_FILE_BYTES) return;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    size_t size = (size_t)st->st_size;
+    size_t probe = size < WSAP_SEARCH_BINARY_PROBE_BYTES ? size : WSAP_SEARCH_BINARY_PROBE_BYTES;
+    char *buf = malloc(size + 1);
+    if (buf && fread(buf, 1, probe, fp) == probe && !memchr(buf, '\0', probe) &&
+        fread(buf + probe, 1, size - probe, fp) == size - probe) {
+        buf[size] = '\0';
+        search_text(ctx, path, buf, size);
+    }
     free(buf);
+    fclose(fp);
 }
 
 static void search_walk(project_search_ctx *ctx, const char *dir_path)
@@ -1185,8 +1192,8 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
         }
         if (is_dir) {
             search_walk(ctx, full);
-        } else if (st.st_size > 0) {
-            search_one_file(ctx, full, (size_t)st.st_size);
+        } else {
+            search_one_file(ctx, full, &st);
         }
         free(full);
     }
@@ -1201,6 +1208,7 @@ static bool search_project_impl(const char *root_dir,
                                 const char *query,
                                 const wsap_search_options *opts,
                                 size_t max_hits,
+                                const search_snapshot *snapshots, size_t snapshot_count,
                                 const _Atomic bool *cancel_atomic,
                                 const volatile bool *cancel,
                                 wsap_project_search_hit **out_hits,
@@ -1233,6 +1241,8 @@ static bool search_project_impl(const char *root_dir,
     ctx.query = query;
     ctx.opts = normalize_opts(opts);
     ctx.max_hits = max_hits == 0u ? WSAP_SEARCH_DEFAULT_MAX_HITS : max_hits;
+    ctx.snapshots = snapshots;
+    ctx.snapshot_count = snapshot_count;
     ctx.cancel_atomic = cancel_atomic;
     ctx.cancel = cancel;
 
@@ -1268,7 +1278,7 @@ bool wsap_search_project(const char *root_dir,
                          char *err_buf,
                          size_t err_buf_size)
 {
-    return search_project_impl(root_dir, query, opts, max_hits, NULL, cancel,
+    return search_project_impl(root_dir, query, opts, max_hits, NULL, 0, NULL, cancel,
                                out_hits, out_count, err_buf, err_buf_size);
 }
 
@@ -1294,6 +1304,8 @@ struct wsap_search_job {
 
     char **roots;
     size_t root_count;
+    search_snapshot *snapshots;
+    size_t snapshot_count;
     char *query;
     wsap_search_options opts;
     size_t max_hits;
@@ -1316,6 +1328,8 @@ static void search_job_free_inputs(wsap_search_job *job)
         job->roots = NULL;
         job->root_count = 0u;
     }
+    for (size_t i = 0; i < job->snapshot_count; ++i) free(job->snapshots[i].text);
+    free(job->snapshots);
     free(job->query);
     job->query = NULL;
 }
@@ -1339,7 +1353,8 @@ static void *search_job_worker(void *arg)
         size_t count = 0u;
         char rerr[160] = { 0 };
         if (!search_project_impl(job->roots[r], job->query, &job->opts,
-                                 rem, &job->cancel, NULL, &hits, &count,
+                                 rem, job->snapshots, job->snapshot_count,
+                                 &job->cancel, NULL, &hits, &count,
                                  rerr, sizeof(rerr))) {
             if (!err[0] && rerr[0]) {
                 snprintf(err, sizeof(err), "%s", rerr);
@@ -1400,13 +1415,44 @@ wsap_search_job *wsap_search_job_start(const char *const *root_dirs,
                                        size_t max_hits,
                                        uint64_t generation)
 {
-    if (!query || !query[0] || !root_dirs || root_count == 0u) {
-        return NULL;
+    return wsap_search_job_start_with_documents(root_dirs, root_count, query, opts, max_hits,
+                                                generation, NULL, 0);
+}
+
+static bool snapshot_documents(wsap_search_job *job, const struct editor_document *const *docs,
+                               size_t count)
+{
+    if (!count) return true;
+    job->snapshots = calloc(count, sizeof(*job->snapshots));
+    if (!job->snapshots) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const struct editor_document *doc = docs[i];
+        const char *path = doc ? editor_document_path(doc) : NULL;
+        struct editor_file_state state;
+        if (!path || !editor_file_state_get(path, &state)) continue;
+        struct editor_encoding_info enc = editor_document_encoding(doc);
+        if (!editor_document_modified(doc) && !enc.bom && enc.encoding == EDITOR_ENCODING_UTF8 &&
+            !editor_document_disk_changed(doc)) continue;
+        search_snapshot *s = &job->snapshots[job->snapshot_count++];
+        s->device = state.device;
+        s->inode = state.inode;
+        const struct editor_text *text = editor_document_text(doc);
+        if (editor_text_length(text) > WSAP_SEARCH_MAX_FILE_BYTES) continue;
+        s->text = editor_text_dup(text, &s->length);
+        if (!s->text) return false;
     }
-    wsap_search_job *job = calloc(1u, sizeof(*job));
-    if (!job) {
+    return true;
+}
+
+wsap_search_job *wsap_search_job_start_with_documents(
+    const char *const *root_dirs, size_t root_count, const char *query,
+    const wsap_search_options *opts, size_t max_hits, uint64_t generation,
+    const struct editor_document *const *documents, size_t document_count)
+{
+    if (!query || !query[0] || !root_dirs || !root_count || (document_count && !documents))
         return NULL;
-    }
+    wsap_search_job *job = calloc(1, sizeof(*job));
+    if (!job) return NULL;
     if (pthread_mutex_init(&job->mu, NULL) != 0) {
         free(job);
         return NULL;
@@ -1414,45 +1460,26 @@ wsap_search_job *wsap_search_job_start(const char *const *root_dirs,
     job->mu_ready = true;
     job->roots = calloc(root_count, sizeof(*job->roots));
     job->query = dup_str(query);
-    if (!job->roots || !job->query) {
-        search_job_free_inputs(job);
-        pthread_mutex_destroy(&job->mu);
-        free(job);
-        return NULL;
+    if (!job->roots || !job->query) goto fail;
+    for (size_t i = 0; i < root_count; ++i) {
+        if (!root_dirs[i] || !root_dirs[i][0]) continue;
+        char *root = dup_str(root_dirs[i]);
+        if (!root) goto fail;
+        job->roots[job->root_count++] = root;
     }
-    for (size_t i = 0u; i < root_count; i++) {
-        if (!root_dirs[i] || !root_dirs[i][0]) {
-            continue;
-        }
-        job->roots[job->root_count] = dup_str(root_dirs[i]);
-        if (!job->roots[job->root_count]) {
-            search_job_free_inputs(job);
-            pthread_mutex_destroy(&job->mu);
-            free(job);
-            return NULL;
-        }
-        job->root_count++;
-    }
-    if (job->root_count == 0u) {
-        search_job_free_inputs(job);
-        pthread_mutex_destroy(&job->mu);
-        free(job);
-        return NULL;
-    }
+    if (!job->root_count || !snapshot_documents(job, documents, document_count)) goto fail;
     job->opts = normalize_opts(opts);
     job->max_hits = max_hits == 0u ? WSAP_SEARCH_DEFAULT_MAX_HITS : max_hits;
     if (job->max_hits >= SIZE_MAX) {
         job->max_hits = WSAP_SEARCH_DEFAULT_MAX_HITS;
     }
     job->generation = generation;
-    if (pthread_create(&job->thread, NULL, search_job_worker, job) != 0) {
-        search_job_free_inputs(job);
-        pthread_mutex_destroy(&job->mu);
-        free(job);
-        return NULL;
-    }
-    job->thread_started = true;
+    job->thread_started = pthread_create(&job->thread, NULL, search_job_worker, job) == 0;
+    if (!job->thread_started) search_job_worker(job);
     return job;
+fail:
+    wsap_search_job_destroy(job);
+    return NULL;
 }
 
 void wsap_search_job_cancel(wsap_search_job *job)

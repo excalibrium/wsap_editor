@@ -432,11 +432,16 @@ static struct editor_edit_range group_range(const struct editor_group *group,
     uint64_t start = group->changes[0].offset;
     uint64_t insert = 0;
     uint64_t remove = 0;
-    /* A multi-insert command records the rightmost edit first. The range
-     * spans the unchanged text between the outermost insertions as well. */
+    /* Command offsets refer to the pre-edit text. The range spans all
+     * unchanged gaps between the outermost replacements. */
     if (group->kind == EDITOR_EDIT_COMMAND && group->count > 1) {
         start = group->changes[group->count - 1].offset;
-        insert = remove = group->changes[0].offset - start;
+        uint64_t length = group->changes[0].offset - start + group->changes[0].remove_length;
+        if (!undo) {
+            for (int i = 0; i < group->count; ++i)
+                length = length - group->changes[i].remove_length + group->changes[i].insert_length;
+        }
+        return (struct editor_edit_range){start, length};
     }
     for (int i = 0; i < group->count; i++) {
         const struct editor_change *change = &group->changes[i];
@@ -486,8 +491,8 @@ static bool apply_group_redo(const struct editor_group *group, struct editor_tex
     return true;
 }
 
-bool editor_undo_insert_many(struct editor_undo *undo, struct editor_text *text,
-                             const struct editor_insertion *items, size_t count)
+bool editor_undo_replace_many(struct editor_undo *undo, struct editor_text *text,
+                             const struct editor_replacement *items, size_t count)
 {
     if (!undo || !text || !items || !count || count > INT_MAX) return false;
     uint64_t total = editor_text_length(text);
@@ -498,15 +503,26 @@ bool editor_undo_insert_many(struct editor_undo *undo, struct editor_text *text,
     };
     if (!group.changes) return false;
     for (size_t i = count; i > 0; --i) {
-        const struct editor_insertion *item = &items[i - 1];
-        if (item->offset > limit || !item->bytes || !item->length ||
-            item->length > UINT64_MAX - total ||
+        const struct editor_replacement *item = &items[i - 1];
+        if (item->offset > limit || item->remove > limit - item->offset ||
+            item->remove > SIZE_MAX || (!item->remove && !item->length) ||
+            item->length > UINT64_MAX - (total - item->remove) ||
             !group_add(&group, item->offset, NULL, 0, item->bytes, item->length)) {
             group_free(&group);
             return false;
         }
+        if (item->remove) {
+            struct editor_change *change = &group.changes[group.count - 1];
+            change->remove = malloc((size_t)item->remove);
+            if (!change->remove ||
+                editor_text_copy(text, item->offset, item->remove, change->remove) != item->remove) {
+                group_free(&group);
+                return false;
+            }
+            change->remove_length = (size_t)item->remove;
+        }
         limit = item->offset;
-        total += item->length;
+        total = total - item->remove + item->length;
     }
     if (apply_group_redo(&group, text)) {
         if (push_group(undo, group)) return true;

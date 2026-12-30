@@ -243,6 +243,102 @@ static void test_resolve_unbind_hints_and_save(const char *root)
     wsap_keymap_destroy(km);
 }
 
+static wsap_keymap *make_override_defaults(void)
+{
+    wsap_keymap *km = wsap_keymap_create();
+    assert(km);
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-a", "editor::Copy", NULL, false, NULL));
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-b", "editor::Paste", NULL, false, NULL));
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-c", "workspace::Save",
+                                   "{\"name\":\"value\"}", false, NULL));
+    return km;
+}
+
+static void check_user_overrides(wsap_keymap *km)
+{
+    const char *flags[] = { "Editor" };
+    wsap_context_env env = { .flags = flags, .flag_count = 1 };
+    const char *keys[] = { "ctrl-a", "ctrl-b", "ctrl-c", "ctrl-d", "ctrl-f" };
+    const char *actions[] = { NULL, "editor::Cut", NULL, "workspace::Save", "editor::Paste" };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        wsap_keystroke stroke;
+        wsap_key_match match;
+        assert(wsap_keystroke_parse(keys[i], &stroke));
+        wsap_key_match_result result = wsap_keymap_resolve(km, NULL, 0, &stroke, &env, &match, NULL, 0, NULL);
+        if (actions[i]) {
+            assert(result == WSAP_KEY_MATCH && !strcmp(match.action_name, actions[i]));
+            if (i == 3) assert(match.arg_json && strstr(match.arg_json, "value"));
+        } else {
+            assert(result == WSAP_KEY_NONE);
+        }
+    }
+    assert(wsap_keymap_filter(km, "ctrl-b", false, NULL, 0) == 1);
+    assert(wsap_keymap_filter(km, "ctrl-b", true, NULL, 0) == 0);
+}
+
+static void test_user_overrides(const char *root)
+{
+    wsap_keymap *km = make_override_defaults();
+    size_t target;
+    assert(wsap_keymap_update_user_binding(km, 0, NULL, NULL, NULL, &target));
+    assert(wsap_keymap_get(km, target)->is_unbind);
+    assert(wsap_keymap_update_user_binding(km, 1, "Editor", "ctrl-b", "editor::Cut", &target));
+    assert(wsap_keymap_get(km, target)->is_user);
+    size_t count = wsap_keymap_count(km);
+    assert(!wsap_keymap_add_binding(km, NULL, "ctrl-a", "editor::Cop", NULL, true, NULL));
+    assert(!wsap_keymap_edit_binding(km, target, NULL, "ctrl-a", "editor::Cop", NULL));
+    assert(!strcmp(wsap_keymap_get(km, target)->action_name, "editor::Cut"));
+    assert(!wsap_keymap_update_user_binding(km, 2, "(", "ctrl-d", "workspace::Save", NULL));
+    assert(wsap_keymap_count(km) == count);
+    assert(wsap_keymap_update_user_binding(km, 2, "Editor", "ctrl-d", "workspace::Save", &target));
+    assert(wsap_keymap_get(km, target)->arg_json);
+
+    /* Reordering nonadjacent context groups would change the last matching action. */
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-f", "editor::Undo", NULL, true, NULL));
+    assert(wsap_keymap_add_binding(km, NULL, "ctrl-f", "editor::Redo", NULL, true, NULL));
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-f", "editor::Cut", NULL, true, NULL));
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-f", "editor::Paste", NULL, true, NULL));
+    check_user_overrides(km);
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "overrides.json");
+    assert(wsap_keymap_save_user(km, path));
+    wsap_keymap_destroy(km);
+    km = make_override_defaults();
+    assert(wsap_keymap_load_file(km, path, true, NULL, 0));
+    check_user_overrides(km);
+    assert(wsap_keymap_update_user_binding(km, 3, NULL, NULL, NULL, &target));
+    assert(target == SIZE_MAX);
+    assert(wsap_keymap_filter(km, "editor::Copy", false, NULL, 0) == 1);
+    wsap_keymap_destroy(km);
+}
+
+static void test_move_default_context(const char *root)
+{
+    wsap_keymap *km = make_override_defaults();
+    const char *flags[] = { "Editor" };
+    wsap_context_env editor = { .flags = flags, .flag_count = 1 };
+    wsap_keystroke stroke;
+    assert(wsap_keystroke_parse("ctrl-a", &stroke));
+    size_t target;
+    assert(wsap_keymap_update_user_binding(km, 0, NULL, "ctrl-a", "editor::Cut", &target));
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "moved.json");
+    for (int i = 0; i < 2; ++i) {
+        wsap_key_match match;
+        assert(wsap_keymap_resolve(km, NULL, 0, &stroke, &editor, &match, NULL, 0, NULL) == WSAP_KEY_MATCH);
+        assert(match.action_id == WSAP_ACT_EDITOR_CUT && match.binding_index == target);
+        assert(wsap_keymap_resolve(km, NULL, 0, &stroke, NULL, &match, NULL, 0, NULL) == WSAP_KEY_MATCH);
+        assert(match.action_id == WSAP_ACT_EDITOR_CUT);
+        if (i == 0) {
+            assert(wsap_keymap_save_user(km, path));
+            wsap_keymap_destroy(km);
+            km = make_override_defaults();
+            assert(wsap_keymap_load_file(km, path, true, NULL, 0));
+        }
+    }
+    wsap_keymap_destroy(km);
+}
+
 static void test_load_defaults(void)
 {
     wsap_keymap *km = wsap_keymap_create();
@@ -276,6 +372,8 @@ int main(void)
     test_context_expressions();
     test_deep_context_depth_limit();
     test_resolve_unbind_hints_and_save(root);
+    test_user_overrides(root);
+    test_move_default_context(root);
     test_load_defaults();
     test_temp_dir_remove(root);
     printf("keymap_test: PASS\n");

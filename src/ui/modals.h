@@ -14,6 +14,16 @@ struct wsap_lsp_location;
 /* Opens a fuzzy picker or modal dialog overlay inside ide. */
 void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind);
 
+/* Opens the form for editing binding index. Pass SIZE_MAX to create a binding. */
+void wsap_modals_open_keybinding(wsap_ide *ide, size_t index);
+
+/* Closes the binding editor when a keymap reload invalidates its target. */
+void wsap_modals_cancel_keymap_edit(wsap_ide *ide);
+
+/* Starts, pauses, or clears the open key recorder. Ignores other actions and
+ * does nothing if the recorder is closed. */
+void wsap_modals_keystroke_action(wsap_ide *ide, wsap_action_id action);
+
 /* Returns the display name for a stored font family or its platform default. */
 const char *wsap_font_family_label(wsap_modal_kind kind, const char *family);
 
@@ -78,6 +88,12 @@ void wsap_modals_open_snippets(struct wsap_ide *ide);
 void wsap_modals_confirm_dirty(struct wsap_ide *ide, const char *title,
                                const char *message, wsap_dirty_cb cb, void *ud);
 
+/* Confirms a disk overwrite. Calls cb with SAVE on approval and CANCEL
+ * on dismissal, including when another dialog replaces this one. */
+void wsap_modals_confirm_overwrite(struct wsap_ide *ide, const char *title,
+                                   const char *message, const char *confirm_label,
+                                   wsap_dirty_cb cb, void *ud);
+
 /* Opens a confirmation dialog with confirm_label (defaults to "Confirm") and
  * Cancel actions. Pressing Enter invokes on_confirm(ud) after closing the
  * dialog; Escape or clicking the backdrop closes without invoking on_confirm.
@@ -100,6 +116,8 @@ void wsap_modals_remove_selected(wsap_ide *ide);
 
 /* Refreshes the visible modal list rows after query or filter changes. */
 void wsap_modals_refresh(wsap_ide *ide);
+/* Reloads a picker if it is open, keeping its query and selection. */
+void wsap_modals_reload_picker(wsap_ide *ide, wsap_modal_kind kind);
 
 /* Toggles focus between the command filter and arguments field in the open
  * LSP command selector. Returns false when ide is NULL, the selector is closed,

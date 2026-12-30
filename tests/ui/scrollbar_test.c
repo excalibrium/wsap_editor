@@ -152,6 +152,28 @@ static void check_preview(wui_tk_surface *surface, const wsap_theme *theme,
     p.kind = WUI_TK_POINTER_RELEASE;
     pointer(surface, p);
     assert(!wui_tk_widget_is_captured(&md.widget));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    p.kind = WUI_TK_POINTER_PRESS;
+    p.pos = wui_tk_vec2i_make(md.scrollbar.thumb.x + 1, md.scrollbar.thumb.y + 1);
+    pointer(surface, p);
+    assert(wui_tk_widget_is_captured(&md.widget));
+    p.kind = WUI_TK_POINTER_RELEASE;
+    p.pos.y = 0;
+    pointer(surface, p);
+    assert(!wui_tk_widget_is_captured(&md.widget) && !md.scroll_y_px);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    p.kind = WUI_TK_POINTER_PRESS;
+    p.pos = wui_tk_vec2i_make(md.scrollbar.thumb.x + 1, md.scrollbar.thumb.y + 1);
+    pointer(surface, p);
+    assert(wui_tk_widget_is_captured(&md.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(420 * scale, 1200 * scale));
+    assert(!md.scrollbar.dragging && !wui_tk_widget_is_captured(&md.widget));
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    assert(!md.scroll_y_px && !md.scrollbar.dragging && !md.scrollbar.hover);
+    assert(!wui_tk_widget_is_captured(&md.widget));
+    assert(!md.scrollbar.track.width && !md.scrollbar.thumb.height && !md.scrollbar.maximum);
+    wui_tk_scene_destroy(&scene);
     assert(wui_tk_surface_set_root(surface, NULL));
     /* Non-finite scrollbar metrics must not trigger float-to-int UB. */
     wui_tk_paint_context dummy_paint = { .widget = &md.widget };

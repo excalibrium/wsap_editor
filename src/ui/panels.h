@@ -3,19 +3,48 @@
 
 #include "ui/workspace.h"
 
-/* Rebuilds the contents of the left dock matching ide->left_panel. */
+/* Reveals the active tab when selection or geometry changes. Call after layout.
+ * Manual scrolling is preserved while the tab and strip geometry stay unchanged. */
+void wsap_panels_sync_tab_strip(wsap_tab_strip_state *state, wui_tk_widget *active);
+
+/* Returns the mounted terminal tab strip or NULL if the panel shows no tabs. */
+wui_tk_widget *wsap_panels_terminal_strip(const wsap_ide *ide);
+
+/* Updates the selected tabs of the edge and floating docks after layout. */
+void wsap_panels_sync_dock_tab_bars(wsap_ide *ide);
+
+/* Rebuilds the left dock with its current tools and active panel. */
 void wsap_panels_rebuild_left(wsap_ide *ide);
 
-/* Rebuilds the contents of the right dock matching ide->right_panel. */
+/* Rebuilds the right dock with its current tools and active panel. */
 void wsap_panels_rebuild_right(wsap_ide *ide);
 
-/* Rebuilds the contents of the bottom dock matching ide->bottom_panel. */
+/* Rebuilds the bottom dock with its current tools and active panel. */
 void wsap_panels_rebuild_bottom(wsap_ide *ide);
 
+/* Rebuilds the panel only when its dock displays it. */
 void wsap_panels_rebuild_for(wsap_ide *ide, wsap_dock_panel_id panel_id);
+
+/* Cancels an obsolete search and drops results after a query or project change. */
+void wsap_panels_invalidate_search(wsap_ide *ide);
+
+/* Searches every project root using the current project query and options. */
+void wsap_panels_run_project_search(wsap_ide *ide);
+
+/* Collapses or expands every group, including groups hidden by filters. */
+void wsap_panels_toggle_search_results(wsap_ide *ide);
+
+/* Switches focus between the project query and its replacement field. */
+void wsap_panels_toggle_project_replace(wsap_ide *ide);
+
+/* Requests confirmation to replace matches in the filtered project results. */
+void wsap_panels_replace_project_matches(wsap_ide *ide);
 void wsap_panels_reset_project_scroll(wsap_ide *ide);
 wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide);
 void wsap_panels_rebuild_slot(wsap_ide *ide, int dock);
+
+/* Returns the focused retained input under body while moving a dock panel. */
+wui_tk_widget *wsap_panels_focused_input(wsap_ide *ide, wui_tk_widget *body);
 
 /* Rebuilds all edge and floating groups. */
 void wsap_panels_rebuild_all(wsap_ide *ide);
@@ -38,9 +67,28 @@ bool wsap_panels_init(wsap_ide *ide);
  * is freed or reused. */
 void wsap_panels_cleanup(wsap_ide *ide);
 
+/* Refreshes Git controls after a repository switch. When moved is true,
+ * the current worktree moved to a new path and retains its draft. */
+void wsap_panels_git_repository_changed(wsap_ide *ide, bool moved);
+
+/* Clears the commit draft for the current repository. */
+void wsap_panels_git_clear_draft(wsap_ide *ide);
+
+/* Commits or amends using message, or the retained draft when message is NULL.
+ * Returns false when the commit fails or the editor prompts for a message. */
+bool wsap_panels_git_commit(wsap_ide *ide, bool amend, const char *message);
+
+/* Refreshes the Git panel after an action. Navigation actions move the selection
+ * in visible section order. WSAP_ACT_NONE preserves the current selection. */
+void wsap_panels_git_refresh(wsap_ide *ide, wsap_action_id action);
+
+/* Copies the selected repository-relative path into out and optionally reports
+ * its staged state. Returns false when the row disappeared or out is too small. */
+bool wsap_panels_git_selected_path(wsap_ide *ide, char *out, size_t cap, bool *out_staged);
+
 /* Expands or collapses the selected Git status entry's inline hunks and
  * rebuilds the dock hosting the Git panel. Does nothing when the Changes tab
- * is inactive or the selected index does not name a status entry. */
+ * is inactive or the selected path no longer appears in that section. */
 void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded);
 
 /* Navigate or open the current Git History row. */
@@ -49,34 +97,79 @@ bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action);
 void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash);
 void wsap_panels_git_set_shortstat(wsap_ide *ide, const char *hash, wsap_git_shortstat totals);
 
+/* Schedules a refresh of the visible Outline after edits or a server change. */
+void wsap_panels_outline_changed(wsap_ide *ide);
+
+/* Jumps to the selected symbol using the same coordinates as the Outline row. */
+void wsap_panels_outline_open_selected(wsap_ide *ide);
+
 /* Collapses or expands the selected outline symbol when it has visible child
  * symbols and rebuilds the dock hosting the Outline panel. Does nothing when
  * no outline symbol is selected or the selected symbol has no children. */
 void wsap_panels_outline_set_selected_collapsed(wsap_ide *ide, bool collapsed);
 
-/* Collapses or expands the active Settings Editor navigation category and
- * refreshes open Settings Editor views. Entries outside the supported range
- * select the first category. */
-void wsap_panels_settings_set_nav_collapsed(wsap_ide *ide, bool collapsed);
+/* Remembers the focused Settings or Keymap control before the pane wrappers
+ * detach their tabs. Ignores NULL and controls outside those views. */
+void wsap_panels_remember_focus(wsap_ide *ide, wui_tk_widget *focused);
 
-/* Builds the interactive Settings Editor tab root widget. */
+/* Executes a navigation command in the active Settings tab. Ignores other
+ * commands and does nothing when the active tab has no Settings view. */
+void wsap_panels_settings_action(wsap_ide *ide, wsap_action_id action);
+
+/* Reports whether the active Settings tab has keyboard focus in its sidebar. */
+bool wsap_panels_settings_nav_focused(const wsap_ide *ide);
+
+/* Creates a detached Settings tab that follows changes to ide. Destroy the
+ * returned widget before releasing ide. Returns NULL on allocation failure. */
 wui_tk_widget *wsap_panels_build_settings_view(wsap_ide *ide);
 
-/* Refreshes the open Settings page after a picker changes an option. */
+/* Updates every Settings tab, preserving each category's scroll position and
+ * the focused control when the category stays open. Accepts NULL. */
 void wsap_panels_refresh_settings(wsap_ide *ide);
+
+/* Updates dock dimensions and visibility in open Layout pages. Accepts NULL. */
+void wsap_panels_refresh_layout_settings(wsap_ide *ide);
 
 /* Builds the interactive Keymap Editor tab root widget. */
 wui_tk_widget *wsap_panels_build_keymap_view(wsap_ide *ide);
 
+/* Refreshes every Keymap tab after replacing the map. Discards pending chords
+ * and stale row indices, and closes an edit form targeting the old keymap. */
+void wsap_panels_refresh_keymap(wsap_ide *ide);
+
+/* Discards the pending chord and synchronizes Keymap tabs after a binding
+ * change. Use SIZE_MAX for previous after insertion or for target after
+ * removing a user binding. */
+void wsap_panels_keymap_changed(wsap_ide *ide, size_t previous, size_t target);
+
+/* Returns the selected binding index in the active Keymap tab, or SIZE_MAX. */
+size_t wsap_panels_keymap_selection(const wsap_ide *ide);
+
+/* Copies query into the active Keymap tab and refreshes its matching rows. */
+void wsap_panels_set_keymap_filter(wsap_ide *ide, const char *query);
+
+/* Executes a filter or search action in the active Keymap tab. */
+void wsap_panels_keymap_action(wsap_ide *ide, wsap_action_id action);
+
 /* Builds the Zed-style Project Diagnostics center tab root widget. */
 wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide);
+/* Updates open project Diagnostics tabs and the Problems panel or its badge. */
+void wsap_panels_refresh_diagnostics(wsap_ide *ide);
 
 /* Builds the clean minimalist Welcome tab root widget. */
 wui_tk_widget *wsap_panels_build_welcome_view(wsap_ide *ide);
 
-/* Opens a contextual popup menu at pos for the active editor, project row, or tab. */
+/* Invokes a tab menu action on its original tab. Returns false if the tab closed. */
+bool wsap_panels_invoke_tab_menu(wsap_ide *ide, wsap_action_id id);
+
+/* Invokes a project menu action on its original entry if it is still visible. */
+bool wsap_panels_invoke_project_menu(wsap_ide *ide, int32_t action_id);
+
+/* Opens the editor menu at pos and remembers which tab owns the editor. */
 void wsap_panels_open_editor_context_menu(wsap_ide *ide, wui_tk_vec2i pos);
+/* Opens the project menu for the selected path at pos. */
 void wsap_panels_open_project_context_menu(wsap_ide *ide, wui_tk_vec2i pos);
+/* Opens the menu for the specified tab at pos, leaving focus unchanged. */
 void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
                                        size_t tab_idx, wui_tk_vec2i pos);
 void wsap_panels_open_terminal_context_menu(wsap_ide *ide,

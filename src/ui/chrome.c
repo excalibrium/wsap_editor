@@ -3,6 +3,7 @@
 #include <wui_tk/chrome.h>
 #include <yasl/yasl.h>
 
+#include "ui/docking.h"
 #include "ui/panels.h"
 
 const char *const wsap_app_menu_names[WSAP_APP_MENU_COUNT] = {
@@ -133,7 +134,7 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
 
 void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transparent)
 {
-    bool left_open = ide->settings.left_dock_open;
+    bool left_open = wsap_dock_is_open(ide, WSAP_DOCK_LEFT);
     float ui_font_size = ide->settings.ui_font_size;
     wui_tk_yasl_titlebar overlay = ide->window
         ? wui_tk_yasl_window_titlebar(ide->window)

@@ -3,6 +3,7 @@
 #endif
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,7 +70,7 @@ static void check_copy(wui_tk_surface *surface, const wsap_editor_view *view,
                        wui_tk_vec2i from, wui_tk_vec2i to, const char *expected)
 {
     pointer(surface, WUI_TK_POINTER_PRESS, from.x, from.y);
-    pointer(surface, WUI_TK_POINTER_MOTION, to.x, to.y);
+    pointer(surface, WUI_TK_POINTER_MOTION, (from.x + to.x) / 2, (from.y + to.y) / 2);
     pointer(surface, WUI_TK_POINTER_RELEASE, to.x, to.y);
     char *copied = wsap_editor_view_copy_selection(view);
     assert(copied && strcmp(copied, expected) == 0);
@@ -139,7 +140,11 @@ static void check_literal_popups(wsap_editor_view *view, wui_tk_surface *surface
     assert(find_run(&scene, "Uses ") && find_run(&scene, "x"));
     assert(strcmp(view->popup_text.text, "__init__(self)\nUses x.") == 0);
 
+    wui_tk_rect2i text = run_bounds(&scene, "Uses ");
+    pointer(surface, WUI_TK_POINTER_PRESS, text.x + 1, text.y + 1);
+    assert(view->popup_sel.pressed && wui_tk_widget_is_captured(&view->widget));
     wsap_editor_view_set_popup(view, "Title only", NULL, NULL, true);
+    assert(!view->popup_sel.pressed && !wui_tk_widget_is_captured(&view->widget));
     build(surface, &scene);
     assert(find_run(&scene, "Title only"));
     pointer(surface, WUI_TK_POINTER_PRESS, view->popup_rect.x + 12, view->popup_rect.y + 12);
@@ -327,6 +332,9 @@ static void check_diagnostics(wsap_editor_view *view, wui_tk_surface *surface, i
     assert(diag->scroll_max > 0 && body->scroll_max > 0);
     assert(diag->rect.y >= 0 && body->rect.y + body->rect.height <= height);
     assert(body->body.height >= view->line_h);
+    scroll_card(surface, view, WSAP_POPUP_CARD_DIAG, 0.75f);
+    scroll_card(surface, view, WSAP_POPUP_CARD_BODY, 0.75f);
+    assert(diag->scroll_px == 0 && body->scroll_px == 0);
     scroll_card(surface, view, WSAP_POPUP_CARD_DIAG, 1e6f);
     build(surface, &scene);
     assert(diag->scroll_px == diag->scroll_max && body->scroll_px == 0);
@@ -365,6 +373,60 @@ static void check_diagnostics(wsap_editor_view *view, wui_tk_surface *surface, i
     wui_tk_scene_destroy(&scene);
 }
 
+static void accept_item(void *ud, enum wsap_popup_mode mode,
+                        const struct wsap_popup_item *item, bool replace_word)
+{
+    assert(mode == WSAP_POPUP_CODE_ACTIONS && !replace_word);
+    *(int *)ud = item->user_index;
+}
+
+static void check_popup_resize(wsap_editor_view *view, wui_tk_surface *surface, float scale)
+{
+    wui_tk_scene scene = { 0 };
+    struct wsap_popup_item items[15] = { 0 };
+    for (int i = 0; i < 15; i++) {
+        snprintf(items[i].label, sizeof(items[i].label), "entry%d", i);
+        items[i].user_index = i;
+    }
+    int accepted = -1;
+    wsap_editor_view_show_items(view, WSAP_POPUP_CODE_ACTIONS, items, 15u, accept_item, &accepted);
+    wsap_editor_view_popup_move(view, INT_MAX);
+    build(surface, &scene);
+    assert(find_run(&scene, "entry14"));
+    wui_tk_vec2i small = { wui_tk_px(scale, 220), wui_tk_px(scale, 130) };
+    wui_tk_surface_resize(surface, small);
+    build(surface, &scene);
+    wui_tk_rect2i rect = view->popup_rect;
+    assert(view->popup_rect_valid && rect.x >= 0 && rect.y >= 0);
+    assert(rect.x + rect.width <= small.x && rect.y + rect.height <= small.y);
+    assert(find_run(&scene, "entry14"));
+    wsap_editor_view_popup_move(view, INT_MIN);
+    build(surface, &scene);
+    assert(find_run(&scene, "entry0") && !find_run(&scene, "entry14"));
+    wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .scroll_y = -1e6f,
+        .pos = { view->popup_rect.x + 10, view->popup_rect.y + 10 },
+    }, time_ms += 1000u);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    build(surface, &scene);
+    click(surface, run_bounds(&scene, "entry14"));
+    assert(accepted == 14 && !wsap_editor_view_popup_is_interactive(view));
+
+    wsap_editor_view_show_debug_hover(view, "expr", "summary\none\ntwo\nthree\nfour\nfive", true);
+    wsap_editor_view_debug_hover_expand(view, true);
+    wsap_editor_view_debug_hover_move(view, INT_MAX);
+    build(surface, &scene);
+    assert(view->popup_rect_valid && view->debug_hover_selected == 5);
+    click(surface, run_bounds(&scene, "five"));
+    assert(view->debug_hover_selected == 5);
+    wsap_editor_view_set_hover_popup(view, NULL, "documentation", 0u, 0u, 0u, 4u, true);
+    build(surface, &scene);
+    assert(!view->debug_hover_active && find_run(&scene, "documentation"));
+    wsap_editor_view_dismiss_hover(view);
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(wui_tk_px(scale, 1000), wui_tk_px(scale, 600)));
+    wui_tk_scene_destroy(&scene);
+}
+
 static void check_popup_cut_capture_and_folds(wsap_editor_view *view, wui_tk_surface *surface)
 {
     wui_tk_scene scene = { 0 };
@@ -387,12 +449,12 @@ static void check_popup_cut_capture_and_folds(wsap_editor_view *view, wui_tk_sur
 
     /* Capture-lost clears all active drag flags cleanly. */
     view->dragging = true;
-    view->vbar_dragging = true;
-    view->hbar_dragging = true;
+    view->vbar.dragging = true;
+    view->hbar.dragging = true;
     view->minimap_dragging = true;
     wui_tk_ui_event lost = { .kind = WUI_TK_EVENT_CAPTURE_LOST };
     assert(wui_tk_widget_event(&view->widget, &lost));
-    assert(!view->dragging && !view->vbar_dragging && !view->hbar_dragging && !view->minimap_dragging);
+    assert(!view->dragging && !view->vbar.dragging && !view->hbar.dragging && !view->minimap_dragging);
 
     /* Fold candidates sort ascending by start_line and deduplicate keeping longest end_line. */
     struct wsap_fold_candidate cands[] = {
@@ -446,6 +508,7 @@ int main(void)
         check_scrolling(&view, &surface, width, height);
         view.on_open_url = on_open_url;
         check_links(&view, &surface);
+        check_popup_resize(&view, &surface, scale);
         check_diagnostics(&view, &surface, height);
         check_popup_cut_capture_and_folds(&view, &surface);
         wui_tk_surface_destroy(&surface);

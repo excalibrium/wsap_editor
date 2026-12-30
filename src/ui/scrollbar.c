@@ -3,12 +3,21 @@
 #include <math.h>
 #include <wui_tk/dpi.h>
 
-void wsap_scrollbar_paint_thumb(wui_tk_paint_context *paint, const wsap_theme *theme,
-                                wui_tk_rect2i thumb, bool horizontal, bool hot)
+void wsap_scrollbar_reset(wsap_scrollbar *bar, wui_tk_widget *widget)
 {
+    if (bar->dragging) wui_tk_widget_release_pointer(widget);
+    *bar = (wsap_scrollbar){0};
+}
+
+void wsap_scrollbar_paint_thumb(const wsap_scrollbar *bar, wui_tk_paint_context *paint,
+                                const wsap_theme *theme)
+{
+    if (!bar->thumb.width) return;
+    wui_tk_rect2i thumb = bar->thumb;
+    bool hot = bar->hover || bar->dragging;
     int thickness = wui_tk_widget_px(paint->widget, hot ? 6 : 4);
     int radius = wui_tk_widget_px(paint->widget, hot ? 3 : 2);
-    if (horizontal) {
+    if (bar->horizontal) {
         thumb.y += (thumb.height - thickness) / 2;
         thumb.height = thickness;
     } else {
@@ -20,66 +29,76 @@ void wsap_scrollbar_paint_thumb(wui_tk_paint_context *paint, const wsap_theme *t
     wui_tk_paint_rounded_rect(paint, thumb, radius, wui_tk_color_opacity(color, opacity));
 }
 
-void wsap_scrollbar_paint(wsap_scrollbar *bar, wui_tk_paint_context *paint,
-                          const wsap_theme *theme, wui_tk_rect2i viewport,
-                          bool horizontal, float page, float content, float offset)
+bool wsap_scrollbar_layout(wsap_scrollbar *bar, wui_tk_widget *widget,
+                           wui_tk_rect2i viewport, bool horizontal,
+                           double page, double content, double offset)
 {
-    wsap_scrollbar indicator = { 0 };
-    if (!bar) bar = &indicator;
-    int lane = wui_tk_widget_px(paint->widget, WSAP_SCROLLBAR_LANE);
-    int pad = wui_tk_widget_px(paint->widget, WSAP_SCROLLBAR_PAD);
-    int run = (horizontal ? viewport.width : viewport.height) - pad * 2;
+    wui_tk_rect2i previous = bar->thumb;
+    int lane = wui_tk_widget_px(widget, WSAP_SCROLLBAR_LANE);
+    int pad = wui_tk_widget_px(widget, WSAP_SCROLLBAR_PAD);
+    int minimum = wui_tk_max_i32(1, wui_tk_widget_px(widget, WSAP_SCROLLBAR_MIN));
+    int run = wui_tk_sat_i32((int64_t)(horizontal ? viewport.width : viewport.height) - 2LL * pad);
     int cross = horizontal ? viewport.height : viewport.width;
     if (!isfinite(page) || !isfinite(content) || !isfinite(offset) ||
-        content <= page || page <= 0 || run <= 0 || cross < lane) {
-        bar->track = (wui_tk_rect2i){0};
-        bar->hover = false;
-        bar->travel = 0;
-        return;
+        content <= page || page <= 0 || run <= minimum || lane <= 0 || cross < lane) {
+        wsap_scrollbar_reset(bar, widget);
+        return previous.width > 0;
     }
 
     bar->horizontal = horizontal;
     bar->maximum = content - page;
     bar->page = page;
-    int minimum = wui_tk_widget_px(paint->widget, WSAP_SCROLLBAR_MIN);
-    double thumb_ratio = (double)page / (double)content;
-    if (!isfinite(thumb_ratio)) thumb_ratio = 0.0;
-    if (thumb_ratio < 0.0) thumb_ratio = 0.0;
-    if (thumb_ratio > 1.0) thumb_ratio = 1.0;
-    int length = wui_tk_clamp_i32((int)((double)run * thumb_ratio), wui_tk_min_i32(minimum, run), run);
+    int length = wui_tk_clamp_i32((int)(run * (page / content)), minimum, run - 1);
     bar->travel = run - length;
-    bar->start = (horizontal ? viewport.x : viewport.y) + pad;
-    double pos_ratio = bar->maximum > 0.0f ? (double)offset / (double)bar->maximum : 0.0;
-    if (!isfinite(pos_ratio) || pos_ratio < 0.0) pos_ratio = 0.0;
-    if (pos_ratio > 1.0) pos_ratio = 1.0;
-    int at = bar->start + (int)((double)bar->travel * pos_ratio);
+    if (bar->dragging) bar->grab = wui_tk_min_i32(bar->grab, length - 1);
+    bar->start = wui_tk_sat_i32((int64_t)(horizontal ? viewport.x : viewport.y) + pad);
+    double pos_ratio = fmax(0, fmin(1, offset / bar->maximum));
+    int at = wui_tk_sat_i32((int64_t)bar->start + (int)round(bar->travel * pos_ratio));
     bar->track = viewport;
     if (horizontal) {
-        bar->track.y += viewport.height - lane;
+        bar->track.y = wui_tk_sat_i32((int64_t)viewport.y + viewport.height - lane);
         bar->track.height = lane;
         bar->thumb = (wui_tk_rect2i){ at, bar->track.y, length, lane };
     } else {
-        bar->track.x += viewport.width - lane;
+        bar->track.x = wui_tk_sat_i32((int64_t)viewport.x + viewport.width - lane);
         bar->track.width = lane;
         bar->thumb = (wui_tk_rect2i){ bar->track.x, at, lane, length };
     }
-    wsap_scrollbar_paint_thumb(paint, theme, bar->thumb, horizontal, bar->hover || bar->dragging);
+    return !wui_tk_rect2i_eq(previous, bar->thumb);
+}
+
+void wsap_scrollbar_layout_vertical(wsap_scrollbar *bar, wui_tk_widget *widget,
+                                    wui_tk_rect2f viewport, double content, double offset)
+{
+    wsap_scrollbar_layout(bar, widget, wui_tk_rect_to_px(wui_tk_widget_scale(widget), viewport),
+                          false, viewport.height, content, offset);
+}
+
+void wsap_scrollbar_paint(wsap_scrollbar *bar, wui_tk_paint_context *paint,
+                          const wsap_theme *theme, wui_tk_rect2i viewport,
+                          bool horizontal, double page, double content, double offset)
+{
+    wsap_scrollbar indicator = { 0 };
+    if (!bar) bar = &indicator;
+    wsap_scrollbar_layout(bar, (wui_tk_widget *)paint->widget, viewport, horizontal, page, content, offset);
+    wsap_scrollbar_paint_thumb(bar, paint, theme);
 }
 
 void wsap_scrollbar_vertical(wsap_scrollbar *bar, wui_tk_canvas *canvas,
                              const wsap_theme *theme, wui_tk_rect2f viewport,
-                             float content, float offset)
+                             double content, double offset)
 {
-    float scale = wui_tk_widget_scale(canvas->pixels->widget);
-    wsap_scrollbar_paint(bar, canvas->pixels, theme, wui_tk_rect_to_px(scale, viewport),
-                         false, viewport.height, content, offset);
+    wsap_scrollbar indicator = {0};
+    if (!bar) bar = &indicator;
+    wsap_scrollbar_layout_vertical(bar, (wui_tk_widget *)canvas->pixels->widget, viewport, content, offset);
+    wsap_scrollbar_paint_thumb(bar, canvas->pixels, theme);
 }
 
 bool wsap_scrollbar_event(wsap_scrollbar *bar, wui_tk_widget *widget,
-                          const wui_tk_ui_event *event, float *offset)
+                          const wui_tk_ui_event *event, double *offset)
 {
     if (event->kind == WUI_TK_EVENT_CAPTURE_LOST) {
-        if (bar->dragging) {
+        if (bar->dragging || bar->hover) {
             bar->hover = bar->dragging = false;
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
@@ -97,13 +116,20 @@ bool wsap_scrollbar_event(wsap_scrollbar *bar, wui_tk_widget *widget,
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     int along = bar->horizontal ? pos.x : pos.y;
+    int pointer = bar->horizontal ? p->pos.x : p->pos.y;
     if (bar->dragging) {
-        if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+        bool release = p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY;
+        /* A release can include the final motion. A stationary click must
+         * preserve the exact offset even when many rows share a thumb pixel. */
+        if ((p->kind == WUI_TK_POINTER_MOTION || release) && pointer != bar->last_pos && bar->travel > 0) {
+            bar->last_pos = pointer;
+            int at = wui_tk_clamp_i32(wui_tk_sat_i32((int64_t)along - bar->grab - bar->start),
+                                      0, bar->travel);
+            *offset = bar->maximum * ((double)at / bar->travel);
+        }
+        if (release) {
             bar->dragging = false;
             wui_tk_widget_release_pointer(widget);
-        } else if (p->kind == WUI_TK_POINTER_MOTION && bar->travel > 0) {
-            int at = wui_tk_clamp_i32(along - bar->grab - bar->start, 0, bar->travel);
-            *offset = bar->maximum * ((float)at / bar->travel);
         }
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         return true;
@@ -114,10 +140,11 @@ bool wsap_scrollbar_event(wsap_scrollbar *bar, wui_tk_widget *widget,
         if (wui_tk_rect2i_contains(bar->thumb, pos)) {
             bar->dragging = true;
             bar->grab = along - start;
+            bar->last_pos = pointer;
             wui_tk_widget_capture_pointer(widget);
         } else {
-            float delta = along < start ? -bar->page : bar->page;
-            *offset = wui_tk_clamp_f(*offset + delta, 0, bar->maximum);
+            double delta = along < start ? -bar->page : bar->page;
+            *offset = fmax(0, fmin(bar->maximum, *offset + delta));
         }
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         return true;

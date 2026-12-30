@@ -163,6 +163,14 @@ static void run_git(const char *cwd, const char *const *argv)
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+
+static void init_git_repo(const char *repo)
+{
+    test_mkdir_p(repo);
+    run_git(repo, (const char *const[]){ "git", "init", "-b", "main", NULL });
+    run_git(repo, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
+    run_git(repo, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+}
 #endif
 
 static void test_floating_tools(void)
@@ -396,7 +404,7 @@ static void test_dock_tabs_svg_icons_tooltips_and_dnd(void)
     ev = wui_tk_ui_event_pointer(press, 2u);
     assert(wui_tk_widget_event(git_tab, &ev));
     assert(ide.dock_active_panel[WSAP_DOCK_LEFT] == WSAP_PANEL_GIT);
-    assert(ide.left_panel == WSAP_LEFT_GIT);
+    assert(ide.focused_dock == WSAP_DOCK_LEFT && ide.focus_part == WSAP_FOCUS_GIT_PANEL);
 
     destroy_ide(&ide, body);
 }
@@ -451,10 +459,7 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
 #ifdef WSAP_HAS_LIBGIT2
     char repo[PATH_MAX];
     test_path_join(repo, sizeof(repo), root, "git-repo");
-    test_mkdir_p(repo);
-    run_git(repo, (const char *const[]){ "git", "init", "-b", "main", NULL });
-    run_git(repo, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
-    run_git(repo, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+    init_git_repo(repo);
     char dir[PATH_MAX], file[PATH_MAX];
     test_path_join(dir, sizeof(dir), repo, "services");
     test_mkdir_p(dir);
@@ -468,7 +473,6 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
     assert(wsap_ide_init(&ide, true));
     assert(wsap_git_open(repo, &ide.git) == WSAP_GIT_OK);
     ide.git_tab = 0;
-    ide.git_selected = 0u;
     wui_tk_widget *body = make_left_dock(&ide, WSAP_PANEL_GIT);
     assert(find_widget_containing(body, "Show Hunks") != NULL);
     assert(find_widget_containing(body, "Hide Hunks") == NULL);
@@ -489,8 +493,7 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
 #endif
 }
 
-#ifdef WSAP_HAS_LIBGIT2
-static void git_click(wui_tk_surface *surface, wui_tk_widget *widget)
+static bool click_widget(wui_tk_surface *surface, wui_tk_widget *widget)
 {
     assert(widget);
     wui_tk_surface_prepare(surface);
@@ -504,17 +507,22 @@ static void git_click(wui_tk_surface *surface, wui_tk_widget *widget)
     assert(wui_tk_surface_dispatch(surface, &event));
     p.kind = WUI_TK_POINTER_RELEASE;
     event = wui_tk_ui_event_pointer(p, 2);
-    assert(wui_tk_surface_dispatch(surface, &event));
+    return wui_tk_surface_dispatch(surface, &event);
 }
 
-static void git_key(wui_tk_surface *surface, wui_tk_ui_key key)
+static void press_key(wui_tk_surface *surface, wui_tk_ui_key key, uint32_t mods)
 {
     wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = key, .pressed = true,
+        .key = key, .pressed = true, .action = WUI_TK_UI_KEY_PRESS, .mods = mods,
     }, 3);
     assert(wui_tk_surface_dispatch(surface, &event));
+    event.data.key.action = WUI_TK_UI_KEY_RELEASE;
+    event.data.key.pressed = false;
+    wui_tk_surface_dispatch(surface, &event);
+    wui_tk_surface_prepare(surface);
 }
 
+#ifdef WSAP_HAS_LIBGIT2
 static wsap_tab *check_clean_diff(wsap_ide *ide, const char *expected)
 {
     wsap_tab *tab = wsap_ide_active_tab(ide);
@@ -531,10 +539,7 @@ static void test_git_history_and_close(const char *root)
 {
     char repo[PATH_MAX], file[PATH_MAX];
     test_path_join(repo, sizeof(repo), root, "history");
-    test_mkdir_p(repo);
-    run_git(repo, (const char *const[]){ "git", "init", "-b", "main", NULL });
-    run_git(repo, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
-    run_git(repo, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+    init_git_repo(repo);
     test_path_join(file, sizeof(file), repo, "example.txt");
 
     wsap_ide ide;
@@ -575,19 +580,19 @@ static void test_git_history_and_close(const char *root)
 
     assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
     wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
-    git_click(&surface, find_widget_containing(ide.dock_left_body, "example.txt"));
+    assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "example.txt")));
     wsap_tab *staged = check_clean_diff(&ide, "+working copy");
     assert(strstr(staged->title, "Staged"));
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
-    git_click(&surface, find_widget_containing(ide.dock_left_body, "History"));
+    assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "History")));
     assert(ide.git_tab == 1 && wui_tk_widget_has_focus(ide.dock_git_commit));
     assert(!strcmp(ide.git_history_selected, last));
     wui_tk_widget *selected_row = ide.dock_git_commit;
     for (int i = 0; i < 2000 && wsap_history_pending(&ide); ++i) {
         /* Isolate the status update. A separate file watcher poll can
          * legitimately rebuild every row after staging the file above. */
-        wsap_history_poll(&ide, &pane, 1);
+        wsap_history_poll(&ide);
         usleep(1000);
     }
     assert(!wsap_history_pending(&ide));
@@ -602,11 +607,11 @@ static void test_git_history_and_close(const char *root)
     assert(minus && plus && wui_tk_rect2i_end(subject->bounds).x <= minus->bounds.x);
     assert(wui_tk_rect2i_end(minus->bounds).x < plus->bounds.x);
     assert(wui_tk_rect2i_end(plus->bounds).x <= wui_tk_rect2i_end(selected_row->bounds).x);
-    git_key(&surface, WUI_TK_UI_KEY_DOWN);
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
     assert(!strcmp(ide.git_history_selected, first));
     wsap_panels_rebuild_left(&ide);
     assert(wui_tk_widget_has_focus(ide.dock_git_commit));
-    git_key(&surface, WUI_TK_UI_KEY_ENTER);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
     wsap_tab *commit = check_clean_diff(&ide, "+one");
     assert(!strcmp(commit->commit_hash, first) && !wsap_ide_has_dirty_tabs(&ide));
     snprintf(short_id, sizeof(short_id), "%.7s", first);
@@ -616,10 +621,10 @@ static void test_git_history_and_close(const char *root)
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
 
     assert(editor_document_insert(file_tab->editor->doc, 0, "local", 5));
-    git_click(&surface, find_widget_containing(ide.dock_left_body, "Second revision"));
+    assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "Second revision")));
     commit = check_clean_diff(&ide, "Body of message");
     assert(!strcmp(commit->commit_hash, last) && wsap_ide_has_dirty_tabs(&ide));
-    git_click(&surface, find_widget_with_tooltip(ide.dock_left_body, "Open Commit Graph in Tab"));
+    assert(click_widget(&surface, find_widget_with_tooltip(ide.dock_left_body, "Open Commit Graph in Tab")));
     wsap_tab *graph = wsap_ide_active_tab(&ide);
     assert(graph && graph->graph_view && graph->graph_view->commit_count == 2);
     assert(!wsap_history_pending(&ide));
@@ -632,13 +637,13 @@ static void test_git_history_and_close(const char *root)
     assert(graph->graph_view->widget.bounds.height > 100);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB, NULL));
     assert(wsap_ide_active_tab(&ide) == graph && pane->tab_count == start_count + 2);
-    git_key(&surface, WUI_TK_UI_KEY_ENTER);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
     assert(wsap_ide_active_tab(&ide) == commit && pane->tab_count == start_count + 2);
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
     assert(!ide.dirty_prompt_active && pane->tab_count == start_count + 1);
     assert(wsap_ide_active_tab(&ide) == graph);
-    git_key(&surface, WUI_TK_UI_KEY_DOWN);
-    git_key(&surface, WUI_TK_UI_KEY_ENTER);
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
     check_clean_diff(&ide, "First revision");
     assert(!strcmp(ide.git_history_selected, first));
     wsap_ide_open_git_graph(&ide);
@@ -654,7 +659,7 @@ static void test_git_history_and_close(const char *root)
     wsap_history_request(&ide, rows, 2);
     wsap_history_request(&ide, &head, 1);
     for (int i = 0; i < 2000 && wsap_history_pending(&ide); ++i) {
-        wsap_history_poll(&ide, &pane, 1);
+        wsap_history_poll(&ide);
         usleep(1000);
     }
     assert(!wsap_history_pending(&ide));
@@ -717,14 +722,22 @@ static void test_outline_panel_selected_entry_expand_collapse(const char *root)
     destroy_ide(&ide, body);
 }
 
+static void select_settings_page(wui_tk_widget *root, const char *name)
+{
+    wui_tk_widget *item = find_widget_with_tooltip(root, name);
+    assert(item);
+    wui_tk_ui_event focus = wui_tk_ui_event_focus(true, 0);
+    assert(wui_tk_widget_event(item, &focus));
+}
+
 static void test_settings_nav_collapse_expand_and_state_cleanup(void)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
-    ide.settings_nav_index = 1u;
     assert(wsap_ide_open_special_tab(&ide, WSAP_ITEM_SETTINGS, "Settings", NULL) != NULL);
     wui_tk_widget *root = wsap_ide_active_tab(&ide)->custom_root;
     assert(root != NULL);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SETTINGS_EDITOR_FOCUS_NEXT_NAV_ENTRY, NULL));
     assert(find_widget_containing(root, "Soft Wrap") != NULL);
 
     assert(wsap_dispatch_action(&ide, WSAP_ACT_SETTINGS_EDITOR_COLLAPSE_NAV_ENTRY, NULL));
@@ -736,7 +749,7 @@ static void test_settings_nav_collapse_expand_and_state_cleanup(void)
     assert(find_widget_containing(root, "Entry collapsed") == NULL);
 
     /* Collapse category 0, then verify cleanup releases the per-IDE panel state. */
-    ide.settings_nav_index = 0u;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SETTINGS_EDITOR_FOCUS_FIRST_NAV_ENTRY, NULL));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_SETTINGS_EDITOR_COLLAPSE_NAV_ENTRY, NULL));
     assert(find_widget_containing(root, "Dark Mode") == NULL);
     wsap_panels_cleanup(&ide);
@@ -788,6 +801,20 @@ static void test_status_icons_after_theme_change(void)
     wui_tk_font_done_session(fonts);
 }
 
+static void reveal_control(wui_tk_surface *surface, wui_tk_widget *widget)
+{
+    assert(widget);
+    assert(wui_tk_widget_scroll_into_view(widget) == WUI_TK_OK);
+    wui_tk_surface_prepare(surface);
+    int32_t right = wui_tk_rect2i_end(widget->bounds).x;
+    int32_t bottom = wui_tk_rect2i_end(widget->bounds).y;
+    for (wui_tk_widget *box = widget->parent; box; box = box->parent) {
+        assert(widget->bounds.x >= box->bounds.x && widget->bounds.y >= box->bounds.y);
+        assert(right <= wui_tk_rect2i_end(box->bounds).x);
+        assert(bottom <= wui_tk_rect2i_end(box->bounds).y);
+    }
+}
+
 static void test_settings_resize(void)
 {
     wsap_ide ide;
@@ -803,10 +830,17 @@ static void test_settings_resize(void)
     static const int widths[] = { 1160, 544, 380, 1160 };
     static const float scales[] = { 1.0f, 1.25f, 2.0f };
 
-    for (size_t cat = 0; cat < 5; cat++) {
-        ide.settings_nav_index = cat;
-        wui_tk_widget *root = wsap_panels_build_settings_view(&ide);
-        assert(root && wui_tk_surface_set_root(&surface, root));
+    static const struct {
+        const char *title;
+        uintptr_t toggle;
+    } pages[] = {
+        { "Appearance", 10 }, { "Editor", 14 }, { "Layout", 9 },
+        { "Language & Tools", 5 }, { "Security", 6 },
+    };
+    wui_tk_widget *root = wsap_panels_build_settings_view(&ide);
+    assert(root && wui_tk_surface_set_root(&surface, root));
+    for (size_t cat = 0; cat < sizeof(pages) / sizeof(pages[0]); cat++) {
+        wui_tk_widget_focus(find_widget_with_tooltip(root, pages[cat].title));
         wui_tk_widget *open = find_widget_containing(root, "Open settings.json");
         wui_tk_widget *save = find_widget_containing(root, "Save Settings");
         assert(open && save);
@@ -815,6 +849,7 @@ static void test_settings_resize(void)
         wui_tk_widget *subtitle = title->next_sibling;
         wui_tk_widget *body = header->next_sibling;
         assert(subtitle && body);
+        wui_tk_widget *toggle = find_toggle_by_id(body, "switch", pages[cat].toggle);
         for (size_t s = 0; s < sizeof(scales) / sizeof(scales[0]); s++) {
             float scale = scales[s];
             wui_tk_font_begin_frame(fonts, scale);
@@ -835,14 +870,364 @@ static void test_settings_resize(void)
                     assert(open->bounds.y < wui_tk_rect2i_end(subtitle->bounds).y);
                 }
             }
+            /* Header, sidebar, and body must all remain reachable in a small split. */
+            wui_tk_surface_resize(&surface, (wui_tk_vec2i){ (int)(240 * scale), (int)(140 * scale) });
+            assert(body->bounds.height >= 69 * scale);
+            reveal_control(&surface, save);
+            reveal_control(&surface, toggle);
+            reveal_control(&surface, find_widget_with_tooltip(root, "Security"));
         }
-        assert(wui_tk_surface_set_root(&surface, NULL));
-        wui_tk_widget_destroy(root);
     }
+    /* A hidden category retains its logical scroll position across displays. */
+    wui_tk_widget_focus(find_widget_with_tooltip(root, "Editor"));
+    wui_tk_widget *body = find_widget_containing(root, "Open settings.json")->parent->parent->next_sibling;
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_set_scroll_offset(body, (wui_tk_vec2i){0, 160}) == WUI_TK_OK);
+    assert(wui_tk_widget_scroll_offset(body).y == 160);
+    wui_tk_widget_focus(find_widget_with_tooltip(root, "Layout"));
+    wui_tk_font_begin_frame(fonts, 1.25f);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.25f });
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){ 300, 175 });
+    wui_tk_widget_focus(find_widget_with_tooltip(root, "Editor"));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_scroll_offset(body).y == 100);
+    assert(wui_tk_surface_set_root(&surface, NULL));
+    wui_tk_widget_destroy(root);
     assert(wui_tk_surface_finish(&surface));
     wui_tk_css_sheet_destroy(&sheet);
     wui_tk_font_done_session(fonts);
     wsap_ide_destroy(&ide);
+}
+
+static wui_tk_widget *settings_body(wui_tk_widget *root)
+{
+    wui_tk_widget *open = find_widget_containing(root, "Open settings.json");
+    assert(open);
+    return open->parent->parent->next_sibling;
+}
+
+static wui_tk_font_session *show_panel_surface(wsap_ide *ide, wui_tk_surface *surface,
+                                                wui_tk_vec2i size)
+{
+    ide->settings.left_dock_open = false;
+    ide->settings.right_dock_open = false;
+    ide->settings.bottom_dock_open = false;
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_init(surface, NULL, NULL);
+    wui_tk_surface_set_fonts(surface, fonts);
+    wsap_ide_build_ui(ide);
+    assert(wui_tk_surface_set_root(surface, ide->ui_root));
+    assert(wui_tk_surface_add_overlay(surface, ide->modal_backdrop));
+    wsap_ide_refresh_style(ide);
+    wui_tk_surface_resize(surface, size);
+    return fonts;
+}
+
+static void test_settings_in_splits(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){ 910, 510 });
+    wsap_tab *left = wsap_ide_open_special_tab(&ide, WSAP_ITEM_SETTINGS, "Settings", NULL);
+    assert(left);
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *right = wsap_ide_open_special_tab(&ide, WSAP_ITEM_SETTINGS, "Settings", NULL);
+    assert(right && right != left);
+    wui_tk_widget *a = left->custom_root;
+    wui_tk_widget *b = right->custom_root;
+    wui_tk_widget *expand = find_widget_containing(a, "Toggle metrics");
+    reveal_control(&surface, expand);
+    assert(click_widget(&surface, expand));
+    wui_tk_surface_prepare(&surface);
+    wui_tk_widget *preset = find_widget_containing(a, "Minimal");
+    wui_tk_widget *metric = find_toggle_by_id(a, "checkbox", WSAP_FPS_METRIC_LSP_STATS);
+    assert(preset && metric);
+    wui_tk_widget_focus(b);
+    assert(wsap_ide_active_tab(&ide) == right);
+    wui_tk_widget_focus(preset);
+    assert(wsap_ide_active_tab(&ide) == left);
+    wui_tk_widget_focus(b);
+    wui_tk_widget_focus(metric);
+    assert(wsap_ide_active_tab(&ide) == left);
+    wsap_modals_open(&ide, WSAP_MODAL_THEMES);
+    wsap_modals_close(&ide);
+    assert(wui_tk_widget_has_focus(metric) && wsap_ide_active_tab(&ide) == left);
+    wui_tk_surface_prepare(&surface);
+    int appearance_offset = wui_tk_widget_scroll_offset(settings_body(a)).y;
+    assert(appearance_offset > 0);
+    wui_tk_widget *editor = find_widget_with_tooltip(a, "Editor");
+    (void)click_widget(&surface, editor);
+    assert(wsap_ide_active_tab(&ide) == left && wui_tk_widget_has_focus(editor));
+    assert(wsap_panels_settings_nav_focused(&ide));
+    assert(find_widget_containing(a, "Soft Wrap") && find_widget_containing(b, "Dark Mode"));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(find_widget_containing(a, "Left Dock Open"));
+    press_key(&surface, WUI_TK_UI_KEY_TAB, WUI_TK_UI_MOD_SHIFT);
+    assert(wui_tk_widget_has_focus(editor));
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    wui_tk_widget *body = settings_body(a);
+    assert(wui_tk_widget_has_focus(body) && !wsap_panels_settings_nav_focused(&ide));
+    press_key(&surface, WUI_TK_UI_KEY_TAB, 0);
+    wui_tk_widget *decrease = find_widget_with_tooltip(body, "Decrease");
+    assert(wui_tk_widget_has_focus(decrease));
+    const char *theme = ide.theme->dark ? "One Light" : "One Dark";
+    wsap_ide_apply_theme(&ide, theme);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_has_focus(decrease) && find_widget_containing(b, theme));
+    wsap_pane *pane = ide.active_pane;
+    size_t index = pane->active_index;
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_ide_activate_tab(&ide, pane, index);
+    assert(wui_tk_widget_has_focus(decrease) && wsap_ide_active_tab(&ide) == left);
+    press_key(&surface, WUI_TK_UI_KEY_LEFT, 0);
+    assert(wui_tk_widget_has_focus(editor));
+
+    /* Both copies display shared settings, each at its own scroll position. */
+    (void)click_widget(&surface, find_widget_with_tooltip(b, "Editor"));
+    assert(wsap_ide_active_tab(&ide) == right && find_widget_containing(b, "Soft Wrap"));
+    wui_tk_widget *last = find_widget_containing(a, "Background Coloring")->parent->parent;
+    wui_tk_widget *choice = find_widget_containing(last, "Indent Aware");
+    wui_tk_widget *other_last = find_widget_containing(b, "Background Coloring")->parent->parent;
+    wui_tk_widget *other_choice = find_widget_containing(other_last, "Indent Aware");
+    assert(choice && other_choice);
+    wui_tk_widget_focus(choice);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_set_scroll_offset(body, (wui_tk_vec2i){ 0, INT32_MAX }) == WUI_TK_OK);
+    int offset = wui_tk_widget_scroll_offset(body).y;
+    assert(offset > 0);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(wsap_ide_active_tab(&ide) == left && wui_tk_widget_has_focus(choice));
+    assert(ide.settings.indent_guides.background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
+    assert(strstr(choice->impl.style_class, " active") && strstr(other_choice->impl.style_class, " active"));
+    assert(wui_tk_widget_scroll_offset(body).y == offset);
+    assert(wui_tk_widget_scroll_offset(settings_body(b)).y == 0);
+
+    press_key(&surface, WUI_TK_UI_KEY_LEFT, 0);
+    press_key(&surface, WUI_TK_UI_KEY_LEFT, 0);
+    assert(find_widget_containing(a, "Entry collapsed") && find_widget_containing(b, "Soft Wrap"));
+    press_key(&surface, WUI_TK_UI_KEY_RIGHT, 0);
+    assert(wui_tk_widget_scroll_offset(body).y == offset);
+    press_key(&surface, WUI_TK_UI_KEY_HOME, 0);
+    assert(wui_tk_widget_scroll_offset(body).y == appearance_offset && find_widget_containing(a, "Dark Mode"));
+    press_key(&surface, WUI_TK_UI_KEY_TAB, 0);
+    assert(wui_tk_widget_has_focus(editor) && wui_tk_widget_scroll_offset(body).y == offset);
+
+    /* A command from another pane updates both switches before the next click. */
+    bool wrap = ide.settings.soft_wrap;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_TOGGLE_SOFT_WRAP, NULL));
+    assert(ide.settings.soft_wrap != wrap);
+    wui_tk_widget *toggle = find_toggle_by_id(b, "switch", 2u);
+    assert(toggle && wui_tk_widget_scroll_into_view(toggle) == WUI_TK_OK);
+    assert(click_widget(&surface, toggle));
+    assert(wsap_ide_active_tab(&ide) == right && wui_tk_widget_has_focus(toggle));
+    assert(ide.settings.soft_wrap == wrap && wui_tk_widget_scroll_offset(body).y == offset);
+    assert(click_widget(&surface, toggle));
+    assert(ide.settings.soft_wrap != wrap);
+
+    press_key(&surface, WUI_TK_UI_KEY_ESCAPE, 0);
+    assert(!ide.quit_requested && wsap_ide_active_tab(&ide) != right);
+    wsap_panels_refresh_settings(&ide);
+    assert(find_widget_containing(a, "Soft Wrap"));
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
+static void press_button(wui_tk_widget *button)
+{
+    assert(button);
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS, .pressed = true,
+    }, 1);
+    assert(wui_tk_widget_event(button, &key));
+    key.data.key.action = WUI_TK_UI_KEY_RELEASE;
+    key.data.key.pressed = false;
+    assert(wui_tk_widget_event(button, &key));
+}
+
+#ifdef WSAP_HAS_LIBGIT2
+static void assert_git_file(const char *file, const char *expected)
+{
+    char *bytes = editor_file_read(file, NULL);
+    assert(bytes && !strcmp(bytes, expected));
+    free(bytes);
+}
+
+static void assert_tab_text(const wsap_tab *tab, const char *expected)
+{
+    char *bytes = editor_text_dup(editor_document_text(tab->editor->doc), NULL);
+    assert(bytes && !strcmp(bytes, expected));
+    free(bytes);
+}
+
+static void init_git_fixture(const char *root, const char *name, char *repo, char *file)
+{
+    test_path_join(repo, PATH_MAX, root, name);
+    init_git_repo(repo);
+    test_path_join(file, PATH_MAX, repo, "example.txt");
+    test_write_string(file, "base\n");
+    run_git(repo, (const char *const[]){ "git", "add", "example.txt", NULL });
+    run_git(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
+    test_write_string(file, "base\nmodified\n");
+}
+
+static void press_git_button(wui_tk_surface *surface, wui_tk_widget *body, const char *label)
+{
+    wui_tk_widget *button = find_widget_with_tooltip(body, label);
+    assert(button);
+    wui_tk_widget_focus(button);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+}
+
+static void assert_git_selection(wsap_ide *ide, const char *expected, bool staged)
+{
+    bool selected_staged;
+    char path[PATH_MAX];
+    assert(wsap_panels_git_selected_path(ide, path, sizeof(path), &selected_staged));
+    assert(!strcmp(path, expected) && selected_staged == staged);
+}
+
+static void test_git_selection(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX], earlier[PATH_MAX];
+    init_git_fixture(root, "selection", repo, file);
+    test_path_join(earlier, sizeof(earlier), repo, "a.txt");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_ide_open_folder(&ide, repo);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
+    assert_git_selection(&ide, "example.txt", false);
+    test_write_string(earlier, "new file\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_STAGE_FILE, NULL));
+    wsap_git_status_entry *entries = NULL;
+    size_t count = 0;
+    assert(wsap_git_status(ide.git, &entries, &count) == WSAP_GIT_OK && count == 2);
+    assert(!strcmp(entries[1].path, "example.txt"));
+    assert((entries[1].status_flags & WSAP_GIT_STATUS_STAGED) != 0);
+    assert((entries[0].status_flags & WSAP_GIT_STATUS_UNTRACKED) != 0);
+    wsap_git_status_free(entries, count);
+    assert_git_selection(&ide, "example.txt", true);
+    test_write_string(file, "partially staged\n");
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FIRST_ENTRY, NULL));
+    assert_git_selection(&ide, "example.txt", true);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
+    assert_git_selection(&ide, "example.txt", false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
+    assert_git_selection(&ide, "a.txt", false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
+    assert_git_selection(&ide, "a.txt", false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FIRST_ENTRY, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_TOGGLE_STAGED, NULL));
+    assert(wsap_git_status(ide.git, &entries, &count) == WSAP_GIT_OK && count == 2);
+    assert(!(entries[1].status_flags & WSAP_GIT_STATUS_STAGED));
+    wsap_git_status_free(entries, count);
+    assert_git_selection(&ide, "example.txt", false);
+    test_write_string(file, "base\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_STAGE_FILE, NULL));
+    assert(wsap_git_status(ide.git, &entries, &count) == WSAP_GIT_OK && count == 1);
+    assert(entries[0].status_flags & WSAP_GIT_STATUS_UNTRACKED);
+    wsap_git_status_free(entries, count);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_git_discard(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX], other[PATH_MAX], second[PATH_MAX];
+    init_git_fixture(root, "discard", repo, file);
+    init_git_fixture(root, "other", other, second);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){1220, 760});
+    wsap_ide_open_folder(&ide, repo);
+    wsap_tab *dirty = wsap_ide_open_file(&ide, file, 0, 0);
+    assert(dirty);
+    wsap_editor_view_insert_text(dirty->editor, "draft ", 6);
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *clean = wsap_ide_open_file(&ide, file, 0, 0);
+    assert(clean && clean != dirty);
+    wsap_cursors_set(&clean->editor->cursors, 1, 4);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
+    wui_tk_widget *body = wsap_dock_body_for(&ide, ide.focused_dock);
+    assert(body);
+    press_git_button(&surface, body, "Show Hunks");
+    press_git_button(&surface, body, "Discard Hunk");
+    ide.watch_check_due_ms = UINT64_MAX;
+    assert(wsap_modals_confirm(&ide, false));
+    (void)wsap_ide_poll_io(&ide);
+    assert_git_file(file, "base\n");
+    assert_tab_text(dirty, "draft base\nmodified\n");
+    assert(editor_document_modified(dirty->editor->doc) && dirty->disk_conflict);
+    assert_tab_text(clean, "base\n");
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&clean->editor->cursors);
+    assert(cursor->anchor == 1 && cursor->head == 4);
+
+    test_write_string(file, "base\nsecond change\n");
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    if (!find_widget_with_tooltip(body, "Discard Hunk"))
+        press_git_button(&surface, body, "Show Hunks");
+    test_write_string(file, "base\nchanged after rendering\n");
+    press_git_button(&surface, body, "Discard Hunk");
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert_git_file(file, "base\nchanged after rendering\n");
+    press_git_button(&surface, body, "Discard Hunk");
+    assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
+    assert(wsap_modals_confirm(&ide, false));
+    assert_git_file(file, "base\nchanged after rendering\n");
+    assert(wsap_git_unstage_file(ide.git, "example.txt") == WSAP_GIT_OK);
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    press_git_button(&surface, body, "Discard Changes");
+    test_write_string(file, "base\nexternal edit\n");
+    assert(wsap_modals_confirm(&ide, false));
+    assert_git_file(file, "base\nexternal edit\n");
+    assert_tab_text(dirty, "draft base\nmodified\n");
+
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    press_git_button(&surface, body, "Discard Changes");
+    wsap_ide_open_folder(&ide, other);
+    if (ide.modal_kind != WSAP_MODAL_NONE) assert(wsap_modals_confirm(&ide, false));
+    assert_git_file(file, "base\nexternal edit\n");
+    assert_git_file(second, "base\nmodified\n");
+    wsap_ide_close_folder(&ide, 1);
+    press_git_button(&surface, body, "Discard Changes");
+    assert(wsap_modals_confirm(&ide, false));
+    (void)wsap_ide_poll_io(&ide);
+    assert_git_file(file, "base\n");
+    assert_tab_text(dirty, "draft base\nmodified\n");
+    char untracked[PATH_MAX];
+    test_path_join(untracked, sizeof(untracked), repo, "scratch.txt");
+    test_write_string(untracked, "draft");
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    press_git_button(&surface, body, "Move Untracked File to Trash");
+    test_write_string(untracked, "new draft");
+    assert(wsap_modals_confirm(&ide, false));
+    assert_git_file(untracked, "new draft");
+    assert(wsap_git_stage_file(ide.git, "scratch.txt") == WSAP_GIT_OK);
+    test_write_string(untracked, "now tracked");
+    press_git_button(&surface, body, "Move Untracked File to Trash");
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert_git_file(untracked, "now tracked");
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+#endif
+
+static void press_setting(wui_tk_widget *root, const char *label, const char *text)
+{
+    wui_tk_widget *title = find_widget_containing(root, label);
+    assert(title);
+    wui_tk_widget *row = title->parent->parent;
+    wui_tk_widget *button = find_widget_with_tooltip(row, text);
+    press_button(button ? button : find_widget_containing(row, text));
 }
 
 static void test_settings_switch_callback_without_action_handler(void)
@@ -850,62 +1235,498 @@ static void test_settings_switch_callback_without_action_handler(void)
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     ide.settings.soft_wrap = false;
-    ide.settings_nav_index = 1u;
     wui_tk_widget *root = wsap_panels_build_settings_view(&ide);
-    assert(root != NULL);
-    wui_tk_widget *toggle = find_toggle_by_id(root, "switch", 2u);
-    assert(toggle != NULL);
-
-    wui_tk_key_event key = {
-        .key = WUI_TK_UI_KEY_ENTER,
-        .action = WUI_TK_UI_KEY_PRESS,
-    };
-    wui_tk_ui_event ev = wui_tk_ui_event_key(key, 1u);
-    assert(wui_tk_widget_event(toggle, &ev));
-    key.action = WUI_TK_UI_KEY_RELEASE;
-    ev = wui_tk_ui_event_key(key, 2u);
-    assert(wui_tk_widget_event(toggle, &ev));
+    select_settings_page(root, "Editor");
+    press_button(find_toggle_by_id(root, "switch", 2u));
     assert(ide.settings.soft_wrap);
 
-    wui_tk_widget_destroy(root);
-    ide.settings_nav_index = 0u;
-    root = wsap_panels_build_settings_view(&ide);
-    assert(root != NULL);
-    wui_tk_widget *decorations = find_toggle_by_id(root, "switch", 13u);
-    assert(decorations != NULL);
+    select_settings_page(root, "Appearance");
     bool before = ide.settings.server_side_decorations;
-    key.action = WUI_TK_UI_KEY_PRESS;
-    ev = wui_tk_ui_event_key(key, 3u);
-    assert(wui_tk_widget_event(decorations, &ev));
-    key.action = WUI_TK_UI_KEY_RELEASE;
-    ev = wui_tk_ui_event_key(key, 4u);
-    assert(wui_tk_widget_event(decorations, &ev));
+    press_button(find_toggle_by_id(root, "switch", 13u));
     assert(ide.settings.server_side_decorations == !before);
-
     wui_tk_widget_destroy(root);
-    wsap_panels_cleanup(&ide);
     wsap_ide_destroy(&ide);
 }
 
-static void test_bottom_dock_height_stepper(void)
+static void test_project_config_lifetime(const char *root)
+{
+    char a[PATH_MAX], b[PATH_MAX], path[PATH_MAX];
+    test_path_join(a, sizeof(a), root, "alpha");
+    test_path_join(b, sizeof(b), root, "beta");
+    test_path_join(path, sizeof(path), a, ".zed");
+    test_mkdir_p(path);
+    test_path_join(path, sizeof(path), a, ".zed/tasks.json");
+    test_write_string(path, "[{\"label\":\"Alpha\",\"command\":\"echo\",\"args\":[\"alpha\"]}]");
+    test_path_join(path, sizeof(path), a, ".zed/debug.json");
+    test_write_string(path, "[{\"label\":\"Debug Alpha\",\"adapter\":\"/bin/cat\",\"program\":\"alpha\"}]");
+    test_path_join(path, sizeof(path), b, ".zed");
+    test_mkdir_p(path);
+    test_path_join(path, sizeof(path), b, ".zed/tasks.json");
+    test_write_string(path, "[{\"label\":\"Beta\",\"command\":\"echo\",\"cwd\":\"build\"}]");
+    test_path_join(path, sizeof(path), b, ".wsap");
+    test_mkdir_p(path);
+    test_path_join(path, sizeof(path), b, ".wsap/debug.json");
+    test_write_string(path, "[{\"label\":\"Debug Beta\",\"adapter\":\"/bin/cat\",\"program\":\"beta\"}]");
+    test_path_join(path, sizeof(path), getenv("XDG_CONFIG_HOME"), "wsap_editor");
+    test_mkdir_p(path);
+    char *user = wsap_settings_tasks_path();
+    assert(user);
+    test_write_string(user, "[{\"label\":\"User\",\"command\":\"echo\"}]");
+    free(user);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.trust_all_worktrees = false;
+    assert(wsap_settings_add_trusted_path(&ide.settings, a));
+    assert(wsap_dap_add_watch(ide.dap, "example"));
+    assert(ide.tasks.count == 1 && !strcmp(ide.tasks.items[0].label, "User"));
+    wsap_ide_open_folder(&ide, a);
+    wsap_ide_open_folder(&ide, a);
+    wsap_ide_open_folder(&ide, b);
+    assert(ide.tasks.count == 2 && wsap_dap_config_count(ide.dap) == 1);
+    assert(!strcmp(ide.tasks.items[0].label, "Alpha"));
+    assert(!strcmp(ide.tasks.items[0].cwd, wsap_project_root_path(ide.project, 0)));
+    assert(!strcmp(wsap_dap_config_get(ide.dap, 0)->label, "Debug Alpha"));
+    assert(!strcmp(wsap_dap_config_get(ide.dap, 0)->cwd, wsap_project_root_path(ide.project, 0)));
+    wsap_modals_open(&ide, WSAP_MODAL_TASKS);
+    assert(ide.picker_count == 2);
+    ide.picker_selected = 1;
+    assert(wsap_modals_confirm(&ide, false));
+    assert(wsap_tasks_last_index(&ide.tasks) == 1);
+    wsap_modals_open(&ide, WSAP_MODAL_DEBUG_SESSIONS);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_TOGGLE_WORKTREE_SECURITY, NULL));
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert(ide.tasks.count == 3 && wsap_dap_config_count(ide.dap) == 2);
+    assert(wsap_tasks_last_index(&ide.tasks) == 2);
+    assert(!strcmp(ide.tasks.items[1].label, "Beta"));
+    test_path_join(path, sizeof(path), wsap_project_root_path(ide.project, 1), "build");
+    assert(!strcmp(ide.tasks.items[1].cwd, path));
+
+    /* Use a local pipe reader so the test exercises the launch state without
+     * starting a debugger. Removing trust must leave the active adapter alone. */
+    assert(wsap_dap_start_config(ide.dap, 1));
+    assert(wsap_ide_run_task(&ide, 1));
+    wui_tk_widget *settings = wsap_panels_build_settings_view(&ide);
+    select_settings_page(settings, "Security");
+    press_button(find_toggle_by_id(settings, "switch", 6u));
+    assert(!ide.settings.trust_all_worktrees);
+    assert(ide.tasks.count == 2 && wsap_dap_config_count(ide.dap) == 1);
+    assert(wsap_tasks_last_index(&ide.tasks) == SIZE_MAX && !ide.last_task_cmd);
+    assert(!wsap_dap_rerun(ide.dap));
+    assert(wsap_dap_get_state(ide.dap) == WSAP_DAP_STARTING);
+    assert(wsap_dap_stop(ide.dap));
+    wui_tk_widget_destroy(settings);
+
+    test_write_string(ide.settings_file.path, "{\"trust_all_worktrees\":true,\"lsp_enabled\":false}");
+    ide.watch_check_due_ms = 0;
+    assert(wsap_ide_poll_io(&ide));
+    assert(ide.tasks.count == 3 && wsap_dap_config_count(ide.dap) == 2);
+    assert(wsap_ide_run_task(&ide, 1));
+    assert(wsap_dap_start_config(ide.dap, 1));
+    wsap_ide_close_folder(&ide, 0);
+    assert(ide.tasks.count == 2 && wsap_dap_config_count(ide.dap) == 1);
+    assert(!strcmp(wsap_dap_config_get(ide.dap, 0)->label, "Debug Beta"));
+    assert(wsap_tasks_last_index(&ide.tasks) == 0);
+    assert(!strcmp(ide.tasks.items[0].label, "Beta"));
+    assert(wsap_dap_rerun(ide.dap) && wsap_dap_stop(ide.dap));
+    wsap_ide_close_all_folders(&ide);
+    assert(ide.tasks.count == 1 && !strcmp(ide.tasks.items[0].label, "User"));
+    assert(wsap_tasks_last_index(&ide.tasks) == SIZE_MAX && !ide.last_task_cmd);
+    assert(!wsap_dap_config_count(ide.dap) && wsap_dap_watch_count(ide.dap) == 1);
+    wsap_ide_destroy(&ide);
+}
+
+static void test_settings_overlay_controls(void)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
-    ide.settings_nav_index = 2;
-    ide.settings.bottom_dock_height = 720;
-    wui_tk_widget *settings = wsap_panels_build_settings_view(&ide);
-    wui_tk_widget *label = find_widget_containing(settings, "Bottom Dock Height");
-    assert(label);
-    wui_tk_widget *increase = find_widget_with_tooltip(label->parent->parent, "Increase");
-    assert(increase);
+    ide.settings.show_fps_overlay = false;
+    wui_tk_widget *root = wsap_panels_build_settings_view(&ide);
+    wui_tk_widget *other = wsap_panels_build_settings_view(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 16, &sheet));
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){ 350, 220 });
+
+    wui_tk_widget *label = find_widget_containing(root, "Performance Overlay");
+    reveal_control(&surface, label);
+    (void)click_widget(&surface, label);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_has_focus(find_widget_containing(root, "Toggle metrics")));
+    assert(!find_widget_containing(other, "Reset Stats"));
+    wui_tk_widget *none = find_widget_containing(root, "None");
+    reveal_control(&surface, none);
+    assert(click_widget(&surface, none));
+    assert(ide.settings.fps_overlay_flags == 0 && wui_tk_widget_has_focus(none));
+    assert(find_widget_containing(other, "Off (0 selected)"));
+    wui_tk_widget *metric = find_toggle_by_id(root, "checkbox", WSAP_FPS_METRIC_LSP_STATS);
+    reveal_control(&surface, metric);
+    assert(click_widget(&surface, metric));
+    assert(ide.settings.fps_overlay_flags == WSAP_FPS_METRIC_LSP_STATS);
+    assert(find_widget_containing(other, "Off (1 selected)"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_TOGGLE_FPS_OVERLAY, NULL));
+    assert(ide.show_fps && find_widget_containing(root, "1/18 metrics"));
+    assert(wui_tk_widget_has_focus(metric) && !strstr(none->impl.style_class, " active"));
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(ide.settings.fps_overlay_flags == 0 && strstr(none->impl.style_class, " active"));
+
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_widget_destroy(root);
+    wui_tk_widget_destroy(other);
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wsap_ide_destroy(&ide);
+}
+
+static void type_text(wui_tk_surface *surface, const char *text)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_text(text, strlen(text), 0);
+    assert(wui_tk_surface_dispatch(surface, &event));
+    wui_tk_surface_prepare(surface);
+}
+
+#ifdef WSAP_HAS_LIBGIT2
+static void assert_latest_commit(wsap_ide *ide, const char *message, size_t count)
+{
+    wsap_git_commit_info *commits = NULL;
+    size_t n = 0;
+    assert(wsap_git_list_commits(ide->git, count + 1, &commits, &n) == WSAP_GIT_OK);
+    assert(n == count && !strcmp(commits[0].summary, message));
+    wsap_git_commits_free(commits, n);
+}
+
+static void test_git_drafts(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX], other[PATH_MAX], second[PATH_MAX];
+    init_git_fixture(root, "drafts", repo, file);
+    init_git_fixture(root, "more-drafts", other, second);
+    run_git(other, (const char *const[]){ "git", "commit", "-am", "second", NULL });
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){1220, 760});
+    wsap_ide_open_folder(&ide, repo);
+    wsap_tab *source = wsap_ide_open_file(&ide, file, 0, 0);
+    assert(source && source->editor->diff_hunks.count);
+    wsap_ide_open_git_graph(&ide);
+    wsap_tab *graph = wsap_ide_active_tab(&ide);
+    assert(graph && graph->graph_view && graph->graph_view->commit_count == 1);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
+    wui_tk_input *first = ide.dock_commit_input;
+    assert(first && wui_tk_widget_has_focus(wui_tk_input_widget(first)));
+    char long_message[720];
+    memset(long_message, 'v', sizeof(long_message) - 1);
+    long_message[sizeof(long_message) - 1] = '\0';
+    type_text(&surface, long_message);
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    assert(!strcmp(wui_tk_input_text(first), long_message));
+    wsap_ide_open_folder(&ide, other);
+    assert(!source->editor->diff_hunks.count && graph->graph_view->commit_count == 2);
+    assert(ide.dock_commit_input && ide.dock_commit_input != first);
+    assert(!wui_tk_input_text(ide.dock_commit_input)[0]);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_commit_input)));
+    type_text(&surface, "second repository");
+    wsap_ide_close_folder(&ide, 1);
+    assert(graph->graph_view->commit_count == 1);
+    assert(ide.dock_commit_input == first && !strcmp(wui_tk_input_text(first), long_message));
+    assert(wui_tk_input_command(first, WUI_TK_EDIT_UNDO) && !wui_tk_input_text(first)[0]);
+    assert(wui_tk_input_command(first, WUI_TK_EDIT_REDO) && !strcmp(wui_tk_input_text(first), long_message));
+    assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_COMMIT, NULL));
+    assert_latest_commit(&ide, long_message, 2);
+    assert(graph->graph_view->commit_count == 2);
+    assert(!strcmp(graph->graph_view->commits[0].summary, long_message));
+    assert(!wui_tk_input_text(first)[0]);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_AMEND, NULL));
+    assert(ide.prompt_kind == WSAP_PROMPT_GIT_AMEND);
+    type_text(&surface, "amended");
+    run_git(repo, (const char *const[]){ "git", "commit", "--allow-empty", "-m", "intervening", NULL });
+    assert(!wsap_modals_confirm(&ide, false));
+    assert_latest_commit(&ide, "intervening", 3);
+    assert(ide.prompt_kind == WSAP_PROMPT_GIT_AMEND);
+    assert(wsap_modals_confirm(&ide, false));
+    assert_latest_commit(&ide, "amended", 3);
+    assert(graph->graph_view->commit_count == 3);
+    assert(!strcmp(graph->graph_view->commits[0].summary, "amended"));
+    assert(!wui_tk_input_text(first)[0]);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_COMMIT, NULL));
+    assert(ide.prompt_kind == WSAP_PROMPT_GIT_COMMIT);
+    type_text(&surface, "stale");
+    wsap_ide_open_folder(&ide, other);
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert_latest_commit(&ide, "second", 2);
+    assert(!strcmp(wui_tk_input_text(ide.dock_commit_input), "second repository"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_CANCEL, NULL));
+    assert(!wui_tk_input_text(ide.dock_commit_input)[0]);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+#endif
+
+static void start_keymap_chord(wsap_ide *ide)
+{
+    assert(wsap_ide_handle_key(ide, &(wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_CHAR, .keycode = 'y',
+        .mods = WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT, .pressed = true,
+    }));
+    assert(ide->pending_count == 1 && ide->pending_hint_count && ide->which_key_visible);
+}
+
+static void copy_filter(void *ud, wui_tk_str text)
+{
+    assert(text.len < 32);
+    memcpy(ud, text.data, text.len);
+    ((char *)ud)[text.len] = '\0';
+}
+
+static void test_keymap_filter_shortcuts(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    char copied[32] = {0};
+    wui_tk_surface_init(&surface, &(wui_tk_surface_host){ .copy_text = copy_filter }, copied);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1024, 600});
+    wsap_tab *tab = wsap_ide_open_special_tab(&ide, WSAP_ITEM_KEYMAP, "Keymap", NULL);
+    assert(tab);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_FOCUS_SEARCH, NULL));
+    type_text(&surface, "editor");
+    wui_tk_input *input = wui_tk_input_of(wui_tk_surface_focused(&surface));
+    assert(input);
+    wui_tk_input_select_all(input);
+#ifdef __APPLE__
+    const uint32_t primary = WUI_TK_UI_MOD_SUPER;
+#else
+    const uint32_t primary = WUI_TK_UI_MOD_CTRL;
+#endif
     wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
+        .key = WUI_TK_UI_KEY_CHAR, .text = 'c', .mods = primary, .pressed = true,
+        .edit_command = WUI_TK_EDIT_COPY, .action = WUI_TK_UI_KEY_PRESS,
     }, 1);
-    assert(wui_tk_widget_event(increase, &key));
-    key.data.key.action = WUI_TK_UI_KEY_RELEASE;
-    assert(wui_tk_widget_event(increase, &key));
-    assert(ide.settings.bottom_dock_height == 740);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(!strcmp(copied, "editor"));
+    key.data.key.text = 'z';
+    key.data.key.edit_command = WUI_TK_EDIT_UNDO;
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(!wui_tk_input_text(input)[0]);
+    key.data.key.mods |= WUI_TK_UI_MOD_SHIFT;
+    key.data.key.edit_command = WUI_TK_EDIT_REDO;
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(!strcmp(wui_tk_input_text(input), "editor"));
+    wui_tk_widget_focus(tab->custom_root->last_child);
+    size_t first = wsap_panels_keymap_selection(&ide);
+    press_key(&surface, WUI_TK_UI_KEY_TAB, 0);
+    press_key(&surface, WUI_TK_UI_KEY_TAB, 0);
+    assert(wsap_panels_keymap_selection(&ide) == first);
+    press_key(&surface, WUI_TK_UI_KEY_TAB, 0);
+    assert(wsap_panels_keymap_selection(&ide) != first);
+    key.data.key.text = 'c';
+    key.data.key.mods = primary;
+    key.data.key.edit_command = WUI_TK_EDIT_COPY;
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    const wsap_keybinding *selected = wsap_keymap_get(ide.keymap, wsap_panels_keymap_selection(&ide));
+    assert(selected && !strcmp(ide.toast_text, selected->action_name));
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
+static void test_keymap_tabs(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    assert(wsap_keymap_add_binding(ide.keymap, NULL, "ctrl-alt-y ctrl-n", "editor::Copy",
+                                   NULL, true, NULL));
+    size_t first = wsap_keymap_count(ide.keymap);
+    for (size_t i = 0; i < 40; i++) {
+        char context[64];
+        snprintf(context, sizeof(context), "KeymapFixture%02zu", i);
+        assert(wsap_keymap_add_binding(ide.keymap, context, "ctrl-y", "editor::Copy",
+                                       "{\"extra\":true}", true, NULL));
+    }
+    assert(wsap_keymap_add_binding(ide.keymap, "KeymapFixture00", "ctrl-y",
+                                   "editor::Cut", NULL, true, NULL));
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){ 1024, 600 });
+    wsap_tab *a = wsap_ide_open_special_tab(&ide, WSAP_ITEM_KEYMAP, "Keymap", NULL);
+    assert(a);
+    wui_tk_widget *left = a->custom_root;
+    wui_tk_widget *left_filter = left->first_child->first_child;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_FOCUS_SEARCH, NULL));
+    assert(wui_tk_widget_has_focus(left_filter));
+    type_text(&surface, "KeymapFixture");
+    assert(find_widget_containing(left, "41 bindings"));
+    wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
+    wsap_tab *b = wsap_ide_open_special_tab(&ide, WSAP_ITEM_KEYMAP, "Keymap", NULL);
+    assert(b);
+    wui_tk_widget *right = b->custom_root;
+    wui_tk_widget *right_filter = right->first_child->first_child;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_SEARCH_FOCUS_SEARCH, NULL));
+    type_text(&surface, "KeymapFixture00");
+    assert(find_widget_containing(right, "2 bindings"));
+    assert(find_widget_containing(left, "41 bindings"));
+    wsap_ide_apply_theme(&ide, ide.theme->dark ? "One Light" : "One Dark");
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_has_focus(right_filter));
+    assert(widget_text_contains(right_filter, "KeymapFixture00"));
+    (void)click_widget(&surface, left_filter);
+    assert(wui_tk_widget_has_focus(left_filter) && wsap_ide_active_tab(&ide) == a);
+    (void)click_widget(&surface, right_filter);
+    assert(wui_tk_widget_has_focus(right_filter) && wsap_ide_active_tab(&ide) == b);
+    assert(wsap_panels_keymap_selection(&ide) == first);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYMAP_EDITOR_TOGGLE_CONFLICT_FILTER, NULL));
+    wui_tk_widget *conflicts = find_widget_containing(right, "Conflicts Only");
+    assert(conflicts && strstr(conflicts->impl.style_class, "ide-btn-accent"));
+    assert(find_widget_containing(right, "2 bindings"));
+
+    /* Editing the second split updates the first without replacing its controls. */
+    wui_tk_surface_prepare(&surface);
+    wui_tk_widget *left_list = left->last_child;
+    wui_tk_widget *left_label = find_widget_containing(left_list, "KeymapFixture00");
+    wui_tk_widget *row = left_label->parent;
+    assert(wui_tk_widget_set_scroll_offset(left_list, (wui_tk_vec2i){ 0, 180 }) == WUI_TK_OK);
+    assert(wui_tk_widget_scroll_offset(left_list).y == 180);
+    start_keymap_chord(&ide);
+    assert(click_widget(&surface, find_widget_with_tooltip(right, "Edit Binding")));
+    assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+    type_text(&surface, "ctrl-shift-y");
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!ide.pending_count && !ide.pending_hint_count && !ide.which_key_visible);
+    wui_tk_surface_prepare(&surface);
+    const wsap_keybinding *edited = wsap_keymap_get(ide.keymap, first);
+    assert(edited && edited->arg_json && strstr(edited->arg_json, "extra"));
+    assert(find_widget_containing(row, "ctrl-shift-y"));
+    assert(a->custom_root == left && b->custom_root == right);
+    assert(find_widget_containing(right, "No matching bindings"));
+    assert(wsap_panels_keymap_selection(&ide) == SIZE_MAX);
+    assert(wui_tk_widget_scroll_offset(left_list).y == 180);
+    assert(click_widget(&surface, conflicts));
+    assert(find_widget_containing(right, "2 bindings"));
+
+    wui_tk_widget *selected = find_widget_containing(left_list, "KeymapFixture12");
+    reveal_control(&surface, selected);
+    (void)click_widget(&surface, selected);
+    assert(wsap_ide_active_tab(&ide) == a && wsap_panels_keymap_selection(&ide) == first + 12);
+    assert(strstr(selected->parent->impl.style_class, " active"));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(wsap_panels_keymap_selection(&ide) == first + 13);
+    start_keymap_chord(&ide);
+    assert(click_widget(&surface, find_widget_with_tooltip(right, "Delete Binding")));
+    assert(!ide.pending_count && !ide.pending_hint_count && !ide.which_key_visible);
+    assert(wsap_ide_active_tab(&ide) == b);
+    assert(find_widget_containing(left, "40 bindings") && find_widget_containing(right, "1 binding"));
+    wui_tk_widget_focus(left);
+    assert(wsap_panels_keymap_selection(&ide) == first + 12);
+    assert(strstr(find_widget_containing(left_list, "KeymapFixture13")->parent->impl.style_class, " active"));
+
+    wsap_panels_set_keymap_filter(&ide, "KeymapFixture13");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYMAP_EDITOR_EDIT_BINDING, NULL));
+    assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+    wsap_panels_refresh_keymap(&ide);
+    assert(ide.modal_kind == WSAP_MODAL_NONE);
+    assert(wsap_panels_keymap_selection(&ide) == first + 12);
+    assert(find_widget_containing(left, "1 binding"));
+    wui_tk_widget_focus(find_widget_with_tooltip(left, "Delete Binding"));
+    start_keymap_chord(&ide);
+    wsap_panels_refresh_keymap(&ide);
+    assert(!ide.pending_count && !ide.pending_hint_count && !ide.which_key_visible);
+    assert(wui_tk_widget_has_focus(left_list));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYMAP_EDITOR_TOGGLE_KEYSTROKE_SEARCH, NULL));
+    assert(ide.modal_kind == WSAP_MODAL_KEYSTROKE && ide.keystroke_recording);
+    wui_tk_ui_event chord = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_CHAR, .keycode = 'y', .mods = WUI_TK_UI_MOD_CTRL,
+        .pressed = true, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1);
+    assert(wui_tk_surface_dispatch(&surface, &chord));
+    assert(!strcmp(ide.modal_query, "ctrl-y"));
+    assert(!strcmp(wui_tk_input_text(ide.modal_input), "ctrl-y"));
+    press_key(&surface, WUI_TK_UI_KEY_DELETE, 0);
+    assert(!ide.modal_query[0] && !wui_tk_input_text(ide.modal_input)[0]);
+    chord.data.key.text = 25;
+    chord.data.key.keycode = 0;
+    assert(wui_tk_surface_dispatch(&surface, &chord));
+    assert(!strcmp(ide.modal_query, "ctrl-y"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYSTROKE_INPUT_CLEAR_KEYSTROKES, NULL));
+    assert(!ide.modal_query[0] && !wui_tk_input_text(ide.modal_input)[0]);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYSTROKE_INPUT_STOP_RECORDING, NULL));
+    assert(!ide.keystroke_recording);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYSTROKE_INPUT_START_RECORDING, NULL));
+    assert(ide.keystroke_recording);
+    assert(wui_tk_surface_dispatch(&surface, &chord));
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(ide.modal_kind == WSAP_MODAL_NONE && !ide.keystroke_recording);
+    assert(widget_text_contains(left_filter, "ctrl-y"));
+    assert(widget_text_contains(right_filter, "KeymapFixture00"));
+
+    /* Creating a binding outside the current batch should reveal the new row. */
+    wsap_panels_set_keymap_filter(&ide, "");
+    size_t total = wsap_keymap_count(ide.keymap);
+    assert(total > 256 && find_widget_containing(left, "Showing 256 of "));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_KEYMAP_EDITOR_CREATE_BINDING, NULL));
+    type_text(&surface, "ctrl-alt-y ctrl-9");
+    press_key(&surface, WUI_TK_UI_KEY_TAB, 0);
+    type_text(&surface, "editor::Cop");
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(wsap_keymap_count(ide.keymap) == total);
+    assert(find_widget_containing(ide.modal_list, "Unknown action name"));
+    type_text(&surface, "y");
+    assert(!find_widget_containing(ide.modal_list, "Unknown action name"));
+    assert(wsap_modals_confirm(&ide, false));
+    wui_tk_surface_prepare(&surface);
+    assert(wsap_panels_keymap_selection(&ide) == total);
+    wui_tk_widget *created = find_widget_containing(left_list, "ctrl-alt-y ctrl-9");
+    assert(created && strstr(created->parent->impl.style_class, " active"));
+    assert(created->bounds.y >= left_list->bounds.y);
+    assert(wui_tk_rect2i_end(created->bounds).y <= wui_tk_rect2i_end(left_list->bounds).y);
+    assert(widget_text_contains(right_filter, "KeymapFixture00"));
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
+static void test_dock_size_controls(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.bottom_dock_height = 720;
+    static const struct {
+        const char *label;
+        int slot;
+    } docks[] = {
+        { "Left Dock Width", WSAP_DOCK_LEFT },
+        { "Right Dock Width", WSAP_DOCK_RIGHT },
+        { "Bottom Dock Height", WSAP_DOCK_BOTTOM },
+    };
+    float *values[] = { &ide.settings.left_dock_width, &ide.settings.right_dock_width,
+                        &ide.settings.bottom_dock_height };
+    wui_tk_widget *settings = wsap_panels_build_settings_view(&ide);
+    wui_tk_widget *other = wsap_panels_build_settings_view(&ide);
+    select_settings_page(settings, "Layout");
+    select_settings_page(other, "Layout");
+    for (size_t i = 0; i < sizeof(docks) / sizeof(docks[0]); i++) {
+        float initial = *values[i];
+        wui_tk_widget *row = find_widget_containing(other, docks[i].label)->parent->parent;
+        press_setting(settings, docks[i].label, "Increase");
+        assert(*values[i] == initial + 20);
+        char text[32];
+        snprintf(text, sizeof(text), "%.0f px", initial + 20);
+        assert(find_widget_containing(row, text));
+        wsap_ide_resize_dock(&ide, docks[i].slot, -20, false);
+        snprintf(text, sizeof(text), "%.0f px", initial);
+        assert(*values[i] == initial && find_widget_containing(row, text));
+    }
     wui_tk_widget_destroy(settings);
+    wui_tk_widget_destroy(other);
     wsap_ide_destroy(&ide);
 }
 
@@ -929,16 +1750,17 @@ static void test_concurrent_ides_panel_state_isolation(void)
     }
 
     for (size_t i = 0u; i < IDE_COUNT; i++) {
-        ides[i].settings_nav_index = 1u;
-        wsap_panels_settings_set_nav_collapsed(&ides[i], (i % 2u) == 1u);
+        assert(wsap_ide_open_special_tab(&ides[i], WSAP_ITEM_SETTINGS, "Settings", NULL));
+        assert(wsap_dispatch_action(&ides[i], WSAP_ACT_SETTINGS_EDITOR_FOCUS_NEXT_NAV_ENTRY, NULL));
+        if (i % 2u)
+            assert(wsap_dispatch_action(&ides[i], WSAP_ACT_SETTINGS_EDITOR_COLLAPSE_NAV_ENTRY, NULL));
     }
     for (size_t i = 0u; i < IDE_COUNT; i++) {
-        wui_tk_widget *view = wsap_panels_build_settings_view(&ides[i]);
+        wui_tk_widget *view = wsap_ide_active_tab(&ides[i])->custom_root;
         assert(view != NULL);
         bool collapsed = (i % 2u) == 1u;
         assert((find_widget_containing(view, "Soft Wrap") == NULL) == collapsed);
         assert((find_widget_containing(view, "Entry collapsed") != NULL) == collapsed);
-        wui_tk_widget_destroy(view);
     }
 
     /* Removing the Files panel leaves the dock lookup at -1 while its built button stays live. */
@@ -965,58 +1787,28 @@ static void test_concurrent_ides_panel_state_isolation(void)
     }
 }
 
-/* Presses the button of the row called label that contains text, or has it as a tooltip,
- * on a new settings page. */
-static void press_setting(wsap_ide *ide, const char *label, const char *text)
-{
-    ide->settings_nav_index = 1u;
-    wui_tk_widget *root = wsap_panels_build_settings_view(ide);
-    wui_tk_widget *row = find_widget_containing(root, label);
-    assert(row);
-    row = row->parent->parent;
-    wui_tk_widget *button = find_widget_with_tooltip(row, text);
-    if (!button) button = find_widget_containing(row, text);
-    assert(button);
-    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
-    }, 1);
-    while (button != row && !wui_tk_widget_event(button, &key)) button = button->parent;
-    assert(button != row);
-    key.data.key.action = WUI_TK_UI_KEY_RELEASE;
-    assert(wui_tk_widget_event(button, &key));
-    wui_tk_widget_destroy(root);
-}
-
 static void test_guide_and_whitespace_settings(void)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
+    wui_tk_widget *root = wsap_panels_build_settings_view(&ide);
+    select_settings_page(root, "Editor");
     const wsap_indent_guides *guides = &ide.settings.indent_guides;
-    press_setting(&ide, "Show Whitespaces", "Trailing");
+    press_setting(root, "Show Whitespaces", "Trailing");
     assert(ide.settings.show_whitespaces == WSAP_SHOW_WHITESPACES_TRAILING);
-    press_setting(&ide, "Show Whitespaces", "Selection");
+    press_setting(root, "Show Whitespaces", "Selection");
     assert(ide.settings.show_whitespaces == WSAP_SHOW_WHITESPACES_SELECTION);
-    press_setting(&ide, "Background Coloring", "Indent Aware");
+    press_setting(root, "Background Coloring", "Indent Aware");
     assert(guides->background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
-    press_setting(&ide, "Line Numbers", "Relative");
+    press_setting(root, "Line Numbers", "Relative");
     assert(ide.settings.line_numbers == 2u);
 
-    press_setting(&ide, "Active Line Width", "Decrease");
+    press_setting(root, "Active Line Width", "Decrease");
     assert(guides->active_line_width == 1u);
-    for (int i = 0; i < 12; i++) press_setting(&ide, "Active Line Width", "Increase");
+    for (int i = 0; i < 12; i++) press_setting(root, "Active Line Width", "Increase");
     assert(guides->active_line_width == WSAP_GUIDE_MAX_WIDTH && guides->line_width == 1u);
-    wsap_panels_cleanup(&ide);
+    wui_tk_widget_destroy(root);
     wsap_ide_destroy(&ide);
-}
-
-static void press_button(wui_tk_widget *button)
-{
-    assert(button);
-    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
-    }, 1);
-    /* Enter activates on press and can synchronously rebuild the whole page. */
-    assert(wui_tk_widget_event(button, &key));
 }
 
 static wui_tk_widget *font_controls(wsap_tab *settings, const char *title)
@@ -1152,16 +1944,24 @@ int main(void)
     test_git_panel_selected_entry_expand_collapse(root);
 #ifdef WSAP_HAS_LIBGIT2
     test_git_history_and_close(root);
+    test_git_discard(root);
+    test_git_selection(root);
+    test_git_drafts(root);
 #endif
     test_outline_panel_selected_entry_expand_collapse(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
     test_status_icons_after_theme_change();
     test_settings_resize();
+    test_settings_in_splits();
+    test_settings_overlay_controls();
+    test_keymap_filter_shortcuts();
+    test_keymap_tabs();
     test_font_controls();
     test_guide_and_whitespace_settings();
     test_settings_switch_callback_without_action_handler();
-    test_bottom_dock_height_stepper();
+    test_dock_size_controls();
     test_concurrent_ides_panel_state_isolation();
+    test_project_config_lifetime(root);
 
     test_temp_dir_remove(root);
     printf("ui_panels_test: PASS\n");

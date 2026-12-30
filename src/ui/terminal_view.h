@@ -86,7 +86,6 @@ typedef struct wsap_terminal_view {
     bool (*on_action)(void *ud, const char *action_name, const char *arg_json);
     bool (*on_key)(void *ud, const wui_tk_key_event *ev);
     void (*on_context_menu)(void *ud, struct wsap_terminal_view *view, wui_tk_vec2i pos);
-    void (*on_paste_request)(void *ud, struct wsap_terminal_view *view, bool primary);
     void *cb_ud;
     wsap_term_open_file_cb on_open_file;
     void *on_open_file_ud;
@@ -109,6 +108,7 @@ typedef struct wsap_terminal_view {
     bool search_closing;
     bool search_anim_active;
     bool search_from_vi;
+    bool search_retained;
     bool search_truncated;
     float search_anim;
     uint64_t search_anim_start_ms;
@@ -118,6 +118,8 @@ typedef struct wsap_terminal_view {
     size_t search_match_count;
     size_t search_match_cap;
     size_t search_current;
+    uint64_t search_version;
+    uint64_t search_feed_seq;
     int search_hover_btn;
     wui_tk_rect2i search_bar_rect;
     wui_tk_rect2i search_prev_rect;
@@ -166,7 +168,11 @@ void wsap_terminal_view_set_font_size(wsap_terminal_view *view,
 /* Syncs PTY and vtcore dimensions to the current widget pixel bounds. */
 void wsap_terminal_view_sync_size(wsap_terminal_view *view);
 
-/* Handles a paste payload received from the host clipboard. */
+/* Requests a paste into the focused terminal or its Find field. Returns
+ * false if the view lacks focus or its host cannot request the selection. */
+bool wsap_terminal_view_request_paste(wsap_terminal_view *view, bool primary);
+
+/* Inserts clipboard text in the Find field or sends it to the terminal. */
 void wsap_terminal_view_paste(wsap_terminal_view *view,
                               const char *utf8, size_t len);
 
@@ -180,6 +186,8 @@ bool wsap_terminal_view_cut_query(wsap_terminal_view *view);
 void wsap_terminal_view_set_open_file_cb(struct wsap_terminal_view *tv,
                                          wsap_term_open_file_cb cb, void *ud);
 
+/* Selects the next search match for nonnegative delta or the previous one for
+ * negative delta. Wraps at either end and ignores an empty result set. */
 void wsap_terminal_view_search_step(wsap_terminal_view *view, int delta);
 
 /* Opens or closes the inline scrollback search bar. Safe on NULL. */
@@ -191,10 +199,11 @@ void wsap_terminal_view_set_search_open(struct wsap_terminal_view *tv,
 void wsap_terminal_view_send_text(struct wsap_terminal_view *tv,
                                   const char *utf8, size_t len);
 
-/* Sets active visual state for side-by-side split dock terminals (top accent
- * hairline on the active pane, subtle dimming overlay on inactive panes).
- * Safe on NULL. */
+/* Marks the terminal as the active or inactive side of a split. Ignores NULL. */
 void wsap_terminal_view_set_active(struct wsap_terminal_view *tv, bool active);
+
+/* Clears split decorations when a terminal becomes a standalone view. Ignores NULL. */
+void wsap_terminal_view_clear_split(wsap_terminal_view *view);
 
 /* Walks visible wsap_terminal_view widgets under root, enables grid-slot mode
  * on each with stable indices in [0, WSAP_TERM_MAX_GRID_SLOTS), populates

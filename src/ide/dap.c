@@ -6,6 +6,7 @@
 
 #include "ide/dap.h"
 #include "ide/proc_internal.h"
+#include "ide/project.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -50,6 +51,7 @@ struct wsap_dap_client {
     /* Saved parameters for initialized-event launch/attach and rerun. */
     wsap_dap_config last_launch;
     bool has_last_launch;
+    bool launched_from_config;
     bool pending_launch;
 
     wsap_dap_config *configs;
@@ -455,15 +457,13 @@ bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
     *out_configs = NULL;
     *out_count = 0;
 
-    static const char *const k_rel[] = { "/.wsap/debug.json", "/.zed/debug.json" };
+    static const char *const k_rel[] = { ".wsap/debug.json", ".zed/debug.json" };
     char *raw = NULL;
     size_t raw_len = 0;
-    for (size_t i = 0; i < 2; i++) {
-        size_t plen = strlen(root_dir) + strlen(k_rel[i]) + 1;
-        char *path = malloc(plen);
+    for (size_t i = 0; i < sizeof(k_rel) / sizeof(k_rel[0]); i++) {
+        char *path = wsap_project_resolve_path(root_dir, k_rel[i]);
         if (!path)
             return false;
-        snprintf(path, plen, "%s%s", root_dir, k_rel[i]);
         raw = read_file_text(path, &raw_len);
         free(path);
         if (raw)
@@ -504,7 +504,12 @@ bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
             cfg->adapter = dup_json_str(yyjson_obj_get(cv, "adapter"));
             cfg->request = dup_json_str(yyjson_obj_get(cv, "request"));
             cfg->program = dup_json_str(yyjson_obj_get(cv, "program"));
-            cfg->cwd = dup_json_str(yyjson_obj_get(cv, "cwd"));
+            cfg->cwd = wsap_project_resolve_path(root_dir, yyjson_get_str(yyjson_obj_get(cv, "cwd")));
+            if (!cfg->cwd) {
+                wsap_dap_configs_free(cfgs, count);
+                yyjson_doc_free(doc);
+                return false;
+            }
             yyjson_val *pid = yyjson_obj_get(cv, "processId");
             if (yyjson_is_int(pid))
                 cfg->attach_pid = (int)yyjson_get_int(pid);
@@ -545,6 +550,13 @@ bool wsap_dap_add_config(wsap_dap_client *c, const wsap_dap_config *config)
         return false;
     c->config_count++;
     return true;
+}
+
+void wsap_dap_clear_configs(wsap_dap_client *c)
+{
+    if (!c) return;
+    for (size_t i = 0; i < c->config_count; ++i) free_config_fields(&c->configs[i]);
+    c->config_count = 0;
 }
 
 size_t wsap_dap_config_count(const wsap_dap_client *c)
@@ -924,7 +936,8 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
         return false;
     free_config_fields(&c->last_launch);
     c->last_launch = cloned;
-    c->has_last_launch = true;
+    c->has_last_launch = false;
+    c->launched_from_config = false;
 
     int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
@@ -990,7 +1003,18 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
     yyjson_mut_obj_add_bool(mdoc, iargs, "linesStartAt1", true);
     yyjson_mut_obj_add_bool(mdoc, iargs, "columnsStartAt1", true);
     yyjson_mut_obj_add_bool(mdoc, iargs, "supportsVariableType", true);
-    return send_request(c, "initialize", mdoc, iargs) > 0;
+    c->has_last_launch = send_request(c, "initialize", mdoc, iargs) > 0;
+    return c->has_last_launch;
+}
+
+bool wsap_dap_start_config(wsap_dap_client *c, size_t index)
+{
+    const wsap_dap_config *cfg = wsap_dap_config_get(c, index);
+    if (!cfg || !wsap_dap_start(c, cfg->adapter, (const char *const *)cfg->adapter_args,
+                                cfg->adapter_arg_count, cfg->program, (const char *const *)cfg->args,
+                                cfg->arg_count, cfg->cwd, cfg->attach_pid)) return false;
+    c->launched_from_config = true;
+    return true;
 }
 
 bool wsap_dap_set_breakpoints(wsap_dap_client *c, const char *file,
@@ -1050,10 +1074,31 @@ bool wsap_dap_stop(wsap_dap_client *c)
     return true;
 }
 
+static bool same_launch(const wsap_dap_config *a, const wsap_dap_config *b)
+{
+    if (a->attach_pid != b->attach_pid || a->arg_count != b->arg_count ||
+        a->adapter_arg_count != b->adapter_arg_count || strcmp(a->adapter, b->adapter) ||
+        strcmp(a->program, b->program) || strcmp(a->cwd ? a->cwd : "", b->cwd ? b->cwd : ""))
+        return false;
+    for (size_t i = 0; i < a->arg_count; i++)
+        if (strcmp(a->args[i], b->args[i])) return false;
+    for (size_t i = 0; i < a->adapter_arg_count; i++)
+        if (strcmp(a->adapter_args[i], b->adapter_args[i])) return false;
+    return true;
+}
+
 bool wsap_dap_rerun(wsap_dap_client *c)
 {
     if (!c || !c->has_last_launch)
         return false;
+    if (c->launched_from_config) {
+        for (size_t i = 0; i < c->config_count; ++i) {
+            if (!same_launch(&c->last_launch, &c->configs[i])) continue;
+            (void)wsap_dap_stop(c);
+            return wsap_dap_start_config(c, i);
+        }
+        return false;
+    }
     wsap_dap_config copy;
     if (!clone_config(&copy, &c->last_launch))
         return false;

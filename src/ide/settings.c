@@ -1,19 +1,17 @@
 #define _XOPEN_SOURCE 700
 
 #include "ide/settings.h"
+#include "ide/config_file.h"
 
-#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <strings.h>
 #include <yyjson.h>
 
 #define WSAP_MAX_RECENT_PROJECTS 20u
-#define WSAP_SETTINGS_MAX_FILE_BYTES (16u * 1024u * 1024u)
-#define WSAP_BOTTOM_DOCK_MAX_HEIGHT 16384.0f
 
 static char *dup_str(const char *s)
 {
@@ -60,26 +58,6 @@ static uint32_t clamp_u32(uint32_t v, uint32_t lo, uint32_t hi)
         return hi;
     }
     return v;
-}
-
-static bool ensure_parent_dirs(const char *path)
-{
-    char *copy = dup_str(path);
-    if (!copy) {
-        return false;
-    }
-    for (char *p = copy + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
-                free(copy);
-                return false;
-            }
-            *p = '/';
-        }
-    }
-    free(copy);
-    return true;
 }
 
 static char *join_config_file(const char *filename)
@@ -144,34 +122,27 @@ void wsap_settings_init_defaults(wsap_settings *s)
         return;
     }
     memset(s, 0, sizeof(*s));
-    s->theme_name = dup_str("One Dark");
-    s->dark_mode = true;
+    wsap_settings_apply_profile(s, NULL);
     s->ui_font_family = dup_str("sans-serif");
-    s->ui_font_size = WSAP_DEFAULT_UI_FONT_SIZE;
     s->buffer_font_family = dup_str("monospace");
-    s->buffer_font_size = WSAP_DEFAULT_BUFFER_FONT_SIZE;
     s->terminal_font_family = dup_str("monospace");
     s->terminal_font_size = WSAP_DEFAULT_TERMINAL_FONT_SIZE;
     s->tab_size = 4u;
     s->soft_tabs = true;
-    s->soft_wrap = false;
-    s->line_numbers = 1u;
     s->inlay_hints = true;
     s->show_minimap = true;
     s->indent_guides = WSAP_INDENT_GUIDES_DEFAULT;
     s->show_whitespaces = WSAP_SHOW_WHITESPACES_SELECTION;
     s->format_on_save = false;
     s->autosave_ms = 0u;
-    s->left_dock_width = 280.0f;
-    s->right_dock_width = 300.0f;
+    s->left_dock_width = WSAP_LEFT_DOCK_DEFAULT_WIDTH;
+    s->right_dock_width = WSAP_RIGHT_DOCK_DEFAULT_WIDTH;
     s->bottom_dock_height = WSAP_BOTTOM_DOCK_DEFAULT_HEIGHT;
     s->left_dock_open = true;
     s->right_dock_open = false;
     s->bottom_dock_open = false;
     s->left_dock_panel = dup_str("project");
-    s->profile_name = dup_str("Default");
     s->lsp_enabled = true;
-    s->vim_mode = false;
     s->show_fps_overlay = false;
     s->fps_overlay_flags = WSAP_FPS_METRIC_DEFAULT;
     s->vsync = true;
@@ -184,6 +155,15 @@ static void free_string_array(char **arr, size_t count)
         free(arr[i]);
     }
     free(arr);
+}
+
+static void free_profiles(wsap_settings_profile *profiles, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        free(profiles[i].name);
+        free(profiles[i].theme_name);
+    }
+    free(profiles);
 }
 
 void wsap_settings_clear(wsap_settings *s)
@@ -201,11 +181,8 @@ void wsap_settings_clear(wsap_settings *s)
     free(s->icon_pack);
     free_string_array(s->recent_projects, s->recent_project_count);
     free_string_array(s->trusted_paths, s->trusted_path_count);
-    for (size_t i = 0u; i < s->profile_count; i++) {
-        free(s->profiles[i].name);
-        free(s->profiles[i].theme_name);
-    }
-    free(s->profiles);
+    free_profiles(s->profiles, s->profile_count);
+    yyjson_doc_free(s->source);
     memset(s, 0, sizeof(*s));
 }
 
@@ -268,13 +245,14 @@ static void load_u32_field(yyjson_val *obj, const char *key, uint32_t *slot, uin
     }
 }
 
-static void load_string_array(yyjson_val *obj, const char *key, char ***arr, size_t *count)
+static void load_string_array(const yyjson_val *obj, const char *key, char ***arr, size_t *count, size_t limit)
 {
     yyjson_val *v = yyjson_obj_get(obj, key);
     if (!v || !yyjson_is_arr(v)) {
         return;
     }
     size_t n = yyjson_arr_size(v);
+    if (n > limit) n = limit;
     char **out = n > 0u ? calloc(n, sizeof(char *)) : NULL;
     if (n > 0u && !out) {
         return;
@@ -284,16 +262,29 @@ static void load_string_array(yyjson_val *obj, const char *key, char ***arr, siz
     size_t max = 0u;
     yyjson_val *el = NULL;
     yyjson_arr_foreach(v, idx, max, el) {
-        if (yyjson_is_str(el)) {
-            char *copy = dup_str(yyjson_get_str(el));
-            if (copy) {
-                out[kept++] = copy;
-            }
+        const char *item = wsap_config_string(el);
+        if (!item || !*item) continue;
+        if (limit == WSAP_MAX_RECENT_PROJECTS) {
+            size_t j = 0;
+            while (j < kept && strcmp(item, out[j])) ++j;
+            if (j < kept) continue;
         }
+        out[kept] = dup_str(item);
+        if (!out[kept]) {
+            free_string_array(out, kept);
+            return;
+        }
+        if (++kept == limit) break;
     }
     free_string_array(*arr, *count);
     *arr = out;
     *count = kept;
+}
+
+void wsap_settings_load_recent_projects(wsap_settings *s, const struct yyjson_val *root)
+{
+    load_string_array(root, "recent_projects", &s->recent_projects, &s->recent_project_count,
+                      WSAP_MAX_RECENT_PROJECTS);
 }
 
 /* Indexed by enum wsap_guide_coloring. */
@@ -326,57 +317,99 @@ static void load_indent_guides(yyjson_val *root, wsap_indent_guides *guides)
     if (background != WSAP_GUIDE_COLORING_FIXED) guides->background_coloring = background;
 }
 
-static void load_profiles(yyjson_val *obj, wsap_settings *s)
+static int compare_names(const void *a, const void *b)
 {
-    yyjson_val *v = yyjson_obj_get(obj, "profiles");
-    if (!v || !yyjson_is_arr(v)) {
-        return;
-    }
-    size_t n = yyjson_arr_size(v);
-    wsap_settings_profile *out = n > 0u ? calloc(n, sizeof(*out)) : NULL;
-    if (n > 0u && !out) {
-        return;
-    }
-    size_t kept = 0u;
-    size_t idx = 0u;
-    size_t max = 0u;
-    yyjson_val *el = NULL;
-    yyjson_arr_foreach(v, idx, max, el) {
-        if (!yyjson_is_obj(el)) {
-            continue;
-        }
-        yyjson_val *name = yyjson_obj_get(el, "name");
-        if (!name || !yyjson_is_str(name)) {
-            continue;
-        }
-        wsap_settings_profile *p = &out[kept];
-        p->name = dup_str(yyjson_get_str(name));
-        p->theme_name = dup_str(s->theme_name ? s->theme_name : "One Dark");
-        p->dark_mode = s->dark_mode;
-        p->ui_font_size = s->ui_font_size;
-        p->buffer_font_size = s->buffer_font_size;
-        p->vim_mode = s->vim_mode;
-        p->soft_wrap = s->soft_wrap;
-        p->line_numbers = s->line_numbers;
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
 
-        load_str_field(el, "theme_name", &p->theme_name);
-        load_bool_field(el, "dark_mode", &p->dark_mode);
-        load_float_field(el, "ui_font_size", &p->ui_font_size, 8.0f, 36.0f);
-        load_float_field(el, "buffer_font_size", &p->buffer_font_size, 8.0f, 48.0f);
-        load_bool_field(el, "vim_mode", &p->vim_mode);
-        load_bool_field(el, "soft_wrap", &p->soft_wrap);
-        uint32_t ln = p->line_numbers;
-        load_u32_field(el, "line_numbers", &ln, 0u, 2u);
-        p->line_numbers = (uint8_t)ln;
-        kept++;
+static size_t profile_index(const wsap_settings_profile *profiles, size_t count, const char *name)
+{
+    for (size_t i = 0; name && i < count; ++i)
+        if (profiles[i].name && !strcmp(profiles[i].name, name)) return i;
+    return SIZE_MAX;
+}
+
+static void read_profile_fields(yyjson_val *obj, wsap_settings_profile *p)
+{
+    bool inherited_dark = p->dark_mode;
+    load_bool_field(obj, "dark_mode", &p->dark_mode);
+    yyjson_val *field = yyjson_obj_get(obj, "theme_name");
+    const char *theme = wsap_config_string(field);
+    if (yyjson_is_str(field) && !theme) {
+        p->theme_name = NULL;
+        return;
     }
-    for (size_t i = 0u; i < s->profile_count; i++) {
-        free(s->profiles[i].name);
-        free(s->profiles[i].theme_name);
+    if (!theme && inherited_dark == p->dark_mode) theme = p->theme_name;
+    p->theme_name = dup_str(theme && *theme ? theme : (p->dark_mode ? "One Dark" : "One Light"));
+    load_float_field(obj, "ui_font_size", &p->ui_font_size, 8.0f, 36.0f);
+    load_float_field(obj, "buffer_font_size", &p->buffer_font_size, 8.0f, 48.0f);
+    load_bool_field(obj, "vim_mode", &p->vim_mode);
+    load_bool_field(obj, "soft_wrap", &p->soft_wrap);
+    uint32_t lines = p->line_numbers;
+    load_u32_field(obj, "line_numbers", &lines, 0u, 2u);
+    p->line_numbers = (uint8_t)lines;
+}
+
+static bool load_profiles(yyjson_val *root, wsap_settings *s)
+{
+    yyjson_val *list = yyjson_obj_get(root, "profiles");
+    yyjson_val *selected = yyjson_obj_get(root, "profile_name");
+    const char *current = selected ? wsap_config_string(selected) : s->profile_name;
+    if ((list && !yyjson_is_arr(list)) || (selected && !current)) return false;
+    wsap_settings_profile base = {
+        .theme_name = s->theme_name, .dark_mode = s->dark_mode,
+        .ui_font_size = s->ui_font_size, .buffer_font_size = s->buffer_font_size,
+        .vim_mode = s->vim_mode, .soft_wrap = s->soft_wrap, .line_numbers = s->line_numbers,
+    };
+    read_profile_fields(root, &base);
+    if (!base.theme_name) return false;
+
+    size_t count = yyjson_arr_size(list);
+    wsap_settings_profile *profiles = count ? calloc(count, sizeof(*profiles)) : NULL;
+    const char **names = count ? calloc(count, sizeof(*names)) : NULL;
+    bool ok = false;
+    if (count && (!profiles || !names)) goto done;
+    size_t i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(list, i, max, item) {
+        const char *name = wsap_config_string(yyjson_obj_get(item, "name"));
+        if (!name || !name[0] || !strcasecmp(name, "Default")) goto done;
+        names[i] = name;
+        profiles[i] = base;
+        profiles[i].name = dup_str(name);
+        read_profile_fields(item, &profiles[i]);
+        if (!profiles[i].name || !profiles[i].theme_name) goto done;
     }
-    free(s->profiles);
-    s->profiles = out;
-    s->profile_count = kept;
+    /* The picker and cycle command use names as identities. Preserve the JSON order. */
+    if (count > 1) {
+        qsort(names, count, sizeof(*names), compare_names);
+        for (i = 1; i < count; ++i)
+            if (!strcmp(names[i - 1], names[i])) goto done;
+    }
+    wsap_settings_profile *choices = list ? profiles : s->profiles;
+    size_t index = profile_index(choices, list ? count : s->profile_count, current);
+    if (selected && index != SIZE_MAX) {
+        /* Saved top-level edits override the selected preset. A partial
+         * configuration inherits the remaining fields from the preset. */
+        free(base.theme_name);
+        base = choices[index];
+        read_profile_fields(root, &base);
+        if (!base.theme_name) goto done;
+    }
+    base.name = index == SIZE_MAX ? "Default" : choices[index].name;
+    if (!wsap_settings_apply_profile(s, &base)) goto done;
+    if (list) {
+        free_profiles(s->profiles, s->profile_count);
+        s->profiles = profiles;
+        s->profile_count = count;
+        profiles = NULL;
+    }
+    ok = true;
+done:
+    if (profiles) free_profiles(profiles, count);
+    free(names);
+    free(base.theme_name);
+    return ok;
 }
 
 bool wsap_settings_load_file(wsap_settings *s, const char *path)
@@ -384,29 +417,9 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     if (!s || !path || !path[0]) {
         return false;
     }
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        return false;
-    }
-    struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)WSAP_SETTINGS_MAX_FILE_BYTES) {
-        fclose(fp);
-        return false;
-    }
-    size_t len = (size_t)st.st_size;
-    char *buf = malloc(len + 1u);
-    if (!buf) {
-        fclose(fp);
-        return false;
-    }
-    size_t got = len > 0u ? fread(buf, 1u, len, fp) : 0u;
-    fclose(fp);
-    if (got != len) {
-        free(buf);
-        return false;
-    }
-    buf[len] = '\0';
+    size_t len;
+    char *buf = wsap_config_read(path, &len);
+    if (!buf) return false;
 
     yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS |
                              YYJSON_READ_ALLOW_TRAILING_COMMAS |
@@ -417,17 +430,13 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
         return false;
     }
     yyjson_val *root = yyjson_doc_get_root(doc);
-    if (!yyjson_is_obj(root)) {
+    if (!yyjson_is_obj(root) || !load_profiles(root, s)) {
         yyjson_doc_free(doc);
         return false;
     }
 
-    load_str_field(root, "theme_name", &s->theme_name);
-    load_bool_field(root, "dark_mode", &s->dark_mode);
     load_str_field(root, "ui_font_family", &s->ui_font_family);
-    load_float_field(root, "ui_font_size", &s->ui_font_size, 8.0f, 36.0f);
     load_str_field(root, "buffer_font_family", &s->buffer_font_family);
-    load_float_field(root, "buffer_font_size", &s->buffer_font_size, 8.0f, 48.0f);
     load_str_field(root, "terminal_font_family", &s->terminal_font_family);
     /* Older configurations used the buffer size in terminals. */
     if (yyjson_obj_get(root, "buffer_font_size") && !yyjson_obj_get(root, "terminal_font_size"))
@@ -435,10 +444,6 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_float_field(root, "terminal_font_size", &s->terminal_font_size, 8.0f, 48.0f);
     load_u32_field(root, "tab_size", &s->tab_size, 1u, 16u);
     load_bool_field(root, "soft_tabs", &s->soft_tabs);
-    load_bool_field(root, "soft_wrap", &s->soft_wrap);
-    uint32_t ln = s->line_numbers;
-    load_u32_field(root, "line_numbers", &ln, 0u, 2u);
-    s->line_numbers = (uint8_t)ln;
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
     load_bool_field(root, "show_minimap", &s->show_minimap);
     load_indent_guides(root, &s->indent_guides);
@@ -447,15 +452,16 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_bool_field(root, "server_side_decorations", &s->server_side_decorations);
     load_bool_field(root, "format_on_save", &s->format_on_save);
     load_u32_field(root, "autosave_ms", &s->autosave_ms, 0u, 3600000u);
-    load_float_field(root, "left_dock_width", &s->left_dock_width, 120.0f, 1200.0f);
-    load_float_field(root, "right_dock_width", &s->right_dock_width, 120.0f, 1200.0f);
+    load_float_field(root, "left_dock_width", &s->left_dock_width,
+                     WSAP_SIDE_DOCK_MIN_WIDTH, WSAP_SIDE_DOCK_MAX_WIDTH);
+    load_float_field(root, "right_dock_width", &s->right_dock_width,
+                     WSAP_SIDE_DOCK_MIN_WIDTH, WSAP_SIDE_DOCK_MAX_WIDTH);
     load_float_field(root, "bottom_dock_height", &s->bottom_dock_height,
                      WSAP_BOTTOM_DOCK_MIN_HEIGHT, WSAP_BOTTOM_DOCK_MAX_HEIGHT);
     load_bool_field(root, "left_dock_open", &s->left_dock_open);
     load_bool_field(root, "right_dock_open", &s->right_dock_open);
     load_bool_field(root, "bottom_dock_open", &s->bottom_dock_open);
     load_str_field(root, "left_dock_panel", &s->left_dock_panel);
-    load_str_field(root, "profile_name", &s->profile_name);
     load_str_field(root, "python_venv", &s->python_venv);
     if (s->python_venv && !s->python_venv[0]) {
         free(s->python_venv);
@@ -467,26 +473,50 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
         s->icon_pack = NULL;
     }
     load_bool_field(root, "lsp_enabled", &s->lsp_enabled);
-    load_bool_field(root, "vim_mode", &s->vim_mode);
     load_bool_field(root, "zed_shortcuts", &s->zed_shortcuts);
     load_bool_field(root, "show_fps_overlay", &s->show_fps_overlay);
     load_u32_field(root, "fps_overlay_flags", &s->fps_overlay_flags, 0u, WSAP_FPS_METRIC_ALL);
     load_bool_field(root, "vsync", &s->vsync);
     load_bool_field(root, "trust_all_worktrees", &s->trust_all_worktrees);
-    load_string_array(root, "recent_projects", &s->recent_projects, &s->recent_project_count);
-    load_string_array(root, "trusted_paths", &s->trusted_paths, &s->trusted_path_count);
-    load_profiles(root, s);
+    wsap_settings_load_recent_projects(s, root);
+    load_string_array(root, "trusted_paths", &s->trusted_paths, &s->trusted_path_count, SIZE_MAX);
 
-    yyjson_doc_free(doc);
+    yyjson_doc_free(s->source);
+    s->source = doc;
     return true;
 }
 
-bool wsap_settings_save_file(const wsap_settings *s, const char *path)
+bool wsap_settings_merge_session(wsap_settings *next, wsap_settings *current)
+{
+    yyjson_val *before = yyjson_doc_get_root(current->source);
+    yyjson_val *after = yyjson_doc_get_root(next->source);
+    if (after) {
+        if (!wsap_config_key_changed(before, after, "left_dock_width"))
+            next->left_dock_width = current->left_dock_width;
+        if (!wsap_config_key_changed(before, after, "right_dock_width"))
+            next->right_dock_width = current->right_dock_width;
+        if (!wsap_config_key_changed(before, after, "bottom_dock_height"))
+            next->bottom_dock_height = current->bottom_dock_height;
+        if (!wsap_config_key_changed(before, after, "left_dock_open"))
+            next->left_dock_open = current->left_dock_open;
+        if (!wsap_config_key_changed(before, after, "right_dock_open"))
+            next->right_dock_open = current->right_dock_open;
+        if (!wsap_config_key_changed(before, after, "bottom_dock_open"))
+            next->bottom_dock_open = current->bottom_dock_open;
+        if (!wsap_config_key_changed(before, after, "recent_projects")) {
+            free_string_array(next->recent_projects, next->recent_project_count);
+            next->recent_projects = current->recent_projects;
+            next->recent_project_count = current->recent_project_count;
+            current->recent_projects = NULL;
+            current->recent_project_count = 0;
+        }
+    }
+    return wsap_config_key_changed(before, after, "left_dock_panel");
+}
+
+bool wsap_settings_save_file(wsap_settings *s, const char *path)
 {
     if (!s || !path || !path[0]) {
-        return false;
-    }
-    if (!ensure_parent_dirs(path)) {
         return false;
     }
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
@@ -585,41 +615,14 @@ bool wsap_settings_save_file(const wsap_settings *s, const char *path)
     }
     yyjson_mut_obj_add_val(mdoc, root, "profiles", profiles);
 
-    size_t out_len = 0u;
-    char *json = yyjson_mut_write(mdoc, YYJSON_WRITE_PRETTY_TWO_SPACES, &out_len);
+    yyjson_doc *snapshot = yyjson_mut_doc_imut_copy(mdoc, NULL);
+    bool saved = snapshot && wsap_config_write_json(path, mdoc);
+    if (saved) {
+        yyjson_doc_free(s->source);
+        s->source = snapshot;
+    } else yyjson_doc_free(snapshot);
     yyjson_mut_doc_free(mdoc);
-    if (!json) {
-        return false;
-    }
-
-    size_t plen = strlen(path);
-    char *tmp = malloc(plen + 8u);
-    if (!tmp) {
-        free(json);
-        return false;
-    }
-    snprintf(tmp, plen + 8u, "%s.tmp", path);
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) {
-        free(tmp);
-        free(json);
-        return false;
-    }
-    bool ok = (fwrite(json, 1u, out_len, fp) == out_len);
-    if (fflush(fp) != 0) {
-        ok = false;
-    }
-    if (fclose(fp) != 0) {
-        ok = false;
-    }
-    free(json);
-    if (!ok || rename(tmp, path) != 0) {
-        remove(tmp);
-        free(tmp);
-        return false;
-    }
-    free(tmp);
-    return true;
+    return saved;
 }
 
 bool wsap_settings_load(wsap_settings *s)
@@ -633,7 +636,7 @@ bool wsap_settings_load(wsap_settings *s)
     return ok;
 }
 
-bool wsap_settings_save(const wsap_settings *s)
+bool wsap_settings_save(wsap_settings *s)
 {
     char *path = wsap_settings_config_path();
     if (!path) {
@@ -680,29 +683,33 @@ void wsap_settings_toggle_mode(wsap_settings *s)
     if (!s) {
         return;
     }
-    s->dark_mode = !s->dark_mode;
+    if (set_str(&s->theme_name, s->dark_mode ? "One Light" : "One Dark"))
+        s->dark_mode = !s->dark_mode;
 }
 
-bool wsap_settings_cycle_profile(wsap_settings *s)
+bool wsap_settings_apply_profile(wsap_settings *s, const wsap_settings_profile *profile)
 {
-    if (!s || s->profile_count == 0u) {
+    if (!s) return false;
+    static const wsap_settings_profile defaults = {
+        .name = "Default", .theme_name = "One Dark", .dark_mode = true,
+        .ui_font_size = WSAP_DEFAULT_UI_FONT_SIZE,
+        .buffer_font_size = WSAP_DEFAULT_BUFFER_FONT_SIZE,
+        .line_numbers = 1,
+    };
+    const wsap_settings_profile *p = profile ? profile : &defaults;
+    if (!p->name || !*p->name) return false;
+    char *name = dup_str(p->name);
+    char *theme = dup_str(p->theme_name && *p->theme_name ? p->theme_name :
+                          (p->dark_mode ? "One Dark" : "One Light"));
+    if (!name || !theme) {
+        free(name);
+        free(theme);
         return false;
     }
-    size_t next = 0u;
-    if (s->profile_name) {
-        for (size_t i = 0u; i < s->profile_count; i++) {
-            if (s->profiles[i].name &&
-                strcmp(s->profiles[i].name, s->profile_name) == 0) {
-                next = (i + 1u) % s->profile_count;
-                break;
-            }
-        }
-    }
-    const wsap_settings_profile *p = &s->profiles[next];
-    set_str(&s->profile_name, p->name);
-    if (p->theme_name) {
-        set_str(&s->theme_name, p->theme_name);
-    }
+    free(s->profile_name);
+    free(s->theme_name);
+    s->profile_name = name;
+    s->theme_name = theme;
     s->dark_mode = p->dark_mode;
     s->ui_font_size = clamp_f(p->ui_font_size, 8.0f, 36.0f);
     s->buffer_font_size = clamp_f(p->buffer_font_size, 8.0f, 48.0f);
@@ -710,6 +717,16 @@ bool wsap_settings_cycle_profile(wsap_settings *s)
     s->soft_wrap = p->soft_wrap;
     s->line_numbers = p->line_numbers <= 2u ? p->line_numbers : 1u;
     return true;
+}
+
+bool wsap_settings_cycle_profile(wsap_settings *s)
+{
+    if (!s || s->profile_count == 0u) {
+        return false;
+    }
+    size_t current = profile_index(s->profiles, s->profile_count, s->profile_name);
+    size_t next = current == SIZE_MAX ? 0 : (current + 1) % s->profile_count;
+    return wsap_settings_apply_profile(s, &s->profiles[next]);
 }
 
 bool wsap_settings_add_recent_project(wsap_settings *s, const char *path)
@@ -750,20 +767,18 @@ bool wsap_settings_remove_recent_project(wsap_settings *s, const char *path)
     if (!s || !path || !path[0]) {
         return false;
     }
-    bool removed = false;
-    for (size_t i = 0u; i < s->recent_project_count; ) {
-        if (s->recent_projects[i] && strcmp(s->recent_projects[i], path) == 0) {
-            free(s->recent_projects[i]);
-            if (i + 1u < s->recent_project_count) {
-                memmove(&s->recent_projects[i], &s->recent_projects[i + 1u],
-                        (s->recent_project_count - i - 1u) * sizeof(char *));
-            }
-            s->recent_project_count--;
-            removed = true;
-        } else {
-            i++;
-        }
+    /* path can be borrowed from the array while filtering duplicates. */
+    char *borrowed = NULL;
+    size_t kept = 0;
+    for (size_t i = 0; i < s->recent_project_count; ++i) {
+        char *entry = s->recent_projects[i];
+        if (!entry || strcmp(entry, path)) s->recent_projects[kept++] = entry;
+        else if (entry == path) borrowed = entry;
+        else free(entry);
     }
+    free(borrowed);
+    bool removed = kept != s->recent_project_count;
+    s->recent_project_count = kept;
     return removed;
 }
 

@@ -74,6 +74,8 @@ struct wsap_lsp_client {
     int stdin_fd;
     int stdout_fd;
     bool alive;
+    bool dispatching;
+    bool destroy_pending;
     int text_sync_kind; /* LSP TextDocumentSyncKind: 0=none, 1=full, 2=incremental. */
     bool document_highlight_supported;
     bool prepare_rename_supported;
@@ -1735,6 +1737,10 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
 {
     if (!client)
         return;
+    if (client->dispatching) {
+        client->destroy_pending = true;
+        return;
+    }
     if (client->alive && client->stdin_fd >= 0) {
         yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
         if (mdoc)
@@ -1837,6 +1843,8 @@ int wsap_lsp_poll(wsap_lsp_client *client)
 {
     if (!client || !client->alive)
         return -1;
+    if (client->dispatching)
+        return 0;
     flush_out(client);
 
     char tmp[8192];
@@ -1875,9 +1883,16 @@ int wsap_lsp_poll(wsap_lsp_client *client)
         size_t body_avail = client->in_buf.len - (hdr_len + 4u);
         if (body_avail < content_len)
             break;
+        /* A callback can stop its own server, including while saving settings. */
+        client->dispatching = true;
         dispatch_message(client, client->in_buf.data + hdr_len + 4u, content_len);
-        bb_consume(&client->in_buf, hdr_len + 4u + content_len);
+        client->dispatching = false;
         dispatched++;
+        if (client->destroy_pending) {
+            wsap_lsp_destroy(client);
+            return dispatched;
+        }
+        bb_consume(&client->in_buf, hdr_len + 4u + content_len);
     }
 
     if (hit_eof) {

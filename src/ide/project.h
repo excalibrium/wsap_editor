@@ -19,6 +19,31 @@ typedef struct wsap_project_entry {
 /* Opaque multi-root project tree with marking, clipboard, and undo/redo state. */
 typedef struct wsap_project wsap_project;
 
+/* Reports a completed move after refreshing the tree. Both paths are
+ * borrowed for this call. roots_changed includes roots under a moved folder. */
+typedef void (*wsap_project_move_cb)(void *user, const char *old_path,
+                                     const char *new_path, bool directory, bool roots_changed);
+
+/* Registers one observer for renames, cut and paste, undo, and redo. A NULL
+ * callback removes the observer. The caller owns user. */
+void wsap_project_set_move_callback(wsap_project *proj, wsap_project_move_cb cb, void *user);
+
+/* Keeps a borrowed row index on the same path through tree rebuilds. When
+ * that path disappears, selects its nearest visible ancestor. Pass NULL to
+ * stop tracking before the index leaves scope. */
+void wsap_project_track_selection(wsap_project *proj, size_t *index);
+
+/* Returns a new path for path itself or a file under a moved directory.
+ * The caller frees the result. Unaffected paths and allocation failures
+ * return NULL. */
+char *wsap_project_moved_path(const char *path, const char *old_path,
+                              const char *new_path, bool directory);
+
+/* Returns a caller-owned copy of path, joining relative paths to root when
+ * provided. An empty path selects root. Performs no file system access and
+ * returns NULL if both arguments are NULL or allocation fails. */
+char *wsap_project_resolve_path(const char *root, const char *path);
+
 /* Creates an empty multi-root project state. Returns NULL on allocation failure. */
 wsap_project *wsap_project_create(void);
 
@@ -29,8 +54,8 @@ void wsap_project_destroy(wsap_project *proj);
  * duplicate roots. Returns false if path is not an existing directory. */
 bool wsap_project_add_root(wsap_project *proj, const char *path);
 
-/* Removes the root at root_index and refreshes visible entries. Returns false
- * when root_index is out of range. */
+/* Removes the root at root_index and drops its project state for paths outside
+ * all remaining roots. Returns false for an invalid index or a refresh failure. */
 bool wsap_project_remove_root(wsap_project *proj, size_t root_index);
 
 /* Rescans all expanded directories across all roots while preserving expanded
@@ -42,6 +67,15 @@ size_t wsap_project_root_count(const wsap_project *proj);
 
 /* Returns the normalized path of root_index, or NULL out of range. */
 const char *wsap_project_root_path(const wsap_project *proj, size_t root_index);
+
+/* Returns the deepest project root that contains or equals path, or NULL
+ * for a path outside the project. The project owns the returned string. */
+const char *wsap_project_root_for_path(const wsap_project *proj, const char *path);
+
+/* Returns a suffix of path relative to its deepest project root, "." for
+ * a root itself, or fallback for a path outside the project. */
+const char *wsap_project_relative_path(const wsap_project *proj, const char *path,
+                                       const char *fallback);
 
 /* Returns the number of currently visible flattened tree rows. */
 size_t wsap_project_entry_count(const wsap_project *proj);
@@ -104,24 +138,27 @@ bool wsap_project_duplicate(wsap_project *proj,
                             const char *src_path,
                             char **out_dst_path);
 
-/* Permanently removes a file or recursively deletes a directory, then refreshes
- * proj. Not undoable. */
+/* Permanently removes a file, a symbolic link, or a directory tree, then
+ * refreshes proj. Returns false on a removal or refresh failure. */
 bool wsap_project_delete_permanent(wsap_project *proj, const char *path);
 
-/* Moves path to the XDG Trash directory ($XDG_DATA_HOME/Trash or
- * ~/.local/share/Trash) with a matching .trashinfo metadata file, falling back
- * to copy and delete across filesystems. */
+/* Moves the selected entry, including a symbolic link itself, to the XDG Trash
+ * directory with a matching .trashinfo file. Returns false on a metadata,
+ * move, or refresh failure. */
 bool wsap_project_trash(wsap_project *proj, const char *path);
 
-/* Marks path on the project clipboard for a subsequent move on paste. */
+/* Records the identity and path of an existing item for a move on paste.
+ * Returns false on a lookup or allocation failure. */
 bool wsap_project_clipboard_cut(wsap_project *proj, const char *path);
 
-/* Marks path on the project clipboard for a subsequent copy on paste. */
+/* Records the identity and path of an existing item for a copy on paste.
+ * Returns false on a lookup or allocation failure. */
 bool wsap_project_clipboard_copy(wsap_project *proj, const char *path);
 
 /* Moves or copies the clipboard path into dest_dir, recording an undo entry.
  * Optionally writes the allocated destination path to *out_dst_path (caller
- * must free()). Returns false if the clipboard is empty or the operation fails. */
+ * must free()). Returns false if the clipboard is empty, the source has been
+ * replaced, or the operation fails. */
 bool wsap_project_clipboard_paste(wsap_project *proj,
                                   const char *dest_dir,
                                   char **out_dst_path);
@@ -132,10 +169,15 @@ bool wsap_project_can_undo(const wsap_project *proj);
 /* Returns true when a previously undone file operation can be reapplied. */
 bool wsap_project_can_redo(const wsap_project *proj);
 
-/* Reverts the most recent undoable create, rename, move, or copy operation. */
+/* Reverts the most recent file operation. Refuses to delete a populated new
+ * directory, a nonempty new file, or a copy with changed entries. A rename
+ * follows the original item through in-place saves. Returns false on a stale
+ * target, an empty history, or an operation or refresh failure. */
 bool wsap_project_undo(wsap_project *proj);
 
-/* Reapplies the most recently undone create, rename, move, or copy operation. */
+/* Reapplies the most recently undone file operation. Returns false if the
+ * source was replaced, the destination exists, the redo history is empty,
+ * or the operation or refresh fails. */
 bool wsap_project_redo(wsap_project *proj);
 
 /* Recursively collects file paths under all roots while skipping .git and basic

@@ -31,7 +31,7 @@ meson test -C build --print-errorlogs
 
 If an existing build still uses an older downloaded toolkit after the pin changes, run `meson subprojects update wui_tk` from `wsap_editor`, then rebuild. For a symlink to a local checkout, update that checkout instead.
 
-The pinned toolkit includes rounded corner rendering for CPU, Metal, and Vulkan. On a fresh download, Meson applies the [Core Text patch](subprojects/packagefiles/wui_tk-coretext-stems.patch) for 1× macOS displays. For an existing checkout at the pinned revision, run the following commands from `wsap_editor` to apply the patch if needed. If `subprojects/wui_tk` is a symlink, this updates the linked checkout.
+On a fresh download, Meson applies the [Core Text patch](subprojects/packagefiles/wui_tk-coretext-stems.patch) for 1× macOS displays. To apply the patch to an existing checkout at the pinned revision, run the following commands from `wsap_editor` and rebuild. If `subprojects/wui_tk` is a symlink, these commands update the linked checkout.
 
 ```sh
 patch="$PWD/subprojects/packagefiles/wui_tk-coretext-stems.patch"
@@ -97,13 +97,15 @@ The editor requests client-side decorations by default. To change the next launc
 |---|---|
 | Use the macOS menu bar | File, Edit, Selection, View, Go, Debug, Terminal, and Help appear in the system menu bar. The application and Window menus retain their macOS commands. |
 | Read long file names | In **Files**, scroll horizontally with the trackpad, Shift+wheel, or the bottom scrollbar. The tree keeps its position when refreshed. |
-| Find text | Command+F focuses Find in the current buffer. Command+Shift+F selects the current project query in Search. Search starts on the left and the shortcut follows it if you move it. The two searches have independent options. |
+| Find text | Command+F focuses Find in the current pane. Each pane keeps its own query, replacement, and search options. Command+Shift+F selects the project query in Search. Search starts on the left and the shortcut follows it if you move it. |
+| Preview edits | Markdown, SVG, and CSV previews follow the source tab's unsaved edits and move with it when you save under a new name. |
 | Wrap selected text | Type either side of `()`, `[]`, `{}`, or `<>`, a single or double quote, or a backtick. Each selection stays inside its pair so you can nest another pair. Undo removes one layer across all selections. |
 | Inspect a commit | In **Git → History**, click a commit or use ↑/↓ and Enter. The button beside the branch opens the commit graph. Both views show lines removed and added, such as `-1104 +768`. Hover to see the totals in a narrow pane. Open a commit to see its message, changed files and patch in a read-only tab. Merge totals and patches compare against the first parent. Patches over 2 MiB include a truncation notice. |
 | Check line history | Git blame follows unchanged lines as you edit. New or modified lines have no author or commit until committed, including saved and staged changes. Undoing an edit restores the original attribution. In larger files, attribution updates in the background after you pause typing. Inline blame is available for files up to 20,000 lines. |
 | Configure VSync | **Settings → Appearance → VSync** synchronizes frames with the display refresh rate by default. Save settings and relaunch to apply a change. The launch flags `--vsync` and `--no-vsync` override this setting. |
 | Scroll a document | Pan in both directions with a touchpad. Shift+wheel scrolls horizontally. Soft wrap keeps text at the left edge. |
 | Close a split | Closing or moving its last tab removes the split. When no tabs remain, the workspace stays blank if a folder is open. Otherwise, it shows Welcome. |
+| Resize a split or dock | Drag the divider or press Escape during the drag to restore the starting size. Splits keep their proportions when you resize the window or change the display scale. |
 | Toggle the bottom panel | Press Command+J on macOS or Ctrl+J on Linux and Windows to focus the selected panel. Press it again to return to the active pane. Drag the divider up to use the full workspace height. |
 | Manage terminals | On macOS, press Command+J to open the bottom panel. With Terminal focused, Command+N adds a session in the same dock, floating window, or editor pane. Command+D splits the terminal. Command+W closes the focused split or tab. Command+Shift+W reattaches a floating group. |
 | Reopen a terminal | With Terminal focused, Command+Shift+T starts a fresh shell in the last closed terminal’s directory if it still exists. It never replays a command. Editor tabs keep their own reopen history. |
@@ -113,6 +115,7 @@ The editor requests client-side decorations by default. To change the next launc
 | Float a tool or group | Drag a tool tab out of the editor, or drag the grip to move its whole group. Double-click the tab or grip to switch between floating and docked. You can also run commands such as **Float Search** and **Float Bottom Dock** in the command palette. |
 | Dock a window | Drag to a highlighted guide on the left, right, top, or bottom, or drop onto a tab strip to join that group. Hold Ctrl to suppress snapping or press Escape to cancel. Closing the floating window returns its tabs to the editor. On systems without desktop coordinates, use double-click or a command such as **Dock Search**. |
 | Restore tool positions | Session restore remembers dock groups, active tabs, window sizes, and available desktop positions. Run **Reset Dock Layout** in the command palette to restore the default groups and sizes without closing your documents. |
+| Restore documents | The session records the split layout, pinned tabs, selections, and scroll positions. Restoration skips missing files, untitled buffers, and running shells. Save new documents before quitting. |
 | Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
 | Save a new file | In an editor, Command+N creates an untitled tab. Command+S saves a relative filename under the project root shown in **Save As**. The tab remembers the project selected when you created it. Absolute paths work anywhere. With no project open, relative paths use the launch directory. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
@@ -121,12 +124,15 @@ The editor requests client-side decorations by default. To change the next launc
 | Inspect calls | With a language server that supports call hierarchy, run **Call Hierarchy → Show Incoming Calls** and switch direction to see callees. Hover a symbol or a call for its path, line, column and nearby code. Open buffers include unsaved edits. Click to jump to the marked line. |
 | Find references | See [Find All References](docs/find-references-behavior.md) for result navigation. |
 | Choose fonts | In **Settings → Appearance → Fonts**, click a font name to search installed families and compare samples. The UI defaults to 16 px, the buffer to 15 px, and the terminal to 14 px. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
+| Edit settings | Each Settings tab keeps its own category and scroll position. Save with Command+S on macOS or Ctrl+S on Linux and Windows. When you edit `settings.json`, removing a setting restores its default on reload. |
 | Install a color theme | Open **Theme Selector → Search Themes on Web...** or run **Search Themes on Web...** in the Command Palette. See [theme downloads](#theme-downloads). |
 | Change file and folder icons | **Settings → Appearance → Icon Pack** lets you install a pack or switch back to **Codicons (built-in)**. The controls keep the bundled [Microsoft Codicons](assets/icons/NOTICE.md) and follow the active color theme. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
 | Change keyboard shortcuts | Edit the user keymap in `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the keymap editor. Settings use `settings.json` in the same directory. The default configuration root is `~/.config`. |
 
 The editor loads the platform keymap from the source tree (when `dev_paths` is enabled) or the installation directory. If neither file loads, it uses the copy embedded in the executable. User bindings take precedence in all three cases.
+
+The editor watches `settings.json` and `keymap.json`. If it cannot parse a change, it keeps the last working configuration. The Settings and Keymap tabs refuse to overwrite unsaved JSON edits or a file that changed on disk. Resolve the changes in the JSON tab before saving from the controls.
 
 The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
 

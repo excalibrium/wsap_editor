@@ -89,7 +89,8 @@ wsap_dap_client *wsap_dap_create(const wsap_dap_callbacks *callbacks);
 void wsap_dap_destroy(wsap_dap_client *client);
 
 /* Loads launch configurations from <root_dir>/.wsap/debug.json or
- * <root_dir>/.zed/debug.json. Release *out_configs with wsap_dap_configs_free.
+ * <root_dir>/.zed/debug.json. Relative working directories resolve against
+ * root_dir, which is also the default. Release *out_configs with wsap_dap_configs_free.
  * Returns true when a configuration file is parsed successfully. */
 bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
                            size_t *out_count);
@@ -101,6 +102,13 @@ void wsap_dap_configs_free(wsap_dap_config *configs, size_t count);
  * process modal). Returns true on success. */
 bool wsap_dap_add_config(wsap_dap_client *client,
                          const wsap_dap_config *config);
+
+/* Removes registered launches without interrupting a running adapter. */
+void wsap_dap_clear_configs(wsap_dap_client *client);
+
+/* Starts the registered launch at index. Returns false if the index is invalid
+ * or the adapter cannot start. Reruns require a matching registered launch. */
+bool wsap_dap_start_config(wsap_dap_client *client, size_t index);
 
 /* Returns the number of launch configurations registered on client. */
 size_t wsap_dap_config_count(const wsap_dap_client *client);
@@ -157,8 +165,8 @@ bool wsap_dap_step_out(wsap_dap_client *client);
 /* Sends disconnect and terminates the active adapter subprocess. */
 bool wsap_dap_stop(wsap_dap_client *client);
 
-/* Stops the active session if running and restarts using the parameters saved
- * from the most recent wsap_dap_start call. */
+/* Restarts the last launch. If its project configuration is no longer
+ * available, returns false without stopping the current session. */
 bool wsap_dap_rerun(wsap_dap_client *client);
 
 /* Sends an evaluate request for expr in frame_id (pass -1 to omit frameId). */

@@ -1,5 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -9,6 +13,8 @@
 #include <wui_tk/view.h>
 
 #include "ui/dnd.h"
+#include "ui/workspace.h"
+#include "../test_support.h"
 
 typedef struct test_ctx {
     int hit_calls;
@@ -593,6 +599,68 @@ static void test_ghost_cache_and_utf8_truncation(void)
     wui_tk_font_done_session(fonts);
 }
 
+static void test_cancel_tab_drag(void)
+{
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "tab-drag");
+    test_env_isolate(root);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 800});
+    wsap_ide_apply_theme(&ide, "One Dark");
+    wsap_tab *first = wsap_ide_open_new_file(&ide);
+    wsap_tab *second = wsap_ide_open_new_file(&ide);
+    assert(first && second);
+    wsap_pane *pane = ide.active_pane;
+
+    uint64_t now = 0;
+    for (int reorder = 0; reorder <= 1; ++reorder) {
+        wui_tk_surface_prepare(&surface);
+        wui_tk_rect2i tab = wui_tk_widget_bounds(pane->tabbar->first_child);
+        wui_tk_pointer_event drag = {
+            .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+            .pos = {tab.x + tab.width / 2, tab.y + tab.height / 2},
+        };
+        wui_tk_ui_event event = wui_tk_ui_event_pointer(drag, ++now);
+        assert(wui_tk_surface_dispatch(&surface, &event));
+        drag.kind = WUI_TK_POINTER_MOTION;
+        /* The release still hits a tab after cancellation. */
+        drag.pos.x += 18;
+        event = wui_tk_ui_event_pointer(drag, ++now);
+        assert(wui_tk_surface_dispatch(&surface, &event));
+        assert(wsap_dnd_is_active(ide.dnd) && wui_tk_widget_is_captured(ide.ui_root));
+        if (reorder) {
+            wsap_ide_swap_tab(&ide, pane, -1);
+            wui_tk_surface_prepare(&surface);
+            tab = wui_tk_widget_bounds(wui_tk_widget_child_at(pane->tabbar, 1));
+            drag.pos.x = tab.x + tab.width / 2;
+        } else {
+            event = wui_tk_ui_event_key((wui_tk_key_event){
+                .key = WUI_TK_UI_KEY_ESCAPE, .pressed = true, .action = WUI_TK_UI_KEY_PRESS
+            }, ++now);
+            assert(wui_tk_surface_dispatch(&surface, &event));
+        }
+        assert(!wsap_dnd_is_tracking(ide.dnd) && !wui_tk_surface_captured(&surface));
+        drag.kind = WUI_TK_POINTER_RELEASE;
+        event = wui_tk_ui_event_pointer(drag, ++now);
+        (void)wui_tk_surface_dispatch(&surface, &event);
+        assert(wsap_ide_active_tab(&ide) == second && pane->tabs[reorder] == first);
+        assert(wui_tk_widget_has_focus(&second->editor->widget));
+        event = wui_tk_ui_event_text("x", 1, ++now);
+        assert(wui_tk_surface_dispatch(&surface, &event));
+    }
+    assert(editor_text_length(editor_document_text(second->editor->doc)) == 2);
+    assert(editor_text_length(editor_document_text(first->editor->doc)) == 0);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    test_temp_dir_remove(root);
+}
+
 int main(void)
 {
     test_pane_zones();
@@ -602,6 +670,7 @@ int main(void)
     test_release_on_no_target_cancels();
     test_dock_panel_header_dnd();
     test_ghost_cache_and_utf8_truncation();
+    test_cancel_tab_drag();
     printf("ui_dnd_test: PASS\n");
     return 0;
 }

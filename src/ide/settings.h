@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct yyjson_val;
+
 /* Logical pixels, before display scaling. */
 #define WSAP_DEFAULT_UI_FONT_SIZE 16
 #define WSAP_DEFAULT_BUFFER_FONT_SIZE 15
@@ -82,8 +84,19 @@ typedef struct wsap_indent_guides {
     .coloring = WSAP_GUIDE_COLORING_INDENT_AWARE, \
     .background_coloring = WSAP_GUIDE_COLORING_DISABLED })
 
-/* Bottom dock heights in logical pixels, including the sash and tab bars. */
+/* Minimum preferred sidebar width in logical pixels, including the sash. */
+#define WSAP_SIDE_DOCK_MIN_WIDTH 120.0f
+/* Maximum preferred sidebar width in logical pixels, including the sash. */
+#define WSAP_SIDE_DOCK_MAX_WIDTH 1200.0f
+/* Initial width of the left sidebar in logical pixels. */
+#define WSAP_LEFT_DOCK_DEFAULT_WIDTH 280.0f
+/* Initial width of the right sidebar in logical pixels. */
+#define WSAP_RIGHT_DOCK_DEFAULT_WIDTH 300.0f
+/* Minimum preferred top or bottom dock height in logical pixels, including the sash. */
 #define WSAP_BOTTOM_DOCK_MIN_HEIGHT 120.0f
+/* Maximum preferred top or bottom dock height in logical pixels, including the sash. */
+#define WSAP_BOTTOM_DOCK_MAX_HEIGHT 16384.0f
+/* Initial height of the top and bottom docks in logical pixels. */
 #define WSAP_BOTTOM_DOCK_DEFAULT_HEIGHT 220.0f
 
 /* Persisted IDE configuration loaded from and saved to settings.json. */
@@ -131,6 +144,8 @@ typedef struct wsap_settings {
     size_t trusted_path_count;
     wsap_settings_profile *profiles;
     size_t profile_count;
+    /* The last valid file distinguishes explicit changes from session overrides. */
+    struct yyjson_doc *source;
 } wsap_settings;
 
 /* Initializes s with default configuration values. Call wsap_settings_clear to
@@ -153,19 +168,30 @@ char *wsap_settings_keymap_path(void);
 /* Returns a newly allocated path to the user tasks.json file. Caller must free(). */
 char *wsap_settings_tasks_path(void);
 
-/* Parses JSONC settings from path into s, preserving existing values for any
- * omitted field. Returns false if the file cannot be read or parsed. */
+/* Applies JSONC settings from path to s. Explicit fields override a selected
+ * profile. Other omitted fields retain their values, except that a buffer
+ * font size also sets an omitted terminal font size for older configurations.
+ * Returns false if the file cannot be read or parsed. */
 bool wsap_settings_load_file(wsap_settings *s, const char *path);
 
-/* Serializes s to path as pretty JSON, creating parent directories and writing
- * atomically via a temporary sibling file. Returns false on failure. */
-bool wsap_settings_save_file(const wsap_settings *s, const char *path);
+/* Serializes s as pretty JSON, creating parent directories and preserving
+ * existing links. Updates the file snapshot on success. Returns false on failure. */
+bool wsap_settings_save_file(wsap_settings *s, const char *path);
+
+/* Transfers session overrides to the replacement settings for fields unchanged
+ * on disk. Call before clearing current. Returns true if the left panel
+ * preference changed and the workspace must reselect the panel. */
+bool wsap_settings_merge_session(wsap_settings *next, wsap_settings *current);
+
+/* Copies the recent_projects list from a settings or session object.
+ * Preserves the current list when the property is missing or invalid. */
+void wsap_settings_load_recent_projects(wsap_settings *s, const struct yyjson_val *root);
 
 /* Loads settings from wsap_settings_config_path(). Returns false if unavailable. */
 bool wsap_settings_load(wsap_settings *s);
 
 /* Saves settings to wsap_settings_config_path(). Returns false on failure. */
-bool wsap_settings_save(const wsap_settings *s);
+bool wsap_settings_save(wsap_settings *s);
 
 /* Adjusts the buffer size, clamped to [8, 48]. Zero restores the default. */
 void wsap_settings_zoom_buffer(wsap_settings *s, float delta);
@@ -178,6 +204,11 @@ void wsap_settings_zoom_ui(wsap_settings *s, float delta);
 
 /* Toggles dark_mode between light and dark themes. */
 void wsap_settings_toggle_mode(wsap_settings *s);
+
+/* Copies a preset into s, preserving options outside the profile. Pass NULL
+ * for the built-in defaults. Returns false without changes if s is NULL,
+ * the preset has no name, or allocation fails. */
+bool wsap_settings_apply_profile(wsap_settings *s, const wsap_settings_profile *profile);
 
 /* Advances profile_name to the next entry in s->profiles and applies its
  * preset fields. Returns false when s has no profiles. */

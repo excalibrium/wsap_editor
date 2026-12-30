@@ -281,9 +281,10 @@ static void check_vim_caret(wui_tk_font_session *fonts, float scale)
     };
     assert(pointer(&surface, drag));
     drag.kind = WUI_TK_POINTER_MOTION;
-    drag.pos.x = text.x + (int)lroundf(5 * view.mono.advance);
+    drag.pos.x = text.x + (int)lroundf(3 * view.mono.advance);
     assert(pointer(&surface, drag));
     drag.kind = WUI_TK_POINTER_RELEASE;
+    drag.pos.x = text.x + (int)lroundf(5 * view.mono.advance);
     assert(pointer(&surface, drag));
     assert(pc->anchor == 1 && pc->head == 5 && wsap_editor_view_caret_offset(&view) == 4);
     wui_tk_surface_tick(&surface, 3000);
@@ -380,9 +381,9 @@ static void check_pixel_scroll(wui_tk_font_session *fonts)
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1200, 612));
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(view.line_h == 30 && view.vbar_visible && view.hbar_visible);
+    assert(view.line_h == 30 && view.vbar.track.width && view.hbar.track.width);
     wui_tk_rect2i second = text_bounds(&scene, "second");
-    int thumb_y = view.vbar_thumb_rect.y;
+    int thumb_y = view.vbar.thumb.y;
     uint64_t gen = view.minimap_tex_gen;
 
     /* Native distances are device pixels, even at fractional display scale. */
@@ -394,7 +395,7 @@ static void check_pixel_scroll(wui_tk_font_session *fonts)
     assert(text_bounds(&scene, "second").x == second.x - 3);
     assert(text_bounds(&scene, "second").y == second.y - 11);
     assert(text_bounds(&scene, "2").y == second.y - 11);
-    assert(view.vbar_thumb_rect.y > thumb_y && view.minimap_tex_gen == gen);
+    assert(view.vbar.thumb.y > thumb_y && view.minimap_tex_gen == gen);
 
     /* The same cached batch must translate again without accumulating drift. */
     assert(scroll(&surface, 0, 2));
@@ -453,7 +454,7 @@ static void check_pixel_scroll(wui_tk_font_session *fonts)
     assert(scroll(&surface, 0, -2));
     assert(view.scroll_y_lines == 2 && view.scroll_y_subrow == 0 && view.scroll_y_px == 29);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(!view.hbar_visible);
+    assert(!view.hbar.track.width);
     click(&surface, second.x, view.pad_y + 1);
     uint64_t head = wsap_cursors_primary_const(&view.cursors)->head;
     assert(head > long_start && head < long_start + 256u);
@@ -481,16 +482,16 @@ static void check_pixel_scroll(wui_tk_font_session *fonts)
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     wui_tk_pointer_event bar = {
         .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
-        .pos = {view.vbar_thumb_rect.x + 2, view.vbar_thumb_rect.y + 2},
+        .pos = {view.vbar.thumb.x + 2, view.vbar.thumb.y + 2},
     };
-    assert(pointer(&surface, bar) && view.vbar_dragging);
+    assert(pointer(&surface, bar) && view.vbar.dragging);
     bar.kind = WUI_TK_POINTER_MOTION;
     bar.pos.y++;
     assert(pointer(&surface, bar));
     assert(view.scroll_y_lines == 0 && view.scroll_y_px > 0);
     bar.kind = WUI_TK_POINTER_RELEASE;
     pointer(&surface, bar);
-    assert(!view.vbar_dragging);
+    assert(!view.vbar.dragging);
 
     /* The bounded wrap index must follow a jump past the first 4,000 lines. */
     char prefix[4100];
@@ -537,6 +538,156 @@ static bool scene_contains_text(const wui_tk_scene *scene, const char *needle)
         }
     }
     return false;
+}
+
+static void press_handle(wui_tk_surface *surface, wui_tk_rect2i handle)
+{
+    assert(handle.width > 2 && handle.height > 2);
+    assert(pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {handle.x + 1, handle.y + 1},
+    }));
+    assert(wui_tk_surface_captured(surface) != NULL);
+}
+
+static void release_handle(wui_tk_surface *surface, int x, int y)
+{
+    assert(pointer(surface, (wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_RELEASE, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {x, y},
+    }));
+    assert(!wui_tk_surface_captured(surface));
+}
+
+static void check_resize_interactions(wui_tk_font_session *fonts)
+{
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, NULL, fonts, 14));
+    const char text[] = "first\n2\n3\n4\n5\n6\n7\n8\n9\nlast";
+    assert(editor_document_replace(view.doc, 0, 0, text, sizeof(text) - 1));
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_scene scene = {0};
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(800, 120));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_handle(&surface, view.minimap_rect);
+    assert(view.minimap_dragging);
+    release_handle(&surface, 750, 119);
+    assert(view.scroll_y_lines > 0);
+    press_handle(&surface, view.minimap_rect);
+    assert(!view.scroll_y_lines);
+    wsap_editor_view_set_show_minimap(&view, false);
+    assert(!view.minimap_dragging && !wui_tk_surface_captured(&surface));
+    wsap_editor_view_set_show_minimap(&view, true);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_handle(&surface, view.minimap_rect);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 120));
+    assert(!view.minimap_dragging && !wui_tk_surface_captured(&surface));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.minimap_visible && !view.minimap_dragging && !wui_tk_surface_captured(&surface));
+
+    press_handle(&surface, view.vbar.thumb);
+    assert(view.vbar.dragging);
+    release_handle(&surface, 236, 119);
+    assert(view.scroll_y_lines > 0);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_handle(&surface, view.vbar.thumb);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 460));
+    assert(!view.vbar.dragging && !wui_tk_surface_captured(&surface));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.vbar.track.width && !view.vbar.dragging && !wui_tk_surface_captured(&surface));
+
+    assert(wsap_inlay_hints_add(&view.inlay_hints, 0, 0, "a very long hint that forces horizontal scrolling",
+                                WSAP_INLAY_TYPE));
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.hbar.track.width && scroll(&surface, 120, 0) && view.scroll_x_px == 120);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_handle(&surface, view.hbar.thumb);
+    assert(view.hbar.dragging);
+    release_handle(&surface, 239, 459);
+    assert(view.scroll_x_px == view.cached_scroll_x_max && view.scroll_x_px > 120);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_handle(&surface, view.hbar.thumb);
+    view.show_inlay_hints = false;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.hbar.track.width && !view.hbar.dragging && !wui_tk_surface_captured(&surface));
+    assert(view.scroll_x_px == 0 && text_bounds(&scene, "first").x > view.gutter_w);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
+static void check_viewport_reflow(wui_tk_font_session *fonts)
+{
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, NULL, fonts, 14));
+    wsap_editor_view_set_show_minimap(&view, false);
+    const char text[] = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+                        "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghij\n"
+                        "12\n13\n14\n15\n16\n17\n18\n19\n20\n";
+    assert(editor_document_replace(view.doc, 0, 0, text, sizeof(text) - 1));
+    wsap_cursors_set(&view.cursors, 80, 80);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_widget_focus(&view.widget);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(800, 420));
+    assert(scene_has_caret(&surface, view.line_h));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(320, 120));
+    assert(scene_has_caret(&surface, view.line_h));
+    assert(view.scroll_x_px > 0 && view.scroll_y_lines > 0);
+    int scroll_x = view.scroll_x_px;
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(40, 120));
+    (void)scene_has_caret(&surface, view.line_h);
+    assert(!view.hbar.track.width && view.scroll_x_px == scroll_x);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(320, 120));
+    assert(scene_has_caret(&surface, view.line_h) && view.scroll_x_px == scroll_x);
+    view.soft_wrap = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(scene_has_caret(&surface, view.line_h) && !view.scroll_x_px);
+    wsap_editor_view_set_font_size(&view, 20);
+    assert(scene_has_caret(&surface, view.line_h));
+
+    /* Resizing while reading another part of the file must leave the caret offscreen. */
+    assert(scroll(&surface, 0, -1e6f));
+    assert(!scene_has_caret(&surface, view.line_h));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 160));
+    assert(!scene_has_caret(&surface, view.line_h));
+    assert(view.scroll_y_lines == 0);
+
+    /* Repeated reflow must preserve the first visible byte within a wrapped line. */
+    char line[1000];
+    memset(line, 'x', sizeof(line));
+    assert(editor_document_replace(view.doc, 0, sizeof(text) - 1, line, sizeof(line)));
+    wsap_cursors_set(&view.cursors, 0, 0);
+    view.scroll_y_subrow = 12;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(!scene_has_caret(&surface, view.line_h));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(400, 160));
+    assert(!scene_has_caret(&surface, view.line_h));
+    assert(view.scroll_y_subrow > 0 && view.scroll_y_subrow < 12);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(240, 160));
+    assert(!scene_has_caret(&surface, view.line_h));
+    assert(view.scroll_y_subrow == 12);
+    assert(wsap_editor_view_last_visible_line(&view) == 0);
+    assert(wsap_inlay_hints_add(&view.inlay_hints, 0, 2, "long type label", WSAP_INLAY_TYPE));
+    assert(wsap_inlay_hints_add(&view.inlay_hints, 0, 20, "long type label", WSAP_INLAY_TYPE));
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(!scene_has_caret(&surface, view.line_h));
+    assert(view.scroll_y_subrow > 12);
+    view.show_inlay_hints = false;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(!scene_has_caret(&surface, view.line_h));
+    assert(view.scroll_y_subrow == 12);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
 }
 
 static void check_paint_optimizations(wui_tk_font_session *fonts)
@@ -763,6 +914,8 @@ int main(void)
     check_vim_caret(fonts, 1.0f);
     check_vim_caret(fonts, 2.0f);
     check_pixel_scroll(fonts);
+    check_resize_interactions(fonts);
+    check_viewport_reflow(fonts);
     check_paint_optimizations(fonts);
     wui_tk_font_done_session(fonts);
     return 0;

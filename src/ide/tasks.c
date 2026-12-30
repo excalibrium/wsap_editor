@@ -6,6 +6,8 @@
 
 #include "ide/tasks.h"
 #include "ide/proc_internal.h"
+#include "ide/project.h"
+#include "ide/settings.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -230,7 +232,7 @@ static bool append_task(wsap_task_list *list, const wsap_task *task)
     return true;
 }
 
-bool wsap_tasks_load_file(wsap_task_list *list, const char *path)
+static bool load_tasks_file(wsap_task_list *list, const char *path, const char *workspace_root)
 {
     if (!list || !path)
         return false;
@@ -266,9 +268,9 @@ bool wsap_tasks_load_file(wsap_task_list *list, const char *path)
         yyjson_val *label = yyjson_obj_get(val, "label");
         task.label = dup_str(yyjson_is_str(label) ? yyjson_get_str(label) : yyjson_get_str(cmd));
         task.command = dup_str(yyjson_get_str(cmd));
-        yyjson_val *cwd = yyjson_obj_get(val, "cwd");
-        if (yyjson_is_str(cwd)) {
-            task.cwd = dup_str(yyjson_get_str(cwd));
+        const char *cwd = yyjson_get_str(yyjson_obj_get(val, "cwd"));
+        if (cwd || workspace_root) {
+            task.cwd = wsap_project_resolve_path(workspace_root, cwd);
             if (!task.cwd) {
                 free_task(&task);
                 yyjson_doc_free(doc);
@@ -346,45 +348,28 @@ bool wsap_tasks_load_file(wsap_task_list *list, const char *path)
     return true;
 }
 
+bool wsap_tasks_load_file(wsap_task_list *list, const char *path)
+{
+    return load_tasks_file(list, path, NULL);
+}
+
+bool wsap_tasks_load_root(wsap_task_list *list, const char *root)
+{
+    if (!list || !root || !root[0]) return false;
+    char *path = wsap_project_resolve_path(root, ".zed/tasks.json");
+    bool loaded = load_tasks_file(list, path, root);
+    free(path);
+    return loaded;
+}
+
 bool wsap_tasks_load_workspace(wsap_task_list *list, const char *workspace_root)
 {
-    if (!list)
-        return false;
-    bool loaded = false;
-    if (workspace_root && workspace_root[0]) {
-        size_t len = strlen(workspace_root) + strlen("/.zed/tasks.json") + 1;
-        char *path = malloc(len);
-        if (path) {
-            snprintf(path, len, "%s/.zed/tasks.json", workspace_root);
-            if (wsap_tasks_load_file(list, path))
-                loaded = true;
-            free(path);
-        }
-    }
-    const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0]) {
-        size_t len = strlen(xdg) + strlen("/wsap_editor/tasks.json") + 1;
-        char *path = malloc(len);
-        if (path) {
-            snprintf(path, len, "%s/wsap_editor/tasks.json", xdg);
-            if (wsap_tasks_load_file(list, path))
-                loaded = true;
-            free(path);
-        }
-    } else {
-        const char *home = getenv("HOME");
-        if (home && home[0]) {
-            size_t len = strlen(home) + strlen("/.config/wsap_editor/tasks.json") + 1;
-            char *path = malloc(len);
-            if (path) {
-                snprintf(path, len, "%s/.config/wsap_editor/tasks.json", home);
-                if (wsap_tasks_load_file(list, path))
-                    loaded = true;
-                free(path);
-            }
-        }
-    }
-    return loaded;
+    if (!list) return false;
+    bool loaded = wsap_tasks_load_root(list, workspace_root);
+    char *path = wsap_settings_tasks_path();
+    bool user = wsap_tasks_load_file(list, path);
+    free(path);
+    return loaded || user;
 }
 
 size_t wsap_tasks_last_index(const wsap_task_list *list)

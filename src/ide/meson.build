@@ -1,5 +1,6 @@
 ide_src = files(
     'actions.c',
+    'config_file.c',
     'dap.c',
     'git.c',
     'icon_pack.c',

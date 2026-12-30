@@ -70,17 +70,22 @@ terminal_test = executable(
 test('terminal_test', terminal_test)
 
 ui_test_src = files(
+    'ui/buffer_search_test.c',
     'ui/chrome_test.c',
     'ui/dispatch_test.c',
     'ui/dnd_test.c',
     'ui/editor_scale_test.c',
     'ui/lsp_commands_test.c',
     'ui/modals_test.c',
+    'ui/navigation_test.c',
     'ui/panels_test.c',
+    'ui/panes_test.c',
     'ui/indent_guide_test.c',
     'ui/popup_test.c',
+    'ui/project_search_test.c',
     'ui/save_test.c',
     'ui/scrollbar_test.c',
+    'ui/settings_test.c',
     'ui/snippet_test.c',
     'ui/terminal_links_test.c',
     'ui/terminal_scale_test.c',

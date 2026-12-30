@@ -109,10 +109,11 @@ static void check_scale(wsap_terminal_view *view, wui_tk_surface *surface,
     assert(wui_tk_surface_dispatch(surface, &ev));
     assert(view->sel_anchor_col == 6 && view->sel_anchor_row == 4 && !view->sel_anchor_right_half);
     p.kind = WUI_TK_POINTER_MOTION;
-    p.pos.x = x + lroundf(8 * advance) - 1;
+    p.pos.x = x + lroundf(7 * advance) - 1;
     ev = wui_tk_ui_event_pointer(p, ev.time_ms + 1);
     assert(wui_tk_surface_dispatch(surface, &ev));
     p.kind = WUI_TK_POINTER_RELEASE;
+    p.pos.x = x + lroundf(8 * advance) - 1;
     ev = wui_tk_ui_event_pointer(p, ev.time_ms + 1);
     assert(wui_tk_surface_dispatch(surface, &ev));
     char *selection = wsap_term_copy_selection(view->term);
@@ -179,9 +180,19 @@ static void check_scroll(wsap_terminal_view *view, wui_tk_surface *surface)
     assert(wui_tk_surface_dispatch(surface, &drag));
     assert(wsap_term_scroll_offset(term) == wsap_vtcore_scrollback(term->core).total);
     drag.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    drag.data.pointer.pos.y = view->widget.bounds.height;
     assert(wui_tk_surface_dispatch(surface, &drag));
     assert(!wui_tk_widget_is_captured(&view->widget));
-    wsap_term_scroll_to_bottom(term);
+    assert(wsap_term_scroll_offset(term) == 0);
+
+    drag.data.pointer.kind = WUI_TK_POINTER_PRESS;
+    drag.data.pointer.pos.y = thumb.y + thumb.height / 2;
+    assert(wui_tk_surface_dispatch(surface, &drag));
+    assert(wui_tk_widget_is_captured(&view->widget));
+    wui_tk_vec2i viewport = wui_tk_surface_viewport(surface);
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(viewport.x, 12));
+    assert(!wui_tk_widget_is_captured(&view->widget) && !view->scrollbar.track.width);
+    wui_tk_surface_resize(surface, viewport);
 
     int fds[2];
     assert(pipe(fds) == 0);
@@ -656,6 +667,89 @@ static struct wsap_term *make_test_term(int cols, int rows)
     return term;
 }
 
+static void test_search_refresh(wui_tk_font_session *fonts)
+{
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    struct wsap_term *term = make_test_term(80, 20);
+    wsap_terminal_view view;
+    wsap_terminal_view_init(&view, term, NULL, fonts, 14);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_widget_focus(&view.widget);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(640, 420));
+    wui_tk_surface_prepare(&surface);
+    assert(wsap_vtcore_feed(term->core, "needle\r\n", 8, 0));
+    term->snapshot_dirty = true;
+    wsap_terminal_view_set_search_open(&view, true);
+    wsap_terminal_view_paste(&view, "needle", 6);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.search_match_count == 1 && view.search_matches[0].hist_row == term->rows - 1);
+
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(500, 150));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    struct wsap_term_match fresh;
+    bool truncated = false;
+    assert(wsap_term_search_scrollback(term, "needle", false, &fresh, 1, &truncated) == 1);
+    assert(view.search_matches[0].hist_row == fresh.hist_row);
+    assert(wsap_vtcore_feed(term->core, "needle\r\n", 8, 0));
+    term->snapshot_dirty = true;
+    wsap_terminal_view_search_step(&view, 1);
+    assert(view.search_match_count == 2 && view.search_current == 1);
+    wsap_term_clear(term);
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.search_match_count && !view.search_current);
+    assert(wsap_vtcore_feed(term->core, "needle\r\n", 8, 0));
+    term->snapshot_dirty = true;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.search_match_count == 1 && !view.search_current);
+    wsap_terminal_view_set_search_open(&view, false);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(!view.search_match_count);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_terminal_view_destroy(&view);
+    wsap_term_destroy(term);
+}
+
+static void test_grid_fallback(wui_tk_font_session *fonts)
+{
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    assert(root);
+    wsap_terminal_view views[WSAP_TERM_MAX_GRID_SLOTS + 1];
+    for (size_t i = 0; i <= WSAP_TERM_MAX_GRID_SLOTS; i++) {
+        wsap_terminal_view_init(&views[i], make_test_term(30, 8), NULL, fonts, 16);
+        views[i].widget.bounds = (wui_tk_rect2i){0, 0, 320, 180};
+        if (i < WSAP_TERM_MAX_GRID_SLOTS) assert(wui_tk_widget_add_child(root, &views[i].widget));
+    }
+    wsap_terminal_view *last = &views[WSAP_TERM_MAX_GRID_SLOTS];
+    wsap_term_grid_batch batch;
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(batch.count == WSAP_TERM_MAX_GRID_SLOTS);
+    wsap_terminal_view_collect_grids(&last->widget, &batch);
+    assert(batch.count == 1 && last->grid_enabled);
+    assert(wui_tk_widget_add_child(root, &last->widget));
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(batch.count == WSAP_TERM_MAX_GRID_SLOTS);
+    assert(!last->grid_enabled && !last->grid_metrics_valid && last->grid_slot == WSAP_TERM_GRID_SLOT_NONE);
+    assert(last->term->cell_w == last->cell_w && last->term->cell_h == last->cell_h);
+    wui_tk_widget_set_hidden(&views[0].widget, true);
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(last->grid_enabled && last->grid_slot == 0);
+    assert(last->term->cell_w == last->cell_w && last->term->cell_h == last->cell_h);
+    for (size_t i = 0; i <= WSAP_TERM_MAX_GRID_SLOTS; i++) {
+        wui_tk_widget_remove_child(root, &views[i].widget);
+        wsap_terminal_view_destroy(&views[i]);
+        wsap_term_destroy(views[i].term);
+    }
+    wui_tk_widget_destroy(root);
+}
+
 static void render_grid_cpu_scene(wui_tk_renderer *rend, wui_tk_surface *surface,
                                   wui_tk_widget *root, wsap_term_grid_batch *batch,
                                   wui_tk_framebuffer_history *hist,
@@ -742,6 +836,10 @@ static void test_grid_slot_mode(wui_tk_font_session *fonts)
     assert(batch.count == 2u);
     assert(tv0.grid_enabled && tv1.grid_enabled);
     assert(tv0.grid_slot == 0u && tv1.grid_slot == 1u);
+    wsap_terminal_view_set_active(&tv0, false);
+    assert(tv0.has_split_state && !tv0.is_active_pane);
+    wsap_terminal_view_clear_split(&tv0);
+    assert(!tv0.has_split_state && tv0.is_active_pane);
 
     wui_tk_widget_set_hidden(right, true);
     wui_tk_surface_prepare(&surface);
@@ -867,6 +965,23 @@ static void test_grid_slot_mode(wui_tk_font_session *fonts)
     wsap_terminal_view_collect_grids(root, &batch);
     assert(!wui_tk_surface_frame_pending(&surface));
 
+    /* Live grid output can change history without invalidating the retained scene. */
+    for (int i = 0; i < term0->rows + 10; i++) {
+        assert(wsap_vtcore_feed(term0->core, "row\r\n", 5, 0));
+    }
+    term0->snapshot_dirty = true;
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(wui_tk_surface_take_frame_request(&surface));
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, false, NULL);
+    assert(tv0.scrollbar.maximum > 0);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    wsap_term_clear(term0);
+    wsap_terminal_view_collect_grids(root, &batch);
+    assert(wui_tk_surface_take_frame_request(&surface));
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, false, NULL);
+    assert(!tv0.scrollbar.maximum);
+    (void)wui_tk_surface_take_frame_request(&surface);
+
     /* Verify active output flood suppresses caret blink invalidations and
      * keeps the caret visible, then resumes normal 530 ms blinking once the
      * flood flag clears. */
@@ -954,6 +1069,8 @@ int main(void)
     free(term.write_buf);
 
     test_render_cache_spans_tick_and_search(fonts);
+    test_search_refresh(fonts);
+    test_grid_fallback(fonts);
     test_grid_slot_mode(fonts);
     wui_tk_font_done_session(fonts);
     puts("ui_terminal_scale_test: PASS");

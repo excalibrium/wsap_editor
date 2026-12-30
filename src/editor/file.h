@@ -29,10 +29,16 @@ char *editor_file_read(const char *path, size_t *length);
  * EAGAIN if the file changes during the read. */
 char *editor_file_read_state(const char *path, size_t *length, struct editor_file_state *state);
 
+/* Reads a complete file like editor_file_read_state. Returns NULL with
+ * EFBIG before allocating the buffer if the open file exceeds limit bytes. */
+char *editor_file_read_limited(const char *path, size_t limit, size_t *length,
+                               struct editor_file_state *state);
+
 /* Reads the state of the file. Returns false with errno set when the file is
  * missing or is not a regular file. */
 bool editor_file_state_get(const char *path, struct editor_file_state *state);
 
+/* Compares presence, identity, size, and modification time. */
 bool editor_file_state_equal(const struct editor_file_state *a,
                              const struct editor_file_state *b);
 

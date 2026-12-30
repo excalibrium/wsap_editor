@@ -379,6 +379,8 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
     }
     wui_tk_yasl_ui_prepare_frame(w, now_ms);
     wui_tk_surface_prepare(wui_tk_yasl_ui_surface(w));
+    if (workspace && main_surf) wsap_ide_sync_tab_bars(&ctx->ide);
+    else if (main_surf) wsap_panels_sync_dock_tab_bars(&ctx->ide);
     wsap_term_grid_batch grids = { 0 };
     wui_tk_widget *root = wui_tk_yasl_ui_root(w);
     uint64_t term_layout_sig = 0u;

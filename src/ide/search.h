@@ -5,6 +5,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct editor_document;
+
+/* Project searches skip files larger than this many bytes. */
+#define WSAP_SEARCH_MAX_FILE_BYTES (8u * 1024u * 1024u)
+
 /* Capacity of the search query history ring buffer. */
 #define WSAP_SEARCH_HISTORY_CAP 32u
 
@@ -39,6 +44,8 @@ typedef struct wsap_project_search_hit {
     uint64_t offset;
     uint32_t len;
     char *preview;
+    /* Replace All compares the current text with the version that produced this hit. */
+    uint64_t content_hash;
 } wsap_project_search_hit;
 
 /* Searches text for query using PCRE2 when compiled with WSAP_HAS_PCRE2, or
@@ -136,13 +143,21 @@ typedef struct wsap_search_job_result {
 
 /* Starts a background worker scanning root_dirs[0..root_count-1] for query
  * under opts (copies all inputs). Passing max_hits == 0 caps results at 10000.
- * Returns NULL on invalid arguments or allocation/thread failure. */
+ * Returns NULL on invalid arguments or allocation failure. Runs synchronously
+ * if thread creation fails. */
 wsap_search_job *wsap_search_job_start(const char *const *root_dirs,
                                        size_t root_count,
                                        const char *query,
                                        const wsap_search_options *opts,
                                        size_t max_hits,
                                        uint64_t generation);
+
+/* Searches the same roots with snapshots of unsaved and decoded documents.
+ * The caller owns the documents and can edit or release them after return. */
+wsap_search_job *wsap_search_job_start_with_documents(
+    const char *const *root_dirs, size_t root_count, const char *query,
+    const wsap_search_options *opts, size_t max_hits, uint64_t generation,
+    const struct editor_document *const *documents, size_t document_count);
 
 /* Requests early cancellation of job without waiting for the worker. Safe to
  * call with NULL. */

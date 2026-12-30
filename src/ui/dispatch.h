@@ -15,6 +15,9 @@ bool wsap_action_enabled_for_focus(const wsap_ide *ide, wsap_action_id id);
  * Returns true when the action was recognized and handled. */
 bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json);
 
+/* Copies and displays path, optionally relative to the containing project or Git root. */
+void wsap_dispatch_copy_path(wsap_ide *ide, const char *path, bool relative);
+
 /* Copy callback shared by explicit Vim yanks and the standard Copy command. */
 void wsap_dispatch_copy_text(void *ud, const char *text);
 
@@ -26,8 +29,23 @@ void wsap_dispatch_copy_text(void *ud, const char *text);
 void wsap_dispatch_trigger_completion(struct wsap_ide *ide, char trigger_char,
                                       bool explicit_req);
 
+/* Applies a complete UTF-16 edit list as one undo step and maps all selections
+ * through the changes. Returns false for invalid ranges or a read-only view. */
+bool wsap_dispatch_apply_lsp_edits(wsap_ide *ide, wsap_editor_view *ev,
+                                   const wsap_lsp_text_edit *edits, size_t count);
+
 /* Releases any dispatch-owned async jobs, overlay tickers, and LSP caches
  * associated with ide. Safe to call with NULL. */
-void wsap_dispatch_cleanup_ide(const wsap_ide *ide);
+void wsap_dispatch_cleanup_ide(wsap_ide *ide);
+
+/* Requests a definition for a clicked symbol. The caller retains uri. */
+void wsap_dispatch_definition_at(wsap_ide *ide, wsap_lsp_client *client, const char *uri,
+                                  wsap_lsp_position pos);
+
+/* Cancels pending popups and navigation without dropping edits for open documents. */
+void wsap_dispatch_cancel_lookups(wsap_ide *ide);
+
+/* Forgets command results associated with a tab before it closes or changes paths. */
+void wsap_dispatch_invalidate_tab(wsap_ide *ide, const wsap_tab *tab);
 
 #endif /* WSAP_UI_DISPATCH_H */

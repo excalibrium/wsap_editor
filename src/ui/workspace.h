@@ -49,29 +49,6 @@ typedef enum wsap_item_kind {
     WSAP_ITEM_DIAGNOSTICS,
 } wsap_item_kind;
 
-/* Active panel shown in the left sidebar dock. */
-typedef enum wsap_left_panel {
-    WSAP_LEFT_PROJECT = 0,
-    WSAP_LEFT_SEARCH,
-    WSAP_LEFT_GIT,
-    WSAP_LEFT_OUTLINE,
-    WSAP_LEFT_WORKSPACES,
-} wsap_left_panel;
-
-/* Active panel shown in the right sidebar dock. */
-typedef enum wsap_right_panel {
-    WSAP_RIGHT_DIAGNOSTICS = 0,
-    WSAP_RIGHT_CALL_HIERARCHY,
-} wsap_right_panel;
-
-/* Active panel shown in the bottom dock. */
-typedef enum wsap_bottom_panel {
-    WSAP_BOTTOM_TERMINAL = 0,
-    WSAP_BOTTOM_DEBUG,
-    WSAP_BOTTOM_CONSOLE,
-    WSAP_BOTTOM_PROBLEMS,
-} wsap_bottom_panel;
-
 /* Fixed edge slots precede the slots reserved for floating groups. */
 typedef enum wsap_dock_slot {
     WSAP_DOCK_LEFT = 0,
@@ -181,25 +158,49 @@ typedef enum wsap_focus_part {
 
 /* History entry used by pane::GoBack and pane::GoForward. */
 typedef struct wsap_nav_entry {
+    uint64_t tab_id;
     char *path;
     uint32_t line;
     uint32_t col;
 } wsap_nav_entry;
 
+/* Selection and viewport in document coordinates and logical pixels. */
+typedef struct wsap_editor_position {
+    uint64_t caret, anchor;
+    int32_t line, subrow;
+    double fractional_row, scroll_x;
+} wsap_editor_position;
+
 /* Closed tab record for pane::ReopenClosedItem. */
 typedef struct wsap_closed_tab {
     char *path;
     wsap_item_kind kind;
+    wsap_editor_position position;
 } wsap_closed_tab;
+
+/* An LSP response belongs to the requesting server session and document revision. */
+typedef struct wsap_lsp_doc_request {
+    uint64_t session_id;
+    int64_t id;
+    uint64_t revision;
+} wsap_lsp_doc_request;
 
 /* One open tab item inside a workspace pane. */
 typedef struct wsap_tab {
+    uint64_t id; /* Stable within this window, including across pane moves. */
+    uint64_t preview_source_id, preview_revision;
+    size_t preview_count; /* Live previews connected to this editor. */
+    struct wsap_outline_state *outline;
     wsap_item_kind kind;
     char *title;
     char *path;
     char *untitled_root; /* Project folder associated with a new buffer until its first save. */
     char commit_hash[41]; /* Full object ID for a commit view. Empty for other tabs. */
     bool pinned;
+    /* A close request follows its original tabs through reorders and splits.
+     * Discard approval applies only to the revision shown in the dialog. */
+    bool close_requested, discard_requested;
+    uint64_t close_revision;
     wsap_editor_view *editor;
     struct wsap_blame_job *blame_cache;
     struct wsap_term *term;
@@ -213,10 +214,19 @@ typedef struct wsap_tab {
     wui_tk_widget *dirty_dot;
     bool shown_dirty;
     bool disk_conflict;
-    wsap_lsp_folding_range_info *lsp_folds;
-    size_t lsp_fold_count;
-    uint64_t lsp_folds_rev;
+    uint64_t lsp_features_due_ms;
+    wsap_lsp_doc_request inlay_request;
+    uint32_t inlay_first_line, inlay_last_line; /* Inclusive prefetched interval. */
+    wsap_lsp_doc_request fold_request;
+    wsap_lsp_doc_request edit_request;
+    struct wsap_pending_diagnostics *pending_diagnostics; /* One paused report per server. */
 } wsap_tab;
+
+/* Tracks changes that require revealing the active tab after layout. */
+typedef struct wsap_tab_strip_state {
+    int32_t width, active_end;
+    bool reveal;
+} wsap_tab_strip_state;
 
 /* Leaf pane owning an ordered array of tabs and its UI containers. */
 typedef struct wsap_pane {
@@ -224,10 +234,18 @@ typedef struct wsap_pane {
     size_t tab_count;
     size_t tab_cap;
     size_t active_index;
+    char *buffer_search_query;
+    char *buffer_replace_query;
+    wsap_search_options search_opts;
+    wsap_search_match search_scope;
+    uint64_t search_scope_revision;
+    wsap_editor_view *search_editor;
     bool buffer_search_open;
     bool buffer_replace_open;
     wui_tk_widget *root;
     wui_tk_widget *tabbar;
+    wui_tk_widget *active_chip;
+    wsap_tab_strip_state tab_strip;
     float tabbar_scroll_remainder;
     wui_tk_widget *search_bar;
     wui_tk_input *search_input;
@@ -261,6 +279,7 @@ typedef struct wsap_picker_entry {
     /* Symbol and reference rows store one-based coordinates separately from the file path. */
     uint32_t line, col;
     uint8_t symbol_kind, symbol_lang;
+    uint64_t tab_id;
     bool pinned; /* Tab switcher marker, separate from the searchable title. */
 } wsap_picker_entry;
 
@@ -272,6 +291,7 @@ typedef enum wsap_prompt_kind {
     WSAP_PROMPT_NEW_DIR,
     WSAP_PROMPT_RENAME_FILE,
     WSAP_PROMPT_GIT_COMMIT,
+    WSAP_PROMPT_GIT_AMEND,
     WSAP_PROMPT_ADD_WATCH,
     WSAP_PROMPT_EDIT_VAR,
     WSAP_PROMPT_ADD_TOOLCHAIN,
@@ -332,6 +352,14 @@ struct wsap_watcher;
 /* Private panel state owned by ui/panels.c. */
 struct wsap_panel_state;
 
+/* The last configuration file version observed by a window. Invalid files
+ * leave the last working configuration active until the user corrects them. */
+typedef struct wsap_config_source {
+    char *path;
+    struct editor_file_state disk;
+    bool invalid;
+} wsap_config_source;
+
 /* Central IDE state owned by one application window. */
 typedef struct wsap_ide {
     struct yasl_loop *loop;
@@ -357,6 +385,8 @@ typedef struct wsap_ide {
     wsap_icon_pack *icon_pack;
     wsap_icon_install_job *icon_install_job;
     wsap_settings settings;
+    wsap_config_source settings_file;
+    wsap_config_source keymap_file;
     wsap_keymap *keymap;
     wsap_project *project;
     wsap_symbol_index *sym_index;
@@ -368,6 +398,7 @@ typedef struct wsap_ide {
     struct wsap_blame_job *blame_job;
     struct wsap_history_job *history_job;
     struct wsap_call_preview *call_preview;
+    struct dispatch_state *dispatch;
     wsap_lsp_client *lsp;
     char *lsp_lang;
     char *lsp_name;
@@ -385,12 +416,8 @@ typedef struct wsap_ide {
     wsap_lsp_slot_cb_ctx lsp_pool_cb_ctx[WSAP_LSP_POOL_MAX][2];
     size_t lsp_pool_active;
     uint64_t lsp_use_seq;
-    uint64_t inlay_req_due_ms;
-    wsap_tab *inlay_req_tab;
-    uint64_t inlay_req_rev;
-    uint64_t fold_req_due_ms;
-    wsap_tab *fold_req_tab;
-    uint64_t fold_req_rev;
+    uint64_t lsp_features_due_ms; /* Earliest pending per-tab deadline. */
+    uint64_t preview_due_ms;
     struct wsap_watcher *watcher;
     bool watch_refresh_pending;
     bool watch_refresh_git;
@@ -399,6 +426,8 @@ typedef struct wsap_ide {
     uint64_t watch_refresh_due_ms;
     uint64_t watch_check_due_ms;
     wsap_tab *overwrite_target;
+    char *overwrite_path;
+    bool overwrite_from_save_all;
     struct editor_file_state overwrite_state;
     uint64_t overwrite_revision;
     bool session_disabled;
@@ -411,10 +440,10 @@ typedef struct wsap_ide {
     wsap_toolchain_registry toolchains;
 
     /* Workspace layout and panes. */
+    uint64_t next_tab_id;
     wsap_pane_node *pane_root;
     wsap_pane *active_pane;
     bool zoomed;
-    bool workspace_sidebar_open;
     wsap_focus_part focus_part;
     int active_dock;  /* Most recent dock for resize and close commands. */
     int focused_dock; /* Keyboard target, or -1 when a pane has focus. */
@@ -422,9 +451,6 @@ typedef struct wsap_ide {
     float top_dock_height;
     wui_tk_widget *dock_top, *dock_top_body;
     wsap_floating_dock floating[WSAP_PANEL_COUNT];
-    wsap_left_panel left_panel;
-    wsap_right_panel right_panel;
-    wsap_bottom_panel bottom_panel;
     wsap_dock_panel_id dock_panels[WSAP_DOCK_CAP][WSAP_DOCK_PANEL_MAX];
     size_t dock_panel_count[WSAP_DOCK_CAP];
     wsap_dock_panel_id dock_active_panel[WSAP_DOCK_CAP];
@@ -488,12 +514,8 @@ typedef struct wsap_ide {
     size_t closed_count;
 
     /* Search state. */
-    wsap_search_options search_opts;
     wsap_search_options project_search_opts;
     wsap_search_history search_history;
-    char *buffer_search_query;
-    char buffer_replace_query[256];
-    char project_search_query[256];
     wsap_project_search_hit *project_hits;
     size_t project_hit_count;
     bool project_search_expand_all;
@@ -501,19 +523,15 @@ typedef struct wsap_ide {
 
     /* Dock selection indices. */
     size_t project_selected;
-    size_t git_selected;
     int git_tab; /* 0=changes, 1=history */
     char git_history_selected[41];
-    char git_commit_msg[512];
     bool git_commit_expanded;
     size_t outline_selected;
-    size_t diag_selected;
     bool dirty_prompt_active;
     int pending_close_kind;
-    wsap_pane *pending_close_pane;
     wsap_tab *pending_close_tab;
-    size_t pending_close_root;
-    bool pending_close_force;
+    char *pending_close_root;
+    bool pending_close_pinned;
     bool fmt_save_pending;
     wsap_tab *fmt_save_tab;
     uint64_t fmt_save_doc_rev;
@@ -521,7 +539,6 @@ typedef struct wsap_ide {
     int64_t fmt_save_req_id;
     uint64_t fmt_save_session_id;
     bool fmt_save_from_save_all;
-    bool fmt_save_notify_user;
     bool save_all_active;
     wsap_tab *save_as_target;
     bool save_as_target_lost;
@@ -545,17 +562,9 @@ typedef struct wsap_ide {
     struct wsap_term *dock_term;
     wsap_terminal_view *dock_term_view;
 
-    /* Settings and keymap editor UI state. */
-    size_t settings_nav_index;
-    bool settings_focus_nav;
-    char keymap_filter_query[128];
-    bool keymap_conflict_filter;
-    bool keymap_keystroke_search;
-    size_t keymap_selected;
     int branch_filter; /* 0=all, 1=local, 2=remote */
     int git_picker_tab; /* 0=branches, 1=stash */
     int new_process_tab; /* 0=launch, 1=attach, 2=debug, 3=task */
-    char keystroke_rec[128];
     bool keystroke_recording;
 
     /* Pending chord state and which-key hints. */
@@ -595,11 +604,12 @@ typedef struct wsap_ide {
     void *native_menu; /* Retained AppKit controller when installed. */
     bool app_menu_active;
     char last_status_msg[256];
-    char last_task_cmd[512];
+    char *last_task_cmd; /* Owned manual launch command. Configured tasks use tasks.last_index. */
     bool lsp_args_focused;
     char lsp_args_query[256];
     size_t skill_dummy;
-    /* Last automatic LSP hover request metadata (compared by pointer identity only). */
+    /* Only the most recent automatic hover can replace the active popup. */
+    wsap_lsp_doc_request hover_request;
     const wsap_editor_view *hover_req_ev;
     uint32_t hover_req_line;
     uint32_t hover_req_col;
@@ -629,9 +639,6 @@ typedef struct wsap_ide {
     wui_tk_widget *sash_left;
     wui_tk_widget *sash_right;
     wui_tk_widget *sash_bottom;
-    int sash_drag_kind; /* 0=none, 1=left, 2=right, 3=bottom, 4=top */
-    int sash_drag_start_pos;
-    int sash_drag_start_size;
     struct wsap_dnd *dnd;
     char dnd_src_path_cache[PATH_MAX];
     char dnd_src_real_cache[PATH_MAX];
@@ -642,8 +649,7 @@ typedef struct wsap_ide {
     char vsix_status[384];
     wui_tk_vec2i last_os_drag_pos;
     bool has_os_drag_pos;
-    size_t tab_ctx_pane_idx;
-    size_t tab_ctx_tab_idx;
+    uint64_t tab_ctx_id;
     wsap_terminal_view *ctx_term_view;
     wui_tk_widget *dock_right_body;
     wui_tk_widget *dock_bottom_body;
@@ -687,6 +693,7 @@ typedef struct wsap_ide {
     wui_tk_input *dock_commit_input;
     wui_tk_widget *dock_git_commit; /* Selected History row, owned by its dock. */
     wui_tk_input *dock_watch_input;
+    wui_tk_input *dock_console_input;
     /* Cached chrome inputs for wsap_ide_sync_chrome() early-return. */
     bool chrome_cache_valid;
     unsigned chrome_state;
@@ -708,6 +715,17 @@ typedef struct wsap_ide {
     _Atomic int term_wake_pending;
 } wsap_ide;
 
+/* Returns the first leaf in reading order, or NULL for an empty tree. */
+wsap_pane_node *wsap_pane_first_leaf(wsap_pane_node *root);
+
+/* Advances to the next leaf in the whole tree, or NULL after the last. Do
+ * not change the split tree during traversal. */
+wsap_pane_node *wsap_pane_next_leaf(wsap_pane_node *node);
+
+/* Returns the pane at the zero-based index used by tab bars and drag targets,
+ * or NULL if the index is out of range. */
+wsap_pane *wsap_ide_pane_at(const wsap_ide *ide, size_t index);
+
 /* Destroys every child of parent without destroying parent. Accepts NULL. */
 void wsap_ui_clear_children(wui_tk_widget *parent);
 
@@ -718,11 +736,43 @@ void wsap_ide_build_ui(wsap_ide *ide);
 /* Collapses empty splits and updates the workspace. A pane pointer becomes
  * invalid when its last tab closes, unless it is the only pane. */
 void wsap_ide_rebuild_panes(wsap_ide *ide);
+
+/* Reveals selected tabs after a pane or tab changes size. Call after layout
+ * on the main surface. Unchanged tab strips retain the user's scroll offset. */
+void wsap_ide_sync_tab_bars(wsap_ide *ide);
+/* Applies an installed or built-in theme to every window and open tab.
+ * Falls back to One Dark when theme_name is unknown. */
 void wsap_ide_apply_theme(wsap_ide *ide, const char *theme_name);
 /* Rebuilds the style sheet for the current theme and font settings. */
 void wsap_ide_refresh_style(wsap_ide *ide);
-/* Updates editors, previews and terminals across tabs and split panes. */
+/* Changes the active editor language, retires stale document results, and
+ * selects the server for the new language and project root. */
+void wsap_ide_set_active_language(wsap_ide *ide, enum wsap_lang lang);
+
+/* Applies font families and sizes to editors, previews, and terminals. */
 void wsap_ide_sync_fonts(wsap_ide *ide);
+/* Applies editor options and fonts across all panes and refreshes the
+ * Settings controls and status bar. Preserves each view's editing mode. */
+void wsap_ide_sync_settings(wsap_ide *ide);
+/* Stops language servers and clears their results when disabled. When
+ * enabled, starts the server for the active document if available. */
+void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled);
+/* Receives diagnostics from the primary or auxiliary server identified by a
+ * wsap_lsp_slot_cb_ctx. Paused updates replace that server's pending report. */
+void wsap_ide_lsp_diagnostics_cb(const char *uri, const wsap_lsp_diagnostic *diags,
+                                 size_t count, void *ud);
+/* Refreshes the Diagnostics dock and picker for the active document. */
+void wsap_ide_refresh_active_diagnostics(wsap_ide *ide);
+/* Applies deferred reports after resume and updates all Diagnostics and
+ * Problems views, badges, and status counts without changing the active tab. */
+void wsap_ide_refresh_diagnostics(wsap_ide *ide);
+/* Writes settings.json and reloads clean views of the file. Returns false
+ * on invalid JSON, an external change, unsaved edits, or a write error. */
+bool wsap_ide_save_settings(wsap_ide *ide);
+
+/* Writes user key bindings and reloads clean keymap.json tabs. Returns false
+ * on a write error, an invalid file, or conflicting edits. */
+bool wsap_ide_save_keymap(wsap_ide *ide);
 /* Applies Vim mode and the optional text objects without resetting an active mode. */
 void wsap_ide_sync_editor_vim(const wsap_ide *ide, wsap_editor_view *ev);
 void wsap_ide_update_statusbar(wsap_ide *ide);
@@ -731,25 +781,58 @@ void wsap_ide_sync_vim_statusbar(wsap_ide *ide);
 void wsap_ide_show_toast(wsap_ide *ide, const char *msg, const char *action_name);
 
 /* Active item and pane helpers. */
+/* Returns the active tab in pane, or NULL when it contains no tabs. */
+wsap_tab *wsap_pane_active_tab(const wsap_pane *pane);
+/* Returns the active tab in the selected pane, or NULL when empty. */
 wsap_tab *wsap_ide_active_tab(const wsap_ide *ide);
+
+/* Locates a live tab after reordering or a move. Both outputs are optional. */
+wsap_tab *wsap_ide_tab_by_id(const wsap_ide *ide, uint64_t id,
+                             wsap_pane **out_pane, size_t *out_idx);
+
+/* Matches an editor document by name or by its current file identity. */
+bool wsap_tab_edits_file(const wsap_tab *tab, const char *path);
+/* Prefers an unsaved buffer, then the active tab. Sets the optional conflict
+ * flag if multiple modified documents refer to the same file. */
+wsap_tab *wsap_ide_find_editor_tab(const wsap_ide *ide, const char *path, bool *conflict);
 /* Returns WSAP_ICON_NONE for tabs whose icon comes from the file pack. */
 wsap_icon_id wsap_special_tab_icon(const wsap_theme *theme, wsap_item_kind kind, wui_tk_color *tint);
 wsap_editor_view *wsap_ide_active_editor(const wsap_ide *ide);
-/* Borrow the live file buffer, preferring the active pane if a file is split. */
+/* Borrows the open buffer selected by wsap_ide_find_editor_tab. */
 const struct editor_document *wsap_ide_find_open_document(const wsap_ide *ide, const char *path);
 struct wsap_term *wsap_ide_active_term(const wsap_ide *ide);
 wsap_terminal_view *wsap_ide_active_term_view(const wsap_ide *ide);
+/* Moves keyboard focus into the active tab, or the pane host when empty. */
 void wsap_ide_focus_active_content(wsap_ide *ide);
+/* Updates the active pane and shortcut context for widget without rebuilding
+ * views or moving keyboard focus. Returns false outside pane content and search. */
+bool wsap_ide_record_pane_focus(wsap_ide *ide, wui_tk_widget *widget);
 
-/* File and tab operations. */
+/* Updates shortcut routing when a dock control gains focus. Returns false outside docks. */
+bool wsap_ide_record_dock_focus(wsap_ide *ide, wui_tk_widget *widget);
+
+/* Opens a path at a one-based line and byte column. Zero preserves the current location. */
 wsap_tab *wsap_ide_open_file(wsap_ide *ide, const char *path, uint32_t line, uint32_t col);
+/* Opens a path in a new adjacent pane, optionally at a UTF-16 location.
+ * Leaves the split tree unchanged if the file cannot be opened. */
+wsap_tab *wsap_ide_open_file_beside(wsap_ide *ide, const char *path, const wsap_lsp_position *pos);
+/* Converts a UTF-16 LSP position to a byte offset. Out-of-range positions
+ * clamp to the line or file end and split surrogate pairs to the code point start. */
+uint64_t wsap_lsp_byte_offset(const struct editor_text *text, wsap_lsp_position pos);
+/* Opens a path at a zero-based LSP line and UTF-16 column. */
 void wsap_ide_open_lsp_location(wsap_ide *ide, const char *path, wsap_lsp_position pos);
+/* Adds a new untitled buffer to the active pane. */
 wsap_tab *wsap_ide_open_new_file(wsap_ide *ide);
+/* Opens a terminal tab and returns NULL if creation fails. */
 wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char *title);
 
 /* Spawns and focuses a new shell in the Terminal panel, wherever it's docked.
  * Returns NULL if ide is NULL, allocation fails, or PTY creation fails. */
 wsap_terminal_view *wsap_ide_new_dock_terminal(wsap_ide *ide);
+
+/* Starts a shell for an empty Terminal panel without changing keyboard focus
+ * or rebuilding its widgets. Skips automatic startup in headless mode. */
+void wsap_ide_ensure_dock_terminal(wsap_ide *ide);
 
 /* Terminates and removes the dock terminal at index, keeping dock_term and
  * dock_term_view synchronized with the remaining active session. Closes a
@@ -778,17 +861,23 @@ void wsap_ide_focus_dock_terminal_side(wsap_ide *ide, size_t index, uint8_t side
 
 /* Toggles the Terminal panel in its current dock. */
 void wsap_ide_toggle_bottom_terminal(wsap_ide *ide);
+/* Opens a viewer or a built-in workspace page in the active pane. */
 wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind, const char *title, const char *path);
+/* Opens or focuses a Markdown, SVG, or table preview of the active buffer.
+ * When beside is true, the preview occupies a separate pane. */
+void wsap_ide_open_preview(wsap_ide *ide, wsap_item_kind kind, bool beside);
+/* Closes an unpinned preview and returns to its source tab if still open. */
+void wsap_ide_close_preview(wsap_ide *ide);
 /* Open a clean, read-only diff for a repository-relative path. */
 wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged);
 /* Open or focus the details and patch for a commit in the current repository. */
 wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash);
 /* Show the current repository's graph, refreshing an existing graph in this pane. */
 void wsap_ide_open_git_graph(wsap_ide *ide);
-/* Saves tab, formatting it first through an existing LSP client when
- * format_first and format_on_save are enabled. Prompts for a path when the tab
- * is untitled. Returns false when the tab is untitled or writing the file
- * fails; returns true when the file was written or formatting was queued. */
+/* Writes Settings, the Keymap, or an editor document. Queues formatting through
+ * an existing LSP client when format_first and format_on_save are enabled.
+ * Prompts for a path for untitled tabs. Returns true for a successful write
+ * or a queued formatting request. */
 bool wsap_ide_save_tab(wsap_ide *ide, wsap_tab *tab, bool format_first);
 /* Saves every dirty editable tab, prompting for each untitled tab, formatting
  * named tabs with an existing LSP client when format_on_save is enabled, and
@@ -797,24 +886,40 @@ bool wsap_ide_save_tab(wsap_ide *ide, wsap_tab *tab, bool format_first);
 bool wsap_ide_save_all(wsap_ide *ide);
 /* Completes the pending Save As prompt for its captured target tab, or for the
  * active tab when no target was captured. A new buffer resolves relative paths
- * in its project folder when available. Returns false when the path is empty,
- * the target is no longer open, or writing the file fails. */
+ * in its project folder when available. Returns false for an invalid target,
+ * a failed write, or an existing destination awaiting overwrite approval. */
 bool wsap_ide_confirm_save_as(wsap_ide *ide, const char *path);
 /* Cancels the pending Save As prompt target and stops any active Save All
  * sequence without saving further tabs. */
 void wsap_ide_cancel_save_as(wsap_ide *ide);
+/* Closes the specified tab. Force skips both pins and unsaved changes. */
 void wsap_ide_close_tab(wsap_ide *ide, wsap_pane *pane, size_t index, bool force);
+/* Closes the tabs selected by a pane or workspace action. Including pinned
+ * tabs never suppresses the unsaved changes dialog. */
+void wsap_ide_close_items(wsap_ide *ide, wsap_pane *pane, wsap_action_id action, bool include_pinned);
+/* Closes all unpinned tabs except the active one in pane. */
 void wsap_ide_close_other_tabs(wsap_ide *ide, wsap_pane *pane);
+/* Closes unpinned tabs to the right or left of the active tab in pane. */
 void wsap_ide_close_side_tabs(wsap_ide *ide, wsap_pane *pane, bool right_side);
+/* Closes unpinned tabs without unsaved changes in pane. */
 void wsap_ide_close_clean_tabs(wsap_ide *ide, wsap_pane *pane);
+/* Closes all unpinned tabs in pane after resolving unsaved changes. */
 void wsap_ide_close_all_tabs(wsap_ide *ide, wsap_pane *pane);
 void wsap_ide_reopen_closed_tab(wsap_ide *ide);
+/* Toggles the pin on an open tab and schedules a session save. */
+void wsap_ide_toggle_tab_pin(wsap_ide *ide, wsap_tab *tab);
 void wsap_ide_activate_tab(wsap_ide *ide, wsap_pane *pane, size_t index);
 void wsap_ide_swap_tab(wsap_ide *ide, wsap_pane *pane, int delta);
-void wsap_ide_split_pane(wsap_ide *ide, wsap_split_dir dir, bool insert_before);
+/* Splits the active pane and returns its new tab, or NULL on failure. */
+wsap_tab *wsap_ide_split_pane(wsap_ide *ide, wsap_split_dir dir, bool insert_before);
 void wsap_ide_activate_pane_dir(wsap_ide *ide, int dx, int dy);
 void wsap_ide_swap_pane_dir(wsap_ide *ide, int dx, int dy);
+/* Jumps to a one-based line and byte column, recording both stops in navigation history. */
+bool wsap_ide_jump_to(wsap_ide *ide, uint32_t line, uint32_t col);
+
+/* Records a named file position for Back and Forward. */
 void wsap_ide_nav_push(wsap_ide *ide, const char *path, uint32_t line, uint32_t col);
+/* Moves through the history without adding stops, skipping unavailable files. */
 void wsap_ide_nav_step(wsap_ide *ide, int delta);
 
 /* Context builder for keymap matching. */
@@ -823,18 +928,30 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
                            size_t kv_cap, size_t *out_kv_count,
                            wsap_context_env *env);
 
+/* Converts a toolkit key event to the stroke used by the keymap and recorder.
+ * Returns false for NULL arguments or a key that has no stroke. */
+bool wsap_ide_key_to_stroke(const wui_tk_key_event *ev, wsap_keystroke *out);
+
+/* Discards the current chord and dismisses its shortcut suggestions. Accepts NULL. */
+void wsap_ide_cancel_chord(wsap_ide *ide);
+
 /* Keyboard routing into keymap engine and chord state machine. */
 bool wsap_ide_handle_key(wsap_ide *ide, const wui_tk_key_event *ev);
 
-/* Refreshes Git diff hunks on the active editor and status bar branch name. */
+/* Refreshes diff hunks and blame on the active editor. */
 void wsap_ide_refresh_git_for_active(wsap_ide *ide);
+
+/* Refreshes visible editors and open commit graphs after Git changes. Set
+ * repository_changed to clear cached annotations on hidden tabs as well. */
+void wsap_ide_refresh_git_views(wsap_ide *ide, bool repository_changed);
 
 /* Opens or closes the inline Find and Replace bar for pane (active pane when NULL). */
 void wsap_ide_pane_set_search_open(struct wsap_ide *ide, struct wsap_pane *pane,
                                    bool open, bool show_replace,
                                    bool focus_replace);
 
-/* Own a copy of the complete query, including long identifiers from Vim. */
+/* Copies the active pane's query, updates the Find field, and refreshes visible matches.
+ * Returns false if the pane or query is missing or the copy fails. */
 bool wsap_ide_set_buffer_query(wsap_ide *ide, const char *query);
 
 /* Re-runs buffer search for pane's active editor and updates highlights and match counter. */
@@ -849,9 +966,6 @@ bool wsap_ide_has_dirty_tabs(const struct wsap_ide *ide);
 
 /* Requests application exit, prompting sequentially for unsaved tabs when interactive. */
 void wsap_ide_request_quit(struct wsap_ide *ide);
-
-/* Runs buffer search inside the active editor and updates highlight ranges. */
-void wsap_ide_run_buffer_search(wsap_ide *ide, const char *query, bool jump_next, int dir);
 
 /* Spawns or fetches the LSP client matching the active editor's language. */
 void wsap_ide_ensure_lsp_for_active(wsap_ide *ide);
@@ -876,8 +990,19 @@ void wsap_ide_set_icon_pack(wsap_ide *ide, const char *theme_json_path);
  * or local path/archive. Results are applied automatically on poll. */
 void wsap_ide_install_icon_pack(wsap_ide *ide, const char *spec);
 
+/* Reloads tasks and debug configurations from trusted roots and appends user
+ * tasks once. Revalidates reruns and picker targets after a trust or root change. */
+void wsap_ide_reload_project_configs(wsap_ide *ide);
+
+/* Runs a task from the current list and records a successful launch for reruns.
+ * Returns false for an invalid index or a command that could not start. */
+bool wsap_ide_run_task(wsap_ide *ide, size_t index);
+
 /* Opens or closes project folders, refreshing Git, tasks, DAP, and symbol roots. */
 void wsap_ide_open_folder(wsap_ide *ide, const char *path);
+/* Removes path from the session's recent projects and refreshes the Welcome
+ * and Roots views. The caller can pass a path borrowed from recent_projects. */
+void wsap_ide_forget_project(wsap_ide *ide, const char *path);
 bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_panel_visible);
 void wsap_ide_close_folder(wsap_ide *ide, size_t root_index);
 void wsap_ide_close_all_folders(wsap_ide *ide);
@@ -892,11 +1017,20 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
 /* Returns the static tab title for panel_id, or "Panel" for unrecognized IDs. */
 const char *wsap_dock_panel_title(wsap_dock_panel_id panel_id);
 
-/* Restores a populated floating slot or returns its panels to their home on failure. */
+/* Restores a floating window, reusing an existing one. Closes empty slots and
+ * returns tools to their home on failure. Returns true for a usable window. */
 bool wsap_ide_restore_float(wsap_ide *ide, int slot);
 void wsap_ide_close_float(wsap_ide *ide, wui_tk_yasl_window *window);
 void wsap_ide_service_floats(wsap_ide *ide);
+/* Hides fixed docks while zoomed and restores their open states on exit.
+ * Returns focus to the active pane if zoom hides the focused dock. */
+void wsap_ide_set_zoom(wsap_ide *ide, bool zoomed);
+/* Opens or closes a fixed dock. Opening exits zoom and returns detached
+ * tools to an empty edge when available. Ignores invalid slots. */
+void wsap_ide_set_dock_open(wsap_ide *ide, int dock, bool open);
+/* Toggles a fixed dock based on its visibility, including while zoomed. */
 void wsap_ide_toggle_dock(wsap_ide *ide, int dock);
+/* Returns tools to their initial edges and restores default sizes and visibility. */
 void wsap_ide_reset_dock_layout(wsap_ide *ide);
 bool wsap_ide_toggle_float(wsap_ide *ide, wsap_dock_panel_id panel, bool whole_group);
 
@@ -904,8 +1038,8 @@ bool wsap_ide_toggle_float(wsap_ide *ide, wsap_dock_panel_id panel, bool whole_g
  * currently hosting panel_id, or -1 if ide is NULL or panel_id is absent. */
 int wsap_ide_dock_of_panel(const wsap_ide *ide, wsap_dock_panel_id panel_id);
 
-/* Activates panel_id inside its current dock, opens that dock if hidden, keeps
- * legacy panel enums synchronized, and rebuilds the dock UI. */
+/* Activates panel_id inside its current dock, opens it if hidden, and rebuilds
+ * the dock UI. Keeps focus inside a dock that already has it. */
 void wsap_ide_activate_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id);
 
 /* Opens a panel in its current dock and focuses its content after attachment. */
@@ -914,24 +1048,31 @@ void wsap_ide_focus_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id);
 /* Restores keyboard focus without rebuilding an already mounted panel. */
 void wsap_ide_refocus_dock(wsap_ide *ide, int dock);
 
-/* Hides the dock and returns keyboard focus to the active pane. */
+/* Hides a fixed dock or returns a floating group to its home edge.
+ * Closing a focused fixed dock returns keyboard focus to the active pane. */
 void wsap_ide_close_dock(wsap_ide *ide, int dock);
 
-/* Moves or reorders panel_id into dst_dock at insert_idx, activates panel_id in
- * dst_dock, opens dst_dock, collapses the source dock when emptied, synchronizes
- * legacy panel enums, and rebuilds affected docks. */
+/* Moves or reorders panel_id into dst_dock at insert_idx. Opens the destination,
+ * selects the moved panel, and closes the source dock when empty. */
 void wsap_ide_move_dock_panel(wsap_ide *ide, wsap_dock_panel_id panel_id,
                               int dst_dock, size_t insert_idx);
 
-/* Applies ide->settings.show_minimap to every open editor view. */
-void wsap_ide_apply_minimap_setting(wsap_ide *ide);
-
-/* Applies the preferred dock sizes in logical pixels. */
+/* Ends any dock resize gesture and applies the preferred sizes in logical pixels. */
 void wsap_ide_sync_dock_sizes(wsap_ide *ide);
 
-/* Adjusts the bottom dock from its fitted height by delta logical pixels.
- * A reset restores the default height instead. */
-void wsap_ide_resize_bottom_dock(wsap_ide *ide, int delta, bool reset);
+/* Applies validated dock settings without moving tools between groups. Pass
+ * select_left_panel when the user edited left_dock_panel. Otherwise the
+ * session's active panel takes precedence. Preserves zoom and pane focus. */
+void wsap_ide_sync_dock_settings(wsap_ide *ide, bool select_left_panel);
+
+/* Adjusts a fixed dock by delta logical pixels from its fitted size or its
+ * preferred size when hidden. Adjusts both dimensions of a floating group.
+ * A reset restores the default size. Ignores invalid slots. */
+void wsap_ide_resize_dock(wsap_ide *ide, int slot, int delta, bool reset);
+
+/* Adjusts all visible docks by delta logical pixels from their initial
+ * fitted sizes. A reset restores each dock's default size. */
+void wsap_ide_resize_open_docks(wsap_ide *ide, int delta, bool reset);
 
 /* Synchronizes and advances the edge dock transitions
  * at now_ms. Returns now_ms while animating (requesting the next display
@@ -996,15 +1137,7 @@ void wsap_ide_mark_session_dirty(wsap_ide *ide);
 bool wsap_ide_save_session(wsap_ide *ide);
 
 /* Restores open roots, panes, tabs, dock state, and cursor/scroll state from
- * session.json. Returns true when at least one tab was restored. */
+ * session.json. Refuses to replace unsaved edits. Returns true if a tab was restored. */
 bool wsap_ide_restore_session(wsap_ide *ide);
-
-/* Updates open tab paths, titles, and clean document bindings across all panes
- * after renaming or moving a file or directory. Safe to call with NULL args. */
-void wsap_ide_update_open_tabs_after_move(wsap_ide *ide, const char *old_path,
-                                          const char *new_path, bool moved_dir);
-
-/* Converts clipboard text into active view paste. */
-void wsap_ide_on_paste(wsap_ide *ide, const char *utf8, size_t len);
 
 #endif /* WSAP_UI_WORKSPACE_H */

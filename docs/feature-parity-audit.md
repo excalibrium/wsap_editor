@@ -13,10 +13,11 @@ The earlier audit classified seven actions as no-ops and ten as partial. The sev
 | Workflow | Current behavior | Evidence |
 |---|---|---|
 | `lsp_command_selector::ToggleArgumentsFocus` | Switches focus between commands and arguments. Rename accepts typed text. Workspace Symbols seeds the local project picker. Restart replaces the active server in the pool. | `tests/ui/lsp_commands_test.c` |
-| Git, outline, and settings collapse and expand | Git tracks the selected status entry and staging side. Outline tracks collapsed symbols. Settings tracks each navigation category. Panel state belongs to the IDE instance. | `tests/ui/panels_test.c` |
+| Git, Outline, and Settings | Git tracks the selected path and staging side and keeps a commit draft per worktree. Outline keeps collapsed symbols with their source tab. Settings and Keymap retain navigation and focus through layout changes. | `tests/ui/panels_test.c`, `tests/ui/navigation_test.c`, `tests/ui/settings_test.c` |
+| Layout and session restore | Nested splits retain their proportions. Dock drags, tab moves, and session restoration preserve the selected content where available. | `tests/ui/chrome_test.c`, `tests/ui/dnd_test.c`, `tests/ui/panes_test.c` |
 | `workspace::SaveAll` | Skips clean tabs, prompts for each untitled file, and formats dirty named tabs in sequence. A formatting timeout falls back to saving without edits. Canceling stops the operation without undoing earlier saves. | `tests/ui/save_test.c` |
 | Semantic document highlights | Uses `textDocument/documentHighlight` when supported, converts UTF-16 ranges, and rejects stale replies. Local identifier matching remains available without a server. | `tests/ide/lsp_test.c`, `src/ui/workspace.c` |
-| Project search | The cancel control requests cancellation without waiting for the worker. | `tests/ide/search_test.c`, `src/ui/panels.c` |
+| Find and project search | Each pane keeps a separate Find query. Project search covers open roots and unsaved documents. Replace checks for changed files and outdated results. Cancel requests cancellation without waiting for the worker. | `tests/ide/search_test.c`, `tests/ui/buffer_search_test.c`, `tests/ui/project_search_test.c` |
 | Local extensions | Reads [declarative snippets](vsix.md) from a local VSIX. The picker filters by language. Edits update tabstops, and undo or redo ends snippet mode. Icon themes use a separate installer. | `tests/ide/snippets_test.c`, `tests/ui/snippet_test.c`, `tests/ide/icon_pack_test.c` |
 | Window controls | Uses the negotiated decoration mode. The title bar adapts to narrow windows. Floating Wayland windows use rounded corners, and the window controls retain accessible labels. | `tests/ui/chrome_test.c`, `src/ui/chrome.c` |
 

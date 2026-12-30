@@ -15,7 +15,7 @@ bool wsap_tab_blame_pending(const wsap_tab *tab);
 wsap_git_err wsap_ide_blame_current_line(wsap_ide *ide, wsap_git_blame *out);
 
 /* Apply finished results only to a tab still showing the requested file. */
-bool wsap_ide_poll_blame(wsap_ide *ide, wsap_pane **panes, size_t count);
+bool wsap_ide_poll_blame(wsap_ide *ide);
 
 /* Drop the UI's reference without waiting for an ongoing history walk. */
 void wsap_blame_job_release(struct wsap_blame_job *job);

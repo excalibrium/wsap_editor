@@ -60,10 +60,10 @@ static void test_grouped_insertions(void)
     replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "abcd");
     /* Adjacent selections share an offset. The closing bracket must
      * precede the next opening bracket there, even after redo. */
-    struct editor_insertion edits[] = {
-        {1, "(", 1}, {2, ")", 1}, {2, "[", 1}, {3, "]", 1},
+    struct editor_replacement edits[] = {
+        {1, 0, "(", 1}, {2, 0, ")", 1}, {2, 0, "[", 1}, {3, 0, "]", 1},
     };
-    assert(editor_undo_insert_many(undo, text, edits, 4));
+    assert(editor_undo_replace_many(undo, text, edits, 4));
     expect_text(text, "a(b)[c]d");
     assert(editor_undo_node_count(undo) == 3);
     struct editor_edit_range range;
@@ -72,10 +72,10 @@ static void test_grouped_insertions(void)
     expect_text(text, "abcd");
 
     edits[1].offset = 3;
-    assert(!editor_undo_insert_many(undo, text, edits, 4));
+    assert(!editor_undo_replace_many(undo, text, edits, 4));
     edits[1].offset = 2;
     edits[3].offset = 5;
-    assert(!editor_undo_insert_many(undo, text, edits, 4));
+    assert(!editor_undo_replace_many(undo, text, edits, 4));
     expect_text(text, "abcd");
     assert(editor_undo_node_count(undo) == 3);
     assert(editor_undo_redo(undo, text, &range));
@@ -84,6 +84,31 @@ static void test_grouped_insertions(void)
     assert(editor_undo_undo(undo, text, NULL));
     assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "");
+    editor_undo_destroy(undo);
+    editor_text_destroy(text);
+}
+
+static void test_grouped_replacements(void)
+{
+    struct editor_text *text = editor_text_create();
+    struct editor_undo *undo = editor_undo_create();
+    assert(text && undo);
+    replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "abc DEF ghi");
+    struct editor_replacement edits[] = {
+        {1, 2, "lpha", 4}, {4, 0, "-", 1}, {4, 3, "d", 1}, {8, 2, NULL, 0},
+    };
+    assert(editor_undo_replace_many(undo, text, edits, 4));
+    expect_text(text, "alpha -d i");
+    struct editor_edit_range range;
+    assert(editor_undo_undo(undo, text, &range));
+    assert(range.offset == 1 && range.length == 9);
+    expect_text(text, "abc DEF ghi");
+    edits[0].remove = 4;
+    assert(!editor_undo_replace_many(undo, text, edits, 4));
+    expect_text(text, "abc DEF ghi");
+    assert(editor_undo_redo(undo, text, &range));
+    assert(range.offset == 1 && range.length == 8);
+    expect_text(text, "alpha -d i");
     editor_undo_destroy(undo);
     editor_text_destroy(text);
 }
@@ -347,6 +372,7 @@ int main(void)
 {
     test_typing_group();
     test_grouped_insertions();
+    test_grouped_replacements();
     test_break();
     test_delete_runs();
     test_groups_stay_apart();

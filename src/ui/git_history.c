@@ -122,7 +122,7 @@ bool wsap_history_pending(const wsap_ide *ide)
     return ide && ide->history_job && ide->history_job->applied < ide->history_job->count;
 }
 
-bool wsap_history_poll(wsap_ide *ide, wsap_pane **panes, size_t count)
+bool wsap_history_poll(wsap_ide *ide)
 {
     if (!ide) return false;
     struct wsap_history_job *job = ide->history_job;
@@ -138,9 +138,9 @@ bool wsap_history_poll(wsap_ide *ide, wsap_pane **panes, size_t count)
         const history_entry *e = &job->entries[i];
         if (e->totals.available) wsap_panels_git_set_shortstat(ide, e->hash, e->totals);
     }
-    for (size_t p = 0; p < count; ++p) {
-        for (size_t t = 0; t < panes[p]->tab_count; ++t) {
-            wsap_git_graph_view *graph = panes[p]->tabs[t]->graph_view;
+    for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
+        for (size_t t = 0; t < leaf->pane->tab_count; ++t) {
+            wsap_git_graph_view *graph = leaf->pane->tabs[t]->graph_view;
             if (!graph) continue;
             for (size_t j = 0; j < graph->commit_count; ++j) {
                 wsap_git_commit_info *commit = &graph->commits[j];

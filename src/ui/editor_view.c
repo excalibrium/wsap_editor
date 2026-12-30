@@ -17,7 +17,6 @@
 #include "editor/text.h"
 #include "ui/editor_vim.h"
 #include "ui/icons.h"
-#include "ui/scrollbar.h"
 
 static int editor_px(const wsap_editor_view *view, float logical_px)
 {
@@ -167,6 +166,9 @@ static void update_metrics(wsap_editor_view *view)
     view->line_h = lh;
     view->scroll_remainder_px = (wui_tk_vec2f){0};
     view->popup_scroll_remainder_px = 0.0f;
+    for (size_t i = 0u; i < WSAP_POPUP_CARD_COUNT; i++) {
+        view->popup_cards[i].scroll_remainder_px = 0.0f;
+    }
     view->pad_y = editor_px(view, 4);
     view->scrollbar_lane = editor_px(view, WSAP_SCROLLBAR_LANE);
     view->scrollbar_pad = editor_px(view, WSAP_SCROLLBAR_PAD);
@@ -279,8 +281,21 @@ struct active_guide {
     uint32_t last_line;
 };
 
+/* A resize can move a byte to a different visual row without changing the document. */
+struct painted_viewport {
+    int text_width, height;
+    int top_line, subrow;
+    uint64_t anchor_byte;
+    uint64_t wrap_layout;
+    bool wrapped;
+    bool caret_visible;
+};
+
 struct wsap_editor_paint_cache {
     struct visual_rows rows;
+    struct painted_viewport viewport;
+    wui_tk_rect2i primary_rect;
+    uint64_t first_byte;
 
     struct active_guide active_guide;
     uint64_t active_guide_rev;
@@ -595,6 +610,8 @@ static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
     pc->layer7_wave_count = 0u;
     pc->layer7_rect_count = 0u;
     pc->caret_count = 0u;
+    pc->primary_rect = (wui_tk_rect2i){0};
+    pc->first_byte = 0u;
 }
 
 static inline void pc_push_rect(struct pc_rect_op **arr, size_t *cnt, size_t *cap,
@@ -920,14 +937,6 @@ static struct gutter_layout compute_gutter_layout(const wsap_editor_view *view)
     gl.gutter_w = gl.diff_x + editor_px(view, 3);
     gl.text_x0 = gl.gutter_w + editor_px(view, 7);
     return gl;
-}
-
-static void editor_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
-{
-    (void)bounds;
-    wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
-    update_metrics(view);
-    view->gutter_w = compute_gutter_layout(view).gutter_w;
 }
 
 static void draw_fold_chevron(wui_tk_paint_context *paint, const wsap_editor_view *view,
@@ -1793,17 +1802,22 @@ static int64_t scroll_position_y(const wsap_editor_view *view, const struct visu
     return ((int64_t)start + sub) * view->line_h + view->scroll_y_px;
 }
 
-static uint32_t line_at_y(wsap_editor_view *view, int local_y, uint32_t *subrow)
+static uint32_t visual_line_at_y(const wsap_editor_view *view, const struct visual_rows *rows,
+                                 int local_y, uint32_t *subrow)
 {
     if (subrow) *subrow = 0u;
-    const struct visual_rows *rows = editor_rows(view, top_line(view));
-    if (!rows || !rows->total) return 0u;
+    if (!rows || !rows->total || view->line_h <= 0) return 0u;
     int64_t y = scroll_position_y(view, rows) + wui_tk_max_i32(0, local_y - view->pad_y);
     uint32_t row = (uint32_t)(y / view->line_h);
     if (row >= rows->total) row = rows->total - 1u;
     uint32_t line = visual_row_line(rows, row);
     if (subrow) *subrow = row - visual_row_start(rows, line);
     return line;
+}
+
+static uint32_t line_at_y(wsap_editor_view *view, int local_y, uint32_t *subrow)
+{
+    return visual_line_at_y(view, editor_rows(view, top_line(view)), local_y, subrow);
 }
 
 static uint64_t offset_from_pos(wsap_editor_view *view, wui_tk_vec2i pos, bool on_cell)
@@ -1876,115 +1890,73 @@ static void set_scroll_x(wsap_editor_view *view, int64_t x)
     view->scroll_x_px = (int)wui_tk_scroll_clamp(x, max_x, &view->scroll_remainder_px.x);
 }
 
+static void hide_minimap(wsap_editor_view *view)
+{
+    if (view->minimap_dragging) wui_tk_widget_release_pointer(&view->widget);
+    view->minimap_dragging = view->minimap_hover = view->minimap_visible = false;
+    view->minimap_rect = (wui_tk_rect2i){0};
+}
+
 static void update_scrollbar_layout(wsap_editor_view *view,
                                     wui_tk_rect2i bounds,
                                     const struct visual_rows *rows)
 {
-    view->vbar_visible = false;
-    view->hbar_visible = false;
-    view->minimap_visible = false;
-    view->minimap_rect = (wui_tk_rect2i){ 0 };
-    view->cached_scroll_y_max = 0;
-    view->cached_scroll_x_max = 0;
-    view->vbar_track_rect = (wui_tk_rect2i){ 0 };
-    view->vbar_thumb_rect = (wui_tk_rect2i){ 0 };
-    view->hbar_track_rect = (wui_tk_rect2i){ 0 };
-    view->hbar_thumb_rect = (wui_tk_rect2i){ 0 };
-
-    if (!view->doc || bounds.width <= 0 || bounds.height <= 0) {
-        view->minimap_hover = false;
-        view->minimap_dragging = false;
-        return;
-    }
-
+    wui_tk_widget *widget = &view->widget;
     int mm_w = minimap_width_px(view, bounds.width, bounds.height);
-    int content_right = bounds.width - mm_w;
+    int right = bounds.width - mm_w;
     if (mm_w > 0) {
         view->minimap_visible = true;
-        view->minimap_rect = (wui_tk_rect2i){ content_right, 0, mm_w, bounds.height };
+        view->minimap_rect = (wui_tk_rect2i){right, 0, mm_w, bounds.height};
     } else {
-        view->minimap_hover = false;
-        view->minimap_dragging = false;
+        hide_minimap(view);
     }
 
-    int page_lines = (int)wsap_editor_view_page_lines(view);
-    if (page_lines < 1) page_lines = 1;
-    uint32_t vis_total = rows->total;
-    bool has_vbar = (vis_total > (uint32_t)page_lines);
-    int max_scroll_y = has_vbar ? (int)vis_total - page_lines : 0;
-
+    int lane = view->scrollbar_lane;
+    int min_track = editor_px(view, WSAP_SCROLLBAR_MIN) + view->scrollbar_pad * 2;
+    uint32_t page = wsap_editor_view_page_lines(view);
+    bool vertical = rows->total > page && right >= lane && bounds.height > min_track;
     struct gutter_layout gl = compute_gutter_layout(view);
-    int gw = gl.gutter_w;
-    int text_viewport_w = content_right - gl.text_x0 - (has_vbar ? view->scrollbar_lane : 0);
-    bool has_hbar = (!view->soft_wrap &&
-                     text_viewport_w > 0 &&
-                     view->cached_max_line_w > text_viewport_w);
+    int text_width = wui_tk_max_i32(right - gl.text_x0 - (vertical ? lane : 0), 1);
+    int track_width = right - gl.gutter_w - 1 - (vertical ? lane : 0);
+    bool overflow = !view->soft_wrap && view->cached_max_line_w > text_width;
+    bool horizontal = overflow && track_width > min_track && bounds.height >= lane;
+    int track_height = bounds.height - (horizontal ? lane : 0);
+
+    /* A narrow split can hide the entire track while the line still overflows.
+     * Preserve the horizontal range for wheel input and subsequent expansion. */
     int end_pad = editor_px(view, 24);
     int content_w = wui_tk_min_i32(view->cached_max_line_w, INT_MAX - end_pad) + end_pad;
-    int max_scroll_x = has_hbar ? (content_w - text_viewport_w) : 0;
-    if (max_scroll_x < 0) max_scroll_x = 0;
-
-    int min_thumb = editor_px(view, WSAP_SCROLLBAR_MIN);
-    int v_track_full_h = bounds.height - (has_hbar ? view->scrollbar_lane : 0);
-    if (has_vbar && v_track_full_h < min_thumb + view->scrollbar_pad * 2) {
-        has_vbar = false;
-        max_scroll_y = 0;
-    }
-    int h_track_full_w = content_right - gw - 1 - (has_vbar ? view->scrollbar_lane : 0);
-    if (has_hbar && h_track_full_w < min_thumb + view->scrollbar_pad * 2) {
-        has_hbar = false;
-        max_scroll_x = 0;
-    }
-
-    if (has_vbar) {
-        int track_y = 0;
-        int track_h = v_track_full_h - view->scrollbar_pad * 2;
-        int thumb_h = (int)((int64_t)track_h * page_lines / (int64_t)vis_total);
-        if (thumb_h < min_thumb) thumb_h = min_thumb;
-        if (thumb_h > track_h) thumb_h = track_h;
-        int travel_h = track_h - thumb_h;
-
-        double frac = (double)scroll_position_y(view, rows) / max_scroll_y_px(view, rows);
-        int thumb_y = track_y + view->scrollbar_pad + (int)(frac * travel_h + 0.5);
-
-        view->vbar_visible = true;
-        view->cached_scroll_y_max = max_scroll_y;
-        view->vbar_track_rect = (wui_tk_rect2i){
-            content_right - view->scrollbar_lane, track_y, view->scrollbar_lane, v_track_full_h
-        };
-        view->vbar_thumb_rect = (wui_tk_rect2i){
-            content_right - view->scrollbar_lane, thumb_y, view->scrollbar_lane, thumb_h
-        };
+    view->cached_scroll_x_max = overflow ? content_w - text_width : 0;
+    if (vertical && track_height > min_track) {
+        wsap_scrollbar_layout(&view->vbar, widget, (wui_tk_rect2i){0, 0, right, track_height},
+                              false, (double)page * view->line_h, (double)rows->total * view->line_h,
+                              scroll_position_y(view, rows));
     } else {
-        view->vbar_hover = false;
-        view->vbar_dragging = false;
+        wsap_scrollbar_reset(&view->vbar, widget);
     }
-
-    if (has_hbar) {
-        int track_x = gw + 1;
-        int track_w = h_track_full_w - view->scrollbar_pad * 2;
-        int thumb_w = (int)((int64_t)track_w * text_viewport_w / (int64_t)content_w);
-        if (thumb_w < min_thumb) thumb_w = min_thumb;
-        if (thumb_w > track_w) thumb_w = track_w;
-        int travel_w = track_w - thumb_w;
-
-        float frac = max_scroll_x > 0 ? (float)view->scroll_x_px / (float)max_scroll_x : 0.0f;
-        if (frac < 0.0f) frac = 0.0f;
-        if (frac > 1.0f) frac = 1.0f;
-        int thumb_x = track_x + view->scrollbar_pad + (int)(frac * (float)travel_w + 0.5f);
-
-        view->hbar_visible = true;
-        view->cached_scroll_x_max = max_scroll_x;
-        view->hbar_track_rect = (wui_tk_rect2i){
-            track_x, bounds.height - view->scrollbar_lane, h_track_full_w, view->scrollbar_lane
-        };
-        view->hbar_thumb_rect = (wui_tk_rect2i){
-            thumb_x, bounds.height - view->scrollbar_lane, thumb_w, view->scrollbar_lane
-        };
+    if (horizontal) {
+        wsap_scrollbar_layout(&view->hbar, widget,
+                              (wui_tk_rect2i){gl.gutter_w + 1, 0, track_width, bounds.height},
+                              true, text_width, content_w, view->scroll_x_px);
     } else {
-        view->hbar_hover = false;
-        view->hbar_dragging = false;
+        wsap_scrollbar_reset(&view->hbar, widget);
     }
+}
+
+static void editor_layout(wui_tk_widget *widget, wui_tk_rect2i bounds)
+{
+    wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
+    update_metrics(view);
+    view->gutter_w = compute_gutter_layout(view).gutter_w;
+    /* A second input event can arrive before paint rebuilds the viewport. */
+    if (!view->doc || bounds.width <= 0 || bounds.height <= 0) {
+        wsap_scrollbar_reset(&view->vbar, widget);
+        wsap_scrollbar_reset(&view->hbar, widget);
+        hide_minimap(view);
+        return;
+    }
+    const struct visual_rows *rows = editor_rows(view, top_line(view));
+    if (rows) update_scrollbar_layout(view, bounds, rows);
 }
 
 static wui_tk_color diff_color(const wsap_theme *th, uint8_t kind)
@@ -2023,13 +1995,13 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
     if (nh == 0u && nm == 0u && nd == 0u) {
         return;
     }
-    wui_tk_rect2i lane = view->vbar_visible
-        ? view->vbar_track_rect
+    wui_tk_rect2i lane = view->vbar.track.width
+        ? view->vbar.track
         : (wui_tk_rect2i){
               content_right - view->scrollbar_lane,
               0,
               view->scrollbar_lane,
-              bounds.height - (view->hbar_visible ? view->scrollbar_lane : 0),
+              bounds.height - (view->hbar.track.width ? view->scrollbar_lane : 0),
           };
     int tx = lane.x;
     int ty = lane.y + view->scrollbar_pad;
@@ -2608,14 +2580,8 @@ static void draw_overlay_scrollbars(wui_tk_paint_context *paint,
                                     uint32_t total_lines)
 {
     draw_overview_ruler(paint, view, th, bounds, txt, total_lines);
-    if (view->vbar_visible) {
-        wsap_scrollbar_paint_thumb(paint, th, view->vbar_thumb_rect, false,
-                                   view->vbar_hover || view->vbar_dragging);
-    }
-    if (view->hbar_visible) {
-        wsap_scrollbar_paint_thumb(paint, th, view->hbar_thumb_rect, true,
-                                   view->hbar_hover || view->hbar_dragging);
-    }
+    wsap_scrollbar_paint_thumb(&view->vbar, paint, th);
+    wsap_scrollbar_paint_thumb(&view->hbar, paint, th);
 }
 
 static uint32_t advance_leading_ws(const char *bytes, uint64_t len, uint32_t tab_sz,
@@ -3003,6 +2969,10 @@ static bool word_bounds_at(const wsap_editor_view *view, uint64_t off,
 
 static void clear_popup_sel(wsap_editor_view *view)
 {
+    if (view->popup_sel.pressed) {
+        wui_tk_widget_release_pointer(&view->widget);
+        view->drag_autoscroll_due_ms = 0u;
+    }
     view->popup_has_sel = false;
     wui_tk_text_select_clear(&view->popup_sel);
 }
@@ -3027,6 +2997,7 @@ static void clear_popup_anchor(wsap_editor_view *view)
     view->debug_hover_expandable = false;
     view->debug_hover_expanded = false;
     view->debug_hover_selected = 0;
+    view->debug_hover_first = 0;
     view->debug_hover_expr[0] = '\0';
     view->debug_hover_value[0] = '\0';
     clear_popup_sel(view);
@@ -3272,10 +3243,13 @@ static void rebuild_popup_text(wsap_editor_view *view, uint64_t diag_off,
         (next.len > 0u && memcmp(next.text, view->popup_text.text, next.len) != 0);
     if (changed) clear_popup_sel(view);
     if (changed || !view->popup_visible) {
-        for (size_t i = 0u; i < WSAP_POPUP_CARD_COUNT; i++) view->popup_cards[i].scroll_px = 0;
-        view->popup_scroll_remainder_px = 0.0f;
+        for (size_t i = 0u; i < WSAP_POPUP_CARD_COUNT; i++) {
+            view->popup_cards[i].scroll_px = 0;
+            view->popup_cards[i].scroll_remainder_px = 0.0f;
+        }
     }
     view->popup_rows_valid = false;
+    view->popup_rect_valid = false;
     wsap_rich_text_free(&view->popup_text);
     view->popup_text = next;
 }
@@ -3675,6 +3649,13 @@ static void paint_popup_row(wui_tk_paint_context *paint, const wsap_editor_view 
     }
 }
 
+static int popup_max_width(const wsap_editor_view *view, wui_tk_rect2i bounds)
+{
+    int avail = bounds.width - view->gutter_w - editor_px(view, 24);
+    if (avail < editor_px(view, 120)) avail = bounds.width - editor_px(view, 16);
+    return wui_tk_min_i32(avail, editor_px(view, WSAP_POPUP_MAX_WIDTH));
+}
+
 static wui_tk_rect2i position_popup_rect(const wsap_editor_view *view,
                                          wui_tk_rect2i bounds,
                                          int anchor_x,
@@ -3686,6 +3667,7 @@ static wui_tk_rect2i position_popup_rect(const wsap_editor_view *view,
     int gw = view->gutter_w;
     int lh = view->line_h > 0 ? view->line_h : 20;
     int top_pad = view->pad_y;
+    ph = wui_tk_min_i32(ph, bounds.height - 2 * top_pad);
     if (!anchor_found) {
         anchor_x = gw + editor_px(view, 24);
         anchor_y = (view->popup_anchor_line < top_line(view))
@@ -3734,7 +3716,8 @@ static void place_popup_card(const wsap_editor_view *view, struct wsap_popup_car
     card->rect = rect;
     card->body = (wui_tk_rect2i){ rect.x + pad, rect.y + pad + head_h, rect.width - pad * 2, body_h };
     card->scroll_max = wui_tk_max_i32(0, popup_rows_height(view, card) - body_h);
-    card->scroll_px = wui_tk_min_i32(card->scroll_px, card->scroll_max);
+    card->scroll_px = (int)wui_tk_scroll_clamp(card->scroll_px, card->scroll_max,
+                                               &card->scroll_remainder_px);
 }
 
 /* Lays out the text popup near its anchor: sets popup_rect, which spans both cards, and
@@ -3742,18 +3725,12 @@ static void place_popup_card(const wsap_editor_view *view, struct wsap_popup_car
 static bool layout_text_popup(wsap_editor_view *view, wui_tk_rect2i bounds,
                               int anchor_x, int anchor_y, bool anchor_found)
 {
-    int gw = view->gutter_w;
     int lh = view->line_h > 0 ? view->line_h : 20;
     int pad = view->popup_pad;
 
-    int max_pw = editor_px(view, WSAP_POPUP_MAX_WIDTH);
-    int avail_w = bounds.width - gw - 24;
-    if (avail_w < 120) avail_w = bounds.width - 16;
-    if (max_pw > avail_w) max_pw = avail_w;
-    if (max_pw < 120) max_pw = 120;
-
+    int max_pw = popup_max_width(view, bounds);
     int max_content_w = max_pw - pad * 2;
-    if (max_content_w < 60) max_content_w = 60;
+    if (max_content_w < view->cell_w || bounds.height < 2 * (view->pad_y + pad) + lh) return false;
 
     wrap_popup_text(view, (float)max_content_w);
     struct wsap_popup_card *diag = &view->popup_cards[WSAP_POPUP_CARD_DIAG];
@@ -3836,11 +3813,8 @@ static void debug_hover_paint_popup(wui_tk_paint_context *paint,
         return;
     }
     int lh = view->line_h > 0 ? view->line_h : 20;
-    int max_pw = editor_px(view, WSAP_POPUP_MAX_WIDTH);
-    int avail_w = bounds.width - view->gutter_w - 24;
-    if (avail_w < 120) avail_w = bounds.width - 16;
-    if (max_pw > avail_w) max_pw = avail_w;
-    if (max_pw < 120) max_pw = 120;
+    int max_pw = popup_max_width(view, bounds);
+    if (max_pw < 2 * view->popup_pad + view->cell_w) return;
 
     const char *expr = view->debug_hover_expr[0] ? view->debug_hover_expr : "expr";
     size_t expr_len = strlen(expr);
@@ -3858,9 +3832,11 @@ static void debug_hover_paint_popup(wui_tk_paint_context *paint,
     int ph = view->popup_pad * 2 + row_count * lh;
 
     wui_tk_rect2i pr = position_popup_rect(view, bounds, anchor_x, anchor_y, anchor_found, pw, ph);
+    int visible_rows = (pr.height - 2 * view->popup_pad) / lh;
+    if (visible_rows <= 0) return;
+    pr.height = 2 * view->popup_pad + visible_rows * lh;
     int px = pr.x, py = pr.y;
     pw = pr.width;
-    ph = pr.height;
     view->popup_rect = pr;
     view->popup_anchor_rect = anchor_rect;
     view->popup_rect_valid = true;
@@ -3869,6 +3845,8 @@ static void debug_hover_paint_popup(wui_tk_paint_context *paint,
     if (sel < 0) sel = 0;
     if (sel >= row_count) sel = row_count - 1;
     view->debug_hover_selected = sel;
+    int first = wui_tk_min_i32(view->debug_hover_first, row_count - visible_rows);
+    view->debug_hover_first = wui_tk_clamp_i32(first, sel - visible_rows + 1, sel);
 
     wui_tk_paint_shadow(paint, pr, 6, 12, wui_tk_rgba(0, 0, 0, 120));
     wui_tk_paint_rounded_rect(paint, pr, 6, th->elevated);
@@ -3876,7 +3854,7 @@ static void debug_hover_paint_popup(wui_tk_paint_context *paint,
     wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ px + 1, py + 1, pw - 2, ph - 2 });
 
     int cur_y = py + view->popup_pad;
-    for (int i = 0; i < row_count && cur_y + lh <= py + ph - view->popup_pad + 1; i++) {
+    for (int i = view->debug_hover_first; i < view->debug_hover_first + visible_rows; i++) {
         if (i == sel) {
             wui_tk_rect2i row_r = { px + 4, cur_y, pw - 8, lh };
             wui_tk_paint_rounded_rect(paint, row_r, 4, wui_tk_color_scale_alpha(th->accent, 0.16f));
@@ -3999,7 +3977,7 @@ static const char *popup_link_at(const wsap_editor_view *view, wui_tk_vec2i loca
 static void scroll_popup_card(wsap_editor_view *view, struct wsap_popup_card *card, int64_t dy)
 {
     int next = (int)wui_tk_scroll_clamp(card->scroll_px + dy, card->scroll_max,
-                                        &view->popup_scroll_remainder_px);
+                                        &card->scroll_remainder_px);
     if (next == card->scroll_px) return;
     card->scroll_px = next;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -4495,6 +4473,7 @@ static void popup_clear_interactive(wsap_editor_view *view)
     view->popup_filtered_count = 0u;
     view->popup_selected = 0u;
     view->popup_scroll = 0u;
+    view->popup_list_rows = 0u;
     view->popup_scroll_remainder_px = 0.0f;
     view->popup_hover_idx = 0u;
     view->popup_hover_valid = false;
@@ -4508,7 +4487,7 @@ static void popup_clear_interactive(wsap_editor_view *view)
 static void popup_ensure_selected_visible(wsap_editor_view *view)
 {
     view->popup_scroll_remainder_px = 0.0f;
-    size_t vis = WSAP_POPUP_LIST_MAX_VIS;
+    size_t vis = view->popup_list_rows ? view->popup_list_rows : WSAP_POPUP_LIST_MAX_VIS;
     if (view->popup_selected < view->popup_scroll) {
         view->popup_scroll = view->popup_selected;
     } else if (view->popup_selected >= view->popup_scroll + vis) {
@@ -4599,25 +4578,34 @@ static void popup_refilter_items(wsap_editor_view *view, bool keep_all_on_empty)
     popup_ensure_selected_visible(view);
 }
 
-static size_t compute_interactive_popup_rect(const wsap_editor_view *view,
+static size_t compute_interactive_popup_rect(wsap_editor_view *view,
                                              wui_tk_rect2i bounds,
                                              int anchor_x,
                                              int anchor_y,
                                              wui_tk_rect2i *out_pr,
-                                             int *out_row_h,
-                                             size_t *out_vis_count)
+                                             int *out_row_h)
 {
     int lh = view->line_h > 0 ? view->line_h : 20;
     int pad = editor_px(view, 4);
     int row_h = lh + pad;
     size_t count = view->popup_filtered_count;
     size_t vis = count < WSAP_POPUP_LIST_MAX_VIS ? count : WSAP_POPUP_LIST_MAX_VIS;
-    if (vis == 0u) return 0u;
+    int capacity = (bounds.height - 4 * pad) / row_h;
+    if (capacity <= 0 || bounds.width <= 4 * pad) return 0u;
+    if (vis > (size_t)capacity) vis = (size_t)capacity;
+    if (view->popup_list_rows != vis) {
+        /* Preserve manual scrolling when the user has scrolled away from the selection. */
+        bool selected_visible = !view->popup_list_rows ||
+            (view->popup_selected >= view->popup_scroll &&
+             view->popup_selected < view->popup_scroll + view->popup_list_rows);
+        view->popup_list_rows = vis;
+        if (selected_visible) popup_ensure_selected_visible(view);
+        else if (view->popup_scroll > count - vis) view->popup_scroll = count - vis;
+        view->popup_scroll_remainder_px = 0;
+    }
 
     int max_pw = editor_px(view, WSAP_POPUP_LIST_MAX_W);
-    max_pw = wui_tk_min_i32(max_pw, bounds.width - editor_px(view, 16));
-    if (max_pw < editor_px(view, 160)) max_pw = bounds.width - 2 * pad;
-    max_pw = wui_tk_max_i32(max_pw, editor_px(view, 80));
+    max_pw = wui_tk_min_i32(max_pw, bounds.width - 2 * pad);
 
     float max_row_w = (float)editor_px(view, WSAP_POPUP_LIST_MIN_W);
     size_t end = view->popup_scroll + vis;
@@ -4641,14 +4629,11 @@ static size_t compute_interactive_popup_rect(const wsap_editor_view *view,
     int py = (below_y + ph <= bounds.height - pad || above_y < pad) ? below_y : above_y;
     if (py + ph > bounds.height - pad) py = bounds.height - ph - pad;
     if (py < pad) py = pad;
-    int px = anchor_x - editor_px(view, 20);
-    if (px + pw > bounds.width - editor_px(view, 6)) px = bounds.width - pw - editor_px(view, 6);
-    if (px < view->gutter_w + pad) px = view->gutter_w + pad;
-    if (px < pad) px = pad;
+    int px = wui_tk_max_i32(anchor_x - editor_px(view, 20), view->gutter_w + pad);
+    px = wui_tk_min_i32(px, bounds.width - pw - pad);
 
-    if (out_pr) *out_pr = (wui_tk_rect2i){ px, py, pw, ph };
-    if (out_row_h) *out_row_h = row_h;
-    if (out_vis_count) *out_vis_count = vis;
+    *out_pr = (wui_tk_rect2i){ px, py, pw, ph };
+    *out_row_h = row_h;
     return vis;
 }
 
@@ -4667,7 +4652,7 @@ static bool interactive_popup_row_at(const wsap_editor_view *view,
     int ry = lpos.y - (view->popup_rect.y + editor_px(view, 4));
     if (ry < 0) return false;
     size_t row = (size_t)(ry / row_h);
-    if (row >= WSAP_POPUP_LIST_MAX_VIS) return false;
+    if (row >= view->popup_list_rows) return false;
     size_t idx = view->popup_scroll + row;
     if (idx >= view->popup_filtered_count) return false;
     if (out_idx) *out_idx = idx;
@@ -4732,11 +4717,9 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
 {
     wui_tk_rect2i pr = { 0 };
     int row_h = 0;
-    size_t vis = 0u;
-    if (compute_interactive_popup_rect(view, bounds, anchor_x, anchor_y,
-                                       &pr, &row_h, &vis) == 0u) {
-        return;
-    }
+    size_t vis = compute_interactive_popup_rect(view, bounds, anchor_x, anchor_y, &pr, &row_h);
+    if (!wui_tk_rect2i_eq(view->popup_rect, pr)) view->popup_hover_valid = false;
+    if (!vis) return;
     view->popup_rect = pr;
     view->popup_anchor_rect = (wui_tk_rect2i){ anchor_x, anchor_y, view->cell_w, view->line_h };
     view->popup_rect_valid = true;
@@ -5317,7 +5300,7 @@ static void paint_sticky_scroll(wui_tk_paint_context *paint,
     int gw = gl.gutter_w;
     int text_x0 = gl.text_x0;
     int avail_w = bounds.width - view->minimap_rect.width -
-                  (view->vbar_visible ? view->scrollbar_lane : 0);
+                  (view->vbar.track.width ? view->scrollbar_lane : 0);
     if (avail_w <= gw + 16) {
         return;
     }
@@ -5492,7 +5475,7 @@ static void draw_vim_command_bar(wui_tk_paint_context *paint,
         return;
     }
     int bar_h = lh + 4;
-    int bar_y = bounds.height - (view->hbar_visible ? view->scrollbar_lane : 0) - bar_h;
+    int bar_y = bounds.height - (view->hbar.track.width ? view->scrollbar_lane : 0) - bar_h;
     if (bar_y < 0 || content_right <= 12) {
         return;
     }
@@ -5799,6 +5782,9 @@ static void paint_text_popup(wui_tk_paint_context *paint, wsap_editor_view *view
     wui_tk_paint_pop_clip(paint);
 }
 
+static void position_caret(wsap_editor_view *view, uint32_t line, uint64_t bcol,
+                           bool center, bool reflow);
+
 static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 {
     wsap_editor_view *view = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
@@ -5824,7 +5810,8 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
     uint64_t head = wsap_editor_view_caret_offset(view);
     bool edited = pcache->primary_line_rev != doc_rev;
-    if (edited || pcache->primary_line_head != head) {
+    bool moved = pcache->primary_line_head != head;
+    if (edited || moved) {
         pcache->primary_line = 0u;
         editor_text_locate(txt, head, &pcache->primary_line, NULL);
         pcache->primary_line_rev = doc_rev;
@@ -5856,28 +5843,55 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     wui_tk_paint_push_clip(paint, bounds);
 
     uint32_t tab_sz = view->tab_size > 0u ? view->tab_size : 4u;
-    bool max_w_cache_valid = (view->cached_max_line_rev == doc_rev &&
-                              view->cached_max_line_tab_sz == tab_sz);
-    if (!max_w_cache_valid) {
-        view->cached_max_line_w = 0;
-        view->cached_max_line_rev = doc_rev;
-        view->cached_max_line_tab_sz = tab_sz;
-    }
+    int mm_w = minimap_width_px(view, bounds.width, bounds.height);
+    int content_right = bounds.width - mm_w;
+    wui_tk_rect2i content_bounds = { bounds.x, bounds.y, content_right, bounds.height };
+    int wrap_w = view->soft_wrap ? editor_wrap_width_px(view, bounds.width) : 0;
     const struct visual_rows *rows = editor_rows(view, top_line(view));
     if (!rows) {
         wui_tk_paint_pop_clip(paint);
         return;
+    }
+    uint64_t width_layout = mix_u64(mix_u64(rows->folds_hash, tab_sz), hash_inlay_hints(view));
+    uint64_t wrap_layout = mix_u64(tab_sz, rows->hints_hash);
+    struct painted_viewport *vp = &pcache->viewport;
+    bool same_top = !edited && vp->top_line == view->scroll_y_lines &&
+                    vp->subrow == view->scroll_y_subrow;
+    bool reflow = same_top && (vp->text_width != content_right - text_x0 ||
+                  vp->height != bounds.height || vp->wrapped != view->soft_wrap ||
+                  vp->wrap_layout != wrap_layout || view->cached_max_line_rev == UINT64_MAX);
+    bool max_w_cache_valid = view->cached_max_line_rev == doc_rev &&
+                             view->cached_max_line_layout == width_layout;
+    if (!max_w_cache_valid) {
+        view->cached_max_line_w = 0;
+        view->cached_max_line_rev = doc_rev;
+        view->cached_max_line_layout = width_layout;
+    }
+    int anchor_subrow = -1;
+    if (same_top && vp->wrapped && view->soft_wrap && vp->anchor_byte > 0u) {
+        anchor_subrow = vp->subrow;
+        if (reflow) {
+            struct editor_line li;
+            char *bytes = read_line_copy(txt, top_line(view), &li);
+            if (bytes) {
+                anchor_subrow = (int)line_byte_to_wrap_subrow(
+                    view, top_line(view), bytes, li.length, vp->anchor_byte, wrap_w, tab_sz);
+                view->scroll_y_subrow = anchor_subrow;
+                free(bytes);
+            }
+        }
+    }
+    if (reflow && !moved && vp->caret_visible) {
+        struct editor_line li;
+        if (editor_text_line(txt, primary_line, &li)) {
+            position_caret(view, primary_line, head - li.start, false, true);
+        }
     }
     set_scroll_y(view, rows, scroll_position_y(view, rows));
     update_scrollbar_layout(view, bounds, rows);
     if (max_w_cache_valid || view->soft_wrap || view->scroll_x_px < 0) {
         set_scroll_x(view, view->scroll_x_px);
     }
-
-    int mm_w = minimap_width_px(view, bounds.width, bounds.height);
-    int content_right = bounds.width - mm_w;
-    wui_tk_rect2i content_bounds = { bounds.x, bounds.y, content_right, bounds.height };
-    int wrap_w = view->soft_wrap ? editor_wrap_width_px(view, bounds.width) : 0;
 
     bool has_lsp_highlights = pc && pc->anchor == pc->head &&
                               view->doc_highlights && view->doc_highlight_count > 0u &&
@@ -6168,6 +6182,7 @@ measure_viewport:
                 bool is_last_wrap = (si + 1u == nspans);
                 uint64_t span_s = spans[si].byte_start;
                 uint64_t span_e = spans[si].byte_end;
+                if (vis_row == 0) pcache->first_byte = span_s;
                 const char *rbytes = bytes + span_s;
                 uint64_t rlen = span_e - span_s;
                 uint64_t r_start = li.start + span_s;
@@ -6788,6 +6803,7 @@ measure_viewport:
                         }
                         caret.rect = (wui_tk_rect2i){ cx, py, bw, lh };
                     }
+                    if (cursor == pc) pcache->primary_rect = caret.rect;
                     if (pc_grow((void **)&pcache->carets, &pcache->caret_cap,
                                 pcache->caret_count + 1u, sizeof(*pcache->carets))) {
                         pcache->carets[pcache->caret_count++] = caret;
@@ -6962,6 +6978,18 @@ measure_viewport:
     if (shift.y) wui_tk_paint_pop_clip(paint);
 
     compute_sticky_scroll(view, total_lines, bounds.height, lh, doc_rev, folds_hash);
+    wui_tk_rect2i primary = wui_tk_rect2i_translate(pcache->primary_rect, shift);
+    /* Keep the original byte across successive resize events to avoid drifting
+     * toward the start of a long line as each new wrap rounds down. */
+    bool kept_anchor = view->scroll_y_lines == vp->top_line && view->scroll_y_subrow == anchor_subrow;
+    *vp = (struct painted_viewport){
+        .text_width = content_right - text_x0, .height = bounds.height,
+        .top_line = view->scroll_y_lines, .subrow = view->scroll_y_subrow,
+        .anchor_byte = kept_anchor ? vp->anchor_byte : pcache->first_byte,
+        .wrap_layout = wrap_layout, .wrapped = view->soft_wrap,
+        .caret_visible = primary.width > 0 && primary.x >= gw && primary.x < content_right &&
+                         primary.y >= view->sticky_height_px && primary.y + primary.height <= bounds.height,
+    };
     paint_sticky_scroll(paint, view, th, txt, bounds, gl, lh, tab_sz, doc_rev);
     draw_minimap(paint, view, th, bounds, txt, total_lines, doc_rev);
     draw_overlay_scrollbars(paint, view, th, bounds, txt, total_lines);
@@ -6989,6 +7017,49 @@ measure_viewport:
     wui_tk_paint_pop_clip(paint);
 }
 
+static bool end_editor_drag(wsap_editor_view *view)
+{
+    bool had_drag = view->vbar.dragging || view->hbar.dragging ||
+                    view->minimap_dragging || view->dragging || view->popup_sel.pressed;
+    view->vbar.dragging = view->vbar.hover = false;
+    view->hbar.dragging = view->hbar.hover = false;
+    view->minimap_dragging = view->minimap_hover = false;
+    view->dragging = false;
+    view->drag_mode = 0u;
+    view->drag_autoscroll_due_ms = 0u;
+    wui_tk_text_select_end(&view->popup_sel);
+    if (had_drag) {
+        wui_tk_widget_release_pointer(&view->widget);
+        wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    }
+    return had_drag;
+}
+
+static bool editor_scrollbar_event(wsap_editor_view *view, const wui_tk_ui_event *ev)
+{
+    wui_tk_widget *widget = &view->widget;
+    wui_tk_vec2i pos = wui_tk_widget_to_local(widget, ev->data.pointer.pos);
+    if (view->vbar.dragging || (!view->hbar.dragging && wui_tk_rect2i_contains(view->vbar.track, pos))) {
+        const struct visual_rows *rows = editor_rows(view, top_line(view));
+        if (!rows) return false;
+        int64_t before = scroll_position_y(view, rows);
+        double offset = before;
+        if (!wsap_scrollbar_event(&view->vbar, widget, ev, &offset)) return false;
+        if (offset != before) {
+            view->scroll_remainder_px.y = 0;
+            scroll_by_y(view, (int64_t)round(offset) - before);
+        }
+        return true;
+    }
+    double offset = view->scroll_x_px;
+    if (!wsap_scrollbar_event(&view->hbar, widget, ev, &offset)) return false;
+    if (offset != view->scroll_x_px) {
+        view->scroll_remainder_px.x = 0;
+        set_scroll_x(view, (int64_t)round(offset));
+    }
+    return true;
+}
+
 static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
 {
     wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
@@ -7014,7 +7085,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 wui_tk_vec2f_make(lines * editor_px(view, 24), lines * row_h));
             if (in_list && delta.y != 0.0f) {
                 size_t count = view->popup_filtered_count;
-                size_t max_sc = count > WSAP_POPUP_LIST_MAX_VIS ? count - WSAP_POPUP_LIST_MAX_VIS : 0u;
+                size_t max_sc = count > view->popup_list_rows ? count - view->popup_list_rows : 0u;
                 float *rem = &view->popup_scroll_remainder_px;
                 int64_t next = (int64_t)view->popup_scroll +
                     wui_tk_scroll_accumulate_steps(rem, delta.y, row_h);
@@ -7030,7 +7101,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             if (hit_card && hit_card->scroll_max > 0) {
                 /* Consumed at the ends too, or the editor would scroll and dismiss the popup. */
                 struct wsap_popup_card *card = &view->popup_cards[hit_card - view->popup_cards];
-                scroll_popup_card(view, card, wui_tk_scroll_accumulate(&view->popup_scroll_remainder_px, delta.y));
+                scroll_popup_card(view, card, wui_tk_scroll_accumulate(&card->scroll_remainder_px, delta.y));
                 if (view->popup_sel.pressed) drag_popup_selection(view, p->pos);
                 return true;
             }
@@ -7061,13 +7132,14 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             return true;
         }
         if (p->kind == WUI_TK_POINTER_LEAVE) {
-            bool need_paint = view->ctrl_link_active;
-            if (!view->vbar_dragging && view->vbar_hover) {
-                view->vbar_hover = false;
+            bool need_paint = view->ctrl_link_active || view->popup_hover_valid;
+            view->popup_hover_valid = false;
+            if (!view->vbar.dragging && view->vbar.hover) {
+                view->vbar.hover = false;
                 need_paint = true;
             }
-            if (!view->hbar_dragging && view->hbar_hover) {
-                view->hbar_hover = false;
+            if (!view->hbar.dragging && view->hbar.hover) {
+                view->hbar.hover = false;
                 need_paint = true;
             }
             if (!view->minimap_dragging && view->minimap_hover) {
@@ -7104,65 +7176,24 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             return false;
         }
-        if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY &&
-            (view->vbar_dragging || view->hbar_dragging || view->minimap_dragging)) {
-            wui_tk_vec2i lpos = { p->pos.x - widget->bounds.x, p->pos.y - widget->bounds.y };
-            view->vbar_dragging = false;
-            view->hbar_dragging = false;
-            view->minimap_dragging = false;
-            wui_tk_widget_release_pointer(widget);
-            view->vbar_hover = view->vbar_visible &&
-                               wui_tk_rect2i_contains(view->vbar_track_rect, lpos);
-            view->hbar_hover = view->hbar_visible &&
-                               wui_tk_rect2i_contains(view->hbar_track_rect, lpos);
-            view->minimap_hover = view->minimap_visible &&
-                                  wui_tk_rect2i_contains(view->minimap_rect, lpos);
+        bool release = p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY;
+        if (view->minimap_dragging && (p->kind == WUI_TK_POINTER_MOTION || release)) {
+            wui_tk_vec2i pos = wui_tk_widget_to_local(widget, p->pos);
+            if (p->pos.y != view->drag_last_pos.y) {
+                minimap_scroll_to_y(view, pos.y, widget->bounds.height);
+                view->drag_last_pos = p->pos;
+            }
+            if (release) {
+                view->minimap_dragging = false;
+                view->minimap_hover = wui_tk_rect2i_contains(view->minimap_rect, pos);
+                wui_tk_widget_release_pointer(widget);
+            }
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
         }
-        if (p->kind == WUI_TK_POINTER_MOTION && view->minimap_dragging) {
-            wui_tk_vec2i lpos = { p->pos.x - widget->bounds.x, p->pos.y - widget->bounds.y };
-            minimap_scroll_to_y(view, lpos.y, widget->bounds.height);
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            return true;
-        }
-        if (p->kind == WUI_TK_POINTER_MOTION && view->vbar_dragging) {
-            wui_tk_vec2i lpos = { p->pos.x - widget->bounds.x, p->pos.y - widget->bounds.y };
-            int track_h = view->vbar_track_rect.height - view->scrollbar_pad * 2;
-            int travel_h = track_h - view->vbar_thumb_rect.height;
-            int desired_y = lpos.y - view->scrollbar_drag_offset -
-                            (view->vbar_track_rect.y + view->scrollbar_pad);
-            if (desired_y < 0) desired_y = 0;
-            if (desired_y > travel_h) desired_y = travel_h;
-            const struct visual_rows *rows = editor_rows(view,
-                desired_y == travel_h ? UINT32_MAX : top_line(view));
-            if (rows) {
-                double frac = travel_h > 0 ? (double)desired_y / travel_h : 0.0;
-                view->scroll_remainder_px.y = 0.0f;
-                set_scroll_y(view, rows, (int64_t)(frac * max_scroll_y_px(view, rows) + 0.5));
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
-            return true;
-        }
-        if (p->kind == WUI_TK_POINTER_MOTION && view->hbar_dragging) {
-            wui_tk_vec2i lpos = { p->pos.x - widget->bounds.x, p->pos.y - widget->bounds.y };
-            int track_w = view->hbar_track_rect.width - view->scrollbar_pad * 2;
-            int travel_w = track_w - view->hbar_thumb_rect.width;
-            int desired_x = lpos.x - view->scrollbar_drag_offset -
-                            (view->hbar_track_rect.x + view->scrollbar_pad);
-            if (desired_x < 0) desired_x = 0;
-            if (desired_x > travel_w) desired_x = travel_w;
-            view->scroll_remainder_px.x = 0.0f;
-            int next_x = travel_w > 0
-                ? (int)((double)desired_x / travel_w * view->cached_scroll_x_max + 0.5)
-                : 0;
-            if (next_x < 0) next_x = 0;
-            if (next_x > view->cached_scroll_x_max) next_x = view->cached_scroll_x_max;
-            if (next_x != view->scroll_x_px) {
-                view->scroll_x_px = next_x;
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            }
-            return true;
+        if (view->vbar.dragging || view->hbar.dragging ||
+            (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY)) {
+            if (editor_scrollbar_event(view, ev)) return true;
         }
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_SECONDARY) {
             wui_tk_widget_focus(widget);
@@ -7180,45 +7211,10 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             int lx = p->pos.x - widget->bounds.x;
             int ly = p->pos.y - widget->bounds.y;
             wui_tk_vec2i lpos = { lx, ly };
-            /* Intercept scrollbar hits before gutter, popup, and text handling so dragging a thumb
-             * never moves the caret or dismisses hover. */
-            if (view->vbar_visible && wui_tk_rect2i_contains(view->vbar_track_rect, lpos)) {
-                if (wui_tk_rect2i_contains(view->vbar_thumb_rect, lpos)) {
-                    view->vbar_dragging = true;
-                    view->vbar_hover = true;
-                    view->scrollbar_drag_offset = ly - view->vbar_thumb_rect.y;
-                    wui_tk_widget_capture_pointer(widget);
-                } else {
-                    int64_t page = (int64_t)wsap_editor_view_page_lines(view) * view->line_h;
-                    view->scroll_remainder_px.y = 0.0f;
-                    scroll_by_y(view, ly < view->vbar_thumb_rect.y ? -page : page);
-                }
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-                return true;
-            }
-            if (view->hbar_visible && wui_tk_rect2i_contains(view->hbar_track_rect, lpos)) {
-                if (wui_tk_rect2i_contains(view->hbar_thumb_rect, lpos)) {
-                    view->hbar_dragging = true;
-                    view->hbar_hover = true;
-                    view->scrollbar_drag_offset = lx - view->hbar_thumb_rect.x;
-                    wui_tk_widget_capture_pointer(widget);
-                } else {
-                    struct gutter_layout gl = compute_gutter_layout(view);
-                    int page_w = widget->bounds.width -
-                                 view->minimap_rect.width -
-                                 gl.text_x0 -
-                                 (view->vbar_visible ? view->scrollbar_lane : 0);
-                    if (page_w < 40) page_w = 40;
-                    view->scroll_remainder_px.x = 0.0f;
-                    set_scroll_x(view, (int64_t)view->scroll_x_px +
-                                 (lx < view->hbar_thumb_rect.x ? -page_w : page_w));
-                }
-                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-                return true;
-            }
             if (view->minimap_visible && wui_tk_rect2i_contains(view->minimap_rect, lpos)) {
                 wui_tk_widget_focus(widget);
                 view->minimap_dragging = true;
+                view->drag_last_pos = p->pos;
                 view->minimap_hover = true;
                 wui_tk_widget_capture_pointer(widget);
                 minimap_scroll_to_y(view, ly, widget->bounds.height);
@@ -7240,8 +7236,9 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     struct debug_hover_row rows[WSAP_DEBUG_HOVER_MAX_ROWS];
                     int row_count = debug_hover_build_rows(view, rows);
                     int lh = view->line_h > 0 ? view->line_h : 20;
-                    int ri = (ly - (view->popup_rect.y + view->popup_pad)) / lh;
-                    if (ri >= 0 && ri < row_count) {
+                    int ry = ly - (view->popup_rect.y + view->popup_pad);
+                    int ri = view->debug_hover_first + ry / lh;
+                    if (ry >= 0 && ry < view->popup_rect.height - 2 * view->popup_pad && ri < row_count) {
                         if (ri == 0 && view->debug_hover_expandable) {
                             view->debug_hover_expanded = !view->debug_hover_expanded;
                             if (!view->debug_hover_expanded) {
@@ -7405,25 +7402,27 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;
         }
-        if (p->kind == WUI_TK_POINTER_MOTION && view->popup_sel.pressed) {
+        bool drag_move = p->kind == WUI_TK_POINTER_MOTION ||
+                         (release && !wui_tk_vec2i_eq(p->pos, view->drag_last_pos));
+        if (drag_move && view->popup_sel.pressed) {
             view->drag_last_pos = p->pos;
             drag_popup_selection(view, p->pos);
             if (popup_autoscroll_rows(view) != 0) {
                 /* A repaint makes the surface tick, which starts the autoscroll timer. */
                 wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             }
-            return true;
+            if (!release) return true;
         }
         if (p->kind == WUI_TK_POINTER_MOTION && !view->dragging) {
             int lx = p->pos.x - widget->bounds.x;
             wui_tk_vec2i lpos = { lx, p->pos.y - widget->bounds.y };
-            bool vh = view->vbar_visible && wui_tk_rect2i_contains(view->vbar_track_rect, lpos);
-            bool hh = view->hbar_visible && wui_tk_rect2i_contains(view->hbar_track_rect, lpos);
+            bool vh = view->vbar.track.width && wui_tk_rect2i_contains(view->vbar.track, lpos);
+            bool hh = view->hbar.track.width && wui_tk_rect2i_contains(view->hbar.track, lpos);
             bool mh = view->minimap_visible && wui_tk_rect2i_contains(view->minimap_rect, lpos);
-            bool sb_changed = (vh != view->vbar_hover || hh != view->hbar_hover ||
+            bool sb_changed = (vh != view->vbar.hover || hh != view->hbar.hover ||
                                mh != view->minimap_hover);
-            view->vbar_hover = vh;
-            view->hbar_hover = hh;
+            view->vbar.hover = vh;
+            view->hbar.hover = hh;
             view->minimap_hover = mh;
             if (vh || hh || mh) {
                 if (view->gutter_hover_line != -1) {
@@ -7635,7 +7634,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             return false;
         }
-        if (p->kind == WUI_TK_POINTER_MOTION && view->dragging) {
+        if (drag_move && view->dragging) {
             view->drag_last_pos = p->pos;
             int top_edge = widget->bounds.y + view->pad_y;
             int bot_edge = widget->bounds.y + widget->bounds.height - view->pad_y;
@@ -7657,9 +7656,9 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 wsap_editor_view_scroll_to_caret(view);
             }
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            return true;
+            if (!release) return true;
         }
-        if (p->kind == WUI_TK_POINTER_RELEASE && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+        if (release) {
             bool had_capture = view->dragging || view->popup_sel.pressed;
             view->dragging = false;
             view->drag_mode = 0u;
@@ -7704,12 +7703,9 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     wsap_editor_view_popup_move(view, 1);
                     return true;
                 }
-                if (k->key == WUI_TK_UI_KEY_PAGE_UP) {
-                    wsap_editor_view_popup_move(view, -(int)WSAP_POPUP_LIST_MAX_VIS + 2);
-                    return true;
-                }
-                if (k->key == WUI_TK_UI_KEY_PAGE_DOWN) {
-                    wsap_editor_view_popup_move(view, (int)WSAP_POPUP_LIST_MAX_VIS - 2);
+                if (k->key == WUI_TK_UI_KEY_PAGE_UP || k->key == WUI_TK_UI_KEY_PAGE_DOWN) {
+                    int page = wui_tk_max_i32(1, (int)view->popup_list_rows - 2);
+                    wsap_editor_view_popup_move(view, k->key == WUI_TK_UI_KEY_PAGE_UP ? -page : page);
                     return true;
                 }
                 if (k->key == WUI_TK_UI_KEY_HOME) {
@@ -7845,21 +7841,8 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             return true;
         }
         return false;
-    case WUI_TK_EVENT_CAPTURE_LOST: {
-        bool had_drag = view->vbar_dragging || view->hbar_dragging ||
-                        view->minimap_dragging || view->dragging || view->popup_sel.pressed;
-        view->vbar_dragging = false;
-        view->hbar_dragging = false;
-        view->minimap_dragging = false;
-        view->dragging = false;
-        view->drag_mode = 0u;
-        view->drag_autoscroll_due_ms = 0u;
-        wui_tk_text_select_end(&view->popup_sel);
-        if (had_drag) {
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-        }
-        return had_drag;
-    }
+    case WUI_TK_EVENT_CAPTURE_LOST:
+        return end_editor_drag(view);
     case WUI_TK_EVENT_PASTE:
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
             wsap_editor_view_insert_text(view, ev->data.text.data, ev->data.text.len);
@@ -7979,9 +7962,9 @@ static wui_tk_cursor editor_cursor_cb(const wui_tk_widget *widget, wui_tk_vec2i 
     const wsap_editor_view *view = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
                                                        wsap_editor_view, widget);
     wui_tk_vec2i lpos = { pos.x - widget->bounds.x, pos.y - widget->bounds.y };
-    if (view->vbar_dragging || view->hbar_dragging || view->minimap_dragging ||
-        (view->vbar_visible && wui_tk_rect2i_contains(view->vbar_track_rect, lpos)) ||
-        (view->hbar_visible && wui_tk_rect2i_contains(view->hbar_track_rect, lpos)) ||
+    if (view->vbar.dragging || view->hbar.dragging || view->minimap_dragging ||
+        (view->vbar.track.width && wui_tk_rect2i_contains(view->vbar.track, lpos)) ||
+        (view->hbar.track.width && wui_tk_rect2i_contains(view->hbar.track, lpos)) ||
         (view->minimap_visible && wui_tk_rect2i_contains(view->minimap_rect, lpos))) {
         return WUI_TK_CURSOR_ARROW;
     }
@@ -8010,21 +7993,7 @@ static wui_tk_cursor editor_cursor_cb(const wui_tk_widget *widget, wui_tk_vec2i 
 
 static void editor_cancel_interaction(wui_tk_widget *widget)
 {
-    if (!widget) return;
-    wsap_editor_view *view = WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget);
-    bool had_drag = view->vbar_dragging || view->hbar_dragging ||
-                    view->minimap_dragging || view->dragging || view->popup_sel.pressed;
-    view->vbar_dragging = false;
-    view->hbar_dragging = false;
-    view->minimap_dragging = false;
-    view->dragging = false;
-    view->drag_mode = 0u;
-    view->drag_autoscroll_due_ms = 0u;
-    wui_tk_text_select_end(&view->popup_sel);
-    if (had_drag) {
-        wui_tk_widget_release_pointer(widget);
-        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    }
+    end_editor_drag(WUI_TK_CONTAINER_OF(widget, wsap_editor_view, widget));
 }
 
 static const wui_tk_widget_ops WSAP_EDITOR_VIEW_OPS = {
@@ -8150,6 +8119,8 @@ void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme)
 {
     if (!view) return;
     view->theme = theme ? theme : wsap_theme_at(0);
+    view->minimap_cache_theme = NULL;
+    if (view->paint_cache) view->paint_cache->batch_valid = false;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -8329,11 +8300,25 @@ void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view)
 
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view)
 {
-    if (!view || view->line_h <= 0 || view->widget.bounds.height <= 2 * view->pad_y) {
+    if (!view || view->line_h <= 0 || view->widget.bounds.height <= 0) {
         return 20u;
     }
     int n = (view->widget.bounds.height - 2 * view->pad_y) / view->line_h;
     return n > 1 ? (uint32_t)n : 1u;
+}
+
+uint32_t wsap_editor_view_last_visible_line(const wsap_editor_view *view)
+{
+    if (!view || !view->doc) return 0;
+    const struct visual_rows *rows = view->paint_cache ? &view->paint_cache->rows : NULL;
+    int height = view->widget.bounds.height;
+    if (height > 0 && view->cached_wrap_rows_valid && rows && rows->total &&
+        rows->rev == editor_document_revision(view->doc)) {
+        return visual_line_at_y(view, rows, height - 1, NULL);
+    }
+    uint32_t total = editor_text_line_count(editor_document_text(view->doc));
+    uint32_t last = top_line(view) + wsap_editor_view_page_lines(view);
+    return last < total ? last : total ? total - 1 : 0;
 }
 
 void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta)
@@ -8366,6 +8351,13 @@ static void reveal_caret(wsap_editor_view *view, bool center)
             popup_refilter_items(view, false);
         }
     }
+    position_caret(view, line, bcol, center, false);
+}
+
+static void position_caret(wsap_editor_view *view, uint32_t line, uint64_t bcol,
+                           bool center, bool reflow)
+{
+    const struct editor_text *txt = editor_document_text(view->doc);
     int page = (int)wsap_editor_view_page_lines(view);
     uint32_t tab_sz = view->tab_size > 0u ? view->tab_size : 4u;
     int wrap_w = view->soft_wrap ? editor_wrap_width_px(view, view->widget.bounds.width) : 0;
@@ -8382,12 +8374,12 @@ static void reveal_caret(wsap_editor_view *view, bool center)
         int64_t scroll_y = scroll_position_y(view, rows);
         int64_t caret_y = ((int64_t)visual_row_start(rows, line) + caret_sub) * view->line_h;
         int64_t target = scroll_y;
-        int sticky = (int)view->sticky_count;
+        int sticky = view->widget.bounds.height >= 8 * view->line_h ? (int)view->sticky_count : 0;
         if (center) {
             target = caret_y - (int64_t)(page / 2) * view->line_h;
         } else if (caret_y < scroll_y + (int64_t)sticky * view->line_h) {
             target = caret_y - (int64_t)sticky * view->line_h;
-        } else if (caret_y >= scroll_y + (int64_t)(page - 1) * view->line_h) {
+        } else if (caret_y >= scroll_y + (int64_t)(page - (reflow ? 0 : 1)) * view->line_h) {
             target = caret_y - (int64_t)wui_tk_max_i32(0, page - 2) * view->line_h;
         }
         if (center || target != scroll_y) view->scroll_remainder_px.y = 0.0f;
@@ -8407,7 +8399,7 @@ static void reveal_caret(wsap_editor_view *view, bool center)
         if (caret_x > view->cached_max_line_w) view->cached_max_line_w = caret_x;
         struct gutter_layout gl = compute_gutter_layout(view);
         int avail = view->widget.bounds.width -
-                    view->minimap_rect.width -
+                    minimap_width_px(view, view->widget.bounds.width, view->widget.bounds.height) -
                     gl.text_x0 - editor_px(view, 18);
         if (avail > 20) {
             if (caret_x < view->scroll_x_px) {
@@ -8611,6 +8603,7 @@ void wsap_editor_view_set_hover_popup(wsap_editor_view *view,
     if (view->popup_mode != WSAP_POPUP_TEXT) {
         return;
     }
+    if (view->debug_hover_active || view->blame_popup_active) clear_popup_anchor(view);
     uint64_t anchor_off = 0u;
     if (word_end > word_start) {
         anchor_off = word_start;
@@ -8640,6 +8633,7 @@ void wsap_editor_view_set_hover_popup(wsap_editor_view *view,
 void wsap_editor_view_dismiss_hover(wsap_editor_view *view)
 {
     if (!view) return;
+    view->hover_has_sent = false;
     view->hover_pending = false;
     view->blame_hover_pending = false;
     if (view->popup_is_hover && view->popup_mode == WSAP_POPUP_TEXT) {
@@ -8851,12 +8845,7 @@ void wsap_editor_view_set_show_minimap(struct wsap_editor_view *ev, bool show)
     if (ev->show_minimap != show) {
         ev->show_minimap = show;
         ev->cached_wrap_rows_valid = false;
-        if (!show) {
-            ev->minimap_visible = false;
-            ev->minimap_hover = false;
-            ev->minimap_dragging = false;
-            ev->minimap_rect = (wui_tk_rect2i){ 0 };
-        }
+        if (!show) hide_minimap(ev);
         wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
 }

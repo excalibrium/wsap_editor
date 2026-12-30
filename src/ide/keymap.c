@@ -1,15 +1,14 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ide/keymap.h"
+#include "ide/config_file.h"
 #include "default_keymap.h"
 #include "editor_shortcuts.h"
 
 #include <ctype.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <yyjson.h>
 
 #if defined(__APPLE__)
@@ -121,61 +120,6 @@ static bool ascii_contains_ci(const char *haystack, const char *needle)
         }
     }
     return false;
-}
-
-static bool ensure_parent_dirs(const char *path)
-{
-    if (!path || !path[0]) {
-        return false;
-    }
-    char *copy = dup_str(path);
-    if (!copy) {
-        return false;
-    }
-    for (char *p = copy + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(copy, 0755) != 0 && errno != EEXIST) {
-                free(copy);
-                return false;
-            }
-            *p = '/';
-        }
-    }
-    free(copy);
-    return true;
-}
-
-static bool write_file_atomic(const char *path, const char *data, size_t len)
-{
-    if (!ensure_parent_dirs(path)) {
-        return false;
-    }
-    size_t plen = strlen(path);
-    char *tmp = malloc(plen + 8u);
-    if (!tmp) {
-        return false;
-    }
-    snprintf(tmp, plen + 8u, "%s.tmp", path);
-    FILE *fp = fopen(tmp, "wb");
-    if (!fp) {
-        free(tmp);
-        return false;
-    }
-    bool ok = (len == 0u) || (fwrite(data, 1u, len, fp) == len);
-    if (fflush(fp) != 0) {
-        ok = false;
-    }
-    if (fclose(fp) != 0) {
-        ok = false;
-    }
-    if (!ok || rename(tmp, path) != 0) {
-        remove(tmp);
-        free(tmp);
-        return false;
-    }
-    free(tmp);
-    return true;
 }
 
 static uint32_t utf8_decode_one(const char *s, size_t len, size_t *out_bytes)
@@ -314,36 +258,10 @@ static const key_name_map KEY_NAMES[] = {
 
 static const char *canonical_key_name(wsap_key_kind kind)
 {
-    switch (kind) {
-    case WSAP_KEY_ENTER: return "enter";
-    case WSAP_KEY_ESCAPE: return "escape";
-    case WSAP_KEY_TAB: return "tab";
-    case WSAP_KEY_BACKSPACE: return "backspace";
-    case WSAP_KEY_DELETE: return "delete";
-    case WSAP_KEY_INSERT: return "insert";
-    case WSAP_KEY_UP: return "up";
-    case WSAP_KEY_DOWN: return "down";
-    case WSAP_KEY_LEFT: return "left";
-    case WSAP_KEY_RIGHT: return "right";
-    case WSAP_KEY_HOME: return "home";
-    case WSAP_KEY_END: return "end";
-    case WSAP_KEY_PAGE_UP: return "pageup";
-    case WSAP_KEY_PAGE_DOWN: return "pagedown";
-    case WSAP_KEY_SPACE: return "space";
-    case WSAP_KEY_OPEN: return "open";
-    case WSAP_KEY_NEW: return "new";
-    case WSAP_KEY_SAVE: return "save";
-    case WSAP_KEY_FIND: return "find";
-    case WSAP_KEY_CUT: return "cut";
-    case WSAP_KEY_COPY: return "copy";
-    case WSAP_KEY_PASTE: return "paste";
-    case WSAP_KEY_UNDO: return "undo";
-    case WSAP_KEY_REDO: return "redo";
-    case WSAP_KEY_BACK: return "back";
-    case WSAP_KEY_FORWARD: return "forward";
-    case WSAP_KEY_MENU: return "menu";
-    default: return NULL;
-    }
+    /* The first spelling of each key is the canonical form. */
+    for (size_t i = 0u; i < sizeof(KEY_NAMES) / sizeof(KEY_NAMES[0]); ++i)
+        if (KEY_NAMES[i].kind == kind) return KEY_NAMES[i].name;
+    return NULL;
 }
 
 static bool parse_keystroke_n(const char *text, size_t len, wsap_keystroke *out)
@@ -597,7 +515,6 @@ typedef enum ctx_tok_kind {
 } ctx_tok_kind;
 
 #define WSAP_CTX_MAX_DEPTH 64
-#define WSAP_KEYMAP_MAX_FILE_BYTES (16u * 1024u * 1024u)
 
 typedef struct ctx_parser {
     const char *src;
@@ -1376,9 +1293,11 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
             continue;
         }
         yyjson_val *ctx_val = yyjson_obj_get(block, "context");
-        const char *ctx_str = (ctx_val && yyjson_is_str(ctx_val))
-                                  ? yyjson_get_str(ctx_val)
-                                  : NULL;
+        const char *ctx_str = wsap_config_string(ctx_val);
+        if (ctx_val && !ctx_str) {
+            km->parse_errors++;
+            continue;
+        }
         if (ctx_str && ctx_str[0]) {
             wsap_context_expr *probe = wsap_context_expr_parse(ctx_str, err_buf, err_buf_size);
             if (!probe) {
@@ -1389,9 +1308,6 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
         }
 
         yyjson_val *bindings = yyjson_obj_get(block, "bindings");
-        if (!bindings) {
-            continue;
-        }
         if (!yyjson_is_obj(bindings)) {
             km->parse_errors++;
             continue;
@@ -1402,7 +1318,7 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
         yyjson_val *kval = NULL;
         yyjson_val *vval = NULL;
         yyjson_obj_foreach(bindings, bidx, bmax, kval, vval) {
-            const char *key_str = yyjson_get_str(kval);
+            const char *key_str = wsap_config_string(kval);
             wsap_keystroke strokes[WSAP_KEYMAP_MAX_CHORD];
             size_t scount = 0u;
             if (!wsap_chord_parse(key_str, strokes, &scount)) {
@@ -1414,27 +1330,10 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
                 continue;
             }
 
-            bool is_unbind = false;
-            const char *action_name = NULL;
-            char *arg_json = NULL;
-
-            if (yyjson_is_null(vval)) {
-                is_unbind = true;
-            } else if (yyjson_is_str(vval)) {
-                action_name = yyjson_get_str(vval);
-            } else if (yyjson_is_arr(vval) && yyjson_arr_size(vval) >= 1u) {
-                yyjson_val *a0 = yyjson_arr_get(vval, 0u);
-                if (!yyjson_is_str(a0)) {
-                    km->parse_errors++;
-                    continue;
-                }
-                action_name = yyjson_get_str(a0);
-                if (yyjson_arr_size(vval) >= 2u) {
-                    yyjson_val *a1 = yyjson_arr_get(vval, 1u);
-                    size_t alen = 0u;
-                    arg_json = yyjson_val_write_opts(a1, 0u, NULL, &alen, NULL);
-                }
-            } else {
+            bool is_unbind = yyjson_is_null(vval);
+            size_t argc = yyjson_arr_size(vval);
+            const char *action_name = wsap_config_string(argc ? yyjson_arr_get(vval, 0) : vval);
+            if (!is_unbind && (!action_name || !*action_name || argc > 2)) {
                 km->parse_errors++;
                 continue;
             }
@@ -1443,7 +1342,6 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
             if (!is_unbind) {
                 aid = wsap_action_find(action_name);
                 if (aid == WSAP_ACT_NONE) {
-                    free(arg_json);
                     if (wsap_action_is_excluded(action_name)) {
                         km->skipped_excluded++;
                     } else {
@@ -1456,50 +1354,30 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
             wsap_context_expr *expr = NULL;
             if (ctx_str && ctx_str[0]) {
                 expr = wsap_context_expr_parse(ctx_str, NULL, 0u);
+                if (!expr) goto allocation_failed;
+            }
+            char *arg_json = NULL;
+            if (argc == 2) {
+                arg_json = yyjson_val_write_opts(yyjson_arr_get(vval, 1), 0, NULL, NULL, NULL);
+                if (!arg_json) {
+                    wsap_context_expr_free(expr);
+                    goto allocation_failed;
+                }
             }
             bool added = append_entry(km, strokes, scount, aid, action_name,
                                       arg_json, ctx_str, expr, is_unbind,
                                       is_user, NULL);
             free(arg_json);
-            if (!added) {
-                yyjson_doc_free(doc);
-                set_err(err_buf, err_buf_size, "out of memory");
-                return false;
-            }
+            if (!added) goto allocation_failed;
         }
     }
 
     yyjson_doc_free(doc);
     return true;
-}
-
-static char *read_entire_file(const char *path, size_t *out_len)
-{
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        return NULL;
-    }
-    struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)WSAP_KEYMAP_MAX_FILE_BYTES) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t len = (size_t)st.st_size;
-    char *buf = malloc(len + 1u);
-    if (!buf) {
-        fclose(fp);
-        return NULL;
-    }
-    size_t got = len > 0u ? fread(buf, 1u, len, fp) : 0u;
-    fclose(fp);
-    if (got != len) {
-        free(buf);
-        return NULL;
-    }
-    buf[len] = '\0';
-    *out_len = len;
-    return buf;
+allocation_failed:
+    yyjson_doc_free(doc);
+    set_err(err_buf, err_buf_size, "out of memory");
+    return false;
 }
 
 bool wsap_keymap_load_file(wsap_keymap *km,
@@ -1513,7 +1391,7 @@ bool wsap_keymap_load_file(wsap_keymap *km,
         return false;
     }
     size_t len = 0u;
-    char *buf = read_entire_file(path, &len);
+    char *buf = wsap_config_read(path, &len);
     if (!buf) {
         if (err_buf && err_buf_size > 0u) {
             snprintf(err_buf, err_buf_size, "failed to read keymap file: %s", path);
@@ -1776,20 +1654,32 @@ static bool same_chord_and_context(const wsap_keybinding *a, const wsap_keybindi
     return strcmp(ca, cb) == 0;
 }
 
+static size_t first_user_binding(const wsap_keymap *km)
+{
+    size_t i = 0;
+    while (i < km->count && !km->entries[i].binding.is_user) i++;
+    return i;
+}
+
+static bool default_overridden(const wsap_keymap *km, size_t first_user, size_t index)
+{
+    const wsap_keybinding *b = &km->entries[index].binding;
+    if (b->is_user) return false;
+    for (size_t j = first_user; j < km->count; j++) {
+        const wsap_keybinding *user = &km->entries[j].binding;
+        if (user->is_user && same_chord_and_context(b, user)) return true;
+    }
+    return false;
+}
+
 static bool is_conflicting_index(const wsap_keymap *km, size_t index)
 {
     const wsap_keybinding *b = &km->entries[index].binding;
-    if (b->is_unbind) {
-        return false;
-    }
+    if (b->is_unbind) return false;
     for (size_t j = 0u; j < km->count; j++) {
-        if (j == index) {
-            continue;
-        }
         const wsap_keybinding *other = &km->entries[j].binding;
-        if (!other->is_unbind && same_chord_and_context(b, other)) {
-            return true;
-        }
+        if (j != index && !other->is_unbind && b->is_user == other->is_user &&
+            same_chord_and_context(b, other)) return true;
     }
     return false;
 }
@@ -1798,19 +1688,7 @@ size_t wsap_keymap_find_conflicts(const wsap_keymap *km,
                                   size_t *out_indices,
                                   size_t max_out)
 {
-    if (!km) {
-        return 0u;
-    }
-    size_t total = 0u;
-    for (size_t i = 0u; i < km->count; i++) {
-        if (is_conflicting_index(km, i)) {
-            if (out_indices && total < max_out) {
-                out_indices[total] = i;
-            }
-            total++;
-        }
-    }
-    return total;
+    return wsap_keymap_filter(km, NULL, true, out_indices, max_out);
 }
 
 size_t wsap_keymap_filter(const wsap_keymap *km,
@@ -1822,9 +1700,10 @@ size_t wsap_keymap_filter(const wsap_keymap *km,
     if (!km) {
         return 0u;
     }
+    size_t first_user = first_user_binding(km);
     size_t total = 0u;
     for (size_t i = 0u; i < km->count; i++) {
-        if (conflicts_only && !is_conflicting_index(km, i)) {
+        if (default_overridden(km, first_user, i) || (conflicts_only && !is_conflicting_index(km, i))) {
             continue;
         }
         const wsap_keybinding *b = &km->entries[i].binding;
@@ -1857,6 +1736,9 @@ bool wsap_keymap_add_binding(wsap_keymap *km,
     if (!km || !keys) {
         return false;
     }
+    bool is_unbind = !action_name || !action_name[0];
+    wsap_action_id aid = is_unbind ? WSAP_ACT_NONE : wsap_action_find(action_name);
+    if (!is_unbind && aid == WSAP_ACT_NONE) return false;
     wsap_keystroke strokes[WSAP_KEYMAP_MAX_CHORD];
     size_t scount = 0u;
     if (!wsap_chord_parse(keys, strokes, &scount)) {
@@ -1869,8 +1751,6 @@ bool wsap_keymap_add_binding(wsap_keymap *km,
             return false;
         }
     }
-    bool is_unbind = (!action_name || !action_name[0]);
-    wsap_action_id aid = is_unbind ? WSAP_ACT_NONE : wsap_action_find(action_name);
     return append_entry(km, strokes, scount, aid, is_unbind ? NULL : action_name,
                         is_unbind ? NULL : arg_json, context, expr, is_unbind,
                         is_user, out_index);
@@ -1883,47 +1763,13 @@ bool wsap_keymap_edit_binding(wsap_keymap *km,
                               const char *action_name,
                               const char *arg_json)
 {
-    if (!km || index >= km->count || !keys) {
-        return false;
-    }
-    wsap_keystroke strokes[WSAP_KEYMAP_MAX_CHORD];
-    size_t scount = 0u;
-    if (!wsap_chord_parse(keys, strokes, &scount)) {
-        return false;
-    }
-    wsap_context_expr *expr = NULL;
-    if (context && context[0]) {
-        expr = wsap_context_expr_parse(context, NULL, 0u);
-        if (!expr) {
-            return false;
-        }
-    }
-    bool is_unbind = (!action_name || !action_name[0]);
-    char *new_action = is_unbind ? NULL : dup_str(action_name);
-    char *new_arg = (!is_unbind && arg_json) ? dup_str(arg_json) : NULL;
-    char *new_ctx = (context && context[0]) ? dup_str(context) : NULL;
-    if ((!is_unbind && !new_action) ||
-        (!is_unbind && arg_json && !new_arg) ||
-        (context && context[0] && !new_ctx)) {
-        free(new_action);
-        free(new_arg);
-        free(new_ctx);
-        wsap_context_expr_free(expr);
-        return false;
-    }
-
-    wsap_km_entry *e = &km->entries[index];
-    bool was_user = e->binding.is_user;
-    free_km_entry(e);
-    memcpy(e->binding.strokes, strokes, scount * sizeof(wsap_keystroke));
-    e->binding.stroke_count = scount;
-    e->binding.action_id = is_unbind ? WSAP_ACT_NONE : wsap_action_find(new_action);
-    e->binding.action_name = new_action;
-    e->binding.arg_json = new_arg;
-    e->binding.context = new_ctx;
-    e->binding.is_unbind = is_unbind;
-    e->binding.is_user = was_user;
-    e->ctx_expr = expr;
+    if (!km || index >= km->count) return false;
+    /* Build the replacement before releasing any borrowed strings from the old
+     * entry. Move it back to the same index to preserve shortcut precedence. */
+    if (!wsap_keymap_add_binding(km, context, keys, action_name, arg_json,
+                                 km->entries[index].binding.is_user, NULL)) return false;
+    free_km_entry(&km->entries[index]);
+    km->entries[index] = km->entries[--km->count];
     return true;
 }
 
@@ -1941,119 +1787,103 @@ bool wsap_keymap_remove_binding(wsap_keymap *km, size_t index)
     return true;
 }
 
+bool wsap_keymap_update_user_binding(wsap_keymap *km, size_t index, const char *context,
+                                    const char *keys, const char *action_name, size_t *out_index)
+{
+    const wsap_keybinding *current = wsap_keymap_get(km, index);
+    if (!current) return false;
+    const char *args = action_name && current->action_name && !strcmp(action_name, current->action_name)
+        ? current->arg_json : NULL;
+    size_t target = index;
+    if (current->is_user) {
+        if (!keys) {
+            if (!wsap_keymap_remove_binding(km, index)) return false;
+            target = SIZE_MAX;
+        } else if (!wsap_keymap_edit_binding(km, index, context, keys, action_name, args)) {
+            return false;
+        }
+    } else {
+        /* Defaults load before user entries. A moved shortcut needs an explicit
+         * unbind at its old location so it stays disabled after a reload. */
+        char original[256];
+        if (wsap_binding_format_keys(current->strokes, current->stroke_count,
+                                     original, sizeof(original)) >= sizeof(original)) return false;
+        const char *old_context = current->context;
+        if (keys && !wsap_keymap_add_binding(km, context, keys, action_name, args, true, &target))
+            return false;
+        if (!keys || !same_chord_and_context(&km->entries[index].binding, &km->entries[target].binding)) {
+            size_t unbind;
+            if (!wsap_keymap_add_binding(km, old_context, original, NULL, NULL, true, &unbind)) {
+                if (keys) wsap_keymap_remove_binding(km, target);
+                return false;
+            }
+            if (keys) {
+                /* The last matching entry wins. The new context can overlap
+                 * the old one, so the replacement must follow the unbind. */
+                wsap_km_entry replacement = km->entries[target];
+                km->entries[target] = km->entries[unbind];
+                km->entries[unbind] = replacement;
+            }
+            target = unbind;
+        }
+    }
+    if (out_index) *out_index = target;
+    return true;
+}
+
+static yyjson_mut_val *binding_value(yyjson_mut_doc *doc, const wsap_keybinding *binding)
+{
+    if (binding->is_unbind) return yyjson_mut_null(doc);
+    if (!binding->arg_json || !binding->arg_json[0])
+        return yyjson_mut_strcpy(doc, binding->action_name);
+    yyjson_doc *args = yyjson_read(binding->arg_json, strlen(binding->arg_json), 0u);
+    if (!args) return NULL;
+    yyjson_mut_val *copy = yyjson_val_mut_copy(doc, yyjson_doc_get_root(args));
+    yyjson_doc_free(args);
+    yyjson_mut_val *array = yyjson_mut_arr(doc);
+    if (!array || !copy || !yyjson_mut_arr_add_strcpy(doc, array, binding->action_name) ||
+        !yyjson_mut_arr_append(array, copy)) return NULL;
+    return array;
+}
+
 bool wsap_keymap_save_user(const wsap_keymap *km, const char *path)
 {
-    if (!km || !path || !path[0]) {
-        return false;
-    }
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc) {
-        return false;
-    }
-    yyjson_mut_val *root = yyjson_mut_arr(mdoc);
-    yyjson_mut_doc_set_root(mdoc, root);
-
-    const char **contexts = NULL;
-    yyjson_mut_val **binding_objs = NULL;
-    size_t group_count = 0u;
-    size_t group_cap = 0u;
-    yyjson_doc **arg_docs = NULL;
-    size_t arg_doc_count = 0u;
-    bool ok = true;
-
-    for (size_t i = 0u; i < km->count; i++) {
+    if (!km || !path || !path[0]) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *root = yyjson_mut_arr(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    bool ok = root != NULL;
+    const char *previous = NULL;
+    yyjson_mut_val *bindings = NULL;
+    for (size_t i = 0; ok && i < km->count; i++) {
         const wsap_keybinding *b = &km->entries[i].binding;
-        if (!b->is_user) {
-            continue;
-        }
+        if (!b->is_user) continue;
         const char *ctx = b->context ? b->context : "";
-        yyjson_mut_val *bobj = NULL;
-        for (size_t g = 0u; g < group_count; g++) {
-            if (strcmp(contexts[g], ctx) == 0) {
-                bobj = binding_objs[g];
-                break;
-            }
-        }
-        if (!bobj) {
-            if (group_count == group_cap) {
-                size_t ncap = group_cap ? group_cap * 2u : 8u;
-                const char **nc = realloc(contexts, ncap * sizeof(*nc));
-                if (nc) {
-                    contexts = nc;
-                }
-                yyjson_mut_val **nb = realloc(binding_objs, ncap * sizeof(*nb));
-                if (nb) {
-                    binding_objs = nb;
-                }
-                if (!nc || !nb) {
-                    ok = false;
-                    break;
-                }
-                group_cap = ncap;
-            }
-            yyjson_mut_val *group = yyjson_mut_obj(mdoc);
-            if (ctx[0]) {
-                yyjson_mut_obj_add_strcpy(mdoc, group, "context", ctx);
-            }
-            bobj = yyjson_mut_obj(mdoc);
-            yyjson_mut_obj_add_val(mdoc, group, "bindings", bobj);
-            yyjson_mut_arr_append(root, group);
-            contexts[group_count] = ctx;
-            binding_objs[group_count] = bobj;
-            group_count++;
-        }
-
         char keys[256];
-        wsap_binding_format_keys(b->strokes, b->stroke_count, keys, sizeof(keys));
-        yyjson_mut_val *val = NULL;
-        if (b->is_unbind) {
-            val = yyjson_mut_null(mdoc);
-        } else if (b->arg_json && b->arg_json[0]) {
-            yyjson_doc *adoc = yyjson_read(b->arg_json, strlen(b->arg_json), 0u);
-            val = yyjson_mut_arr(mdoc);
-            yyjson_mut_arr_add_strcpy(mdoc, val, b->action_name ? b->action_name : "");
-            if (adoc) {
-                yyjson_doc **nd = realloc(arg_docs, (arg_doc_count + 1u) * sizeof(*nd));
-                if (!nd) {
-                    yyjson_doc_free(adoc);
-                    ok = false;
-                    break;
-                }
-                arg_docs = nd;
-                arg_docs[arg_doc_count++] = adoc;
-                yyjson_mut_val *copied = yyjson_val_mut_copy(mdoc, yyjson_doc_get_root(adoc));
-                if (!copied || !yyjson_mut_arr_append(val, copied)) {
-                    ok = false;
-                    break;
-                }
-            }
-        } else {
-            val = yyjson_mut_strcpy(mdoc, b->action_name ? b->action_name : "");
-        }
-        yyjson_mut_val *kval = yyjson_mut_strcpy(mdoc, keys);
-        if (!kval || !val || !yyjson_mut_obj_add(bobj, kval, val)) {
+        if (wsap_binding_format_keys(b->strokes, b->stroke_count, keys, sizeof(keys)) >= sizeof(keys)) {
             ok = false;
             break;
         }
-    }
-
-    if (ok) {
-        size_t out_len = 0u;
-        char *json = yyjson_mut_write(mdoc, YYJSON_WRITE_PRETTY_TWO_SPACES, &out_len);
-        if (!json) {
-            ok = false;
-        } else {
-            ok = write_file_atomic(path, json, out_len);
-            free(json);
+        /* Later matches take precedence. Merging separate groups changes that
+         * order, and duplicate keys in one object can disappear in JSON tools. */
+        if (!previous || strcmp(previous, ctx) || yyjson_mut_obj_get(bindings, keys)) {
+            yyjson_mut_val *group = yyjson_mut_obj(doc);
+            bindings = yyjson_mut_obj(doc);
+            if (!group || !bindings ||
+                (ctx[0] && !yyjson_mut_obj_add_strcpy(doc, group, "context", ctx)) ||
+                !yyjson_mut_obj_add_val(doc, group, "bindings", bindings) ||
+                !yyjson_mut_arr_append(root, group)) {
+                ok = false;
+                break;
+            }
+            previous = ctx;
         }
+        yyjson_mut_val *key = yyjson_mut_strcpy(doc, keys);
+        yyjson_mut_val *value = binding_value(doc, b);
+        ok = key && value && yyjson_mut_obj_add(bindings, key, value);
     }
-
-    for (size_t i = 0u; i < arg_doc_count; i++) {
-        yyjson_doc_free(arg_docs[i]);
-    }
-    free(arg_docs);
-    free(contexts);
-    free(binding_objs);
-    yyjson_mut_doc_free(mdoc);
+    if (ok) ok = wsap_config_write_json(path, doc);
+    yyjson_mut_doc_free(doc);
     return ok;
 }

@@ -236,7 +236,8 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
 /* Returns the total number of stored bindings in km. */
 size_t wsap_keymap_count(const wsap_keymap *km);
 
-/* Returns a borrowed pointer to the binding at index, or NULL out of range. */
+/* Returns the binding at index, borrowed until the next change to km.
+ * Returns NULL when index is out of range. */
 const wsap_keybinding *wsap_keymap_get(const wsap_keymap *km, size_t index);
 
 /* Returns the number of parse errors recorded across loaded keymap sources. */
@@ -251,15 +252,17 @@ const char *wsap_keymap_unknown_name(const wsap_keymap *km, size_t index);
 /* Returns the number of excluded proprietary/cloud bindings skipped on load. */
 size_t wsap_keymap_skipped_excluded_count(const wsap_keymap *km);
 
-/* Finds indices of active non-unbind bindings sharing identical chord strokes
- * and context string. Writes up to max_out indices and returns total found. */
+/* Finds conflicts between defaults or between user bindings with identical
+ * strokes and context. Skips unbinds and overridden defaults. Writes up to
+ * max_out indices and returns the total found. */
 size_t wsap_keymap_find_conflicts(const wsap_keymap *km,
                                   size_t *out_indices,
                                   size_t max_out);
 
 /* Filters binding indices by case-insensitive substring match against action,
  * key text, or context, optionally restricting results to conflicting bindings.
- * Writes up to max_out indices and returns total matching bindings. */
+ * Omits defaults that a user binding overrides in the same context. Writes up
+ * to max_out indices and returns the total number of matches. */
 size_t wsap_keymap_filter(const wsap_keymap *km,
                           const char *query,
                           bool conflicts_only,
@@ -268,7 +271,7 @@ size_t wsap_keymap_filter(const wsap_keymap *km,
 
 /* Appends a binding to km. Pass NULL or "" for action_name to create an unbind
  * entry. Writes the new index to *out_index when non-NULL. Returns false on
- * invalid keys, invalid context syntax, or allocation failure. */
+ * invalid keys, an unknown action, invalid context syntax, or allocation failure. */
 bool wsap_keymap_add_binding(wsap_keymap *km,
                              const char *context,
                              const char *keys,
@@ -290,7 +293,15 @@ bool wsap_keymap_edit_binding(wsap_keymap *km,
  * false when index is out of range. */
 bool wsap_keymap_remove_binding(wsap_keymap *km, size_t index);
 
-/* Writes all user bindings in km to path as formatted JSON grouped by context.
+/* Applies a user edit to the binding at index. Pass NULL for keys to delete
+ * the binding. A default stays in the map under a user override or unbind.
+ * Retains arguments when the action stays the same. On success, writes the
+ * resulting user index to out_index if supplied, or SIZE_MAX after removing
+ * a user entry. Returns false without changes on invalid input or failure. */
+bool wsap_keymap_update_user_binding(wsap_keymap *km, size_t index, const char *context,
+                                    const char *keys, const char *action_name, size_t *out_index);
+
+/* Writes user bindings in order, grouping adjacent bindings by context.
  * Creates parent directories if missing. Returns false on I/O or JSON failure. */
 bool wsap_keymap_save_user(const wsap_keymap *km, const char *path);
 

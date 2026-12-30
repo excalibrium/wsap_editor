@@ -280,6 +280,7 @@ void wsap_symbol_preview_update(wui_tk_widget *widget, const wsap_picker_entry *
     if (!widget) return;
     symbol_preview *p = WUI_TK_CONTAINER_OF(widget, symbol_preview, widget);
     const wsap_ide *ide = p->ide;
+    wsap_scrollbar_reset(&p->scrollbar, widget);
     p->count = 0;
     p->scroll = 0;
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -346,12 +347,21 @@ static float preview_offset(const symbol_preview *p, float height, float delta)
     return wui_tk_clamp_f(wui_tk_clamp_f(center, 0, max) + delta, 0, max);
 }
 
+static void preview_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
+{
+    symbol_preview *p = WUI_TK_CONTAINER_OF(widget, symbol_preview, widget);
+    float offset = preview_offset(p, bounds.height, p->scroll);
+    if (bounds.height > 0) p->scroll = offset - preview_offset(p, bounds.height, 0);
+    wsap_scrollbar_layout_vertical(&p->scrollbar, widget, bounds,
+                                   p->count * preview_line_height(p), offset);
+}
+
 static bool preview_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
     symbol_preview *p = WUI_TK_CONTAINER_OF(widget, symbol_preview, widget);
     if (!event->raw) return false;
     float h = wui_tk_custom_bounds(widget).height;
-    float offset = preview_offset(p, h, p->scroll);
+    double offset = preview_offset(p, h, p->scroll);
     if (wsap_scrollbar_event(&p->scrollbar, widget, event->raw, &offset)) {
         p->scroll = offset - preview_offset(p, h, 0);
         return true;
@@ -433,6 +443,7 @@ static void preview_destroy(wui_tk_widget *widget)
 
 static const wui_tk_widget_ops PREVIEW_OPS = {
     .name = "wsap_symbol_preview",
+    .layout = preview_layout,
     .paint = preview_paint,
     .event = preview_event,
     .destroy = preview_destroy,
