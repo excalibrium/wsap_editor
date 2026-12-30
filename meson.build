@@ -239,6 +239,9 @@ endif
 install_subdir('assets/keymaps', install_dir: get_option('datadir') / 'wsap_editor')
 install_data('assets/icons/LICENSE', 'assets/icons/NOTICE.md',
              install_dir: get_option('datadir') / 'wsap_editor' / 'icons')
+if has_vulkan
+    install_data('assets/70-wsap-editor.conf', install_dir: get_option('datadir') / 'drirc.d')
+endif
 
 summary({
     'wui_tk': true,
