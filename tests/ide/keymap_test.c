@@ -339,6 +339,39 @@ static void test_move_default_context(const char *root)
     wsap_keymap_destroy(km);
 }
 
+static void test_context_lifetime(void)
+{
+    const char *src =
+        "[{\"context\":\"Editor && !Menu\",\"bindings\":{"
+        "\"ctrl-a\":\"editor::Copy\",\"ctrl-b\":[\"editor::Cut\",{\"line\":true}],"
+        "\"ctrl-c\":\"editor::Paste\"}},{\"bindings\":{\"ctrl-d\":\"editor::Undo\"}}]";
+    wsap_keymap *km = wsap_keymap_create();
+    assert(km && wsap_keymap_load_memory(km, src, strlen(src), true, NULL, 0));
+    assert(wsap_keymap_count(km) == 4);
+    assert(wsap_keymap_remove_binding(km, 0));
+    const wsap_keybinding *b = wsap_keymap_get(km, 0);
+    assert(b && !strcmp(b->context, "Editor && !Menu"));
+    assert(wsap_keymap_edit_binding(km, 0, b->context, "ctrl-s", b->action_name, b->arg_json));
+    const char *flags[] = { "Editor", "Menu" };
+    wsap_context_env env = { .flags = flags, .flag_count = 1 };
+    wsap_key_match m;
+    wsap_keystroke ks;
+    assert(wsap_keystroke_parse("ctrl-s", &ks));
+    assert(wsap_keymap_resolve(km, NULL, 0, &ks, &env, &m, NULL, 0, NULL) == WSAP_KEY_MATCH);
+    assert(!strcmp(m.arg_json, "{\"line\":true}"));
+    assert(!strcmp(m.action_name, "editor::Cut"));
+    assert(wsap_keymap_remove_binding(km, 0));
+    assert(wsap_keystroke_parse("ctrl-c", &ks));
+    assert(wsap_keymap_resolve(km, NULL, 0, &ks, &env, &m, NULL, 0, NULL) == WSAP_KEY_MATCH);
+    assert(!strcmp(m.context, "Editor && !Menu"));
+    env.flag_count = 2;
+    assert(wsap_keymap_resolve(km, NULL, 0, &ks, &env, &m, NULL, 0, NULL) == WSAP_KEY_NONE);
+    assert(wsap_keystroke_parse("ctrl-d", &ks));
+    assert(wsap_keymap_resolve(km, NULL, 0, &ks, &env, &m, NULL, 0, NULL) == WSAP_KEY_MATCH);
+    assert(!m.context);
+    wsap_keymap_destroy(km);
+}
+
 static void test_load_defaults(void)
 {
     wsap_keymap *km = wsap_keymap_create();
@@ -374,6 +407,7 @@ int main(void)
     test_resolve_unbind_hints_and_save(root);
     test_user_overrides(root);
     test_move_default_context(root);
+    test_context_lifetime();
     test_load_defaults();
     test_temp_dir_remove(root);
     printf("keymap_test: PASS\n");

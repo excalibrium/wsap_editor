@@ -135,9 +135,9 @@ typedef struct wsap_keybinding {
     wsap_keystroke strokes[WSAP_KEYMAP_MAX_CHORD];
     size_t stroke_count;
     wsap_action_id action_id;
-    char *action_name;
+    const char *action_name;
     char *arg_json;
-    char *context;
+    const char *context;
     bool is_unbind;
     bool is_user;
 } wsap_keybinding;

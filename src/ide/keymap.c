@@ -42,6 +42,8 @@ typedef struct wsap_ctx_node {
 
 struct wsap_context_expr {
     wsap_ctx_node *root;
+    size_t refs;
+    char source[];
 };
 
 typedef struct wsap_km_entry {
@@ -957,35 +959,35 @@ wsap_context_expr *wsap_context_expr_parse(const char *expr,
         .failed = false,
     };
     ctx_next(&p);
-    if (p.tok == TOK_EOF && !p.failed) {
-        free(p.text);
-        wsap_context_expr *out = calloc(1u, sizeof(*out));
-        return out;
-    }
-    wsap_ctx_node *root = parse_or(&p);
+    bool empty = p.tok == TOK_EOF;
+    wsap_ctx_node *root = empty ? NULL : parse_or(&p);
     if (!p.failed && p.tok != TOK_EOF) {
         ctx_node_free(root);
         root = NULL;
         ctx_fail(&p, "unexpected trailing token in context expression");
     }
     free(p.text);
-    if (p.failed || !root) {
+    if (p.failed || (!root && !empty)) {
         ctx_node_free(root);
         return NULL;
     }
-    wsap_context_expr *out = malloc(sizeof(*out));
+    size_t length = strlen(expr) + 1;
+    wsap_context_expr *out = length <= SIZE_MAX - sizeof(*out)
+        ? malloc(sizeof(*out) + length) : NULL;
     if (!out) {
         ctx_node_free(root);
         set_err(err_buf, err_buf_size, "out of memory");
         return NULL;
     }
     out->root = root;
+    out->refs = 1;
+    memcpy(out->source, expr, length);
     return out;
 }
 
 void wsap_context_expr_free(wsap_context_expr *expr)
 {
-    if (!expr) {
+    if (!expr || --expr->refs) {
         return;
     }
     ctx_node_free(expr->root);
@@ -1141,9 +1143,7 @@ wsap_keymap *wsap_keymap_create(void)
 
 static void free_km_entry(wsap_km_entry *e)
 {
-    free(e->binding.action_name);
     free(e->binding.arg_json);
-    free(e->binding.context);
     wsap_context_expr_free(e->ctx_expr);
     memset(e, 0, sizeof(*e));
 }
@@ -1190,63 +1190,38 @@ static void record_unknown_action(wsap_keymap *km, const char *name)
     km->unknown_names[km->unknown_count++] = copy;
 }
 
-static bool append_entry(wsap_keymap *km,
-                         const wsap_keystroke strokes[WSAP_KEYMAP_MAX_CHORD],
-                         size_t stroke_count,
-                         wsap_action_id action_id,
-                         const char *action_name,
-                         const char *arg_json,
-                         const char *context,
-                         wsap_context_expr *ctx_expr,
-                         bool is_unbind,
-                         bool is_user,
+/* Each binding shares the parsed context of its JSON block and borrows
+ * the registered action name. Success transfers ownership of arg_json. */
+static bool append_entry(wsap_keymap *km, const wsap_keystroke *strokes,
+                         size_t stroke_count, wsap_action_id action_id,
+                         char *arg_json, wsap_context_expr *expr, bool is_user,
                          size_t *out_index)
 {
     if (km->count == km->cap) {
+        if (km->cap > SIZE_MAX / sizeof(*km->entries) / 2) return false;
         size_t ncap = km->cap ? km->cap * 2u : 128u;
         wsap_km_entry *ne = realloc(km->entries, ncap * sizeof(*ne));
-        if (!ne) {
-            wsap_context_expr_free(ctx_expr);
-            return false;
-        }
+        if (!ne) return false;
         km->entries = ne;
         km->cap = ncap;
     }
+    const wsap_action_info *info = wsap_action_get(action_id);
     wsap_km_entry *e = &km->entries[km->count];
-    memset(e, 0, sizeof(*e));
+    *e = (wsap_km_entry){
+        .binding = {
+            .stroke_count = stroke_count,
+            .action_id = action_id,
+            .action_name = info ? info->name : NULL,
+            .arg_json = arg_json,
+            .context = expr ? expr->source : NULL,
+            .is_unbind = action_id == WSAP_ACT_NONE,
+            .is_user = is_user,
+        },
+        .ctx_expr = expr,
+    };
+    if (expr) ++expr->refs;
     memcpy(e->binding.strokes, strokes, stroke_count * sizeof(wsap_keystroke));
-    e->binding.stroke_count = stroke_count;
-    e->binding.action_id = action_id;
-    e->binding.is_unbind = is_unbind;
-    e->binding.is_user = is_user;
-    if (action_name && action_name[0]) {
-        e->binding.action_name = dup_str(action_name);
-        if (!e->binding.action_name) {
-            wsap_context_expr_free(ctx_expr);
-            return false;
-        }
-    }
-    if (arg_json) {
-        e->binding.arg_json = dup_str(arg_json);
-        if (!e->binding.arg_json) {
-            free(e->binding.action_name);
-            wsap_context_expr_free(ctx_expr);
-            return false;
-        }
-    }
-    if (context && context[0]) {
-        e->binding.context = dup_str(context);
-        if (!e->binding.context) {
-            free(e->binding.action_name);
-            free(e->binding.arg_json);
-            wsap_context_expr_free(ctx_expr);
-            return false;
-        }
-    }
-    e->ctx_expr = ctx_expr;
-    if (out_index) {
-        *out_index = km->count;
-    }
+    if (out_index) *out_index = km->count;
     km->count++;
     return true;
 }
@@ -1287,6 +1262,7 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
     size_t idx = 0u;
     size_t max = 0u;
     yyjson_val *block = NULL;
+    wsap_context_expr *expr = NULL;
     yyjson_arr_foreach(root, idx, max, block) {
         if (!yyjson_is_obj(block)) {
             km->parse_errors++;
@@ -1298,19 +1274,17 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
             km->parse_errors++;
             continue;
         }
-        if (ctx_str && ctx_str[0]) {
-            wsap_context_expr *probe = wsap_context_expr_parse(ctx_str, err_buf, err_buf_size);
-            if (!probe) {
-                km->parse_errors++;
-                continue;
-            }
-            wsap_context_expr_free(probe);
-        }
-
         yyjson_val *bindings = yyjson_obj_get(block, "bindings");
         if (!yyjson_is_obj(bindings)) {
             km->parse_errors++;
             continue;
+        }
+        if (ctx_str && ctx_str[0]) {
+            expr = wsap_context_expr_parse(ctx_str, err_buf, err_buf_size);
+            if (!expr) {
+                km->parse_errors++;
+                continue;
+            }
         }
 
         size_t bidx = 0u;
@@ -1351,30 +1325,24 @@ bool wsap_keymap_load_memory(wsap_keymap *km,
                 }
             }
 
-            wsap_context_expr *expr = NULL;
-            if (ctx_str && ctx_str[0]) {
-                expr = wsap_context_expr_parse(ctx_str, NULL, 0u);
-                if (!expr) goto allocation_failed;
-            }
             char *arg_json = NULL;
             if (argc == 2) {
                 arg_json = yyjson_val_write_opts(yyjson_arr_get(vval, 1), 0, NULL, NULL, NULL);
-                if (!arg_json) {
-                    wsap_context_expr_free(expr);
-                    goto allocation_failed;
-                }
+                if (!arg_json) goto allocation_failed;
             }
-            bool added = append_entry(km, strokes, scount, aid, action_name,
-                                      arg_json, ctx_str, expr, is_unbind,
-                                      is_user, NULL);
-            free(arg_json);
-            if (!added) goto allocation_failed;
+            if (!append_entry(km, strokes, scount, aid, arg_json, expr, is_user, NULL)) {
+                free(arg_json);
+                goto allocation_failed;
+            }
         }
+        wsap_context_expr_free(expr);
+        expr = NULL;
     }
 
     yyjson_doc_free(doc);
     return true;
 allocation_failed:
+    wsap_context_expr_free(expr);
     yyjson_doc_free(doc);
     set_err(err_buf, err_buf_size, "out of memory");
     return false;
@@ -1751,9 +1719,12 @@ bool wsap_keymap_add_binding(wsap_keymap *km,
             return false;
         }
     }
-    return append_entry(km, strokes, scount, aid, is_unbind ? NULL : action_name,
-                        is_unbind ? NULL : arg_json, context, expr, is_unbind,
-                        is_user, out_index);
+    char *args = !is_unbind && arg_json ? dup_str(arg_json) : NULL;
+    bool ok = (is_unbind || !arg_json || args) &&
+        append_entry(km, strokes, scount, aid, args, expr, is_user, out_index);
+    wsap_context_expr_free(expr);
+    if (!ok) free(args);
+    return ok;
 }
 
 bool wsap_keymap_edit_binding(wsap_keymap *km,
