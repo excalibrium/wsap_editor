@@ -6,6 +6,10 @@
 /* Converts UTF-8 to UTF-16. The caller frees the result. Invalid text fails. */
 wchar_t *wsap_wide(const char *text);
 
+/* Converts a filesystem path, using an extended absolute path for long names.
+ * The caller owns the result. Relative symlink targets must use wsap_wide. */
+wchar_t *wsap_native_path(const char *path);
+
 /* Converts UTF-16 to UTF-8. The caller frees the result. Invalid text fails. */
 char *wsap_utf8(const wchar_t *text);
 

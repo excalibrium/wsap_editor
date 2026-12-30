@@ -10,12 +10,49 @@
 
 static HANDLE file_handle(const char *path, DWORD access_flags, DWORD create, DWORD attrs)
 {
-    wchar_t *wide = wsap_wide(path);
+    wchar_t *wide = wsap_native_path(path);
     if (!wide) return INVALID_HANDLE_VALUE;
     HANDLE file = CreateFileW(wide, access_flags, SHARE_ALL, NULL, create, attrs, NULL);
     DWORD error = GetLastError();
     free(wide);
     if (file == INVALID_HANDLE_VALUE) wsap_file_error(error);
+    return file;
+}
+
+int wsap_mkdir(const char *path)
+{
+    wchar_t *wide = wsap_native_path(path);
+    if (!wide) return -1;
+    int rc = _wmkdir(wide);
+    free(wide);
+    return rc;
+}
+
+int wsap_remove(const char *path, int directory)
+{
+    wchar_t *wide = wsap_native_path(path);
+    if (!wide) return -1;
+    int rc = directory ? _wrmdir(wide) : _wunlink(wide);
+    free(wide);
+    return rc;
+}
+
+int wsap_access(const char *path, int mode)
+{
+    wchar_t *wide = wsap_native_path(path);
+    if (!wide) return -1;
+    int rc = _waccess(wide, mode);
+    free(wide);
+    return rc;
+}
+
+FILE *wsap_fopen(const char *path, const char *mode)
+{
+    wchar_t *wide = wsap_native_path(path), flags[32];
+    FILE *file = NULL;
+    if (wide && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, mode, -1, flags, ARRAYSIZE(flags)))
+        file = _wfopen(wide, flags);
+    free(wide);
     return file;
 }
 
@@ -96,7 +133,7 @@ int wsap_fstat(int fd, struct wsap_stat *st)
 
 int wsap_rename(const char *from, const char *to)
 {
-    wchar_t *src = wsap_wide(from), *dst = wsap_wide(to);
+    wchar_t *src = wsap_native_path(from), *dst = wsap_native_path(to);
     int rc = -1;
     if (src && dst)
         rc = MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
@@ -186,7 +223,7 @@ DIR *opendir(const char *path)
     if (pattern[n - 1] != '/' && pattern[n - 1] != '\\') pattern[n++] = '/';
     pattern[n++] = '*';
     pattern[n] = '\0';
-    wchar_t *wide = wsap_wide(pattern);
+    wchar_t *wide = wsap_native_path(pattern);
     if (!wide) return NULL;
     DIR *dir = malloc(sizeof(*dir));
     if (dir) {
@@ -267,9 +304,12 @@ ssize_t readlink(const char *path, char *out, size_t cap)
 
 int symlink(const char *target, const char *path)
 {
-    wchar_t *name = wsap_wide(path), *value = wsap_wide(target);
+    wchar_t *name = wsap_native_path(path), *value = wsap_wide(target);
     int rc = -1;
     if (name && value) {
+        /* NTFS stores the literal relative target, including separators. */
+        for (wchar_t *p = value; *p; ++p)
+            if (*p == L'/') *p = L'\\';
         DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
         DWORD attrs = GetFileAttributesW(value);
         if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY))

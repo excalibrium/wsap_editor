@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <wchar.h>
 
 wchar_t *wsap_wide(const char *text)
 {
@@ -18,6 +19,35 @@ wchar_t *wsap_wide(const char *text)
         return NULL;
     }
     return wide;
+}
+
+wchar_t *wsap_native_path(const char *path)
+{
+    wchar_t *wide = wsap_wide(path);
+    if (!wide) return NULL;
+    for (wchar_t *p = wide; *p; ++p)
+        if (*p == L'/') *p = L'\\';
+    if (wcslen(wide) < MAX_PATH - 12 || !wcsncmp(wide, L"\\\\?\\", 4))
+        return wide;
+
+    /* The extended path prefix disables normalization. Resolve . and .. first. */
+    DWORD required = GetFullPathNameW(wide, 0, NULL, NULL);
+    wchar_t *out = required ? malloc(((size_t)required + 8) * sizeof(*out)) : NULL;
+    DWORD n = out ? GetFullPathNameW(wide, required, out + 8, NULL) : 0;
+    free(wide);
+    if (!n || n >= required) {
+        free(out);
+        errno = ENAMETOOLONG;
+        return NULL;
+    }
+    if (out[8] == L'\\' && out[9] == L'\\') {
+        memmove(out + 8, out + 10, (n - 1) * sizeof(*out));
+        memcpy(out, L"\\\\?\\UNC\\", 8 * sizeof(*out));
+    } else {
+        memmove(out + 4, out + 8, (n + 1) * sizeof(*out));
+        memcpy(out, L"\\\\?\\", 4 * sizeof(*out));
+    }
+    return out;
 }
 
 char *wsap_utf8(const wchar_t *text)

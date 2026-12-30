@@ -368,10 +368,14 @@ int main(void)
     assert(stat(add_path, &prev_st) == 0);
     test_write_string(add_path, "class FreshEditedSymbol:\n    pass\n");
     struct timespec bumped[2];
+#ifdef _WIN32
+    bumped[0].tv_sec = prev_st.st_mtim.tv_sec + 2;
+#else
     bumped[0].tv_sec = prev_st.st_mtime + 2;
+#endif
     bumped[0].tv_nsec = 123456789;
     bumped[1] = bumped[0];
-    assert(utimensat(AT_FDCWD, add_path, bumped, 0) == 0);
+    assert(test_set_times(add_path, bumped) == 0);
     wsap_symbol_index_invalidate_files(idx);
 
     (void)query_timed_ms(idx, &seq, "FreshEditedSymbol", NULL, &snap);

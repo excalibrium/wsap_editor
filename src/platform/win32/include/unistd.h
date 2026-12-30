@@ -70,10 +70,19 @@ ssize_t pwrite(int fd, const void *buf, size_t len, int64_t offset);
 #define fstat wsap_fstat
 #define open(...) wsap_open(__VA_ARGS__)
 #define rename(from, to) wsap_rename(from, to)
-#define mkdir(path, mode) _mkdir(path)
-#define rmdir _rmdir
-#define access _access
-#define unlink _unlink
+/* Creates a directory from a UTF-8 path. */
+int wsap_mkdir(const char *path);
+/* Removes a file, or an empty directory when directory is nonzero. */
+int wsap_remove(const char *path, int directory);
+/* Checks access using a UTF-8 path, including long filenames. */
+int wsap_access(const char *path, int mode);
+/* Opens a UTF-8 filename with standard CRT mode flags. */
+FILE *wsap_fopen(const char *path, const char *mode);
+#define mkdir(path, mode) wsap_mkdir(path)
+#define rmdir(path) wsap_remove(path, 1)
+#define access(path, mode) wsap_access(path, mode)
+#define unlink(path) wsap_remove(path, 0)
+#define fopen(path, mode) wsap_fopen(path, mode)
 #define fsync _commit
 #define fdopen _fdopen
 #define fileno _fileno

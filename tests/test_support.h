@@ -131,6 +131,11 @@ static inline void test_temp_dir_remove(const char *path)
         }
         assert(rmdir(path) == 0);
     } else {
+#ifdef _WIN32
+        /* Git object files are read-only on Windows. */
+        if (S_ISREG(st.st_mode) && !(st.st_mode & _S_IWRITE))
+            assert(_chmod(path, _S_IREAD | _S_IWRITE) == 0);
+#endif
         assert(unlink(path) == 0);
     }
 }

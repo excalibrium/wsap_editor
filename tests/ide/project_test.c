@@ -84,13 +84,19 @@ static void test_settings_roundtrip(const char *root)
 
     char alias[PATH_MAX];
     test_path_join(alias, sizeof(alias), root, "settings-link.json");
+#ifndef _WIN32
     assert(chmod(cfg, 0640) == 0);
+#endif
     assert(symlink("config/wsap_editor/settings.json", alias) == 0);
     s.tab_size = 6;
     assert(wsap_settings_save_file(&s, alias));
     struct stat st;
     assert(lstat(alias, &st) == 0 && S_ISLNK(st.st_mode));
+#ifdef _WIN32
+    assert(stat(cfg, &st) == 0 && (st.st_mode & _S_IWRITE));
+#else
     assert(stat(cfg, &st) == 0 && (st.st_mode & 0777) == 0640);
+#endif
     assert(unlink(alias) == 0);
     assert(symlink("missing.json", alias) == 0);
     assert(!wsap_settings_save_file(&s, alias));
@@ -388,9 +394,12 @@ static void test_removed_entries(const char *root)
     wsap_project *p = wsap_project_create();
     assert(p && wsap_project_new_file(p, target));
     assert(symlink(target, link) == 0 && wsap_project_trash(p, link));
+    /* Explorer owns the layout of the Windows Recycle Bin. */
+#ifndef _WIN32
     struct stat st;
     assert(lstat(entry, &st) == 0 && S_ISLNK(st.st_mode));
     assert(stat(path, &st) == 0 && st.st_size == 7);
+#endif
     assert(exists(target) && !exists(link));
     assert(symlink("missing", link) == 0 && wsap_project_trash(p, link));
     assert(!exists(link));
@@ -416,10 +425,12 @@ static void test_changed_copies(const char *root)
     char *copy = NULL;
     test_path_join(path, sizeof(path), folder, "unsupported");
     test_path_join(added, sizeof(added), root, "source copy");
+#ifndef _WIN32
     assert(mkfifo(path, 0600) == 0);
     assert(!wsap_project_duplicate(p, source, &copy));
     assert(!copy && !exists(added) && !wsap_project_can_undo(p));
     assert(unlink(path) == 0);
+#endif
     assert(wsap_project_duplicate(p, source, &copy));
     assert(!strcmp(copy, added));
     test_path_join(path, sizeof(path), copy, "inner/sample.txt");
