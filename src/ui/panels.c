@@ -706,10 +706,8 @@ static void panel_extra_destroy_jobs(panel_extra_state *ps)
         wsap_search_job_destroy(ps->search_job);
         ps->search_job = NULL;
     }
-    if (ps->git_job) {
-        wsap_git_async_destroy(ps->git_job);
-        ps->git_job = NULL;
-    }
+    wsap_git_async_destroy(ps->git_job);
+    ps->git_job = NULL;
     ps->search_running = false;
     ps->search_cancelling = false;
 }
@@ -828,35 +826,47 @@ static bool harvest_search_job(wsap_ide *ide, panel_extra_state *ps, bool rebuil
     return true;
 }
 
-static bool harvest_git_job(wsap_ide *ide, panel_extra_state *ps, bool rebuild)
+static const char *git_async_op_label(wsap_git_async_op op)
 {
-    if (!ps || !ps->git_job || !wsap_git_async_is_done(ps->git_job)) {
-        return false;
+    switch (op) {
+    case WSAP_GIT_ASYNC_FETCH: return "Git fetch";
+    case WSAP_GIT_ASYNC_PULL: return "Git pull";
+    case WSAP_GIT_ASYNC_PULL_REBASE: return "Git pull --rebase";
+    case WSAP_GIT_ASYNC_PUSH: return "Git push";
+    case WSAP_GIT_ASYNC_FORCE_PUSH: return "Git force push";
+    default: return "Git sync";
     }
-    wsap_git_async_result res = { 0 };
-    (void)wsap_git_async_finish(ps->git_job, &res);
+}
+
+static const char *git_async_op_busy(wsap_git_async_op op)
+{
+    switch (op) {
+    case WSAP_GIT_ASYNC_FETCH: return "Fetching...";
+    case WSAP_GIT_ASYNC_PULL: return "Pulling...";
+    case WSAP_GIT_ASYNC_PULL_REBASE: return "Pulling (--rebase)...";
+    case WSAP_GIT_ASYNC_PUSH: return "Pushing...";
+    case WSAP_GIT_ASYNC_FORCE_PUSH: return "Force pushing...";
+    default: return "Running Git command...";
+    }
+}
+
+static void finish_git_job(wsap_ide *ide, panel_extra_state *ps)
+{
+    wsap_git_async_result result = { 0 };
+    if (!wsap_git_async_finish(ps->git_job, &result)) return;
     ps->git_job = NULL;
-
-    const char *ok_msg = "Git sync complete";
-    const char *fail_msg = "Git command failed";
-    switch (res.op) {
-    case WSAP_GIT_ASYNC_FETCH:       ok_msg = "Fetched"; fail_msg = "Fetch failed"; break;
-    case WSAP_GIT_ASYNC_PULL:        ok_msg = "Pulled";  fail_msg = "Pull failed"; break;
-    case WSAP_GIT_ASYNC_PULL_REBASE: ok_msg = "Pulled (rebase)"; fail_msg = "Pull failed"; break;
-    case WSAP_GIT_ASYNC_PUSH:        ok_msg = "Pushed";  fail_msg = "Push failed"; break;
-    case WSAP_GIT_ASYNC_FORCE_PUSH:  ok_msg = "Force pushed"; fail_msg = "Force push failed"; break;
-    default: break;
+    const char *label = git_async_op_label(result.op);
+    char message[320];
+    if (result.err == WSAP_GIT_OK && result.sync.exit_code == 0) {
+        snprintf(message, sizeof(message), "%s succeeded", label);
+    } else if (result.error[0]) {
+        snprintf(message, sizeof(message), "%s failed: %s", label, result.error);
+    } else {
+        snprintf(message, sizeof(message), "%s failed (exit %d)", label, result.sync.exit_code);
     }
-    const char *err_txt = (res.sync.stderr_text && res.sync.stderr_text[0])
-        ? res.sync.stderr_text
-        : (res.error[0] ? res.error : fail_msg);
-    wsap_ide_show_toast(ide, res.err == WSAP_GIT_OK ? ok_msg : err_txt, NULL);
-    wsap_git_sync_result_free(&res.sync);
-
-    if (rebuild) {
-        wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
-    }
-    return true;
+    wsap_git_sync_result_free(&result.sync);
+    wsap_ide_show_toast(ide, message, NULL);
+    wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
 }
 
 static uint64_t panel_ticker_tick(wui_tk_widget *widget, uint64_t now_ms)
@@ -868,7 +878,7 @@ static uint64_t panel_ticker_tick(wui_tk_widget *widget, uint64_t now_ms)
     panel_extra_state *ps = t->ps;
     wsap_ide *ide = ps->ide;
     (void)harvest_search_job(ide, ps, true);
-    (void)harvest_git_job(ide, ps, true);
+    if (ps->git_job && wsap_git_async_is_done(ps->git_job)) finish_git_job(ide, ps);
     if (ps->outline_due_ms == UINT64_MAX) ps->outline_due_ms = now_ms + 150u;
     if (ps->outline_due_ms && ps->outline_due_ms <= now_ms) {
         ps->outline_due_ms = 0;
@@ -3249,6 +3259,29 @@ bool wsap_panels_git_commit(wsap_ide *ide, bool amend, const char *message)
     return true;
 }
 
+void wsap_panels_git_sync(wsap_ide *ide, wsap_git_async_op op)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps || !ide->git) {
+        wsap_ide_show_toast(ide, "No Git repository open", NULL);
+        return;
+    }
+    if (ps->git_job) {
+        wsap_ide_show_toast(ide, "Git remote operation already running", NULL);
+        return;
+    }
+    wake_panel_async_ticker(ide, ps);
+    ps->git_job = wsap_git_async_start(ide->git, op, NULL, NULL);
+    if (!ps->git_job) {
+        wsap_ide_show_toast(ide, "Failed to start Git operation", NULL);
+    } else if (!ps->ticker) {
+        finish_git_job(ide, ps);
+    } else {
+        wsap_ide_show_toast(ide, git_async_op_busy(op), NULL);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
+    }
+}
+
 static void git_commit_cb(wui_tk_button *btn, void *ud)
 {
     wsap_panels_git_commit(ud, wui_tk_button_widget(btn)->userdata != NULL, NULL);
@@ -3258,42 +3291,6 @@ static void git_commit_submit_cb(wui_tk_input *in, void *ud)
 {
     (void)in;
     wsap_panels_git_commit(ud, false, NULL);
-}
-
-static void git_bulk_cb(wui_tk_button *btn, void *ud)
-{
-    wsap_ide *ide = ud;
-    if (!ide->git) {
-        return;
-    }
-    int op = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
-    if (op >= 2) {
-        panel_extra_state *ps = panel_extra_for(ide);
-        if (!ps) {
-            return;
-        }
-        if (ps->git_job) {
-            wsap_ide_show_toast(ide, "Git operation already running", NULL);
-            return;
-        }
-        wsap_git_async_op aop = (op == 2) ? WSAP_GIT_ASYNC_PUSH
-                              : (op == 3) ? WSAP_GIT_ASYNC_PULL
-                              : WSAP_GIT_ASYNC_FETCH;
-        ps->git_job = wsap_git_async_start(ide->git, aop, NULL, NULL);
-        if (ps->git_job) {
-            wake_panel_async_ticker(ide, ps);
-            wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
-            return;
-        }
-        wsap_ide_show_toast(ide, "Failed to start Git operation", NULL);
-        return;
-    }
-    wsap_git_err err = (op == 0) ? wsap_git_stage_all(ide->git)
-                                 : wsap_git_unstage_all(ide->git);
-    if (err != WSAP_GIT_OK) {
-        wsap_ide_show_toast(ide, wsap_git_last_error(ide->git), NULL);
-    }
-    wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
 }
 
 typedef struct git_sec_ctx {
@@ -4147,11 +4144,6 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
     if (!ps) {
         return;
     }
-    (void)harvest_git_job(ide, ps, false);
-    if (ps->git_job) {
-        wake_panel_async_ticker(ide, ps);
-    }
-
     wui_tk_widget *tabs = wui_tk_row_new(parent);
     wui_tk_widget_set_class(tabs, "ide-dock-header");
     add_btn(tabs, "Changes", ide->git_tab == 0 ? "ide-dock-tab ide-git-tab active" : "ide-dock-tab",
@@ -4195,22 +4187,20 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_widget_set_class(actions, "ide-dock-header ide-git-actions");
         add_btn(actions, "Commit", "ide-btn-accent", git_commit_cb, ide, 0u);
         add_btn(actions, "Amend", "ide-btn-compact", git_commit_cb, ide, 1u);
-        add_btn(actions, "Stage All", "ide-btn-compact", git_bulk_cb, ide, 0u);
-        add_btn(actions, "Unstage", "ide-btn-compact", git_bulk_cb, ide, 1u);
+        add_btn(actions, "Stage All", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_STAGE_ALL);
+        add_btn(actions, "Unstage", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_UNSTAGE_ALL);
 
-        bool busy = (ps->git_job != NULL);
-        wsap_git_async_op bop = busy ? wsap_git_async_get_op(ps->git_job) : WSAP_GIT_ASYNC_FETCH;
+        const char *progress = ps->git_job ? git_async_op_busy(wsap_git_async_get_op(ps->git_job)) : NULL;
         wui_tk_widget *sync_row = wui_tk_row_new(parent);
         wui_tk_widget_set_class(sync_row, "ide-dock-header ide-git-actions");
         add_btn(sync_row, "Stash", "ide-btn-compact", git_stash_save_cb, ide, 0u);
-        add_btn(sync_row, (busy && bop == WSAP_GIT_ASYNC_FETCH) ? "Fetching..." : "Fetch",
-                "ide-btn-compact", git_bulk_cb, ide, 4u);
-        add_btn(sync_row, (busy && (bop == WSAP_GIT_ASYNC_PULL || bop == WSAP_GIT_ASYNC_PULL_REBASE))
-                          ? "Pulling..." : "Pull",
-                "ide-btn-compact", git_bulk_cb, ide, 3u);
-        add_btn(sync_row, (busy && (bop == WSAP_GIT_ASYNC_PUSH || bop == WSAP_GIT_ASYNC_FORCE_PUSH))
-                          ? "Pushing..." : "Push",
-                "ide-btn-compact", git_bulk_cb, ide, 2u);
+        if (progress) {
+            wui_tk_label_new(sync_row, progress);
+        } else {
+            add_btn(sync_row, "Fetch", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_FETCH);
+            add_btn(sync_row, "Pull", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_PULL);
+            add_btn(sync_row, "Push", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_PUSH);
+        }
 
         wui_tk_widget *list = wui_tk_column_new(parent);
         wui_tk_widget_set_class(list, "ide-scroll-list ide-wide-list");

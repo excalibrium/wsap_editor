@@ -1213,6 +1213,38 @@ static void assert_git_selection(wsap_ide *ide, const char *expected, bool stage
     assert(!strcmp(path, expected) && selected_staged == staged);
 }
 
+static void test_git_remote_buttons(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX], remote[PATH_MAX];
+    init_git_fixture(root, "local", repo, file);
+    init_git_fixture(root, "remote", remote, file);
+    test_run_tool(repo, (const char *const[]){ "git", "remote", "add", "origin", remote, NULL });
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){1220, 760});
+    wsap_ide_open_folder(&ide, repo);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
+    wui_tk_widget *body = wsap_dock_body_for(&ide, ide.focused_dock);
+    for (int i = 0; i < 2; i++) {
+        if (!i) assert(click_widget(&surface, find_widget_containing(body, "Fetch")));
+        else assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_FETCH, NULL));
+        assert(strstr(ide.toast_text, "Fetching"));
+        assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PULL, NULL));
+        assert(strstr(ide.toast_text, "already running"));
+        for (int tick = 0; tick < 3000 && strstr(ide.toast_text, "already running"); tick++) {
+            nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+            wui_tk_surface_tick(&surface, (uint64_t)(i * 3000 + tick + 1) * 40);
+            wui_tk_surface_prepare(&surface);
+        }
+        assert(strstr(ide.toast_text, "Git fetch succeeded"));
+    }
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
 static void test_git_selection(const char *root)
 {
     char repo[PATH_MAX], file[PATH_MAX], earlier[PATH_MAX];
@@ -2092,6 +2124,7 @@ int main(void)
 #ifdef WSAP_HAS_LIBGIT2
     test_git_history_and_close(root);
     test_git_discard(root);
+    test_git_remote_buttons(root);
     test_git_selection(root);
     test_git_drafts(root);
 #endif

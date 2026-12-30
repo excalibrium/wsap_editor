@@ -84,6 +84,11 @@ bool wsap_panels_git_commit(wsap_ide *ide, bool amend, const char *message);
 void wsap_panels_git_change(wsap_ide *ide, const char *path, bool staged, bool untracked,
                             uint32_t hunk, uint64_t patch_hash, bool discard);
 
+/* Starts a remote Git operation. The panel and command dispatcher share one
+ * job. A mounted UI collects the result on a later frame. Without a surface
+ * this call waits for completion. */
+void wsap_panels_git_sync(wsap_ide *ide, wsap_git_async_op op);
+
 /* Refreshes the Git panel after an action. Navigation actions move the selection
  * in visible section order. WSAP_ACT_NONE preserves the current selection. */
 void wsap_panels_git_refresh(wsap_ide *ide, wsap_action_id action);
