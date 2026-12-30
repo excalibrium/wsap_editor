@@ -4,6 +4,7 @@ compile_commands.json
 .cache/
 .clangd/
 .gdb_history
+.DS_Store
 *.o
 *.a
 *.so
