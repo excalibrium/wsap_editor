@@ -785,6 +785,21 @@ static void check_large_outline(wui_tk_font_session *fonts)
     assert(editor_document_replace(view.doc, 0, 0, source, pos));
     free(source);
     wsap_editor_view_set_lang(&view, WSAP_LANG_C);
+    wui_tk_scene scene = {0};
+    const int tops[] = {line + 1, 1, line + 1};
+    for (size_t i = 0; i < sizeof(tops) / sizeof(*tops); ++i) {
+        view.scroll_y_lines = tops[i];
+        wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        assert(view.sticky_count == 1 && view.sticky_lines[0] == (uint32_t)tops[i] - 1);
+    }
+    assert(editor_document_replace(view.doc, 0, 0, "\n", 1));
+    view.scroll_y_lines = line + 2;
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.sticky_count == 1 && view.sticky_lines[0] == line + 1);
+    assert(editor_document_replace(view.doc, 0, 1, "", 0));
+    wui_tk_scene_destroy(&scene);
     assert(wsap_editor_view_toggle_fold(&view, line));
     assert(editor_folds_hidden(view.folds, line + 1));
     assert(wsap_editor_view_toggle_fold(&view, line));

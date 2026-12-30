@@ -408,20 +408,15 @@ struct wsap_editor_paint_cache {
     uint64_t structure_rev;
     uint32_t structure_line_count;
 
-    /* Cached sorted syntax folds. */
-    uint64_t folds_rev;
-    enum wsap_lang folds_lang;
-    struct wsap_syntax_fold syn_folds[512];
-    size_t syn_fold_count;
+    /* One outline covers the visible gutter and its enclosing scopes. */
+    uint32_t outline_first, outline_after;
+    enum wsap_lang outline_lang;
+    uint32_t *fold_starts;
+    size_t fold_start_count, fold_start_cap;
+    struct wsap_sticky_scope_span *sticky_scopes;
+    size_t sticky_scope_count, sticky_scope_cap;
 
-    /* Cached sticky-scroll scope spans and resolved sticky header lines. */
-    uint64_t sticky_scopes_rev;
-    enum wsap_lang sticky_scopes_lang;
-    struct wsap_sticky_scope_span sticky_scopes[512];
-    size_t sticky_scope_count;
-
-    uint64_t sticky_res_rev;
-    enum wsap_lang sticky_res_lang;
+    bool sticky_valid;
     uint32_t sticky_res_top_line;
     bool sticky_res_top_clipped;
     uint64_t sticky_res_folds_hash;
@@ -527,9 +522,6 @@ static struct wsap_editor_paint_cache *ensure_paint_cache(wsap_editor_view *view
     pc->tok_rev = UINT64_MAX;
     pc->primary_line_rev = UINT64_MAX;
     pc->structure_rev = UINT64_MAX;
-    pc->folds_rev = UINT64_MAX;
-    pc->sticky_scopes_rev = UINT64_MAX;
-    pc->sticky_res_rev = UINT64_MAX;
     view->paint_cache = pc;
     return pc;
 }
@@ -559,6 +551,8 @@ static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
 {
     if (!pc) return;
     free(pc->rows.starts);
+    free(pc->fold_starts);
+    free(pc->sticky_scopes);
     free(pc->minimap_rows);
     free(pc->tok_pool);
     free(pc->gutter_circles);
@@ -973,45 +967,61 @@ static const struct wsap_tok *get_line_tokens_cached(wsap_editor_view *view,
     return pc->tok_pool + slot->offset;
 }
 
-static size_t ensure_syn_folds_cached(wsap_editor_view *view, uint64_t doc_rev,
-                                      const struct wsap_syntax_fold **out_folds)
+static bool is_sticky_scope_kind(uint8_t kind)
 {
-    *out_folds = NULL;
-    if (!view->syntax) return 0u;
-    struct wsap_editor_paint_cache *pc = ensure_paint_cache(view);
-    if (!pc) return 0u;
-    enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-    if (pc->folds_rev != doc_rev || pc->folds_lang != lang) {
-        size_t n = wsap_syntax_folds(view->syntax, pc->syn_folds,
-                                     sizeof(pc->syn_folds) / sizeof(pc->syn_folds[0]));
-        if (n > sizeof(pc->syn_folds) / sizeof(pc->syn_folds[0])) {
-            n = sizeof(pc->syn_folds) / sizeof(pc->syn_folds[0]);
-        }
-        /* Keep sorted ascending by start_line for O(1) cursor scan across visible rows. */
-        bool sorted = true;
-        for (size_t i = 1u; i < n; i++) {
-            if (pc->syn_folds[i].start_line < pc->syn_folds[i - 1u].start_line) {
-                sorted = false;
-                break;
-            }
-        }
-        if (!sorted) {
-            for (size_t i = 1u; i < n; i++) {
-                struct wsap_syntax_fold key = pc->syn_folds[i];
-                size_t j = i;
-                while (j > 0u && pc->syn_folds[j - 1u].start_line > key.start_line) {
-                    pc->syn_folds[j] = pc->syn_folds[j - 1u];
-                    j--;
-                }
-                pc->syn_folds[j] = key;
-            }
-        }
-        pc->syn_fold_count = n;
-        pc->folds_rev = doc_rev;
-        pc->folds_lang = lang;
+    return kind == WSAP_SYM_FUNCTION || kind == WSAP_SYM_METHOD ||
+           kind == WSAP_SYM_STRUCT || kind == WSAP_SYM_ENUM ||
+           kind == WSAP_SYM_CLASS || kind == WSAP_SYM_INTERFACE ||
+           kind == WSAP_SYM_MODULE || kind == WSAP_SYM_HEADING ||
+           kind == WSAP_SYM_SECTION;
+}
+
+static int compare_fold_starts(const void *left, const void *right)
+{
+    uint32_t a = *(const uint32_t *)left, b = *(const uint32_t *)right;
+    return (a > b) - (a < b);
+}
+
+static void ensure_view_outline(wsap_editor_view *view, enum wsap_lang lang,
+                                uint32_t first, uint32_t after)
+{
+    struct wsap_editor_paint_cache *pc = view->paint_cache;
+    if (pc->outline_lang == lang && pc->outline_first <= first &&
+        pc->outline_after >= after) return;
+
+    /* Keep a margin for scrolling without scanning distant subtrees. */
+    first = first > 32 ? first - 32 : 0;
+    after = after <= UINT32_MAX - 32 ? after + 32 : UINT32_MAX;
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(view->syntax, first, after);
+    pc->sticky_valid = false;
+    pc->fold_start_count = pc->sticky_scope_count = 0;
+    pc->outline_after = 0;
+    bool sorted = true;
+    for (size_t i = 0; i < outline.fold_count; ++i) {
+        const struct wsap_syntax_fold *fold = &outline.folds[i];
+        uint32_t start = fold->start_line;
+        if (start < first || start >= after || fold->end_line <= start) continue;
+        size_t n = pc->fold_start_count;
+        if (!pc_grow((void **)&pc->fold_starts, &pc->fold_start_cap, n + 1,
+                     sizeof(*pc->fold_starts))) return;
+        if (n && pc->fold_starts[n - 1] > start) sorted = false;
+        pc->fold_starts[pc->fold_start_count++] = start;
     }
-    *out_folds = pc->syn_folds;
-    return pc->syn_fold_count;
+    if (!sorted)
+        qsort(pc->fold_starts, pc->fold_start_count, sizeof(*pc->fold_starts), compare_fold_starts);
+    for (size_t i = 0; i < outline.symbol_count; ++i) {
+        const struct wsap_symbol *sym = &outline.symbols[i];
+        if (sym->start_line >= after || sym->end_line < first ||
+            sym->end_line <= sym->start_line || !is_sticky_scope_kind(sym->kind)) continue;
+        if (!pc_grow((void **)&pc->sticky_scopes, &pc->sticky_scope_cap,
+                     pc->sticky_scope_count + 1, sizeof(*pc->sticky_scopes))) return;
+        pc->sticky_scopes[pc->sticky_scope_count++] = (struct wsap_sticky_scope_span){
+            .start_line = sym->start_line, .end_line = sym->end_line,
+        };
+    }
+    pc->outline_first = first;
+    pc->outline_after = after;
+    pc->outline_lang = lang;
 }
 
 static bool ensure_ws_dot_strip(wsap_editor_view *view, int dot_sz,
@@ -5588,20 +5598,10 @@ static bool find_signature_param_span(const char *sig, size_t sig_len, int param
     return false;
 }
 
-static bool is_sticky_scope_kind(uint8_t kind)
-{
-    return kind == WSAP_SYM_FUNCTION || kind == WSAP_SYM_METHOD ||
-           kind == WSAP_SYM_STRUCT || kind == WSAP_SYM_ENUM ||
-           kind == WSAP_SYM_CLASS || kind == WSAP_SYM_INTERFACE ||
-           kind == WSAP_SYM_MODULE || kind == WSAP_SYM_HEADING ||
-           kind == WSAP_SYM_SECTION;
-}
-
 static void compute_sticky_scroll(wsap_editor_view *view,
                                   uint32_t total_lines,
                                   int bounds_h,
                                   int lh,
-                                  uint64_t doc_rev,
                                   uint64_t folds_hash)
 {
     struct wsap_editor_paint_cache *pc = view->paint_cache;
@@ -5622,17 +5622,13 @@ static void compute_sticky_scroll(wsap_editor_view *view,
     if (!view->syntax || bounds_h < lh * 8 || top_line >= total_lines ||
         (top_line == 0u && !top_clipped)) {
         /* The resolved header lives in the view, not in a separate cache entry. */
-        if (pc) pc->sticky_res_rev = UINT64_MAX;
+        pc->sticky_valid = false;
         view->sticky_count = 0u;
         view->sticky_height_px = 0;
         view->sticky_hover_idx = -1;
         return;
     }
-    enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-    uint64_t scope_key = pc ? pc->structure_rev : doc_rev;
-    if (pc &&
-        pc->sticky_res_rev == scope_key &&
-        pc->sticky_res_lang == lang &&
+    if (pc->sticky_valid &&
         pc->sticky_res_top_line == top_line &&
         pc->sticky_res_top_clipped == top_clipped &&
         pc->sticky_res_folds_hash == folds_hash &&
@@ -5642,68 +5638,45 @@ static void compute_sticky_scroll(wsap_editor_view *view,
         }
         return;
     }
-    if (pc && (pc->sticky_scopes_rev != scope_key || pc->sticky_scopes_lang != lang)) {
-        struct wsap_symbol syms[512];
-        size_t nsyms = wsap_syntax_symbols(view->syntax, syms, sizeof(syms) / sizeof(syms[0]));
-        if (nsyms > sizeof(syms) / sizeof(syms[0])) {
-            nsyms = sizeof(syms) / sizeof(syms[0]);
-        }
-        size_t nsc = 0u;
-        for (size_t i = 0u; i < nsyms; i++) {
-            if (!is_sticky_scope_kind(syms[i].kind)) continue;
-            if (syms[i].end_line <= syms[i].start_line) continue;
-            pc->sticky_scopes[nsc++] = (struct wsap_sticky_scope_span){
-                .start_line = syms[i].start_line,
-                .end_line = syms[i].end_line,
-            };
-        }
-        pc->sticky_scope_count = nsc;
-        pc->sticky_scopes_rev = scope_key;
-        pc->sticky_scopes_lang = lang;
-    }
-
     uint32_t chosen[3];
     size_t nchosen = 0u;
     bool has_folds = (folds_hash != 0u);
-    if (pc) {
-        for (size_t i = 0u; i < pc->sticky_scope_count; i++) {
-            uint32_t sl = pc->sticky_scopes[i].start_line;
-            uint32_t el = pc->sticky_scopes[i].end_line;
-            if (sl > top_line || (sl == top_line && !top_clipped) || el < top_line) {
-                continue;
-            }
-            if (has_folds && editor_folds_hidden(view->folds, sl)) {
-                continue;
-            }
-            bool dup = false;
-            for (size_t j = 0u; j < nchosen; j++) {
-                if (chosen[j] == sl) { dup = true; break; }
-            }
-            if (dup) continue;
-            if (nchosen < 3u) {
-                size_t pos = nchosen;
-                while (pos > 0u && chosen[pos - 1u] > sl) {
-                    chosen[pos] = chosen[pos - 1u];
-                    pos--;
-                }
-                chosen[pos] = sl;
-                nchosen++;
-            } else if (sl < chosen[2]) {
-                size_t pos = 2u;
-                while (pos > 0u && chosen[pos - 1u] > sl) {
-                    chosen[pos] = chosen[pos - 1u];
-                    pos--;
-                }
-                chosen[pos] = sl;
-            }
+    for (size_t i = 0u; i < pc->sticky_scope_count; i++) {
+        uint32_t sl = pc->sticky_scopes[i].start_line;
+        uint32_t el = pc->sticky_scopes[i].end_line;
+        if (sl > top_line || (sl == top_line && !top_clipped) || el < top_line) {
+            continue;
         }
-        pc->sticky_res_rev = scope_key;
-        pc->sticky_res_lang = lang;
-        pc->sticky_res_top_line = top_line;
-        pc->sticky_res_top_clipped = top_clipped;
-        pc->sticky_res_folds_hash = folds_hash;
-        pc->sticky_res_lh = lh;
+        if (has_folds && editor_folds_hidden(view->folds, sl)) {
+            continue;
+        }
+        bool dup = false;
+        for (size_t j = 0u; j < nchosen; j++) {
+            if (chosen[j] == sl) { dup = true; break; }
+        }
+        if (dup) continue;
+        if (nchosen < 3u) {
+            size_t pos = nchosen;
+            while (pos > 0u && chosen[pos - 1u] > sl) {
+                chosen[pos] = chosen[pos - 1u];
+                pos--;
+            }
+            chosen[pos] = sl;
+            nchosen++;
+        } else if (sl < chosen[2]) {
+            size_t pos = 2u;
+            while (pos > 0u && chosen[pos - 1u] > sl) {
+                chosen[pos] = chosen[pos - 1u];
+                pos--;
+            }
+            chosen[pos] = sl;
+        }
     }
+    pc->sticky_valid = true;
+    pc->sticky_res_top_line = top_line;
+    pc->sticky_res_top_clipped = top_clipped;
+    pc->sticky_res_folds_hash = folds_hash;
+    pc->sticky_res_lh = lh;
     for (size_t i = 0u; i < nchosen; i++) {
         view->sticky_lines[i] = chosen[i];
     }
@@ -6513,12 +6486,13 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
     wsap_editor_view_reparse(view, false);
     if (pcache->structure_rev == UINT64_MAX ||
         pcache->structure_line_count != total_lines) {
+        pcache->outline_after = 0;
         pcache->structure_rev = doc_rev;
         pcache->structure_line_count = total_lines;
         view->structure_deferred = false;
     } else if (edited) {
-        /* To collect folds and scopes, the parser visits the whole text, so
-         * they wait for a pause in typing. */
+        /* Reuse line numbers during a typing burst. A lexer can still
+         * require a full scan to determine the surrounding scopes. */
         view->structure_deferred = true;
         view->structure_due_ms = 0u;
     }
@@ -6735,19 +6709,17 @@ measure_viewport:
         const struct wsap_diff_hunk *hot_hunk = view->gutter_hover_change && view->gutter_hover_line >= 0
             ? change_hunk_at(view, (uint32_t)view->gutter_hover_line) : NULL;
 
-        uint64_t folds_key = pcache->structure_rev;
-        const struct wsap_syntax_fold *syn_folds = NULL;
-        size_t n_syn_folds = view->decor ? 0u : ensure_syn_folds_cached(view, folds_key, &syn_folds);
-        size_t syn_fold_idx = 0u;
-        if (n_syn_folds > 0u) {
-            size_t lo = 0u, hi = n_syn_folds;
-            while (lo < hi) {
-                size_t mid = lo + (hi - lo) / 2u;
-                if (syn_folds[mid].start_line < line) lo = mid + 1u;
-                else hi = mid;
+        if (!view->decor && line < total_lines) {
+            uint64_t stop = (uint64_t)line + max_vis_rows;
+            if (has_any_folds) {
+                uint64_t last = (uint64_t)visual_row_start(rows, line) + sub_start + max_vis_rows;
+                stop = last < rows->total ? (uint64_t)visual_row_line(rows, (uint32_t)last) + 1
+                                          : total_lines;
             }
-            syn_fold_idx = lo;
+            ensure_view_outline(view, cur_lang, line, stop < total_lines ? (uint32_t)stop : total_lines);
         }
+        size_t n_syn_folds = view->decor ? 0 : pcache->fold_start_count;
+        size_t syn_fold_idx = 0;
 
         size_t fold_cand_idx = 0u;
         if (view->fold_candidates && view->fold_candidate_count > 0u) {
@@ -6898,12 +6870,10 @@ measure_viewport:
 
             uint32_t fold_end = 0u;
             bool is_collapsed_fold = has_any_folds && has_fold_starting(view, line, &fold_end);
-            while (syn_fold_idx < n_syn_folds && syn_folds[syn_fold_idx].start_line < line) {
-                syn_fold_idx++;
-            }
-            bool has_syn_fold = (syn_fold_idx < n_syn_folds &&
-                                 syn_folds[syn_fold_idx].start_line == line &&
-                                 syn_folds[syn_fold_idx].end_line > line);
+            while (syn_fold_idx < n_syn_folds && pcache->fold_starts[syn_fold_idx] < line)
+                ++syn_fold_idx;
+            bool has_syn_fold = syn_fold_idx < n_syn_folds &&
+                                pcache->fold_starts[syn_fold_idx] == line;
             while (fold_cand_idx < view->fold_candidate_count &&
                    view->fold_candidates[fold_cand_idx].start_line < line) {
                 fold_cand_idx++;
@@ -7766,7 +7736,7 @@ row_overlays:
     wui_tk_paint_pop_clip(paint);
     if (shift.y) wui_tk_paint_pop_clip(paint);
 
-    compute_sticky_scroll(view, total_lines, bounds.height, lh, doc_rev, folds_hash);
+    compute_sticky_scroll(view, total_lines, bounds.height, lh, folds_hash);
     wui_tk_rect2i primary = wui_tk_rect2i_translate(pcache->primary_rect, shift);
     /* Keep the original byte across successive resize events to avoid drifting
      * toward the start of a long line as each new wrap rounds down. */
