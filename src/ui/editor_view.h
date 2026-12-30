@@ -376,7 +376,6 @@ typedef struct wsap_editor_view {
     /* LSP fold range candidates merged with brace folds. */
     struct wsap_fold_candidate *fold_candidates;
     size_t fold_candidate_count;
-    uint64_t folds_gen;
 
     /* Code minimap visibility, cached premultiplied ARGB32 bitmap, and drag state. */
     bool show_minimap;

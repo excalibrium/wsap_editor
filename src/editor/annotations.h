@@ -76,19 +76,38 @@ struct editor_fold_range {
     const char *label;
 };
 
+/* Stores the collapsed ranges of one view. */
 struct editor_folds;
 
+/* Creates an empty set of folds or returns NULL on allocation failure. */
 struct editor_folds *editor_folds_create(void);
+/* Releases the ranges, their labels, and the set. Accepts NULL. */
 void editor_folds_destroy(struct editor_folds *folds);
+/* Removes all folds and retains the storage for reuse. */
 void editor_folds_clear(struct editor_folds *folds);
-/* Adds one fold range. `start_line` must not be past `end_line`. */
+/* Copies the label and adds an inclusive range. Returns false if the range
+ * is reversed or allocation fails. */
 bool editor_folds_add(struct editor_folds *folds, uint32_t start_line,
                       uint32_t end_line, const char *label);
+/* Returns the number of collapsed ranges. */
 size_t editor_folds_count(const struct editor_folds *folds);
+/* Returns zero for an empty set. Otherwise the value changes whenever
+ * the ranges or their order change. */
+uint64_t editor_folds_revision(const struct editor_folds *folds);
+/* Returns false for an invalid index. A non-NULL range borrows its label
+ * until removal or destruction. */
 bool editor_folds_get(const struct editor_folds *folds, size_t index,
                       struct editor_fold_range *range);
-/* True when the line is inside a fold range and is not its first line. */
+/* Reports whether a fold starts on line and optionally writes its last line. */
+bool editor_folds_starting(const struct editor_folds *folds, uint32_t line, uint32_t *end);
+/* Returns true if a collapsed range hides line. The first line stays visible. */
 bool editor_folds_hidden(const struct editor_folds *folds, uint32_t line);
+/* Removes the first fold starting on line and reports whether it existed. */
+bool editor_folds_remove_start(struct editor_folds *folds, uint32_t line);
+/* Removes ranges intersecting [first, last], or only those contained in it
+ * when contained_only is true. Returns whether any range was removed. */
+bool editor_folds_remove(struct editor_folds *folds, uint32_t first, uint32_t last,
+                         bool contained_only);
 /* Sorts the ranges by start line and drops a range that another range holds. */
 void editor_folds_normalize(struct editor_folds *folds);
 

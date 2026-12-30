@@ -334,7 +334,7 @@ struct visual_rows {
     uint32_t first, end;
     uint32_t wrap_first, wrap_end;
     uint32_t total;
-    uint64_t rev, text_rev, folds_hash, hints_hash, changes_gen;
+    uint64_t rev, text_rev, folds_rev, hints_hash, changes_gen;
     uint32_t lines;
     uint32_t tab_size;
 };
@@ -419,7 +419,7 @@ struct wsap_editor_paint_cache {
     bool sticky_valid;
     uint32_t sticky_res_top_line;
     bool sticky_res_top_clipped;
-    uint64_t sticky_res_folds_hash;
+    uint64_t sticky_res_folds_rev;
     int sticky_res_lh;
 
     /* Cached viewport batch state for zero-recompute replay on steady frames. */
@@ -529,21 +529,6 @@ static struct wsap_editor_paint_cache *ensure_paint_cache(wsap_editor_view *view
 static inline uint64_t mix_u64(uint64_t h, uint64_t v)
 {
     h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
-    return h;
-}
-
-static uint64_t hash_active_folds(const wsap_editor_view *view)
-{
-    if (!view || !view->folds) return 0u;
-    size_t n = editor_folds_count(view->folds);
-    if (n == 0u) return 0u;
-    uint64_t h = mix_u64(UINT64_C(0x517cc1b727220a95), (uint64_t)n);
-    for (size_t i = 0u; i < n; i++) {
-        struct editor_fold_range r;
-        if (editor_folds_get(view->folds, i, &r)) {
-            h = mix_u64(h, ((uint64_t)r.start_line << 32) | (uint64_t)r.end_line);
-        }
-    }
     return h;
 }
 
@@ -1203,23 +1188,6 @@ static const char *read_line(const struct editor_text *text, uint32_t index,
                             sizeof(buffer->local), &buffer->heap);
 }
 
-static bool has_fold_starting(const wsap_editor_view *view, uint32_t line,
-                              uint32_t *out_end)
-{
-    if (!view->folds) {
-        return false;
-    }
-    size_t n = editor_folds_count(view->folds);
-    for (size_t i = 0u; i < n; i++) {
-        struct editor_fold_range r;
-        if (editor_folds_get(view->folds, i, &r) && r.start_line == line) {
-            if (out_end) *out_end = r.end_line;
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool has_fold_candidate_starting(const wsap_editor_view *view, uint32_t line,
                                         uint32_t *out_end)
 {
@@ -1861,13 +1829,13 @@ static const struct visual_rows *editor_rows(wsap_editor_view *view, uint32_t fo
     int wrap_w = view->soft_wrap ? editor_wrap_width_px(view, view->widget.bounds.width) : 0;
     uint32_t tab_sz = view->tab_size ? view->tab_size : 4u;
     uint64_t rev = editor_document_revision(view->doc);
-    uint64_t folds = hash_active_folds(view);
+    uint64_t folds = editor_folds_revision(view->folds);
     uint64_t hints = view->soft_wrap ? hash_inlay_hints(view) : 0u;
     uint32_t margin = WSAP_WRAP_SCAN_LINE_CAP / 4u;
     bool near_focus = (rows->wrap_first == 0u || focus >= rows->wrap_first + margin) &&
                       (rows->wrap_end == lines || focus + margin < rows->wrap_end);
     if (view->cached_wrap_rows_valid && view->cached_wrap_w_px == wrap_w &&
-        rows->lines == lines && rows->tab_size == tab_sz && rows->folds_hash == folds &&
+        rows->lines == lines && rows->tab_size == tab_sz && rows->folds_rev == folds &&
         rows->hints_hash == hints && rows->changes_gen == changes_gen &&
         (!view->soft_wrap || near_focus)) {
         if (rows->rev == rev) return rows;
@@ -1891,7 +1859,7 @@ static const struct visual_rows *editor_rows(wsap_editor_view *view, uint32_t fo
     rows->rev = rev;
     rows->text_rev = editor_text_revision(txt);
     rows->lines = lines;
-    rows->folds_hash = folds;
+    rows->folds_rev = folds;
     rows->hints_hash = hints;
     rows->changes_gen = changes_gen;
     view->cached_wrap_rows_valid = false;
@@ -5602,7 +5570,7 @@ static void compute_sticky_scroll(wsap_editor_view *view,
                                   uint32_t total_lines,
                                   int bounds_h,
                                   int lh,
-                                  uint64_t folds_hash)
+                                  uint64_t folds_rev)
 {
     struct wsap_editor_paint_cache *pc = view->paint_cache;
     uint32_t top_line = (uint32_t)view->scroll_y_lines;
@@ -5631,7 +5599,7 @@ static void compute_sticky_scroll(wsap_editor_view *view,
     if (pc->sticky_valid &&
         pc->sticky_res_top_line == top_line &&
         pc->sticky_res_top_clipped == top_clipped &&
-        pc->sticky_res_folds_hash == folds_hash &&
+        pc->sticky_res_folds_rev == folds_rev &&
         pc->sticky_res_lh == lh) {
         if (view->sticky_hover_idx >= (int)view->sticky_count) {
             view->sticky_hover_idx = -1;
@@ -5640,7 +5608,7 @@ static void compute_sticky_scroll(wsap_editor_view *view,
     }
     uint32_t chosen[3];
     size_t nchosen = 0u;
-    bool has_folds = (folds_hash != 0u);
+    bool has_folds = (folds_rev != 0u);
     for (size_t i = 0u; i < pc->sticky_scope_count; i++) {
         uint32_t sl = pc->sticky_scopes[i].start_line;
         uint32_t el = pc->sticky_scopes[i].end_line;
@@ -5675,7 +5643,7 @@ static void compute_sticky_scroll(wsap_editor_view *view,
     pc->sticky_valid = true;
     pc->sticky_res_top_line = top_line;
     pc->sticky_res_top_clipped = top_clipped;
-    pc->sticky_res_folds_hash = folds_hash;
+    pc->sticky_res_folds_rev = folds_rev;
     pc->sticky_res_lh = lh;
     for (size_t i = 0u; i < nchosen; i++) {
         view->sticky_lines[i] = chosen[i];
@@ -5911,7 +5879,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                                             uint64_t doc_rev,
                                             enum wsap_lang cur_lang,
                                             uint32_t primary_line,
-                                            uint64_t folds_hash,
+                                            uint64_t folds_rev,
                                             size_t diag_count,
                                             bool has_lsp_highlights,
                                             bool vim_block,
@@ -5960,7 +5928,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     *run_layout = h;
     h = mix_u64(h, doc_rev);
     h = mix_u64(h, ((uint64_t)view->gutter_hover_change << 32) | (uint32_t)view->gutter_hover_line);
-    h = mix_u64(h, folds_hash);
+    h = mix_u64(h, folds_rev);
     h = mix_u64(h, view->fold_cand_gen);
     h = mix_u64(h, view->search_gen);
     h = mix_u64(h, view->search_active_index);
@@ -6518,7 +6486,7 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         return;
     }
     uint64_t hints_hash = view->soft_wrap ? rows->hints_hash : hash_inlay_hints(view);
-    uint64_t width_layout = mix_u64(mix_u64(rows->folds_hash, tab_sz), hints_hash);
+    uint64_t width_layout = mix_u64(mix_u64(rows->folds_rev, tab_sz), hints_hash);
     uint64_t wrap_layout = mix_u64(tab_sz, rows->hints_hash);
     struct painted_viewport *vp = &pcache->viewport;
     bool same_top = !edited && vp->top_line == view->scroll_y_lines &&
@@ -6566,8 +6534,8 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
                               view->doc_highlights_rev == doc_rev;
     bool vim_block = editor_block_caret(view);
     bool show_caret = wsap_caret_active(&view->caret, widget) && !view->caret.off;
-    uint64_t folds_hash = rows->folds_hash;
-    bool has_any_folds = (folds_hash != 0u);
+    uint64_t folds_rev = rows->folds_rev;
+    bool has_any_folds = (folds_rev != 0u);
     size_t diag_count = view->diagnostics ? editor_diagnostics_count(view->diagnostics) : 0u;
     float space_w = space_advance_px(view);
     int dot_sz = wui_tk_max_i32(1, editor_px(view, 2));
@@ -6584,7 +6552,7 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
 measure_viewport:
     batch_key = compute_viewport_batch_hash(
         view, pcache, th, bounds, gw, content_right, cw, lh, tab_sz,
-        doc_rev, cur_lang, primary_line, folds_hash, diag_count, has_lsp_highlights,
+        doc_rev, cur_lang, primary_line, folds_rev, diag_count, has_lsp_highlights,
         vim_block, have_ws_dot_strip, ws_dot_ref.gen, hints_hash, &run_layout);
 
     int vis_max_line_w = 0;
@@ -6869,7 +6837,7 @@ measure_viewport:
             }
 
             uint32_t fold_end = 0u;
-            bool is_collapsed_fold = has_any_folds && has_fold_starting(view, line, &fold_end);
+            bool is_collapsed_fold = has_any_folds && editor_folds_starting(view->folds, line, &fold_end);
             while (syn_fold_idx < n_syn_folds && pcache->fold_starts[syn_fold_idx] < line)
                 ++syn_fold_idx;
             bool has_syn_fold = syn_fold_idx < n_syn_folds &&
@@ -7736,7 +7704,7 @@ row_overlays:
     wui_tk_paint_pop_clip(paint);
     if (shift.y) wui_tk_paint_pop_clip(paint);
 
-    compute_sticky_scroll(view, total_lines, bounds.height, lh, folds_hash);
+    compute_sticky_scroll(view, total_lines, bounds.height, lh, folds_rev);
     wui_tk_rect2i primary = wui_tk_rect2i_translate(pcache->primary_rect, shift);
     /* Keep the original byte across successive resize events to avoid drifting
      * toward the start of a long line as each new wrap rounds down. */
@@ -9329,6 +9297,7 @@ uint32_t wsap_editor_view_last_visible_line(const wsap_editor_view *view)
     const struct visual_rows *rows = view->paint_cache ? &view->paint_cache->rows : NULL;
     int height = view->widget.bounds.height;
     if (height > 0 && view->cached_wrap_rows_valid && rows && rows->total &&
+        rows->folds_rev == editor_folds_revision(view->folds) &&
         rows->rev == editor_document_revision(view->doc)) {
         return visual_line_at_y(view, rows, height - 1, NULL);
     }
@@ -9465,27 +9434,9 @@ bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line)
     if (!view || view->decor || !view->folds || !view->syntax) {
         return false;
     }
-    size_t n = editor_folds_count(view->folds);
-    for (size_t i = 0u; i < n; i++) {
-        struct editor_fold_range r;
-        if (editor_folds_get(view->folds, i, &r) && r.start_line == line) {
-            /* Rebuild folds excluding this start_line. */
-            struct editor_folds *next = editor_folds_create();
-            if (!next) return false;
-            for (size_t j = 0u; j < n; j++) {
-                if (j == i) continue;
-                struct editor_fold_range keep;
-                if (editor_folds_get(view->folds, j, &keep)) {
-                    editor_folds_add(next, keep.start_line, keep.end_line, keep.label);
-                }
-            }
-            editor_folds_destroy(view->folds);
-            view->folds = next;
-            view->folds_gen++;
-            view->cached_wrap_rows_valid = false;
-            wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-            return true;
-        }
+    if (editor_folds_remove_start(view->folds, line)) {
+        wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        return true;
     }
     uint32_t end = 0;
     if (!has_fold_candidate_starting(view, line, &end)) {
@@ -9502,8 +9453,6 @@ bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line)
     }
     if (end <= line || !editor_folds_add(view->folds, line, end, "...")) return false;
     editor_folds_normalize(view->folds);
-    view->folds_gen++;
-    view->cached_wrap_rows_valid = false;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     return true;
 }
@@ -9521,8 +9470,6 @@ void wsap_editor_view_fold_at_level(wsap_editor_view *view, uint32_t min_depth)
             editor_folds_add(view->folds, fold->start_line, fold->end_line, "...");
     }
     editor_folds_normalize(view->folds);
-    view->folds_gen++;
-    view->cached_wrap_rows_valid = false;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
@@ -9530,8 +9477,6 @@ void wsap_editor_view_unfold_all(wsap_editor_view *view)
 {
     if (!view || !view->folds) return;
     editor_folds_clear(view->folds);
-    view->folds_gen++;
-    view->cached_wrap_rows_valid = false;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 

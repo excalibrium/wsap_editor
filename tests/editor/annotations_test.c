@@ -130,11 +130,38 @@ static void test_folds_normalize(void)
     assert(editor_folds_add(folds, 20, 40, "b-overlap"));
     assert(editor_folds_add(folds, 25, 35, "b-nested"));
     assert(editor_folds_add(folds, 45, 50, "c-disjoint"));
+    uint32_t end;
+    assert(editor_folds_starting(folds, 10, &end) && end == 30);
+    assert(editor_folds_hidden(folds, 28));
     editor_folds_normalize(folds);
     assert(editor_folds_count(folds) == 3);
+    assert(editor_folds_hidden(folds, 20));
+    assert(editor_folds_hidden(folds, 40));
+    assert(!editor_folds_hidden(folds, 41));
+    assert(editor_folds_starting(folds, 20, &end) && end == 40);
     assert(editor_folds_get(folds, 0, &range) && strcmp(range.label, "a-outer") == 0);
     assert(editor_folds_get(folds, 1, &range) && strcmp(range.label, "b-overlap") == 0);
     assert(editor_folds_get(folds, 2, &range) && strcmp(range.label, "c-disjoint") == 0);
+    const char *label = range.label;
+    uint64_t rev = editor_folds_revision(folds);
+    assert(rev && !editor_folds_remove(folds, 15, 35, true));
+    assert(!editor_folds_remove_start(folds, 15));
+    assert(editor_folds_revision(folds) == rev);
+    assert(editor_folds_remove(folds, 15, 40, true));
+    assert(editor_folds_revision(folds) != rev);
+    assert(editor_folds_count(folds) == 2 && editor_folds_hidden(folds, 30));
+    assert(!editor_folds_hidden(folds, 31));
+    assert(editor_folds_remove(folds, 30, 30, false));
+    assert(editor_folds_get(folds, 0, &range) && range.label == label);
+    assert(editor_folds_remove_start(folds, 45));
+    assert(editor_folds_revision(folds) == 0);
+    for (uint32_t i = 0; i < 4096; ++i)
+        assert(editor_folds_add(folds, i * 3, i * 3 + 1, NULL));
+    assert(editor_folds_remove_start(folds, 300));
+    for (uint32_t i = 0; i < 4096 * 3; ++i) {
+        assert(editor_folds_starting(folds, i, NULL) == (i % 3 == 0 && i != 300));
+        assert(editor_folds_hidden(folds, i) == (i % 3 == 1 && i != 301));
+    }
     editor_folds_destroy(folds);
 }
 

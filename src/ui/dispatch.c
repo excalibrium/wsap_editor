@@ -370,46 +370,8 @@ static void apply_syntax_selection(wsap_ide *ide, wsap_editor_view *ev,
 static void unfold_matching_lines(wsap_editor_view *ev, uint32_t lo, uint32_t hi,
                                   bool contained_only)
 {
-    if (!ev || !ev->folds) {
-        return;
-    }
-    size_t count = editor_folds_count(ev->folds);
-    if (count == 0u) {
-        return;
-    }
-    struct kept_fold {
-        uint32_t start;
-        uint32_t end;
-        char *label;
-    };
-    struct kept_fold *kept = calloc(count, sizeof(*kept));
-    if (!kept) {
-        return;
-    }
-    size_t nkept = 0u;
-    for (size_t i = 0u; i < count; i++) {
-        struct editor_fold_range r;
-        if (!editor_folds_get(ev->folds, i, &r)) {
-            continue;
-        }
-        bool drop = contained_only
-            ? (r.start_line >= lo && r.end_line <= hi)
-            : (r.start_line <= hi && r.end_line >= lo);
-        if (!drop) {
-            kept[nkept].start = r.start_line;
-            kept[nkept].end = r.end_line;
-            kept[nkept].label = r.label ? strdup(r.label) : NULL;
-            nkept++;
-        }
-    }
-    editor_folds_clear(ev->folds);
-    for (size_t i = 0u; i < nkept; i++) {
-        editor_folds_add(ev->folds, kept[i].start, kept[i].end, kept[i].label);
-        free(kept[i].label);
-    }
-    free(kept);
-    editor_folds_normalize(ev->folds);
-    invalidate_widget(&ev->widget);
+    if (ev && editor_folds_remove(ev->folds, lo, hi, contained_only))
+        invalidate_widget(&ev->widget);
 }
 
 static bool find_enclosing_syntax_fold(struct wsap_syntax *syn, uint32_t line,

@@ -1375,6 +1375,27 @@ static void test_close_during_dispatch(void)
     wsap_ide_destroy(&ide);
 }
 
+static void test_fold_commands(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "folds.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    assert(wsap_ide_open_file(&ide, path, 2, 1));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    assert(ev && wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_FOLD_RECURSIVE, NULL));
+    assert(editor_folds_hidden(ev->folds, 2));
+    assert(editor_folds_add(ev->folds, 5, 7, "main"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNFOLD_RECURSIVE, NULL));
+    assert(!editor_folds_hidden(ev->folds, 2) && editor_folds_hidden(ev->folds, 6));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_FOLD, NULL));
+    assert(editor_folds_hidden(ev->folds, 2));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNFOLD_LINES, NULL));
+    assert(!editor_folds_hidden(ev->folds, 2) && editor_folds_hidden(ev->folds, 6));
+    wsap_ide_destroy(&ide);
+}
+
 static void test_all_actions_exhaustive(const char *root)
 {
     char sample_path[PATH_MAX];
@@ -1581,6 +1602,7 @@ int main(void)
     test_vim_keymap(root);
     test_tab_focus(root);
     test_position_counter(root);
+    test_fold_commands(root);
     test_empty_splits();
     test_move_split_terminal();
     test_bottom_dock_focus();

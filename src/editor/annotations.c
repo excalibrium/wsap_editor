@@ -202,6 +202,8 @@ size_t editor_diagnostics_count_severity(const struct editor_diagnostics *diagno
 
 struct editor_folds {
     struct editor_fold_range *items;
+    uint64_t revision;
+    bool unsorted;
     size_t count;
     size_t capacity;
 };
@@ -218,6 +220,7 @@ void editor_folds_clear(struct editor_folds *folds)
     for (size_t i = 0; i < folds->count; i++)
         free((char *)folds->items[i].label);
     folds->count = 0;
+    folds->unsorted = false;
 }
 
 void editor_folds_destroy(struct editor_folds *folds)
@@ -248,6 +251,12 @@ bool editor_folds_add(struct editor_folds *folds, uint32_t start_line,
     char *copy = string_copy(label);
     if (label && !copy)
         return false;
+    if (folds->count) {
+        const struct editor_fold_range *prev = &folds->items[folds->count - 1];
+        if (start_line <= prev->start_line || end_line <= prev->end_line)
+            folds->unsorted = true;
+    }
+    ++folds->revision;
     folds->items[folds->count++] = (struct editor_fold_range){
         .start_line = start_line,
         .end_line = end_line,
@@ -261,6 +270,11 @@ size_t editor_folds_count(const struct editor_folds *folds)
     return folds ? folds->count : 0;
 }
 
+uint64_t editor_folds_revision(const struct editor_folds *folds)
+{
+    return folds && folds->count ? folds->revision : 0;
+}
+
 bool editor_folds_get(const struct editor_folds *folds, size_t index,
                       struct editor_fold_range *range)
 {
@@ -271,16 +285,80 @@ bool editor_folds_get(const struct editor_folds *folds, size_t index,
     return true;
 }
 
+static size_t fold_lower_bound(const struct editor_folds *folds, uint32_t line)
+{
+    size_t lo = 0, hi = folds->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (folds->items[mid].start_line < line) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static size_t fold_at(const struct editor_folds *folds, uint32_t line)
+{
+    if (!folds) return SIZE_MAX;
+    if (folds->unsorted) {
+        for (size_t i = 0; i < folds->count; ++i)
+            if (folds->items[i].start_line == line) return i;
+        return SIZE_MAX;
+    }
+    size_t i = fold_lower_bound(folds, line);
+    return i < folds->count && folds->items[i].start_line == line ? i : SIZE_MAX;
+}
+
+bool editor_folds_starting(const struct editor_folds *folds, uint32_t line, uint32_t *end)
+{
+    size_t i = fold_at(folds, line);
+    if (i == SIZE_MAX) return false;
+    if (end) *end = folds->items[i].end_line;
+    return true;
+}
+
 bool editor_folds_hidden(const struct editor_folds *folds, uint32_t line)
 {
-    if (!folds)
-        return false;
+    if (!folds) return false;
+    if (!folds->unsorted) {
+        /* After normalization, end lines increase with start lines. */
+        size_t i = fold_lower_bound(folds, line);
+        return i && line <= folds->items[i - 1].end_line;
+    }
     for (size_t i = 0; i < folds->count; i++) {
         const struct editor_fold_range *range = &folds->items[i];
         if (line > range->start_line && line <= range->end_line)
             return true;
     }
     return false;
+}
+
+bool editor_folds_remove_start(struct editor_folds *folds, uint32_t line)
+{
+    size_t i = fold_at(folds, line);
+    if (i == SIZE_MAX) return false;
+    free((char *)folds->items[i].label);
+    --folds->count;
+    memmove(folds->items + i, folds->items + i + 1, (folds->count - i) * sizeof(*folds->items));
+    ++folds->revision;
+    return true;
+}
+
+bool editor_folds_remove(struct editor_folds *folds, uint32_t first, uint32_t last,
+                         bool contained_only)
+{
+    if (!folds || first > last) return false;
+    size_t kept = 0;
+    for (size_t i = 0; i < folds->count; ++i) {
+        const struct editor_fold_range *r = &folds->items[i];
+        bool remove = contained_only ? r->start_line >= first && r->end_line <= last
+                                     : r->start_line <= last && r->end_line >= first;
+        if (remove) free((char *)r->label);
+        else folds->items[kept++] = *r;
+    }
+    if (kept == folds->count) return false;
+    folds->count = kept;
+    ++folds->revision;
+    return true;
 }
 
 static int fold_compare(const void *a, const void *b)
@@ -296,8 +374,10 @@ static int fold_compare(const void *a, const void *b)
 
 void editor_folds_normalize(struct editor_folds *folds)
 {
-    if (!folds || folds->count < 2)
-        return;
+    if (!folds || !folds->unsorted) return;
+    folds->unsorted = false;
+    if (folds->count < 2) return;
+    ++folds->revision;
     qsort(folds->items, folds->count, sizeof(*folds->items), fold_compare);
     size_t kept = 0;
     for (size_t i = 0; i < folds->count; i++) {
