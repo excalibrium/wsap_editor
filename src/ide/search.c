@@ -927,7 +927,6 @@ typedef struct search_snapshot {
 } search_snapshot;
 
 typedef struct project_search_ctx {
-    const char *root;
     size_t root_len;
     const char *query;
     wsap_search_options opts;
@@ -1082,7 +1081,7 @@ static void search_one_file(project_search_ctx *ctx, const char *path, const str
     fclose(fp);
 }
 
-static void search_walk(project_search_ctx *ctx, const char *dir_path)
+static void search_walk(project_search_ctx *ctx, const char *dir_path, const char *within)
 {
     if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
         return;
@@ -1100,6 +1099,11 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
         return;
     }
 
+    /* Descend through the requested components so the search sees ancestor
+     * ignore files without visiting siblings or interpreting a glob. */
+    size_t component = within ? strcspn(within, "/") : 0;
+    size_t dir_len = strlen(dir_path);
+    const char *sep = dir_len && dir_path[dir_len - 1] == '/' ? "" : "/";
     struct dirent *ent = NULL;
     while ((ent = readdir(dir)) != NULL) {
         if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
@@ -1110,12 +1114,13 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
             strcmp(name, ".git") == 0) {
             continue;
         }
-        size_t full_len = strlen(dir_path) + 1u + strlen(name) + 1u;
+        if (within && (strncmp(name, within, component) || name[component])) continue;
+        size_t full_len = dir_len + 1u + strlen(name) + 1u;
         char *full = malloc(full_len);
         if (!full) {
             break;
         }
-        snprintf(full, full_len, "%s/%s", dir_path, name);
+        snprintf(full, full_len, "%s%s%s", dir_path, sep, name);
         struct stat st;
         if (lstat(full, &st) != 0) {
             free(full);
@@ -1137,11 +1142,13 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
             continue;
         }
         if (is_dir) {
-            search_walk(ctx, full);
-        } else {
+            const char *next = within && within[component] ? within + component + 1 : NULL;
+            search_walk(ctx, full, next);
+        } else if (!within) {
             search_one_file(ctx, full, &st);
         }
         free(full);
+        if (within) break;
     }
 
     closedir(dir);
@@ -1150,7 +1157,7 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path)
     }
 }
 
-static bool search_project_impl(const char *root_dir,
+static bool search_project_impl(const char *root_dir, const char *within,
                                 const char *query,
                                 const wsap_search_options *opts,
                                 size_t max_hits,
@@ -1182,7 +1189,6 @@ static bool search_project_impl(const char *root_dir,
     while (rlen > 1u && root[rlen - 1u] == '/') {
         root[--rlen] = '\0';
     }
-    ctx.root = root;
     ctx.root_len = rlen;
     ctx.query = query;
     ctx.opts = normalize_opts(opts);
@@ -1202,7 +1208,7 @@ static bool search_project_impl(const char *root_dir,
     }
 #endif
 
-    search_walk(&ctx, root);
+    search_walk(&ctx, root, within);
 
 #ifdef WSAP_HAS_PCRE2
     pcre2_code_free(ctx.re);
@@ -1224,7 +1230,7 @@ bool wsap_search_project(const char *root_dir,
                          char *err_buf,
                          size_t err_buf_size)
 {
-    return search_project_impl(root_dir, query, opts, max_hits, NULL, 0, NULL, cancel,
+    return search_project_impl(root_dir, NULL, query, opts, max_hits, NULL, 0, NULL, cancel,
                                out_hits, out_count, err_buf, err_buf_size);
 }
 
@@ -1250,6 +1256,7 @@ struct wsap_search_job {
 
     char **roots;
     size_t root_count;
+    char *subdirectory;
     search_snapshot *snapshots;
     size_t snapshot_count;
     char *query;
@@ -1276,6 +1283,7 @@ static void search_job_free_inputs(wsap_search_job *job)
     }
     for (size_t i = 0; i < job->snapshot_count; ++i) free(job->snapshots[i].text);
     free(job->snapshots);
+    free(job->subdirectory);
     free(job->query);
     job->query = NULL;
 }
@@ -1298,7 +1306,7 @@ static void *search_job_worker(void *arg)
         wsap_project_search_hit *hits = NULL;
         size_t count = 0u;
         char rerr[160] = { 0 };
-        if (!search_project_impl(job->roots[r], job->query, &job->opts,
+        if (!search_project_impl(job->roots[r], job->subdirectory, job->query, &job->opts,
                                  rem, job->snapshots, job->snapshot_count,
                                  &job->cancel, NULL, &hits, &count,
                                  rerr, sizeof(rerr))) {
@@ -1362,7 +1370,7 @@ wsap_search_job *wsap_search_job_start(const char *const *root_dirs,
                                        uint64_t generation)
 {
     return wsap_search_job_start_with_documents(root_dirs, root_count, query, opts, max_hits,
-                                                generation, NULL, 0);
+                                                generation, NULL, 0, NULL);
 }
 
 static bool snapshot_documents(wsap_search_job *job, const struct editor_document *const *docs,
@@ -1393,7 +1401,7 @@ static bool snapshot_documents(wsap_search_job *job, const struct editor_documen
 wsap_search_job *wsap_search_job_start_with_documents(
     const char *const *root_dirs, size_t root_count, const char *query,
     const wsap_search_options *opts, size_t max_hits, uint64_t generation,
-    const struct editor_document *const *documents, size_t document_count)
+    const struct editor_document *const *documents, size_t document_count, const char *subdirectory)
 {
     if (!query || !query[0] || !root_dirs || !root_count || (document_count && !documents))
         return NULL;
@@ -1404,6 +1412,9 @@ wsap_search_job *wsap_search_job_start_with_documents(
         return NULL;
     }
     job->mu_ready = true;
+    if (subdirectory && *subdirectory) {
+        if (root_count != 1 || !(job->subdirectory = dup_str(subdirectory))) goto fail;
+    }
     job->roots = calloc(root_count, sizeof(*job->roots));
     job->query = dup_str(query);
     if (!job->roots || !job->query) goto fail;

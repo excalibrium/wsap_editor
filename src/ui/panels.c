@@ -2148,9 +2148,45 @@ static void clear_project_search(wsap_ide *ide, panel_extra_state *ps)
 void wsap_panels_invalidate_search(wsap_ide *ide)
 {
     panel_extra_state *ps = panel_extra_for(ide);
-    if (!ps || (!ps->submitted_query && !ide->project_hit_count)) return;
+    if (!ps) return;
+    if (ide->project_search_dir && !wsap_project_root_for_path(ide->project, ide->project_search_dir)) {
+        free(ide->project_search_dir);
+        ide->project_search_dir = NULL;
+    } else if (!ps->submitted_query && !ide->project_hit_count) {
+        return;
+    }
     clear_project_search(ide, ps);
     wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
+}
+
+void wsap_panels_open_search(wsap_ide *ide, const char *directory)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    const char *old = ide->project_search_dir;
+    if (directory != old && (!old || !directory || strcmp(directory, old))) {
+        char *copy = directory ? strdup(directory) : NULL;
+        if (directory && (!copy || !wsap_project_root_for_path(ide->project, directory))) {
+            free(copy);
+            wsap_ide_show_toast(ide, "Search folder is unavailable", NULL);
+            return;
+        }
+        free(ide->project_search_dir);
+        ide->project_search_dir = copy;
+        clear_project_search(ide, ps);
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
+    }
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    if (ide->dock_search_input) wui_tk_input_select_all(ide->dock_search_input);
+}
+
+static void clear_search_directory(wui_tk_button *button, void *ud)
+{
+    (void)button;
+    panel_extra_state *ps = panel_extra_for(ud);
+    bool submitted = ps && ps->submitted_query;
+    wsap_panels_open_search(ud, NULL);
+    if (submitted) wsap_panels_run_project_search(ud);
 }
 
 void wsap_panels_run_project_search(wsap_ide *ide)
@@ -2165,7 +2201,9 @@ void wsap_panels_run_project_search(wsap_ide *ide)
         wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
         return;
     }
-    size_t root_count = ide->project ? wsap_project_root_count(ide->project) : 0u;
+    const char *scope = ide->project_search_dir;
+    const char *root = scope ? wsap_project_root_for_path(ide->project, scope) : NULL;
+    size_t root_count = scope ? (root != NULL) : wsap_project_root_count(ide->project);
     if (!root_count || !(ps->submitted_query = strdup(query))) {
         wsap_ide_show_toast(ide, root_count ? "Could not start search" : "Open a folder to search", NULL);
         wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
@@ -2186,10 +2224,13 @@ void wsap_panels_run_project_search(wsap_ide *ide)
                 if (view && view->doc) docs[count++] = view->doc;
             }
         }
-        for (size_t r = 0; r < root_count; ++r) roots[r] = wsap_project_root_path(ide->project, r);
+        for (size_t r = 0; r < root_count; ++r)
+            roots[r] = root ? root : wsap_project_root_path(ide->project, r);
+        const char *within = root ? scope + strlen(root) : NULL;
+        while (within && *within == '/') ++within;
         ps->search_job = wsap_search_job_start_with_documents(
             roots, root_count, query, &ide->project_search_opts, WSAP_MAX_SEARCH_HITS,
-            ps->search_gen, docs, count);
+            ps->search_gen, docs, count, within);
     }
     free(roots);
     free(docs);
@@ -3071,6 +3112,22 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_input_on_submit(replacement, search_replace_submit_cb, ide);
         add_svg_btn(ide, replace, "Replace All", WSAP_ICON_REPLACE_ALL,
                     NULL, NULL, search_replace_all_btn_cb, ide, 0);
+    }
+    if (ide->project_search_dir) {
+        const char *directory = ide->project_search_dir;
+        const char *root = wsap_project_root_for_path(ide->project, directory);
+        const char *name = root && wsap_project_root_count(ide->project) > 1
+                         ? directory + (basename_of(root) - root)
+                         : wsap_project_relative_path(ide->project, directory, directory);
+        wui_tk_widget *scope = wui_tk_row_new(parent);
+        wui_tk_widget_set_class(scope, "ide-search-scope");
+        wui_tk_widget_set_tooltip(scope, directory);
+        wsap_icon_add_widget(ide->icon_cache, scope, WSAP_ICON_FOLDER, ide->theme->fg_muted, 16, "ide-row-icon");
+        wui_tk_label *path = wui_tk_label_new(scope, !strcmp(name, ".") ? basename_of(directory) : name);
+        wui_tk_label_set_wrap(path, WUI_TK_LABEL_ELLIPSIS);
+        wui_tk_widget_set_class(wui_tk_label_widget(path), "ide-panel-heading");
+        add_svg_btn(ide, scope, "Search All Folders", WSAP_ICON_CLOSE, NULL, NULL,
+                    clear_search_directory, ide, 0u);
     }
     if (ide->project_search_show_filters) {
         wui_tk_widget *include = wui_tk_row_new(parent);

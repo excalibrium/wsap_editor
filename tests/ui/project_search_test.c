@@ -309,6 +309,55 @@ static void test_project_search(wsap_ide *ide, wui_tk_surface *surface, const ch
     test_retained_query(ide, surface, first);
 }
 
+static void test_directory_search(wsap_ide *ide, wui_tk_surface *surface, const char *root)
+{
+    char project[2][PATH_MAX], dir[2][PATH_MAX], file[2][PATH_MAX], path[PATH_MAX];
+    for (int i = 0; i < 2; ++i) {
+        test_path_join(project[i], PATH_MAX, root, i ? "client" : "server");
+        test_path_join(dir[i], PATH_MAX, project[i], "pkg[one], v1");
+        test_mkdir_p(dir[i]);
+        test_path_join(file[i], PATH_MAX, dir[i], "same.txt");
+        test_write_string(file[i], "needle\n");
+        test_path_join(path, PATH_MAX, project[i], ".gitignore");
+        test_write_string(path, "ignored.txt\n");
+        test_path_join(path, PATH_MAX, dir[i], "ignored.txt");
+        test_write_string(path, "needle\n");
+        wsap_ide_open_folder(ide, project[i]);
+    }
+    test_path_join(path, PATH_MAX, project[0], "sibling.txt");
+    test_write_string(path, "needle\n");
+    assert(wsap_project_expand_all(ide->project));
+    ide->project_selected = (size_t)wsap_project_find_entry(ide->project, file[1]);
+    assert(ide->project_selected != SIZE_MAX);
+    wsap_panels_open_project_context_menu(ide, (wui_tk_vec2i){0});
+    ide->project_selected = 0;
+    assert(wsap_panels_invoke_project_menu(ide, WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY));
+    assert(ide->project_search_dir && !strcmp(ide->project_search_dir, dir[1]));
+    wui_tk_input *query = ide->dock_search_input;
+    type_field(surface, query, "needle");
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    expect_hit(ide, file[1], 0);
+    wui_tk_widget *scope = wui_tk_input_widget(query)->parent->next_sibling;
+    while (scope && (!scope->impl.style_class || strcmp(scope->impl.style_class, "ide-search-scope")))
+        scope = scope->next_sibling;
+    assert(scope && !strcmp(wui_tk_widget_tooltip(scope), dir[1]));
+    click_widget(surface, scope->last_child);
+    assert(!ide->project_search_dir);
+    await_results(ide, surface, 3);
+
+    ide->project_selected = (size_t)wsap_project_find_entry(ide->project, dir[0]);
+    assert(ide->project_selected != SIZE_MAX);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY, NULL));
+    assert(!ide->project_hit_count && !strcmp(ide->project_search_dir, dir[0]));
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    expect_hit(ide, file[0], 0);
+    wsap_ide_close_folder(ide, 0);
+    assert(!ide->project_search_dir && !ide->project_hit_count);
+    wsap_ide_close_all_folders(ide);
+}
+
 static void test_changed_file(wsap_ide *ide, wui_tk_surface *surface, const char *path)
 {
     wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
@@ -457,6 +506,7 @@ int main(void)
     wsap_ide_apply_theme(&ide, "One Dark");
     test_dock_focus(&ide, &surface);
     test_project_search(&ide, &surface, root);
+    test_directory_search(&ide, &surface, root);
     test_replace_files(&ide, &surface, root);
     test_debug_fields(&ide, &surface);
     assert(wui_tk_surface_finish(&surface));

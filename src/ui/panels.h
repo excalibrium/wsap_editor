@@ -28,7 +28,11 @@ void wsap_panels_rebuild_for(wsap_ide *ide, wsap_dock_panel_id panel_id);
 /* Cancels an obsolete search and drops results after a query or project change. */
 void wsap_panels_invalidate_search(wsap_ide *ide);
 
-/* Searches every project root using the current project query and options. */
+/* Focuses project search and selects its query. Copies directory when
+ * supplied, or clears a previous directory restriction when passed NULL. */
+void wsap_panels_open_search(wsap_ide *ide, const char *directory);
+
+/* Searches the selected directory or every project root with the current options. */
 void wsap_panels_run_project_search(wsap_ide *ide);
 
 /* Collapses or expands every group, including groups hidden by filters. */

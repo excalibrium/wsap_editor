@@ -165,12 +165,13 @@ wsap_search_job *wsap_search_job_start(const char *const *root_dirs,
                                        size_t max_hits,
                                        uint64_t generation);
 
-/* Searches the same roots with snapshots of unsaved and decoded documents.
- * The caller owns the documents and can edit or release them after return. */
+/* Snapshots unsaved and decoded documents before starting the search. The
+ * caller retains all inputs. An optional subdirectory names a literal path
+ * under a single root. Ignore rules in its ancestors still apply. */
 wsap_search_job *wsap_search_job_start_with_documents(
     const char *const *root_dirs, size_t root_count, const char *query,
     const wsap_search_options *opts, size_t max_hits, uint64_t generation,
-    const struct editor_document *const *documents, size_t document_count);
+    const struct editor_document *const *documents, size_t document_count, const char *subdirectory);
 
 /* Requests early cancellation of job without waiting for the worker. Safe to
  * call with NULL. */

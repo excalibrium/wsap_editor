@@ -144,6 +144,7 @@
 .ide-panel-summary { color: var(--muted); font-size: 13px; padding: 6px 12px; }
 .ide-panel-heading { width: grow; min-width: 0; color: var(--fg); font-size: 13px; }
 .ide-project-query { width: grow; flex-direction: row; flex-shrink: 0; align-items: center; padding: 1px 8px 3px 4px; gap: 4px; }
+.ide-search-scope { width: grow; flex-direction: row; flex-shrink: 0; align-items: center; padding: 1px 8px 2px 12px; gap: 8px; }
 .ide-project-query.inset { padding-left: 32px; }
 .ide-project-query .text-input { min-width: 0; width: grow; font-size: 14px; padding: 3px 6px; background: var(--control-bg); }
 .ide-buffer-search { flex-direction: column; align-items: stretch; }

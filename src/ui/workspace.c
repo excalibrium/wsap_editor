@@ -805,6 +805,7 @@ void wsap_ide_destroy(wsap_ide *ide)
     free(ide->nav_hist);
     for (size_t i = 0u; i < ide->closed_count; i++) free(ide->closed_tabs[i].path);
     free(ide->closed_tabs);
+    free(ide->project_search_dir);
     wsap_search_project_hits_free(ide->project_hits, ide->project_hit_count);
     wsap_search_history_clear(&ide->search_history);
     for (size_t i = 0u; i < ide->picker_count; i++) {
@@ -8962,6 +8963,8 @@ static void project_path_moved(void *user, const char *src, const char *dst,
         move_owned_path(&ide->closed_tabs[i].path, src, dst, directory);
     wsap_modals_invalidate_file_cache(ide);
     if (ide->sym_index) wsap_symbol_index_invalidate_files(ide->sym_index);
+    bool scope_moved = move_owned_path(&ide->project_search_dir, src, dst, directory);
+    if (scope_moved && !ide->project_hits) wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
     wsap_panels_invalidate_search(ide);
     wsap_ide_rebuild_panes(ide);
     sync_active_tab(ide);

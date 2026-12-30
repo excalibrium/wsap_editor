@@ -4860,14 +4860,17 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
 
     /* --- Project search & symbols --- */
+    case WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY: {
+        char dir[PATH_MAX];
+        if (selected_project_dir(ide, dir, sizeof(dir), false) && *dir)
+            wsap_panels_open_search(ide, dir);
+        return true;
+    }
     case WSAP_ACT_PANE_DEPLOY_SEARCH:
-    case WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY:
     case WSAP_ACT_PROJECT_SEARCH_OPEN_TEXT_FINDER:
-        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+        wsap_panels_open_search(ide, NULL);
         if (arg_bool(arg_json, "replace_enabled", false))
             wsap_panels_toggle_project_replace(ide);
-        else if (ide->dock_search_input)
-            wui_tk_input_select_all(ide->dock_search_input);
         return true;
     case WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW:
         wsap_ide_open_new_file(ide);

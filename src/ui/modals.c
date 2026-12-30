@@ -5915,7 +5915,7 @@ static void select_search_mode(wui_tk_button *button, void *ud)
         char query[sizeof(ide->modal_query)];
         snprintf(query, sizeof(query), "%s", ide->modal_query);
         wsap_modals_close(ide);
-        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+        wsap_panels_open_search(ide, NULL);
         if (!ide->dock_search_input) return;
         if (*query && wui_tk_input_set_text(ide->dock_search_input, query) == WUI_TK_OK)
             wsap_panels_run_project_search(ide);

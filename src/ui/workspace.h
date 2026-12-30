@@ -543,6 +543,7 @@ typedef struct wsap_ide {
 
     /* Search state. */
     wsap_search_options project_search_opts;
+    char *project_search_dir;
     wsap_search_history search_history;
     wsap_project_search_hit *project_hits;
     size_t project_hit_count;
