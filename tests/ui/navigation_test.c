@@ -4,6 +4,7 @@
 #endif
 
 #include "editor/syntax.h"
+#include "ide/lsp.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -216,6 +217,29 @@ static void test_reopen(wsap_ide *ide, wui_tk_surface *surface, const char *path
     assert(tab->editor->scroll_y_lines == 18);
 }
 
+static void test_relative_file(wsap_ide *ide, const char *project, const char *file)
+{
+    char cwd[PATH_MAX];
+    assert(getcwd(cwd, sizeof(cwd)) && chdir(project) == 0);
+    wsap_ide_open_folder(ide, ".");
+    wsap_tab *tab = wsap_ide_open_file(ide, "./sub/first.txt", 2, 2);
+    assert(tab && !strcmp(tab->path, file) && caret(tab) == 5);
+    assert(!strcmp(editor_document_path(tab->editor->doc), file));
+    char *uri = wsap_lsp_path_to_uri(tab->path);
+    assert(uri && strstr(uri, "/sub/first.txt"));
+    free(uri);
+    assert(wsap_ide_open_file(ide, file, 0, 0) == tab);
+    assert(wsap_ide_open_file(ide, "sub/../sub/first.txt", 0, 0) == tab);
+    assert(ide->active_pane->tab_count == 1);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION, NULL));
+    assert(!strcmp(ide->toast_text, "sub/first.txt:2"));
+    wsap_tab *split = wsap_ide_open_file_beside(ide, "sub/first.txt", NULL);
+    assert(split && split != tab && !strcmp(split->path, file));
+    wsap_tab *new_file = wsap_ide_open_file(ide, "sub/new.txt", 0, 0);
+    assert(new_file && !strcmp(wsap_project_relative_path(ide->project, new_file->path, ""), "sub/new.txt"));
+    assert(chdir(cwd) == 0);
+}
+
 static void start_editor(wsap_ide *ide, wui_tk_surface *surface)
 {
     assert(wsap_ide_init(ide, true));
@@ -248,6 +272,10 @@ int main(void)
 
     wsap_ide ide;
     wui_tk_surface surface;
+    start_editor(&ide, &surface);
+    test_relative_file(&ide, project, first);
+    stop_editor(&ide, &surface);
+
     start_editor(&ide, &surface);
     test_split_history(&ide, first, second);
     stop_editor(&ide, &surface);

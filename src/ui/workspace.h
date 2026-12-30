@@ -866,7 +866,8 @@ bool wsap_ide_record_pane_focus(wsap_ide *ide, wui_tk_widget *widget);
 /* Updates shortcut routing when a dock control gains focus. Returns false outside docks. */
 bool wsap_ide_record_dock_focus(wsap_ide *ide, wui_tk_widget *widget);
 
-/* Opens a path at a one-based line and byte column. Zero preserves the current location. */
+/* Opens a path relative to the process working directory or an absolute
+ * path. Line and byte column are one-based. Zero preserves the location. */
 wsap_tab *wsap_ide_open_file(wsap_ide *ide, const char *path, uint32_t line, uint32_t col);
 /* Opens a path in a new adjacent pane, optionally at a UTF-16 location.
  * Leaves the split tree unchanged if the file cannot be opened. */

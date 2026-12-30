@@ -44,6 +44,11 @@ char *wsap_project_moved_path(const char *path, const char *old_path,
  * returns NULL if both arguments are NULL or allocation fails. */
 char *wsap_project_resolve_path(const char *root, const char *path);
 
+/* Returns an owned absolute path after resolving the entry's parent.
+ * Preserves the final name, including symlinks and new files. Returns NULL
+ * if the parent cannot be resolved or the path names a root, "." or "..". */
+char *wsap_project_absolute_entry_path(const char *path);
+
 /* Creates an empty multi-root project state. Returns NULL on allocation failure. */
 wsap_project *wsap_project_create(void);
 

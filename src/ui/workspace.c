@@ -3035,6 +3035,16 @@ static wsap_tab *open_file_tab(wsap_ide *ide, const char *path)
     return show_new_tab(ide, create_file_tab(ide, path));
 }
 
+/* A relative launch argument and a subsequent project or LSP jump must
+ * identify the same file. Resolve only the parent to preserve symlinks. */
+static wsap_tab *file_tab_for_path(wsap_ide *ide, const char *path, bool detached)
+{
+    char *entry = wsap_path_absolute(path) ? NULL : wsap_project_absolute_entry_path(path);
+    if (entry) path = entry;
+    wsap_tab *tab = detached ? create_file_tab(ide, path) : open_file_tab(ide, path);
+    free(entry);
+    return tab;
+}
 
 static bool move_editor_caret(wsap_ide *ide, wsap_tab *tab, uint32_t line, uint32_t col,
                                const wsap_lsp_position *lsp_pos)
@@ -3078,7 +3088,7 @@ static wsap_tab *open_file_at(wsap_ide *ide, const char *path, uint32_t line, ui
 {
     wsap_tab *source = wsap_ide_active_tab(ide);
     uint64_t origin = tab_caret(source);
-    wsap_tab *target = open_file_tab(ide, path);
+    wsap_tab *target = file_tab_for_path(ide, path, false);
     if (!target) return NULL;
     move_editor_caret(ide, target, line, col, lsp_pos);
     if (record && (source != target || origin != tab_caret(target))) {
@@ -5684,7 +5694,7 @@ wsap_tab *wsap_ide_open_file_beside(wsap_ide *ide, const char *path, const wsap_
     if (!ide || !ide->active_pane || !path || !path[0] || is_dir_path(path)) return NULL;
     wsap_tab *source = wsap_ide_active_tab(ide);
     uint64_t origin = tab_caret(source);
-    wsap_tab *target = show_beside(ide, create_file_tab(ide, path));
+    wsap_tab *target = show_beside(ide, file_tab_for_path(ide, path, true));
     if (!target) return NULL;
     if (pos) move_editor_caret(ide, target, 0, 0, pos);
     nav_record(ide, source, origin, true);
@@ -8093,7 +8103,7 @@ static wsap_pane_node *restore_pane_node(wsap_ide *ide, yyjson_val *obj,
                 struct stat st;
                 if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
             }
-            wsap_tab *opened = is_file_tab(kind) ? create_file_tab(ide, path)
+            wsap_tab *opened = is_file_tab(kind) ? file_tab_for_path(ide, path, true)
                                                  : create_view_tab(ide, kind, title, path);
             if (!pane_add_tab(pane, opened)) {
                 tab_destroy(opened);

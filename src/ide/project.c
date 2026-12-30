@@ -1215,7 +1215,7 @@ bool wsap_project_duplicate(wsap_project *proj,
     return ok;
 }
 
-static char *absolute_entry_path(const char *path)
+char *wsap_project_absolute_entry_path(const char *path)
 {
     if (!path || !*path) return NULL;
     char *clean = strip_trailing_slashes(path);
@@ -1237,7 +1237,7 @@ static char *absolute_entry_path(const char *path)
 bool wsap_project_delete_permanent(wsap_project *proj, const char *path)
 {
     if (!proj) return false;
-    char *entry = absolute_entry_path(path);
+    char *entry = wsap_project_absolute_entry_path(path);
     bool ok = entry && remove_recursive(entry);
     if (ok) forget_paths(proj, entry, false);
     free(entry);
@@ -1343,7 +1343,7 @@ static int reserve_trash_entry(const char *base, char **dest, char **info)
 bool wsap_project_trash(wsap_project *proj, const char *path)
 {
     if (!proj) return false;
-    char *entry = absolute_entry_path(path);
+    char *entry = wsap_project_absolute_entry_path(path);
     if (!entry || !path_exists(entry)) {
         free(entry);
         return false;
