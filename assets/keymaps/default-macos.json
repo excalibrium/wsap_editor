@@ -1395,6 +1395,7 @@
       "pagedown": ["terminal::SendKeystroke", "pagedown"],
       "escape": ["terminal::SendKeystroke", "escape"],
       "enter": ["terminal::SendKeystroke", "enter"],
+      "alt-enter": ["terminal::SendKeystroke", "alt-enter"],
       "ctrl-c": ["terminal::SendKeystroke", "ctrl-c"],
       "ctrl-r": ["terminal::SendKeystroke", "ctrl-r"],
       "ctrl-backspace": ["terminal::SendKeystroke", "ctrl-w"],

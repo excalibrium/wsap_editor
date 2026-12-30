@@ -753,6 +753,10 @@ static void test_bottom_dock_focus(void)
     wui_tk_ui_event back_word = make_key_press(WUI_TK_UI_KEY_CHAR, 'b', WUI_TK_UI_MOD_ALT);
     assert(wui_tk_surface_dispatch(&surface, &back_word));
     assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033b", 2));
+    /* The pane binds Alt+Enter to a search command that a terminal cannot run. */
+    wui_tk_ui_event alt_enter = make_key_press(WUI_TK_UI_KEY_ENTER, 0, WUI_TK_UI_MOD_ALT);
+    assert(wui_tk_surface_dispatch(&surface, &alt_enter));
+    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033\r", 2));
     check_editor(editor, "", 0);
     ide.settings.zed_shortcuts = true;
     ide.focus_part = WSAP_FOCUS_TERMINAL;
