@@ -220,9 +220,10 @@ size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
 struct wsap_syntax_outline wsap_syntax_outline_for_lines(struct wsap_syntax *syn,
                                                          uint32_t first, uint32_t after);
 
-/* Like wsap_syntax_outline_for_lines(), but while a reparse is pending
- * the gutter may show the last outline shifted to current line positions.
- * Use the regular query for commands that act on the structure. */
+/* Returns folds and multiline symbols for the gutter and sticky headers.
+ * The result can omit single-line symbols. While a reparse is pending,
+ * the view can use the previous outline shifted to current line positions.
+ * Use wsap_syntax_outline_for_lines() for navigation and folding commands. */
 struct wsap_syntax_outline wsap_syntax_view_outline(struct wsap_syntax *syn,
                                                     uint32_t first, uint32_t after);
 

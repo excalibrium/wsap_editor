@@ -831,13 +831,14 @@ static uint32_t next_random(uint32_t *state)
     return *state >> 8;
 }
 
-/* The range can include extra entries. Every overlapping entry must
- * preserve its name, position, depth, and order in the complete outline. */
+/* The view needs only multiline symbols. Compare the overlapping entries
+ * in both queries with their names, positions, depths, and order in the file. */
 static void check_outline_slice(struct wsap_syntax *syn, struct wsap_syntax *fresh,
-                                uint32_t first, uint32_t after)
+                                uint32_t first, uint32_t after, bool view)
 {
     struct wsap_syntax_outline all = wsap_syntax_outline_for_lines(syn, 0, UINT32_MAX);
-    struct wsap_syntax_outline part = wsap_syntax_outline_for_lines(fresh, first, after);
+    struct wsap_syntax_outline part = view ? wsap_syntax_view_outline(fresh, first, after)
+                                           : wsap_syntax_outline_for_lines(fresh, first, after);
     size_t j = 0;
     for (size_t i = 0; i < all.fold_count; ++i) {
         const struct wsap_syntax_fold *a = &all.folds[i];
@@ -853,14 +854,41 @@ static void check_outline_slice(struct wsap_syntax *syn, struct wsap_syntax *fre
     for (size_t i = 0; i < all.symbol_count; ++i) {
         const struct wsap_symbol *a = &all.symbols[i];
         if (a->end_line < first || a->start_line >= after) continue;
+        if (view && a->start_line == a->end_line) continue;
         while (j < part.symbol_count && (part.symbols[j].end_line < first ||
-                                         part.symbols[j].start_line >= after)) ++j;
+                                         part.symbols[j].start_line >= after ||
+                                         (view && part.symbols[j].start_line ==
+                                                  part.symbols[j].end_line))) ++j;
         assert(j < part.symbol_count);
         const struct wsap_symbol *b = &part.symbols[j++];
         assert(!strcmp(a->name, b->name) && a->kind == b->kind &&
                a->start_line == b->start_line && a->end_line == b->end_line &&
                a->start_col == b->start_col && a->depth == b->depth);
     }
+}
+
+static void test_view_outline(void)
+{
+    const char *src =
+        "int small(void) { return 1; }\n"
+        "int larger(int x) {\n"
+        "    if (x) {\n"
+        "        return small();\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n";
+    struct wsap_syntax *view = wsap_syntax_create(WSAP_LANG_C);
+    struct wsap_syntax *full = wsap_syntax_create(WSAP_LANG_C);
+    assert(view && full);
+    assert(wsap_syntax_parse(view, src, strlen(src)));
+    assert(wsap_syntax_parse(full, src, strlen(src)));
+    check_outline_slice(full, view, 3, 4, true);
+    check_outline_slice(full, view, 0, UINT32_MAX, true);
+    /* A gutter query covering the entire file must leave the one-line
+     * function available to navigation commands. */
+    check_outline_slice(full, view, 0, UINT32_MAX, false);
+    wsap_syntax_destroy(full);
+    wsap_syntax_destroy(view);
 }
 
 /* Requires the results of syn, which saw every edit, to equal those of a new
@@ -891,8 +919,9 @@ static void check_same_as_new_parse(struct wsap_syntax *syn, enum wsap_lang lang
     }
     if (structure) {
         assert(!wsap_syntax_outline_for_lines(fresh, line, line).fold_count);
-        check_outline_slice(syn, fresh, line / 2, line / 2 + 1);
-        check_outline_slice(syn, fresh, line / 3, line - line / 4);
+        check_outline_slice(syn, fresh, line / 2, line / 2 + 1, true);
+        check_outline_slice(syn, fresh, line / 2, line / 2 + 1, false);
+        check_outline_slice(syn, fresh, line / 3, line - line / 4, false);
         static struct wsap_syntax_fold fa[4096], fb[4096];
         size_t nf = wsap_syntax_folds(syn, fa, 4096);
         assert(nf == wsap_syntax_folds(fresh, fb, 4096) && nf <= 4096);
@@ -1421,6 +1450,7 @@ int main(void)
     test_lang_detect_and_meta();
     test_diff_file_headers_and_changes();
     test_c_parse_folds_symbols_and_ast();
+    test_view_outline();
     test_fallback_languages_and_other_ts();
     test_class_instances_are_types();
     test_lua_nested_symbols_and_blocks();

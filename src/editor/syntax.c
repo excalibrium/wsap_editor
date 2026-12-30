@@ -3957,15 +3957,17 @@ static bool ts_add_symbol(struct wsap_syntax *syn, TSNode node, uint8_t kind, ui
 static void ts_collect_folds_and_symbols(struct wsap_syntax *syn,
                                          TSTreeCursor *cur, TSNode node,
                                          uint32_t fold_depth, uint32_t sym_depth,
-                                         uint32_t begin, uint32_t end)
+                                         uint32_t begin, uint32_t end, bool multiline_only)
 {
     TSSymbol id = ts_node_symbol(node);
     struct ts_role role = id < syn->role_count ? syn->roles[id]
                                                : ts_role_for(syn->lang, ts_node_type(node));
-    if (role.fold) {
+    if (role.fold || multiline_only) {
         uint32_t start = ts_node_start_point(node).row;
         uint32_t last = ts_node_end_point(node).row;
-        if (last > start)
+        /* No descendant of a single-line node can span a fold or sticky header. */
+        if (multiline_only && last == start) return;
+        if (role.fold && last > start)
             push_fold(syn, start, last, fold_depth++, role.fold - 1);
     }
     if (role.symbol && ts_add_symbol(syn, node, role.symbol - 1, sym_depth))
@@ -3980,7 +3982,8 @@ static void ts_collect_folds_and_symbols(struct wsap_syntax *syn,
         TSNode child = ts_tree_cursor_current_node(cur);
         if (end && ts_node_start_byte(child) >= end) break;
         if (ts_node_is_named(child))
-            ts_collect_folds_and_symbols(syn, cur, child, fold_depth, sym_depth, begin, end);
+            ts_collect_folds_and_symbols(syn, cur, child, fold_depth, sym_depth,
+                                         begin, end, multiline_only);
     } while (ts_tree_cursor_goto_next_sibling(cur));
     ts_tree_cursor_goto_parent(cur);
 }
@@ -4258,8 +4261,8 @@ static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t af
          * preceding newline to include its enclosing nodes. */
         uint32_t begin = first ? syntax_line_start(syn, first) - 1 : 0;
         uint32_t end = after < syn->line_count ? syntax_line_start(syn, after) : 0;
-        syn->structure_valid = !begin && !end && !syn->pending;
-        ts_collect_folds_and_symbols(syn, &cur, root, 0, 0, begin, end);
+        syn->structure_valid = !preview && !begin && !end && !syn->pending;
+        ts_collect_folds_and_symbols(syn, &cur, root, 0, 0, begin, end, preview);
         ts_tree_cursor_delete(&cur);
         return;
     }
