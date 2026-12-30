@@ -113,6 +113,37 @@ static void test_grouped_replacements(void)
     editor_text_destroy(text);
 }
 
+static void test_disjoint_runs(void)
+{
+    enum { width = 32000, gap = 101 };
+    static char original[width * 2 + gap], changed[sizeof(original)], actual[sizeof(original)];
+    memset(original, 'x', width);
+    memset(original + width, '!', gap);
+    memset(original + width + gap, 'y', width);
+    memcpy(changed, original, sizeof(original));
+    memset(changed, 'a', width);
+    memset(changed + width + gap, 'b', width);
+    for (size_t i = 23; i < width; i += 40) changed[i] = '\n';
+    struct editor_text *text = editor_text_create();
+    struct editor_undo *undo = editor_undo_create();
+    assert(text && undo && editor_text_set(text, original, sizeof(original)));
+    struct editor_replacement edits[] = {
+        {0, width, changed, width},
+        {width + gap, width, changed + width + gap, width},
+    };
+    assert(editor_undo_replace_many(undo, text, edits, 2));
+    for (int i = 0; i < 24; ++i) {
+        assert(editor_undo_undo(undo, text, NULL));
+        assert(editor_text_copy(text, 0, sizeof(actual), actual) == sizeof(actual));
+        assert(!memcmp(actual, original, sizeof(actual)));
+        assert(editor_undo_redo(undo, text, NULL));
+        assert(editor_text_copy(text, 0, sizeof(actual), actual) == sizeof(actual));
+        assert(!memcmp(actual, changed, sizeof(actual)));
+    }
+    editor_undo_destroy(undo);
+    editor_text_destroy(text);
+}
+
 static void test_break(void)
 {
     struct editor_text *text = editor_text_create();
@@ -154,6 +185,53 @@ static void test_delete_runs(void)
     expect_text(text, "d");
     assert(editor_undo_undo(undo, text, NULL));
     expect_text(text, "abcd");
+    editor_undo_destroy(undo);
+    editor_text_destroy(text);
+}
+
+static void test_long_runs(void)
+{
+    struct editor_text *text = editor_text_create();
+    struct editor_undo *undo = editor_undo_create();
+    struct editor_undo_node_info info;
+    struct editor_edit_range range;
+    assert(text && undo);
+    char expected[1025];
+    for (size_t i = 0; i < sizeof(expected); ++i) {
+        expected[i] = (char)('a' + i % 26);
+        assert(editor_undo_replace(undo, text, EDITOR_EDIT_TYPING, i,
+                                   0, &expected[i], 1));
+    }
+    assert(editor_undo_node_count(undo) == 3);
+    assert(editor_undo_get_node(undo, 1, &info));
+    assert(strcmp(info.label, "Type 1024B") == 0);
+    assert(editor_undo_undo(undo, text, &range));
+    assert(range.offset == 1024 && range.length == 0);
+    assert(editor_undo_undo(undo, text, NULL));
+    expect_text(text, "");
+    assert(editor_undo_redo(undo, text, &range));
+    assert(range.offset == 0 && range.length == 1024);
+    editor_undo_mark_saved(undo);
+
+    /* Alternating Backspace and Delete grows both ends of one run. */
+    for (unsigned i = 0; i < 250; ++i) {
+        replace(undo, text, EDITOR_EDIT_DELETE, 510 - 2 * i, 2, NULL);
+        replace(undo, text, EDITOR_EDIT_DELETE, 510 - 2 * i, 2, NULL);
+    }
+    assert(editor_undo_node_count(undo) == 4);
+    assert(editor_undo_get_node(undo, 3, &info));
+    assert(strcmp(info.label, "Delete 1000B") == 0);
+    assert(editor_undo_undo(undo, text, &range));
+    assert(!editor_undo_modified(undo));
+    assert(range.offset == 12 && range.length == 1000);
+    char copy[1024];
+    assert(editor_text_copy(text, 0, sizeof(copy), copy) == sizeof(copy));
+    assert(memcmp(expected, copy, sizeof(copy)) == 0);
+    assert(editor_undo_redo(undo, text, &range));
+    assert(range.offset == 12 && range.length == 0);
+    assert(editor_text_copy(text, 0, sizeof(copy), copy) == 24);
+    assert(memcmp(expected, copy, 12) == 0);
+    assert(memcmp(expected + 1012, copy + 12, 12) == 0);
     editor_undo_destroy(undo);
     editor_text_destroy(text);
 }
@@ -373,8 +451,10 @@ int main(void)
     test_typing_group();
     test_grouped_insertions();
     test_grouped_replacements();
+    test_disjoint_runs();
     test_break();
     test_delete_runs();
+    test_long_runs();
     test_groups_stay_apart();
     test_replace_and_undo();
     test_modified_state();
