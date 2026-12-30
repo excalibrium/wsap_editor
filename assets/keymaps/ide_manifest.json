@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 621,
-  "ide_count": 528,
+  "total_union": 622,
+  "ide_count": 529,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -7868,6 +7868,20 @@
       "contexts": [
         "FileFinder || (FileFinder > Picker > Editor)"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE",
+      "name": "search::TogglePreserveCase",
+      "label": "Search: Toggle Preserve Case",
+      "namespace": "search",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_SEARCH_TOGGLE_REGEX",

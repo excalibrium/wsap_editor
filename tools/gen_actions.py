@@ -51,6 +51,7 @@ OWN_ACTIONS = (
     "git::SearchCommits",
     "git::ShowFileHistory",
     "language_servers::Configure",
+    "search::TogglePreserveCase",
     "vim::Decrement",
     "vim::Increment",
     "vim::LineDown",

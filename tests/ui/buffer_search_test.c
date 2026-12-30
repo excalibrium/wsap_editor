@@ -104,6 +104,40 @@ static void test_selection_and_edits(wsap_ide *ide, wui_tk_surface *surface)
     assert(!ev->search_match_count);
 }
 
+static void test_preserve_case(wsap_ide *ide, wui_tk_surface *surface)
+{
+    wsap_pane *pane = ide->active_pane;
+    wsap_editor_view *ev = wsap_ide_open_new_file(ide)->editor;
+    assert(editor_document_insert(ev->doc, 0, "CA Cat cat cAt", 14));
+    assert(editor_document_insert(ev->doc, 2, "T", 1));
+    pane->search_opts = (wsap_search_options){0};
+    wsap_ide_pane_set_search_open(ide, pane, true, true, false);
+    type_field(surface, pane->search_input, "cat");
+    type_field(surface, pane->replace_input, "dog");
+    assert(ev->search_match_count == 4 && !pane->search_opts.preserve_case);
+    const wsap_search_match *matches = ev->search_matches;
+    wui_tk_widget *toggle = wui_tk_button_widget(pane->search_preserve_btn);
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .action = WUI_TK_UI_KEY_PRESS
+    }, 3);
+    assert(wui_tk_widget_event(toggle, &enter));
+    assert(ev->search_matches == matches && pane->search_opts.preserve_case);
+    assert(!ide->project_search_opts.preserve_case);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_REPLACE_NEXT, NULL));
+    expect_document(ev, "DOG Cat cat cAt");
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_REPLACE_ALL, NULL));
+    expect_document(ev, "DOG Dog dog dog");
+    assert(editor_document_undo(ev->doc, NULL));
+    expect_document(ev, "DOG Cat cat cAt");
+    assert(wsap_editor_view_notify_change(ev));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REGEX, NULL));
+    assert(wui_tk_widget_is_disabled(toggle));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REGEX, NULL));
+    assert(!wui_tk_widget_is_disabled(toggle) && pane->search_opts.preserve_case);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE, NULL));
+    wsap_ide_pane_set_search_open(ide, pane, false, false, false);
+}
+
 static void test_query_change(wsap_ide *ide, wui_tk_surface *surface)
 {
     wsap_pane *pane = ide->active_pane;
@@ -140,6 +174,7 @@ int main(void)
     test_split_queries(&ide, &surface);
     test_selection_and_edits(&ide, &surface);
     test_query_change(&ide, &surface);
+    test_preserve_case(&ide, &surface);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);

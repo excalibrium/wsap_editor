@@ -153,6 +153,7 @@ static const struct {
     [WSAP_ICON_DISCARD] = { svg_discard, WUI_TK_SVG_TRASH },
     [WSAP_ICON_COPY] = { svg_copy, WUI_TK_SVG_FILE },
     [WSAP_ICON_HISTORY] = { svg_history, WUI_TK_SVG_GIT },
+    [WSAP_ICON_PRESERVE_CASE] = { svg_preserve_case, WUI_TK_SVG_NONE },
     [WSAP_ICON_LIGHTBULB] = { svg_lightbulb_compact, WUI_TK_SVG_NONE },
     [WSAP_ICON_CHEVRON_RIGHT_SMALL] = { svg_chevron_right_compact, WUI_TK_SVG_CHEVRON_RIGHT },
     [WSAP_ICON_CHEVRON_DOWN_SMALL] = { svg_chevron_down_compact, WUI_TK_SVG_CHEVRON_DOWN },

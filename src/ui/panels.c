@@ -516,6 +516,7 @@ typedef struct panel_extra_state {
     bool search_cancelled;
     bool search_truncated;
     bool search_replace_open;
+    wui_tk_button *preserve_button;
 
     /* Git panel async remote job, collapsible sections, inline hunks, and pending discard payload. */
     wsap_git_async_job *git_job;
@@ -2430,6 +2431,23 @@ void wsap_panels_toggle_project_replace(wsap_ide *ide)
         set_project_replace(ide, ps, true);
 }
 
+static void sync_preserve_button(wsap_ide *ide, panel_extra_state *ps)
+{
+    if (!ide->dock_search_input || !ps->search_replace_open || !ps->preserve_button) return;
+    bool enabled = ide->project_search_opts.preserve_case && !ide->project_search_opts.regex;
+    wui_tk_widget *button = wui_tk_button_widget(ps->preserve_button);
+    wui_tk_widget_set_class(button, enabled ? "ide-search-opt active" : "ide-search-opt");
+    wui_tk_widget_set_disabled(button, ide->project_search_opts.regex);
+}
+
+void wsap_panels_sync_project_replace(wsap_ide *ide)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    clear_pending_replace(ps);
+    sync_preserve_button(ide, ps);
+}
+
 static void search_replace_toggle(wui_tk_button *button, void *ud)
 {
     (void)button;
@@ -2543,8 +2561,10 @@ static void search_action_clicked(wui_tk_button *button, void *ud)
     /* The keyboard shortcut and button must target the same search, even
      * when the active editor had focus immediately before the click. */
     wsap_ide_record_dock_focus(ide, wui_tk_button_widget(button));
+    bool replace = (uintptr_t)wui_tk_button_widget(button)->userdata == WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE;
     dispatch_btn_cb(button, ide);
-    wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
+    wui_tk_input *target = replace ? panel_extra_for(ide)->inputs[FIELD_REPLACE] : ide->dock_search_input;
+    wui_tk_widget_focus(wui_tk_input_widget(target));
 }
 
 static void add_search_action(wsap_ide *ide, wui_tk_widget *parent, const char *label,
@@ -3117,6 +3137,10 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_input *replacement = mount_dock_input(ide, replace, FIELD_REPLACE, "Replace");
         wui_tk_input_on_change(replacement, search_replace_or_filter_change_cb, ide);
         wui_tk_input_on_submit(replacement, search_replace_submit_cb, ide);
+        ps->preserve_button = add_svg_btn(ide, replace, "AB", WSAP_ICON_PRESERVE_CASE,
+            "ide-search-opt", "Preserve Case (ASCII literals)", search_action_clicked,
+            ide, WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE);
+        sync_preserve_button(ide, ps);
         add_svg_btn(ide, replace, "Replace All", WSAP_ICON_REPLACE_ALL,
                     NULL, NULL, search_replace_all_btn_cb, ide, 0);
     }

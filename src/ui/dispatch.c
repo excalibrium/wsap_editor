@@ -4997,6 +4997,17 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         toggle_search_option(ide, &options->include_ignored,
                              options->include_ignored ? "Include ignored: off" : "Include ignored: on");
         return true;
+    case WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE:
+        if (options->regex) {
+            wsap_ide_show_toast(ide, "Preserve Case requires a literal search", NULL);
+            return true;
+        }
+        options->preserve_case = !options->preserve_case;
+        if (options == &ide->project_search_opts)
+            wsap_panels_sync_project_replace(ide);
+        else
+            wsap_buffer_search_attach(ide, ide->active_pane, NULL);
+        return true;
     case WSAP_ACT_SEARCH_TOGGLE_REGEX:
         toggle_search_option(ide, &options->regex,
                              options->regex ? "Regex search: off" : "Regex search: on");

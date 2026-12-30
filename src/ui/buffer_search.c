@@ -75,6 +75,8 @@ static void sync_controls(wsap_ide *ide, wsap_pane *pane)
     sync_button(pane->search_case_btn, pane->search_opts.case_sensitive);
     sync_button(pane->search_word_btn, pane->search_opts.whole_word);
     sync_button(pane->search_regex_btn, pane->search_opts.regex);
+    sync_button(pane->search_preserve_btn, pane->search_opts.preserve_case && !pane->search_opts.regex);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(pane->search_preserve_btn), pane->search_opts.regex);
     if (pane->search_replace_toggle_btn) {
         wsap_icon_set_button(ide->icon_cache, pane->search_replace_toggle_btn,
                              pane->buffer_replace_open ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT);
@@ -248,6 +250,7 @@ void wsap_buffer_search_replace(wsap_ide *ide, wsap_pane *pane, bool all)
     size_t removed = all ? length : match.end - match.start;
     const char *replacement = pane->buffer_replace_query ? pane->buffer_replace_query : "";
     size_t inserted = strlen(replacement);
+    char local[128];
     char *next = NULL;
     if (all || pane->search_opts.regex) {
         char *heap;
@@ -278,6 +281,23 @@ void wsap_buffer_search_replace(wsap_ide *ide, wsap_pane *pane, bool all)
         }
         inserted = size - (length - removed);
         replacement = next + offset;
+    } else if (inserted && pane->search_opts.preserve_case) {
+        /* The active literal match is already known. Read just those bytes,
+         * even when a piece boundary splits the word. */
+        char scratch[128], *heap;
+        const char *original = editor_text_read(editor_document_text(ev->doc), match.start, removed,
+                                                scratch, sizeof(scratch), &heap);
+        char *adjusted = inserted <= sizeof(local) ? local : (next = malloc(inserted));
+        if (!original || !adjusted) {
+            free(heap);
+            free(next);
+            wsap_ide_show_toast(ide, "Could not prepare replacement", NULL);
+            return;
+        }
+        memcpy(adjusted, replacement, inserted);
+        wsap_search_preserve_case(original, removed, adjusted, inserted);
+        free(heap);
+        replacement = adjusted;
     }
     editor_document_break_undo(ev->doc);
     bool changed = editor_document_replace(ev->doc, start + offset, removed, replacement, inserted);
@@ -469,6 +489,8 @@ static void build_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget *parent)
     wui_tk_widget_set_class(replace, "ide-search-row");
     pane->replace_row = replace;
     pane->replace_input = add_input(ctx, replace, pane->buffer_replace_query, "Replace");
+    pane->search_preserve_btn = add_button(ctx, replace, "AB", "Preserve Case (ASCII literals)",
+        WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE, WSAP_ICON_PRESERVE_CASE);
     add_button(ctx, replace, "Replace", "Replace Next Match", WSAP_ACT_SEARCH_REPLACE_NEXT, WSAP_ICON_NONE);
     add_button(ctx, replace, "Replace All", "Replace All Matches", WSAP_ACT_SEARCH_REPLACE_ALL, WSAP_ICON_NONE);
 }

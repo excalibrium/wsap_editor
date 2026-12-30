@@ -41,6 +41,10 @@ void wsap_panels_toggle_search_results(wsap_ide *ide);
 /* Switches focus between the project query and its replacement field. */
 void wsap_panels_toggle_project_replace(wsap_ide *ide);
 
+/* Updates the replacement option and invalidates pending confirmation without
+ * discarding current search results or starting another search. */
+void wsap_panels_sync_project_replace(wsap_ide *ide);
+
 /* Requests confirmation to replace matches in the filtered project results. */
 void wsap_panels_replace_project_matches(wsap_ide *ide);
 void wsap_panels_reset_project_scroll(wsap_ide *ide);

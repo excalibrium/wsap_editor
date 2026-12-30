@@ -265,6 +265,7 @@ typedef struct wsap_pane {
     wui_tk_button *search_case_btn;
     wui_tk_button *search_word_btn;
     wui_tk_button *search_regex_btn;
+    wui_tk_button *search_preserve_btn;
     wui_tk_widget *content_host;
 } wsap_pane;
 

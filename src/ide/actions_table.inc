@@ -397,6 +397,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_SEARCH_SELECT_PREVIOUS_MATCH, "search::SelectPreviousMatch", "Search: Select Previous Match", "search", 7u, false },
     { WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE, "search::ToggleCaseSensitive", "Search: Toggle Case Sensitive", "search", 7u, false },
     { WSAP_ACT_SEARCH_TOGGLE_INCLUDE_IGNORED, "search::ToggleIncludeIgnored", "Search: Toggle Include Ignored", "search", 7u, false },
+    { WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE, "search::TogglePreserveCase", "Search: Toggle Preserve Case", "search", 7u, false },
     { WSAP_ACT_SEARCH_TOGGLE_REGEX, "search::ToggleRegex", "Search: Toggle Regex", "search", 7u, false },
     { WSAP_ACT_SEARCH_TOGGLE_REPLACE, "search::ToggleReplace", "Search: Toggle Replace", "search", 7u, false },
     { WSAP_ACT_SEARCH_TOGGLE_SELECTION, "search::ToggleSelection", "Search: Toggle Selection", "search", 7u, false },

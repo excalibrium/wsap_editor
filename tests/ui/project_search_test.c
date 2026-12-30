@@ -457,6 +457,32 @@ static void test_replace_files(wsap_ide *ide, wui_tk_surface *surface, const cha
     expect_hit(ide, closed, strlen(value) - strlen("target"));
     assert(editor_document_undo(editor->doc, NULL));
     expect_editor(editor, "local target");
+
+    assert(editor_document_replace(editor->doc, 0, 12, "Cat CAT", 7));
+    assert(wsap_editor_view_notify_change(editor));
+    test_write_string(closed, "cat cAt");
+    ide->project_search_opts = (wsap_search_options){0};
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    type_field(surface, query, "cat");
+    submit(surface, query);
+    await_results(ide, surface, 4);
+    type_field(surface, replacement, "doG cat");
+    const wsap_project_search_hit *hits = ide->project_hits;
+    wui_tk_widget *field = wui_tk_input_widget(replacement);
+    wui_tk_widget *toggle = field->next_sibling;
+    assert(strstr(wui_tk_widget_tooltip(toggle), "Preserve Case"));
+    click_widget(surface, toggle);
+    assert(ide->project_search_opts.preserve_case && !ide->active_pane->search_opts.preserve_case);
+    assert(wui_tk_widget_has_focus(field));
+    assert(ide->project_hits == hits && ide->project_hit_count == 4);
+    submit(surface, replacement);
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT && wsap_modals_confirm(ide, false));
+    await_results(ide, surface, 4);
+    expect_file(closed, "dog cat doG cat");
+    expect_file(open, "target");
+    expect_editor(editor, "Dog cat DOG CAT");
+    assert(editor_document_undo(editor->doc, NULL));
+    expect_editor(editor, "Cat CAT");
 }
 
 static void test_debug_fields(wsap_ide *ide, wui_tk_surface *surface)
