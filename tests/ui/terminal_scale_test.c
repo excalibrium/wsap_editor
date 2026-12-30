@@ -750,6 +750,14 @@ static void test_grid_fallback(wui_tk_font_session *fonts)
     wui_tk_widget_destroy(root);
 }
 
+static void restore_terminal_pixels(void *ud, const wui_tk_damage *overwrite)
+{
+    /* A terminal can scroll from any previous row, including damaged rows. */
+    bool *restored = ud;
+    assert(!overwrite && !*restored);
+    *restored = true;
+}
+
 static void render_grid_cpu_scene(wui_tk_renderer *rend, wui_tk_surface *surface,
                                   wui_tk_widget *root, wsap_term_grid_batch *batch,
                                   wui_tk_framebuffer_history *hist,
@@ -761,11 +769,14 @@ static void render_grid_cpu_scene(wui_tk_renderer *rend, wui_tk_surface *surface
     wui_tk_scene scene = {0};
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
     wsap_terminal_view_collect_grids(root, batch);
+    bool restored = false;
     wui_tk_framebuffer fb = {
         .pixels = px,
         .history = hist,
         .size = { w, h },
         .fresh = repaint,
+        .restore_pixels = repaint ? NULL : restore_terminal_pixels,
+        .acquire_pixels_ud = &restored,
     };
     wui_tk_grid_frame gf = {
         .grid = NULL,
@@ -778,6 +789,7 @@ static void render_grid_cpu_scene(wui_tk_renderer *rend, wui_tk_surface *surface
         .cpu_only = true,
     };
     (void)wui_tk_renderer_draw_grid(rend, &fb, &gf);
+    assert(restored == !repaint);
     if (out_scene) {
         *out_scene = scene;
     } else {

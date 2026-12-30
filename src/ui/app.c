@@ -438,9 +438,8 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             .grid_slot_count = grids.count,
         };
         wui_tk_framebuffer *target = &frame->target;
-        /* Wayland restores the previous commit into the acquired buffer.
-         * When it cannot, fresh forces the renderer to redraw all pixels.
-         * Always use the same history across both kinds of frame. */
+        /* Wayland can restore only the pixels the renderer will reuse.
+         * Keep the same history when a fresh target requires a full redraw. */
         if (use_gpu || (target->pixels && yasl_get_backend() == YASL_BACKEND_WAYLAND)) {
             wui_tk_grid_result res = wui_tk_renderer_draw_grid(render->renderer, target, &gf);
             dmg = res.damage;
@@ -549,6 +548,7 @@ static wui_tk_yasl_window *open_window(wsap_ide *ide, wui_tk_yasl_open_spec *spe
     spec->device_ud = render;
     spec->compose = compose_frame;
     spec->compose_ud = render;
+    spec->defer_cpu_restore = render->renderer != NULL;
     render->window = wui_tk_yasl_window_open(ide->host, spec);
     if (!render->window) {
         wui_tk_renderer_destroy(render->renderer);
