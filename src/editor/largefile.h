@@ -14,15 +14,18 @@ struct editor_largefile_line {
     uint64_t length;
 };
 
-/* A read-only mapping of a file. Large-file mode reads through the mapping and
- * does no parse work over the whole file. */
+/* A read-only view of the file without a line index. POSIX maps the file.
+ * Windows retains a snapshot so that other processes can truncate the file. */
 struct editor_largefile;
 
-/* Maps the file at `path`. Returns NULL with errno set. */
+/* Opens the file at path. Returns NULL with errno set on error. */
 struct editor_largefile *editor_largefile_open(const char *path);
+/* Releases the view and invalidates borrowed bytes. Accepts NULL. */
 void editor_largefile_close(struct editor_largefile *file);
 
+/* Borrows the file bytes until close. Empty files return an empty string. */
 const char *editor_largefile_bytes(const struct editor_largefile *file);
+/* Returns the byte count at open, or zero for NULL. */
 uint64_t editor_largefile_size(const struct editor_largefile *file);
 
 /* True when the file is larger than `threshold`. The default threshold is

@@ -6,7 +6,11 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "editor/file.h"
+#else
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -23,6 +27,20 @@ struct editor_largefile *editor_largefile_open(const char *path)
 {
     if (!path)
         return NULL;
+#ifdef _WIN32
+    /* An active file mapping prevents other writers from truncating the file.
+     * Keep one owned snapshot for the lifetime of the borrowed byte span. */
+    struct editor_largefile *file = malloc(sizeof(*file));
+    if (!file) return NULL;
+    size_t size;
+    struct editor_file_state state;
+    file->mapping = editor_file_read_state(path, &size, &state);
+    if (!file->mapping) {
+        free(file);
+        return NULL;
+    }
+    file->size = size;
+#else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return NULL;
@@ -57,6 +75,7 @@ struct editor_largefile *editor_largefile_open(const char *path)
     }
     file->size = (uint64_t)st.st_size;
     close(fd);
+#endif
     return file;
 }
 
@@ -64,8 +83,12 @@ void editor_largefile_close(struct editor_largefile *file)
 {
     if (!file)
         return;
+#ifdef _WIN32
+    free(file->mapping);
+#else
     if (file->mapping)
         munmap(file->mapping, (size_t)file->size);
+#endif
     free(file);
 }
 

@@ -20,14 +20,16 @@
 #include "editor/file.h"
 #include "../test_support.h"
 
+#ifndef _WIN32
 static mode_t file_mode(const char *path)
 {
     struct stat st;
     assert(stat(path, &st) == 0);
     return st.st_mode & 07777;
 }
+#endif
 
-static ino_t file_inode(const char *path)
+static uint64_t file_inode(const char *path)
 {
     struct stat st;
     assert(stat(path, &st) == 0);
@@ -91,11 +93,11 @@ static void test_incremental_save(const char *directory)
     assert(bytes);
     memset(bytes, 'a', size);
     test_write_file(path, bytes, size);
-    ino_t inode = file_inode(path);
+    uint64_t inode = file_inode(path);
 
     /* An unchanged save must not touch an existing file's mtime. */
     const struct timespec old[2] = {{1000000000, 0}, {1000000000, 0}};
-    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+    assert(test_set_times(path, old) == 0);
     struct editor_file_state before, after;
     assert(editor_file_state_get(path, &before));
     assert(editor_file_save(path, bytes, size, &after));
@@ -106,7 +108,7 @@ static void test_incremental_save(const char *directory)
     int fd = open(path, O_WRONLY);
     assert(fd >= 0 && pwrite(fd, "x", 1, 2 * block + 7) == 1);
     assert(close(fd) == 0);
-    assert(utimensat(AT_FDCWD, path, old, 0) == 0);
+    assert(test_set_times(path, old) == 0);
     bytes[block - 1] = 'b';
     bytes[block] = 'c';
     bytes[size - 1] = 'd';
@@ -123,6 +125,7 @@ static void test_incremental_save(const char *directory)
     unlink(path);
 }
 
+#ifndef _WIN32
 static void test_write_only_save(const char *directory)
 {
     char path[PATH_MAX];
@@ -135,24 +138,31 @@ static void test_write_only_save(const char *directory)
     check_contents(path, "new", 3);
     unlink(path);
 }
+#endif
 
 static void test_mode_and_inode(const char *directory)
 {
     char path[PATH_MAX];
     test_path_join(path, sizeof(path), directory, "mode.txt");
     test_write_file(path, "old", 3);
+#ifndef _WIN32
     assert(chmod(path, 0640) == 0);
+#endif
     struct stat before;
     assert(stat(path, &before) == 0);
 
     struct editor_file_state state;
     assert(editor_file_save(path, "new text", 8, &state));
+#ifndef _WIN32
     assert(file_mode(path) == 0640);
+#endif
     /* A save keeps the inode, so hard links and metadata stay. */
     assert(file_inode(path) == before.st_ino);
     struct stat after;
     assert(stat(path, &after) == 0);
+#ifndef _WIN32
     assert(after.st_uid == before.st_uid);
+#endif
     assert(editor_file_check(&state, path) == EDITOR_FILE_UNCHANGED);
 
     size_t length = 0;
@@ -174,7 +184,15 @@ static void test_symlink_save(const char *directory)
     test_path_join(target, sizeof(target), directory, "target.txt");
     test_path_join(link, sizeof(link), directory, "link.txt");
     test_write_file(target, "old", 3);
-    assert(symlink("target.txt", link) == 0);
+    int created = symlink("target.txt", link);
+#ifdef _WIN32
+    if (created && errno == EACCES) {
+        puts("Creating symlinks requires Windows Developer Mode or the symlink privilege.");
+        unlink(target);
+        return;
+    }
+#endif
+    assert(created == 0);
 
     struct editor_file_state state;
     assert(editor_file_save(link, "new", 3, &state));
@@ -205,7 +223,7 @@ static void test_hard_link_save(const char *directory)
     test_path_join(second, sizeof(second), directory, "second.txt");
     test_write_file(first, "old", 3);
     assert(link(first, second) == 0);
-    ino_t inode = file_inode(first);
+    uint64_t inode = file_inode(first);
 
     struct editor_file_state state;
     assert(editor_file_save(first, "new text", 8, &state));
@@ -241,6 +259,7 @@ static void test_xattr_save(const char *directory)
 #endif
 }
 
+#ifndef _WIN32
 static void test_new_file_mode(const char *directory)
 {
     char path[PATH_MAX];
@@ -252,6 +271,7 @@ static void test_new_file_mode(const char *directory)
     assert(file_mode(path) == 0644);
     unlink(path);
 }
+#endif
 
 static void test_missing_file(const char *directory)
 {
@@ -295,7 +315,7 @@ static void test_external_change(const char *directory)
         { .tv_sec = state.mtime_ns / 1000000000 + 5, .tv_nsec = 0 },
         { .tv_sec = state.mtime_ns / 1000000000 + 5, .tv_nsec = 0 },
     };
-    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+    assert(test_set_times(path, times) == 0);
     assert(editor_file_check(&state, path) == EDITOR_FILE_CHANGED);
     unlink(path);
 }
@@ -314,12 +334,16 @@ int main(void)
     test_temp_dir_create(directory, sizeof(directory), "editor-file");
     test_read_and_save(directory);
     test_incremental_save(directory);
+#ifndef _WIN32
     test_write_only_save(directory);
+#endif
     test_mode_and_inode(directory);
     test_symlink_save(directory);
     test_hard_link_save(directory);
     test_xattr_save(directory);
+#ifndef _WIN32
     test_new_file_mode(directory);
+#endif
     test_missing_file(directory);
     test_external_change(directory);
     test_hash();

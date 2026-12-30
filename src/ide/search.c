@@ -6,6 +6,9 @@
 #include "editor/file.h"
 #include "editor/literal.h"
 
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <dirent.h>
 #include <limits.h>
 #include <pthread.h>

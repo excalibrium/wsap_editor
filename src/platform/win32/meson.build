@@ -3,6 +3,8 @@ win32_inc = include_directories('include')
 win32_lib = static_library(
     'wsap-editor-win32',
     'runtime.c',
+    'utf.c',
+    'fs.c',
     include_directories: [include_directories('../..'), win32_inc],
 )
 win32_dep = declare_dependency(

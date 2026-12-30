@@ -3,7 +3,11 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#ifdef _WIN32
+#include <unistd.h>
+#else
 #include <sys/types.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

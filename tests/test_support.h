@@ -12,6 +12,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include "win32/test_support.h"
+#else
+#define test_set_times(path, times) utimensat(AT_FDCWD, path, times, 0)
+#endif
 
 /* Joins `base` and `relative` into `buffer`. Aborts if the path does not fit. */
 static inline void test_path_join(char *buffer, size_t capacity,
@@ -29,6 +34,9 @@ static inline void test_mkdir_p(const char *path)
     assert(written > 0 && (size_t)written < sizeof(buffer));
     for (char *p = buffer + 1; *p; p++) {
         if (*p == '/') {
+#ifdef _WIN32
+            if (p == buffer + 2 && p[-1] == ':') continue;
+#endif
             *p = '\0';
             if (mkdir(buffer, 0755) != 0)
                 assert(errno == EEXIST);
@@ -90,7 +98,7 @@ static inline char *test_temp_dir_create(char *buffer, size_t capacity, const ch
     int written = snprintf(buffer, capacity, "%s/%s-XXXXXX", base, label);
     assert(written > 0 && (size_t)written < capacity);
     assert(mkdtemp(buffer) != NULL);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     /* macOS TMPDIR usually lives under /var, while APIs that canonicalize
      * paths return /private/var. Keep test paths canonical on both sides. */
     char resolved[PATH_MAX];

@@ -95,7 +95,7 @@ static void test_crash_replay(const char *directory)
     assert(editor_journal_edit(journal, 0, 0, "abc", 3));
     struct stat st;
     assert(stat(journal_path, &st) == 0);
-    off_t after_first = st.st_size;
+    int64_t after_first = st.st_size;
     assert(editor_journal_edit(journal, 3, 0, "def", 3));
     /* A crash closes the descriptor and keeps the records. */
     editor_journal_destroy(journal, false);

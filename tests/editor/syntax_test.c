@@ -1031,7 +1031,7 @@ static void test_edits_match_new_parse(void)
         wsap_syntax_bind(live, pieces);
         size_t len = 0;
         for (int step = 0; step < STEPS; step++) {
-            char *accent = memmem(text, len, "\xc3", 1);
+            char *accent = memchr(text, '\xc3', len);
             if (accent && step % 4 == 0) {
                 /* The change starts inside a character. */
                 accent[1] ^= '\x01';

@@ -248,7 +248,7 @@ static void test_external_change(const char *directory)
         { .tv_sec = time(NULL) + 10, .tv_nsec = 0 },
     };
     test_write_file(path, "other!!", 7);
-    assert(utimensat(AT_FDCWD, path, times, 0) == 0);
+    assert(test_set_times(path, times) == 0);
     assert(editor_document_disk_changed(document));
     assert(!editor_document_save(document) && errno == ESTALE);
     expect_file(path, "other!!");
@@ -269,6 +269,7 @@ static void test_external_change(const char *directory)
     unlink(path);
 }
 
+#ifndef _WIN32
 static void test_permissions(const char *directory)
 {
     char path[PATH_MAX];
@@ -286,6 +287,7 @@ static void test_permissions(const char *directory)
     editor_document_destroy(document);
     unlink(path);
 }
+#endif
 
 static void test_journal_grouped_insertions(const char *directory)
 {
@@ -779,7 +781,9 @@ int main(void)
     test_encoding_changes(directory);
     test_undo_groups(directory);
     test_external_change(directory);
+#ifndef _WIN32
     test_permissions(directory);
+#endif
     test_journal_restore(directory);
     test_journal_grouped_insertions(directory);
     test_journal_restore_deletes(directory);

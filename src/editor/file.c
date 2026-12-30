@@ -129,7 +129,12 @@ char *editor_file_read_limited(const char *path, size_t limit, size_t *length,
     }
     size_t done = 0;
     while (done < (size_t)size) {
-        ssize_t got = read(fd, bytes + done, (size_t)size - done);
+        size_t remaining = (size_t)size - done;
+#ifdef _WIN32
+        ssize_t got = _read(fd, bytes + done, wsap_io_size(remaining));
+#else
+        ssize_t got = read(fd, bytes + done, remaining);
+#endif
         if (got < 0) {
             if (errno == EINTR)
                 continue;
@@ -171,7 +176,7 @@ static bool write_all_at(int fd, const char *bytes, size_t length, size_t offset
 {
     size_t done = 0;
     while (done < length) {
-        ssize_t wrote = pwrite(fd, bytes + done, length - done, (off_t)(offset + done));
+        ssize_t wrote = pwrite(fd, bytes + done, length - done, (int64_t)(offset + done));
         if (wrote < 0) {
             if (errno == EINTR)
                 continue;
@@ -200,7 +205,7 @@ static bool write_changes(int fd, const char *bytes, size_t length, uint64_t old
         const char *next = bytes + offset;
         ssize_t got;
         do {
-            got = pread(fd, block, n, (off_t)offset);
+            got = pread(fd, block, n, (int64_t)offset);
         } while (got < 0 && errno == EINTR);
         if (got != (ssize_t)n)
             return write_all_at(fd, next, length - offset, offset);
@@ -216,6 +221,7 @@ static bool write_changes(int fd, const char *bytes, size_t length, uint64_t old
     return write_all_at(fd, bytes + offset, length - offset, offset);
 }
 
+#ifndef _WIN32
 /* Copies the name of the directory that holds `path` into `out`. */
 static bool directory_of(const char *path, char *out, size_t size)
 {
@@ -247,6 +253,8 @@ static void sync_directory(const char *path)
     fsync(fd);
     close(fd);
 }
+
+#endif
 
 bool editor_file_save(const char *path, const char *bytes, size_t length,
                       struct editor_file_state *state)
@@ -292,7 +300,7 @@ bool editor_file_save_checked(const char *path, const char *bytes, size_t length
     }
     uint64_t old_size = (uint64_t)st.st_size;
     if (!write_changes(fd, bytes, length, can_compare ? old_size : 0) ||
-        (old_size > length && ftruncate(fd, (off_t)length) < 0) ||
+        (old_size > length && ftruncate(fd, (int64_t)length) < 0) ||
         fsync(fd) < 0) {
         int error = errno ? errno : EIO;
         close(fd);
@@ -307,7 +315,9 @@ bool editor_file_save_checked(const char *path, const char *bytes, size_t length
     }
     if (close(fd) < 0)
         return false;
+#ifndef _WIN32
     if (!can_compare) sync_directory(path);
+#endif
     if (state)
         *state = file_state(&st);
     return true;

@@ -6,6 +6,10 @@ test('app_version_test', wsap_editor_exe, args: ['--version'])
 # extensions like mkdtemp on macOS unless _DARWIN_C_SOURCE is requested.
 test_support_args = system == 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []
 
+if system == 'windows'
+    test_support_args += ['/FI' + (meson.current_source_dir() / 'win32' / 'clock.h')]
+endif
+
 editor_test_src = files(
     'editor/annotations_test.c',
     'editor/array_test.c',

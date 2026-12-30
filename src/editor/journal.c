@@ -129,7 +129,11 @@ static bool write_all(int fd, const void *bytes, size_t length)
     const char *data = bytes;
     size_t done = 0;
     while (done < length) {
+#ifdef _WIN32
+        ssize_t wrote = _write(fd, data + done, wsap_io_size(length - done));
+#else
         ssize_t wrote = write(fd, data + done, length - done);
+#endif
         if (wrote < 0) {
             if (errno == EINTR)
                 continue;

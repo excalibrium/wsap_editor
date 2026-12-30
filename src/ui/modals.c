@@ -3,6 +3,9 @@
 #include "ui/modals.h"
 #include "ui/scrollbar.h"
 
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -103,8 +106,8 @@ typedef struct wsap_modal_extra {
     void (*action_cb)(void *ud);
     void *action_ud;
     char *project_path;
-    dev_t project_device;
-    ino_t project_inode;
+    uint64_t project_device;
+    uint64_t project_inode;
     bool project_bound;
     char *long_prompt;
 
@@ -1320,7 +1323,7 @@ static uint64_t fnv1a_stat_dir(uint64_t h, const char *path)
     uint64_t ctime_ns = (uint64_t)st.st_ctime * 1000000000ULL +
                         (uint64_t)st.st_ctimensec;
 #  endif
-#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+#elif defined(_WIN32) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L)
     uint64_t mtime_ns = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL +
                         (uint64_t)st.st_mtim.tv_nsec;
     uint64_t ctime_ns = (uint64_t)st.st_ctim.tv_sec * 1000000000ULL +

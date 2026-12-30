@@ -73,6 +73,13 @@ static void test_large_file_mode(const char *directory)
     assert(editor_largefile_locate(file, size - 1, &line));
     assert(line.start == size - 1);
     assert(line.length == 1);
+#ifdef _WIN32
+    /* An external writer must be able to truncate the original file. */
+    assert(truncate(path, 1) == 0);
+    struct stat current;
+    assert(stat(path, &current) == 0 && current.st_size == 1);
+    assert(editor_largefile_bytes(file)[size - 1] == 'a');
+#endif
     editor_largefile_close(file);
     assert(unlink(path) == 0);
 }

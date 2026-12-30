@@ -3,6 +3,9 @@
 #include "ide/settings.h"
 #include "ide/config_file.h"
 
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>

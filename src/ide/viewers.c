@@ -2,6 +2,9 @@
 
 #include "ide/viewers.h"
 
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>

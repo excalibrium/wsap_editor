@@ -5,6 +5,9 @@
 
 #include "ide/symbol_index.h"
 
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <ctype.h>
 #include <dirent.h>
 #include <limits.h>

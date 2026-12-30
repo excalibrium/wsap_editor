@@ -83,12 +83,6 @@ ts_query_dep = dependency('tree-sitter-query', required: false)
 ts_vimdoc_dep = dependency('tree-sitter-vimdoc', required: false)
 
 core_deps = [m_dep, dl_dep, thread_dep]
-if system == 'windows'
-    add_project_arguments('-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',
-                          '-DUNICODE', '-D_UNICODE', '-DPATH_MAX=4096', language: 'c')
-    subdir('src/platform/win32')
-    core_deps += [win32_dep]
-endif
 feature_deps = core_deps + [yyjson_dep, md4c_dep]
 feature_defines = []
 if system == 'darwin'
@@ -154,6 +148,13 @@ if has_rsvg
     feature_deps += [rsvg_dep, cairo_dep]
 endif
 add_project_arguments(feature_defines, language: 'c')
+if system == 'windows'
+    add_project_arguments('-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',
+                          '-DUNICODE', '-D_UNICODE', '-DPATH_MAX=4096', language: 'c')
+    subdir('src/platform/win32')
+    core_deps += [win32_dep]
+    feature_deps += [win32_dep]
+endif
 
 # wui_tk declares the same enabled_renderers option with yield: true, so the
 # toolkit inherits this project's value and follows reconfiguration.

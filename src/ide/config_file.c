@@ -72,8 +72,10 @@ static bool write_json(const char *path, const char *json, size_t length)
     if (fd >= 0) {
         FILE *file = fdopen(fd, "wb");
         if (file) {
-            bool written = fwrite(json, 1, length, file) == length &&
-                           (!exists || fchmod(fd, st.st_mode & 0777) == 0);
+            bool written = fwrite(json, 1, length, file) == length;
+#ifndef _WIN32
+            if (written && exists) written = fchmod(fd, st.st_mode & 0777) == 0;
+#endif
             saved = fclose(file) == 0 && written &&
                     editor_file_check(&before, path) == EDITOR_FILE_UNCHANGED &&
                     rename(tmp, path) == 0;

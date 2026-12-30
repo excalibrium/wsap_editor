@@ -32,8 +32,8 @@ typedef enum undo_op_kind {
 } undo_op_kind;
 
 typedef struct file_identity {
-    dev_t device;
-    ino_t inode;
+    uint64_t device;
+    uint64_t inode;
     mode_t type;
 } file_identity;
 
@@ -41,7 +41,7 @@ typedef struct copied_file {
     char *path;
     file_identity id;
     struct timespec mtime;
-    off_t size;
+    int64_t size;
     size_t children;
 } copied_file;
 
