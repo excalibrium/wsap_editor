@@ -16,7 +16,7 @@ extern "C" {
 
 struct wsap_term_search_cache;
 
-/* Integrated terminal instance combining a POSIX PTY, wsap_vtcore state, a
+/* Integrated terminal instance combining a pseudoterminal, wsap_vtcore state, a
  * snapshot cache, outbound byte buffering, selection coordinates, and vi-mode
  * navigation state. */
 struct wsap_term {

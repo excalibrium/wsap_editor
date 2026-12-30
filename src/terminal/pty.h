@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #ifdef _WIN32
-#include <unistd.h>
+#include "platform/process.h"
 #else
 #include <sys/types.h>
 #endif
@@ -13,9 +13,14 @@
 extern "C" {
 #endif
 
-/* Active or exited POSIX pseudo-terminal session. Zero-initialize or populate
+/* Active or exited pseudo-terminal session. Zero-initialize or populate
  * through wsap_pty_spawn(). */
 struct wsap_pty {
+#ifdef _WIN32
+    struct wsap_process child;
+    void *console;
+    char *cwd;
+#endif
     int master_fd;
     pid_t pid;
     bool exited;
@@ -35,8 +40,8 @@ struct wsap_pty_spec {
     int cell_w;
     /* Cell height in pixels for TIOCSWINSZ; values <= 0 report 0 pixels. */
     int cell_h;
-    /* Command executed via "/bin/sh -c <cmd>". When NULL or empty, spawns
-     * $SHELL (falling back to /bin/sh). */
+    /* Optional shell command. Windows uses cmd.exe. POSIX runs commands with
+     * /bin/sh and starts $SHELL or /bin/sh for an interactive session. */
     const char *shell_or_cmd;
     /* Working directory for the child process. When NULL, empty, or invalid,
      * the child retains the parent working directory. */
@@ -49,12 +54,12 @@ struct wsap_pty_spec {
     const char *const *extra_env;
 };
 
-/* Opens a pseudo-terminal, forks a new session, and executes the configured
- * shell or command. Configures master_fd as O_NONBLOCK and FD_CLOEXEC.
+/* Opens a pseudo-terminal and executes the configured shell or command.
+ * master_fd reports read readiness through poll on both platforms.
  * Returns 0 on success, or -1 on invalid arguments or system failure. */
 int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec);
 
-/* Updates the pseudo-terminal window size via TIOCSWINSZ. Returns 0 on success,
+/* Updates the pseudo-terminal window size in character cells. Returns 0 on success,
  * or -1 if pty is NULL, closed, exited, or cols/rows are nonpositive. */
 int wsap_pty_resize(struct wsap_pty *pty, int cols, int rows, int cell_w, int cell_h);
 
@@ -68,18 +73,17 @@ ssize_t wsap_pty_read(struct wsap_pty *pty, char *buf, size_t cap);
  * EAGAIN/EWOULDBLOCK or zero len, or -1 on error. */
 ssize_t wsap_pty_write(struct wsap_pty *pty, const char *data, size_t len);
 
-/* Polls child exit status without blocking via waitpid(..., WNOHANG). Updates
+/* Polls child exit status without blocking. Updates
  * exited and exit_status when the child terminates. Returns true if the child
  * has exited (or pty is NULL), and false while still running. */
 bool wsap_pty_poll_exit(struct wsap_pty *pty);
 
-/* Working directory of the foreground process or shell. Caller frees it. */
+/* Returns the foreground process directory on POSIX and the initial working
+ * directory on Windows. The caller frees it. */
 char *wsap_pty_cwd(const struct wsap_pty *pty);
 
-/* Closes master_fd, terminates a still-running child session with SIGHUP and
- * SIGTERM (escalating to SIGKILL after short bounded waits), and reaps the
- * child without hanging indefinitely. Safe to call on NULL or an already
- * destroyed instance. */
+/* Closes the streams, terminates a running session, and reaps the child.
+ * Safe to call on NULL or an already destroyed instance. */
 void wsap_pty_destroy(struct wsap_pty *pty);
 
 #ifdef __cplusplus

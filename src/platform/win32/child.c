@@ -123,12 +123,14 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
         initialized = true;
         start.StartupInfo.cb = sizeof(start);
         flags |= CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
+        /* Explicit NULL handles let ConPTY supply all three streams even when
+         * a console caller redirected its own standard input or output. */
+        start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         if (console) {
             if (!UpdateProcThreadAttribute(start.lpAttributeList, 0,
                                            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                            console, sizeof(console), NULL, NULL)) goto failed;
         } else {
-            start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             start.StartupInfo.hStdInput = stdio[0];
             start.StartupInfo.hStdOutput = stdio[1];
             start.StartupInfo.hStdError = stdio[2];

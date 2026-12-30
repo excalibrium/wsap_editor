@@ -11,8 +11,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#endif
 #include "platform/clock.h"
 #include <unistd.h>
 #include <wsap_vtcore/unicode/grapheme.h>
@@ -43,6 +45,31 @@ static void term_search_cache_free(struct wsap_term_search_cache *cache);
 
 static _Thread_local bool tls_in_worker_feed;
 
+#ifdef _WIN32
+static int create_wakeup_fd(int *wr_fd)
+{
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    int fd = event ? HandleToLong(event) : -1;
+    if (wr_fd) *wr_fd = fd;
+    return fd;
+}
+
+static void close_wakeup_fd(int *rd_fd, int *wr_fd)
+{
+    if (*rd_fd >= 0) CloseHandle(LongToHandle(*rd_fd));
+    *rd_fd = *wr_fd = -1;
+}
+
+static void signal_wakeup_fd(int fd)
+{
+    if (fd >= 0) SetEvent(LongToHandle(fd));
+}
+
+static void drain_wakeup_fd(int fd)
+{
+    if (fd >= 0) ResetEvent(LongToHandle(fd));
+}
+#else
 static int create_wakeup_fd(int *wr_fd)
 {
     if (wr_fd)
@@ -117,6 +144,8 @@ static void drain_wakeup_fd(int fd)
         break;
     }
 }
+
+#endif
 
 static void term_wake_main(struct wsap_term *t)
 {
@@ -207,7 +236,11 @@ static int write_buf_flush_locked(struct wsap_term *t, int fd)
         size_t to_write = rem < budget ? rem : budget;
         ssize_t n;
         do {
+#ifdef _WIN32
+            n = wsap_pipe_write(t->pty.child.in, t->write_buf + t->write_head, to_write);
+#else
             n = write(fd, t->write_buf + t->write_head, to_write);
+#endif
         } while (n < 0 && errno == EINTR);
         if (n > 0) {
             t->write_head += (size_t)n;
@@ -784,11 +817,16 @@ static enum read_pass_result term_worker_read_pass(struct wsap_term *t, int fd,
 {
     enum read_pass_result result = READ_PASS_EMPTY;
     bool drained = false;
+#ifdef _WIN32
+    (void)saw_hup;
+#else
     bool last_short_read = false;
+#endif
     size_t pending = 0u;
     size_t total = 0u;
     while (total + pending < WSAP_TERM_PASS_BYTES &&
            !atomic_load_explicit(&t->worker_stop, memory_order_relaxed)) {
+#ifndef _WIN32
         /* Avoid ~104k EAGAIN read() calls during short cooked n_tty floods
          * without adding an ioctl per chunk on LongLine/FG/FGBG; skip on the
          * first read or after POLLHUP/POLLERR so EOF is never missed. */
@@ -806,8 +844,13 @@ static enum read_pass_result term_worker_read_pass(struct wsap_term *t, int fd,
                 break;
             }
         }
+#endif
         size_t avail = WSAP_TERM_READ_CHUNK - pending;
+#ifdef _WIN32
+        ssize_t n = wsap_pipe_read(t->pty.child.out, t->read_buf + pending, avail);
+#else
         ssize_t n = read(fd, t->read_buf + pending, avail);
+#endif
         if (n <= 0) {
             if (n < 0 && errno == EINTR)
                 continue;
@@ -832,7 +875,9 @@ static enum read_pass_result term_worker_read_pass(struct wsap_term *t, int fd,
             break;
         }
         bool short_read = (size_t)n < WSAP_TERM_BATCH_SMALL_READ;
+#ifndef _WIN32
         last_short_read = short_read;
+#endif
         pending += (size_t)n;
         /* Coalesce short cooked n_tty reads (< 1 KiB) during active floods to cut
          * per-read vtcore lock and feed_seq overhead; larger reads feed right away
@@ -861,9 +906,12 @@ static void *term_reader_worker(void *arg)
 {
     struct wsap_term *t = arg;
     int fd = t->worker_fd;
-    struct pollfd pfd[2] = {
+    struct pollfd pfd[] = {
         { .fd = fd, .events = POLLIN },
         { .fd = t->req_fd, .events = POLLIN },
+#ifdef _WIN32
+        { .fd = wsap_pipe_fd(t->pty.child.in) },
+#endif
     };
     struct worker_coalesce c = { .check_stride = WSAP_TERM_WAKE_BYTES };
     bool read_open = (fd >= 0);
@@ -888,8 +936,15 @@ static void *term_reader_worker(void *arg)
             timeout_ms = coalesce_timeout_ms(&c);
         }
         pfd[0].fd = (read_open || want_pollout) ? fd : -1;
+#ifdef _WIN32
+        pfd[0].events = read_open ? POLLIN : 0;
+        pfd[2].events = want_pollout ? POLLOUT : 0;
+        int pr = poll(pfd, 3, timeout_ms);
+        pfd[0].revents |= pfd[2].revents;
+#else
         pfd[0].events = (short)((read_open ? POLLIN : 0) | (want_pollout ? POLLOUT : 0));
         int pr = poll(pfd, 2, timeout_ms);
+#endif
         if (pr < 0) {
             if (errno == EINTR)
                 continue;
@@ -1134,9 +1189,11 @@ void wsap_term_destroy(struct wsap_term *t)
     wsap_vtcore_snapshot_free(t->search_snap);
     term_search_cache_free(t->search_cache);
     if (t->read_buf) {
+#if defined(MAP_ANONYMOUS)
         if (t->read_buf_mmap)
             munmap(t->read_buf, WSAP_TERM_READ_CHUNK);
         else
+#endif
             free(t->read_buf);
         t->read_buf = NULL;
     }
@@ -1267,10 +1324,14 @@ static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
         if (!t->exited) {
             bool eof = atomic_load_explicit(&t->worker_eof, memory_order_acquire);
             if ((eof || t->pty.pid > 0) && wsap_pty_poll_exit(&t->pty)) {
+                /* ConPTY closes the output stream on exit. Wait for its final
+                 * read instead of requesting the drain used for a POSIX PTY. */
+#ifndef _WIN32
                 if (!eof && !atomic_load_explicit(&t->worker_end_requested, memory_order_relaxed)) {
                     atomic_store_explicit(&t->worker_end_requested, true, memory_order_release);
                     signal_wakeup_fd(t->req_wr);
                 }
+#endif
                 if (atomic_load_explicit(&t->worker_done, memory_order_acquire)) {
                     pthread_join(t->worker_thread, NULL);
                     t->worker_active = false;
@@ -1283,10 +1344,7 @@ static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
                     }
                     t->exited = true;
                     t->exit_status = t->pty.exit_status;
-                    if (t->pty.master_fd >= 0) {
-                        close(t->pty.master_fd);
-                        t->pty.master_fd = -1;
-                    }
+                    wsap_pty_destroy(&t->pty);
                     t->worker_fd = -1;
                     wsap_vtcore_lock(t->core);
                     wsap_vtcore_sync_end(t->core);
@@ -1328,10 +1386,7 @@ static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
         if (!truncated) {
             t->exited = true;
             t->exit_status = t->pty.exit_status;
-            if (t->pty.master_fd >= 0) {
-                close(t->pty.master_fd);
-                t->pty.master_fd = -1;
-            }
+            wsap_pty_destroy(&t->pty);
             wsap_vtcore_sync_end(t->core);
             changed = true;
         }

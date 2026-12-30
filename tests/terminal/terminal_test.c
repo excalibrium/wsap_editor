@@ -93,6 +93,45 @@ static bool pump_until_text(struct wsap_term *t, const char *needle,
     return false;
 }
 
+#ifdef _WIN32
+static void test_conpty(void)
+{
+    struct wsap_term *t = wsap_term_create(80, 24, NULL, "echo WSAP:%TERM%&exit /b 23", "Test");
+    assert(t && t->worker_active && wsap_term_fd(t) >= 0 && wsap_term_wake_fd(t) >= 0);
+    assert(pump_until_exit(t, 5000));
+    assert(t->exit_status == 23 && wsap_term_fd(t) == -1);
+    assert(snapshot_find_text(wsap_term_snapshot(t), "WSAP:xterm-256color", NULL, NULL));
+    wsap_term_destroy(t);
+
+    t = wsap_term_create(80, 24, NULL, NULL, "Shell");
+    assert(t && t->worker_active);
+    /* The command echo contains a variable. Only the child's reply contains its value. */
+    const char *input = "echo Ready:%COLORTERM%\r";
+    assert(wsap_term_send_text(t, input, strlen(input)));
+    struct pollfd wake = {.fd = wsap_term_wake_fd(t), .events = POLLIN};
+    assert(poll(&wake, 1, 5000) == 1 && (wake.revents & POLLIN));
+    assert(pump_until_text(t, "Ready:truecolor", 5000, NULL, NULL));
+    assert(wsap_term_resize(t, 100, 30, 8, 16));
+    assert(t->cols == 100 && t->rows == 30);
+    input = "for /L %i in (1,1,3000) do @echo row-%i\r";
+    assert(wsap_term_send_text(t, input, strlen(input)));
+    assert(pump_until_text(t, "row-3000", 10000, NULL, NULL));
+    input = "exit 7\r";
+    assert(wsap_term_send_text(t, input, strlen(input)));
+    assert(pump_until_exit(t, 5000) && t->exit_status == 7);
+    wsap_term_destroy(t);
+
+    DWORD before, after;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &before));
+    for (int i = 0; i < 8; ++i) {
+        t = wsap_term_create(80, 24, NULL, NULL, "Shell");
+        assert(t);
+        wsap_term_destroy(t);
+    }
+    assert(GetProcessHandleCount(GetCurrentProcess(), &after));
+    assert(after <= before + 1);
+}
+#else
 static void test_spawn_and_capture(void)
 {
     struct wsap_term *t = wsap_term_create(
@@ -371,6 +410,8 @@ static void test_pty_env_cwd_and_destroy(void)
     assert(wsap_term_copy_selection(NULL) == NULL);
     assert(wsap_term_snapshot(NULL) == NULL);
 }
+
+#endif
 
 static struct wsap_term *make_offline_term(int cols, int rows, int scrollback)
 {
@@ -686,6 +727,7 @@ static void test_search_scrollback_10k_and_benchmark(void)
     wsap_term_destroy(t);
 }
 
+#ifndef _WIN32
 static int count_open_fds(void)
 {
 #if defined(__linux__)
@@ -1029,16 +1071,19 @@ static void test_rapid_create_destroy_no_fd_leak(void)
     }
 }
 
+#endif
+
 int main(void)
 {
+#ifdef _WIN32
+    test_conpty();
+#else
     test_spawn_and_capture();
     test_send_text_and_selection();
     test_send_keystroke_and_key();
     test_scroll_clear_resize_vi_theme();
     test_pty_env_cwd_and_destroy();
     test_output_survives_child_exit();
-    test_search_scrollback_features();
-    test_search_scrollback_10k_and_benchmark();
     test_wake_fd_and_echo_latency();
     test_cooked_pty_throughput_and_exit_drain();
     test_grandchild_holds_slave_open_exit();
@@ -1047,6 +1092,9 @@ int main(void)
     test_kernel_onlcr_and_sync_opost_transitions();
     test_flood_flag_clears_after_burst();
     test_rapid_create_destroy_no_fd_leak();
+#endif
+    test_search_scrollback_features();
+    test_search_scrollback_10k_and_benchmark();
     puts("terminal_test: PASS");
     return 0;
 }

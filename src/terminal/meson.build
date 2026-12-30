@@ -1,5 +1,5 @@
 terminal_src = files(
-    'pty.c',
+    system == 'windows' ? 'pty_win32.c' : 'pty.c',
     'terminal.c',
 )
 

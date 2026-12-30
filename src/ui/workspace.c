@@ -3136,12 +3136,16 @@ static void ide_term_wake_cb(void *ud)
     wsap_ide *ide = ud;
     if (!ide || !ide->term_wake_ready || ide->term_wake_wr < 0) return;
     if (atomic_exchange_explicit(&ide->term_wake_pending, 1, memory_order_seq_cst) == 0) {
+#ifdef _WIN32
+        SetEvent(LongToHandle(ide->term_wake_wr));
+#else
         uint64_t one = 1u;
         ssize_t n;
         do {
             n = write(ide->term_wake_wr, &one, sizeof(one));
         } while (n < 0 && errno == EINTR);
         (void)n;
+#endif
     }
 }
 
@@ -3156,6 +3160,9 @@ static void on_ide_term_wake(void *ud, int fd, short revents)
 {
     (void)revents;
     wsap_ide *ide = ud;
+#ifdef _WIN32
+    ResetEvent(LongToHandle(fd));
+#else
     char drain[64];
     for (;;) {
         ssize_t n = read(fd, drain, sizeof(drain));
@@ -3163,6 +3170,7 @@ static void on_ide_term_wake(void *ud, int fd, short revents)
         if (n < 0 && errno == EINTR) continue;
         break;
     }
+#endif
     (void)atomic_exchange_explicit(&ide->term_wake_pending, 0, memory_order_seq_cst);
     if (wsap_ide_poll_terminals(ide) && ide->window) {
         wui_tk_yasl_window_redraw(ide->window);
