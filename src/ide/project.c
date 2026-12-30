@@ -1,4 +1,6 @@
-#ifdef __linux__
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#elif defined(__linux__)
 #define _GNU_SOURCE
 #else
 #define _XOPEN_SOURCE 700
