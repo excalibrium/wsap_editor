@@ -20,6 +20,10 @@ ide_src = files(
     'watcher.c',
 )
 
+if system != 'windows'
+    ide_src += files('process_posix.c')
+endif
+
 default_keymap = {
     'darwin': 'default-macos.json',
     'windows': 'default-windows.json',

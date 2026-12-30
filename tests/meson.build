@@ -47,6 +47,7 @@ ide_test_src = files(
     'ide/rich_text_test.c',
     'ide/search_test.c',
     'ide/snippets_test.c',
+    'ide/subprocess_test.c',
     'ide/symbol_index_test.c',
     'ide/tasks_test.c',
     'ide/viewers_test.c',

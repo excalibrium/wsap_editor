@@ -1,0 +1,82 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include "ide/subprocess.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+enum { BLOCK = 4096, BLOCKS = 128, TOTAL = BLOCK * BLOCKS };
+
+static int pump(void)
+{
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
+    /* Write more than either output pipe can hold before reading any input. */
+    char block[BLOCK];
+    for (int i = 0; i < BLOCKS; ++i) {
+        memset(block, i, BLOCK);
+        if (fwrite(block, 1, BLOCK, stdout) != BLOCK) return 2;
+        if (fwrite(block, 1, BLOCK, stderr) != BLOCK) return 3;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    for (int i = 0; i < BLOCKS; ++i) {
+        if (fread(block, 1, BLOCK, stdin) != BLOCK) return 4;
+        for (int j = 0; j < BLOCK; ++j)
+            if (block[j] != (char)j) return 5;
+    }
+    return fgetc(stdin) == EOF ? 17 : 6;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "--pump")) return pump();
+    if (argc > 1 && !strcmp(argv[1], "--args")) {
+        if (argc != 7 || strcmp(argv[2], "") || strcmp(argv[3], "a b") ||
+            strcmp(argv[4], "a\\\"b") || strcmp(argv[5], "ends in \\") ||
+            strcmp(argv[6], "c & (d) | e") || !getenv("WSAP_TEST_ENV") ||
+            strcmp(getenv("WSAP_TEST_ENV"), "a=b c")) return 7;
+        fputs("abc", stdout);
+        return 0;
+    }
+
+    char *args[] = {argv[0], "--args", "", "a b", "a\\\"b", "ends in \\", "c & (d) | e", NULL};
+    const char *env[] = {"WSAP_TEST_ENV=a=b c"};
+    struct wsap_spawn spec = {.argv = args, .env = env, .env_count = 1};
+    char *out, *err;
+    size_t n;
+    int code;
+    assert(wsap_capture_cmd(spec, NULL, 0, 4, &out, &n, NULL, &code));
+    assert(code == 0 && n == 3 && !strcmp(out, "abc"));
+    free(out);
+    assert(!wsap_capture_cmd(spec, NULL, 0, 3, &out, &n, NULL, &code));
+    assert(!out && !n && code == -1);
+
+    char *child[] = {argv[0], "--pump", NULL};
+    char *input = malloc(TOTAL);
+    assert(input);
+    for (int i = 0; i < TOTAL; ++i) input[i] = (char)i;
+    spec = (struct wsap_spawn){.argv = child};
+    assert(wsap_capture_cmd(spec, input, TOTAL, SIZE_MAX, &out, &n, &err, &code));
+    assert(code == 17 && n == TOTAL);
+    for (int i = 0; i < TOTAL; ++i)
+        assert(out[i] == (char)(i / BLOCK) && err[i] == out[i]);
+    assert(!out[TOTAL] && !err[TOTAL]);
+    free(out);
+    free(err);
+    free(input);
+    return 0;
+}

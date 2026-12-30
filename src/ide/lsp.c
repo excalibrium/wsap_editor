@@ -8,7 +8,7 @@
 #include "ide/lsp.h"
 #include "editor/position.h"
 #include "ide/glob_internal.h"
-#include "ide/proc_internal.h"
+#include "ide/subprocess.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -23,7 +23,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <yyjson.h>
@@ -70,13 +69,9 @@ typedef struct file_watch {
 
 struct wsap_lsp_client {
     uint64_t session_id;
-    pid_t pid;
-    int stdin_fd;
-    int stdout_fd;
-    int stderr_fd;
+    struct wsap_process child;
     char errors[2048]; /* The end of the error output. */
     size_t error_length;
-    int exit_status; /* Valid after the process ended, when pid is 0. */
     char *version;
     bool alive;
     bool dispatching;
@@ -220,19 +215,11 @@ char *wsap_lsp_uri_to_path(const char *uri)
     return out;
 }
 
-static bool set_nonblock(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0)
-        return false;
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
 static void flush_out(wsap_lsp_client *client)
 {
-    if (!client->alive || client->stdin_fd < 0 || client->out_pos >= client->out_buf.len)
+    if (!client->alive || client->child.in == WSAP_NO_PIPE || client->out_pos >= client->out_buf.len)
         return;
-    struct pollfd pfd = { .fd = client->stdin_fd, .events = POLLOUT };
+    struct pollfd pfd = { .fd = wsap_pipe_fd(client->child.in), .events = POLLOUT };
     if (poll(&pfd, 1, 0) <= 0)
         return;
     if (pfd.revents & (POLLERR | POLLHUP)) {
@@ -240,7 +227,7 @@ static void flush_out(wsap_lsp_client *client)
         return;
     }
     while (client->out_pos < client->out_buf.len) {
-        ssize_t nw = wsap_ide_write_pipe(client->stdin_fd,
+        ssize_t nw = wsap_pipe_write(client->child.in,
                                          client->out_buf.data + client->out_pos,
                                          client->out_buf.len - client->out_pos);
         if (nw > 0) {
@@ -1633,12 +1620,6 @@ char *wsap_python_detect_venv(const char *project_root, const char *file_path,
     return best;
 }
 
-static void close_pair(int fds[2])
-{
-    if (fds[0] >= 0) close(fds[0]);
-    if (fds[1] >= 0) close(fds[1]);
-}
-
 /* Starts a server in root_path. Each NAME=value entry of env replaces a
  * variable of the editor. */
 static bool start_process(const char *command, const char *const *args, size_t arg_count,
@@ -1649,54 +1630,16 @@ static bool start_process(const char *command, const char *const *args, size_t a
         return false;
     *out_client = NULL;
 
-    int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 }, err_pipe[2] = { -1, -1 };
-    char **argv = calloc(arg_count + 2, sizeof(*argv));
-    char **child_env = env_count ? wsap_ide_build_child_env(env, env_count) : NULL;
     wsap_lsp_client *client = calloc(1, sizeof(*client));
-    if (!argv || !client || (env_count && !child_env) || !wsap_ide_pipe_cloexec(in_pipe) ||
-        !wsap_ide_pipe_cloexec(out_pipe) || !wsap_ide_pipe_cloexec(err_pipe))
-        goto fail;
-    argv[0] = (char *)command;
-    for (size_t i = 0; i < arg_count; i++)
-        argv[i + 1] = (char *)args[i];
-
-    pid_t pid = fork();
-    if (pid < 0)
-        goto fail;
-    if (pid == 0) {
-        static const char failure[] = "Could not run the program\n";
-        if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
-            !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
-            !wsap_ide_move_fd_above_stdio(&err_pipe[1]) ||
-            !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO) ||
-            !wsap_ide_dup2_retry(err_pipe[1], STDERR_FILENO)) {
-            _exit(127);
-        }
-        if (child_env)
-            environ = child_env;
-        if (root_path && root_path[0])
-            (void)chdir(root_path);
-        execvp(command, argv);
-        (void)!write(STDERR_FILENO, failure, sizeof(failure) - 1);
-        _exit(127);
+    if (!client) return false;
+    struct wsap_spawn spec = {.cwd = root_path, .env = env, .env_count = env_count,
+                              .errors = WSAP_CAPTURE};
+    if (!wsap_start_tool(&client->child, spec, command, args, arg_count)) {
+        free(client);
+        return false;
     }
-
-    free(child_env);
-    free(argv);
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
-    (void)set_nonblock(in_pipe[1]);
-    (void)set_nonblock(out_pipe[0]);
-    (void)set_nonblock(err_pipe[0]);
-
     client->session_id = atomic_fetch_add_explicit(&g_client_session_counter, 1u,
                                                    memory_order_relaxed) + 1u;
-    client->pid = pid;
-    client->stdin_fd = in_pipe[1];
-    client->stdout_fd = out_pipe[0];
-    client->stderr_fd = err_pipe[0];
     client->alive = true;
     client->text_sync_kind = 1;
     client->next_id = 1;
@@ -1708,14 +1651,6 @@ static bool start_process(const char *command, const char *const *args, size_t a
         client->callbacks = *callbacks;
     *out_client = client;
     return true;
-fail:
-    close_pair(in_pipe);
-    close_pair(out_pipe);
-    close_pair(err_pipe);
-    free(client);
-    free(child_env);
-    free(argv);
-    return false;
 }
 
 bool wsap_lsp_start(const char *command, const char *const *args,
@@ -1773,8 +1708,8 @@ bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_l
 static void read_errors(wsap_lsp_client *client)
 {
     char bytes[2048];
-    while (client->stderr_fd >= 0) {
-        ssize_t got = read(client->stderr_fd, bytes, sizeof(bytes));
+    while (client->child.err != WSAP_NO_PIPE) {
+        ssize_t got = wsap_pipe_read(client->child.err, bytes, sizeof(bytes));
         if (got > 0) {
             size_t length = (size_t)got, room = sizeof(client->errors) - length;
             if (client->error_length > room) {
@@ -1788,25 +1723,9 @@ static void read_errors(wsap_lsp_client *client)
         } else if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             return;
         } else {
-            close(client->stderr_fd);
-            client->stderr_fd = -1;
+            wsap_pipe_close(&client->child.err);
         }
     }
-}
-
-/* Waits up to limit_ms for the process. Returns true if it ended. */
-static bool wait_for_exit(wsap_lsp_client *client, int limit_ms)
-{
-    for (int waited = 0; client->pid > 0; waited += 5) {
-        pid_t done = waitpid(client->pid, &client->exit_status, WNOHANG);
-        if (done == client->pid || (done < 0 && errno != EINTR)) {
-            client->pid = 0;
-        } else {
-            if (waited >= limit_ms) return false;
-            nanosleep(&(struct timespec){ .tv_nsec = 5000000 }, NULL);
-        }
-    }
-    return true;
 }
 
 /* Copies one line without its color codes and control characters. */
@@ -1828,12 +1747,12 @@ static size_t copy_plain(const char *line, size_t length, char *out, size_t size
 
 void wsap_lsp_describe_exit(wsap_lsp_client *client, char *text, size_t size)
 {
-    bool ended = wait_for_exit(client, 100);
+    bool ended = wsap_process_wait(&client->child, 100);
     read_errors(client);
-    int status = client->exit_status;
     if (!ended) snprintf(text, size, "Closed its output");
-    else if (WIFSIGNALED(status)) snprintf(text, size, "Ended by signal %d", WTERMSIG(status));
-    else snprintf(text, size, "Exited with code %d", WEXITSTATUS(status));
+    else if (client->child.signal_number)
+        snprintf(text, size, "Ended by signal %d", client->child.signal_number);
+    else snprintf(text, size, "Exited with code %d", client->child.code);
 
     /* Usage text often follows the line that names the problem. */
     char best[256] = "", line[256];
@@ -1861,25 +1780,12 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
         client->destroy_pending = true;
         return;
     }
-    if (client->alive && client->stdin_fd >= 0) {
+    if (client->alive && client->child.in != WSAP_NO_PIPE) {
         yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
         if (mdoc)
             (void)send_notification(client, "exit", mdoc, NULL);
     }
-    if (client->stdin_fd >= 0)
-        close(client->stdin_fd);
-    if (client->stdout_fd >= 0)
-        close(client->stdout_fd);
-    if (client->stderr_fd >= 0)
-        close(client->stderr_fd);
-    if (client->pid > 0) {
-        kill(client->pid, SIGTERM);
-        /* The user can name any program, also one that ignores the signal. */
-        if (!wait_for_exit(client, 500)) {
-            kill(client->pid, SIGKILL);
-            while (waitpid(client->pid, NULL, 0) < 0 && errno == EINTR) {}
-        }
-    }
+    wsap_process_stop(&client->child, 500);
     free(client->version);
     free(client->root_path);
     free(client->root_uri);
@@ -1902,13 +1808,13 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
 
 int wsap_lsp_poll_fd(const wsap_lsp_client *client)
 {
-    return (client && client->alive) ? client->stdout_fd : -1;
+    return (client && client->alive) ? wsap_pipe_fd(client->child.out) : -1;
 }
 
 int wsap_lsp_error_fd(const wsap_lsp_client *client)
 {
     /* The end of the output also reports a server that closed its input. */
-    return client ? client->stderr_fd : -1;
+    return client ? wsap_pipe_fd(client->child.err) : -1;
 }
 
 const char *wsap_lsp_server_version(const wsap_lsp_client *client)
@@ -1993,7 +1899,7 @@ int wsap_lsp_poll(wsap_lsp_client *client)
     char tmp[8192];
     bool hit_eof = false;
     for (;;) {
-        ssize_t nr = read(client->stdout_fd, tmp, sizeof(tmp));
+        ssize_t nr = wsap_pipe_read(client->child.out, tmp, sizeof(tmp));
         if (nr > 0) {
             if (!bb_append(&client->in_buf, tmp, (size_t)nr)) {
                 client->alive = false;

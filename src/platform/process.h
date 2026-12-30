@@ -1,0 +1,63 @@
+#ifndef WSAP_PLATFORM_PROCESS_H
+#define WSAP_PLATFORM_PROCESS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <unistd.h>
+
+/* An owned, nonblocking stream to one child. Only its owner can read or write. */
+#ifdef _WIN32
+typedef struct wsap_win_pipe *wsap_pipe;
+#define WSAP_NO_PIPE NULL
+#else
+typedef int wsap_pipe;
+#define WSAP_NO_PIPE (-1)
+#endif
+
+/* Sends standard error to the null device, a separate pipe, or standard output. */
+enum wsap_stderr_mode { WSAP_DISCARD, WSAP_CAPTURE, WSAP_MERGE };
+
+/* All strings are borrowed during launch. argv is NULL-terminated. env entries
+ * override inherited variables. Unused input and output use the null device. */
+struct wsap_spawn {
+    char *const *argv;
+    const char *cwd;
+    const char *const *env;
+    size_t env_count;
+    bool input;
+    bool output;
+    enum wsap_stderr_mode errors;
+};
+
+/* Owns the child's streams and process. A wait retains the exit code or signal
+ * until stop releases any remaining streams. */
+struct wsap_process {
+    wsap_pipe in, out, err;
+    int pid, code, signal_number;
+#ifdef _WIN32
+    void *handle;
+    void *job;
+#endif
+};
+
+/* Starts argv directly. On success the caller must call wsap_process_stop. */
+bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spec);
+/* Waits up to timeout_ms for exit. Negative means indefinitely. Reaps once. */
+bool wsap_process_wait(struct wsap_process *child, int timeout_ms);
+/* Closes pipes, requests termination, and forces exit after grace_ms. */
+void wsap_process_stop(struct wsap_process *child, int grace_ms);
+/* Interrupts a running interpreter, returning false if the request fails. */
+bool wsap_process_interrupt(struct wsap_process *child);
+/* Checks whether a previously started process still runs without reaping it. */
+bool wsap_process_running(const struct wsap_process *child);
+
+/* Returns a pollable descriptor or native event, or -1 for an absent stream. */
+int wsap_pipe_fd(wsap_pipe stream);
+/* Returns bytes read, zero at EOF, or -1 with errno, including EAGAIN. */
+ssize_t wsap_pipe_read(wsap_pipe stream, void *data, size_t size);
+/* Returns bytes accepted, or -1 with errno. Retry the same prefix on EAGAIN. */
+ssize_t wsap_pipe_write(wsap_pipe stream, const void *data, size_t size);
+/* Closes the stream and sets it to WSAP_NO_PIPE. */
+void wsap_pipe_close(wsap_pipe *stream);
+
+#endif

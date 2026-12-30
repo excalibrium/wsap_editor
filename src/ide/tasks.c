@@ -5,7 +5,7 @@
 #endif
 
 #include "ide/tasks.h"
-#include "ide/proc_internal.h"
+#include "ide/subprocess.h"
 #include "ide/project.h"
 #include "ide/settings.h"
 
@@ -19,7 +19,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <yyjson.h>
@@ -30,9 +29,7 @@
 #define WSAP_NB_MAX_RX_BYTES (32u * 1024u * 1024u)
 
 struct wsap_notebook_kernel {
-    pid_t pid;
-    int in_fd;
-    int out_fd;
+    struct wsap_process child;
     char *interpreter;
     uint64_t next_seq;
     char *rx_buf;
@@ -947,62 +944,19 @@ void wsap_notebook_set_command_mode(wsap_notebook *nb, bool command_mode)
         nb->command_mode = command_mode;
 }
 
-static bool set_fd_nonblock(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
 static bool kernel_refresh_alive(wsap_notebook_kernel *k)
 {
-    if (!k || k->pid <= 0) {
-        if (k) k->running = false;
-        return false;
-    }
-    int status = 0;
-    pid_t wr = waitpid(k->pid, &status, WNOHANG);
-    if (wr == 0) {
-        k->running = true;
-        return true;
-    }
-    if (wr == k->pid || (wr < 0 && errno == ECHILD)) {
-        k->pid = -1;
-        k->running = false;
-        return false;
-    }
+    if (!k) return false;
+    k->running = !wsap_process_wait(&k->child, 0);
     return k->running;
 }
 
 static void kernel_stop(wsap_notebook *nb)
 {
-    if (!nb || !nb->kernel)
-        return;
+    if (!nb || !nb->kernel) return;
     wsap_notebook_kernel *k = nb->kernel;
     nb->kernel = NULL;
-    if (k->in_fd >= 0) {
-        close(k->in_fd);
-        k->in_fd = -1;
-    }
-    if (k->pid > 0 && kernel_refresh_alive(k)) {
-        (void)kill(k->pid, SIGTERM);
-        struct timespec ts = { 0, 10000000L }; /* 10 ms */
-        for (int i = 0; i < 10; i++) {
-            if (!kernel_refresh_alive(k))
-                break;
-            (void)nanosleep(&ts, NULL);
-        }
-        if (k->pid > 0 && kernel_refresh_alive(k)) {
-            (void)kill(k->pid, SIGKILL);
-            int status = 0;
-            while (waitpid(k->pid, &status, 0) < 0 && errno == EINTR) {}
-            k->pid = -1;
-            k->running = false;
-        }
-    }
-    if (k->out_fd >= 0) {
-        close(k->out_fd);
-        k->out_fd = -1;
-    }
+    wsap_process_stop(&k->child, 100);
     free(k->interpreter);
     free(k->rx_buf);
     free(k);
@@ -1010,65 +964,18 @@ static void kernel_stop(wsap_notebook *nb)
 
 static bool kernel_spawn(wsap_notebook *nb, const char *interp)
 {
-    if (!nb || !interp || !interp[0])
-        return false;
-    int in_pipe[2] = { -1, -1 };
-    int out_pipe[2] = { -1, -1 };
-    if (!wsap_ide_pipe_cloexec(in_pipe) || !wsap_ide_pipe_cloexec(out_pipe)) {
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
-        return false;
-    }
-    wsap_notebook_kernel *k = calloc(1u, sizeof(*k));
-    if (!k) {
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return false;
-    }
-    k->pid = -1;
-    k->in_fd = -1;
-    k->out_fd = -1;
-    k->next_seq = 1u;
+    if (!nb || !interp || !interp[0]) return false;
+    wsap_notebook_kernel *k = calloc(1, sizeof(*k));
+    if (!k) return false;
+    k->next_seq = 1;
     k->interpreter = dup_str(interp);
-    if (!k->interpreter) {
-        free(k);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return false;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
+    char *argv[] = {(char *)interp, "-u", "-c", (char *)WSAP_NB_PYTHON_KERNEL, NULL};
+    struct wsap_spawn spec = {.argv = argv, .input = true, .output = true, .errors = WSAP_MERGE};
+    if (!k->interpreter || !wsap_process_start(&k->child, &spec)) {
         free(k->interpreter);
         free(k);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
         return false;
     }
-    if (pid == 0) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
-            !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
-            !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDERR_FILENO)) {
-            _exit(127);
-        }
-        close(in_pipe[0]);
-        close(out_pipe[1]);
-        char *argv[] = { (char *)interp, "-u", "-c", (char *)WSAP_NB_PYTHON_KERNEL, NULL };
-        execvp(interp, argv);
-        _exit(127);
-    }
-
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    (void)set_fd_nonblock(in_pipe[1]);
-    (void)set_fd_nonblock(out_pipe[0]);
-    k->pid = pid;
-    k->in_fd = in_pipe[1];
-    k->out_fd = out_pipe[0];
     k->running = true;
     nb->kernel = k;
     return true;
@@ -1190,13 +1097,13 @@ static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
         struct pollfd pfds[2];
         nfds_t nfds = 0;
         int in_idx = -1, out_idx = -1;
-        if (send_pos < send_len && k->in_fd >= 0) {
+        if (send_pos < send_len && k->child.in != WSAP_NO_PIPE) {
             in_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = k->in_fd, .events = POLLOUT };
+            pfds[nfds++] = (struct pollfd){ .fd = wsap_pipe_fd(k->child.in), .events = POLLOUT };
         }
-        if (k->out_fd >= 0) {
+        if (k->child.out != WSAP_NO_PIPE) {
             out_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = k->out_fd, .events = POLLIN };
+            pfds[nfds++] = (struct pollfd){ .fd = wsap_pipe_fd(k->child.out), .events = POLLIN };
         }
         if (nfds == 0)
             break;
@@ -1207,7 +1114,7 @@ static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
             break;
         }
         if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t nw = write(k->in_fd, req_line + send_pos, send_len - send_pos);
+            ssize_t nw = wsap_pipe_write(k->child.in, req_line + send_pos, send_len - send_pos);
             if (nw > 0) {
                 send_pos += (size_t)nw;
             } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -1217,7 +1124,7 @@ static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
         }
         if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
             for (;;) {
-                ssize_t nr = read(k->out_fd, tmp, sizeof(tmp));
+                ssize_t nr = wsap_pipe_read(k->child.out, tmp, sizeof(tmp));
                 if (nr > 0) {
                     if (!kernel_rx_append(k, tmp, (size_t)nr)) {
                         eof = true;
@@ -1240,9 +1147,9 @@ static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
         }
         if (!got_frame && !eof && !kernel_refresh_alive(k)) {
             /* Drain any buffered frame emitted just before exit. */
-            if (k->out_fd >= 0) {
+            if (k->child.out != WSAP_NO_PIPE) {
                 for (;;) {
-                    ssize_t nr = read(k->out_fd, tmp, sizeof(tmp));
+                    ssize_t nr = wsap_pipe_read(k->child.out, tmp, sizeof(tmp));
                     if (nr > 0) {
                         (void)kernel_rx_append(k, tmp, (size_t)nr);
                         if (kernel_pop_frame(k, req_id, &rc, &output)) {
@@ -1276,117 +1183,17 @@ static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
 static int run_cell_oneshot(wsap_notebook *nb, wsap_notebook_cell *cell,
                             const char *interp, const char *flag)
 {
-    int in_pipe[2] = { -1, -1 };
-    int out_pipe[2] = { -1, -1 };
-    if (!wsap_ide_pipe_cloexec(in_pipe) || !wsap_ide_pipe_cloexec(out_pipe)) {
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
-        return -1;
-    }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return -1;
-    }
-    if (pid == 0) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
-            !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
-            !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDERR_FILENO)) {
-            _exit(127);
-        }
-        close(in_pipe[0]);
-        close(out_pipe[1]);
-        char *argv[] = { (char *)interp, (char *)flag, NULL };
-        execvp(interp, argv);
-        _exit(127);
-    }
-
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    (void)set_fd_nonblock(in_pipe[1]);
-    (void)set_fd_nonblock(out_pipe[0]);
-
+    char *argv[] = {(char *)interp, (char *)flag, NULL};
     const char *src = cell->source ? cell->source : "";
-    size_t slen = strlen(src);
-    size_t spos = 0;
-    bool in_open = (slen > 0);
-    if (!in_open)
-        close(in_pipe[1]);
-
-    char *out_buf = NULL;
-    size_t out_len = 0;
-    size_t out_cap = 0;
-    bool out_open = true;
-    char tmp[4096];
-
-    while (in_open || out_open) {
-        struct pollfd pfds[2];
-        nfds_t nfds = 0;
-        int in_idx = -1, out_idx = -1;
-        if (in_open) {
-            in_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = in_pipe[1], .events = POLLOUT };
-        }
-        if (out_open) {
-            out_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN };
-        }
-        if (poll(pfds, nfds, -1) < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (in_open && in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t nw = write(in_pipe[1], src + spos, slen - spos);
-            if (nw > 0) {
-                spos += (size_t)nw;
-                if (spos >= slen) {
-                    close(in_pipe[1]);
-                    in_open = false;
-                }
-            } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                close(in_pipe[1]);
-                in_open = false;
-            }
-        }
-        if (out_open && out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            for (;;) {
-                ssize_t nr = read(out_pipe[0], tmp, sizeof(tmp));
-                if (nr > 0) {
-                    if (!append_text_buf(&out_buf, &out_len, &out_cap, tmp, (size_t)nr)) {
-                        close(out_pipe[0]);
-                        out_open = false;
-                        break;
-                    }
-                } else if (nr == 0) {
-                    close(out_pipe[0]);
-                    out_open = false;
-                    break;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else if (errno != EINTR) {
-                    close(out_pipe[0]);
-                    out_open = false;
-                    break;
-                }
-            }
-        }
-    }
-    if (in_open) close(in_pipe[1]);
-    if (out_open) close(out_pipe[0]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    char *out;
+    int code;
+    if (!wsap_capture_cmd((struct wsap_spawn){.argv = argv, .errors = WSAP_MERGE},
+                          src, strlen(src), WSAP_NB_MAX_RX_BYTES + 1u, &out, NULL, NULL, &code))
+        return -1;
     free(cell->outputs_text);
-    cell->outputs_text = out_buf ? out_buf : dup_str("");
+    cell->outputs_text = out;
     cell->execution_count = next_exec_count_step(nb);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return code;
 }
 
 bool wsap_notebook_kernel_interrupt(struct wsap_notebook *nb)
@@ -1397,7 +1204,7 @@ bool wsap_notebook_kernel_interrupt(struct wsap_notebook *nb)
         kernel_stop(nb);
         return false;
     }
-    return kill(nb->kernel->pid, SIGINT) == 0;
+    return wsap_process_interrupt(&nb->kernel->child);
 }
 
 bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
@@ -1421,7 +1228,7 @@ bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
 bool wsap_notebook_kernel_running(const struct wsap_notebook *nb)
 {
     return nb && nb->kernel && nb->kernel->running &&
-           nb->kernel->pid > 0 && kill(nb->kernel->pid, 0) == 0;
+           wsap_process_running(&nb->kernel->child);
 }
 
 int wsap_notebook_run_cell(wsap_notebook *nb, size_t index,

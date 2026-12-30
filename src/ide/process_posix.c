@@ -1,0 +1,139 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
+#define _DARWIN_C_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+
+#include "platform/process.h"
+#include "ide/proc_internal.h"
+
+#include <sys/wait.h>
+#include <time.h>
+
+int wsap_pipe_fd(wsap_pipe stream) { return stream; }
+
+ssize_t wsap_pipe_read(wsap_pipe stream, void *data, size_t size)
+{
+    return read(stream, data, size);
+}
+
+ssize_t wsap_pipe_write(wsap_pipe stream, const void *data, size_t size)
+{
+    return wsap_ide_write_pipe(stream, data, size);
+}
+
+void wsap_pipe_close(wsap_pipe *stream)
+{
+    if (*stream >= 0) close(*stream);
+    *stream = WSAP_NO_PIPE;
+}
+
+/* Move every pipe above stdio before forking. An editor launched without
+ * descriptors 0–2 can otherwise replace a pipe it still needs to duplicate. */
+static bool connect_pipe(int fds[2], int parent)
+{
+    if (!wsap_ide_pipe_cloexec(fds) || !wsap_ide_move_fd_above_stdio(&fds[0]) ||
+        !wsap_ide_move_fd_above_stdio(&fds[1]))
+        return false;
+    int flags = fcntl(fds[parent], F_GETFL, 0);
+    return flags >= 0 && fcntl(fds[parent], F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spec)
+{
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
+    int null_fd = -1;
+    char **env = spec->env_count ? wsap_ide_build_child_env(spec->env, spec->env_count) : NULL;
+    if ((spec->env_count && !env) ||
+        (spec->input && !connect_pipe(in, 1)) ||
+        (spec->output && !connect_pipe(out, 0)) ||
+        (spec->errors == WSAP_CAPTURE && !connect_pipe(err, 0)))
+        goto failed;
+    if (!spec->input || !spec->output || spec->errors == WSAP_DISCARD) {
+        null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (null_fd < 0 || !wsap_ide_move_fd_above_stdio(&null_fd)) goto failed;
+    }
+    pid_t pid = fork();
+    if (pid < 0) goto failed;
+    if (pid == 0) {
+        /* All original pipe ends are close-on-exec. */
+        if (!wsap_ide_dup2_retry(spec->input ? in[0] : null_fd, STDIN_FILENO) ||
+            !wsap_ide_dup2_retry(spec->output ? out[1] : null_fd, STDOUT_FILENO) ||
+            !wsap_ide_dup2_retry(spec->errors == WSAP_MERGE ? STDOUT_FILENO :
+                                 spec->errors == WSAP_CAPTURE ? err[1] : null_fd, STDERR_FILENO))
+            _exit(127);
+        if (env) environ = env;
+        if (spec->cwd && spec->cwd[0]) (void)!chdir(spec->cwd);
+        execvp(spec->argv[0], spec->argv);
+        static const char message[] = "Could not run the program\n";
+        (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
+        _exit(127);
+    }
+    free(env);
+    wsap_pipe_close(&null_fd);
+    wsap_pipe_close(&in[0]);
+    wsap_pipe_close(&out[1]);
+    wsap_pipe_close(&err[1]);
+    *child = (struct wsap_process){.in = in[1], .out = out[0], .err = err[0],
+                                   .pid = pid, .code = -1};
+    return true;
+failed: {
+        int error = errno;
+        free(env);
+        wsap_pipe_close(&null_fd);
+        for (int i = 0; i < 2; ++i) {
+            wsap_pipe_close(&in[i]);
+            wsap_pipe_close(&out[i]);
+            wsap_pipe_close(&err[i]);
+        }
+        errno = error;
+        return false;
+    }
+}
+
+bool wsap_process_wait(struct wsap_process *child, int timeout_ms)
+{
+    while (child->pid > 0) {
+        int status;
+        pid_t done = waitpid(child->pid, &status, timeout_ms < 0 ? 0 : WNOHANG);
+        if (done < 0 && errno == EINTR) continue;
+        if (done) {
+            child->pid = 0;
+            if (done > 0) {
+                if (WIFEXITED(status)) child->code = WEXITSTATUS(status);
+                if (WIFSIGNALED(status)) child->signal_number = WTERMSIG(status);
+            }
+            break;
+        }
+        if (!timeout_ms) return false;
+        int step = timeout_ms < 5 ? timeout_ms : 5;
+        nanosleep(&(struct timespec){.tv_nsec = step * 1000000L}, NULL);
+        timeout_ms -= step;
+    }
+    return true;
+}
+
+void wsap_process_stop(struct wsap_process *child, int grace_ms)
+{
+    wsap_pipe_close(&child->in);
+    wsap_pipe_close(&child->out);
+    wsap_pipe_close(&child->err);
+    if (child->pid > 0) {
+        kill(child->pid, SIGTERM);
+        if (!wsap_process_wait(child, grace_ms)) {
+            kill(child->pid, SIGKILL);
+            wsap_process_wait(child, -1);
+        }
+    }
+}
+
+bool wsap_process_interrupt(struct wsap_process *child)
+{
+    return child->pid > 0 && kill(child->pid, SIGINT) == 0;
+}
+
+bool wsap_process_running(const struct wsap_process *child)
+{
+    return child->pid > 0 && kill(child->pid, 0) == 0;
+}

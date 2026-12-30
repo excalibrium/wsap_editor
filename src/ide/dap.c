@@ -6,7 +6,7 @@
 #endif
 
 #include "ide/dap.h"
-#include "ide/proc_internal.h"
+#include "ide/subprocess.h"
 #include "ide/project.h"
 
 #include <ctype.h>
@@ -19,7 +19,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <yyjson.h>
 
@@ -41,9 +40,7 @@ typedef struct pending_eval {
 struct wsap_dap_client {
     wsap_dap_state state;
     wsap_dap_callbacks callbacks;
-    pid_t pid;
-    int stdin_fd;
-    int stdout_fd;
+    struct wsap_process child;
     int64_t next_seq;
     bytebuf in_buf;
     bytebuf out_buf;
@@ -268,23 +265,15 @@ static void push_console(wsap_dap_client *c, const char *category, const char *t
                                c->callbacks.user_data);
 }
 
-static bool set_nonblock(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0)
-        return false;
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
 static void flush_out(wsap_dap_client *c)
 {
-    if (c->stdin_fd < 0 || c->out_pos >= c->out_buf.len)
+    if (c->child.in == WSAP_NO_PIPE || c->out_pos >= c->out_buf.len)
         return;
-    struct pollfd pfd = { .fd = c->stdin_fd, .events = POLLOUT };
+    struct pollfd pfd = { .fd = wsap_pipe_fd(c->child.in), .events = POLLOUT };
     if (poll(&pfd, 1, 0) <= 0 || (pfd.revents & (POLLERR | POLLHUP)))
         return;
     while (c->out_pos < c->out_buf.len) {
-        ssize_t nw = wsap_ide_write_pipe(c->stdin_fd, c->out_buf.data + c->out_pos,
+        ssize_t nw = wsap_pipe_write(c->child.in, c->out_buf.data + c->out_pos,
                                          c->out_buf.len - c->out_pos);
         if (nw > 0) {
             c->out_pos += (size_t)nw;
@@ -305,7 +294,7 @@ static void flush_out(wsap_dap_client *c)
 static int64_t send_request(wsap_dap_client *c, const char *command,
                             yyjson_mut_doc *mdoc, yyjson_mut_val *args)
 {
-    if (!c || c->stdin_fd < 0 || !mdoc) {
+    if (!c || c->child.in == WSAP_NO_PIPE || !mdoc) {
         yyjson_mut_doc_free(mdoc);
         return -1;
     }
@@ -337,20 +326,7 @@ static int64_t send_request(wsap_dap_client *c, const char *command,
 
 static void close_process(wsap_dap_client *c)
 {
-    if (c->stdin_fd >= 0) {
-        close(c->stdin_fd);
-        c->stdin_fd = -1;
-    }
-    if (c->stdout_fd >= 0) {
-        close(c->stdout_fd);
-        c->stdout_fd = -1;
-    }
-    if (c->pid > 0) {
-        kill(c->pid, SIGTERM);
-        int status = 0;
-        while (waitpid(c->pid, &status, 0) < 0 && errno == EINTR) {}
-        c->pid = -1;
-    }
+    wsap_process_stop(&c->child, 500);
     c->in_buf.len = 0;
     c->out_buf.len = 0;
     c->out_pos = 0;
@@ -363,9 +339,7 @@ wsap_dap_client *wsap_dap_create(const wsap_dap_callbacks *callbacks)
     if (!c)
         return NULL;
     c->state = WSAP_DAP_IDLE;
-    c->pid = -1;
-    c->stdin_fd = -1;
-    c->stdout_fd = -1;
+    c->child.in = c->child.out = c->child.err = WSAP_NO_PIPE;
     c->next_seq = 1;
     if (callbacks)
         c->callbacks = *callbacks;
@@ -579,12 +553,12 @@ wsap_dap_state wsap_dap_get_state(const wsap_dap_client *c)
 
 int wsap_dap_poll_fd(const wsap_dap_client *c)
 {
-    return c ? c->stdout_fd : -1;
+    return c ? wsap_pipe_fd(c->child.out) : -1;
 }
 
 bool wsap_dap_has_queued_output(const wsap_dap_client *c)
 {
-    return c && c->stdin_fd >= 0 && c->out_pos < c->out_buf.len;
+    return c && c->child.in != WSAP_NO_PIPE && c->out_pos < c->out_buf.len;
 }
 
 static void send_pending_launch(wsap_dap_client *c)
@@ -853,14 +827,14 @@ static const char *find_header_sep(const char *buf, size_t len)
 
 int wsap_dap_poll(wsap_dap_client *c)
 {
-    if (!c || c->stdout_fd < 0)
+    if (!c || c->child.out == WSAP_NO_PIPE)
         return -1;
     flush_out(c);
 
     char tmp[8192];
     bool hit_eof = false;
     for (;;) {
-        ssize_t nr = read(c->stdout_fd, tmp, sizeof(tmp));
+        ssize_t nr = wsap_pipe_read(c->child.out, tmp, sizeof(tmp));
         if (nr > 0) {
             if (!bb_append(&c->in_buf, tmp, (size_t)nr))
                 return -1;
@@ -940,58 +914,9 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
     c->has_last_launch = false;
     c->launched_from_config = false;
 
-    int in_pipe[2] = { -1, -1 };
-    int out_pipe[2] = { -1, -1 };
-    if (!wsap_ide_pipe_cloexec(in_pipe) || !wsap_ide_pipe_cloexec(out_pipe)) {
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+    if (!wsap_start_tool(&c->child, (struct wsap_spawn){.cwd = cwd},
+                         adapter_cmd, adapter_args, adapter_arg_count))
         return false;
-    }
-
-    char **argv = calloc(adapter_arg_count + 2, sizeof(*argv));
-    if (!argv) {
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return false;
-    }
-    argv[0] = (char *)adapter_cmd;
-    for (size_t i = 0; i < adapter_arg_count; i++)
-        argv[i + 1] = (char *)adapter_args[i];
-    argv[adapter_arg_count + 1] = NULL;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        free(argv);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return false;
-    }
-    if (pid == 0) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
-            !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
-            !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO)) {
-            _exit(127);
-        }
-        close(in_pipe[0]);
-        close(out_pipe[1]);
-        if (cwd && cwd[0])
-            (void)chdir(cwd);
-        execvp(adapter_cmd, argv);
-        _exit(127);
-    }
-
-    free(argv);
-    close(in_pipe[0]);
-    close(out_pipe[1]);
-    (void)set_nonblock(in_pipe[1]);
-    (void)set_nonblock(out_pipe[0]);
-
-    c->pid = pid;
-    c->stdin_fd = in_pipe[1];
-    c->stdout_fd = out_pipe[0];
     c->pending_launch = true;
     set_state(c, WSAP_DAP_STARTING);
 
@@ -1062,7 +987,7 @@ bool wsap_dap_stop(wsap_dap_client *c)
 {
     if (!c)
         return false;
-    if (c->stdin_fd >= 0) {
+    if (c->child.in != WSAP_NO_PIPE) {
         yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
         if (mdoc) {
             yyjson_mut_val *args = yyjson_mut_obj(mdoc);

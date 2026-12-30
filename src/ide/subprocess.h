@@ -1,8 +1,21 @@
 #ifndef WSAP_IDE_SUBPROCESS_H
 #define WSAP_IDE_SUBPROCESS_H
 
+#include "platform/process.h"
+
 #include <stdbool.h>
 #include <stddef.h>
+
+/* Allocates a temporary argument vector, starts a bidirectional connection
+ * to the tool, and releases the vector. Strings remain owned by the caller. */
+bool wsap_start_tool(struct wsap_process *child, struct wsap_spawn spec,
+                     const char *command, const char *const *args, size_t count);
+
+/* Sends length bytes while draining stdout and stderr. Supplies owned strings
+ * for requested outputs, with an exclusive byte limit on each. A NULL errors
+ * pointer honors spec.errors. Returns false on launch, I/O, or size failure. */
+bool wsap_capture_cmd(struct wsap_spawn spec, const char *input, size_t length,
+                      size_t limit, char **output, size_t *size, char **errors, int *code);
 
 /* Runs argv without a shell and returns the exit code through out_exit.
  * If out_buf is supplied, captures stdout in a caller-owned buffer and

@@ -1,144 +1,136 @@
-#ifdef __linux__
-#define _GNU_SOURCE
-#else
-#define _XOPEN_SOURCE 700
-#endif
+#define _POSIX_C_SOURCE 200809L
 
 #include "ide/subprocess.h"
-#include "ide/proc_internal.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <string.h>
+
+bool wsap_start_tool(struct wsap_process *child, struct wsap_spawn spec,
+                     const char *command, const char *const *args, size_t count)
+{
+    if (!command || !command[0] || count > SIZE_MAX / sizeof(char *) - 2) return false;
+    char **argv = malloc((count + 2) * sizeof(*argv));
+    if (!argv) return false;
+    argv[0] = (char *)command;
+    for (size_t i = 0; i < count; ++i) argv[i + 1] = (char *)args[i];
+    argv[count + 1] = NULL;
+    spec.argv = argv;
+    spec.input = spec.output = true;
+    bool ok = wsap_process_start(child, &spec);
+    free(argv);
+    return ok;
+}
+
+struct capture {
+    char *data;
+    size_t size, capacity;
+};
+
+static bool retry_io(void)
+{
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+/* Read one chunk per ready stream so a busy child cannot starve its input. */
+static bool collect(wsap_pipe *pipe, struct capture *buf, size_t limit)
+{
+    if (buf->capacity - buf->size <= 1) {
+        size_t capacity = buf->capacity ? buf->capacity : 4096;
+        if (buf->capacity) capacity = capacity <= SIZE_MAX / 2 ? capacity * 2 : SIZE_MAX;
+        if (capacity > limit) capacity = limit + 1;
+        if (capacity <= buf->size + 1) {
+            errno = EFBIG;
+            return false;
+        }
+        char *next = realloc(buf->data, capacity);
+        if (!next) return false;
+        buf->data = next;
+        buf->capacity = capacity;
+    }
+    size_t room = buf->capacity - buf->size - 1;
+    ssize_t got = wsap_pipe_read(*pipe, buf->data + buf->size, room > 65536 ? 65536 : room);
+    if (got < 0) return retry_io();
+    buf->size += (size_t)got;
+    if (buf->size >= limit) {
+        errno = EFBIG;
+        return false;
+    }
+    if (!got) {
+        buf->data[buf->size] = '\0';
+        wsap_pipe_close(pipe);
+    }
+    return true;
+}
+
+bool wsap_capture_cmd(struct wsap_spawn spec, const char *input, size_t length,
+                      size_t limit, char **output, size_t *size, char **errors, int *code)
+{
+    if (output) *output = NULL;
+    if (errors) *errors = NULL;
+    if (size) *size = 0;
+    if (code) *code = -1;
+    if (!spec.argv || !spec.argv[0] || (!input && length)) {
+        errno = EINVAL;
+        return false;
+    }
+
+    spec.input = length != 0;
+    spec.output = output != NULL;
+    if (errors) spec.errors = WSAP_CAPTURE;
+    struct wsap_process child;
+    if (!wsap_process_start(&child, &spec)) return false;
+
+    struct capture out = {0}, err = {0};
+    while (child.in != WSAP_NO_PIPE || child.out != WSAP_NO_PIPE || child.err != WSAP_NO_PIPE) {
+        struct pollfd fds[] = {
+            {.fd = wsap_pipe_fd(child.in), .events = POLLOUT},
+            {.fd = wsap_pipe_fd(child.out), .events = POLLIN},
+            {.fd = wsap_pipe_fd(child.err), .events = POLLIN},
+        };
+        if (poll(fds, 3, -1) < 0) {
+            if (errno == EINTR) continue;
+            goto failed;
+        }
+        if (fds[0].revents) {
+            ssize_t sent = wsap_pipe_write(child.in, input, length);
+            if (sent > 0) {
+                input += sent;
+                length -= (size_t)sent;
+            } else if (sent < 0 && !retry_io()) {
+                if (errno != EPIPE) goto failed;
+                length = 0;
+            }
+            if (!length) wsap_pipe_close(&child.in);
+        }
+        if (fds[1].revents && !collect(&child.out, &out, limit)) goto failed;
+        if (fds[2].revents && !collect(&child.err, &err, limit)) goto failed;
+    }
+
+    wsap_process_wait(&child, -1);
+    if (code) *code = child.code;
+    wsap_process_stop(&child, 0);
+    if (output) *output = out.data;
+    else free(out.data);
+    if (errors) *errors = err.data;
+    else free(err.data);
+    if (size) *size = out.size;
+    return true;
+failed: {
+        int error = errno;
+        wsap_process_stop(&child, 0);
+        free(out.data);
+        free(err.data);
+        errno = error;
+        return false;
+    }
+}
 
 bool wsap_run_cmd(char *const argv[], char **out_buf, size_t *out_len,
                   size_t max_bytes, int *out_exit)
 {
-    if (out_buf) {
-        *out_buf = NULL;
-    }
-    if (out_len) {
-        *out_len = 0u;
-    }
-    if (out_exit) {
-        *out_exit = -1;
-    }
-    if (!argv || !argv[0]) {
-        return false;
-    }
-    int pipe_fds[2] = { -1, -1 };
-    if (out_buf && !wsap_ide_pipe_cloexec(pipe_fds)) {
-        return false;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        if (out_buf) {
-            close(pipe_fds[0]);
-            close(pipe_fds[1]);
-        }
-        return false;
-    }
-    if (pid == 0) {
-        if (out_buf) {
-            close(pipe_fds[0]);
-            if (!wsap_ide_move_fd_above_stdio(&pipe_fds[1]) ||
-                !wsap_ide_dup2_retry(pipe_fds[1], STDOUT_FILENO)) {
-                _exit(127);
-            }
-            close(pipe_fds[1]);
-        }
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            if (devnull != STDIN_FILENO) {
-                (void)wsap_ide_dup2_retry(devnull, STDIN_FILENO);
-            }
-            if (devnull != STDERR_FILENO) {
-                (void)wsap_ide_dup2_retry(devnull, STDERR_FILENO);
-            }
-            if (!out_buf && devnull != STDOUT_FILENO) {
-                (void)wsap_ide_dup2_retry(devnull, STDOUT_FILENO);
-            }
-            if (devnull > STDERR_FILENO) {
-                close(devnull);
-            }
-        }
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-
-    bool read_ok = true;
-    char *buf = NULL;
-    size_t len = 0u;
-    if (out_buf) {
-        close(pipe_fds[1]);
-        size_t max_cap = (max_bytes < SIZE_MAX) ? (max_bytes + 1u) : SIZE_MAX;
-        size_t cap = max_cap < 4096u ? max_cap : 4096u;
-        buf = malloc(cap);
-        if (!buf) {
-            read_ok = false;
-        }
-        bool overflow = false;
-        while (read_ok && !overflow) {
-            if (len + 1u >= cap) {
-                if (cap >= max_cap) {
-                    overflow = true;
-                    break;
-                }
-                size_t ncap = (cap <= max_cap / 2u) ? (cap * 2u) : max_cap;
-                char *next = realloc(buf, ncap);
-                if (!next) {
-                    read_ok = false;
-                    break;
-                }
-                buf = next;
-                cap = ncap;
-            }
-            ssize_t n = read(pipe_fds[0], buf + len, cap - len - 1u);
-            if (n == 0) {
-                break;
-            }
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                read_ok = false;
-                break;
-            }
-            len += (size_t)n;
-        }
-        close(pipe_fds[0]);
-        if (overflow) {
-            kill(pid, SIGKILL);
-            read_ok = false;
-        } else if (buf) {
-            buf[len] = '\0';
-        }
-    }
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            free(buf);
-            return false;
-        }
-    }
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    if (out_exit) {
-        *out_exit = code;
-    }
-    if (!read_ok) {
-        free(buf);
-        return false;
-    }
-    if (out_buf) {
-        *out_buf = buf;
-        if (out_len) {
-            *out_len = len;
-        }
-    }
-    return true;
+    return wsap_capture_cmd((struct wsap_spawn){.argv = argv}, NULL, 0, max_bytes,
+                            out_buf, out_len, NULL, out_exit);
 }

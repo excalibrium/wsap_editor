@@ -6,21 +6,19 @@
 #endif
 
 #include "ide/git.h"
-#include "ide/proc_internal.h"
+#include "ide/subprocess.h"
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -137,14 +135,6 @@ static char *dup_str(const char *src)
     return out;
 }
 
-static bool set_nonblock(int fd)
-{
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0)
-        return false;
-    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
 static bool run_git_cli_workdir(const char *workdir,
                                 const char *const *args, size_t arg_count,
                                 const char *stdin_data, size_t stdin_len,
@@ -156,28 +146,9 @@ static bool run_git_cli_workdir(const char *workdir,
     if (err_out && err_cap > 0)
         err_out[0] = '\0';
 
-    int out_pipe[2] = { -1, -1 };
-    int err_pipe[2] = { -1, -1 };
-    int in_pipe[2] = { -1, -1 };
-    if (!wsap_ide_pipe_cloexec(out_pipe) || !wsap_ide_pipe_cloexec(err_pipe)) {
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
-        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
-        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
-        return false;
-    }
-    if (stdin_data && stdin_len > 0 && !wsap_ide_pipe_cloexec(in_pipe)) {
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
-        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
-        return false;
-    }
-
     size_t extra = (workdir && workdir[0]) ? 3 : 1;
     char **argv = calloc(arg_count + extra + 1, sizeof(*argv));
     if (!argv) {
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
         if (err_out && err_cap > 0) snprintf(err_out, err_cap, "Out of memory");
         return false;
     }
@@ -191,167 +162,24 @@ static bool run_git_cli_workdir(const char *workdir,
         argv[k++] = (char *)args[i];
     argv[k] = NULL;
 
-    /* Prevent credential helpers from blocking on a terminal prompt without
-     * calling non-async-signal-safe setenv() after fork(). */
-    const char *env_overrides[1] = { "GIT_TERMINAL_PROMPT=0" };
-    char **child_env = wsap_ide_build_child_env(env_overrides, 1u);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        free(child_env);
-        free(argv);
-        close(out_pipe[0]); close(out_pipe[1]);
-        close(err_pipe[0]); close(err_pipe[1]);
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        if (err_out && err_cap > 0) snprintf(err_out, err_cap, "%s", strerror(errno));
-        return false;
-    }
-    if (pid == 0) {
-        close(out_pipe[0]);
-        close(err_pipe[0]);
-        if (in_pipe[1] >= 0)
-            close(in_pipe[1]);
-        if (!wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
-            !wsap_ide_move_fd_above_stdio(&err_pipe[1]) ||
-            (in_pipe[0] >= 0 && !wsap_ide_move_fd_above_stdio(&in_pipe[0])) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO) ||
-            !wsap_ide_dup2_retry(err_pipe[1], STDERR_FILENO)) {
-            _exit(127);
-        }
-        close(out_pipe[1]);
-        close(err_pipe[1]);
-        if (in_pipe[0] >= 0) {
-            if (!wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO))
-                _exit(127);
-            close(in_pipe[0]);
-        } else {
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) {
-                if (devnull != STDIN_FILENO)
-                    (void)wsap_ide_dup2_retry(devnull, STDIN_FILENO);
-                if (devnull > STDERR_FILENO)
-                    close(devnull);
-            }
-        }
-        if (child_env)
-            environ = child_env;
-        execvp("git", argv);
-        _exit(127);
-    }
-
-    free(child_env);
+    const char *env[] = {"GIT_TERMINAL_PROMPT=0"};
+    char *out = NULL, *err = NULL;
+    int code;
+    bool ok = wsap_capture_cmd((struct wsap_spawn){.argv = argv, .env = env, .env_count = 1},
+                               stdin_data, stdin_len, SIZE_MAX, &out, NULL, &err, &code);
     free(argv);
-    close(out_pipe[1]);
-    close(err_pipe[1]);
-    if (in_pipe[0] >= 0)
-        close(in_pipe[0]);
-
-    (void)set_nonblock(out_pipe[0]);
-    (void)set_nonblock(err_pipe[0]);
-    if (in_pipe[1] >= 0)
-        (void)set_nonblock(in_pipe[1]);
-
-    strbuf out_sb = { 0 };
-    strbuf err_sb = { 0 };
-    size_t in_pos = 0;
-    bool out_open = true;
-    bool err_open = true;
-    bool in_open = (in_pipe[1] >= 0);
-    char buf[4096];
-
-    while (out_open || err_open || in_open) {
-        struct pollfd pfds[3];
-        nfds_t nfds = 0;
-        int out_idx = -1, err_idx = -1, in_idx = -1;
-        if (out_open) {
-            out_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN };
-        }
-        if (err_open) {
-            err_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN };
-        }
-        if (in_open) {
-            in_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = in_pipe[1], .events = POLLOUT };
-        }
-        int pr = poll(pfds, nfds, -1);
-        if (pr < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (in_open && in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t nw = wsap_ide_write_pipe(in_pipe[1], stdin_data + in_pos, stdin_len - in_pos);
-            if (nw > 0) {
-                in_pos += (size_t)nw;
-                if (in_pos >= stdin_len) {
-                    close(in_pipe[1]);
-                    in_open = false;
-                }
-            } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                close(in_pipe[1]);
-                in_open = false;
-            }
-        }
-        if (out_open && out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            for (;;) {
-                ssize_t nr = read(out_pipe[0], buf, sizeof(buf));
-                if (nr > 0) {
-                    (void)sb_append_mem(&out_sb, buf, (size_t)nr);
-                } else if (nr == 0) {
-                    close(out_pipe[0]);
-                    out_open = false;
-                    break;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else if (errno != EINTR) {
-                    close(out_pipe[0]);
-                    out_open = false;
-                    break;
-                }
-            }
-        }
-        if (err_open && err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            for (;;) {
-                ssize_t nr = read(err_pipe[0], buf, sizeof(buf));
-                if (nr > 0) {
-                    (void)sb_append_mem(&err_sb, buf, (size_t)nr);
-                } else if (nr == 0) {
-                    close(err_pipe[0]);
-                    err_open = false;
-                    break;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else if (errno != EINTR) {
-                    close(err_pipe[0]);
-                    err_open = false;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (out_open) close(out_pipe[0]);
-    if (err_open) close(err_pipe[0]);
-    if (in_open) close(in_pipe[1]);
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-
-    if (exit_code != 0 && err_out && err_cap > 0)
-        snprintf(err_out, err_cap, "%s", err_sb.data ? err_sb.data : "git command failed");
-
+    if (code != 0 && err_out && err_cap)
+        snprintf(err_out, err_cap, "%s", !ok ? strerror(errno) :
+                 (err && err[0]) ? err : "git command failed");
     if (out_result) {
-        out_result->exit_code = exit_code;
-        out_result->stdout_text = out_sb.data ? out_sb.data : dup_str("");
-        out_result->stderr_text = err_sb.data ? err_sb.data : dup_str("");
+        out_result->exit_code = code;
+        out_result->stdout_text = out;
+        out_result->stderr_text = err;
     } else {
-        sb_free(&out_sb);
-        sb_free(&err_sb);
+        free(out);
+        free(err);
     }
-    return exit_code == 0;
+    return ok && code == 0;
 }
 
 static bool run_git_cli(wsap_git *repo, const char *const *args, size_t arg_count,
