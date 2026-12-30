@@ -9242,6 +9242,9 @@ bool wsap_panels_invoke_tab_menu(wsap_ide *ide, wsap_action_id id)
     case WSAP_ACT_PANE_CLOSE_ALL_ITEMS:
         wsap_ide_close_items(ide, pane, id, false);
         break;
+    case WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT:
+    case WSAP_ACT_PANE_MOVE_TAB_TO_NEXT_SPLIT:
+        return wsap_ide_move_tab_to_split(ide, pane, idx, id == WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT);
     case WSAP_ACT_PANE_TOGGLE_PIN_TAB:
         wsap_ide_toggle_tab_pin(ide, tab);
         break;
@@ -9425,7 +9428,7 @@ void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
     wsap_pane *p = wsap_ide_pane_at(ide, pane_idx);
     if (!p || tab_idx >= p->tab_count) return;
     wsap_tab *t = p->tabs[tab_idx];
-    wui_tk_menu_item items[16] = {
+    wui_tk_menu_item items[18] = {
         MENU_ITEM("Close", WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM),
         MENU_ITEM("Close Others", WSAP_ACT_PANE_CLOSE_OTHER_ITEMS),
         MENU_ITEM("Close to the Left", WSAP_ACT_PANE_CLOSE_ITEMS_TO_THE_LEFT),
@@ -9437,6 +9440,12 @@ void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
         MENU_ITEM("Split Right", WSAP_ACT_PANE_SPLIT_RIGHT),
     };
     int count = 9;
+    if (wsap_ide_pane_at(ide, 1)) {
+        items[count++] = (wui_tk_menu_item)MENU_ITEM("Move Tab to Previous Split",
+                                                     WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT);
+        items[count++] = (wui_tk_menu_item)MENU_ITEM("Move Tab to Next Split",
+                                                     WSAP_ACT_PANE_MOVE_TAB_TO_NEXT_SPLIT);
+    }
     if (t->path && t->path[0]) {
         items[count++] = (wui_tk_menu_item)MENU_SEP();
         if (wsap_editor_git_path(t->editor, wsap_git_workdir(ide->git)))
@@ -9591,6 +9600,8 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_SEP(),
         MENU_ITEM("Split Right", WSAP_ACT_PANE_SPLIT_RIGHT),
         MENU_ITEM("Split Down", WSAP_ACT_PANE_SPLIT_DOWN),
+        MENU_ITEM("Move Tab to Previous Split", WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT),
+        MENU_ITEM("Move Tab to Next Split", WSAP_ACT_PANE_MOVE_TAB_TO_NEXT_SPLIT),
         MENU_SEP(),
         MENU_ITEM("Toggle Soft Wrap", WSAP_ACT_EDITOR_TOGGLE_SOFT_WRAP),
         MENU_ITEM("Toggle Line Numbers", WSAP_ACT_EDITOR_TOGGLE_LINE_NUMBERS),

@@ -200,6 +200,57 @@ static void test_split_selection(wsap_ide *ide)
     wsap_ide_close_tab(ide, pane, 0, true);
 }
 
+static void test_move_between_splits(wsap_ide *ide, wui_tk_surface *surface)
+{
+    wsap_tab *left_tab = wsap_ide_open_new_file(ide);
+    wsap_pane *left = ide->active_pane;
+    assert(left_tab && !wsap_ide_move_tab_to_split(ide, left, 0, true));
+    assert(wsap_ide_split_pane(ide, WSAP_SPLIT_HORIZONTAL, false));
+    wsap_pane *middle = ide->active_pane;
+    wsap_tab *moved = wsap_ide_split_pane(ide, WSAP_SPLIT_VERTICAL, false);
+    assert(moved && wsap_ide_pane_at(ide, 2) == ide->active_pane);
+    replace_text(moved, "unsaved selection");
+    wsap_cursors_set(&moved->editor->cursors, 12, 3);
+    wsap_ide_toggle_tab_pin(ide, moved);
+    wsap_ide_pane_set_search_open(ide, ide->active_pane, true, false, false);
+    assert(wsap_ide_set_buffer_query(ide, "unsaved"));
+    assert(moved->editor->search_match_count == 1);
+    wsap_ide_focus_active_content(ide);
+
+    wui_tk_key_event key = {
+        .key = WUI_TK_UI_KEY_PAGE_DOWN, .pressed = true, .action = WUI_TK_UI_KEY_PRESS,
+        .mods = WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT,
+    };
+    /* Wrapping to the first split removes the now empty third pane. */
+    assert(wsap_ide_handle_key(ide, &key));
+    assert(ide->active_pane == left && left->tab_count == 2 && left->tabs[0] == left_tab);
+    assert(wsap_ide_active_tab(ide) == moved && !wsap_ide_pane_at(ide, 2));
+    assert(!moved->editor->search_match_count);
+    key.key = WUI_TK_UI_KEY_PAGE_UP;
+    assert(wsap_ide_handle_key(ide, &key));
+    assert(ide->active_pane == middle && wsap_ide_active_tab(ide) == moved);
+    assert(wui_tk_widget_has_focus(&moved->editor->widget));
+
+    /* The menu targets its original tab even after the active tab changes. */
+    wsap_panels_open_tab_context_menu(ide, 1, 1, (wui_tk_vec2i){0});
+    wsap_ide_activate_tab(ide, middle, 0);
+    assert(wsap_panels_invoke_tab_menu(ide, WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT));
+    assert(ide->active_pane == left && wsap_ide_active_tab(ide) == moved);
+    wsap_dnd_payload payload = {.kind = WSAP_DND_TAB, .src_pane_idx = 0, .src_tab_idx = 1};
+    wsap_dnd_target target = {.kind = WSAP_DND_TARGET_TAB_BAR, .pane_idx = 1, .insert_idx = 0};
+    ide->dnd->cb.on_drop(ide, &payload, &target);
+    assert(ide->active_pane == middle && middle->tabs[0] == moved);
+    wui_tk_surface_prepare(surface);
+    assert(moved->pinned && editor_document_modified(moved->editor->doc));
+    const struct wsap_cursor *c = wsap_cursors_primary_const(&moved->editor->cursors);
+    assert(c && c->anchor == 12 && c->head == 3);
+    assert(!ide->dirty_prompt_active && editor_document_undo(moved->editor->doc, NULL));
+    assert(editor_text_length(editor_document_text(moved->editor->doc)) == 0);
+    wsap_ide_close_tab(ide, middle, 0, true);
+    wsap_ide_close_tab(ide, middle, 0, true);
+    assert(ide->active_pane == left && wsap_ide_active_tab(ide) == left_tab);
+}
+
 static void test_session_restore(wsap_ide *ide, wui_tk_surface *surface, const char *root)
 {
     wsap_ide_close_all_tabs(ide, ide->active_pane);
@@ -255,6 +306,7 @@ int main(void)
     test_menu_targets(&ide, root);
     test_previews(&ide, &surface, root);
     test_split_selection(&ide);
+    test_move_between_splits(&ide, &surface);
     test_session_restore(&ide, &surface, root);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);

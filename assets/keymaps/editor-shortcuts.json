@@ -1,5 +1,12 @@
 [
   {
+    "context": "Pane && !Dock",
+    "bindings": {
+      "ctrl-alt-pageup": "pane::MoveTabToPreviousSplit",
+      "ctrl-alt-pagedown": "pane::MoveTabToNextSplit"
+    }
+  },
+  {
     "context": "Workspace",
     "bindings": {
       "cmd-shift-f": "pane::DeploySearch"

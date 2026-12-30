@@ -4671,6 +4671,12 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (count) activate_focused_item(ide, count - 1);
         return true;
     }
+    case WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT:
+    case WSAP_ACT_PANE_MOVE_TAB_TO_NEXT_SPLIT:
+        if (ide->active_pane && !wsap_ide_move_tab_to_split(ide, ide->active_pane,
+                ide->active_pane->active_index, id == WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT))
+            wsap_ide_show_toast(ide, "Open another split to move a tab", NULL);
+        return true;
     case WSAP_ACT_PANE_ACTIVATE_NEXT_ITEM:
     case WSAP_ACT_PANE_ACTIVATE_PREVIOUS_ITEM:
         cycle_focused_item(ide, id == WSAP_ACT_PANE_ACTIVATE_PREVIOUS_ITEM);

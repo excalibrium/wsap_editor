@@ -340,6 +340,8 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_PANE_DEPLOY_SEARCH, "pane::DeploySearch", "Pane: Deploy Search", "pane", 7u, true },
     { WSAP_ACT_PANE_GO_BACK, "pane::GoBack", "Pane: Go Back", "pane", 7u, false },
     { WSAP_ACT_PANE_GO_FORWARD, "pane::GoForward", "Pane: Go Forward", "pane", 7u, false },
+    { WSAP_ACT_PANE_MOVE_TAB_TO_NEXT_SPLIT, "pane::MoveTabToNextSplit", "Pane: Move Tab To Next Split", "pane", 7u, false },
+    { WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT, "pane::MoveTabToPreviousSplit", "Pane: Move Tab To Previous Split", "pane", 7u, false },
     { WSAP_ACT_PANE_REOPEN_CLOSED_ITEM, "pane::ReopenClosedItem", "Pane: Reopen Closed Item", "pane", 7u, false },
     { WSAP_ACT_PANE_REVEAL_IN_PROJECT_PANEL, "pane::RevealInProjectPanel", "Pane: Reveal In Project Panel", "pane", 7u, false },
     { WSAP_ACT_PANE_SPLIT_DOWN, "pane::SplitDown", "Pane: Split Down", "pane", 7u, false },

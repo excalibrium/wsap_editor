@@ -51,6 +51,8 @@ OWN_ACTIONS = (
     "git::SearchCommits",
     "git::ShowFileHistory",
     "language_servers::Configure",
+    "pane::MoveTabToNextSplit",
+    "pane::MoveTabToPreviousSplit",
     "project_search::FindTodoAndFixme",
     "search::TogglePreserveCase",
     "vim::Decrement",

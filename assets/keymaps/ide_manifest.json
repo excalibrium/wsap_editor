@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 623,
-  "ide_count": 530,
+  "total_union": 625,
+  "ide_count": 532,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -6716,6 +6716,34 @@
       "contexts": [
         "Pane"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_PANE_MOVE_TAB_TO_NEXT_SPLIT",
+      "name": "pane::MoveTabToNextSplit",
+      "label": "Pane: Move Tab To Next Split",
+      "namespace": "pane",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PANE_MOVE_TAB_TO_PREVIOUS_SPLIT",
+      "name": "pane::MoveTabToPreviousSplit",
+      "label": "Pane: Move Tab To Previous Split",
+      "namespace": "pane",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_PANE_REOPEN_CLOSED_ITEM",

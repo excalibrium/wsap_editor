@@ -5484,6 +5484,45 @@ void wsap_ide_swap_tab(wsap_ide *ide, wsap_pane *pane, int delta)
     wsap_ide_mark_session_dirty(ide);
 }
 
+static bool transfer_tab(wsap_ide *ide, wsap_pane *from, size_t index, wsap_pane *to, size_t insert)
+{
+    if (!from || !to || index >= from->tab_count) return false;
+    if (from == to) {
+        if (insert > index) --insert;
+        if (insert == index || from->tab_count == 1) {
+            wsap_ide_activate_tab(ide, to, index);
+            return true;
+        }
+    } else if (!pane_reserve(to, 1)) {
+        return false;
+    }
+
+    /* Reserve before detaching. Removing a tab from the same pane already
+     * guarantees a free slot, and activation prunes any empty source pane. */
+    wsap_tab *tab = pane_remove_tab_ptr(from, index);
+    detach_tab_widget(tab);
+    (void)pane_insert_tab(to, tab, insert);
+    wsap_ide_activate_tab(ide, to, to->active_index);
+    return true;
+}
+
+bool wsap_ide_move_tab_to_split(wsap_ide *ide, wsap_pane *source, size_t index, bool previous)
+{
+    if (!ide || !source || index >= source->tab_count) return false;
+    wsap_pane_node *first = wsap_pane_first_leaf(ide->pane_root);
+    if (!first || !first->parent) return false;
+    for (wsap_pane_node *node = first; node;) {
+        wsap_pane_node *next = wsap_pane_next_leaf(node);
+        wsap_pane_node *neighbor = next ? next : first;
+        if ((previous ? neighbor : node)->pane == source) {
+            wsap_pane *dest = (previous ? node : neighbor)->pane;
+            return transfer_tab(ide, source, index, dest, dest->tab_count);
+        }
+        node = next;
+    }
+    return false;
+}
+
 static wsap_pane_node *find_pane_node(wsap_pane_node *root, const wsap_pane *target)
 {
     if (!root || !target) return NULL;
@@ -5744,13 +5783,15 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             flags_buf[nf++] = "menu";
             flags_buf[nf++] = "Picker";
         }
+        if (ide->modal_kind == WSAP_MODAL_NONE &&
+            (ide->focused_dock < 0 || ide->focus_part == WSAP_FOCUS_TERMINAL))
+            flags_buf[nf++] = "Pane";
         switch (ide->focus_part) {
         case WSAP_FOCUS_EDITOR:
             flags_buf[nf++] = "Editor";
             if (ide->settings.vim_mode) flags_buf[nf++] = "vim_mode";
             break;
         case WSAP_FOCUS_TERMINAL: {
-            if (ide->modal_kind == WSAP_MODAL_NONE) flags_buf[nf++] = "Pane";
             flags_buf[nf++] = "Terminal";
             const wsap_terminal_view *tv = wsap_ide_active_term_view(ide);
             if (tv && tv->search_open) flags_buf[nf++] = "TerminalSearchBar";
@@ -9219,45 +9260,15 @@ static void ide_dnd_on_drop(void *ud,
         if (src_pane == dst_pane && src_pane->tab_count <= 1u) break;
 
         if (target->kind == WSAP_DND_TARGET_TAB_BAR) {
-            size_t ins = target->insert_idx;
-            if (src_pane == dst_pane && ins > payload->src_tab_idx) {
-                ins--;
-            }
-            if (src_pane == dst_pane && ins == payload->src_tab_idx) {
-                wsap_ide_activate_tab(ide, dst_pane, payload->src_tab_idx);
-                break;
-            }
-            if (src_pane != dst_pane && !pane_reserve(dst_pane, 1)) break;
-            wsap_tab *tab = pane_remove_tab_ptr(src_pane, payload->src_tab_idx);
-            if (!tab) break;
-            detach_tab_widget(tab);
-            (void)pane_insert_tab(dst_pane, tab, ins);
+            transfer_tab(ide, src_pane, payload->src_tab_idx, dst_pane, target->insert_idx);
         } else if (target->kind == WSAP_DND_TARGET_PANE_CENTER) {
-            if (src_pane == dst_pane) break;
-            if (!pane_reserve(dst_pane, 1)) break;
-            wsap_tab *tab = pane_remove_tab_ptr(src_pane, payload->src_tab_idx);
-            if (!tab) break;
-            detach_tab_widget(tab);
-            (void)pane_insert_tab(dst_pane, tab, dst_pane->tab_count);
+            if (src_pane != dst_pane)
+                transfer_tab(ide, src_pane, payload->src_tab_idx, dst_pane, dst_pane->tab_count);
         } else if (is_split_zone(target->kind)) {
             wsap_pane *np = split_pane_for_zone(ide, dst_pane, target->kind);
-            if (!np) break;
-            if (!pane_reserve(np, 1)) {
+            if (np && !transfer_tab(ide, src_pane, payload->src_tab_idx, np, 0))
                 wsap_ide_rebuild_panes(ide);
-                break;
-            }
-            wsap_tab *tab = pane_remove_tab_ptr(src_pane, payload->src_tab_idx);
-            if (!tab) {
-                wsap_ide_rebuild_panes(ide);
-                break;
-            }
-            detach_tab_widget(tab);
-            (void)pane_insert_tab(np, tab, 0u);
-            dst_pane = np;
-        } else {
-            break;
         }
-        wsap_ide_activate_tab(ide, dst_pane, dst_pane->active_index);
         break;
     }
     default:

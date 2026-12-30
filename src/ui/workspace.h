@@ -968,7 +968,11 @@ void wsap_ide_toggle_tab_pin(wsap_ide *ide, wsap_tab *tab);
 void wsap_ide_activate_tab(wsap_ide *ide, wsap_pane *pane, size_t index);
 /* Visits a tab selected by the user and records the cursor positions for Back and Forward. */
 void wsap_ide_visit_tab(wsap_ide *ide, wsap_pane *pane, size_t index);
+/* Swaps the active tab with an in-bounds neighbor in the same pane. */
 void wsap_ide_swap_tab(wsap_ide *ide, wsap_pane *pane, int delta);
+/* Moves an existing tab to the next or previous split in layout order,
+ * wrapping at either end. A single pane or invalid index leaves it in place. */
+bool wsap_ide_move_tab_to_split(wsap_ide *ide, wsap_pane *source, size_t index, bool previous);
 /* Splits the active pane and returns its new tab, or NULL on failure. */
 wsap_tab *wsap_ide_split_pane(wsap_ide *ide, wsap_split_dir dir, bool insert_before);
 void wsap_ide_activate_pane_dir(wsap_ide *ide, int dx, int dy);
