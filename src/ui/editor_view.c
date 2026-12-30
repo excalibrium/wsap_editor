@@ -916,9 +916,9 @@ struct gutter_layout {
 static struct gutter_layout compute_gutter_layout(const wsap_editor_view *view)
 {
     struct gutter_layout gl = { 0 };
-    gl.bp_cx = editor_px(view, 9);
-    gl.num_left_x = editor_px(view, 16);
-    gl.fold_w = editor_px(view, 12);
+    gl.bp_cx = editor_px(view, 6);
+    gl.num_left_x = editor_px(view, 12);
+    gl.fold_w = editor_px(view, 10);
     if (!view->doc || view->line_numbers == 0u) {
         gl.num_right_x = 0;
         gl.fold_x = gl.num_left_x;
@@ -931,11 +931,11 @@ static struct gutter_layout compute_gutter_layout(const wsap_editor_view *view)
         }
         int cw = view->cell_w > 0 ? view->cell_w : 8;
         gl.num_right_x = gl.num_left_x + digits * cw;
-        gl.fold_x = gl.num_right_x + editor_px(view, 3);
+        gl.fold_x = gl.num_right_x + editor_px(view, 1);
     }
-    gl.diff_x = gl.fold_x + gl.fold_w + editor_px(view, 1);
-    gl.gutter_w = gl.diff_x + editor_px(view, 3);
-    gl.text_x0 = gl.gutter_w + editor_px(view, 7);
+    gl.diff_x = gl.fold_x + gl.fold_w;
+    gl.gutter_w = gl.diff_x + editor_px(view, 2);
+    gl.text_x0 = gl.gutter_w + editor_px(view, 2);
     return gl;
 }
 

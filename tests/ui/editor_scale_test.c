@@ -43,7 +43,7 @@ static void check_scale(wsap_editor_view *view, wui_tk_surface *surface,
         if (text.len == 1 && text.data[0] == '2') found_number = true;
         if (text.len == 4 && !memcmp(text.data, "abcd", 4)) code = op->bounds_px;
     }
-    assert(found_number && code.x == view->gutter_w + wui_tk_px(scale, 7));
+    assert(found_number && code.x == view->gutter_w + wui_tk_px(scale, 2));
     assert(code.y == wui_tk_px(scale, 4) + line_h);
 
     /* A click just inside the bottom of row two must stay on that row. */
