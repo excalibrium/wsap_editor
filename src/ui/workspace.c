@@ -805,7 +805,6 @@ void wsap_ide_destroy(wsap_ide *ide)
     for (size_t i = 0u; i < ide->closed_count; i++) free(ide->closed_tabs[i].path);
     free(ide->closed_tabs);
     free(ide->project_search_dir);
-    wsap_search_project_hits_free(ide->project_hits, ide->project_hit_count);
     wsap_search_history_clear(&ide->search_history);
     for (size_t i = 0u; i < ide->picker_count; i++) {
         free(ide->picker_items[i].label);
