@@ -683,16 +683,21 @@ static bool click_widget(wui_tk_surface *surface, wui_tk_widget *widget)
     return wui_tk_surface_dispatch(surface, &event);
 }
 
-static void press_key(wui_tk_surface *surface, wui_tk_ui_key key, uint32_t mods)
+static void press_stroke(wui_tk_surface *surface, wui_tk_key_event key)
 {
-    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = key, .pressed = true, .action = WUI_TK_UI_KEY_PRESS, .mods = mods,
-    }, 3);
+    key.pressed = true;
+    key.action = WUI_TK_UI_KEY_PRESS;
+    wui_tk_ui_event event = wui_tk_ui_event_key(key, 3);
     assert(wui_tk_surface_dispatch(surface, &event));
     event.data.key.action = WUI_TK_UI_KEY_RELEASE;
     event.data.key.pressed = false;
     wui_tk_surface_dispatch(surface, &event);
     wui_tk_surface_prepare(surface);
+}
+
+static void press_key(wui_tk_surface *surface, wui_tk_ui_key key, uint32_t mods)
+{
+    press_stroke(surface, (wui_tk_key_event){ .key = key, .mods = mods });
 }
 
 #ifdef WSAP_HAS_LIBGIT2
@@ -1580,6 +1585,19 @@ static void test_git_keyboard(const char *root)
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, added));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FOCUS_CHANGES, NULL));
     assert(wui_tk_widget_has_focus(ide.dock_git_change));
+    wui_tk_key_event space = { .key = WUI_TK_UI_KEY_CHAR, .text = ' ' };
+    press_stroke(&surface, space);
+    assert_git_selection(&ide, "new.txt", true);
+    assert(wui_tk_widget_has_focus(ide.dock_git_change));
+    press_stroke(&surface, (wui_tk_key_event){ .key = WUI_TK_UI_KEY_CHAR, .keycode = ' ' });
+    assert_git_selection(&ide, "new.txt", false);
+    assert(wui_tk_widget_has_focus(ide.dock_git_change));
+    assert(wsap_keymap_add_binding(ide.keymap, "ChangesList", "space", "workspace::CopyRelativePath",
+                                   NULL, true, NULL));
+    press_stroke(&surface, space);
+    assert_git_selection(&ide, "new.txt", false);
+    assert(!strcmp(ide.toast_text, "new.txt"));
+    assert(!strcmp(wui_tk_input_text(draft), "Keep the draft"));
     press_key(&surface, WUI_TK_UI_KEY_UP, 0);
     press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
     check_clean_diff(&ide, "modified");

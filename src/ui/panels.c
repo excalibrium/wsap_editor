@@ -3686,6 +3686,9 @@ static void git_expand_btn_cb(wui_tk_button *btn, void *ud)
 static bool git_row_key(wsap_ide *ide, const wui_tk_key_event *key)
 {
     if (!key->pressed || key->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) return false;
+    /* The root shortcut capture leaves unmodified Space to the focused row. */
+    if (!key->mods && (key->text == ' ' || (!key->text && key->keycode == ' ')))
+        return wsap_ide_handle_key(ide, key);
     wsap_action_id action;
     switch (key->key) {
     case WUI_TK_UI_KEY_UP: action = WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY; break;
