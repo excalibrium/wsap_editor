@@ -307,7 +307,8 @@ struct visual_rows {
     uint32_t first, end;
     uint32_t wrap_first, wrap_end;
     uint32_t total;
-    uint64_t rev, folds_hash, hints_hash, changes_gen;
+    uint64_t rev, text_rev, folds_hash, hints_hash, changes_gen;
+    uint32_t lines;
     uint32_t tab_size;
 };
 
@@ -1461,6 +1462,73 @@ static int editor_wrap_width_px(const wsap_editor_view *view, int bounds_w)
     return w > 24 ? w : 24;
 }
 
+struct wrap_output {
+    struct wrap_span *stack;
+    struct wrap_span **spans;
+    size_t count, cap;
+};
+
+/* Counting rows for the scrollbar does not require storing any spans. */
+static bool wrap_push(struct wrap_output *out, uint64_t start, uint64_t end)
+{
+    if (out->spans) {
+        if (out->count == out->cap) {
+            if (out->cap > SIZE_MAX / 2 / sizeof(struct wrap_span)) return false;
+            bool stack = *out->spans == out->stack;
+            size_t cap = out->cap * 2;
+            struct wrap_span *next = realloc(stack ? NULL : *out->spans, cap * sizeof(*next));
+            if (!next) return false;
+            if (stack) memcpy(next, out->stack, out->count * sizeof(*next));
+            *out->spans = next;
+            out->cap = cap;
+        }
+        (*out->spans)[out->count] = (struct wrap_span){start, end};
+    }
+    ++out->count;
+    return true;
+}
+
+static size_t wrap_ascii(struct wrap_output *out, const char *bytes, size_t len,
+                         float space_w, float max_w, struct wsap_editor_paint_cache *pc,
+                         uint32_t line)
+{
+    if ((float)(len + 1) * space_w <= max_w) {
+        wrap_push(out, 0, len);
+        return 1;
+    }
+    /* Match the fractional additions of the tab and Unicode path exactly.
+     * The same column limit applies to every row on this line. */
+    size_t cols = 1;
+    float x = space_w;
+    while (cols < len && x + space_w <= max_w) {
+        ++cols;
+        x += space_w;
+    }
+    uint32_t bit = UINT32_C(1) << (line % 32);
+    bool unbroken = pc && (pc->unbroken & bit);
+    if (unbroken && !out->spans) return 1 + (len - 1) / cols;
+    size_t start = 0;
+    bool saw_break = false;
+    while (len - start > cols) {
+        size_t cut = start + cols;
+        if (!unbroken) {
+            while (cut > start && !is_wrap_break_byte((unsigned char)bytes[cut - 1])) --cut;
+            if (cut == start) cut += cols;
+            else saw_break = true;
+        }
+        if (!wrap_push(out, start, cut)) return out->count;
+        start = cut;
+    }
+    if (pc && !unbroken && !saw_break) {
+        /* Future edits can move a break from the last row into an earlier one. */
+        size_t i = start;
+        while (i < len && !is_wrap_break_byte((unsigned char)bytes[i])) ++i;
+        if (i == len) pc->unbroken |= bit;
+    }
+    wrap_push(out, start, len);
+    return out->count;
+}
+
 static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
                                             uint32_t line_idx,
                                             const char *bytes,
@@ -1472,8 +1540,10 @@ static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
                                             struct wrap_span **out_spans)
 {
     if (!view->soft_wrap || wrap_w_px < 24 || !bytes || len == 0u) {
-        stack_buf[0] = (struct wrap_span){ 0u, len };
-        *out_spans = stack_buf;
+        if (out_spans) {
+            stack_buf[0] = (struct wrap_span){ 0u, len };
+            *out_spans = stack_buf;
+        }
         return 1u;
     }
     if (tab_sz == 0u) tab_sz = 4u;
@@ -1484,10 +1554,15 @@ static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
     size_t nsh = collect_span_inlay_hints(view, line_idx, 0u, len, true, raw_hints, sh);
     size_t shi = 0u;
 
-    struct wrap_span *arr = stack_buf;
-    size_t cap = stack_cap;
-    size_t count = 0u;
-    bool heap = false;
+    if (out_spans) *out_spans = stack_buf;
+    struct wrap_output out = {stack_buf, out_spans, 0, stack_cap};
+    if (!nsh) {
+        struct wsap_editor_paint_cache *pc = len > 1024 && line_idx != UINT32_MAX
+            ? view->paint_cache : NULL;
+        if (pc ? printable_line(pc, editor_document_text(view->doc), line_idx, bytes, (size_t)len)
+               : is_printable_ascii_run(bytes, (size_t)len))
+            return wrap_ascii(&out, bytes, (size_t)len, space_w, max_w, pc, line_idx);
+    }
 
     uint64_t row_start = 0u;
     uint32_t vcol = 0u;
@@ -1525,19 +1600,7 @@ static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
 
         if (i > row_start && cur_x + hint_adv + adv_w > max_w) {
             uint64_t cut = (has_break && last_break > row_start) ? last_break : i;
-            if (count == cap) {
-                size_t ncap = cap * 2u;
-                struct wrap_span *grown = malloc(ncap * sizeof(*grown));
-                if (!grown) {
-                    break;
-                }
-                memcpy(grown, arr, count * sizeof(*grown));
-                if (heap) free(arr);
-                arr = grown;
-                cap = ncap;
-                heap = true;
-            }
-            arr[count++] = (struct wrap_span){ row_start, cut };
+            if (!wrap_push(&out, row_start, cut)) return out.count;
             row_start = cut;
             i = cut;
             shi = 0u;
@@ -1558,82 +1621,8 @@ static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
         i = next;
     }
 
-    if (count == cap) {
-        size_t ncap = cap * 2u;
-        struct wrap_span *grown = malloc(ncap * sizeof(*grown));
-        if (grown) {
-            memcpy(grown, arr, count * sizeof(*grown));
-            if (heap) free(arr);
-            arr = grown;
-            cap = ncap;
-            heap = true;
-        }
-    }
-    if (count < cap) {
-        arr[count++] = (struct wrap_span){ row_start, len };
-    }
-    *out_spans = arr;
-    return count;
-}
-
-static uint32_t count_line_wrap_rows_from_bytes(const wsap_editor_view *view,
-                                                uint32_t line_idx,
-                                                const char *bytes,
-                                                uint64_t len,
-                                                int wrap_w_px,
-                                                uint32_t tab_sz,
-                                                float space_w,
-                                                bool has_any_hints)
-{
-    if (!view->soft_wrap || wrap_w_px < 24 || !bytes || len == 0u) {
-        return 1u;
-    }
-    if (!has_any_hints) {
-        bool simple_ascii = true;
-        for (uint64_t i = 0u; i < len; i++) {
-            unsigned char c = (unsigned char)bytes[i];
-            if (c >= 0x80u || c == '\t') {
-                simple_ascii = false;
-                break;
-            }
-        }
-        if (simple_ascii) {
-            float max_w = (float)wrap_w_px;
-            if ((float)(len + 1u) * space_w <= max_w) {
-                return 1u;
-            }
-            uint32_t rows = 1u;
-            uint64_t row_start = 0u;
-            float cur_x = 0.0f;
-            uint64_t last_break = 0u;
-            bool has_break = false;
-            uint64_t i = 0u;
-            while (i < len) {
-                if (i > row_start && cur_x + space_w > max_w) {
-                    uint64_t cut = (has_break && last_break > row_start) ? last_break : i;
-                    rows++;
-                    row_start = cut;
-                    i = cut;
-                    cur_x = 0.0f;
-                    has_break = false;
-                    continue;
-                }
-                cur_x += space_w;
-                if (is_wrap_break_byte((unsigned char)bytes[i])) {
-                    last_break = i + 1u;
-                    has_break = true;
-                }
-                i++;
-            }
-            return rows;
-        }
-    }
-    struct wrap_span stack_spans[16];
-    struct wrap_span *spans = stack_spans;
-    size_t n = compute_line_wrap_spans_alloc(view, line_idx, bytes, len, wrap_w_px,
-                                             tab_sz, stack_spans, 16u, &spans);
-    if (spans != stack_spans) free(spans);
-    return n > 0u ? (uint32_t)n : 1u;
+    wrap_push(&out, row_start, len);
+    return out.count;
 }
 
 static bool append_carry_bytes(char **carry, size_t *len, size_t *cap,
@@ -1657,76 +1646,17 @@ static bool append_carry_bytes(char **carry, size_t *len, size_t *cap,
     return true;
 }
 
-/* Stream the indexed window in chunks. Looking up every line individually
- * would scan the same piece repeatedly on large, unedited documents. */
-static void scan_wrap_rows_stream(const wsap_editor_view *view,
-                                  const struct editor_text *txt,
-                                  struct visual_rows *rows, int wrap_w)
+static uint32_t wrap_rows_for_line(const wsap_editor_view *view, const struct editor_text *text,
+                                    uint32_t line, int width, uint32_t tab_size)
 {
-    uint32_t tab_sz = rows->tab_size;
-    uint32_t line_idx = rows->wrap_first;
-    uint32_t scan_limit = rows->wrap_end;
-    struct editor_line first;
-    if (!editor_text_line(txt, line_idx, &first)) return;
-    float space_w = space_advance_px(view);
-    bool has_any_hints = (view->show_inlay_hints && view->inlay_hints.count > 0u);
-    uint64_t total_bytes = editor_text_length(txt);
-
-    char chunk[16384];
-    char *carry = NULL;
-    size_t carry_len = 0u;
-    size_t carry_cap = 0u;
-    uint64_t offset = first.start;
-    while (offset < total_bytes && line_idx < scan_limit) {
-        uint64_t want = total_bytes - offset;
-        if (want > sizeof(chunk)) want = sizeof(chunk);
-        uint64_t got = editor_text_copy(txt, offset, want, chunk);
-        if (got == 0u) break;
-        offset += got;
-
-        size_t pos = 0u;
-        while (pos < (size_t)got && line_idx < scan_limit) {
-            const char *nl = memchr(chunk + pos, '\n', (size_t)got - pos);
-            if (!nl) {
-                (void)append_carry_bytes(&carry, &carry_len, &carry_cap,
-                                         chunk + pos, (size_t)got - pos);
-                break;
-            }
-            size_t seg_len = (size_t)(nl - (chunk + pos));
-            const char *line_ptr = NULL;
-            size_t line_len = 0u;
-            if (carry_len == 0u) {
-                line_ptr = chunk + pos;
-                line_len = seg_len;
-                if (line_len > 0u && line_ptr[line_len - 1u] == '\r') {
-                    line_len--;
-                }
-            } else {
-                if (append_carry_bytes(&carry, &carry_len, &carry_cap,
-                                       chunk + pos, seg_len)) {
-                    line_ptr = carry;
-                    line_len = carry_len;
-                    if (line_len > 0u && line_ptr[line_len - 1u] == '\r') {
-                        line_len--;
-                    }
-                }
-                carry_len = 0u;
-            }
-
-            uint32_t *count = &rows->starts[line_idx - rows->first];
-            if (*count) {
-                *count = count_line_wrap_rows_from_bytes(view, line_idx, line_ptr, line_len,
-                                                         wrap_w, tab_sz, space_w, has_any_hints);
-            }
-            line_idx++;
-            pos += seg_len + 1u;
-        }
-    }
-    if (line_idx < scan_limit && rows->starts[line_idx - rows->first]) {
-        rows->starts[line_idx - rows->first] = count_line_wrap_rows_from_bytes(
-            view, line_idx, carry ? carry : "", carry_len, wrap_w, tab_sz, space_w, has_any_hints);
-    }
-    free(carry);
+    struct editor_line li;
+    struct line_buffer buffer;
+    const char *bytes = read_line(text, line, &li, &buffer);
+    if (!bytes) return 1;
+    size_t count = compute_line_wrap_spans_alloc(view, line, bytes, li.length, width, tab_size,
+                                                NULL, 0, NULL);
+    free(buffer.heap);
+    return count > INT_MAX ? INT_MAX : (uint32_t)count;
 }
 
 static uint32_t line_byte_to_wrap_subrow(const wsap_editor_view *view,
@@ -1819,7 +1749,6 @@ static void refresh_changes(wsap_editor_view *view)
 static void measure_changes(const wsap_editor_view *view, int wrap_w, uint32_t tab_sz)
 {
     struct wsap_inline_changes *changes = view->changes;
-    float space_w = space_advance_px(view);
     for (size_t i = 0u; i < changes->file.block_count; i++) {
         struct wsap_inline_change *item = &changes->items[i];
         const struct wsap_diff_block *block = &changes->file.blocks[i];
@@ -1834,11 +1763,35 @@ static void measure_changes(const wsap_editor_view *view, int wrap_w, uint32_t t
             size_t length = 0u;
             const char *bytes = wsap_diff_side_line(&changes->file.sides[0], block->start[0] + line, &length);
             item->row_starts[line] = item->rows;
-            item->rows += count_line_wrap_rows_from_bytes(view, UINT32_MAX, bytes, length,
-                                                          wrap_w, tab_sz, space_w, false);
+            item->rows += (uint32_t)compute_line_wrap_spans_alloc(view, UINT32_MAX, bytes, length,
+                                                                  wrap_w, tab_sz, NULL, 0, NULL);
         }
         item->row_starts[block->count[0]] = item->rows;
     }
+}
+
+/* With no change in line numbering, only the edited line can change height.
+ * A shifted suffix needs one addition per entry and no text measurements. */
+static bool update_wrapped_line(const wsap_editor_view *view, const struct editor_text *text,
+                                struct visual_rows *rows, int width)
+{
+    struct editor_text_change change;
+    uint32_t line;
+    if (rows->total >= INT_MAX || !editor_text_change_since(text, rows->text_rev, &change) ||
+        change.removed_tail != change.old_end - change.start ||
+        !editor_text_locate(text, change.start, &line, NULL))
+        return false;
+    if (line < rows->wrap_first || line >= rows->wrap_end) return true;
+    uint32_t index = line - rows->first;
+    uint32_t old = rows->starts[index + 1] - rows->starts[index];
+    if (!old) return true;
+    int delta = (int)wrap_rows_for_line(view, text, line, width, rows->tab_size) - (int)old;
+    if (!delta) return true;
+    if ((int64_t)rows->total + delta > INT_MAX) return false;
+    for (uint32_t i = index + 1; i <= rows->end - rows->first; ++i)
+        rows->starts[i] = (uint32_t)((int64_t)rows->starts[i] + delta);
+    rows->total = (uint32_t)((int64_t)rows->total + delta);
+    return true;
 }
 
 /* Keep the bounded wrap scan near the viewport. Distant, unmeasured lines
@@ -1864,10 +1817,16 @@ static const struct visual_rows *editor_rows(wsap_editor_view *view, uint32_t fo
     bool near_focus = (rows->wrap_first == 0u || focus >= rows->wrap_first + margin) &&
                       (rows->wrap_end == lines || focus + margin < rows->wrap_end);
     if (view->cached_wrap_rows_valid && view->cached_wrap_w_px == wrap_w &&
-        rows->rev == rev && rows->tab_size == tab_sz && rows->folds_hash == folds &&
+        rows->lines == lines && rows->tab_size == tab_sz && rows->folds_hash == folds &&
         rows->hints_hash == hints && rows->changes_gen == changes_gen &&
         (!view->soft_wrap || near_focus)) {
-        return rows;
+        if (rows->rev == rev) return rows;
+        if (!view->changes && (!view->soft_wrap || update_wrapped_line(view, txt, rows, wrap_w))) {
+            rows->rev = rev;
+            rows->text_rev = editor_text_revision(txt);
+            view->cached_wrap_total_rows = rows->total;
+            return rows;
+        }
     }
 
     uint32_t span = lines < WSAP_WRAP_SCAN_LINE_CAP ? lines : WSAP_WRAP_SCAN_LINE_CAP;
@@ -1880,6 +1839,8 @@ static const struct visual_rows *editor_rows(wsap_editor_view *view, uint32_t fo
     rows->end = folds || open_changes ? lines : rows->wrap_end;
     rows->tab_size = tab_sz;
     rows->rev = rev;
+    rows->text_rev = editor_text_revision(txt);
+    rows->lines = lines;
     rows->folds_hash = folds;
     rows->hints_hash = hints;
     rows->changes_gen = changes_gen;
@@ -1915,7 +1876,10 @@ static const struct visual_rows *editor_rows(wsap_editor_view *view, uint32_t fo
                     visible += rows->starts[rows->wrap_end++];
                 }
             }
-            scan_wrap_rows_stream(view, txt, rows, wrap_w);
+            for (uint32_t i = rows->wrap_first; i < rows->wrap_end; ++i) {
+                uint32_t *count = &rows->starts[i - rows->first];
+                if (*count) *count = wrap_rows_for_line(view, txt, i, wrap_w, tab_sz);
+            }
         }
         for (size_t i = 0u; open_changes && i < view->changes->file.block_count; i++) {
             uint32_t line = view->changes->file.blocks[i].start[1];
