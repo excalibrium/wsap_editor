@@ -22,6 +22,10 @@
 
 All four builds support Wayland and X11 and fall back to CPU rendering when Vulkan 1.3 is unavailable. The AppImage requires glibc 2.38 or newer, Fontconfig, Expat, `libxkbcommon`, and `libwayland-client`; pass `--appimage-extract-and-run` when FUSE is unavailable. The release includes the [SVG icon](assets/wsap_editor.svg) and [SHA-256 checksums](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/SHA256SUMS).
 
+## Install on Windows
+
+Download the [Windows x64 ZIP](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/wsap_editor-0.2.0-windows-x86_64-msvc.zip), extract the entire folder, and run `wsap_editor.exe`. The [Windows guide](docs/windows.md) covers checksum verification, the integrated terminal, settings, and building with MSVC.
+
 ## Build and run
 
 ```sh

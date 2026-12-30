@@ -3,6 +3,7 @@
 | Guide | Contents |
 |---|---|
 | [Build and run](build.md) | Workspace builds, local subproject links, dependencies, launch options, and rendering setup |
+| [Windows x64](windows.md) | Portable ZIP, MSVC dependencies, terminal, settings, and rendering |
 | [Local workflows](workflows.md) | File editing, search, Git history and diffs, splits, docks, terminals, previews, and configuration |
 | [Vim navigation and Zed shortcuts](vim-and-shortcuts.md) | Vim bindings, clipboard styles, and the optional Zed Shortcuts preset |
 | [Language servers](language-servers.md) | Multi-server selection, `settings.json` configuration, restarts, and `ty` checks |

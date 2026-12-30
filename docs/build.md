@@ -1,5 +1,7 @@
 # Build and run
 
+For Windows x64, see the [MSVC build and portable ZIP instructions](windows.md).
+
 ## Build from the workspace
 
 Run these commands from `wsap_editor` on a fresh checkout. Meson fetches the pinned `wui_tk` toolkit ([`wui_tk.wrap`](../subprojects/wui_tk.wrap)) and the standalone `wsap_vtcore` terminal core ([`wsap_vtcore.wrap`](../subprojects/wsap_vtcore.wrap)), using the vendored YASL copy inside `wui_tk`.
@@ -50,13 +52,13 @@ Fresh configurations disable LTO for `wsap_vtcore` automatically on macOS and wh
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
 | Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
 | `libpng`, `libjpeg`, `libwebp` | Optional image previews |
-| `librsvg-2.0`, Cairo | Optional SVG previews and icons |
+| `librsvg-2.0` and Cairo on Linux, LunaSVG on Windows | SVG previews and icons |
 
 Wrap downloads require Git, and building `wui_tk` requires its font and desktop backend dependencies. Meson uses an installed `md4c` library when available or downloads the pinned `md4c` release ([`md4c.wrap`](../subprojects/md4c.wrap)). On macOS, Meson also searches the Homebrew `libarchive` prefix, and AppKit renders built-in icons, SVG icon packs, and SVG previews up to 4096 pixels per side when `librsvg-2.0` and Cairo are absent. At runtime, Git network commands, theme downloads, and language features invoke `git`, `curl`, and language server executables from `PATH`.
 
 When Tree-sitter progress callbacks are available, `wsap_editor` can interrupt an expensive incremental parse and fall back to the built-in lexer during typing. After 150 ms without edits, a worker parses a document snapshot and refreshes syntax highlighting and folds when the result matches the current document text.
 
-Meson reports detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`; `auto` must stand alone. The default `auto` selects Metal on macOS, probes Vulkan on Linux when Vulkan build dependencies are available, and always includes the CPU renderer. An explicit GPU selection, such as `-Denabled_renderers=metal` or `-Denabled_renderers=metal,cpu`, also includes the CPU renderer; pass `-Denabled_renderers=cpu` for a CPU-only build. `metal` is available only on macOS, and `vulkan` is available only on Linux. Tests and source-tree asset paths default to enabled, and archive tests require the `zip`, `unzip`, and `tar` commands.
+Meson reports detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`. Use `auto` on its own. The default `auto` selects Metal on macOS and probes for Vulkan on Linux and Windows. All builds include the CPU renderer. Pass `-Denabled_renderers=cpu` for a CPU-only build. Tests and source-tree asset paths default to enabled. The archive tests use `tar` on Windows and `zip`, `unzip`, and `tar` on Unix.
 
 ## Launch options and environment
 
