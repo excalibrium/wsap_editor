@@ -1,5 +1,8 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
-#define _DEFAULT_SOURCE
+#endif
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
