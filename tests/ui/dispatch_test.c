@@ -90,6 +90,34 @@ static void check_editor(const wsap_editor_view *view, const char *expected, uin
     check_selection(view, expected, caret, caret);
 }
 
+static void test_skip_match(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_editor_view *view = wsap_ide_open_new_file(&ide)->editor;
+    const char *text = "cat cat cat";
+    assert(editor_document_insert(view->doc, 0, text, strlen(text)));
+    wsap_cursors_set(&view->cursors, 0, 0);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'd', TEST_ACCEL);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'd', TEST_ACCEL);
+    check_selection(view, text, 4, 7);
+    assert(view->cursors.count == 2);
+
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'k', TEST_ACCEL);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'd', TEST_ACCEL);
+    check_selection(view, text, 8, 11);
+    assert(view->cursors.count == 2 && view->cursors.items[0].anchor == 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO_SELECTION, NULL));
+    check_selection(view, text, 4, 7);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_REDO_SELECTION, NULL));
+    check_selection(view, text, 8, 11);
+
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_PREVIOUS, "{\"replace_newest\":true}"));
+    check_selection(view, text, 4, 7);
+    assert(view->cursors.count == 2 && view->cursors.items[0].anchor == 0);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_line_commands(void)
 {
     wsap_ide ide;
@@ -1729,6 +1757,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "dispatch");
     test_env_isolate(root);
     test_default_shortcuts(root);
+    test_skip_match();
     test_line_commands();
     test_shifted_shortcuts();
     test_vim_shortcuts(root);

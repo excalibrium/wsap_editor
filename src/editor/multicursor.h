@@ -400,6 +400,14 @@ bool wsap_cursors_select_prev_match(struct wsap_cursors *cursors,
                                     const struct editor_document *doc,
                                     bool case_sensitive);
 
+/* Moves the primary selection to the next or previous non-overlapping match,
+ * wrapping at document boundaries and preserving the other selections.
+ * An empty primary cursor selects the word under it if available. Returns
+ * false without changing the selections when the operation fails. */
+bool wsap_cursors_skip_match(struct wsap_cursors *cursors,
+                             const struct editor_document *doc,
+                             bool forward, bool case_sensitive);
+
 /* Selects every non-overlapping occurrence of the primary cursor's selection,
  * or the word under the primary cursor when empty. Returns the number of
  * matched occurrences. */

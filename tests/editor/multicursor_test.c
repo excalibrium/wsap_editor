@@ -335,6 +335,51 @@ static void test_word_and_enclosing_bracket(void)
     editor_document_destroy(doc);
 }
 
+static void test_skip_match(void)
+{
+    struct editor_document *doc = doc_with("one ONE one one");
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    assert(wsap_cursors_skip_match(&cs, doc, true, false));
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 3);
+    wsap_cursors_set(&cs, 7, 4);
+    assert(!wsap_cursors_skip_match(&cs, doc, true, true));
+    assert(cs.count == 1 && cs.items[0].anchor == 7 && cs.items[0].head == 4);
+    assert(wsap_cursors_skip_match(&cs, doc, true, false));
+    assert(cs.count == 1 && cs.items[0].anchor == 11 && cs.items[0].head == 8);
+
+    /* The newest selection can precede an older one in document order. */
+    wsap_cursors_set(&cs, 8, 11);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){0, 3, 0, false}, doc));
+    assert(wsap_cursors_skip_match(&cs, doc, true, false));
+    assert(cs.count == 2 && cs.primary == 0 && cs.items[0].anchor == 4);
+    assert(cs.items[1].anchor == 8 && cs.items[1].head == 11);
+    assert(wsap_cursors_skip_match(&cs, doc, false, false));
+    assert(wsap_cursors_skip_match(&cs, doc, false, false));
+    assert(cs.count == 2 && cs.primary == 1 && cs.items[1].anchor == 12);
+    assert(cs.items[0].anchor == 8 && cs.items[0].head == 11);
+    assert(wsap_cursors_skip_match(&cs, doc, true, true));
+    assert(cs.count == 2 && cs.primary == 0 && cs.items[0].anchor == 0);
+    assert(wsap_cursors_select_prev_match(&cs, doc, true));
+    assert(!wsap_cursors_skip_match(&cs, doc, false, true));
+    assert(cs.count == 3 && cs.primary == 2 && cs.items[2].anchor == 12);
+    editor_document_destroy(doc);
+
+    doc = doc_with("aaaaaa");
+    wsap_cursors_set(&cs, 1, 2);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 4, 0, false}, doc));
+    assert(wsap_cursors_skip_match(&cs, doc, false, true));
+    assert(cs.count == 2 && cs.items[1].anchor == 4 && cs.items[1].head == 6);
+    assert(wsap_cursors_skip_match(&cs, doc, true, true));
+    assert(cs.count == 2 && cs.items[1].anchor == 2 && cs.items[1].head == 4);
+    assert(cs.items[0].anchor == 1 && cs.items[0].head == 2);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){0}, doc));
+    assert(!wsap_cursors_skip_match(&cs, doc, true, true));
+    assert(cs.count == 3 && cs.primary == 0 && cs.items[0].head == 0);
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
 static void test_multicursor_select_and_edit(void)
 {
     struct editor_document *doc = doc_with("foo a\nFoo b\nfoo c\n");
@@ -660,6 +705,7 @@ int main(void)
     test_motion_across_pieces();
     test_block_typing();
     test_word_and_enclosing_bracket();
+    test_skip_match();
     test_multicursor_select_and_edit();
     test_line_edits_comments_and_kill_ring();
     test_line_transforms();

@@ -1495,16 +1495,15 @@ static bool selection_bounds(const struct editor_text *text, struct wsap_cursor 
     return *start < *end;
 }
 
-static bool already_selected(const struct wsap_cursors *cursors, size_t start, size_t length)
+static bool overlaps_selection(const struct wsap_cursors *cursors, size_t start, size_t length)
 {
     size_t lo = 0, hi = cursors->count;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        if (wsap_cursor_start(cursors->items[mid]) <= start) lo = mid + 1;
+        if (wsap_cursor_end(cursors->items[mid]) <= start) lo = mid + 1;
         else hi = mid;
     }
-    return lo && wsap_cursor_start(cursors->items[lo - 1]) == start &&
-           wsap_cursor_end(cursors->items[lo - 1]) == start + length;
+    return lo < cursors->count && wsap_cursor_start(cursors->items[lo]) < start + length;
 }
 
 struct occurrence_search {
@@ -1540,7 +1539,7 @@ static size_t find_occurrence(struct occurrence_search *search, const struct edi
                 const char *hit = editor_literal_find(q, p + pos, after - pos);
                 if (!hit) break;
                 pos = (size_t)(hit - p);
-                if (!already_selected(cursors, begin + pos, q->length)) return begin + pos;
+                if (!overlaps_selection(cursors, begin + pos, q->length)) return begin + pos;
                 ++pos;
             }
             begin += after;
@@ -1554,7 +1553,7 @@ static size_t find_occurrence(struct occurrence_search *search, const struct edi
                 unsigned char c = (unsigned char)p[--pos];
                 if ((q->fold_first ? literal_lower(c) : c) == q->first &&
                     literal_tail(q, p + pos) &&
-                    !already_selected(cursors, from + pos, q->length)) return from + pos;
+                    !overlaps_selection(cursors, from + pos, q->length)) return from + pos;
             }
             end = from + q->length - 1;
         }
@@ -1564,7 +1563,7 @@ static size_t find_occurrence(struct occurrence_search *search, const struct edi
 
 static bool select_match_step(struct wsap_cursors *cursors,
                               const struct editor_document *doc, bool forward,
-                              bool case_sensitive)
+                              bool case_sensitive, bool replace_newest)
 {
     if (!cursors || !doc || !cursors->count) return false;
     const struct editor_text *text = editor_document_text(doc);
@@ -1572,6 +1571,12 @@ static bool select_match_step(struct wsap_cursors *cursors,
     size_t ns, ne;
     if (!selection_bounds(text, *p, &ns, &ne)) return false;
     if (wsap_cursor_empty(*p)) {
+        /* Expanding a caret inside a partially selected word could merge it
+         * with a neighboring selection during normalization. */
+        if (replace_newest &&
+            ((p != cursors->items && wsap_cursor_end(p[-1]) > ns) ||
+             (p + 1 < cursors->items + cursors->count && wsap_cursor_start(p[1]) < ne)))
+            return false;
         p->anchor = ns;
         p->head = ne;
         p->has_preferred_col = false;
@@ -1586,8 +1591,9 @@ static bool select_match_step(struct wsap_cursors *cursors,
         return false;
     }
     size_t len = (size_t)editor_text_length(text);
-    size_t pivot = forward ? wsap_cursor_end(cursors->items[cursors->count - 1])
-                           : wsap_cursor_start(cursors->items[0]);
+    const struct wsap_cursor *edge = replace_newest ? p :
+        &cursors->items[forward ? cursors->count - 1 : 0];
+    size_t pivot = forward ? wsap_cursor_end(*edge) : wsap_cursor_start(*edge);
     if (pivot > len) pivot = len;
     size_t hit = find_occurrence(&search, text, cursors, forward,
                                  forward ? pivot : 0, forward ? len : pivot);
@@ -1597,21 +1603,34 @@ static bool select_match_step(struct wsap_cursors *cursors,
     if (search.buf != search.local) free(search.buf);
     free(heap);
     if (hit == SIZE_MAX) return false;
-    return wsap_cursors_add(cursors, (struct wsap_cursor){hit, hit + ne - ns, 0, false}, doc);
+    size_t end = hit + (ne - ns);
+    if (!replace_newest)
+        return wsap_cursors_add(cursors, (struct wsap_cursor){hit, end, 0, false}, doc);
+    bool reversed = p->head < p->anchor;
+    *p = (struct wsap_cursor){reversed ? end : hit, reversed ? hit : end, 0, false};
+    wsap_cursors_normalize(cursors, doc);
+    return true;
 }
 
 bool wsap_cursors_select_next_match(struct wsap_cursors *cursors,
                                     const struct editor_document *doc,
                                     bool case_sensitive)
 {
-    return select_match_step(cursors, doc, true, case_sensitive);
+    return select_match_step(cursors, doc, true, case_sensitive, false);
 }
 
 bool wsap_cursors_select_prev_match(struct wsap_cursors *cursors,
                                     const struct editor_document *doc,
                                     bool case_sensitive)
 {
-    return select_match_step(cursors, doc, false, case_sensitive);
+    return select_match_step(cursors, doc, false, case_sensitive, false);
+}
+
+bool wsap_cursors_skip_match(struct wsap_cursors *cursors,
+                             const struct editor_document *doc,
+                             bool forward, bool case_sensitive)
+{
+    return select_match_step(cursors, doc, forward, case_sensitive, true);
 }
 
 size_t wsap_cursors_select_all_matches(struct wsap_cursors *cursors,

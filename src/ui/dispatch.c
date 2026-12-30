@@ -3036,27 +3036,22 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
-    case WSAP_ACT_EDITOR_SELECT_NEXT: {
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc) {
-            wsap_cursors_snapshot_push(&ev->cursors);
-            if (arg_bool(arg_json, "replace_newest", false) && ev->cursors.count > 1u) {
-                wsap_cursors_collapse_to_primary(&ev->cursors);
-            }
-            wsap_cursors_select_next_match(&ev->cursors, ev->doc, ide->active_pane->search_opts.case_sensitive);
-            refresh_editor(ide, ev);
-        }
-        return true;
-    }
+    case WSAP_ACT_EDITOR_SELECT_NEXT:
     case WSAP_ACT_EDITOR_SELECT_PREVIOUS: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc) {
+            bool forward = id == WSAP_ACT_EDITOR_SELECT_NEXT;
+            bool sensitive = ide->active_pane->search_opts.case_sensitive;
+            bool changed;
             wsap_cursors_snapshot_push(&ev->cursors);
-            if (arg_bool(arg_json, "replace_newest", false) && ev->cursors.count > 1u) {
-                wsap_cursors_collapse_to_primary(&ev->cursors);
+            if (arg_bool(arg_json, "replace_newest", false)) {
+                changed = wsap_cursors_skip_match(&ev->cursors, ev->doc, forward, sensitive);
+            } else if (forward) {
+                changed = wsap_cursors_select_next_match(&ev->cursors, ev->doc, sensitive);
+            } else {
+                changed = wsap_cursors_select_prev_match(&ev->cursors, ev->doc, sensitive);
             }
-            wsap_cursors_select_prev_match(&ev->cursors, ev->doc, ide->active_pane->search_opts.case_sensitive);
-            refresh_editor(ide, ev);
+            if (changed) refresh_editor(ide, ev);
         }
         return true;
     }
