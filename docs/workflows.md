@@ -2,11 +2,16 @@
 
 ## Files, search, and editing
 
+Click the search field in the title bar to open the picker. Choose Files, Recent, Find in Files, Symbols, Commands, or Commits. Commits appears when a Git repository is open. The arrows to the left of search and the mouse Back and Forward buttons revisit editor locations. The three layout buttons on the right toggle the primary sidebar, bottom panel, and secondary sidebar.
+
 | Shortcut (macOS / Linux and Windows) | Action |
 |---|---|
 | `Cmd+F` / `Ctrl+F` | Focus Find in the active pane |
 | `Cmd+Shift+F` / `Ctrl+Shift+F` | Focus the project search query in Search |
+| `Cmd+Shift+H` / `Ctrl+Shift+H` | Open project search with Replace visible |
 | `Cmd+P` / `Ctrl+P` | Open File Finder |
+| `Cmd+Shift+P` / `Ctrl+Shift+P` | Open the command palette |
+| `Cmd+K`, `Cmd+D` / `Ctrl+K`, `Ctrl+D` | Move the newest selection to the next match and keep earlier selections |
 | `Cmd+T` / `Ctrl+T` | Open Project Symbols |
 | `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle "Preview" in File Finder, Project Symbols, Outline, and References |
 | `Cmd+N` / `Ctrl+N` | Create an untitled document tab |
@@ -15,6 +20,15 @@
 In "Files", scroll horizontally with a touchpad, `Shift`+wheel, or the bottom scrollbar to read long file names; the file tree preserves its scroll position on refresh. In document views, pan in both directions with a touchpad or scroll horizontally with `Shift`+wheel. Soft wrap aligns text at the left edge, and thin overlay scrollbars expand when the pointer approaches a scrollbar.
 
 Each editor pane retains its own Find query, replacement, and search options. Project Search opens on the left by default, and the shortcut follows the panel when moved to another dock. In File Finder and Project Symbols, navigate with the arrow keys, press `Enter` to open a result, or press `Escape` to cancel.
+
+| Task | How to use it |
+|---|---|
+| Revisit a file | Choose "File → Open Recent Files" or Recent in the picker. The picker lists up to 64 distinct paths from this window. It focuses a live tab across splits or restores the last visited selection and viewport for a closed file. |
+| Search one directory | In Files, right-click a directory or a file inside it and choose "Search in Directory". Clear the directory above the query to search all roots again. Expand the filters for include and exclude globs. |
+| Find task markers | Choose "Edit → Find TODO and FIXME". The search matches uppercase whole words in the current scope, including unsaved edits. It requires PCRE2. Editing the preset query restores your earlier search options. |
+| Match capitalization | In Find or project search, enable Preserve Case for a literal replacement. Replacing `red` with `blue` in a case-insensitive search changes `red`, `Red`, and `RED` to `blue`, `Blue`, and `BLUE`. Mixed case and non-ASCII text keep the replacement as typed. |
+| Reorder lines | In Selection, choose "Sort Lines Ascending", "Sort Lines Descending", or "Remove Duplicate Lines". A single caret applies the command to the entire document. Each command takes one undo step. Sorting compares bytes. Removing duplicates keeps the first occurrence. |
+| Copy a source reference | Choose "Copy File Location" on an editor tab for `path:line` or `path:first-last`. Right-click a problem or diagnostic for "Copy Message" or "Copy Location" (`path:line:column`). |
 
 Typing either side of `()`, `[]`, `{}`, `<>`, a single or double quote, or a backtick wraps selected text. Each selection remains inside its pair for nested wrapping, and Undo removes one layer across all selections.
 
@@ -26,19 +40,28 @@ Open files without unsaved edits reload automatically via FSEvents on macOS, ino
 
 ## Git history, diffs, and blame
 
-| Shortcut or limit | Behavior |
+| Shortcut (macOS / Linux and Windows) or limit | Behavior |
 |---|---|
+| `Ctrl+Shift+G` | Focus the Git panel |
+| `Cmd+1` and `Cmd+2` / `Ctrl+1` and `Ctrl+2` | Switch between Changes and History while Git has focus |
+| `Down` in the commit message | Move into the list of changes |
+| `Space` in Changes | Stage or unstage the selected file |
+| `Enter` in Changes or History | Open the selected diff |
+| `Cmd+Option+C` / `Ctrl+Alt+C` in Changes | Copy the selected file path |
 | `Cmd+'` / `Ctrl+'` | Toggle the inline diff at the caret |
 | `Cmd+"` / `Ctrl+"` | Toggle all inline diffs in the file |
 | `Cmd+click` / `Ctrl+click` | Open the source file at the clicked diff line |
+| 200 commits | Maximum number of loaded entries in Git History |
 | 8 MiB | Maximum file size shown in commit diffs before a notice replaces the file |
 | 20,000 lines | Maximum file length for inline Git blame |
 
-In "Git → History", click a commit or navigate with `Up`/`Down` and `Enter`, or click the button beside the branch name to open the commit graph. Both views display removed and added line counts (such as `-1104 +768`), with hover tooltips showing totals in narrow panes. Opening a commit displays its message and all changed files in a single read-only tab, where the arrow beside a file name collapses that file. Merge totals and diffs compare against the first parent.
+In Changes, use the branch button to switch branches and the arrow beside Commit for additional Git actions. Switching to History keeps the draft commit message. Use `Up` and `Down` to select a file, `Enter` to open the diff, or `Alt+Enter` on Linux and Windows to open the working file. Choose Unified or Split to set the layout for subsequent diff tabs. The arrow buttons navigate changes. Stage, Unstage, and Discard apply to the marked change. Click an unchanged-line row to expand it. The diff tab follows edits, commits, and external file changes and supports Find, copy, and Vim motions.
 
-Clicking a file in "Git → Changes" opens a side-by-side diff, or a single-column diff when "Unified" is enabled; the selected mode persists for subsequent tabs. Move between changes with the arrow buttons or the next-change and previous-change commands, and use "Stage", "Unstage", and "Discard" on the marked change. Click an unchanged-line row to expand hidden lines. The diff tab follows edits, commits, and external file changes, and supports Find, copy, and Vim motions.
+In History, filter loaded commits by ID, author, subject, or message body. Use `Up`, `Down`, and `Enter` to open a commit, or choose "Copy Commit ID" to copy its full ID. "Show File History" follows the file through detected renames along the first parent of each commit. Use "Open Line Commit" on an attributed line to jump directly to its commit. Open the commit graph from the History toolbar.
 
-Clicking the colored gutter bar at the left edge of a changed line displays removed lines in red above the new lines with changed words highlighted; clicking the bar again hides the inline diff. Open inline diffs follow unsaved edits and display unstaged changes.
+History and the graph show removed and added line counts. Hover over a count in a narrow pane for the total. Each commit opens in a read-only tab with its message and all changed files. Click the arrow beside a file to collapse its diff. Merge totals and diffs compare against the first parent.
+
+Clicking the colored gutter bar at the left edge of a changed line displays removed lines in red above the new lines with changed words highlighted. Clicking the bar again hides the inline diff. Open inline diffs follow unsaved edits and display unstaged changes.
 
 Inline Git blame follows unchanged lines during edits and clears author and commit attribution for new or modified lines until committed, including saved and staged changes. Undoing an edit restores the original attribution. In larger files, attribution updates in the background after a typing pause.
 
@@ -46,6 +69,7 @@ Inline Git blame follows unchanged lines during edits and clears author and comm
 
 | Shortcut (macOS / Linux and Windows) | Action |
 |---|---|
+| `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` | Move the active tab to the previous or next editor split |
 | `Cmd+J` / `Ctrl+J` | Focus the selected bottom panel, or return to the active editor pane |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | Cycle tabs forward or backward in the active dock, terminal panel, or editor pane |
 | `Cmd+Shift+[`, `Cmd+Shift+]` | Switch tabs on macOS |
