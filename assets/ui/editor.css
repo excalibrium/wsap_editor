@@ -135,8 +135,10 @@
 .ide-search-opt.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--accent); }
 .ide-search-count { color: var(--muted); padding: 0 6px; flex-shrink: 0; font-size: 12px; }
 .ide-scroll-list { flex-direction: column; width: grow; height: grow; overflow-y: auto; align-items: stretch; padding: 2px 0; }
-.ide-file-tree { overflow: auto; }
-.ide-file-tree .ide-tree-row { padding-right: 12px; }
+/* Rows keep their full width, and the list scrolls to reach it. The padding keeps the last
+   row and the ends of the rows clear of the overlay scrollbars. */
+.ide-wide-list { padding-bottom: 12px; }
+.ide-wide-list .ide-tree-row, .ide-wide-list .ide-row, .ide-wide-list .ide-diag-code { min-width: max-content; padding-right: 12px; }
 .ide-row { flex-direction: row; align-items: center; justify-content: flex-start; width: grow; padding: 3px 10px; gap: 6px; background: transparent; color: var(--fg); border-left-width: 2px; border-color: transparent; transition-duration: 120ms; }
 .ide-row:hover { background: var(--control-hover-bg); }
 .ide-row:active { background: var(--control-active-bg); }
@@ -234,6 +236,7 @@
 .ide-keymap-rows { width: grow; min-width: 300px; flex-shrink: 0; align-items: stretch; }
 .ide-km-key { width: 136px; color: var(--accent); }
 .ide-km-action { width: grow; min-width: 0; color: var(--fg); }
+.ide-git-actions { flex-wrap: wrap; flex-shrink: 0; padding: 2px 6px; }
 .ide-git-badge { width: 18px; color: var(--accent); }
 .ide-git-tab.active { border-width: 0; border-bottom-width: 2px; border-color: var(--accent); padding: 2px 3px 0 3px; }
 .ide-git-commit { flex-direction: column; align-items: stretch; width: grow; flex-shrink: 0; gap: 3px; padding: 6px 10px; border-left-width: 2px; border-color: transparent; background: transparent; cursor: hand; }

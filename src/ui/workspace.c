@@ -6570,8 +6570,8 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
     int view_h = tree && tree->bounds.height > 0 ? tree->bounds.height : 400;
     int row_h = tree && tree->first_child && tree->first_child->bounds.height > 0
         ? tree->first_child->bounds.height : 24;
-    if (tree && tree->ops->content_size_px(tree).x > tree->bounds.width)
-        view_h -= wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE);
+    /* The horizontal scrollbar can cover the end of the view. */
+    view_h -= wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE);
     int row_top = (int)fidx * row_h + wui_tk_widget_px(tree, WSAP_SCROLLBAR_PAD);
     int row_bot = row_top + row_h;
     int next_y = cur_y;
@@ -6593,7 +6593,7 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
             size_t row_i = 0u;
             for (wui_tk_widget *child = ide->dock_left_list->first_child;
                  child != NULL; child = child->next_sibling, row_i++) {
-                if (row_i == (size_t)fidx && offset.x >= child->measured_size.x) offset.x = 0;
+                if (row_i == (size_t)fidx && offset.x >= child->impl.max_content_width) offset.x = 0;
                 wui_tk_widget_set_class(child, row_i == (size_t)fidx
                                         ? "ide-tree-row active"
                                         : "ide-tree-row");

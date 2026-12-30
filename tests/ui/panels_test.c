@@ -493,6 +493,87 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
 #endif
 }
 
+/* In a dock that is too narrow, Git rows and inline hunks keep their text on one line and the
+ * list scrolls sideways. Short rows still end at the view, and every Git button stays visible. */
+static void test_git_panel_scrolls_wide_rows(const char *root)
+{
+#ifdef WSAP_HAS_LIBGIT2
+    char repo[PATH_MAX], file[PATH_MAX];
+    test_path_join(repo, sizeof(repo), root, "git-wide");
+    init_git_repo(repo);
+    test_path_join(file, sizeof(file), repo, "a_module_with_a_name_that_no_narrow_dock_can_show.py");
+    test_write_string(file, "one\n");
+    run_git(repo, (const char *const[]){ "git", "add", "-A", NULL });
+    run_git(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
+    test_write_string(file, "one\ndef a_function_with_a_name_that_no_narrow_dock_can_show(first_argument, second):\n");
+    test_path_join(file, sizeof(file), repo, "b.py");
+    test_write_string(file, "new\n");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    assert(wsap_git_open(repo, &ide.git) == WSAP_GIT_OK);
+    ide.git_tab = 0;
+    wui_tk_widget *body = make_left_dock(&ide, WSAP_PANEL_GIT);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_EXPAND_SELECTED_ENTRY, NULL));
+
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_widget_set_class(body, "ide-root");
+    assert(wui_tk_surface_set_root(&surface, body));
+    for (int scale = 1; scale <= 2; scale++) {
+        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(200 * scale, 600 * scale));
+        wui_tk_surface_prepare(&surface);
+        wui_tk_widget *list = ide.dock_left_list;
+        wui_tk_widget *wide = find_widget_containing(list, "a_module_with")->parent;
+        wui_tk_widget *small = find_widget_containing(list, "b.py")->parent;
+        wui_tk_widget *code = find_widget_containing(list, "def a_function");
+        int view_end = wui_tk_rect2i_end(list->bounds).x;
+        assert(list->bounds.width == 200 * scale);
+        assert(wide->bounds.width > list->bounds.width && small->bounds.width == list->bounds.width);
+        assert(wide->bounds.height == small->bounds.height);
+        assert(code->bounds.height == code->parent->first_child->bounds.height);
+        assert(code->bounds.width > list->bounds.width);
+        assert(wui_tk_rect2i_end(small->last_child->bounds).x <= view_end);
+        static const char *const buttons[] = { "Commit", "Amend", "Stage All", "Unstage", "Push" };
+        for (size_t i = 0; i < sizeof(buttons) / sizeof(*buttons); i++) {
+            wui_tk_widget *button = find_widget_containing(body, buttons[i]);
+            assert(button && wui_tk_rect2i_end(button->bounds).x <= view_end);
+        }
+
+        wui_tk_ui_event event = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+            .kind = WUI_TK_POINTER_SCROLL, .scroll_x = 24 * scale,
+            .pos = { list->bounds.x + 20 * scale, list->bounds.y + 10 * scale },
+        }, 1);
+        assert(wui_tk_surface_dispatch(&surface, &event));
+        assert(wui_tk_widget_scroll_offset(list).x == 24 * scale);
+        assert(wui_tk_widget_set_scroll_offset(list, (wui_tk_vec2i){ INT32_MAX, 0 }) == WUI_TK_OK);
+        assert(wui_tk_rect2i_end(code->parent->bounds).x == view_end);
+        assert(wui_tk_widget_set_scroll_offset(list, (wui_tk_vec2i){ 0 }) == WUI_TK_OK);
+
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1400 * scale, 600 * scale));
+        wui_tk_surface_prepare(&surface);
+        assert(wide->bounds.width == list->bounds.width);
+        assert(wui_tk_widget_set_scroll_offset(list, (wui_tk_vec2i){ 50, 0 }) == WUI_TK_OK);
+        assert(wui_tk_widget_scroll_offset(list).x == 0);
+    }
+    assert(wui_tk_surface_set_root(&surface, NULL));
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    destroy_ide(&ide, body);
+#else
+    (void)root;
+#endif
+}
+
 static bool click_widget(wui_tk_surface *surface, wui_tk_widget *widget)
 {
     assert(widget);
@@ -1944,6 +2025,7 @@ int main(void)
     test_group_drag_and_guides();
     test_dock_tab_fade();
     test_git_panel_selected_entry_expand_collapse(root);
+    test_git_panel_scrolls_wide_rows(root);
 #ifdef WSAP_HAS_LIBGIT2
     test_git_history_and_close(root);
     test_git_discard(root);

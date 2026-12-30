@@ -1895,58 +1895,11 @@ static uint32_t git_flag_map_lookup(const git_flag_map *map,
     return 0u;
 }
 
-/* A flex column constrains labels to the viewport before they can overflow.
- * Measure each row without that constraint, then stretch short rows only to
- * the viewport so a long name cannot push other rows' Git badges offscreen. */
-typedef struct project_tree_widget {
-    wui_tk_widget widget;
-    wui_tk_vec2i content;
-} project_tree_widget;
-
-static wui_tk_vec2i project_tree_measure(const wui_tk_widget *tree, wui_tk_constraints limits)
-{
-    project_tree_widget *list = tree->userdata;
-    wui_tk_vec2i content = { 0 };
-    for (wui_tk_widget *row = tree->first_child; row; row = row->next_sibling) {
-        wui_tk_vec2i size = wui_tk_widget_measure(row, wui_tk_constraints_unbounded());
-        if (size.x > content.x) content.x = size.x;
-        content.y += size.y;
-    }
-    list->content = content;
-    return wui_tk_constraints_clamp(limits, content);
-}
-
-static void project_tree_layout(wui_tk_widget *tree, wui_tk_rect2i bounds)
-{
-    int y = bounds.y + wui_tk_widget_px(tree, WSAP_SCROLLBAR_PAD);
-    for (wui_tk_widget *row = tree->first_child; row; row = row->next_sibling) {
-        int width = wui_tk_max_i32(bounds.width, row->measured_size.x);
-        int height = row->measured_size.y;
-        wui_tk_widget_place(row, (wui_tk_rect2i){bounds.x, y, width, height});
-        y += height;
-    }
-}
-
-static wui_tk_vec2i project_tree_content_size(const wui_tk_widget *tree)
-{
-    const project_tree_widget *list = tree->userdata;
-    wui_tk_vec2i content = list->content;
-    content.y += 2 * wui_tk_widget_px(tree, WSAP_SCROLLBAR_PAD);
-    if (content.x > tree->bounds.width) content.y += wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE);
-    return content;
-}
-
-static const wui_tk_widget_ops PROJECT_TREE_OPS = {
-    .name = "wsap_project_tree",
-    .measure_px = project_tree_measure,
-    .layout_px = project_tree_layout,
-    .content_size_px = project_tree_content_size,
-};
-
 wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide)
 {
     wui_tk_widget *tree = ide->dock_left_list;
-    return tree && tree->ops == &PROJECT_TREE_OPS ? tree : NULL;
+    const char *classes = tree ? tree->impl.style_class : NULL;
+    return classes && strstr(classes, "ide-file-tree") ? tree : NULL;
 }
 
 void wsap_panels_reset_project_scroll(wsap_ide *ide)
@@ -2013,16 +1966,9 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
 
-    project_tree_widget *tree = calloc(1u, sizeof(*tree));
-    if (!tree) return;
-    wui_tk_widget *list = &tree->widget;
-    wui_tk_widget_init(list, &PROJECT_TREE_OPS, tree);
-    list->impl.owns_storage = true;
-    if (!wui_tk_widget_add_child(parent, list)) {
-        wui_tk_widget_destroy(list);
-        return;
-    }
-    wui_tk_widget_set_class(list, "ide-scroll-list ide-file-tree");
+    wui_tk_widget *list = wui_tk_column_new(parent);
+    if (!list) return;
+    wui_tk_widget_set_class(list, "ide-scroll-list ide-wide-list ide-file-tree");
     ide->dock_left_list = list;
 
     wsap_git_status_entry *git_entries = NULL;
@@ -4221,7 +4167,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
         ide->dock_commit_input = in;
 
         wui_tk_widget *actions = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(actions, "ide-dock-header");
+        wui_tk_widget_set_class(actions, "ide-dock-header ide-git-actions");
         add_btn(actions, "Commit", "ide-btn-accent", git_commit_cb, ide, 0u);
         add_btn(actions, "Amend", "ide-btn-compact", git_commit_cb, ide, 1u);
         add_btn(actions, "Stage All", "ide-btn-compact", git_bulk_cb, ide, 0u);
@@ -4230,7 +4176,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
         bool busy = (ps->git_job != NULL);
         wsap_git_async_op bop = busy ? wsap_git_async_get_op(ps->git_job) : WSAP_GIT_ASYNC_FETCH;
         wui_tk_widget *sync_row = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(sync_row, "ide-dock-header");
+        wui_tk_widget_set_class(sync_row, "ide-dock-header ide-git-actions");
         add_btn(sync_row, "Stash", "ide-btn-compact", git_stash_save_cb, ide, 0u);
         add_btn(sync_row, (busy && bop == WSAP_GIT_ASYNC_FETCH) ? "Fetching..." : "Fetch",
                 "ide-btn-compact", git_bulk_cb, ide, 4u);
@@ -4242,7 +4188,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
                 "ide-btn-compact", git_bulk_cb, ide, 2u);
 
         wui_tk_widget *list = wui_tk_column_new(parent);
-        wui_tk_widget_set_class(list, "ide-scroll-list");
+        wui_tk_widget_set_class(list, "ide-scroll-list ide-wide-list");
         assign_left_list(ide, list, WSAP_PANEL_GIT);
 
         wsap_git_status_entry *entries = NULL;
