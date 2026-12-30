@@ -10092,6 +10092,15 @@ static bool root_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void
     if (!ide || !ev) return false;
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         fps_note_input_event(ide);
+        const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->kind == WUI_TK_POINTER_PRESS &&
+            (p->button == WUI_TK_POINTER_BUTTON_EXTRA_1 || p->button == WUI_TK_POINTER_BUTTON_EXTRA_2) &&
+            ide->modal_kind == WSAP_MODAL_NONE && !ide->app_menu_active &&
+            !wui_tk_surface_captured(widget->impl.surface) &&
+            !(ide->dnd && wsap_dnd_is_tracking(ide->dnd))) {
+            wsap_ide_nav_step(ide, p->button == WUI_TK_POINTER_BUTTON_EXTRA_1 ? -1 : 1);
+            return true;
+        }
     }
 
     if (ev->kind == WUI_TK_EVENT_POINTER && ide->show_inspector &&

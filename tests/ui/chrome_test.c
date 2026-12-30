@@ -182,6 +182,25 @@ static void test_title_actions(const char *root)
     assert(!wui_tk_widget_is_disabled(ide.title_forward));
     click_title(&surface, ide.title_forward);
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
+    wui_tk_rect2i view = wsap_ide_active_editor(&ide)->widget.bounds;
+    wui_tk_ui_event side = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_EXTRA_1,
+        .pos = { view.x + view.width / 2, view.y + view.height / 2 },
+    }, 3);
+    wui_tk_widget_capture_pointer(ide.ui_root);
+    (void)wui_tk_surface_dispatch(&surface, &side);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
+    wui_tk_widget_release_pointer(ide.ui_root);
+    assert(wui_tk_surface_dispatch(&surface, &side));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
+    wui_tk_surface_prepare(&surface);
+    side.data.pointer.button = WUI_TK_POINTER_BUTTON_EXTRA_2;
+    side.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    (void)wui_tk_surface_dispatch(&surface, &side);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
+    side.data.pointer.kind = WUI_TK_POINTER_PRESS;
+    assert(wui_tk_surface_dispatch(&surface, &side));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_ACTIVATE_ITEM, "0"));
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
     wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
