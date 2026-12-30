@@ -2511,6 +2511,10 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         bool shift = (k->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
         wsap_caret_reset(&view->caret);
         uint32_t key_cp = key_event_cp(k);
+        /* Search and vi mode take every key but read characters from the TEXT
+         * event. The host drops that event unless the key keeps its text. */
+        if (k->text_deferred && (view->search_open || view->term->vi_mode))
+            wui_tk_surface_keep_key_text(wui_tk_widget_surface(widget));
 
         if (view->search_open) {
             if (k->key == WUI_TK_UI_KEY_ESCAPE) {
@@ -2615,8 +2619,12 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         };
         bool printable = (k->key == WUI_TK_UI_KEY_CHAR && k->text >= 0x20u &&
                           !vkev.text_deferred);
-        if (vkev.key != WSAP_VTCORE_KEY_NONE || printable ||
-            (vkev.mods & (WSAP_VTCORE_MOD_CTRL | WSAP_VTCORE_MOD_ALT))) {
+        /* Option can compose a character, such as { from Option+7 on a Turkish
+         * keyboard. Its text is deferred, and handling the key would drop it.
+         * Alt is Meta only when the key inserts no text. */
+        unsigned command_mods = WSAP_VTCORE_MOD_CTRL |
+                                (vkev.text_deferred ? 0u : WSAP_VTCORE_MOD_ALT);
+        if (vkev.key != WSAP_VTCORE_KEY_NONE || printable || (vkev.mods & command_mods)) {
             wsap_term_send_key(view->term, &vkev);
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
             return true;

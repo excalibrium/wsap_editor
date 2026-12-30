@@ -90,6 +90,7 @@ ui_test_src = files(
     'ui/scrollbar_test.c',
     'ui/settings_test.c',
     'ui/snippet_test.c',
+    'ui/terminal_input_test.c',
     'ui/terminal_links_test.c',
     'ui/terminal_scale_test.c',
     'ui/theme_test.c',
