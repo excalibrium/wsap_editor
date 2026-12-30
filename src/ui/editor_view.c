@@ -350,6 +350,20 @@ struct painted_viewport {
     bool caret_visible;
 };
 
+struct run_counts {
+    size_t marks, arrows, strips, runs;
+};
+
+/* The primary row can replace its text and whitespace in place while
+ * the surrounding rows keep their indices into the batch arrays. */
+struct editable_row {
+    uint64_t layout, revision;
+    struct run_counts before, through, total;
+    uint32_t pool_end;
+    int other_width;
+    bool valid;
+};
+
 struct wsap_editor_paint_cache {
     struct visual_rows rows;
     struct painted_viewport viewport;
@@ -376,7 +390,7 @@ struct wsap_editor_paint_cache {
     uint32_t tok_pool_cap;
 
     /* Caret and paint state for the current document revision. */
-    uint64_t syntax_gen;
+    struct editable_row editable;
     uint64_t primary_line_rev;
     uint64_t primary_line_head;
     uint32_t primary_line;
@@ -644,6 +658,36 @@ static bool pc_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz)
     return true;
 }
 
+static struct run_counts run_counts(const struct wsap_editor_paint_cache *pc)
+{
+    return (struct run_counts){ pc->layer3_rect_count, pc->layer4_chev_count,
+                                pc->layer5_ws_strip_count, pc->layer6_run_count };
+}
+
+static void set_run_counts(struct wsap_editor_paint_cache *pc, struct run_counts n)
+{
+    pc->layer3_rect_count = n.marks;
+    pc->layer4_chev_count = n.arrows;
+    pc->layer5_ws_strip_count = n.strips;
+    pc->layer6_run_count = n.runs;
+}
+
+static bool fits_row(const struct editable_row *row, struct run_counts n)
+{
+    return n.marks == row->through.marks && n.arrows == row->through.arrows &&
+           n.strips == row->through.strips && n.runs == row->through.runs;
+}
+
+static bool other_rows_unchanged(const wsap_editor_view *view, const struct editable_row *row,
+                                 uint64_t layout, uint32_t primary_line, uint64_t revision)
+{
+    if (!row->valid || row->layout != layout) return false;
+    if (row->revision == revision) return true;
+    uint32_t first, after;
+    return wsap_syntax_changed_lines(view->syntax, row->revision, &first, &after) &&
+           first == primary_line && after == primary_line + 1;
+}
+
 static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
 {
     pc->gutter_circle_count = 0u;
@@ -652,11 +696,8 @@ static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
     pc->gutter_num_count = 0u;
     pc->layer1_rect_count = 0u;
     pc->layer2_rrect_count = 0u;
-    pc->layer3_rect_count = 0u;
-    pc->layer4_chev_count = 0u;
-    pc->layer5_ws_strip_count = 0u;
+    set_run_counts(pc, (struct run_counts){0});
     pc->layer5b_rrect_count = 0u;
-    pc->layer6_run_count = 0u;
     pc->text_pool_len = 0u;
     pc->layer7_wave_count = 0u;
     pc->layer7_rect_count = 0u;
@@ -5907,15 +5948,13 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                                             bool vim_block,
                                             bool have_ws_dot_strip,
                                             uint64_t ws_dot_gen,
-                                            bool *out_cacheable)
+                                            uint64_t hints_hash,
+                                            uint64_t *run_layout)
 {
-    *out_cacheable = false;
     uint32_t size_bits, scale_bits;
     memcpy(&size_bits, &view->font_size_px, sizeof(size_bits));
     memcpy(&scale_bits, &view->mono.scale, sizeof(scale_bits));
     uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
-    h = mix_u64(h, doc_rev);
-    h = mix_u64(h, pcache->syntax_gen);
     h = mix_u64(h, ((uint64_t)cur_lang << 32) | (uint64_t)primary_line);
     h = mix_u64(h, (uint64_t)(uintptr_t)th);
     h = mix_u64(h, (uint64_t)(uintptr_t)view->fonts);
@@ -5949,6 +5988,8 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
                      ((uint64_t)view->indent_guides.active_line_width << 30);
     h = mix_u64(h, flags);
     h = mix_u64(h, have_ws_dot_strip ? ws_dot_gen : 0u);
+    *run_layout = h;
+    h = mix_u64(h, doc_rev);
     h = mix_u64(h, ((uint64_t)view->gutter_hover_change << 32) | (uint32_t)view->gutter_hover_line);
     h = mix_u64(h, folds_hash);
     h = mix_u64(h, view->fold_cand_gen);
@@ -5979,7 +6020,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     h = mix_u64(h, (uint64_t)view->diff_hunks.count);
     h = mix_u64(h, view->changes ? view->changes->generation : 0u);
     if (view->decor) h = mix_u64(mix_u64(h, view->decor->generation), shows_active_line(view));
-    h = mix_u64(h, hash_inlay_hints(view));
+    h = mix_u64(h, hints_hash);
     if (view->inline_blame_enabled) {
         const struct wsap_blame_line *bl = current_blame(view, primary_line);
         if (bl) {
@@ -5990,7 +6031,6 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     }
     h = mix_u64(h, editor_diagnostics_generation(view->diagnostics));
     h = mix_u64(h, (uint64_t)diag_count);
-    *out_cacheable = true;
     return h;
 }
 
@@ -6507,7 +6547,8 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         wui_tk_paint_pop_clip(paint);
         return;
     }
-    uint64_t width_layout = mix_u64(mix_u64(rows->folds_hash, tab_sz), hash_inlay_hints(view));
+    uint64_t hints_hash = view->soft_wrap ? rows->hints_hash : hash_inlay_hints(view);
+    uint64_t width_layout = mix_u64(mix_u64(rows->folds_hash, tab_sz), hints_hash);
     uint64_t wrap_layout = mix_u64(tab_sz, rows->hints_hash);
     struct painted_viewport *vp = &pcache->viewport;
     bool same_top = !edited && vp->top_line == view->scroll_y_lines &&
@@ -6569,13 +6610,12 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
                               view->show_whitespaces == WSAP_SHOW_WHITESPACES_BOUNDARY) &&
         ensure_ws_dot_strip(view, dot_sz, space_w, ws_unsel_col, &ws_dot_ref);
 
-    bool batch_cacheable;
-    uint64_t batch_key;
+    uint64_t batch_key, run_layout;
 measure_viewport:
     batch_key = compute_viewport_batch_hash(
         view, pcache, th, bounds, gw, content_right, cw, lh, tab_sz,
         doc_rev, cur_lang, primary_line, folds_hash, diag_count, has_lsp_highlights,
-        vim_block, have_ws_dot_strip, ws_dot_ref.gen, &batch_cacheable);
+        vim_block, have_ws_dot_strip, ws_dot_ref.gen, hints_hash, &run_layout);
 
     int vis_max_line_w = 0;
     bool anchor_found = false;
@@ -6583,7 +6623,7 @@ measure_viewport:
     int anchor_y = top_pad;
     wui_tk_rect2i anchor_rect = { 0 };
 
-    if (batch_cacheable && pcache->batch_valid && pcache->batch_key_hash == batch_key) {
+    if (pcache->batch_valid && pcache->batch_key_hash == batch_key) {
         view->lightbulb_visible = pcache->batch_lightbulb_visible;
         view->lightbulb_rect = pcache->batch_lightbulb_rect;
         view->blame_inline_valid = pcache->batch_blame_inline_valid;
@@ -6777,6 +6817,27 @@ measure_viewport:
         struct wsap_inlay_hint raw_hints[WSAP_MAX_LINE_HINTS];
         struct span_inlay_hint span_hints[WSAP_MAX_LINE_HINTS];
         struct wrap_span stack_spans[16];
+
+        /* Selections, brackets, search results, and flashes share the
+         * whitespace layer. A single row must own all of its marks. */
+        bool simple = !view->soft_wrap && !has_any_folds && !view->changes && !view->decor &&
+            !(view->show_inlay_hints && view->inlay_hints.count) &&
+            !view->search_match_count && !view->flash_count && !has_bmatch &&
+            pc && view->cursors.count == 1 && pc->head == pc->anchor;
+        struct editable_row *editable = &pcache->editable;
+        uint64_t revision = editor_text_revision(txt);
+        bool reuse = simple && pcache->batch_valid &&
+            other_rows_unchanged(view, editable, run_layout, primary_line, revision);
+        editable->valid = false;
+        if (reuse) {
+            set_run_counts(pcache, editable->before);
+            /* Overwrite the same tail on each edit. Stable runs still
+             * refer to the text stored by the last full build. */
+            pcache->text_pool_len = editable->pool_end;
+            vis_max_line_w = editable->other_width;
+        } else {
+            editable->other_width = 0;
+        }
 
         while (line < total_lines && vis_row < max_vis_rows) {
             if (has_any_folds && editor_folds_hidden(view->folds, line)) {
@@ -7144,6 +7205,10 @@ measure_viewport:
                     }
                 }
 
+                size_t first_row_run = pcache->layer6_run_count;
+                if (reuse && line != primary_line) goto row_overlays;
+                if (simple && !reuse && line == primary_line) editable->before = run_counts(pcache);
+
                 const struct ws_row ws_row = {
                     .mode = view->show_whitespaces, .line = bytes, .len = li.length,
                     .start = span_s, .trailing = trailing,
@@ -7177,7 +7242,6 @@ measure_viewport:
                     }
                 }
 
-                size_t first_row_run = pcache->layer6_run_count;
                 size_t pos_b = 0u;
                 size_t ti = 0u;
                 size_t shi = 0u;
@@ -7359,6 +7423,8 @@ measure_viewport:
                     if (line_content_w > vis_max_line_w) {
                         vis_max_line_w = line_content_w;
                     }
+                    if (simple && line != primary_line && line_content_w > editable->other_width)
+                        editable->other_width = line_content_w;
                 }
                 if (is_last_wrap && view->inline_blame_enabled && line == primary_line) {
                     const struct wsap_blame_line *bl = current_blame(view, line);
@@ -7394,6 +7460,12 @@ measure_viewport:
                     }
                 }
 
+                if (simple && line == primary_line) {
+                    if (!reuse) editable->through = run_counts(pcache);
+                    editable->valid = !reuse || fits_row(editable, run_counts(pcache));
+                }
+
+row_overlays:
                 if (diag_count > 0u) {
                     uint64_t row_end = is_last_wrap ? li.end : r_end;
                     if (use_sorted_diags) {
@@ -7534,22 +7606,31 @@ measure_viewport:
             flush_guide(pcache, view, th, &guides.spans[d], d, guides.indent_w, gw, content_right);
         }
 
-        if (batch_cacheable) {
-            pcache->batch_key_hash = batch_key;
-            pcache->batch_valid = true;
-            pcache->batch_lightbulb_visible = view->lightbulb_visible;
-            pcache->batch_lightbulb_rect = view->lightbulb_rect;
-            pcache->batch_blame_inline_valid = view->blame_inline_valid;
-            pcache->batch_blame_inline_rect = view->blame_inline_rect;
-            pcache->batch_blame_inline_line = view->blame_inline_line;
-            pcache->batch_anchor_found = anchor_found;
-            pcache->batch_anchor_x = anchor_x;
-            pcache->batch_anchor_y = anchor_y;
-            pcache->batch_anchor_rect = anchor_rect;
-            pcache->batch_vis_max_line_w = vis_max_line_w;
-        } else {
-            pcache->batch_valid = false;
+        if (reuse) {
+            if (!editable->valid) {
+                /* A different number of runs would move the suffix. */
+                pcache->batch_valid = false;
+                goto measure_viewport;
+            }
+            set_run_counts(pcache, editable->total);
+        } else if (editable->valid) {
+            editable->layout = run_layout;
+            editable->total = run_counts(pcache);
+            editable->pool_end = pcache->text_pool_len;
         }
+        editable->revision = revision;
+        pcache->batch_key_hash = batch_key;
+        pcache->batch_valid = true;
+        pcache->batch_lightbulb_visible = view->lightbulb_visible;
+        pcache->batch_lightbulb_rect = view->lightbulb_rect;
+        pcache->batch_blame_inline_valid = view->blame_inline_valid;
+        pcache->batch_blame_inline_rect = view->blame_inline_rect;
+        pcache->batch_blame_inline_line = view->blame_inline_line;
+        pcache->batch_anchor_found = anchor_found;
+        pcache->batch_anchor_x = anchor_x;
+        pcache->batch_anchor_y = anchor_y;
+        pcache->batch_anchor_rect = anchor_rect;
+        pcache->batch_vis_max_line_w = vis_max_line_w;
     }
 
     if (vis_max_line_w > view->cached_max_line_w) {
@@ -9145,14 +9226,13 @@ void wsap_editor_view_reparse(wsap_editor_view *view, bool force)
     view->parsed_revision = rev;
     struct wsap_editor_paint_cache *pc = view->paint_cache;
     if (pc) {
-        pc->syntax_gen++;
         pc->bmatch_valid = false;
         pc->hl_valid = false;
-        pc->batch_valid = false;
     }
     if (force) {
         view->minimap_cache_rev = UINT64_MAX;
         if (pc) {
+            pc->batch_valid = false;
             pc->structure_rev = UINT64_MAX;
             pc->tok_rev = UINT64_MAX;
         }

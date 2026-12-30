@@ -757,16 +757,70 @@ static void check_text_runs(const wui_tk_scene *before, const wui_tk_scene *afte
     assert(a == before->op_count && b == after->op_count);
 }
 
-static void setup_wrapped_view(wsap_editor_view *view, wui_tk_surface *surface,
-                               wui_tk_font_session *fonts)
+static void setup_text_view(wsap_editor_view *view, wui_tk_surface *surface,
+                            wui_tk_font_session *fonts)
 {
     wui_tk_surface_init(surface, NULL, NULL);
     wui_tk_surface_set_fonts(surface, fonts);
     assert(wsap_editor_view_init(view, NULL, false, NULL, fonts, 13));
-    view->soft_wrap = true;
     wsap_editor_view_set_show_minimap(view, false);
     assert(wui_tk_surface_set_root(surface, &view->widget));
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(440, 330));
+}
+
+static void check_row_repaint(wsap_editor_view *view, wui_tk_surface *surface)
+{
+    wui_tk_scene actual = {0}, reference = {0};
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(surface, &actual) == WUI_TK_OK);
+    int width = view->cached_max_line_w;
+    /* Applying the theme discards the viewport batches without advancing
+     * the deferred fold refresh or changing the syntax tree. */
+    wsap_editor_view_set_theme(view, view->theme);
+    assert(wui_tk_surface_build_scene(surface, &reference) == WUI_TK_OK);
+    assert(view->cached_max_line_w == width);
+    assert(actual.op_key_count && actual.op_key_count == reference.op_key_count);
+    for (uint32_t i = 0; i < actual.op_key_count; ++i)
+        assert(actual.op_keys[i].hash == reference.op_keys[i].hash);
+    check_text_runs(&actual, &reference);
+    wui_tk_scene_destroy(&reference);
+    wui_tk_scene_destroy(&actual);
+}
+
+static void check_single_row_edits(wui_tk_font_session *fonts)
+{
+    wui_tk_font_begin_frame(fonts, 2);
+    wui_tk_surface surface;
+    wsap_editor_view view;
+    setup_text_view(&view, &surface, fonts);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 2.0f });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1100, 800));
+    view.show_whitespaces = WSAP_SHOW_WHITESPACES_ALL;
+    const char *source = "int first;\r\n\tint alpha;\r\n    int beta;\r\n"
+                         "\tint gamma;  \r\n    int last;\r\n";
+    const char *values[] = { "beta", "betaz", "betaxy", "alpha", "a + 1", "漢字",
+                             "x\t  ", "/*", "/*b", "abc", "abc\nint x", "abc" };
+    for (int lang = 0; lang < 2; ++lang) {
+        wsap_editor_view_set_lang(&view, lang ? WSAP_LANG_C : WSAP_LANG_PLAIN);
+        const struct editor_text *text = editor_document_text(view.doc);
+        assert(editor_document_replace(view.doc, 0, editor_text_length(text), source, strlen(source)));
+        size_t at = (size_t)(strstr(source, "beta") - source);
+        size_t length = 4;
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+            assert(editor_document_replace(view.doc, at, length, values[i], strlen(values[i])));
+            length = strlen(values[i]);
+            wsap_cursors_set(&view.cursors, at + length, at + length);
+            check_row_repaint(&view, &surface);
+        }
+        wsap_cursors_set(&view.cursors, 0, at + length);
+        check_row_repaint(&view, &surface);
+        wsap_cursors_set(&view.cursors, at, at);
+        check_row_repaint(&view, &surface);
+        assert(editor_document_insert(view.doc, 4, "other", 5));
+        check_row_repaint(&view, &surface);
+    }
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
 }
 
 static void check_incremental_wrap(wui_tk_font_session *fonts)
@@ -774,7 +828,8 @@ static void check_incremental_wrap(wui_tk_font_session *fonts)
     wui_tk_font_begin_frame(fonts, 1);
     wui_tk_surface surface;
     wsap_editor_view view;
-    setup_wrapped_view(&view, &surface, fonts);
+    setup_text_view(&view, &surface, fonts);
+    view.soft_wrap = true;
     char text[4096];
     memset(text, 'a', sizeof(text));
     memcpy(text, "top\r\n", 5);
@@ -791,7 +846,8 @@ static void check_incremental_wrap(wui_tk_font_session *fonts)
         assert(wui_tk_surface_build_scene(&surface, &actual) == WUI_TK_OK);
         wui_tk_surface fresh_surface;
         wsap_editor_view fresh;
-        setup_wrapped_view(&fresh, &fresh_surface, fonts);
+        setup_text_view(&fresh, &fresh_surface, fonts);
+        fresh.soft_wrap = true;
         size_t len;
         char *copy = editor_text_dup(editor_document_text(view.doc), &len);
         assert(copy && editor_document_insert(fresh.doc, 0, copy, len));
@@ -1136,6 +1192,7 @@ int main(void)
     check_resize_interactions(fonts);
     check_viewport_reflow(fonts);
     check_incremental_wrap(fonts);
+    check_single_row_edits(fonts);
     check_paint_optimizations(fonts);
     wui_tk_font_done_session(fonts);
     return 0;
