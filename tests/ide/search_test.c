@@ -38,7 +38,9 @@ static void test_buffer_search_and_replace(void)
     opts.regex = true;
     size_t out_len = 0u;
     size_t rep_count = 0u;
-    char *res = wsap_search_replace_all(text, tlen, "item-([0-9]+)", "num:$1", &opts,
+    char *res;
+#ifdef WSAP_HAS_PCRE2
+    res = wsap_search_replace_all(text, tlen, "item-([0-9]+)", "num:$1", &opts,
                                         &out_len, &rep_count, err, sizeof(err));
     assert(res != NULL);
     assert(rep_count == 2u);
@@ -64,6 +66,13 @@ static void test_buffer_search_and_replace(void)
     assert(res != NULL && rep_count == 2u && strcmp(res, "X12 X123") == 0);
     free(res);
 
+#else
+    /* Without PCRE2 both patterns and backreferences are literal. */
+    res = wsap_search_replace_all("abc .*", 6, ".*", "$1", &opts,
+                                  &out_len, &rep_count, err, sizeof(err));
+    assert(res && !strcmp(res, "abc $1") && rep_count == 1 && out_len == 6);
+    free(res);
+#endif
     opts.regex = false;
     opts.whole_word = false;
     res = wsap_search_replace_all("a b a", 5u, "a", "$1", &opts,
@@ -71,6 +80,7 @@ static void test_buffer_search_and_replace(void)
     assert(res != NULL && rep_count == 2u && strcmp(res, "$1 b $1") == 0);
     free(res);
 
+#ifdef WSAP_HAS_PCRE2
     opts.regex = true;
     assert(wsap_search_buffer("line1\nline2", 11u, "^", &opts, &m, &count, err, sizeof(err)));
     assert(count == 2u);
@@ -78,6 +88,12 @@ static void test_buffer_search_and_replace(void)
 
     assert(!wsap_search_buffer(text, tlen, "[unclosed", &opts, &m, &count, err, sizeof(err)));
     assert(err[0] != '\0');
+#else
+    opts.regex = true;
+    assert(wsap_search_buffer("[unclosed", 9, "[unclosed", &opts, &m, &count, err, sizeof(err)));
+    assert(count == 1 && m[0].start == 0 && m[0].end == 9);
+    free(m);
+#endif
 }
 
 static void test_preserve_case(void)
@@ -275,7 +291,11 @@ static void test_dense_project_search(const char *root_base)
         { "@A", { .case_sensitive = true }, 0u },
         { "@a", { 0 }, 0u },
         { "a", { 0 }, 1u },
+#ifdef WSAP_HAS_PCRE2
         { "@[A-Z]", { .regex = true }, 0u },
+#else
+        { "@A", { .regex = true }, 0u },
+#endif
     };
     for (size_t q = 0u; q < sizeof(cases) / sizeof(cases[0]); q++) {
         wsap_search_job *job = wsap_search_job_start(roots, 1u, cases[q].query,
@@ -319,6 +339,7 @@ static void test_dense_project_search(const char *root_base)
     assert(memcmp(unicode_hits[0].preview, unicode + 82u, 239u) == 0);
     wsap_search_project_hits_free(unicode_hits, unicode_count);
 
+#ifdef WSAP_HAS_PCRE2
     /* A suffix that exceeds the regex match limit must not discard a full result set. */
     test_write_string(path, "@A@A@Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb!");
     wsap_search_options opts = { .regex = true };
@@ -328,6 +349,7 @@ static void test_dense_project_search(const char *root_base)
                                &hits, &count, NULL, 0u));
     assert(count == 2u && hits[0].offset == 0u && hits[1].offset == 2u);
     wsap_search_project_hits_free(hits, count);
+#endif
 }
 
 /* ---------- Reference original fuzzy matcher for differential tests ---------- */

@@ -5012,8 +5012,12 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             wsap_buffer_search_attach(ide, ide->active_pane, NULL);
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_REGEX:
+#ifdef WSAP_HAS_PCRE2
         toggle_search_option(ide, &options->regex,
                              options->regex ? "Regex search: off" : "Regex search: on");
+#else
+        wsap_ide_show_toast(ide, "Regular expressions require PCRE2 support", NULL);
+#endif
         return true;
     case WSAP_ACT_SEARCH_TOGGLE_REPLACE:
         if (ide->focus_part == WSAP_FOCUS_SEARCH_PANEL) {

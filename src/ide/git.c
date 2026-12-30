@@ -37,6 +37,7 @@ struct wsap_git {
 };
 
 /* Small growable NUL-terminated byte buffer used for patches and CLI output. */
+#ifdef WSAP_HAS_LIBGIT2
 typedef struct strbuf {
     char *data;
     size_t len;
@@ -85,7 +86,6 @@ static bool sb_append_mem(strbuf *sb, const char *src, size_t len)
     return true;
 }
 
-#ifdef WSAP_HAS_LIBGIT2
 static bool sb_append_str(strbuf *sb, const char *src)
 {
     return sb_append_mem(sb, src, strlen(src));
@@ -110,18 +110,6 @@ static bool sb_append_fmt(strbuf *sb, const char *fmt, ...)
     sb->len += (size_t)n;
     return true;
 }
-#endif
-
-static void set_err(wsap_git *repo, const char *msg)
-{
-    if (!repo)
-        return;
-    if (!msg) {
-        repo->last_error[0] = '\0';
-        return;
-    }
-    snprintf(repo->last_error, sizeof(repo->last_error), "%s", msg);
-}
 
 static char *dup_str(const char *src)
 {
@@ -133,6 +121,18 @@ static char *dup_str(const char *src)
         return NULL;
     memcpy(out, src, len + 1);
     return out;
+}
+#endif
+
+static void set_err(wsap_git *repo, const char *msg)
+{
+    if (!repo)
+        return;
+    if (!msg) {
+        repo->last_error[0] = '\0';
+        return;
+    }
+    snprintf(repo->last_error, sizeof(repo->last_error), "%s", msg);
 }
 
 static bool run_git_cli_workdir(const char *workdir,

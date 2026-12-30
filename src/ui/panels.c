@@ -2606,8 +2606,15 @@ static void search_action_clicked(wui_tk_button *button, void *ud)
 static void add_search_action(wsap_ide *ide, wui_tk_widget *parent, const char *label,
                               wsap_icon_id icon, bool active, wsap_action_id action)
 {
-    add_svg_btn(ide, parent, label, icon, active ? "ide-search-opt active" : "ide-search-opt",
-                NULL, search_action_clicked, ide, (uintptr_t)action);
+    wui_tk_button *button = add_svg_btn(ide, parent, label, icon,
+        active ? "ide-search-opt active" : "ide-search-opt", NULL, search_action_clicked, ide, (uintptr_t)action);
+    wui_tk_button_set_action_id(button, action);
+#ifndef WSAP_HAS_PCRE2
+    if (action == WSAP_ACT_SEARCH_TOGGLE_REGEX) {
+        wui_tk_widget_set_disabled(wui_tk_button_widget(button), true);
+        wui_tk_widget_set_tooltip(wui_tk_button_widget(button), "Regular expressions require PCRE2 support");
+    }
+#endif
 }
 
 /* Virtualized custom-painted search results list (O(N) grouping, O(visible) paint). */

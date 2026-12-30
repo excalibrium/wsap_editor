@@ -131,8 +131,13 @@ static void test_preserve_case(wsap_ide *ide, wui_tk_surface *surface)
     expect_document(ev, "DOG Cat cat cAt");
     assert(wsap_editor_view_notify_change(ev));
     assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REGEX, NULL));
+#ifdef WSAP_HAS_PCRE2
     assert(wui_tk_widget_is_disabled(toggle));
     assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REGEX, NULL));
+#else
+    assert(!pane->search_opts.regex && wui_tk_widget_is_disabled(wui_tk_button_widget(pane->search_regex_btn)));
+    assert(strstr(ide->toast_text, "PCRE2"));
+#endif
     assert(!wui_tk_widget_is_disabled(toggle) && pane->search_opts.preserve_case);
     assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_PRESERVE_CASE, NULL));
     wsap_ide_pane_set_search_open(ide, pane, false, false, false);

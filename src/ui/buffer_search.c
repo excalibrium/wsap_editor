@@ -476,6 +476,11 @@ static void build_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget *parent)
         WSAP_ACT_SEARCH_TOGGLE_WHOLE_WORD, WSAP_ICON_WHOLE_WORD);
     pane->search_regex_btn = add_button(ctx, find, ".*", "Use Regular Expression",
         WSAP_ACT_SEARCH_TOGGLE_REGEX, WSAP_ICON_REGEX);
+#ifndef WSAP_HAS_PCRE2
+    wui_tk_widget *regex = wui_tk_button_widget(pane->search_regex_btn);
+    wui_tk_widget_set_disabled(regex, true);
+    wui_tk_widget_set_tooltip(regex, "Regular expressions require PCRE2 support");
+#endif
     pane->search_count_lbl = wui_tk_label_new(find, "");
     if (pane->search_count_lbl)
         wui_tk_widget_set_class(wui_tk_label_widget(pane->search_count_lbl), "ide-search-count");
