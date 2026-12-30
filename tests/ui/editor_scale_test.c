@@ -1190,6 +1190,19 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     check_repaint(&view, &surface);
     assert(editor_document_delete(doc, middle.start, sizeof(comment) - 1));
     check_repaint(&view, &surface);
+    /* Shift both window edges while the edit falls above the minimap. */
+    assert(view.minimap_start_line > 3);
+    assert(editor_document_insert(doc, 0, "\n\n\n", 3));
+    view.scroll_y_lines += 2;
+    check_repaint(&view, &surface);
+    assert(editor_document_delete(doc, 0, 3));
+    view.scroll_y_lines -= 2;
+    check_repaint(&view, &surface);
+    assert(editor_document_insert(doc, middle.start, "\n", 1));
+    wsap_editor_view_drop_minimap_bitmap(&view);
+    check_repaint(&view, &surface);
+    assert(editor_document_delete(doc, middle.start, 1));
+    check_repaint(&view, &surface);
     view.scroll_y_lines = 0;
     check_repaint(&view, &surface);
     assert(editor_document_insert(doc, line.start, "/*", 2));

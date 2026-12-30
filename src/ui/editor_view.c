@@ -2410,6 +2410,38 @@ static void minimap_update_rows(wsap_editor_view *view, const struct editor_text
     *end = after;
 }
 
+/* Match the unchanged suffix in the previous and current minimap windows.
+ * The retained rows occupy [begin, end) after the move. */
+static bool minimap_move_suffix(wsap_editor_view *view, struct wsap_syntax_change change,
+                                uint32_t start, uint32_t count, int width, int pitch,
+                                int band_h, bool rebuild, uint32_t *begin, uint32_t *end)
+{
+    int64_t from = (int64_t)change.old_after - view->minimap_cache_start;
+    int64_t to = (int64_t)change.new_after - start;
+    int64_t skip = from < to ? from : to;
+    if (skip < 0) {
+        from -= skip;
+        to -= skip;
+    }
+    if (from >= count || to >= count) return false;
+    uint32_t kept = count - (uint32_t)(from > to ? from : to);
+    *begin = (uint32_t)to;
+    *end = *begin + kept;
+    if (from == to) return false;
+    struct minimap_row *rows = view->paint_cache->minimap_rows;
+    size_t bytes = (size_t)kept * sizeof(*rows);
+    if (start == view->minimap_cache_start && !memcmp(rows + from, rows + to, bytes))
+        return false;
+    memmove(rows + to, rows + from, bytes);
+    if (!rebuild) {
+        size_t stride = (size_t)pitch * width;
+        size_t pixels = (size_t)(kept - 1) * stride + (size_t)band_h * width;
+        memmove(view->minimap_pixels + (size_t)to * stride,
+                view->minimap_pixels + (size_t)from * stride, pixels * sizeof(uint32_t));
+    }
+    return true;
+}
+
 /* Bound the upload and repaint of a local edit to a strip of the minimap.
  * Avoid tiny images on short viewports. */
 static int minimap_strip_height(int height)
@@ -2609,45 +2641,37 @@ static void draw_minimap(wui_tk_paint_context *paint,
                 view->minimap_pixel_cap = need;
             }
 
-            uint32_t begin = 0, end = draw_rows;
-            struct wsap_syntax_change change;
-            if (layout_match && same_text && !delta) {
-                end = 0;
-            } else if (layout_match && !same_text && !delta &&
-                       view->minimap_cache_rev != UINT64_MAX &&
-                       wsap_syntax_changed_lines(view->syntax, pc->minimap_text_rev, &change)) {
-                uint32_t first = change.first;
-                uint32_t after = change.old_after == change.new_after ? change.new_after : UINT32_MAX;
-                begin = first > start_line ? first - start_line : 0;
-                if (after <= start_line) end = 0;
-                else if (after - start_line < end) end = after - start_line;
-            } else if (layout_match && same_text && delta &&
-                       delta > -(int64_t)draw_rows && delta < (int64_t)draw_rows) {
-                uint32_t rows = (uint32_t)(delta > 0 ? delta : -delta);
-                uint32_t from = delta > 0 ? rows : 0;
-                uint32_t to = delta > 0 ? 0 : rows;
-                memmove(pc->minimap_rows + to, pc->minimap_rows + from,
-                        (draw_rows - rows) * sizeof(*pc->minimap_rows));
-                if (!rebuild) {
-                    size_t stride = (size_t)pitch * inner_w;
-                    memmove(view->minimap_pixels + to * stride, view->minimap_pixels + from * stride,
-                            (need - rows * stride) * sizeof(*view->minimap_pixels));
-                }
-                if (delta > 0) begin = draw_rows - rows;
-                else end = rows;
+            uint32_t begin = 0, end = draw_rows, tail = draw_rows;
+            bool cached = layout_match && view->minimap_cache_rev != UINT64_MAX;
+            bool moved = false;
+            struct wsap_syntax_change change = {0};
+            if (cached && (same_text || wsap_syntax_changed_lines(
+                              view->syntax, pc->minimap_text_rev, &change))) {
+                if (!delta && change.first > start_line)
+                    begin = change.first - start_line;
+                moved = minimap_move_suffix(view, change, start_line, draw_rows,
+                                            inner_w, pitch, band_h, rebuild, &end, &tail);
             }
-            if (!layout_match || view->minimap_cache_rev == UINT64_MAX)
-                minimap_prepare_grid(view, inner_w, th);
-            if (begin < end)
-                minimap_update_rows(view, txt, start_line, &begin, &end, tab_sz,
-                                    layout_match && !delta && view->minimap_cache_rev != UINT64_MAX);
+            if (!cached) minimap_prepare_grid(view, inner_w, th);
+            uint32_t dirty = moved ? end : draw_rows;
+            uint32_t last = moved ? tail : 0;
+            /* Deleting lines can expose rows at the bottom as well as
+             * changing the edited rows above the retained interval. */
+            for (unsigned part = 0; part < 2; ++part) {
+                uint32_t a = part ? tail : begin;
+                uint32_t b = part ? draw_rows : end;
+                if (a >= b) continue;
+                minimap_update_rows(view, txt, start_line, &a, &b, tab_sz, cached);
+                if (rebuild || a >= b) continue;
+                minimap_rasterize(view, inner_w, pitch, band_h, a, b);
+                if (a < dirty) dirty = a;
+                if (b > last) last = b;
+            }
             if (rebuild) {
-                begin = 0;
-                end = draw_rows;
-            }
-            if (begin < end) {
-                minimap_rasterize(view, inner_w, pitch, band_h, begin, end);
-                minimap_mark_rows(view, tex_h, pitch, band_h, begin, end, rebuild || delta);
+                minimap_rasterize(view, inner_w, pitch, band_h, 0, draw_rows);
+                minimap_mark_rows(view, tex_h, pitch, band_h, 0, draw_rows, true);
+            } else if (dirty < last) {
+                minimap_mark_rows(view, tex_h, pitch, band_h, dirty, last, false);
             }
             pc->minimap_text_rev = editor_text_revision(txt);
             view->minimap_tex_w = inner_w;
