@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include "terminal/terminal.h"
+#include "platform/bytes.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -2782,37 +2783,6 @@ static size_t utf8_cursor_skip_rows(struct utf8_col_cursor *cur, int skip_rows)
     return cur->len;
 }
 
-static inline const char *find_first_byte_ci(const char *p, const char *end,
-                                             unsigned char lo0, bool is_alpha)
-{
-    if (p >= end)
-        return NULL;
-    if (!is_alpha)
-        return memchr(p, (int)lo0, (size_t)(end - p));
-    uint64_t splat = (uint64_t)lo0 * UINT64_C(0x0101010101010101);
-    while ((size_t)(end - p) >= 8u) {
-        uint64_t w;
-        memcpy(&w, p, 8u);
-        uint64_t x = (w | UINT64_C(0x2020202020202020)) ^ splat;
-        uint64_t hits = (x - UINT64_C(0x0101010101010101)) & ~x &
-                        UINT64_C(0x8080808080808080);
-        if (hits) {
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-            return p + (__builtin_clzll(hits) >> 3);
-#else
-            return p + (__builtin_ctzll(hits) >> 3);
-#endif
-        }
-        p += 8u;
-    }
-    while (p < end) {
-        if ((((unsigned char)*p) | 0x20u) == lo0)
-            return p;
-        p++;
-    }
-    return NULL;
-}
-
 static inline bool match_tail_ci(const char *p, const char *q_lower, size_t qlen)
 {
     if (ASCII_LOWER_LUT[(unsigned char)p[qlen - 1u]] != (unsigned char)q_lower[qlen - 1u])
@@ -2910,7 +2880,8 @@ static void scan_one_line(struct search_scan_ctx *ctx, uint32_t line_idx,
     while (p < scan_end) {
         const char *hit = ctx->case_sensitive
             ? memchr(p, (int)ctx->first_byte, (size_t)(scan_end - p))
-            : find_first_byte_ci(p, scan_end, ctx->first_byte, ctx->first_is_alpha);
+            : wsap_find_first_byte(p, (size_t)(scan_end - p), ctx->first_byte,
+                                   ctx->first_is_alpha);
         if (!hit)
             break;
         bool ok;

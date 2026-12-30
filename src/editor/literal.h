@@ -7,9 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#ifdef __SSE2__
-#include <emmintrin.h>
-#endif
+#include "platform/bytes.h"
 
 /* Borrow a long consecutive run, or gather enough bytes for a complete
  * match across pieces. The caller supplies at least twice the query size
@@ -60,38 +58,6 @@ static inline struct editor_literal editor_literal_make(const char *bytes, size_
     };
 }
 
-/* Returns the first candidate byte in a bounded slice, or NULL. OR with
- * 0x20 matches both ASCII cases only when the target is a letter. */
-static inline const char *literal_first(const struct editor_literal *q,
-                                        const char *p, size_t n)
-{
-    if (!q->fold_first) return memchr(p, q->first, n);
-#ifdef __SSE2__
-    __m128i bit = _mm_set1_epi8(0x20);
-    __m128i wanted = _mm_set1_epi8((char)q->first);
-    while (n >= 16) {
-        __m128i v = _mm_loadu_si128((const __m128i *)p);
-        int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, bit), wanted));
-        if (mask) return p + __builtin_ctz((unsigned)mask);
-        p += 16;
-        n -= 16;
-    }
-#else
-    uint64_t wanted = q->first * UINT64_C(0x0101010101010101);
-    while (n >= 8) {
-        uint64_t v;
-        memcpy(&v, p, sizeof(v));
-        v = (v | UINT64_C(0x2020202020202020)) ^ wanted;
-        if ((v - UINT64_C(0x0101010101010101)) & ~v & UINT64_C(0x8080808080808080)) break;
-        p += 8;
-        n -= 8;
-    }
-#endif
-    for (size_t i = 0; i < n; ++i)
-        if (((unsigned char)p[i] | 0x20u) == q->first) return p + i;
-    return NULL;
-}
-
 /* Checks a candidate whose first byte matched and whose last byte is readable. */
 static inline bool literal_tail(const struct editor_literal *q, const char *candidate)
 {
@@ -113,7 +79,7 @@ static inline const char *editor_literal_find(const struct editor_literal *q,
 {
     const char *end = p + count;
     while (p < end) {
-        p = literal_first(q, p, (size_t)(end - p));
+        p = wsap_find_first_byte(p, (size_t)(end - p), q->first, q->fold_first);
         if (!p || literal_tail(q, p)) return p;
         ++p;
     }
