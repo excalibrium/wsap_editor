@@ -9152,42 +9152,49 @@ void wsap_editor_view_reparse(wsap_editor_view *view, bool force)
     }
 }
 
-void wsap_editor_view_set_matches(wsap_editor_view *view,
-                                  const struct wsap_search_match *matches,
-                                  size_t count,
-                                  size_t active_index)
+static void install_matches(wsap_editor_view *view, wsap_search_match *matches,
+                            size_t count, size_t active_index, size_t literal_length)
 {
-    if (!view) return;
     free(view->search_matches);
-    view->search_matches = NULL;
-    view->search_match_count = 0u;
-    view->search_active_index = 0u;
-    view->search_matches_sorted = false;
-    view->search_max_match_len = 0u;
+    view->search_matches = matches;
+    view->search_match_count = count;
+    view->search_active_index = active_index < count ? active_index : 0;
+    view->search_matches_sorted = count > 0;
+    view->search_max_match_len = count ? literal_length : 0;
     view->search_gen++;
-    view->search_revision = view->doc ? editor_document_revision(view->doc) : 0u;
-    if (matches && count > 0u) {
-        view->search_matches = malloc(count * sizeof(*matches));
-        if (view->search_matches) {
-            memcpy(view->search_matches, matches, count * sizeof(*matches));
-            view->search_match_count = count;
-            view->search_active_index = active_index < count ? active_index : 0u;
-            bool sorted = true;
-            uint64_t max_len = 0u;
-            for (size_t i = 0u; i < count; i++) {
-                if (i > 0u && matches[i].start < matches[i - 1u].start) {
-                    sorted = false;
-                }
-                if (matches[i].end > matches[i].start) {
-                    uint64_t mlen = matches[i].end - matches[i].start;
-                    if (mlen > max_len) max_len = mlen;
-                }
-            }
-            view->search_matches_sorted = sorted;
-            view->search_max_match_len = max_len;
+    view->search_revision = view->doc ? editor_document_revision(view->doc) : 0;
+    if (!literal_length) {
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t start = matches[i].start, end = matches[i].end;
+            if (i && start < matches[i - 1].start) view->search_matches_sorted = false;
+            if (end > start && end - start > view->search_max_match_len)
+                view->search_max_match_len = end - start;
         }
     }
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_take_matches(wsap_editor_view *view, wsap_search_match *matches,
+                                   size_t count, size_t literal_length)
+{
+    if (!view) {
+        free(matches);
+        return;
+    }
+    install_matches(view, matches, matches ? count : 0, 0, literal_length);
+}
+
+void wsap_editor_view_set_matches(wsap_editor_view *view,
+                                  const struct wsap_search_match *matches,
+                                  size_t count, size_t active_index)
+{
+    if (!view) return;
+    wsap_search_match *copy = NULL;
+    if (matches && count && count <= SIZE_MAX / sizeof(*copy)) {
+        copy = malloc(count * sizeof(*copy));
+        if (copy) memcpy(copy, matches, count * sizeof(*copy));
+    }
+    install_matches(view, copy, copy ? count : 0, active_index, 0);
 }
 
 void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,

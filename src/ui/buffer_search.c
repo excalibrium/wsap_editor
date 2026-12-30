@@ -136,22 +136,20 @@ static void choose_match(wsap_pane *pane, int delta, bool select)
 
 /* Use one byte range for highlighting and replacement. An intervening edit
  * invalidates a captured selection, so it cannot expand to the whole buffer. */
-static char *search_text(wsap_pane *pane, size_t *start, size_t *length)
+static bool search_range(const wsap_pane *pane, size_t *start, size_t *end)
 {
-    wsap_editor_view *ev = pane->search_editor;
-    const struct editor_text *text = editor_document_text(ev->doc);
+    const wsap_editor_view *ev = pane->search_editor;
+    uint64_t length = editor_text_length(editor_document_text(ev->doc));
+    if (length > SIZE_MAX) return false;
     *start = 0;
-    if (!pane->search_opts.selection_only) return editor_text_dup(text, length);
+    *end = (size_t)length;
+    if (!pane->search_opts.selection_only) return true;
     wsap_search_match range = pane->search_scope;
     if (pane->search_scope_revision != editor_document_revision(ev->doc) ||
-        range.start >= range.end || range.end > editor_text_length(text)) return NULL;
+        range.start >= range.end || range.end > length) return false;
     *start = (size_t)range.start;
-    *length = (size_t)(range.end - range.start);
-    char *slice = malloc(*length + 1);
-    if (!slice) return NULL;
-    editor_text_copy(text, *start, *length, slice);
-    slice[*length] = 0;
-    return slice;
+    *end = (size_t)range.end;
+    return true;
 }
 
 void wsap_ide_pane_update_search(wsap_ide *ide, wsap_pane *pane)
@@ -166,29 +164,21 @@ void wsap_ide_pane_update_search(wsap_ide *ide, wsap_pane *pane)
     const char *error = NULL;
     wsap_search_match *matches = NULL;
     size_t count = 0;
-    if (ev && ev->doc && query(pane)[0]) {
-        size_t start, length;
-        char *text = search_text(pane, &start, &length);
-        if (!text) {
+    const char *pattern = query(pane);
+    if (ev && ev->doc && *pattern) {
+        size_t start, end;
+        if (!search_range(pane, &start, &end)) {
             error = pane->search_opts.selection_only ? "Select text again" : "Search failed";
-        } else {
-            char message[128] = {0};
-            if (!wsap_search_buffer(text, length, query(pane), &pane->search_opts,
-                                    &matches, &count, message, sizeof(message))) {
-                error = pane->search_opts.regex ? "Invalid regex" : "Search failed";
-            }
-            free(text);
-            for (size_t i = 0; start && i < count; ++i) {
-                matches[i].start += start;
-                matches[i].end += start;
-            }
+        } else if (!wsap_search_text(editor_document_text(ev->doc), start, end, pattern,
+                                     &pane->search_opts, &matches, &count)) {
+            error = pane->search_opts.regex ? "Invalid regex" : "Search failed";
         }
     }
     if (ev) {
-        wsap_editor_view_set_matches(ev, matches, count, 0);
+        size_t fixed = pane->search_opts.regex ? 0 : strlen(pattern);
+        wsap_editor_view_take_matches(ev, matches, count, fixed);
         choose_match(pane, 0, false);
     }
-    free(matches);
     update_count(pane, error);
 }
 
@@ -248,46 +238,56 @@ void wsap_buffer_search_replace(wsap_ide *ide, wsap_pane *pane, bool all)
     }
     wsap_ide_pane_update_search(ide, pane);
     if (!ev->search_match_count) return;
-    size_t start, length;
-    char *text = search_text(pane, &start, &length);
-    if (!text) return;
-    size_t size = 0, count = 0;
+    size_t start, end;
+    if (!search_range(pane, &start, &end)) return;
+    size_t length = end - start;
+    size_t count = 1;
     char message[128] = {0};
-    char *next;
     wsap_search_match match = ev->search_matches[ev->search_active_index];
-    if (all) {
-        next = wsap_search_replace_all(text, length, query(pane), pane->buffer_replace_query,
-                                       &pane->search_opts, &size, &count, message, sizeof(message));
-    } else {
-        bool replaced = false;
-        next = wsap_search_replace_one(text, length, query(pane), pane->buffer_replace_query,
-                                       &pane->search_opts, match.start - start,
-                                       &size, &replaced, message, sizeof(message));
-        count = replaced ? 1 : 0;
-    }
-    free(text);
-    if (!next || !count) {
-        free(next);
-        wsap_ide_show_toast(ide, message[0] ? message : "Replace failed", NULL);
-        return;
-    }
     size_t offset = all ? 0 : match.start - start;
     size_t removed = all ? length : match.end - match.start;
-    if (removed > length || size < length - removed || offset > length - removed) {
-        free(next);
-        wsap_ide_show_toast(ide, "Replacement does not match the selected range", NULL);
-        return;
+    const char *replacement = pane->buffer_replace_query ? pane->buffer_replace_query : "";
+    size_t inserted = strlen(replacement);
+    char *next = NULL;
+    if (all || pane->search_opts.regex) {
+        char *heap;
+        const char *text = editor_text_read(editor_document_text(ev->doc), start, length,
+                                            NULL, 0, &heap);
+        if (!text) return;
+        size_t size = 0;
+        if (all) {
+            next = wsap_search_replace_all(text, length, query(pane), replacement,
+                                           &pane->search_opts, &size, &count, message, sizeof(message));
+        } else {
+            bool replaced = false;
+            next = wsap_search_replace_one(text, length, query(pane), replacement,
+                                           &pane->search_opts, offset, &size, &replaced,
+                                           message, sizeof(message));
+            count = replaced ? 1 : 0;
+        }
+        free(heap);
+        if (!next || !count) {
+            free(next);
+            wsap_ide_show_toast(ide, message[0] ? message : "Replace failed", NULL);
+            return;
+        }
+        if (removed > length || size < length - removed || offset > length - removed) {
+            free(next);
+            wsap_ide_show_toast(ide, "Replacement does not match the selected range", NULL);
+            return;
+        }
+        inserted = size - (length - removed);
+        replacement = next + offset;
     }
-    size_t inserted = size - (length - removed);
     editor_document_break_undo(ev->doc);
-    bool changed = editor_document_replace(ev->doc, start + offset, removed, next + offset, inserted);
+    bool changed = editor_document_replace(ev->doc, start + offset, removed, replacement, inserted);
     free(next);
     if (!changed) {
         wsap_ide_show_toast(ide, "Replace failed", NULL);
         return;
     }
     if (pane->search_opts.selection_only) {
-        pane->search_scope.end = start + size;
+        pane->search_scope.end = end - removed + inserted;
         pane->search_scope_revision = editor_document_revision(ev->doc);
     }
     uint64_t caret = all ? start : start + offset + inserted;

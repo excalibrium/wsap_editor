@@ -514,6 +514,11 @@ bool wsap_editor_view_notify_change(wsap_editor_view *view);
  * changed (or immediately when force is true). */
 void wsap_editor_view_reparse(wsap_editor_view *view, bool force);
 
+/* Takes ownership of sorted matches from wsap_search_text(). Pass the
+ * query's byte length for a literal search or zero for a regular expression. */
+void wsap_editor_view_take_matches(wsap_editor_view *view, struct wsap_search_match *matches,
+                                   size_t count, size_t literal_length);
+
 /* Replaces active find-match highlight ranges with copies of matches. */
 void wsap_editor_view_set_matches(wsap_editor_view *view,
                                   const struct wsap_search_match *matches,
