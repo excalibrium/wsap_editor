@@ -9,6 +9,7 @@
 #include "../test_support.h"
 
 #include <time.h>
+#include <wui_tk/scene.h>
 
 static void type_field(wui_tk_surface *surface, wui_tk_input *input, const char *text)
 {
@@ -333,6 +334,62 @@ static void test_result_tabs(wsap_ide *ide, wui_tk_surface *surface, const char 
     assert(json && strstr(json, "notes.txt") && !strstr(json, "token"));
     free(session_path);
     free(json);
+    wsap_ide_close_all_tabs(ide, ide->active_pane);
+    wsap_ide_close_folder(ide, 0);
+}
+
+static void test_preview_fit(wsap_ide *ide, wui_tk_surface *surface, const char *root)
+{
+    char dir[PATH_MAX], path[PATH_MAX], line[160];
+    test_path_join(dir, sizeof(dir), root, "preview");
+    test_mkdir_p(dir);
+    test_path_join(path, sizeof(path), dir, "graphemes.txt");
+    size_t n = 0;
+    for (size_t i = 0; i < 36; ++i) {
+        memcpy(line + n, "e\xcc\x81", 3);
+        n += 3;
+    }
+    const char marker[] = "needle\xf0\x9f\x8d\x95";
+    memcpy(line + n, marker, sizeof(marker) - 1);
+    n += sizeof(marker) - 1;
+    memset(line + n, 'W', sizeof(line) - n - 1);
+    line[sizeof(line) - 1] = '\0';
+    test_write_string(path, line);
+    wsap_ide_open_folder(ide, dir);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    type_field(surface, ide->dock_search_input, "needle");
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW, NULL));
+    await_results(ide, surface, 1);
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    assert(tab && tab->kind == WSAP_ITEM_SEARCH_RESULTS);
+    wui_tk_widget *view = tab->custom_root->last_child;
+    wui_tk_font_session *fonts = wui_tk_surface_fonts(surface);
+    wui_tk_scene scene = {0};
+    for (int dpr = 2; dpr >= 1; --dpr) {
+        wui_tk_font_begin_frame(fonts, dpr);
+        wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = dpr });
+        wui_tk_surface_resize(surface, (wui_tk_vec2i){ 2560 * dpr, 960 * dpr });
+        for (int frame = 0; frame < 2; ++frame) {
+            wui_tk_widget_invalidate_flags(view, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+            bool shortened = false, complete = false;
+            for (uint32_t i = 0; i < scene.op_count; ++i) {
+                const wui_tk_scene_op *op = &scene.ops[i];
+                if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+                wui_tk_str s = wui_tk_scene_op_text(&scene, op);
+                if (s.len == strlen(line) && !memcmp(s.data, line, s.len)) complete = true;
+                if (s.len < 12 || memcmp(s.data, "…", 3) ||
+                    memcmp(s.data + s.len - 3, "…", 3)) continue;
+                size_t pos = 3;
+                while (pos + 3 <= s.len && !memcmp(s.data + pos, "e\xcc\x81", 3)) pos += 3;
+                assert(pos + 6 <= s.len && !memcmp(s.data + pos, "needle", 6));
+                shortened = true;
+            }
+            assert(shortened && complete);
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_resize(surface, (wui_tk_vec2i){ 1280, 800 });
     wsap_ide_close_all_tabs(ide, ide->active_pane);
     wsap_ide_close_folder(ide, 0);
 }
@@ -703,11 +760,16 @@ int main(void)
     wsap_ide_build_ui(&ide);
     wui_tk_surface surface;
     wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface_set_fonts(&surface, fonts);
     assert(wui_tk_surface_set_root(&surface, ide.ui_root));
     wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 800});
     wsap_ide_apply_theme(&ide, "One Dark");
     test_dock_focus(&ide, &surface);
     test_result_tabs(&ide, &surface, root);
+    test_preview_fit(&ide, &surface, root);
     test_large_results_tab(&ide, &surface, root);
     test_project_search(&ide, &surface, root);
     test_directory_search(&ide, &surface, root);
@@ -715,6 +777,7 @@ int main(void)
     test_debug_fields(&ide, &surface);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
     test_temp_dir_remove(root);
     return 0;
 }

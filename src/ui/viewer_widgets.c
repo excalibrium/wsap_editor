@@ -2,6 +2,7 @@
 
 #include "ui/viewer_widgets.h"
 #include "ui/icon_raster.h"
+#include "ui/text_fit.h"
 #include "ide/settings.h"
 #include "editor/file.h"
 
@@ -2702,20 +2703,14 @@ static void git_cell_text(wui_tk_canvas *canvas, wui_tk_rect2f box, const char *
     wui_tk_text_spec spec = { .role = bold ? WUI_TK_FONT_BOLD : WUI_TK_FONT_REGULAR,
                               .weight = bold ? 600u : 400u, .size = size };
     wui_tk_str str = wui_tk_cstr(text);
-    wui_tk_font_session *fonts = wui_tk_surface_fonts(wui_tk_widget_surface(widget));
-    if (fonts && wui_tk_widget_measure_text(widget, spec, str).x > box.width) {
-        wui_tk_str dots = wui_tk_cstr("…");
-        float space = box.width - wui_tk_widget_measure_text(widget, spec, dots).x;
-        wui_tk_font_text_style font = wui_tk_widget_text_font(widget, spec);
-        float scale = wui_tk_widget_scale(widget), width = 0;
-        size_t fit = 0;
-        if (wui_tk_font_fit_text(fonts, &font, str, space * scale, &fit, &width) == WUI_TK_OK) {
-            str.len = fit;
-            wui_tk_rect2f tail = box;
-            tail.x += width / scale;
-            tail.width -= width / scale;
-            wui_tk_canvas_text(canvas, tail, dots, color, spec);
-        }
+    float width;
+    size_t fit = wsap_elide_text(widget, spec, str, box.width, &width);
+    if (fit < str.len) {
+        str.len = fit;
+        wui_tk_rect2f tail = box;
+        tail.x += width;
+        tail.width -= width;
+        wui_tk_canvas_text(canvas, tail, WUI_TK_LIT("…"), color, spec);
     }
     if (str.len) wui_tk_canvas_text(canvas, box, str, color, spec);
 }

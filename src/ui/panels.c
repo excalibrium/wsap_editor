@@ -20,6 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wui_tk/custom.h>
+#include <wui_tk/unicode.h>
 #include "ui/icons.h"
 
 #include "editor/annotations.h"
@@ -36,6 +37,7 @@
 #include "ui/git_history.h"
 #include "ui/modals.h"
 #include "ui/scrollbar.h"
+#include "ui/text_fit.h"
 
 #define WSAP_MAX_SEARCH_HITS        5000u
 #define WSAP_OUTLINE_MAX            256u
@@ -2878,6 +2880,21 @@ typedef struct search_vis_row {
     uint32_t hit_idx; /* UINT32_MAX => group header row */
 } search_vis_row;
 
+/* Cache a viewport of fitted offsets, never a second copy of the text. */
+enum { SEARCH_PREVIEW_ROWS = 64 };
+
+static size_t search_preview_slots(size_t hits, size_t groups)
+{
+    return hits + groups < SEARCH_PREVIEW_ROWS ? hits + groups : SEARCH_PREVIEW_ROWS;
+}
+
+typedef struct search_preview_layout {
+    const wsap_project_search_hit *hit;
+    float available, before, width;
+    uint16_t skip, keep;
+    bool leading, trailing;
+} search_preview_layout;
+
 typedef struct search_results_view {
     wui_tk_widget widget;
     wsap_ide *ide;
@@ -2898,6 +2915,10 @@ typedef struct search_results_view {
     bool pressed;
     bool started_dnd;
     char tooltip_buf[512];
+    uint64_t font_epoch;
+    float font_scale, font_size;
+    char family[sizeof(((wui_tk_css_style *)0)->font_family)];
+    search_preview_layout previews[];
 } search_results_view;
 
 static bool search_view_hits_valid(const search_results_view *v)
@@ -2983,9 +3004,29 @@ static wui_tk_vec2f search_view_content_size(const wui_tk_widget *widget)
     return (wui_tk_vec2f){ 0.0f, pad.top + pad.bottom + (float)v->row_count * rh };
 }
 
+static void sync_search_previews(search_results_view *v, float fs)
+{
+    const wui_tk_widget *widget = &v->widget;
+    float scale = wui_tk_widget_scale(widget);
+    uint64_t epoch = 0;
+    wui_tk_font_session *fonts = wui_tk_surface_fonts(wui_tk_widget_surface(widget));
+    if (fonts) wui_tk_font_get_epoch(fonts, &epoch);
+    if (v->font_epoch == epoch && v->font_scale == scale && v->font_size == fs &&
+        !strcmp(v->family, widget->style.font_family)) return;
+    v->font_epoch = epoch;
+    v->font_scale = scale;
+    v->font_size = fs;
+    memcpy(v->family, widget->style.font_family, sizeof(v->family));
+    size_t slots = search_preview_slots(v->total_hits, v->group_count);
+    memset(v->previews, 0, slots * sizeof(*v->previews));
+}
+
+static const char search_dots[] = "…";
+enum { DOT_BYTES = sizeof(search_dots) - 1 };
+
 static void draw_search_preview(const wui_tk_widget *widget, wui_tk_canvas *canvas,
-                                const wsap_project_search_hit *hit, wui_tk_rect2f box,
-                                float fs, wui_tk_color fg, wui_tk_color highlight)
+                                const wsap_project_search_hit *hit, search_preview_layout *layout,
+                                wui_tk_rect2f box, float fs, wui_tk_color fg, wui_tk_color highlight)
 {
     if (!hit->preview || box.width <= 4.0f) return;
     const char *p = hit->preview;
@@ -2994,32 +3035,72 @@ static void draw_search_preview(const wui_tk_widget *widget, wui_tk_canvas *canv
         p++;
         prefix--;
     }
-    char line[WSAP_SEARCH_PREVIEW_MAX];
+    char buf[WSAP_SEARCH_PREVIEW_MAX + 2 * DOT_BYTES];
+    char *line = buf + DOT_BYTES;
     size_t len = 0;
     /* One space per tab preserves the byte offsets of the match. */
-    while (len < sizeof(line) && p[len] && p[len] != '\n' && p[len] != '\r') {
+    while (len < WSAP_SEARCH_PREVIEW_MAX && p[len] && p[len] != '\n' && p[len] != '\r') {
         line[len] = p[len] == '\t' ? ' ' : p[len];
         len++;
     }
     if (prefix > len || !wui_tk_canvas_push_clip(canvas, box)) return;
-    size_t span = hit->len < len - prefix ? hit->len : len - prefix;
-    float before = panel_measure_text(widget, line, prefix, WUI_TK_FONT_REGULAR, 400u, fs);
-    float width = panel_measure_text(widget, line + prefix, span, WUI_TK_FONT_REGULAR, 400u, fs);
-    width = fmaxf(width, 2.0f);
-    /* Pan only when the match would otherwise disappear behind the right edge. */
-    float shift = fminf(before, fmaxf(0.0f, before + width + fs - box.width));
-    box.x -= shift;
-    box.width += shift;
-    (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){
-        box.x + before, box.y, width, box.height
-    }, highlight);
-    panel_draw_text(canvas, box, line, len, WUI_TK_FONT_REGULAR, 400u, fs, fg);
+    wui_tk_text_spec spec = { .family = widget->style.font_family, .role = WUI_TK_FONT_REGULAR,
+                              .weight = 400u, .size = fs };
+    bool measure = layout->hit != hit || layout->available != box.width;
+    if (measure) {
+        *layout = (search_preview_layout){ .hit = hit, .available = box.width };
+        size_t span = hit->len < len - prefix ? hit->len : len - prefix;
+        wui_tk_str match = wui_tk_str_from(line + prefix, span);
+        layout->width = fmaxf(2.0f, wui_tk_widget_measure_text(widget, spec, match).x);
+        float before = wui_tk_widget_measure_text(widget, spec, wui_tk_str_from(line, prefix)).x;
+        float dots = wui_tk_widget_measure_text(widget, spec, WUI_TK_LIT("…")).x;
+        bool clipped = hit->col > hit->preview_offset + 1u;
+        float excess = before + layout->width + (prefix + span < len ? dots : 0) - box.width;
+        if (prefix && excess + (clipped ? dots : 0) > 0) {
+            /* Drop complete graphemes on the left to keep the match visible. */
+            wui_tk_str pre = wui_tk_str_from(line, prefix);
+            size_t skip = wsap_fit_text(widget, spec, pre, excess + dots, NULL);
+            if (skip < prefix) skip = wui_tk_utf8_next_grapheme(pre, skip);
+            layout->skip = (uint16_t)skip;
+            clipped = true;
+        }
+        layout->leading = clipped && box.width >= 3 * dots;
+        layout->before = before;
+    }
+    line += layout->skip;
+    len -= layout->skip;
+    prefix -= layout->skip;
+    if (layout->leading) {
+        line -= DOT_BYTES;
+        memcpy(line, search_dots, DOT_BYTES);
+        len += DOT_BYTES;
+        prefix += DOT_BYTES;
+    }
+    if (measure) {
+        if (layout->leading || layout->skip)
+            layout->before = wui_tk_widget_measure_text(widget, spec, wui_tk_str_from(line, prefix)).x;
+        float advance = 0;
+        layout->keep = (uint16_t)wsap_elide_text(widget, spec, wui_tk_str_from(line, len), box.width, &advance);
+        layout->trailing = layout->keep < len;
+        if (layout->trailing) layout->width = fminf(layout->width, advance - layout->before);
+    }
+    len = layout->keep;
+    if (layout->trailing) {
+        memcpy(line + len, search_dots, DOT_BYTES);
+        len += DOT_BYTES;
+    }
+    if (layout->width > 0) {
+        (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){
+            box.x + layout->before, box.y, layout->width, box.height
+        }, highlight);
+    }
+    wui_tk_canvas_text(canvas, box, wui_tk_str_from(line, len), fg, spec);
     (void)wui_tk_canvas_pop_clip(canvas);
 }
 
 static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
-    const search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
+    search_results_view *v = widget->userdata;
     if (!canvas || !search_view_hits_valid(v)) {
         return;
     }
@@ -3039,6 +3120,7 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     float text_off_y = (rh - text_h) * 0.5f;
     wui_tk_insets2f pad = wui_tk_custom_padding(widget);
     wui_tk_vec2f scroll = wui_tk_custom_scroll_offset(widget);
+    sync_search_previews(v, fs);
     wui_tk_color chev_col = th ? th->fg_muted : wui_tk_rgb(130, 136, 148);
     wui_tk_color fg_col = th ? th->fg : wui_tk_rgb(220, 224, 232);
     wui_tk_color muted_col = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
@@ -3155,7 +3237,7 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
                     }
                     float prev_x = x + loc_w;
                     float prev_w = (x + max_w) - prev_x;
-                    draw_search_preview(widget, canvas, h,
+                    draw_search_preview(widget, canvas, h, &v->previews[i % SEARCH_PREVIEW_ROWS],
                         (wui_tk_rect2f){ prev_x, y + text_off_y, prev_w, text_h },
                         fs, fg_col, th ? th->find_match : wui_tk_rgba(230, 192, 120, 72));
                     (void)wui_tk_canvas_pop_clip(canvas);
@@ -3389,7 +3471,9 @@ static search_results_view *create_search_results_view(wsap_ide *ide, panel_extr
     /* Pass 2: O(N) counting-sort scatter of hit indices into contiguous per-group spans. */
     uint32_t *ordered = malloc(total_vis * sizeof(*ordered));
     uint32_t *cursors = malloc(gcount * sizeof(*cursors));
-    search_results_view *v = calloc(1u, sizeof(*v) + (snapshot ? hcount : 0));
+    size_t slots = search_preview_slots(total_vis, gcount);
+    search_results_view *v = calloc(1u, sizeof(*v) + slots * sizeof(*v->previews) +
+                                       (snapshot ? hcount : 0));
     if (!ordered || !cursors || !v) {
         free(ordered);
         free(cursors);
@@ -3417,7 +3501,7 @@ static search_results_view *create_search_results_view(wsap_ide *ide, panel_extr
     v->batch = ps->batch;
     ++v->batch->refs;
     v->snapshot = snapshot;
-    v->collapsed = snapshot ? (uint8_t *)(v + 1) : ps->search_group_collapsed;
+    v->collapsed = snapshot ? (uint8_t *)(v->previews + slots) : ps->search_group_collapsed;
     v->groups = groups;
     v->group_count = gcount;
     v->ordered_hits = ordered;
