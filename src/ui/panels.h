@@ -51,8 +51,13 @@ void wsap_panels_sync_project_replace(wsap_ide *ide);
 
 /* Requests confirmation to replace matches in the filtered project results. */
 void wsap_panels_replace_project_matches(wsap_ide *ide);
+/* Resets the saved and visible Files scroll offsets. */
 void wsap_panels_reset_project_scroll(wsap_ide *ide);
+/* Returns the borrowed Files list, or NULL when no tree is mounted. */
 wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide);
+/* Selects an entry and returns its borrowed row if the visible selection changed. */
+wui_tk_widget *wsap_panels_select_project_row(wsap_ide *ide, size_t index);
+/* Rebuilds the contents of a dock and restores its panel's scroll position. */
 void wsap_panels_rebuild_slot(wsap_ide *ide, int dock);
 
 /* Returns the focused retained input under body while moving a dock panel. */

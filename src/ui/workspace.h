@@ -198,6 +198,7 @@ typedef struct wsap_lsp_doc_request {
 typedef struct wsap_tab {
     uint64_t id; /* Stable within this window, including across pane moves. */
     uint64_t last_visible, last_visit;
+    size_t project_row; /* Check the path before reuse after a tree refresh. */
     uint64_t preview_source_id, preview_revision;
     size_t preview_count; /* Live previews connected to this editor. */
     struct wsap_outline_state *outline;

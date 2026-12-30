@@ -87,9 +87,11 @@ static void test_switcher(wsap_ide *ide, const char *first, const char *second, 
 static void test_tree_refresh(wsap_ide *ide, const char *dir, const char *path)
 {
     wsap_ide_open_folder(ide, dir);
-    assert(wsap_ide_open_file(ide, path, 0, 0));
+    wsap_tab *tab = wsap_ide_open_file(ide, path, 0, 0);
+    assert(tab);
     ptrdiff_t index = wsap_project_find_entry(ide->project, path);
     assert(index >= 0 && ide->project_selected == (size_t)index);
+    assert(tab->project_row == (size_t)index);
     char before[PATH_MAX];
     test_path_join(before, sizeof(before), dir, "sub/aaa.txt");
     test_write_string(before, "before");
@@ -99,6 +101,19 @@ static void test_tree_refresh(wsap_ide *ide, const char *dir, const char *path)
     ptrdiff_t next = wsap_project_find_entry(ide->project, path);
     assert(next > index);
     assert(ide->project_selected == (size_t)next);
+    wui_tk_widget *tree = wsap_panels_project_tree(ide);
+    assert(tree);
+    wui_tk_widget *current = wui_tk_widget_child_at(tree, (size_t)next);
+    wui_tk_widget *earlier = wui_tk_widget_child_at(tree, (size_t)index);
+    assert(current && earlier && (wui_tk_widget_style_pseudo(current) & WUI_TK_CSS_PSEUDO_CHECKED));
+    assert(wsap_ide_open_file(ide, before, 1, 1));
+    assert(wui_tk_widget_style_pseudo(earlier) & WUI_TK_CSS_PSEUDO_CHECKED);
+    assert(!(wui_tk_widget_style_pseudo(current) & WUI_TK_CSS_PSEUDO_CHECKED));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PANE_GO_BACK, NULL));
+    assert(wsap_ide_active_tab(ide) == tab && tab->project_row == (size_t)next);
+    assert(wsap_panels_project_tree(ide) == tree);
+    assert(!(wui_tk_widget_style_pseudo(earlier) & WUI_TK_CSS_PSEUDO_CHECKED));
+    assert(wui_tk_widget_style_pseudo(current) & WUI_TK_CSS_PSEUDO_CHECKED);
 }
 
 static void test_reveal(wsap_ide *ide, const char *path)

@@ -1521,6 +1521,27 @@ typedef struct project_row_ctx {
     bool started_dnd;
 } project_row_ctx;
 
+static void set_row_checked(wui_tk_widget *row, bool checked)
+{
+    unsigned flags = wui_tk_widget_style_pseudo(row);
+    if (checked) flags |= WUI_TK_CSS_PSEUDO_CHECKED;
+    else flags &= ~WUI_TK_CSS_PSEUDO_CHECKED;
+    wui_tk_widget_set_style_pseudo(row, flags);
+}
+
+wui_tk_widget *wsap_panels_select_project_row(wsap_ide *ide, size_t index)
+{
+    wui_tk_widget *tree = wsap_panels_project_tree(ide);
+    size_t previous = ide->project_selected;
+    ide->project_selected = index;
+    if (!tree || previous == index) return NULL;
+    wui_tk_widget *old = wui_tk_widget_child_at(tree, previous);
+    wui_tk_widget *row = wui_tk_widget_child_at(tree, index);
+    if (old) set_row_checked(old, false);
+    if (row) set_row_checked(row, true);
+    return row;
+}
+
 static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
     project_row_ctx *ctx = ud;
@@ -1532,7 +1553,7 @@ static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *e
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_SECONDARY) {
-            ide->project_selected = idx;
+            wsap_panels_select_project_row(ide, idx);
             ide->focus_part = WSAP_FOCUS_PROJECT_PANEL;
             wsap_panels_open_project_context_menu(ide, p->pos);
             return true;
@@ -1555,23 +1576,13 @@ static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *e
     if (clicked && ide->project) {
         const wsap_project_entry *e = wsap_project_entry_get(ide->project, idx);
         if (!e) return true;
-        ide->project_selected = idx;
+        wsap_panels_select_project_row(ide, idx);
         ide->focus_part = WSAP_FOCUS_PROJECT_PANEL;
         if (e->is_dir) {
             wsap_project_toggle_expanded(ide->project, idx);
             wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
         } else if (e->path) {
             wsap_ide_open_file(ide, e->path, 0u, 0u);
-            /* Update active row classes in place to keep tree scroll position and avoid rebuild flicker. */
-            if (ide->dock_left_list) {
-                size_t row_i = 0u;
-                for (wui_tk_widget *child = ide->dock_left_list->first_child;
-                     child != NULL; child = child->next_sibling, row_i++) {
-                    wui_tk_widget_set_class(child, row_i == idx
-                                            ? "ide-tree-row active"
-                                            : "ide-tree-row");
-                }
-            }
         }
     }
     return true;
@@ -2051,10 +2062,10 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         if (!e) {
             continue;
         }
-        const char *cls = (i == ide->project_selected) ? "ide-tree-row active" : "ide-tree-row";
         wui_tk_widget *row = wui_tk_row_new(list);
         if (!row) continue;
-        wui_tk_widget_set_class(row, cls);
+        wui_tk_widget_set_class(row, "ide-tree-row");
+        if (i == ide->project_selected) set_row_checked(row, true);
         project_row_ctx *ctx = calloc(1u, sizeof(*ctx));
         if (ctx) {
             ctx->ide = ide;
@@ -3895,10 +3906,7 @@ static void git_sec_show_more_cb(wui_tk_button *btn, void *ud)
 
 static void mark_git_row(wui_tk_widget *row, bool selected)
 {
-    unsigned flags = wui_tk_widget_style_pseudo(row);
-    if (selected) flags |= WUI_TK_CSS_PSEUDO_CHECKED;
-    else flags &= ~WUI_TK_CSS_PSEUDO_CHECKED;
-    wui_tk_widget_set_style_pseudo(row, flags);
+    set_row_checked(row, selected);
     wui_tk_widget_set_focusable(row, selected);
 }
 
@@ -9377,7 +9385,7 @@ bool wsap_panels_invoke_project_menu(wsap_ide *ide, int32_t id)
     free(ps->project_menu_path);
     ps->project_menu_path = NULL;
     if (row < 0) return false;
-    ide->project_selected = (size_t)row;
+    wsap_panels_select_project_row(ide, (size_t)row);
     if (id == WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH) {
         const wsap_project_entry *entry = wsap_project_entry_get(ide->project, ide->project_selected);
         wsap_dispatch_copy_path(ide, entry->path, true);

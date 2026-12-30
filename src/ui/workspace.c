@@ -7095,19 +7095,12 @@ void wsap_ide_open_folder(wsap_ide *ide, const char *path)
     open_folder(ide, path, true);
 }
 
-bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_panel_visible)
+static ptrdiff_t reveal_project_entry(wsap_ide *ide, const char *target, bool *expanded)
 {
-    if (!ide || !ide->project || !path || !path[0]) {
-        return false;
-    }
-    char real_buf[PATH_MAX];
-    const char *target = realpath(path, real_buf) ? real_buf : path;
-
     const char *matched_root = wsap_project_root_for_path(ide->project, target);
-    if (!matched_root) return false;
+    if (!matched_root) return -1;
     size_t root_len = strlen(matched_root);
 
-    bool expanded_any = false;
     char prefix[PATH_MAX];
     snprintf(prefix, sizeof(prefix), "%s", matched_root);
     ptrdiff_t ridx = wsap_project_find_entry(ide->project, prefix);
@@ -7115,7 +7108,7 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
         const wsap_project_entry *re = wsap_project_entry_get(ide->project, (size_t)ridx);
         if (re && re->is_dir && !re->is_expanded && target[root_len]) {
             if (wsap_project_set_expanded(ide->project, (size_t)ridx, true)) {
-                expanded_any = true;
+                *expanded = true;
             }
         }
     }
@@ -7138,21 +7131,34 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
         const wsap_project_entry *de = wsap_project_entry_get(ide->project, (size_t)didx);
         if (de && de->is_dir && !de->is_expanded) {
             if (wsap_project_set_expanded(ide->project, (size_t)didx, true)) {
-                expanded_any = true;
+                *expanded = true;
             }
         }
         cur = slash + 1;
         while (*cur == '/') cur++;
     }
 
-    ptrdiff_t fidx = wsap_project_find_entry(ide->project, target);
+    return wsap_project_find_entry(ide->project, target);
+}
+
+bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_panel_visible)
+{
+    if (!ide || !path || !*path || !wsap_project_root_count(ide->project)) return false;
+    char real_buf[PATH_MAX];
+    const char *target = realpath(path, real_buf) ? real_buf : path;
+    bool expanded_any = false;
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    bool active = tab && path == tab->path;
+    const wsap_project_entry *hint = active ? wsap_project_entry_get(ide->project, tab->project_row) : NULL;
+    ptrdiff_t fidx = hint && !strcmp(hint->path, target) ? (ptrdiff_t)tab->project_row
+        : reveal_project_entry(ide, target, &expanded_any);
     if (fidx < 0) {
         if (expanded_any) wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
         return false;
     }
 
-    bool selection_changed = (ide->project_selected != (size_t)fidx);
-    ide->project_selected = (size_t)fidx;
+    if (active) tab->project_row = (size_t)fidx;
+    wui_tk_widget *selected = wsap_panels_select_project_row(ide, (size_t)fidx);
 
     wui_tk_widget *tree = wsap_panels_project_tree(ide);
     wui_tk_vec2i offset = tree
@@ -7178,18 +7184,10 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
 
     int files_dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);
     if (files_dock >= 0 && ide->dock_active_panel[files_dock] == WSAP_PANEL_FILES) {
-        if (expanded_any || ensure_panel_visible || !ide->dock_left_list) {
+        if (!ensure_panel_visible && (expanded_any || !tree))
             wsap_panels_rebuild_slot(ide, files_dock);
-        } else if (selection_changed) {
-            size_t row_i = 0u;
-            for (wui_tk_widget *child = ide->dock_left_list->first_child;
-                 child != NULL; child = child->next_sibling, row_i++) {
-                if (row_i == (size_t)fidx && offset.x >= child->impl.max_content_width) offset.x = 0;
-                wui_tk_widget_set_class(child, row_i == (size_t)fidx
-                                        ? "ide-tree-row active"
-                                        : "ide-tree-row");
-            }
-        }
+        else if (!ensure_panel_visible && selected && offset.x >= selected->impl.max_content_width)
+            offset.x = 0;
         offset.y = next_y;
         ide->dock_scroll[WSAP_PANEL_FILES] = offset;
         tree = wsap_panels_project_tree(ide);

@@ -168,7 +168,8 @@
 .ide-tree-row { flex-direction: row; align-items: center; justify-content: flex-start; width: grow; min-height: 24px; flex-shrink: 0; padding: 0 8px 0 6px; gap: 0; background: transparent; color: var(--fg); border-left-width: 2px; border-color: transparent; cursor: hand; transition-duration: 120ms; }
 .ide-tree-row:hover { background: var(--control-hover-bg); }
 .ide-tree-row:active { background: var(--control-active-bg); }
-.ide-tree-row.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--fg); }
+.ide-file-tree .ide-tree-row { transition-duration: 0ms; }
+.ide-file-tree .ide-tree-row:checked, .ide-tree-row.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--fg); }
 .ide-tree-row.active:hover { background: var(--control-active-bg); border-color: var(--accent); }
 .ide-call-row { gap: 8px; }
 .ide-call-location { color: var(--muted); font-family: var(--buffer-family); font-size: 12px; min-width: 0; max-width: 48%; }
