@@ -24,6 +24,7 @@ typedef struct wsap_search_options {
     bool regex;
     bool selection_only;
     bool include_ignored;
+    bool preserve_case; /* Applies to literal replacements only. */
 } wsap_search_options;
 
 /* Byte range [start, end) of one buffer search match. */
@@ -73,6 +74,12 @@ bool wsap_search_buffer(const char *text,
                         size_t *out_count,
                         char *err_buf,
                         size_t err_buf_size);
+
+/* Applies the lowercase, uppercase, or initial-capital pattern of a literal
+ * match to a writable replacement of fixed length. Leaves mixed-case and
+ * uncased matches alone. If either span contains non-ASCII bytes, the
+ * replacement remains unchanged. Neither span requires a terminator. */
+void wsap_search_preserve_case(const char *match, size_t length, char *replacement, size_t size);
 
 /* Replaces the first match of query at or after from_offset with replacement.
  * Supports PCRE2 backreferences ($1) when opts->regex is true and

@@ -80,6 +80,61 @@ static void test_buffer_search_and_replace(void)
     assert(err[0] != '\0');
 }
 
+static void test_preserve_case(void)
+{
+    const char text[] = "cat CAT Cat cAt catfish";
+    wsap_search_options opts = {.whole_word = true, .preserve_case = true};
+    char error[120];
+    size_t length, count;
+    char *out = wsap_search_replace_all(text, strlen(text), "cat", "doG", &opts, &length, &count,
+                                        error, sizeof(error));
+    assert(out && !strcmp(out, "dog DOG Dog doG catfish"));
+    assert(count == 4 && length == strlen(out));
+    free(out);
+    bool replaced;
+    out = wsap_search_replace_one(text, strlen(text), "cat", "x_y", &opts, 4, &length,
+                                   &replaced, error, sizeof(error));
+    assert(replaced && out && !strcmp(out, "cat X_Y Cat cAt catfish") && length == strlen(out));
+    free(out);
+    out = wsap_search_replace_one(text, strlen(text), "cat", "_word2", &opts, 8, &length,
+                                   &replaced, error, sizeof(error));
+    assert(replaced && out && !strcmp(out, "cat CAT _Word2 cAt catfish") && length == strlen(out));
+    free(out);
+    out = wsap_search_replace_one(text, strlen(text), "cat", "dog", &opts, SIZE_MAX,
+                                   &length, &replaced, error, sizeof(error));
+    assert(!replaced && out && !strcmp(out, text));
+    free(out);
+    out = wsap_search_replace_all("CAT Cat", 7, "cat", "café", &opts, NULL, &count, NULL, 0);
+    assert(out && !strcmp(out, "café café") && count == 2);
+    free(out);
+    out = wsap_search_replace_all("CAFÉ", strlen("CAFÉ"), "CAFÉ", "dog", &opts, NULL, NULL, NULL, 0);
+    assert(out && !strcmp(out, "dog"));
+    free(out);
+    out = wsap_search_replace_all("A a", 3, "a", "", &opts, &length, &count, NULL, 0);
+    assert(out && !strcmp(out, " ") && count == 2 && length == 1);
+    free(out);
+    opts.preserve_case = false;
+    opts.whole_word = false;
+    const char bytes[] = {'A', 'a', '@', '`', 0, 'A', (char)0xe1};
+    out = wsap_search_replace_all(bytes, sizeof(bytes), "A", "B", &opts, &length, &count, NULL, 0);
+    assert(out && length == sizeof(bytes) && count == 3 && !memcmp(out, "BB@`\0B\xe1", length + 1));
+    free(out);
+    out = wsap_search_replace_all(bytes, sizeof(bytes), "@", "-", &opts, &length, &count, NULL, 0);
+    assert(out && count == 1 && !memcmp(out, "Aa-`\0A\xe1", length + 1));
+    free(out);
+    opts.whole_word = true;
+    out = wsap_search_replace_all(text, strlen(text), "cat", "dog", &opts, &length, &count, NULL, 0);
+    assert(out && !strcmp(out, "dog dog dog dog catfish") && count == 4);
+    free(out);
+#ifdef WSAP_HAS_PCRE2
+    opts.regex = opts.preserve_case = true;
+    out = wsap_search_replace_all(text, strlen(text), "(cat)", "$1-Dog", &opts,
+                                   &length, &count, error, sizeof(error));
+    assert(out && !strcmp(out, "cat-Dog CAT-Dog Cat-Dog cAt-Dog catfish") && count == 4);
+    free(out);
+#endif
+}
+
 static void test_history_ring(void)
 {
     wsap_search_history h;
@@ -1071,6 +1126,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "search");
     test_env_isolate(root);
     test_buffer_search_and_replace();
+    test_preserve_case();
     test_history_ring();
     test_project_search(root);
     test_async_search_job(root);

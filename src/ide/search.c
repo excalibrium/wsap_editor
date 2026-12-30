@@ -136,18 +136,26 @@ struct literal_results {
     size_t count, capacity;
 };
 
-static bool scan_literal(struct literal_results *out, const struct editor_literal *q,
-                         bool whole, const char *text, size_t length, size_t pos,
-                         size_t after, size_t base, size_t max_matches)
+static inline size_t next_literal(const struct editor_literal *q, bool whole, const char *text,
+                                  size_t length, size_t pos, size_t after)
 {
     while (pos < after) {
         const char *hit = editor_literal_find(q, text + pos, after - pos);
         if (!hit) break;
         pos = (size_t)(hit - text);
-        if (whole && !check_whole_word(text, length, pos, pos + q->length)) {
-            ++pos;
-            continue;
-        }
+        if (!whole || check_whole_word(text, length, pos, pos + q->length)) return pos;
+        ++pos;
+    }
+    return SIZE_MAX;
+}
+
+static bool scan_literal(struct literal_results *out, const struct editor_literal *q,
+                         bool whole, const char *text, size_t length, size_t pos,
+                         size_t after, size_t base, size_t max_matches)
+{
+    while (pos < after) {
+        pos = next_literal(q, whole, text, length, pos, after);
+        if (pos == SIZE_MAX) break;
         if (!push_match(&out->items, &out->count, &out->capacity,
                         base + pos, base + pos + q->length)) return false;
         if (out->count == max_matches) break;
@@ -270,10 +278,10 @@ static bool pcre2_substitute_span(pcre2_code *re,
 {
     size_t rlen = strlen(replacement);
     uint32_t sflags = PCRE2_SUBSTITUTE_OVERFLOW_LENGTH | extra_opts;
-    PCRE2_SIZE cap = subject_len + rlen + 64u;
-    if (cap < 64u) {
-        cap = 64u;
-    }
+    /* A single expansion typically needs only the replacement and its captures. */
+    size_t base = extra_opts & PCRE2_SUBSTITUTE_REPLACEMENT_ONLY ? 0 : subject_len;
+    if (rlen > SIZE_MAX - 64 || base > SIZE_MAX - 64 - rlen) return false;
+    PCRE2_SIZE cap = base + rlen + 64;
     PCRE2_UCHAR *buf = malloc(cap);
     if (!buf) {
         set_err(err_buf, err_buf_size, "out of memory");
@@ -283,7 +291,7 @@ static bool pcre2_substitute_span(pcre2_code *re,
     int rc = pcre2_substitute(re, (PCRE2_SPTR)subject, subject_len, start_offset,
                               sflags, NULL, NULL, (PCRE2_SPTR)replacement, rlen,
                               buf, &out_sz);
-    if (rc == PCRE2_ERROR_NOMEMORY) {
+    if (rc == PCRE2_ERROR_NOMEMORY && out_sz < SIZE_MAX) {
         PCRE2_UCHAR *nb = realloc(buf, out_sz + 1u);
         if (!nb) {
             free(buf);
@@ -442,6 +450,136 @@ static bool buf_append(char **buf, size_t *len, size_t *cap, const char *src, si
     return true;
 }
 
+void wsap_search_preserve_case(const char *match, size_t length, char *replacement, size_t size)
+{
+    size_t letters = 0, upper = 0;
+    bool initial_upper = false;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)match[i];
+        if (c >= 0x80) return;
+        if ((unsigned)(c - 'A') < 26u) {
+            if (!letters) initial_upper = true;
+            ++upper;
+            ++letters;
+        } else if ((unsigned)(c - 'a') < 26u) {
+            ++letters;
+        }
+    }
+    if (!letters || (upper && upper != letters && !(initial_upper && upper == 1))) return;
+    for (size_t i = 0; i < size; ++i)
+        if ((unsigned char)replacement[i] >= 0x80) return;
+    for (size_t i = 0; i < size; ++i) {
+        unsigned char lower = literal_lower((unsigned char)replacement[i]);
+        if ((unsigned)(lower - 'a') >= 26u) continue;
+        replacement[i] = (char)(upper == letters || initial_upper ? lower - ('a' - 'A') : lower);
+        initial_upper = false;
+    }
+}
+
+static char *replace_text(const char *text, size_t length, const char *query, const char *replacement,
+                          const wsap_search_options *options, size_t from, bool all,
+                          size_t *out_length, size_t *out_count, char *error, size_t error_size)
+{
+    if (out_count) *out_count = 0;
+    if (!text || !query || !*query) {
+        if (out_length) *out_length = text ? length : 0;
+        return dup_str_n(text ? text : "", text ? length : 0);
+    }
+    if (!replacement) replacement = "";
+    wsap_search_options opts = normalize_opts(options);
+    size_t rlen = strlen(replacement);
+    char *out = NULL;
+    size_t len = 0, cap = 0, cursor = 0, count = 0;
+
+#ifdef WSAP_HAS_PCRE2
+    if (opts.regex) {
+        pcre2_code *re = compile_pattern(query, &opts, error, error_size);
+        if (!re) return NULL;
+        if (all && !opts.whole_word) {
+            int rc = 0;
+            bool ok = pcre2_substitute_span(re, text, length, 0, replacement,
+                                            PCRE2_SUBSTITUTE_GLOBAL, &out, &len, &rc,
+                                            error, error_size);
+            pcre2_code_free(re);
+            if (!ok) return NULL;
+            if (out_length) *out_length = len;
+            if (out_count) *out_count = (size_t)rc;
+            return out;
+        }
+
+        wsap_search_match *matches = NULL;
+        bool ok = search_with_pcre2(re, text, length, &opts, from, all ? SIZE_MAX : 1,
+                                     &matches, &count);
+        if (!ok) set_err(error, error_size, "regex search failed");
+        for (size_t i = 0; ok && i < count; ++i) {
+            size_t start = (size_t)matches[i].start;
+            char *expanded = NULL;
+            size_t size = 0;
+            ok = pcre2_substitute_span(re, text, length, start, replacement,
+                                       PCRE2_ANCHORED | PCRE2_SUBSTITUTE_REPLACEMENT_ONLY,
+                                       &expanded, &size, NULL, error, error_size);
+            if (ok && (!buf_append(&out, &len, &cap, text + cursor, start - cursor) ||
+                       !buf_append(&out, &len, &cap, expanded, size))) {
+                set_err(error, error_size, "out of memory");
+                ok = false;
+            }
+            free(expanded);
+            cursor = (size_t)matches[i].end;
+        }
+        pcre2_code_free(re);
+        free(matches);
+        if (!ok) {
+            free(out);
+            return NULL;
+        }
+    } else
+#endif
+    {
+        /* Write literal matches directly. A dense file can have one match
+         * per byte, so storing a separate range for every hit is costly. */
+        size_t n = strlen(query);
+        struct editor_literal q = editor_literal_make(query, n, opts.case_sensitive);
+        if (all && n == 1 && rlen == 1 && !opts.whole_word && !opts.preserve_case) {
+            /* A single-byte substitution preserves every offset. This loop
+             * can vectorize even when the input consists entirely of hits. */
+            if (length == SIZE_MAX || !(out = malloc(length + 1))) goto fail;
+            unsigned fold = q.fold_first ? 0x20u : 0;
+            for (size_t i = 0; i < length; ++i) {
+                bool hit = ((unsigned char)text[i] | fold) == q.first;
+                out[i] = hit ? replacement[0] : text[i];
+                count += hit;
+            }
+            out[length] = '\0';
+            if (out_count) *out_count = count;
+            if (out_length) *out_length = length;
+            return out;
+        }
+        size_t after = n <= length ? length - n + 1 : 0;
+        while (from < after) {
+            size_t start = next_literal(&q, opts.whole_word, text, length, from, after);
+            if (start == SIZE_MAX) break;
+            if (!buf_append(&out, &len, &cap, text + cursor, start - cursor) ||
+                !buf_append(&out, &len, &cap, replacement, rlen)) goto fail;
+            if (opts.preserve_case && rlen)
+                wsap_search_preserve_case(text + start, n, out + len - rlen, rlen);
+            ++count;
+            cursor = start + n;
+            if (!all) break;
+            from = cursor;
+        }
+    }
+
+    if (!buf_append(&out, &len, &cap, text + cursor, length - cursor)) goto fail;
+    if (out_length) *out_length = len;
+    if (out_count) *out_count = count;
+    return out;
+
+fail:
+    set_err(error, error_size, "out of memory");
+    free(out);
+    return NULL;
+}
+
 char *wsap_search_replace_one(const char *text,
                               size_t text_len,
                               const char *query,
@@ -453,124 +591,10 @@ char *wsap_search_replace_one(const char *text,
                               char *err_buf,
                               size_t err_buf_size)
 {
-    if (out_replaced) {
-        *out_replaced = false;
-    }
-    if (!text || !query || !query[0]) {
-        char *copy = dup_str_n(text ? text : "", text ? text_len : 0u);
-        if (out_len) {
-            *out_len = text ? text_len : 0u;
-        }
-        return copy;
-    }
-    if (!replacement) {
-        replacement = "";
-    }
-    wsap_search_options o = normalize_opts(opts);
-    wsap_search_match *m = NULL;
-    size_t mc = 0u;
-
-#ifdef WSAP_HAS_PCRE2
-    pcre2_code *re = NULL;
-    if (o.regex) {
-        re = compile_pattern(query, &o, err_buf, err_buf_size);
-        if (!re) {
-            return NULL;
-        }
-        if (!search_with_pcre2(re, text, text_len, &o, from_offset, 1u, &m, &mc)) {
-            pcre2_code_free(re);
-            set_err(err_buf, err_buf_size, "regex search failed");
-            return NULL;
-        }
-    } else
-#endif
-    {
-        if (!search_literal(text, text_len, query, &o, from_offset, 1u, &m, &mc)) {
-            set_err(err_buf, err_buf_size, "out of memory");
-            return NULL;
-        }
-    }
-
-    if (mc == 0u) {
-#ifdef WSAP_HAS_PCRE2
-        pcre2_code_free(re);
-#endif
-        free(m);
-        char *copy = dup_str_n(text, text_len);
-        if (out_len) {
-            *out_len = text_len;
-        }
-        return copy;
-    }
-
-    size_t s = (size_t)m[0].start;
-    size_t e = (size_t)m[0].end;
-    free(m);
-
-#ifdef WSAP_HAS_PCRE2
-    if (re) {
-        char *rep_slice = NULL;
-        size_t rep_len = 0u;
-        bool ok = pcre2_substitute_span(re, text, text_len, s, replacement,
-                                        PCRE2_ANCHORED | PCRE2_SUBSTITUTE_REPLACEMENT_ONLY,
-                                        &rep_slice, &rep_len, NULL,
-                                        err_buf, err_buf_size);
-        pcre2_code_free(re);
-        if (!ok) {
-            return NULL;
-        }
-        size_t tail = text_len - e;
-        if (s >= SIZE_MAX - 1u || rep_len > SIZE_MAX - 1u - s ||
-            tail > SIZE_MAX - 1u - (s + rep_len)) {
-            free(rep_slice);
-            set_err(err_buf, err_buf_size, "out of memory");
-            return NULL;
-        }
-        size_t total = s + rep_len + tail;
-        char *out = malloc(total + 1u);
-        if (!out) {
-            free(rep_slice);
-            set_err(err_buf, err_buf_size, "out of memory");
-            return NULL;
-        }
-        if (s > 0u) memcpy(out, text, s);
-        if (rep_len > 0u) memcpy(out + s, rep_slice, rep_len);
-        if (tail > 0u) memcpy(out + s + rep_len, text + e, tail);
-        out[total] = '\0';
-        free(rep_slice);
-        if (out_len) {
-            *out_len = total;
-        }
-        if (out_replaced) {
-            *out_replaced = true;
-        }
-        return out;
-    }
-#endif
-
-    size_t rlen = strlen(replacement);
-    size_t tail = text_len - e;
-    if (s >= SIZE_MAX - 1u || rlen > SIZE_MAX - 1u - s ||
-        tail > SIZE_MAX - 1u - (s + rlen)) {
-        set_err(err_buf, err_buf_size, "out of memory");
-        return NULL;
-    }
-    size_t total = s + rlen + tail;
-    char *out = malloc(total + 1u);
-    if (!out) {
-        set_err(err_buf, err_buf_size, "out of memory");
-        return NULL;
-    }
-    if (s > 0u) memcpy(out, text, s);
-    if (rlen > 0u) memcpy(out + s, replacement, rlen);
-    if (tail > 0u) memcpy(out + s + rlen, text + e, tail);
-    out[total] = '\0';
-    if (out_len) {
-        *out_len = total;
-    }
-    if (out_replaced) {
-        *out_replaced = true;
-    }
+    size_t count;
+    char *out = replace_text(text, text_len, query, replacement, opts, from_offset, false,
+                             out_len, &count, err_buf, err_buf_size);
+    if (out_replaced) *out_replaced = count != 0;
     return out;
 }
 
@@ -584,131 +608,8 @@ char *wsap_search_replace_all(const char *text,
                               char *err_buf,
                               size_t err_buf_size)
 {
-    if (out_count) {
-        *out_count = 0u;
-    }
-    if (!text || !query || !query[0]) {
-        char *copy = dup_str_n(text ? text : "", text ? text_len : 0u);
-        if (out_len) {
-            *out_len = text ? text_len : 0u;
-        }
-        return copy;
-    }
-    if (!replacement) {
-        replacement = "";
-    }
-    wsap_search_options o = normalize_opts(opts);
-
-#ifdef WSAP_HAS_PCRE2
-    if (o.regex && !o.whole_word) {
-        pcre2_code *re = compile_pattern(query, &o, err_buf, err_buf_size);
-        if (!re) {
-            return NULL;
-        }
-        char *out = NULL;
-        size_t olen = 0u;
-        int rc = 0;
-        bool ok = pcre2_substitute_span(re, text, text_len, 0u, replacement,
-                                        PCRE2_SUBSTITUTE_GLOBAL,
-                                        &out, &olen, &rc, err_buf, err_buf_size);
-        pcre2_code_free(re);
-        if (!ok) {
-            return NULL;
-        }
-        if (out_len) {
-            *out_len = olen;
-        }
-        if (out_count) {
-            *out_count = (size_t)rc;
-        }
-        return out;
-    }
-#endif
-
-    wsap_search_match *matches = NULL;
-    size_t mc = 0u;
-#ifdef WSAP_HAS_PCRE2
-    pcre2_code *re = NULL;
-    if (o.regex) {
-        re = compile_pattern(query, &o, err_buf, err_buf_size);
-        if (!re) {
-            return NULL;
-        }
-        if (!search_with_pcre2(re, text, text_len, &o, 0u, SIZE_MAX, &matches, &mc)) {
-            pcre2_code_free(re);
-            set_err(err_buf, err_buf_size, "regex search failed");
-            return NULL;
-        }
-    } else
-#endif
-    {
-        if (!search_literal(text, text_len, query, &o, 0u, SIZE_MAX, &matches, &mc)) {
-            set_err(err_buf, err_buf_size, "out of memory");
-            return NULL;
-        }
-    }
-
-    char *out = NULL;
-    size_t olen = 0u;
-    size_t ocap = 0u;
-    size_t cursor = 0u;
-    size_t rlen = strlen(replacement);
-
-    for (size_t i = 0u; i < mc; i++) {
-        size_t s = (size_t)matches[i].start;
-        size_t e = (size_t)matches[i].end;
-        if (!buf_append(&out, &olen, &ocap, text + cursor, s - cursor)) {
-            goto fail;
-        }
-#ifdef WSAP_HAS_PCRE2
-        if (re) {
-            char *rep = NULL;
-            size_t rep_len = 0u;
-            bool ok = pcre2_substitute_span(re, text, text_len, s, replacement,
-                                            PCRE2_ANCHORED | PCRE2_SUBSTITUTE_REPLACEMENT_ONLY,
-                                            &rep, &rep_len, NULL,
-                                            err_buf, err_buf_size);
-            if (!ok) {
-                goto fail;
-            }
-            bool app = buf_append(&out, &olen, &ocap, rep, rep_len);
-            free(rep);
-            if (!app) {
-                goto fail;
-            }
-        } else
-#endif
-        {
-            if (!buf_append(&out, &olen, &ocap, replacement, rlen)) {
-                goto fail;
-            }
-        }
-        cursor = e;
-    }
-
-    if (!buf_append(&out, &olen, &ocap, text + cursor, text_len - cursor)) {
-        goto fail;
-    }
-
-#ifdef WSAP_HAS_PCRE2
-    pcre2_code_free(re);
-#endif
-    free(matches);
-    if (out_len) {
-        *out_len = olen;
-    }
-    if (out_count) {
-        *out_count = mc;
-    }
-    return out;
-
-fail:
-#ifdef WSAP_HAS_PCRE2
-    pcre2_code_free(re);
-#endif
-    free(matches);
-    free(out);
-    return NULL;
+    return replace_text(text, text_len, query, replacement, opts, 0, true,
+                        out_len, out_count, err_buf, err_buf_size);
 }
 
 /* ---------- Search history ring ---------- */
