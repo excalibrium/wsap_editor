@@ -657,6 +657,48 @@ static void test_search_shortcuts(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_position_counter(const char *root)
+{
+    char path[PATH_MAX], row[121];
+    test_path_join(path, sizeof(path), root, "position.txt");
+    memset(row, 'x', sizeof(row) - 1);
+    row[sizeof(row) - 1] = 0;
+    test_write_string(path, row);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+        .dpi_scale = 2, .cell_w = 16, .cell_h = 32,
+    });
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(5120, 2880));
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 99);
+    assert(tab);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i bounds = wui_tk_widget_bounds(ide.status_pos_btn);
+    assert(bounds.width > 0);
+    for (int i = 0; i < 4; i++) {
+        int offset = 99 - (i & 1);
+        wsap_cursors_set(&tab->editor->cursors, offset, offset);
+        wsap_ide_update_editor_status(&ide);
+        const char *expected = offset == 99 ? "Ln 1, Col 100" : "Ln 1, Col 99";
+        assert(!strcmp(wui_tk_label_text(ide.status_pos_lbl), expected));
+        assert(!wui_tk_widget_needs_layout(ide.ui_root));
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        assert(wui_tk_rect2i_eq(bounds, wui_tk_widget_bounds(ide.status_pos_btn)));
+    }
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_clear(&sheet);
+}
+
 static void test_tab_focus(const char *root)
 {
     char path[PATH_MAX];
@@ -1538,6 +1580,7 @@ int main(void)
     test_vim_append_to_lines(root);
     test_vim_keymap(root);
     test_tab_focus(root);
+    test_position_counter(root);
     test_empty_splits();
     test_move_split_terminal();
     test_bottom_dock_focus();

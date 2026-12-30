@@ -10477,6 +10477,8 @@ void wsap_ide_build_ui(wsap_ide *ide)
     ide->status_pos_btn = add_status_item(ide->statusbar, "Ln 1, Col 1",
                                           "Go to Line/Column", status_pos_event_cb,
                                           ide, &ide->status_pos_lbl);
+    wui_tk_widget_set_class(wui_tk_label_widget(ide->status_pos_lbl), "ide-status-position");
+    wui_tk_label_set_align(ide->status_pos_lbl, WUI_TK_LABEL_RIGHT);
     ide->status_cursors_btn = add_status_item(ide->statusbar, "",
                                               "Active Cursors", NULL,
                                               ide, &ide->status_cursors_lbl);
