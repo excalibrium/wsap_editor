@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=wsap_editor
+GenericName=Code Editor
+Comment=Edit code, search projects, and run terminals and debuggers
+Exec=wsap_editor %F
+Icon=wsap_editor
+Terminal=false
+Categories=Development;IDE;
+Keywords=code;editor;programming;development;IDE;
+MimeType=text/plain;text/markdown;text/x-c;text/x-c++src;text/x-python;application/json;application/xml;
+StartupWMClass=wsap_editor

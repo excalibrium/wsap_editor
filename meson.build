@@ -243,6 +243,11 @@ endif
 install_subdir('assets/keymaps', install_dir: get_option('datadir') / 'wsap_editor')
 install_data('assets/icons/LICENSE', 'assets/icons/NOTICE.md',
              install_dir: get_option('datadir') / 'wsap_editor' / 'icons')
+if system == 'linux'
+    install_data('assets/wsap_editor.desktop', install_dir: get_option('datadir') / 'applications')
+    install_data('assets/wsap_editor.svg',
+                 install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
+endif
 if has_vulkan
     install_data('assets/70-wsap-editor.conf', install_dir: get_option('datadir') / 'drirc.d')
 endif
