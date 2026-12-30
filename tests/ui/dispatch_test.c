@@ -153,6 +153,7 @@ static void test_vim_shortcuts(const char *root)
     wsap_ide_sync_editor_vim(&ide, ev);
     assert(ev->vim->any_delimiters);
     assert(ev->vim->on_yank == wsap_dispatch_copy_text && ev->vim->yank_ud == &ide);
+    assert(ev->vim->system_clipboard && ev->vim->shared == ide.vim_register);
     /* No native window in this test. P still has the full register. */
     type_keys(ev, "yiwP");
     check_editor(ev, "test\nnextnext", 8);
@@ -240,7 +241,7 @@ static void test_caret_navigation(const char *root)
     press_key(ev, WUI_TK_UI_KEY_UP, 0, 0);
     assert(pc->anchor == 12 && pc->head == 0);
     type_keys(ev, "y");
-    assert(!strcmp(ev->vim->yank_buf, "foo bar\nbaz\n"));
+    assert(!strcmp(ev->vim->shared->bytes, "foo bar\nbaz\n"));
     type_keys(ev, "v");
     assert(pc->anchor == 0 && pc->head == 1 && wsap_editor_view_caret_offset(ev) == 0);
     press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
@@ -393,7 +394,7 @@ static void test_vim_key_delivery(const char *root)
     press_key(ev, WUI_TK_UI_KEY_CHAR, 'V', WUI_TK_UI_MOD_SHIFT);
     assert(ev->vim->mode == WSAP_VIM_VISUAL_LINE);
     press_key(ev, WUI_TK_UI_KEY_CHAR, 'y', 0);
-    assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->yank_buf, "one\n"));
+    assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->shared->bytes, "one\n"));
     press_key(ev, WUI_TK_UI_KEY_CHAR, 'p', 0);
     check_editor(ev, "one\none\ntwo\n", 4);
 
@@ -411,7 +412,7 @@ static void test_vim_key_delivery(const char *root)
     press_key(ev, WUI_TK_UI_KEY_CHAR, 'v', 0);
     press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
     press_key(ev, WUI_TK_UI_KEY_CHAR, 'y', 0);
-    assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->yank_buf, "on"));
+    assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->shared->bytes, "on"));
     press_key(ev, WUI_TK_UI_KEY_CHAR, 'p', 0);
     check_editor(ev, "one\none\noonne\n", 10);
     wsap_ide_destroy(&ide);
@@ -1015,6 +1016,86 @@ static void test_paste_target(void)
     wsap_ide_destroy(&ide);
 }
 
+/* p asks for the clipboard, and the keys after it wait for the answer. */
+static void test_vim_clipboard(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.vim_mode = true;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    struct clipboard_probe clipboard = {0};
+    wui_tk_surface_init(&surface, &(wui_tk_surface_host){ .paste_text = request_paste }, &clipboard);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    wsap_editor_view *first = wsap_ide_open_new_file(&ide)->editor;
+    assert(editor_document_insert(first->doc, 0, "one two", 7));
+    wsap_editor_view *ev = wsap_ide_open_new_file(&ide)->editor;
+    assert(editor_document_insert(ev->doc, 0, "six ten", 7));
+    wsap_editor_view_set_caret(ev, 0, 0);
+
+    /* The word came from another application, or from another tab. */
+    type_keys(ev, "viwp");
+    assert(clipboard.requests == 1);
+    check_selection(ev, "six ten", 0, 3);
+    assert(deliver_paste(&surface, "red"));
+    check_editor(ev, "red ten", 2);
+    /* The replaced word does not take its place. */
+    type_keys(ev, "wviwp");
+    assert(clipboard.requests == 2 && deliver_paste(&surface, "red"));
+    check_editor(ev, "red red", 6);
+    type_keys(ev, "u.");
+    assert(clipboard.requests == 3 && deliver_paste(&surface, "blue"));
+    check_editor(ev, "red blue", 7);
+
+    /* Everything typed before the answer runs after it, in order. */
+    type_keys(ev, "0viwpA!");
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    type_keys(ev, "0Px");
+    assert(clipboard.requests == 4);
+    check_selection(ev, "red blue", 0, 3);
+    assert(deliver_paste(&surface, "one"));
+    check_editor(ev, "one blue!", 0);
+    assert(clipboard.requests == 5 && deliver_paste(&surface, "ab"));
+    check_editor(ev, "aone blue!", 1);
+    assert(!strcmp(ide.vim_register->bytes, "b"));
+
+    /* A transfer that fails pastes nothing and does not keep the input. */
+    type_keys(ev, "pi");
+    assert(!deliver_paste(&surface, "") && ev->vim->mode == WSAP_VIM_NORMAL);
+    type_keys(ev, "-");
+    check_editor(ev, "a-one blue!", 2);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    uint64_t now = 10000;
+    type_keys(ev, "px");
+    wui_tk_surface_tick(&surface, now);
+    wui_tk_surface_tick(&surface, now + 900);
+    check_editor(ev, "a-one blue!", 1);
+    wui_tk_surface_tick(&surface, now + 1100);
+    check_editor(ev, "aone blue!", 1);
+    assert(!deliver_paste(&surface, "late"));
+    check_editor(ev, "aone blue!", 1);
+    /* An ordinary paste still works. */
+    assert(wui_tk_surface_paste_text(&surface) && deliver_paste(&surface, "+"));
+    check_editor(ev, "a+one blue!", 2);
+
+    /* The traditional register belongs to the editor, for all of its tabs. */
+    unsigned requests = clipboard.requests;
+    ide.settings.vim_style = WSAP_VIM_STYLE_TRADITIONAL;
+    wsap_ide_sync_editor_vim(&ide, ev);
+    wsap_ide_sync_editor_vim(&ide, first);
+    type_keys(ev, "wyiw");
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0);
+    wsap_editor_view_set_caret(first, 0, 0);
+    type_keys(first, "viwp");
+    check_editor(first, "blue two", 3);
+    type_keys(first, "wviwp");
+    check_editor(first, "blue one", 7);
+    assert(clipboard.requests == requests);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
 static void test_focused_tab_shortcuts(void)
 {
     wsap_ide ide;
@@ -1607,6 +1688,7 @@ int main(void)
     test_move_split_terminal();
     test_bottom_dock_focus();
     test_paste_target();
+    test_vim_clipboard();
     test_focused_tab_shortcuts();
     test_terminal_commands(root);
     test_floating_commands();

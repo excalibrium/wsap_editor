@@ -150,7 +150,6 @@ struct batch {
     struct slot *slots;
     struct editor_marks marks;
     struct wsap_vim_result res;
-    bool publish; /* A yank goes to the clipboard, but deleted text does not. */
     bool digit;   /* The key was part of a count. */
 };
 
@@ -318,7 +317,51 @@ static uint64_t moved_caret(const struct pass *p)
 
 /* --- The register --- */
 
-static void store_yank(struct pass *p, struct vim_range range, bool publish)
+static struct wsap_vim_register *register_in(struct wsap_vim_state *v)
+{
+    return v->shared ? v->shared : &v->own;
+}
+
+void wsap_vim_register_clear(struct wsap_vim_register *reg)
+{
+    if (!reg) return;
+    free(reg->bytes);
+    free(reg->pieces);
+    *reg = (struct wsap_vim_register){0};
+}
+
+void wsap_vim_set_register(struct wsap_vim_state *v, const char *text, size_t length)
+{
+    if (!v || !text || !length) return;
+    struct wsap_vim_register *reg = register_in(v);
+    /* The clipboard holds text up to the first NUL. If it is the text that
+     * went there, the register still knows its lines and its cursors. */
+    if (reg->bytes && strlen(reg->bytes) == length && !memcmp(reg->bytes, text, length)) return;
+    char *bytes = malloc(length + 1u);
+    if (!bytes) return;
+    memcpy(bytes, text, length);
+    bytes[length] = '\0';
+    wsap_vim_register_clear(reg);
+    *reg = (struct wsap_vim_register){
+        .bytes = bytes, .length = length, .linewise = text[length - 1u] == '\n',
+    };
+}
+
+bool wsap_vim_reads_register(const struct wsap_vim_state *v, uint32_t cp)
+{
+    if (!v || !v->enabled || (v->mode != WSAP_VIM_NORMAL && !wsap_vim_is_visual(v)) || v->pending_op)
+        return false;
+    /* gR takes a motion, so read the clipboard when the operator starts. */
+    if (v->pending_argument) return v->pending_argument == 'g' && cp == 'R';
+    if (cp == '.' && v->mode == WSAP_VIM_NORMAL && v->repeat.key_count) {
+        const struct wsap_vim_key *keys = v->repeat.keys;
+        return keys[0].cp == 'p' || keys[0].cp == 'P' ||
+               (v->repeat.key_count > 1u && keys[0].cp == 'g' && keys[1].cp == 'R');
+    }
+    return cp == 'p' || cp == 'P';
+}
+
+static void store_yank(struct pass *p, struct vim_range range)
 {
     if (range.end <= range.start) return;
     struct slot *slot = &p->all->slots[p->index];
@@ -329,7 +372,6 @@ static void store_yank(struct pass *p, struct vim_range range, bool publish)
     slot->yank = copy;
     slot->yank_length = length;
     slot->yank_linewise = range.linewise;
-    p->all->publish |= publish;
 }
 
 static void flash(struct wsap_vim_state *v, uint64_t start, uint64_t end)
@@ -371,14 +413,10 @@ static void fill_register(struct batch *all)
             used += slot->yank_length;
         }
         bytes[used] = '\0';
-        free(v->yank_buf);
-        free(v->yank_pieces);
-        v->yank_buf = bytes;
-        v->yank_len = used;
-        v->yank_linewise = linewise;
-        v->yank_pieces = pieces;
-        v->yank_piece_count = pieces ? filled : 0u;
-        if (all->publish && v->on_yank) v->on_yank(v->yank_ud, bytes);
+        struct wsap_vim_register *reg = register_in(v);
+        wsap_vim_register_clear(reg);
+        *reg = (struct wsap_vim_register){bytes, used, linewise, pieces, pieces ? filled : 0u};
+        if (v->system_clipboard && v->on_yank) v->on_yank(v->yank_ud, bytes);
     } else {
         free(bytes);
         free(pieces);
@@ -392,9 +430,9 @@ static void fill_register(struct batch *all)
 /* Gives each cursor its own part if there is one for each. */
 static struct wsap_vim_piece register_of(const struct pass *p)
 {
-    if (p->all->count > 1u && p->v->yank_piece_count == p->all->count)
-        return p->v->yank_pieces[p->index];
-    return (struct wsap_vim_piece){0u, p->v->yank_len};
+    const struct wsap_vim_register *reg = register_in(p->v);
+    if (p->all->count > 1u && reg->piece_count == p->all->count) return reg->pieces[p->index];
+    return (struct wsap_vim_piece){0u, reg->length};
 }
 
 static size_t without_break(const char *bytes, size_t length)
@@ -410,11 +448,12 @@ static void put_register(struct pass *p, bool after)
 {
     struct wsap_vim_state *v = p->v;
     const struct editor_text *text = p->text;
+    const struct wsap_vim_register *reg = register_in(v);
     struct wsap_vim_piece piece = register_of(p);
     uint32_t count = take_count(v);
     bool visual = wsap_vim_is_visual(v);
     bool linewise = v->mode == WSAP_VIM_VISUAL_LINE;
-    bool whole_lines = linewise || v->yank_linewise;
+    bool whole_lines = linewise || reg->linewise;
     uint64_t start = visual ? wsap_cursor_start(*p->sel) : p->sel->head;
     uint64_t end = visual ? wsap_cursor_end(*p->sel) : start;
     uint32_t line = vim_line_of(text, start);
@@ -426,7 +465,7 @@ static void put_register(struct pass *p, bool after)
 
     bool before_break = false, after_break = false;
     if (!visual) {
-        if (v->yank_linewise) {
+        if (reg->linewise) {
             start = after ? ln.end : ln.start;
             before_break = after && ln.end == ln.start + ln.length;
             after_break = !before_break;
@@ -445,11 +484,11 @@ static void put_register(struct pass *p, bool after)
 
     const char *eol = editor_text_line_ending(text) == EDITOR_LINE_CRLF ? "\r\n" : "\n";
     size_t eol_length = strlen(eol);
-    const char *bytes = v->yank_buf + piece.start;
-    size_t length = v->yank_linewise ? without_break(bytes, piece.length) : piece.length;
-    size_t between = v->yank_linewise ? eol_length : 0u;
+    const char *bytes = reg->bytes + piece.start;
+    size_t length = reg->linewise ? without_break(bytes, piece.length) : piece.length;
+    size_t between = reg->linewise ? eol_length : 0u;
     /* Text that ends with a break already has the one after it. */
-    bool ends = !v->yank_linewise && bytes[length - 1u] == '\n';
+    bool ends = !reg->linewise && bytes[length - 1u] == '\n';
     size_t suffix = after_break && !ends ? eol_length : 0u;
     size_t prefix = before_break ? eol_length : 0u;
     if (length + between > (SIZE_MAX / 2u) / count) return;
@@ -466,9 +505,10 @@ static void put_register(struct pass *p, bool after)
     }
     memcpy(joined + used, eol, suffix);
 
-    /* p puts the displaced text into the unnamed register. P keeps the
-     * original for repeated replacements. Neither publishes a new yank. */
-    if (visual && after) store_yank(p, (struct vim_range){start, end, linewise}, false);
+    /* p swaps the register with the replaced text, and P keeps the register.
+     * With the system clipboard both keep it, so the same text can replace
+     * several others. */
+    if (visual && after && !v->system_clipboard) store_yank(p, (struct vim_range){start, end, linewise});
     bool ok = editor_document_replace(p->doc, start, end - start, joined, size);
     free(joined);
     if (!ok) return;
@@ -548,10 +588,11 @@ static void toggle_comment(struct pass *p, struct vim_range range, bool block)
 
 static void replace_with_register(struct pass *p, struct vim_range range)
 {
+    const struct wsap_vim_register *reg = register_in(p->v);
     struct wsap_vim_piece piece = register_of(p);
     if (!piece.length) return;
-    const char *bytes = p->v->yank_buf + piece.start;
-    size_t length = p->v->yank_linewise ? without_break(bytes, piece.length) : piece.length;
+    const char *bytes = reg->bytes + piece.start;
+    size_t length = reg->linewise ? without_break(bytes, piece.length) : piece.length;
     uint64_t end = range.end;
     if (range.linewise) {
         struct editor_line last = vim_line(p->text, last_line_of(p->text, range));
@@ -603,7 +644,7 @@ static void delete_range(struct pass *p, struct vim_range range, bool change)
 {
     const struct editor_text *text = p->text;
     uint32_t line = vim_line_of(text, range.start);
-    store_yank(p, range, false);
+    store_yank(p, range);
     if (range.linewise && change) {
         /* Keep the line itself, and its indentation. */
         struct editor_line last = vim_line(text, last_line_of(text, range));
@@ -640,7 +681,7 @@ static void apply_operator(struct pass *p, char op, struct vim_range range)
         delete_range(p, range, op == 'c');
         return;
     case 'y':
-        store_yank(p, range, true);
+        store_yank(p, range);
         flash(v, range.start, range.end);
         /* Yanking lines leaves a caret on the first one in its column. */
         if (range.linewise && wsap_vim_is_normal(v) && vim_line_of(text, p->sel->head) == first)
@@ -2315,8 +2356,7 @@ void wsap_vim_destroy(struct wsap_vim_state *v)
 {
     if (!v) return;
     editor_document_track(NULL, &v->marks);
-    free(v->yank_buf);
-    free(v->yank_pieces);
+    wsap_vim_register_clear(&v->own);
     free(v->yanked);
     free(v->last_search);
     free(v->repeat_text);

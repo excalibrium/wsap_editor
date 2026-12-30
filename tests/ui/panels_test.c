@@ -1934,6 +1934,8 @@ static void test_guide_and_whitespace_settings(void)
     assert(guides->background_coloring == WSAP_GUIDE_COLORING_INDENT_AWARE);
     press_setting(root, "Line Numbers", "Relative");
     assert(ide.settings.line_numbers == 2u);
+    press_setting(root, "Vim Style", "Traditional");
+    assert(ide.settings.vim_style == WSAP_VIM_STYLE_TRADITIONAL);
 
     press_setting(root, "Active Line Width", "Decrease");
     assert(guides->active_line_width == 1u);

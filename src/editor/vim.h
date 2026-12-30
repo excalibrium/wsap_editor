@@ -107,7 +107,18 @@ struct wsap_vim_piece {
     size_t start, length;
 };
 
-/* Modal editing state owns the last search and the current register. */
+/* What yanks, deletes, and changes keep for a put. Release the members with
+ * wsap_vim_register_clear(). */
+struct wsap_vim_register {
+    char *bytes; /* NUL-terminated, or NULL. */
+    size_t length;
+    bool linewise;
+    /* The part of each cursor in bytes. Empty after a yank with one cursor. */
+    struct wsap_vim_piece *pieces;
+    size_t piece_count;
+};
+
+/* Modal editing state owns the last search and a register. */
 struct wsap_vim_state {
     bool enabled;
     bool any_delimiters; /* b selects the nearest bracket pair, not parentheses. */
@@ -125,15 +136,15 @@ struct wsap_vim_state {
     char *last_search;
     bool last_search_fwd;
     bool last_search_whole_word;
-    char *yank_buf;
-    /* Only explicit yanks publish text. Deleting or changing updates the register locally. */
+    struct wsap_vim_register own;
+    struct wsap_vim_register *shared; /* Borrowed. Replaces own if it is not NULL. */
+    /* With system_clipboard, every write to the register also goes to on_yank,
+     * and p in Visual mode leaves the register alone. The host has to pass the
+     * clipboard to wsap_vim_set_register() before a key that
+     * wsap_vim_reads_register() names. */
+    bool system_clipboard;
     void (*on_yank)(void *ud, const char *text);
     void *yank_ud;
-    size_t yank_len;
-    bool yank_linewise;
-    /* The part of each cursor in yank_buf. Empty after a yank with one cursor. */
-    struct wsap_vim_piece *yank_pieces;
-    size_t yank_piece_count;
     /* What the last key yanked or marked. Empty if it did neither. */
     struct editor_edit_range *yanked;
     size_t yanked_count;
@@ -182,6 +193,18 @@ void wsap_vim_destroy(struct wsap_vim_state *v);
 
 /* Enables or disables Vim mode, resetting mode and pending operators to Normal. Accepts NULL. */
 void wsap_vim_set_enabled(struct wsap_vim_state *v, bool enabled);
+
+/* Frees the text of reg and leaves it empty. Accepts NULL. */
+void wsap_vim_register_clear(struct wsap_vim_register *reg);
+
+/* Copies text from the system clipboard into the register. Text that ends with
+ * a line break becomes whole lines. Does nothing if the register already put
+ * the same text there, or if length is 0. */
+void wsap_vim_set_register(struct wsap_vim_state *v, const char *text, size_t length);
+
+/* Returns true if cp starts a command that reads the register: p, P, gR, or .
+ * after one of them. Accepts NULL. */
+bool wsap_vim_reads_register(const struct wsap_vim_state *v, uint32_t cp);
 
 /* Convert an insertion position to a Normal-mode cursor on the same line. */
 uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off);

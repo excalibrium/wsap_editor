@@ -296,6 +296,9 @@ static const char *const SHOW_WHITESPACES_NAMES[] = {
     "selection", "none", "all", "boundary", "trailing",
 };
 
+/* Indexed by enum wsap_vim_style. */
+static const char *const VIM_STYLE_NAMES[] = { "modern", "traditional" };
+
 /* Returns the index of the string obj[key] in names, or fallback for any other value. */
 static unsigned load_choice(yyjson_val *obj, const char *key, const char *const *names,
                             size_t count, unsigned fallback)
@@ -543,6 +546,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     }
     load_bool_field(root, "lsp_enabled", &s->lsp_enabled);
     load_lsp_servers(root, &s->lsp);
+    s->vim_style = load_choice(root, "vim_style", VIM_STYLE_NAMES, 2u, s->vim_style);
     load_bool_field(root, "zed_shortcuts", &s->zed_shortcuts);
     load_bool_field(root, "show_fps_overlay", &s->show_fps_overlay);
     load_u32_field(root, "fps_overlay_flags", &s->fps_overlay_flags, 0u, WSAP_FPS_METRIC_ALL);
@@ -649,6 +653,8 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
     yyjson_mut_obj_add_bool(mdoc, root, "lsp_enabled", s->lsp_enabled);
     save_lsp_servers(mdoc, root, &s->lsp);
     yyjson_mut_obj_add_bool(mdoc, root, "vim_mode", s->vim_mode);
+    yyjson_mut_obj_add_str(mdoc, root, "vim_style",
+                           VIM_STYLE_NAMES[s->vim_style == WSAP_VIM_STYLE_TRADITIONAL]);
     yyjson_mut_obj_add_bool(mdoc, root, "zed_shortcuts", s->zed_shortcuts);
     yyjson_mut_obj_add_bool(mdoc, root, "show_fps_overlay", s->show_fps_overlay);
     yyjson_mut_obj_add_uint(mdoc, root, "fps_overlay_flags", s->fps_overlay_flags);

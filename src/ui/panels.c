@@ -425,7 +425,7 @@ typedef struct settings_controls {
     wui_tk_label *steps[STEP_COUNT];
     wui_tk_button *fonts[3];
     wui_tk_button *theme, *icons;
-    wui_tk_widget *line_numbers, *whitespaces, *guide_colors, *guide_background;
+    wui_tk_widget *line_numbers, *whitespaces, *guide_colors, *guide_background, *vim_style;
     wui_tk_label *venv, *fps_summary;
     wui_tk_button *fps_arrow;
     wui_tk_widget *list, *fps_options;
@@ -7278,6 +7278,8 @@ static void settings_choice_cb(wui_tk_button *btn, void *ud)
         ide->settings.indent_guides.background_coloring = (enum wsap_guide_coloring)value;
     else if (group == view->controls.whitespaces)
         ide->settings.show_whitespaces = (enum wsap_show_whitespaces)value;
+    else if (group == view->controls.vim_style)
+        ide->settings.vim_style = (enum wsap_vim_style)value;
     else return;
     wsap_ide_sync_settings(ide);
 }
@@ -8007,6 +8009,13 @@ static void build_settings_body(settings_view *view)
         add_settings_toggle(view, "Vim Mode",
                             "Use modal editing, g d for definitions, and Ctrl+O / Ctrl+I for jump history",
                             &s->vim_mode, SET_VIM);
+        static const struct settings_choice vim_styles[] = {
+            { "Modern", WSAP_VIM_STYLE_MODERN },
+            { "Traditional", WSAP_VIM_STYLE_TRADITIONAL },
+        };
+        c->vim_style = add_settings_choice(view, "Vim Style",
+            "Whether y, d, c, x, and p use the system clipboard or a separate Vim register",
+            vim_styles, 2u);
         add_settings_toggle(view, "Zed Shortcuts",
                             "Use directional pane keys, Ctrl+Tab switching, and extra Vim text objects",
                             &s->zed_shortcuts, SET_SHORTCUTS);
@@ -8185,6 +8194,7 @@ static void sync_settings_controls(settings_view *view)
         wui_tk_label_set_textf(c->steps[STEP_ACTIVE_GUIDE], "%u", s->indent_guides.active_line_width);
         select_setting(c->line_numbers, s->line_numbers);
         select_setting(c->whitespaces, s->show_whitespaces);
+        select_setting(c->vim_style, s->vim_style);
         select_setting(c->guide_colors, s->indent_guides.coloring);
         select_setting(c->guide_background, s->indent_guides.background_coloring);
         break;

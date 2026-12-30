@@ -322,9 +322,9 @@ static void test_pending_arguments(void)
     struct wsap_cursor sel;
     set_doc(doc, &sel, "top\nabc2def\nend");
     send_str(&v, doc, &sel, "jvf2y");
-    assert(!strcmp(v.yank_buf, "abc2") && sel.head == 4);
+    assert(!strcmp(v.own.bytes, "abc2") && sel.head == 4);
     send_str(&v, doc, &sel, "yt2");
-    assert(!strcmp(v.yank_buf, "abc") && sel.head == 4);
+    assert(!strcmp(v.own.bytes, "abc") && sel.head == 4);
     send_str(&v, doc, &sel, "dg");
     assert(v.pending_op == 'd' && v.pending_argument == 'g');
     send_str(&v, doc, &sel, "g");
@@ -435,7 +435,7 @@ static void test_visual_wrap(void)
     expect_doc(doc, "(éλ) next");
     assert(v.mode == WSAP_VIM_VISUAL && sel.anchor == 5 && sel.head == 1);
     assert(v.visual_anchor == 3 && v.visual_head == 1);
-    assert(!strcmp(v.yank_buf, "éλ"));
+    assert(!strcmp(v.own.bytes, "éλ"));
     send_str(&v, doc, &sel, "o[");
     expect_doc(doc, "([éλ]) next");
     assert(sel.anchor == 2 && sel.head == 6);
@@ -452,7 +452,7 @@ static void test_visual_wrap(void)
     expect_doc(doc, "{one\r\ntwo}\r\nthree");
     assert(v.mode == WSAP_VIM_VISUAL && sel.anchor == 9 && sel.head == 1);
     send_str(&v, doc, &sel, "y");
-    assert(!v.yank_linewise && !strcmp(v.yank_buf, "one\r\ntwo"));
+    assert(!v.own.linewise && !strcmp(v.own.bytes, "one\r\ntwo"));
     set_doc(doc, &sel, "\r\ntwo");
     send_str(&v, doc, &sel, "V(");
     expect_doc(doc, "()\r\ntwo");
@@ -484,12 +484,11 @@ static void test_visual_yank_and_put(void)
     v.yank_ud = &copy;
     set_doc(doc, &sel, "éab\nxzy\n");
     send_str(&v, doc, &sel, "vy");
-    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(copy, "é"));
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(v.own.bytes, "é"));
     send_str(&v, doc, &sel, "lvhy");
-    assert(!strcmp(copy, "éa") && sel.head == 0 && !v.pending_op);
+    assert(!strcmp(v.own.bytes, "éa") && sel.head == 0 && !v.pending_op);
     send_str(&v, doc, &sel, "jvlp");
-    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(v.yank_buf, "xz"));
-    assert(!strcmp(copy, "éa"));
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(v.own.bytes, "xz"));
     char *s = dup_doc(doc);
     assert(!strcmp(s, "éab\néay\n"));
     free(s);
@@ -498,16 +497,16 @@ static void test_visual_yank_and_put(void)
     assert(!strcmp(s, "éab\nxzy\n"));
     free(s);
     send_str(&v, doc, &sel, "ggviwy");
-    assert(!strcmp(copy, "éab"));
+    assert(!strcmp(v.own.bytes, "éab"));
     send_str(&v, doc, &sel, "jVP");
     s = dup_doc(doc);
-    assert(!strcmp(s, "éab\néab\n") && !strcmp(v.yank_buf, "éab"));
+    assert(!strcmp(s, "éab\néab\n") && !strcmp(v.own.bytes, "éab"));
     free(s);
     set_doc(doc, &sel, "first\r\nsecond\r\nthird");
     send_str(&v, doc, &sel, "GVYggVp");
     s = dup_doc(doc);
     assert(!strcmp(s, "third\r\nsecond\r\nthird"));
-    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(copy, "third"));
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(v.own.bytes, "first\r\n"));
     free(s);
     set_doc(doc, &sel, "first\r\nlast");
     send_str(&v, doc, &sel, "VyGp");
@@ -524,9 +523,10 @@ static void test_visual_yank_and_put(void)
     free(s);
     send_str(&v, doc, &sel, "ggVyGVp");
     s = dup_doc(doc);
-    assert(!strcmp(s, "first\r\nlast\r\nfirst") && !strcmp(v.yank_buf, "last"));
+    assert(!strcmp(s, "first\r\nlast\r\nfirst") && !strcmp(v.own.bytes, "last"));
     free(s);
-    free(copy);
+    /* The host did not ask for the system clipboard. */
+    assert(!copy);
     wsap_vim_destroy(&v);
     editor_document_destroy(doc);
 }
@@ -541,14 +541,15 @@ static void test_yank_clipboard(void)
     char *copy = NULL;
     v.on_yank = capture_yank;
     v.yank_ud = &copy;
+    v.system_clipboard = true;
     set_doc(doc, &sel, "a café_name!\nsecond");
     send_str(&v, doc, &sel, "4lyiw");
-    assert(copy && !strcmp(copy, "café_name") && !strcmp(copy, v.yank_buf));
+    assert(copy && !strcmp(copy, "café_name") && !strcmp(copy, v.own.bytes));
     assert(v.yanked_count == 1 && v.yanked[0].offset == 2 && v.yanked[0].length == strlen("café_name"));
     send_str(&v, doc, &sel, "h");
     assert(!v.yanked_count);
     send_str(&v, doc, &sel, "dd");
-    assert(!strcmp(copy, "café_name") && !v.yanked_count);
+    assert(!strcmp(copy, "a café_name!\n") && !v.yanked_count);
     send_str(&v, doc, &sel, "viwy");
     assert(!strcmp(copy, "second"));
     char large[9001];
@@ -556,7 +557,66 @@ static void test_yank_clipboard(void)
     large[sizeof(large) - 1u] = 0;
     set_doc(doc, &sel, large);
     send_str(&v, doc, &sel, "yy");
-    assert(!strcmp(copy, large) && !strcmp(v.yank_buf, large));
+    assert(!strcmp(copy, large) && !strcmp(v.own.bytes, large));
+
+    /* p keeps the clipboard, and every other edit that removes text writes it. */
+    set_doc(doc, &sel, "one two six ten");
+    send_str(&v, doc, &sel, "yiwwviwpwviwp");
+    expect_doc(doc, "one one one ten");
+    assert(!strcmp(copy, "one") && !strcmp(v.own.bytes, "one"));
+    send_str(&v, doc, &sel, "x");
+    assert(!strcmp(copy, "e"));
+    send_str(&v, doc, &sel, "wcw");
+    send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
+    assert(!strcmp(copy, "ten"));
+
+    /* Text from elsewhere replaces the register. The same text does not, so a
+     * yanked last line stays a whole line. */
+    set_doc(doc, &sel, "one\ntwo");
+    send_str(&v, doc, &sel, "Gyy");
+    wsap_vim_set_register(&v, "two", 3);
+    assert(v.own.linewise);
+    wsap_vim_set_register(&v, "", 0);
+    wsap_vim_set_register(&v, "six", 3);
+    assert(!v.own.linewise && v.own.length == 3);
+    send_str(&v, doc, &sel, "viwp");
+    expect_doc(doc, "one\nsix");
+    wsap_vim_set_register(&v, "ten\n", 4);
+    send_str(&v, doc, &sel, "ggp");
+    expect_doc(doc, "one\nten\nsix");
+
+    /* Two editors can share one register. */
+    struct wsap_vim_register shared = {0};
+    v.shared = &shared;
+    send_str(&v, doc, &sel, "yiw");
+    struct wsap_vim_state other;
+    wsap_vim_init(&other);
+    wsap_vim_set_enabled(&other, true);
+    other.shared = &shared;
+    set_doc(doc, &sel, "new");
+    send_str(&other, doc, &sel, "viwp");
+    expect_doc(doc, "ten");
+    assert(!strcmp(shared.bytes, "new"));
+    wsap_vim_destroy(&other);
+    wsap_vim_register_clear(&shared);
+
+    static const struct { const char *keys; bool p, dot; } READS[] = {
+        {"", true, false}, {"v", true, false}, {"V", true, false}, {"3", true, false},
+        {"d", false, false}, {"f", false, false}, {"vi", false, false}, {"i", false, false},
+        {":", false, false}, {"P", true, true}, {"viwp", true, true}, {"gRiw", true, true},
+        {"x", true, false},
+    };
+    for (size_t i = 0; i < sizeof(READS) / sizeof(*READS); ++i) {
+        wsap_vim_init(&other);
+        wsap_vim_set_enabled(&other, true);
+        wsap_vim_set_register(&other, "a", 1);
+        set_doc(doc, &sel, "one two");
+        send_str(&other, doc, &sel, READS[i].keys);
+        assert(wsap_vim_reads_register(&other, 'p') == READS[i].p);
+        assert(wsap_vim_reads_register(&other, '.') == READS[i].dot);
+        assert(!wsap_vim_reads_register(&other, 'x') && !wsap_vim_reads_register(&other, 'R'));
+        wsap_vim_destroy(&other);
+    }
     free(copy);
     wsap_vim_destroy(&v);
     editor_document_destroy(doc);
@@ -647,7 +707,7 @@ static void test_read_only(void)
     send_str(&v, doc, &sel, "jw");
     assert(sel.head == 14);
     send_str(&v, doc, &sel, "yiw");
-    assert(v.yank_len == 4 && !memcmp(v.yank_buf, "four", 4));
+    assert(v.own.length == 4 && !memcmp(v.own.bytes, "four", 4));
     editor_document_set_read_only(doc, false);
     send_str(&v, doc, &sel, "x");
     assert(editor_document_modified(doc));
