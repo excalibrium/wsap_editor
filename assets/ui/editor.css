@@ -228,6 +228,10 @@
 .ide-overlay.ide-search-picker.preview { width: 1050px; }
 .ide-overlay.ide-search-picker.compact { height: 172px; }
 .ide-search-picker .text-input, .ide-search-picker .text-input:focus { width: grow; height: 37px; min-width: 0; flex-shrink: 0; padding: 0 10px; background: transparent; border-radius: 0; border-width: 0; border-bottom-width: 1px; border-color: var(--picker-border); font-family: var(--buffer-family); font-size: 14px; }
+.ide-search-modes { flex-direction: row; width: grow; align-items: center; padding: 3px 6px; gap: 3px; flex-shrink: 0; overflow-x: auto; overflow-y: clip; }
+.ide-search-mode { height: 26px; flex-shrink: 0; border-width: 0; padding: 0 10px; border-radius: 5px; background: transparent; color: var(--muted); font-size: 13px; transition-duration: 110ms; }
+.ide-search-mode:hover { background: var(--control-hover-bg); color: var(--fg); }
+.ide-search-mode.active, .ide-search-mode:focus-visible { background: var(--control-active-bg); color: var(--accent); }
 .ide-picker-results { flex-direction: row; align-items: stretch; width: grow; height: grow; min-height: 0; gap: 4px; padding: 4px 4px 0 4px; overflow: hidden; }
 .ide-picker-results .ide-pane-col { min-width: 0; }
 .ide-picker-footer { flex-direction: row; align-items: center; width: grow; height: 35px; flex-shrink: 0; border-top-width: 1px; border-color: var(--picker-border); padding: 0 6px; }

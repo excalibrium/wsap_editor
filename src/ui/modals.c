@@ -3330,7 +3330,7 @@ static void activate_modal_input(wsap_ide *ide)
         char ph[128];
         modal_placeholder_for(ide, ph, sizeof(ph));
         wui_tk_input_set_placeholder(ide->modal_input, ph);
-        wui_tk_input_set_text(ide->modal_input, "");
+        wui_tk_input_set_text(ide->modal_input, ide->modal_query);
     }
     wsap_modals_refresh(ide);
     if (ide->modal_input) {
@@ -3489,7 +3489,7 @@ static void read_ref_snippet(const wsap_ide *ide, ref_snippet_reader *r,
     ref_snippet_read_file(r, path, line_0based, out, out_cap);
 }
 
-void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
+static void open_modal(wsap_ide *ide, wsap_modal_kind kind, bool keep_query)
 {
     if (!ide) return;
     if (kind == WSAP_MODAL_NONE) {
@@ -3502,6 +3502,7 @@ void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
     }
     wsap_modal_extra *ex = modal_extra_ensure(ide);
     if (!ex) return;
+    cancel_symbol_scan_if_active(ide);
     modal_prepare_open(ide, ex);
     if (kind == WSAP_MODAL_LSP_COMMANDS) {
         ex->lsp_args_payload[0] = '\0';
@@ -3512,13 +3513,18 @@ void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
     ide->prompt_kind = WSAP_PROMPT_NONE;
     ide->keystroke_recording = false;
     ide->modal_kind = kind;
-    ide->modal_query[0] = '\0';
+    if (!keep_query) ide->modal_query[0] = '\0';
     if (modal_is_picker(kind) && kind != WSAP_MODAL_NEW_PROCESS &&
         kind != WSAP_MODAL_REFERENCES) {
         ide->last_picker_kind = kind;
     }
     populate_picker(ide, kind);
     activate_modal_input(ide);
+}
+
+void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
+{
+    open_modal(ide, kind, false);
 }
 
 void wsap_modals_open_references(wsap_ide *ide,
@@ -4487,13 +4493,7 @@ void wsap_modals_close(wsap_ide *ide)
         }
         modal_extra_reset_state(ex);
     }
-    if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) {
-        wsap_symbol_index_cancel(ide->sym_index);
-        wsap_symbol_index_invalidate_files(ide->sym_index);
-    }
-    ide->sym_scanning = false;
-    ide->sym_partial = false;
-    ide->sym_total_matched = 0u;
+    cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
     ide->modal_kind = WSAP_MODAL_NONE;
     ide->prompt_kind = WSAP_PROMPT_NONE;
@@ -5905,6 +5905,51 @@ static void np_tabs_sync_chrome(wsap_ide *ide)
     }
 }
 
+static void select_search_mode(wui_tk_button *button, void *ud)
+{
+    wsap_ide *ide = ud;
+    wsap_modal_kind kind = (wsap_modal_kind)(intptr_t)wui_tk_button_widget(button)->userdata;
+    if (kind == ide->modal_kind) {
+        wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
+    } else if (kind == WSAP_MODAL_NONE) {
+        char query[sizeof(ide->modal_query)];
+        snprintf(query, sizeof(query), "%s", ide->modal_query);
+        wsap_modals_close(ide);
+        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+        if (!ide->dock_search_input) return;
+        if (*query && wui_tk_input_set_text(ide->dock_search_input, query) == WUI_TK_OK)
+            wsap_panels_run_project_search(ide);
+        wui_tk_input_select_all(ide->dock_search_input);
+    } else {
+        open_modal(ide, kind, true);
+    }
+}
+
+static void add_search_modes(wsap_ide *ide)
+{
+    static const struct {
+        wsap_modal_kind kind;
+        const char *label;
+    } modes[] = {
+        { WSAP_MODAL_FILE_FINDER, "Files" },
+        { WSAP_MODAL_NONE, "Find in Files" },
+        { WSAP_MODAL_PROJECT_SYMBOLS, "Symbols" },
+        { WSAP_MODAL_COMMAND_PALETTE, "Commands" },
+    };
+    wui_tk_widget *row = wui_tk_row_new(ide->modal_list);
+    if (!row) return;
+    wui_tk_widget_set_class(row, "ide-search-modes");
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        wui_tk_button *button = wui_tk_button_new(row, modes[i].label);
+        if (!button) continue;
+        wui_tk_widget *widget = wui_tk_button_widget(button);
+        wui_tk_widget_set_class(widget, ide->modal_kind == modes[i].kind
+            ? "ide-search-mode active" : "ide-search-mode");
+        widget->userdata = (void *)(intptr_t)modes[i].kind;
+        wui_tk_button_on_click(button, select_search_mode, ide);
+    }
+}
+
 static void ensure_picker_ui(wsap_ide *ide)
 {
     wsap_modal_extra *ex = modal_extra_ensure(ide);
@@ -5920,6 +5965,11 @@ static void ensure_picker_ui(wsap_ide *ide)
     wsap_ui_clear_children(ide->modal_list);
     wui_tk_widget_set_class(ide->modal_list, "ide-pane-col");
     wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
+
+    if (ide->modal_kind == WSAP_MODAL_FILE_FINDER ||
+        ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS ||
+        ide->modal_kind == WSAP_MODAL_COMMAND_PALETTE)
+        add_search_modes(ide);
 
     if (ide->modal_kind == WSAP_MODAL_LSP_COMMANDS) {
         wui_tk_label *hint = wui_tk_label_new(ide->modal_list, "");

@@ -159,6 +159,21 @@ static void test_replace_confirmation(wsap_ide *ide, wui_tk_surface *surface, co
     expect_file(path, "alpha ALPHA\nbeta\n");
 }
 
+static void select_mode(wsap_ide *ide, const char *name)
+{
+    wui_tk_widget *row = ide->modal_list->first_child;
+    for (wui_tk_widget *b = row->first_child; b; b = b->next_sibling) {
+        wui_tk_str label = wui_tk_widget_text(b);
+        if (label.len != strlen(name) || memcmp(label.data, name, label.len)) continue;
+        wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .action = WUI_TK_UI_KEY_PRESS,
+        }, 3);
+        assert(wui_tk_widget_event(b, &enter));
+        return;
+    }
+    assert(0 && "missing search mode");
+}
+
 static void test_retained_query(wsap_ide *ide, wui_tk_surface *surface, const char *path)
 {
     wui_tk_input *query = ide->dock_search_input;
@@ -184,6 +199,22 @@ static void test_retained_query(wsap_ide *ide, wui_tk_surface *surface, const ch
     submit(surface, query);
     await_results(ide, surface, 1);
     assert(ide->project_hits[0].len == strlen(long_query));
+    test_write_string(path, "xxxx xxxx\nxxxxZ");
+    wsap_modals_open(ide, WSAP_MODAL_FILE_FINDER);
+    wui_tk_ui_event text = wui_tk_ui_event_text("xxxx", 4, 1);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide->modal_input), &text));
+    select_mode(ide, "Symbols");
+    assert(ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS);
+    select_mode(ide, "Commands");
+    assert(ide->modal_kind == WSAP_MODAL_COMMAND_PALETTE && !ide->sym_scanning);
+    select_mode(ide, "Files");
+    assert(!strcmp(ide->modal_query, "xxxx"));
+    assert(!strcmp(wui_tk_input_text(ide->modal_input), "xxxx"));
+    select_mode(ide, "Find in Files");
+    assert(ide->modal_kind == WSAP_MODAL_NONE);
+    assert(ide->focused_dock == WSAP_DOCK_RIGHT && ide->dock_search_input == query);
+    assert(!strcmp(wui_tk_input_text(query), "xxxx"));
+    await_results(ide, surface, 2);
     wsap_ide_close_folder(ide, 0);
     assert(!wsap_project_root_count(ide->project));
     assert(!ide->project_hits && !ide->project_hit_count);

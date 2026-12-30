@@ -250,9 +250,11 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
     /* Capture exact child widget pointer identity in ide.modal_list. */
     assert(ide.modal_list != NULL);
     size_t child_count = wui_tk_widget_child_count(ide.modal_list);
-    assert(child_count == 2u); /* results row and retained footer */
-    wui_tk_widget *footer = wui_tk_widget_child_at(ide.modal_list, 1u);
-    wui_tk_widget *list_w = picker_list_at(&ide, 0);
+    assert(child_count == 3u);
+    wui_tk_widget *modes = ide.modal_list->first_child;
+    assert(wui_tk_widget_child_count(modes) == 4u);
+    wui_tk_widget *footer = ide.modal_list->last_child;
+    wui_tk_widget *list_w = picker_list_at(&ide, 1);
     assert(footer);
 
     /* Build scene for 16,384 items: op count must be O(visible_rows), tiny and bounded. */
@@ -282,8 +284,8 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
 
         /* Zero child widget churn! Exact same pointers every time. */
         assert(wui_tk_widget_child_count(ide.modal_list) == child_count);
-        assert(wui_tk_widget_child_at(ide.modal_list, 1u) == footer);
-        assert(picker_list_at(&ide, 0) == list_w);
+        assert(ide.modal_list->first_child == modes && ide.modal_list->last_child == footer);
+        assert(picker_list_at(&ide, 1) == list_w);
 
         if (strcmp(queries[q], "modals") == 0) {
             assert(count_visible_matches(&ide) == 3u);
@@ -318,8 +320,8 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
     }
     assert(ide.picker_selected == 150u);
     assert(wui_tk_widget_child_count(ide.modal_list) == child_count);
-    assert(wui_tk_widget_child_at(ide.modal_list, 1u) == footer);
-    assert(picker_list_at(&ide, 0) == list_w);
+    assert(ide.modal_list->first_child == modes && ide.modal_list->last_child == footer);
+    assert(picker_list_at(&ide, 1) == list_w);
 
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene.op_count < 250u);
@@ -583,7 +585,7 @@ static void test_picker_and_non_picker_transitions(wui_tk_font_session *fonts)
 
     /* Open picker -> switch to New Process -> switch tabs with zero tab-row churn -> switch to Confirm -> back to picker. */
     wsap_modals_open(&ide, WSAP_MODAL_COMMAND_PALETTE);
-    assert(wui_tk_widget_child_count(ide.modal_list) == 2u);
+    assert(wui_tk_widget_child_count(ide.modal_list) == 3u);
 
     wsap_modals_open(&ide, WSAP_MODAL_NEW_PROCESS);
     assert(wui_tk_widget_child_count(ide.modal_list) == 3u); /* tabs + results + footer */
@@ -637,8 +639,8 @@ static void test_picker_and_non_picker_transitions(wui_tk_font_session *fonts)
 
     /* Reopen Command Palette picker cleanly. */
     wsap_modals_open(&ide, WSAP_MODAL_COMMAND_PALETTE);
-    assert(wui_tk_widget_child_count(ide.modal_list) == 2u);
-    assert(picker_list_at(&ide, 0));
+    assert(wui_tk_widget_child_count(ide.modal_list) == 3u);
+    assert(picker_list_at(&ide, 1));
     wsap_modals_close(&ide);
 
     wsap_ide_destroy(&ide);
@@ -827,7 +829,7 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(wui_tk_surface_dispatch(&surface, &key));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_text(&scene, "login")); /* Unsaved source. */
-    wui_tk_widget *results = wui_tk_widget_child_at(ide.modal_list, 0);
+    wui_tk_widget *results = wui_tk_widget_child_at(ide.modal_list, 1);
     wui_tk_widget *preview = wui_tk_widget_child_at(results, 1);
     assert(preview && !preview->impl.hidden && preview->bounds.width > 300);
     assert(ide.modal_overlay->bounds.width <= 720);
@@ -844,7 +846,7 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
 
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(480, 320));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    wui_tk_widget *footer = wui_tk_widget_child_at(ide.modal_list, 1);
+    wui_tk_widget *footer = ide.modal_list->last_child;
     wui_tk_widget *button = wui_tk_widget_child_at(footer, 0);
     assert(preview->bounds.y + preview->bounds.height <= button->bounds.y);
     assert(button->bounds.y + button->bounds.height <= 320);
