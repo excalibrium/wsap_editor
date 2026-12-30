@@ -1,12 +1,12 @@
-# Find All References Behavior
+# Find All References behavior
 
-This note documents how Visual Studio Code and Zed handle reference searches as of 2026-12-27, and specifies the contract implemented for `WSAP_ACT_EDITOR_FIND_ALL_REFERENCES` (`editor::FindAllReferences`) in `wsap_editor`.
+This specification documents Visual Studio Code and Zed reference search behavior as of 2026-12-27, and defines the contract implemented for `WSAP_ACT_EDITOR_FIND_ALL_REFERENCES` (`editor::FindAllReferences`) in `wsap_editor`.
 
 **Verification scope:** Neither `code` nor `zed` is installed on this host, so the Visual Studio Code and Zed tables cite official documentation, configuration keys, and upstream GitHub issue records rather than local binaries.
 
 ## Visual Studio Code
 
-Visual Studio Code exposes two distinct reference commands with different UI surfaces. Both commands keep the originating caret at the invocation position on empty or multi-result queries instead of silently jumping to the first match.
+Visual Studio Code exposes two distinct reference commands with different UI surfaces. Both commands preserve the originating caret at the invocation position on empty or multi-result queries instead of silently jumping to the first match.
 
 | Command | Default keybinding | Setting | Presentation |
 |---|---|---|---|
@@ -14,9 +14,9 @@ Visual Studio Code exposes two distinct reference commands with different UI sur
 | Go to References (`editor.action.goToReferences`) | `Shift+F12` | `editor.gotoLocation.multipleReferences` (defaults to `"peek"`; alternatives `"goto"` and `"gotoAndPeek"`) | Inline peek widget beneath the caret line with a result tree and code preview |
 | Peek References (`editor.action.referenceSearch.trigger`) | `Shift+F12` (legacy command ID) | `editor.gotoLocation.multipleReferences` | Inline peek widget or References view depending on `references.preferredLocation` |
 
-The response count determines navigation behavior as follows:
+The response count determines navigation behavior:
 
-| Result count | Behavior under default settings | Caret movement on invoke |
+| Result count | Behavior under default settings | Caret movement on invocation |
 |---|---|---|
 | 0 references | Displays a `"No references found"` notice or runs `editor.gotoLocation.alternativeReferenceCommand` when configured | None; caret remains at invocation position |
 | 1 reference | `references-view.findReferences` populates the References view without jumping; `editor.action.goToReferences` jumps directly regardless of `editor.gotoLocation.multipleReferences` | None for Find All References; jumps to the single match for Go to References |
@@ -41,10 +41,10 @@ Zed exposes a single `editor::FindAllReferences` action that renders LSP referen
 |---|---|
 | Action name | `editor::FindAllReferences` |
 | Keybinding | `alt-shift-f12` in default keymap, `shift-f12` in VS Code keymap, and `g A` or `g r r` in Vim mode |
-| Fallback integration | `"go_to_definition_fallback": "find_all_references"` falls back to references when definition lookup returns no target |
+| Fallback integration | `"go_to_definition_fallback": "find_all_references"` falls back to references when definition lookup does not return a target |
 | Context lines setting | `excerpt_context_lines` (default `2`) |
 
-The response count determines multibuffer behavior as follows:
+The response count determines multibuffer behavior:
 
 | Result count | Behavior | Caret movement in originating buffer |
 |---|---|---|
@@ -52,13 +52,13 @@ The response count determines multibuffer behavior as follows:
 | 1 reference | Opens a multibuffer tab displaying the single excerpt instead of jumping straight to the file (tracked in `zed-industries/zed#4796`) | Originating file buffer caret is unchanged |
 | Multiple references | Opens a multibuffer tab grouping all matching excerpts by file | Originating file buffer caret is unchanged |
 
-Inside a reference multibuffer, users move between excerpts with standard cursor movement keys or open the Outline Panel (`ctrl-shift-b` / `cmd-shift-b`) to jump across grouped sections. Running `editor::OpenExcerpts` jumps from the selected excerpt into the standalone file buffer, and `ctrl-w` / `cmd-w` closes the multibuffer tab. Pressing `Escape` leaves sub-modes or restores normal editor focus rather than deleting the multibuffer tab.
+Inside a reference multibuffer, users move between excerpts with standard cursor movement keys or open the Outline Panel (`ctrl-shift-b` / `cmd-shift-b`) to jump across grouped sections. Running `editor::OpenExcerpts` jumps from the selected excerpt into the standalone file buffer, and `ctrl-w` / `cmd-w` closes the multibuffer tab. Pressing `Escape` exits sub-modes or restores normal editor focus rather than deleting the multibuffer tab.
 
-## Comparison and `wsap_editor` Contract
+## Comparison and `wsap_editor` contract
 
-Prior to this change, `WSAP_ACT_EDITOR_FIND_ALL_REFERENCES` reused `lsp_location_cb`, which called `wsap_ide_open_file()` on `resp->locations[0]` and showed a toast reading `"<N> locations found (jumped to first)"`. That behavior contradicted both editors because neither Visual Studio Code's Find All References (`references-view.findReferences`) nor Zed's `editor::FindAllReferences` jumps to the first match by default.
+Previously, `WSAP_ACT_EDITOR_FIND_ALL_REFERENCES` reused `lsp_location_cb`, which called `wsap_ide_open_file()` on `resp->locations[0]` and showed a toast reading `"<N> locations found (jumped to first)"`. That behavior contradicted both editors because neither Visual Studio Code Find All References (`references-view.findReferences`) nor Zed `editor::FindAllReferences` jumps to the first match by default.
 
-| Result count | `wsap_editor` behavior (`WSAP_ACT_EDITOR_FIND_ALL_REFERENCES`) | Caret movement on invoke |
+| Result count | `wsap_editor` behavior (`WSAP_ACT_EDITOR_FIND_ALL_REFERENCES`) | Caret movement on invocation |
 |---|---|---|
 | LSP error | Shows toast `"LSP references request failed"` | None |
 | 0 references (or no convertible file paths) | Shows toast `"No references found"` | None |
@@ -73,10 +73,10 @@ Keyboard and mouse controls in `WSAP_MODAL_REFERENCES` match the shared modal pi
 | `Up` / `Down` / `Ctrl+P` / `Ctrl+N` | Moves selection one row |
 | `PageUp` / `PageDown` | Moves selection ten rows |
 | `Ctrl+Home` / `Ctrl+End` | Jumps to the first or last visible row |
-| `Enter` or row click | Closes the modal and opens the selected reference at its 1-based line and column |
+| `Enter` or clicking a row | Closes the modal and opens the selected reference at its 1-based line and column |
 | `Escape` | Closes the modal and restores focus to the active editor without moving the caret |
 
-Snippets prefer open editor documents (including unsaved edits) before falling back to reading the file from disk, so line numbers stay aligned with active LSP buffers. Opening `WSAP_MODAL_REFERENCES` does not overwrite `ide->last_picker_kind`, so reopening the last picker continues to target user-invoked fuzzy pickers such as Command Palette or File Finder.
+Snippet previews read from open editor documents (including unsaved edits) before falling back to disk, so line numbers remain aligned with active LSP buffers. Opening `WSAP_MODAL_REFERENCES` does not overwrite `ide->last_picker_kind`, so reopening the last picker continues to target user-invoked fuzzy pickers such as Command Palette or File Finder.
 
 ## References
 
