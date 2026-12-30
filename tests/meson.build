@@ -1,5 +1,7 @@
 fs = import('fs')
 
+test('app_version_test', wsap_editor_exe, args: ['--version'])
+
 # Tests set feature-test macros such as _POSIX_C_SOURCE, which hide Darwin
 # extensions like mkdtemp on macOS unless _DARWIN_C_SOURCE is requested.
 test_support_args = system == 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []
