@@ -235,9 +235,16 @@ struct minimap_strip {
     int row_begin, row_end;
 };
 
+/* The 72 logical pixels include two 5-pixel margins. With 0.85 logical
+ * pixels per column, 96 columns cover the content even after rounding. */
+struct minimap_grid {
+    int x[96];
+    uint32_t columns;
+    uint32_t colors[20];
+};
+
 struct minimap_band {
-    int begin, end;
-    uint32_t color;
+    uint8_t begin, end, kind;
 };
 
 /* Retain the bands when a tab is hidden so it can restore its bitmap
@@ -458,6 +465,7 @@ struct wsap_editor_paint_cache {
     uint64_t hl_self_e;
 
     uint64_t minimap_text_rev;
+    struct minimap_grid minimap_grid;
     struct minimap_row *minimap_rows;
     size_t minimap_row_cap;
     struct minimap_strip strips[WSAP_MINIMAP_STRIPS];
@@ -2303,18 +2311,33 @@ static void minimap_fill_band_px(uint32_t *row, int begin, int end, uint32_t col
         row[x] = premul_over_argb32(row[x], color);
 }
 
-static void minimap_line_bands(const wsap_editor_view *view,
-                                         uint32_t li_idx, uint64_t line_start,
-                                         const char *bytes, size_t len,
-                                         struct minimap_row *row, int inner_w,
-                                         float column_w, int min_band_w,
-                                         uint32_t tab_sz, const uint32_t tok_argb[20])
+static void minimap_prepare_grid(wsap_editor_view *view, int width, const wsap_theme *theme)
 {
+    struct minimap_grid *grid = &view->paint_cache->minimap_grid;
+    enum wsap_lang lang = wsap_syntax_lang(view->syntax);
+    for (size_t k = 0; k < sizeof(grid->colors) / sizeof(grid->colors[0]); ++k) {
+        wui_tk_color color = token_color(theme, lang, k);
+        grid->colors[k] = color_to_premul_argb32(wui_tk_color_scale_alpha(color, 0.48f));
+    }
+    float column_w = 0.85f * view->mono.scale;
+    grid->columns = 0;
+    while (grid->columns < sizeof(grid->x) / sizeof(grid->x[0])) {
+        float x = (float)grid->columns * column_w;
+        if (x >= (float)width) break;
+        grid->x[grid->columns++] = (int)x;
+    }
+}
+
+static void minimap_line_bands(const wsap_editor_view *view,
+                               uint32_t li_idx, uint64_t line_start,
+                               const char *bytes, size_t len,
+                               struct minimap_row *row, uint32_t tab_sz)
+{
+    const struct wsap_editor_paint_cache *pc = view->paint_cache;
     struct wsap_tok fallback[64];
     const struct wsap_tok *toks = fallback;
     size_t ntoks = 0;
     if (view->syntax && wsap_syntax_lang(view->syntax) != WSAP_LANG_PLAIN) {
-        const struct wsap_editor_paint_cache *pc = view->paint_cache;
         const struct wsap_tok_cache_slot *slot = &pc->tok_slots[li_idx & WSAP_TOK_CACHE_MASK];
         if (!view->decor && pc->tok_rev == view->parsed_revision &&
             slot->gen == pc->tok_gen && slot->line_idx == li_idx && slot->count < 64) {
@@ -2328,22 +2351,18 @@ static void minimap_line_bands(const wsap_editor_view *view,
     uint32_t vcol = 0u;
     size_t ti = 0u;
     size_t emitted = 0u;
-    bool run_open = false;
-    int run_x0 = 0, run_x1 = 0;
-    uint8_t run_kind = WSAP_TOK_DEFAULT;
-    uint32_t gap_cols = 0u;
-    for (size_t bi = 0u; bi < len && emitted < WSAP_MINIMAP_MAX_BANDS_PER_LINE; ) {
+    uint32_t columns = pc->minimap_grid.columns;
+    struct minimap_band *run = NULL;
+    for (size_t bi = 0u; bi < len && vcol < columns; ) {
         unsigned char c = (unsigned char)bytes[bi];
         if (c == '\t') {
             uint32_t adv = tab_sz - (vcol % tab_sz);
             vcol += adv;
-            gap_cols += adv;
             bi++;
             continue;
         }
         if (c == ' ' || c == '\r') {
             vcol++;
-            gap_cols++;
             bi++;
             continue;
         }
@@ -2352,51 +2371,25 @@ static void minimap_line_bands(const wsap_editor_view *view,
         if (ti < ntoks && bi >= toks[ti].start) {
             tk = toks[ti].kind < 20u ? toks[ti].kind : 0u;
         }
-        int x0 = (int)((float)vcol * column_w);
-        if (x0 >= inner_w) {
-            break;
+        if (!run || tk != run->kind || vcol > (uint32_t)run->end + 1u) {
+            if (emitted == WSAP_MINIMAP_MAX_BANDS_PER_LINE) break;
+            run = &row->bands[emitted++];
+            run->begin = (uint8_t)vcol;
+            run->kind = tk;
         }
-        int x1 = wui_tk_min_i32(inner_w, x0 + min_band_w);
-        if (run_open && tk == run_kind && gap_cols <= 1u) {
-            run_x1 = x1;
-        } else {
-            if (run_open) {
-                row->bands[emitted++] = (struct minimap_band){run_x0, run_x1, tok_argb[run_kind]};
-                if (emitted >= WSAP_MINIMAP_MAX_BANDS_PER_LINE) {
-                    run_open = false;
-                    break;
-                }
-            }
-            run_open = true;
-            run_x0 = x0;
-            run_x1 = x1;
-            run_kind = tk;
-        }
-        gap_cols = 0u;
+        run->end = (uint8_t)(vcol + 1u);
         vcol++;
         if (c < 0x80u) bi += 1u;
         else if ((c & 0xE0u) == 0xC0u) bi += 2u;
         else if ((c & 0xF0u) == 0xE0u) bi += 3u;
         else bi += 4u;
     }
-    if (run_open && emitted < WSAP_MINIMAP_MAX_BANDS_PER_LINE) {
-        row->bands[emitted] = (struct minimap_band){run_x0, run_x1, tok_argb[run_kind]};
-    }
 }
 
 static void minimap_update_rows(wsap_editor_view *view, const struct editor_text *txt,
                                 uint32_t start, uint32_t *begin, uint32_t *end,
-                                int width, uint32_t tab_sz, const wsap_theme *theme,
-                                bool compare)
+                                uint32_t tab_sz, bool compare)
 {
-    uint32_t colors[20];
-    enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-    for (size_t k = 0; k < 20; ++k) {
-        wui_tk_color color = token_color(theme, lang, k);
-        colors[k] = color_to_premul_argb32(wui_tk_color_scale_alpha(color, 0.48f));
-    }
-    float column_w = 0.85f * view->mono.scale;
-    int min_band_w = wui_tk_max_i32(1, editor_px(view, 1));
     uint32_t first = *end, after = 0;
     for (uint32_t i = *begin; i < *end; ++i) {
         struct editor_line line;
@@ -2404,8 +2397,7 @@ static void minimap_update_rows(wsap_editor_view *view, const struct editor_text
         struct minimap_row row = {0};
         const char *p = read_line(txt, start + i, &line, &buffer);
         if (p && line.length) {
-            minimap_line_bands(view, start + i, line.start, p, line.length, &row,
-                               width, column_w, min_band_w, tab_sz, colors);
+            minimap_line_bands(view, start + i, line.start, p, line.length, &row, tab_sz);
         }
         if (buffer.heap) free(buffer.heap);
         struct minimap_row *saved = &view->paint_cache->minimap_rows[i];
@@ -2466,6 +2458,8 @@ static void minimap_image(wui_tk_paint_context *paint, const uint32_t *pixels,
 static void minimap_rasterize(wsap_editor_view *view, int width, int pitch, int band_h,
                               uint32_t begin, uint32_t end)
 {
+    const struct minimap_grid *grid = &view->paint_cache->minimap_grid;
+    int min_band_w = wui_tk_max_i32(1, editor_px(view, 1));
     const size_t row_bytes = (size_t)width * sizeof(uint32_t);
     uint32_t *pixels = view->minimap_pixels + (size_t)begin * pitch * width;
     size_t scanlines = (size_t)(end - begin - 1) * pitch + band_h;
@@ -2477,7 +2471,8 @@ static void minimap_rasterize(wsap_editor_view *view, int width, int pitch, int 
         for (size_t j = 0; j < WSAP_MINIMAP_MAX_BANDS_PER_LINE; ++j) {
             struct minimap_band b = row->bands[j];
             if (!b.end) break;
-            minimap_fill_band_px(dst, b.begin, b.end, b.color);
+            int right = wui_tk_min_i32(width, grid->x[b.end - 1u] + min_band_w);
+            minimap_fill_band_px(dst, grid->x[b.begin], right, grid->colors[b.kind]);
         }
         for (int y = 1; y < band_h; ++y)
             memcpy(dst + (size_t)y * width, dst, row_bytes);
@@ -2639,10 +2634,11 @@ static void draw_minimap(wui_tk_paint_context *paint,
                 if (delta > 0) begin = draw_rows - rows;
                 else end = rows;
             }
+            if (!layout_match || view->minimap_cache_rev == UINT64_MAX)
+                minimap_prepare_grid(view, inner_w, th);
             if (begin < end)
-                minimap_update_rows(view, txt, start_line, &begin, &end, inner_w,
-                                    tab_sz, th, layout_match && !delta &&
-                                    view->minimap_cache_rev != UINT64_MAX);
+                minimap_update_rows(view, txt, start_line, &begin, &end, tab_sz,
+                                    layout_match && !delta && view->minimap_cache_rev != UINT64_MAX);
             if (rebuild) {
                 begin = 0;
                 end = draw_rows;

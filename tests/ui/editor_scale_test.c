@@ -892,6 +892,40 @@ static void check_repaint(wsap_editor_view *view, wui_tk_surface *surface)
     wui_tk_scene_destroy(&after);
 }
 
+static void check_minimap_columns(wui_tk_font_session *fonts)
+{
+    wui_tk_surface surface;
+    wsap_editor_view view;
+    setup_text_view(&view, &surface, fonts);
+    wsap_editor_view_set_show_minimap(&view, true);
+    view.tab_size = 4;
+    char source[256];
+    int n = snprintf(source, sizeof(source), "\t  X  Y\n%*sZ\n%*sQ\n", 72, "", 128, "");
+    assert(n > 0 && (size_t)n < sizeof(source));
+    assert(editor_document_insert(view.doc, 0, source, (size_t)n));
+    const float scales[] = { 1.0f, 1.25f, 1.5f, 2.0f, 3.0f };
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        float scale = scales[i];
+        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(wui_tk_px(scale, 800), wui_tk_px(scale, 400)));
+        check_repaint(&view, &surface);
+        int pitch = view.minimap_pitch * view.minimap_tex_w;
+        int band = wui_tk_px(scale, 1);
+        float step = 0.85f * scale;
+        int a = (int)(6 * step), b = (int)(9 * step), c = (int)(72 * step);
+        assert(c < view.minimap_tex_w);
+        for (int x = 0; x < view.minimap_tex_w; ++x) {
+            bool first = (x >= a && x < a + band) || (x >= b && x < b + band);
+            assert((view.minimap_pixels[x] != 0) == first);
+            assert((view.minimap_pixels[pitch + x] != 0) == (x >= c && x < c + band));
+            assert(!view.minimap_pixels[2 * pitch + x]);
+        }
+    }
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static void check_paint_optimizations(wui_tk_font_session *fonts)
 {
     /* Build a >20 KiB indented C source document so minimap, indent guides, space dots,
@@ -1193,6 +1227,7 @@ int main(void)
     check_viewport_reflow(fonts);
     check_incremental_wrap(fonts);
     check_single_row_edits(fonts);
+    check_minimap_columns(fonts);
     check_paint_optimizations(fonts);
     wui_tk_font_done_session(fonts);
     return 0;
