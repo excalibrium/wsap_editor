@@ -6009,7 +6009,7 @@ static void paint_cached_run(wui_tk_paint_context *paint, const wsap_editor_view
 struct guide_span {
     int x;
     int y0;
-    int y1; /* 0 when the span is empty. */
+    int y1;
     bool active;
 };
 
@@ -6033,7 +6033,7 @@ static void guide_colors(const wsap_indent_guides *guides, const wsap_theme *th,
 }
 
 static void flush_guide(struct wsap_editor_paint_cache *pc, const wsap_editor_view *view,
-                        const wsap_theme *th, struct guide_span *span, uint32_t depth,
+                        const wsap_theme *th, const struct guide_span *span, uint32_t depth,
                         int indent_w, int gw, int max_x)
 {
     const wsap_indent_guides *guides = &view->indent_guides;
@@ -6054,12 +6054,12 @@ static void flush_guide(struct wsap_editor_paint_cache *pc, const wsap_editor_vi
                      (wui_tk_rect2i){ x0, span->y0, x1 - x0, span->y1 - span->y0 },
                      parts[i].color);
     }
-    span->y1 = span->y0 = 0;
 }
 
 /* The indent guides of the rows painted so far. */
 struct guide_run {
     struct guide_span spans[WSAP_GUIDE_MAX_DEPTH];
+    uint32_t count; /* Only spans below count are initialized. */
     struct active_guide active;
     int indent_w;
     int left, right; /* The text area. */
@@ -6071,20 +6071,25 @@ static void extend_guides(struct wsap_editor_paint_cache *pc, const wsap_editor_
                           const wsap_theme *th, struct guide_run *run, uint32_t line, uint32_t depth,
                           float x0, float step, int py, int lh)
 {
-    for (uint32_t d = 0u; d < WSAP_GUIDE_MAX_DEPTH; d++) {
+    if (depth > WSAP_GUIDE_MAX_DEPTH) depth = WSAP_GUIDE_MAX_DEPTH;
+    for (uint32_t d = 0u; d < depth; d++) {
         struct guide_span *span = &run->spans[d];
         int x = (int)(x0 + (float)d * step + 0.5f);
-        if (d >= depth || span->y1 != py || span->x != x) {
-            flush_guide(pc, view, th, span, d, run->indent_w, run->left, run->right);
-            if (d >= depth) continue;
-            *span = (struct guide_span){
-                .x = x, .y0 = py,
-                .active = d == run->active.depth && line >= run->active.first_line &&
-                          line <= run->active.last_line,
-            };
+        if (d >= run->count || span->y1 != py || span->x != x) {
+            if (d < run->count) {
+                flush_guide(pc, view, th, span, d, run->indent_w, run->left, run->right);
+            }
+            span->x = x;
+            span->y0 = py;
+            span->active = d == run->active.depth && line >= run->active.first_line &&
+                           line <= run->active.last_line;
         }
         span->y1 = py + lh;
     }
+    for (uint32_t d = depth; d < run->count; d++) {
+        flush_guide(pc, view, th, &run->spans[d], d, run->indent_w, run->left, run->right);
+    }
+    run->count = depth;
 }
 
 /* Paints the frame of a popup card and clips to its inside. The caller pops the clip. */
@@ -6760,10 +6765,12 @@ measure_viewport:
             }
         }
 
-        struct guide_run guides = {
-            .active = active_guide, .indent_w = (int)((float)tab_sz * space_w + 0.5f),
-            .left = gw, .right = content_right,
-        };
+        struct guide_run guides;
+        guides.count = 0u;
+        guides.active = active_guide;
+        guides.indent_w = (int)((float)tab_sz * space_w + 0.5f);
+        guides.left = gw;
+        guides.right = content_right;
 
         struct wsap_tok tok_fallback[256];
         struct wsap_tok rtoks[256];
@@ -7523,7 +7530,7 @@ measure_viewport:
             sub_start = 0u;
         }
 
-        for (uint32_t d = 0u; d < WSAP_GUIDE_MAX_DEPTH; d++) {
+        for (uint32_t d = 0u; d < guides.count; d++) {
             flush_guide(pcache, view, th, &guides.spans[d], d, guides.indent_w, gw, content_right);
         }
 

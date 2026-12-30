@@ -104,6 +104,13 @@ static void test_spans(struct fixture *f)
     check_guides(f, "x\n\ta\n\t\tb\nx\n", 3u, "0:1-2 1:2-2");
     check_guides(f, "x\ny\n", 0u, "");
 
+    /* A line beyond the guide limit closes all of its spans before a new
+     * shallow block starts. The fixture describes the first eight depths. */
+    char deep[160] = "x\n";
+    memset(deep + 2, '\t', 140);
+    strcpy(deep + 142, "a\nx\n    b\nx\n");
+    check_guides(f, deep, 4u, "0:1-1 1:1-1 2:1-1 3:1-1 4:1-1 5:1-1 6:1-1 7:1-1 0:3-3");
+
     /* A blank line continues the block after it, and never extends the one before it. */
     check_guides(f, "x\n    a\n\n    b\nx\n", 4u, "0:1-3");
     check_guides(f, "x\n    a\n        b\n\n    c\n\nx\n", 6u, "0:1-4 1:2-2");
