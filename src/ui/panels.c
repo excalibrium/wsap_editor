@@ -3289,14 +3289,6 @@ static const char *git_status_badge(uint32_t flags)
     return " ";
 }
 
-static void git_tab_cb(wui_tk_button *btn, void *ud)
-{
-    wsap_ide *ide = ud;
-    ide->git_tab = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
-    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
-    if (ide->dock_history_input) wui_tk_widget_focus(wui_tk_input_widget(ide->dock_history_input));
-}
-
 static git_draft *draft_for_workdir(panel_extra_state *ps, const char *workdir)
 {
     if (!workdir) return NULL;
@@ -3501,11 +3493,32 @@ static void git_expand_btn_cb(wui_tk_button *btn, void *ud)
     wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_GIT);
 }
 
+static bool git_row_key(wsap_ide *ide, const wui_tk_key_event *key)
+{
+    if (!key->pressed || key->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) return false;
+    wsap_action_id action;
+    switch (key->key) {
+    case WUI_TK_UI_KEY_UP: action = WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY; break;
+    case WUI_TK_UI_KEY_DOWN: action = WSAP_ACT_GIT_PANEL_NEXT_ENTRY; break;
+    case WUI_TK_UI_KEY_HOME: action = WSAP_ACT_GIT_PANEL_FIRST_ENTRY; break;
+    case WUI_TK_UI_KEY_END: action = WSAP_ACT_GIT_PANEL_LAST_ENTRY; break;
+    case WUI_TK_UI_KEY_ESCAPE: action = WSAP_ACT_MENU_CANCEL; break;
+    case WUI_TK_UI_KEY_ENTER:
+    case WUI_TK_UI_KEY_KP_ENTER:
+        action = key->mods & WUI_TK_UI_MOD_ALT ? WSAP_ACT_MENU_SECONDARY_CONFIRM : WSAP_ACT_MENU_CONFIRM;
+        break;
+    default: return false;
+    }
+    return wsap_panels_git_list_action(ide, action);
+}
+
 static bool git_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
     git_change_ctx *ctx = ud;
     if (!ctx || !ctx->ide || !ev) return false;
     wsap_ide *ide = ctx->ide;
+    if (ev->kind == WUI_TK_EVENT_FOCUS_IN) wsap_ide_record_dock_focus(ide, widget);
+    if (ev->kind == WUI_TK_EVENT_KEY) return git_row_key(ide, &ev->data.key);
     if (ev->kind == WUI_TK_EVENT_POINTER && ev->data.pointer.kind == WUI_TK_POINTER_PRESS &&
         ev->data.pointer.button == WUI_TK_POINTER_BUTTON_PRIMARY) {
         ctx->pressed = true;
@@ -3524,8 +3537,7 @@ static bool git_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, v
         char rel[PATH_MAX];
         copy_str(rel, sizeof(rel), ctx->rel_path);
         git_remember_status(panel_extra_for(ide), rel, ctx->staged ? 0 : ctx->untracked ? 2 : 1);
-        wsap_ide_open_git_diff(ide, rel, ctx->staged);
-        wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
+        if (!wsap_ide_open_git_diff(ide, rel, ctx->staged)) wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     }
     return true;
 }
@@ -4009,22 +4021,55 @@ void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash)
     }
 }
 
-bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action)
+bool wsap_panels_git_list_action(wsap_ide *ide, wsap_action_id action)
 {
-    wui_tk_widget *row = ide ? ide->dock_git_commit : NULL;
-    if (!row || !wui_tk_widget_has_focus(row)) return false;
+    bool changes = ide && wui_tk_widget_has_focus(ide->dock_git_change);
+    if (!ide || (!changes && !wui_tk_widget_has_focus(ide->dock_git_commit))) return false;
+    switch (action) {
+    case WSAP_ACT_MENU_SELECT_FIRST: action = WSAP_ACT_GIT_PANEL_FIRST_ENTRY; break;
+    case WSAP_ACT_MENU_SELECT_LAST: action = WSAP_ACT_GIT_PANEL_LAST_ENTRY; break;
+    case WSAP_ACT_MENU_SELECT_NEXT: action = WSAP_ACT_GIT_PANEL_NEXT_ENTRY; break;
+    case WSAP_ACT_MENU_SELECT_PREVIOUS: action = WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY; break;
+    case WSAP_ACT_MENU_CANCEL:
+        wui_tk_widget_focus(wui_tk_input_widget(changes ? ide->dock_commit_input : ide->dock_history_input));
+        return true;
+    default: break;
+    }
+    if (changes) {
+        git_change_ctx *ctx = ide->dock_git_change->impl.event_userdata;
+        switch (action) {
+        case WSAP_ACT_GIT_PANEL_FIRST_ENTRY:
+        case WSAP_ACT_GIT_PANEL_LAST_ENTRY:
+        case WSAP_ACT_GIT_PANEL_NEXT_ENTRY:
+        case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY:
+            wsap_panels_git_refresh(ide, action);
+            return true;
+        case WSAP_ACT_MENU_CONFIRM:
+            wsap_ide_open_git_diff(ide, ctx->rel_path, ctx->staged);
+            return true;
+        case WSAP_ACT_MENU_SECONDARY_CONFIRM:
+            if (ctx->deleted) wsap_ide_show_toast(ide, "The file was deleted", NULL);
+            else git_open_file_clicked(NULL, ctx);
+            return true;
+        case WSAP_ACT_WORKSPACE_COPY_PATH:
+        case WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH: {
+            char path[PATH_MAX];
+            join_abs_path(path, sizeof(path), wsap_git_workdir(ide->git), ctx->rel_path);
+            wsap_dispatch_copy_path(ide, path, action == WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH);
+            return true;
+        }
+        default: return false;
+        }
+    }
+    wui_tk_widget *row = ide->dock_git_commit;
     bool reverse = false;
     switch (action) {
-    case WSAP_ACT_MENU_SELECT_FIRST:
     case WSAP_ACT_GIT_PANEL_FIRST_ENTRY: row = row->parent->first_child; break;
-    case WSAP_ACT_MENU_SELECT_LAST:
     case WSAP_ACT_GIT_PANEL_LAST_ENTRY:
         row = row->parent->last_child;
         reverse = true;
         break;
-    case WSAP_ACT_MENU_SELECT_NEXT:
     case WSAP_ACT_GIT_PANEL_NEXT_ENTRY: row = row->next_sibling; break;
-    case WSAP_ACT_MENU_SELECT_PREVIOUS:
     case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY:
         row = row->prev_sibling;
         reverse = true;
@@ -4049,18 +4094,8 @@ static bool git_commit_event(wui_tk_widget *row, const wui_tk_ui_event *ev, void
     wsap_ide *ide = ctx->ide;
     if (ev->kind == WUI_TK_EVENT_FOCUS_IN) {
         wsap_ide_record_dock_focus(ide, row);
-    } else if (ev->kind == WUI_TK_EVENT_KEY && ev->data.key.pressed) {
-        wsap_action_id action;
-        switch (ev->data.key.key) {
-        case WUI_TK_UI_KEY_UP: action = WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY; break;
-        case WUI_TK_UI_KEY_DOWN: action = WSAP_ACT_GIT_PANEL_NEXT_ENTRY; break;
-        case WUI_TK_UI_KEY_HOME: action = WSAP_ACT_GIT_PANEL_FIRST_ENTRY; break;
-        case WUI_TK_UI_KEY_END: action = WSAP_ACT_GIT_PANEL_LAST_ENTRY; break;
-        case WUI_TK_UI_KEY_ENTER:
-        case WUI_TK_UI_KEY_KP_ENTER: action = WSAP_ACT_MENU_CONFIRM; break;
-        default: return false;
-        }
-        return wsap_panels_git_history_action(ide, action);
+    } else if (ev->kind == WUI_TK_EVENT_KEY) {
+        return git_row_key(ide, &ev->data.key);
     } else if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->button != WUI_TK_POINTER_BUTTON_PRIMARY) return false;
@@ -4194,16 +4229,18 @@ static void history_submit(wui_tk_input *in, void *ud)
         wsap_ide_open_commit(ide, ide->git_history_selected);
 }
 
-static bool history_input_key(wui_tk_widget *w, const wui_tk_ui_event *ev, void *ud)
+static bool git_input_key(wui_tk_widget *w, const wui_tk_ui_event *ev, void *ud)
 {
     wsap_ide *ide = ud;
-    if (ev->kind != WUI_TK_EVENT_KEY || !ev->data.key.pressed ||
-        w != wui_tk_input_widget(ide->dock_history_input)) return false;
-    if (ev->data.key.key == WUI_TK_UI_KEY_DOWN && ide->dock_git_commit) {
-        wui_tk_widget_focus(ide->dock_git_commit);
+    if (ev->kind != WUI_TK_EVENT_KEY || !ev->data.key.pressed || ev->data.key.mods) return false;
+    bool history = w == wui_tk_input_widget(ide->dock_history_input);
+    wui_tk_widget *row = history ? ide->dock_git_commit : ide->dock_git_change;
+    if (ev->data.key.key == WUI_TK_UI_KEY_DOWN && row) {
+        wui_tk_widget_focus(row);
+        wui_tk_widget_scroll_into_view(row);
         return true;
     }
-    if (ev->data.key.key == WUI_TK_UI_KEY_ESCAPE && *wui_tk_input_text(ide->dock_history_input)) {
+    if (history && ev->data.key.key == WUI_TK_UI_KEY_ESCAPE && *wui_tk_input_text(ide->dock_history_input)) {
         wui_tk_input_set_text(ide->dock_history_input, "");
         filter_history(ide->dock_history_input, ide);
         return true;
@@ -4267,7 +4304,7 @@ static void build_git_history(wsap_ide *ide, panel_extra_state *ps, wui_tk_widge
     wui_tk_widget_set_tooltip(wui_tk_input_widget(in), "Filter by message, author, or commit ID");
     wui_tk_input_on_change(in, filter_history, ide);
     wui_tk_input_on_submit(in, history_submit, ide);
-    wui_tk_widget_set_key_capture(wui_tk_input_widget(in), history_input_key, ide);
+    wui_tk_widget_set_key_capture(wui_tk_input_widget(in), git_input_key, ide);
     add_panel_action_btn(bar, "Show File History", WSAP_ICON_HISTORY, "ide-icon-btn",
                          "Show File History", wsap_panels_open_file_history, ide);
     ps->history_copy = wui_tk_button_widget(add_svg_btn(ide, bar, "Copy Commit ID", WSAP_ICON_COPY,
@@ -4356,9 +4393,9 @@ static void git_toolbar(wsap_ide *ide, wui_tk_widget *parent)
     wui_tk_widget *tabs = wui_tk_row_new(parent);
     wui_tk_widget_set_class(tabs, "ide-dock-header ide-git-tabs");
     add_btn(tabs, "Changes", ide->git_tab == 0 ? "ide-git-tab active" : "ide-git-tab",
-            git_tab_cb, ide, 0u);
+            dispatch_btn_cb, ide, WSAP_ACT_GIT_PANEL_ACTIVATE_CHANGES_TAB);
     add_btn(tabs, "History", ide->git_tab == 1 ? "ide-git-tab active" : "ide-git-tab",
-            git_tab_cb, ide, 1u);
+            dispatch_btn_cb, ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB);
     wui_tk_widget_set_class(wui_tk_row_new(tabs), "ide-spacer");
     add_panel_action_btn(tabs, "Open Commit Graph", WSAP_ICON_OPEN_IN_TAB, "ide-icon-btn",
                          "Open Commit Graph in Tab", wsap_ide_open_git_graph, ide);
@@ -4402,6 +4439,7 @@ static void git_composer(wsap_ide *ide, panel_extra_state *ps, wui_tk_widget *pa
     if (!ps->active_draft) ps->active_draft = draft_for_workdir(ps, wsap_git_workdir(ide->git));
     ide->dock_commit_input = mount_dock_input(ide, msg, FIELD_COMMIT, "Commit message");
     wui_tk_input_on_submit(ide->dock_commit_input, git_commit_submit_cb, ide);
+    wui_tk_widget_set_key_capture(wui_tk_input_widget(ide->dock_commit_input), git_input_key, ide);
 
     wui_tk_widget *actions = wui_tk_row_new(parent);
     wui_tk_widget_set_class(actions, "ide-git-actions");
@@ -7128,8 +7166,8 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
                            wui_tk_widget_has_focus(body->last_child);
     bool refocus_terminal = active_panel == WSAP_PANEL_TERMINAL && ide->dock_term_view &&
                             wui_tk_widget_has_focus(&ide->dock_term_view->widget);
-    bool refocus_history = active_panel == WSAP_PANEL_GIT &&
-                           wui_tk_widget_has_focus(ide->dock_git_commit);
+    bool refocus_git_row = active_panel == WSAP_PANEL_GIT &&
+        (wui_tk_widget_has_focus(ide->dock_git_commit) || wui_tk_widget_has_focus(ide->dock_git_change));
     wui_tk_vec2i header_scroll = wui_tk_widget_scroll_offset(body->first_child);
     panel_extra_state *ps = panel_extra_for(ide);
     if (ps->terminal_strip && is_descendant(body, ps->terminal_strip)) {
@@ -7297,7 +7335,11 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
     if (refocus_input && is_descendant(body, refocus_input)) wui_tk_widget_focus(refocus_input);
     else if (refocus_input && !active_changed && dock_open) wsap_ide_refocus_dock(ide, dock);
     else if (refocus_terminal && ide->dock_term_view) wui_tk_widget_focus(&ide->dock_term_view->widget);
-    else if (refocus_history && ide->dock_git_commit) wui_tk_widget_focus(ide->dock_git_commit);
+    else if (refocus_git_row) {
+        wui_tk_widget *row = ide->git_tab ? ide->dock_git_commit : ide->dock_git_change;
+        if (row) wui_tk_widget_focus(row);
+        else wsap_ide_refocus_dock(ide, dock);
+    }
     else if (refocus_content) wui_tk_widget_focus(content);
     if (dock == WSAP_DOCK_LEFT && ide->window && ide->modal_kind == WSAP_MODAL_NONE) {
         wui_tk_surface *surf = wui_tk_yasl_ui_surface(ide->window);

@@ -877,7 +877,7 @@ static void test_git_history_and_close(const char *root)
     wui_tk_surface_prepare(&surface);
     assert(graph->graph_view->widget.bounds.height == pane->content_host->bounds.height);
     assert(graph->graph_view->widget.bounds.height > 100);
-    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB, NULL));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_OPEN_COMMIT_GRAPH, NULL));
     assert(wsap_ide_active_tab(&ide) == graph && pane->tab_count == start_count + 2);
     press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
     assert(wsap_ide_active_tab(&ide) == commit && pane->tab_count == start_count + 2);
@@ -1383,6 +1383,68 @@ static void assert_git_selection(wsap_ide *ide, const char *expected, bool stage
     char path[PATH_MAX];
     assert(wsap_panels_git_selected_path(ide, path, sizeof(path), &selected_staged));
     assert(!strcmp(path, expected) && selected_staged == staged);
+}
+
+static void test_git_keyboard(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX], added[PATH_MAX];
+    init_git_fixture(root, "keyboard", repo, file);
+    test_path_join(added, sizeof(added), repo, "new.txt");
+    test_write_string(added, "untracked\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){1220, 760});
+    wsap_ide_open_folder(&ide, repo);
+    wsap_tab *source = wsap_ide_open_file(&ide, file, 1, 1);
+    assert(source);
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
+    wui_tk_input *draft = ide.dock_commit_input;
+    wui_tk_input_set_text(draft, "Keep the draft");
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(wui_tk_widget_has_focus(ide.dock_git_change));
+    assert_git_selection(&ide, "example.txt", false);
+    wui_tk_widget *first = ide.dock_git_change;
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert_git_selection(&ide, "new.txt", false);
+    assert(wui_tk_widget_has_focus(ide.dock_git_change) && !wui_tk_widget_is_focusable(first));
+    assert(wui_tk_color_eq(wui_tk_widget_resolved_style(ide.dock_git_change)->border_color, ide.theme->accent));
+    assert(!wui_tk_color_eq(wui_tk_widget_resolved_style(first)->border_color, ide.theme->accent));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH, NULL));
+    assert(!strcmp(ide.toast_text, "new.txt"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_COPY_PATH, NULL));
+    assert(!strcmp(ide.toast_text, added));
+    press_key(&surface, WUI_TK_UI_KEY_HOME, 0);
+    assert(ide.dock_git_change == first && wui_tk_widget_has_focus(first));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_EXPAND_SELECTED_ENTRY, NULL));
+    assert(wui_tk_widget_has_focus(ide.dock_git_change));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert_git_selection(&ide, "new.txt", false);
+    press_key(&surface, WUI_TK_UI_KEY_ESCAPE, 0);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(draft)));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB, NULL));
+    await_history(&ide, &surface);
+    assert(ide.git_tab == 1 && !ide.dock_git_change && wsap_ide_active_tab(&ide) == source);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_history_input)));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(wui_tk_widget_has_focus(ide.dock_git_commit));
+    press_key(&surface, WUI_TK_UI_KEY_ESCAPE, 0);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide.dock_history_input)));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_CHANGES_TAB, NULL));
+    assert(!ide.git_tab && !ide.dock_git_commit && ide.dock_commit_input == draft);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(draft)));
+    assert(!strcmp(wui_tk_input_text(draft), "Keep the draft"));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, WUI_TK_UI_MOD_ALT);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, added));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FOCUS_CHANGES, NULL));
+    assert(wui_tk_widget_has_focus(ide.dock_git_change));
+    press_key(&surface, WUI_TK_UI_KEY_UP, 0);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    check_clean_diff(&ide, "modified");
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
 }
 
 static void test_git_remote_buttons(const char *root)
@@ -2348,6 +2410,7 @@ int main(void)
 #ifdef WSAP_HAS_LIBGIT2
     test_git_history_and_close(root);
     test_git_discard(root);
+    test_git_keyboard(root);
     test_git_remote_buttons(root);
     test_git_line_selection(root);
     test_git_selection(root);

@@ -5912,6 +5912,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
         case WSAP_FOCUS_GIT_PANEL:
             flags_buf[nf++] = "GitPanel";
             if (wui_tk_widget_has_focus(ide->dock_git_commit)) flags_buf[nf++] = "HistoryList";
+            if (wui_tk_widget_has_focus(ide->dock_git_change)) flags_buf[nf++] = "ChangesList";
             break;
         case WSAP_FOCUS_OUTLINE_PANEL:
             flags_buf[nf++] = "OutlinePanel";

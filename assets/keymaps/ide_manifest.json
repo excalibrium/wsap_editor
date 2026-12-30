@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 628,
-  "ide_count": 535,
+  "total_union": 629,
+  "ide_count": 536,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -4308,6 +4308,20 @@
       "contexts": [
         "GitPanel"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_GIT_OPEN_COMMIT_GRAPH",
+      "name": "git::OpenCommitGraph",
+      "label": "Git: Open Commit Graph",
+      "namespace": "git",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_GIT_OPEN_LINE_COMMIT",

@@ -222,6 +222,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_GIT_EXPAND_COMMIT_EDITOR, "git::ExpandCommitEditor", "Git: Expand Commit Editor", "git", 7u, false },
     { WSAP_ACT_GIT_FETCH, "git::Fetch", "Git: Fetch", "git", 7u, false },
     { WSAP_ACT_GIT_FORCE_PUSH, "git::ForcePush", "Git: Force Push", "git", 7u, false },
+    { WSAP_ACT_GIT_OPEN_COMMIT_GRAPH, "git::OpenCommitGraph", "Git: Open Commit Graph", "git", 7u, false },
     { WSAP_ACT_GIT_OPEN_LINE_COMMIT, "git::OpenLineCommit", "Git: Open Line Commit", "git", 7u, false },
     { WSAP_ACT_GIT_OPEN_MODIFIED_FILES, "git::OpenModifiedFiles", "Git: Open Modified Files", "git", 7u, false },
     { WSAP_ACT_GIT_POP_CURRENT_STASH, "git::PopCurrentStash", "Git: Pop Current Stash", "git", 7u, false },

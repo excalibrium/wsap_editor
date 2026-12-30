@@ -49,6 +49,7 @@ OWN_ACTIONS = (
     "editor::SortLinesAscending",
     "editor::SortLinesDescending",
     "editor::ToggleFoldRecursive",
+    "git::OpenCommitGraph",
     "git::OpenLineCommit",
     "git::SearchCommits",
     "git::ShowFileHistory",

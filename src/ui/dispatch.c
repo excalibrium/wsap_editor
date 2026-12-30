@@ -2736,7 +2736,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
 
     if (ide->focus_part == WSAP_FOCUS_GIT_PANEL && ide->modal_kind == WSAP_MODAL_NONE &&
-        wsap_panels_git_history_action(ide, id)) {
+        wsap_panels_git_list_action(ide, id)) {
         return true;
     }
 
@@ -4377,14 +4377,16 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
-    case WSAP_ACT_GIT_PANEL_ACTIVATE_CHANGES_TAB:
-        ide->git_tab = 0;
-        wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
-        return true;
-    case WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB:
-        ide->git_tab = 1;
-        wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
+    case WSAP_ACT_GIT_OPEN_COMMIT_GRAPH:
         wsap_ide_open_git_graph(ide);
+        return true;
+    case WSAP_ACT_GIT_PANEL_FOCUS_CHANGES:
+    case WSAP_ACT_GIT_PANEL_ACTIVATE_CHANGES_TAB:
+    case WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB:
+        ide->git_tab = id == WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB;
+        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_GIT);
+        if (id == WSAP_ACT_GIT_PANEL_FOCUS_CHANGES && ide->dock_git_change)
+            wui_tk_widget_focus(ide->dock_git_change);
         return true;
     case WSAP_ACT_GIT_PANEL_COLLAPSE_SELECTED_ENTRY:
         wsap_panels_git_set_selected_expanded(ide, false);
@@ -4397,10 +4399,6 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_GIT_PANEL_NEXT_ENTRY:
     case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY:
         wsap_panels_git_refresh(ide, id);
-        return true;
-    case WSAP_ACT_GIT_PANEL_FOCUS_CHANGES:
-        ide->git_tab = 0;
-        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_GIT);
         return true;
     case WSAP_ACT_GIT_PANEL_FOCUS_EDITOR:
         focus_workspace_editor(ide);

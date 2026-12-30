@@ -119,8 +119,9 @@ void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded);
 void wsap_panels_open_history(wsap_ide *ide, const char *path, const char *filter);
 /* Shows the active file's history and reports documents outside the repository. */
 void wsap_panels_open_file_history(wsap_ide *ide);
-/* Navigate or open the current Git History row. */
-bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action);
+/* Executes a Git list action on the focused change or commit. Returns
+ * false for unrelated commands and when focus is outside both lists. */
+bool wsap_panels_git_list_action(wsap_ide *ide, wsap_action_id action);
 /* Highlight the corresponding History row without taking editor focus. */
 void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash);
 /* Updates the visible change totals for one commit without rebuilding rows. */

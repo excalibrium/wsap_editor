@@ -290,7 +290,7 @@
 .ide-git-toggle:hover { background: var(--control-hover-bg); }
 .ide-git-group-name { width: grow; min-width: 0; color: var(--fg); font-size: 13px; }
 .ide-git-count { font-size: 12px; flex-shrink: 0; padding: 0 7px; margin-right: 4px; background: var(--control-active-bg); border-radius: 9px; color: var(--fg); }
-.ide-git-file { min-height: 28px; padding: 0 2px 0 3px; }
+.ide-git-file { min-height: 28px; padding: 0 2px 0 3px; transition-duration: 0ms; }
 .ide-git-file:checked, .ide-git-file:checked:hover { background: var(--control-active-bg); border-color: var(--accent); }
 .ide-git-chevron { width: 22px; margin-right: 3px; }
 .ide-git-filename { width: grow; min-width: 0; margin-right: 6px; color: var(--fg); font-size: 14px; }
