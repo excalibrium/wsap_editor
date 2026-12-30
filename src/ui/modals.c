@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ui/modals.h"
+#include "platform/path.h"
 #include "ui/scrollbar.h"
 
 #ifdef _WIN32
@@ -1525,7 +1526,7 @@ static bool resolve_path(const wsap_ide *ide, const char *input, const char *bas
                          char *out, size_t cap)
 {
     if (!input || !input[0] || !out || cap == 0u) return false;
-    if (input[0] == '/') {
+    if (wsap_path_absolute(input)) {
         int n = snprintf(out, cap, "%s", input);
         return n > 0 && (size_t)n < cap;
     }
@@ -4720,7 +4721,7 @@ static bool confirm_prompt(wsap_ide *ide, char *val)
             *eq = '\0';
             name = val;
             path = eq + 1;
-            char *colon = strchr(path, ':');
+            char *colon = strchr(path + (wsap_drive_path(path) ? 2 : 0), ':');
             if (colon) {
                 *colon = '\0';
                 if (colon[1]) lang = colon + 1;

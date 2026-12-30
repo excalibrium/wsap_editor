@@ -20,7 +20,7 @@ static int fake_server(int argc, char **argv)
 {
     const char *fail = getenv("FAIL"), *log = getenv("LOG"), *token = getenv("TOKEN");
     if (log) {
-        FILE *file = fopen(log, "a");
+        FILE *file = fopen(log, "ab");
         assert(file);
         fprintf(file, "%s|%s\n", argv[argc - 1], token ? token : "");
         fclose(file);
@@ -340,6 +340,10 @@ static void test_states(struct fixture *f)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc >= 2 && !strcmp(argv[1], "--fake")) return fake_server(argc, argv);
     struct fixture f = {0};
     char folder[PATH_MAX];

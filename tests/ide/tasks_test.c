@@ -4,6 +4,7 @@
 #endif
 
 #include "ide/tasks.h"
+#include "platform/program.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -63,7 +64,7 @@ static void test_toolchains(void)
     size_t found = wsap_toolchains_detect(&reg);
     assert(found > 0);
     assert(wsap_toolchains_find(&reg, "cc") != NULL ||
-           wsap_toolchains_find(&reg, "python3") != NULL);
+           wsap_toolchains_find(&reg, WSAP_PYTHON_EXE) != NULL);
     assert(wsap_toolchains_add(&reg, "my-cc", "/usr/bin/cc", "c"));
     const wsap_toolchain *custom = wsap_toolchains_find(&reg, "my-cc");
     assert(custom != NULL && custom->user_defined);
@@ -92,7 +93,7 @@ static void test_notebook(const char *dir)
     assert(nb.cell_count == 2);
 
     assert(wsap_notebook_set_cell_source(&nb, 1, "print(6 * 7)\n"));
-    int rc = wsap_notebook_run_cell(&nb, 1, "python3");
+    int rc = wsap_notebook_run_cell(&nb, 1, WSAP_PYTHON_EXE);
     assert(rc == 0);
     assert(nb.cells[1].execution_count == 1);
     assert(strcmp(nb.cells[1].outputs_text, "42\n") == 0);
@@ -133,7 +134,7 @@ static void test_notebook(const char *dir)
     assert(max_nb.cells[0].execution_count == INT_MAX);
     assert(max_nb.cells[1].execution_count == INT_MAX);
     assert(max_nb.next_exec_count == INT_MAX);
-    assert(wsap_notebook_run_cell(&max_nb, 0, "python3") == 0);
+    assert(wsap_notebook_run_cell(&max_nb, 0, WSAP_PYTHON_EXE) == 0);
     assert(max_nb.next_exec_count == INT_MAX);
     wsap_notebook_free(&max_nb);
 }

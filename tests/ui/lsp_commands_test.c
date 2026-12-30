@@ -157,7 +157,7 @@ static int fake_lsp_server(const char *log_path)
     FILE *log = (log_path && log_path[0]) ? fopen(log_path, "wb") : NULL;
     char buffer[4096];
     ssize_t got = 0;
-    while ((got = read(STDIN_FILENO, buffer, sizeof(buffer))) > 0) {
+    while ((got = read(fileno(stdin), buffer, sizeof(buffer))) > 0) {
         if (log) {
             (void)fwrite(buffer, 1u, (size_t)got, log);
             (void)fflush(log);
@@ -1355,6 +1355,10 @@ static void test_code_action_preview(const char *root, const char *self_exe)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc >= 3 && strcmp(argv[1], "--fake-actions") == 0) {
         return fake_action_server(argv[2]);
     }

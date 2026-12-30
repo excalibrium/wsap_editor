@@ -9,6 +9,8 @@
 #include "editor/position.h"
 #include "ide/glob_internal.h"
 #include "ide/subprocess.h"
+#include "platform/program.h"
+#include "platform/path.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -152,15 +154,19 @@ static void bb_consume(bytebuf *bb, size_t n)
 
 char *wsap_lsp_path_to_uri(const char *path)
 {
-    if (!path || path[0] != '/')
-        return NULL;
+    if (!wsap_path_absolute(path)) return NULL;
+    bool drive = wsap_drive_path(path);
     bytebuf bb = { 0 };
-    if (!bb_append(&bb, "file://", 7))
+    if (!bb_append(&bb, "file:///", drive ? 8 : 7))
         return NULL;
     static const char hex[] = "0123456789ABCDEF";
     for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
         unsigned char c = *p;
-        if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+#ifdef _WIN32
+        if (c == '\\') c = '/';
+#endif
+        if ((c < 128 && isalnum(c)) || c == '/' || c == '-' || c == '_' ||
+            c == '.' || c == '~' || (c == ':' && drive && p == (const unsigned char *)path + 1)) {
             char ch = (char)c;
             if (!bb_append(&bb, &ch, 1)) {
                 free(bb.data);
@@ -187,10 +193,10 @@ static int hex_val(char c)
 
 char *wsap_lsp_uri_to_path(const char *uri)
 {
-    if (!uri || strncmp(uri, "file://", 7) != 0)
+    if (!uri || strncasecmp(uri, "file://", 7) != 0)
         return NULL;
     const char *p = uri + 7;
-    if (strncmp(p, "localhost/", 10) == 0)
+    if (strncasecmp(p, "localhost/", 10) == 0)
         p += 9;
     if (*p != '/')
         return NULL;
@@ -204,6 +210,10 @@ char *wsap_lsp_uri_to_path(const char *uri)
             int hi = hex_val(p[i + 1]);
             int lo = hex_val(p[i + 2]);
             if (hi >= 0 && lo >= 0) {
+                if (!(hi | lo)) {
+                    free(out);
+                    return NULL;
+                }
                 out[oi++] = (char)((hi << 4) | lo);
                 i += 2;
                 continue;
@@ -212,6 +222,7 @@ char *wsap_lsp_uri_to_path(const char *uri)
         out[oi++] = p[i];
     }
     out[oi] = '\0';
+    if (*out == '/' && wsap_drive_path(out + 1)) memmove(out, out + 1, oi);
     return out;
 }
 
@@ -1356,13 +1367,6 @@ static bool path_is_dir(const char *path)
     return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static bool path_is_exec(const char *path)
-{
-    struct stat st;
-    return path && path[0] && stat(path, &st) == 0 && !S_ISDIR(st.st_mode) &&
-           access(path, X_OK) == 0;
-}
-
 static bool path_exists_file(const char *path)
 {
     struct stat st;
@@ -1377,18 +1381,27 @@ bool wsap_python_venv_is_valid(const char *path)
     char *buf = malloc(len + 32u);
     if (!buf)
         return false;
+#ifdef _WIN32
+    snprintf(buf, len + 32u, "%s/Scripts/python.exe", path);
+    bool has_py = wsap_program_file(buf);
+    if (!has_py) {
+        snprintf(buf, len + 32u, "%s/python.exe", path);
+        has_py = wsap_program_file(buf);
+    }
+#else
     snprintf(buf, len + 32u, "%s/bin/python", path);
-    bool has_py = path_is_exec(buf);
+    bool has_py = wsap_program_file(buf);
     if (!has_py) {
         snprintf(buf, len + 32u, "%s/bin/python3", path);
-        has_py = path_is_exec(buf);
+        has_py = wsap_program_file(buf);
     }
+#endif
     bool has_marker = false;
     if (has_py) {
         snprintf(buf, len + 32u, "%s/pyvenv.cfg", path);
         has_marker = path_exists_file(buf);
         if (!has_marker) {
-            snprintf(buf, len + 32u, "%s/bin/activate", path);
+            snprintf(buf, len + 32u, "%s/" WSAP_PYTHON_BIN "/activate", path);
             has_marker = path_exists_file(buf);
         }
         if (!has_marker) {
@@ -1411,13 +1424,13 @@ char *wsap_python_normalize_venv(const char *path)
     while (len > 1u && copy[len - 1u] == '/')
         copy[--len] = '\0';
 
-    /* Accept an interpreter path such as .venv/bin/python or .venv/bin/python3. */
+    /* A selected interpreter and its environment directory name the same venv. */
     if (!path_is_dir(copy)) {
         char *slash = strrchr(copy, '/');
         if (slash && strncmp(slash + 1, "python", 6) == 0) {
             *slash = '\0';
             char *bin_slash = strrchr(copy, '/');
-            if (bin_slash && strcmp(bin_slash + 1, "bin") == 0) {
+            if (bin_slash && strcmp(bin_slash + 1, WSAP_PYTHON_BIN) == 0) {
                 *bin_slash = '\0';
             }
         }
@@ -1681,11 +1694,12 @@ bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_l
     char *venv = NULL, *path = NULL;
     if (python_venv && *python_venv && !strcasecmp(spec->language, "python")) {
         const char *old = getenv("PATH");
-        size_t size = strlen(python_venv) + (old ? strlen(old) : 0) + sizeof("VIRTUAL_ENV=PATH=/bin:");
+        size_t size = strlen(python_venv) + (old ? strlen(old) : 0) + sizeof("VIRTUAL_ENV=PATH=/" WSAP_PYTHON_BIN WSAP_PATH_SEPARATOR);
         venv = malloc(size);
         path = malloc(size);
         if (venv) snprintf(venv, size, "VIRTUAL_ENV=%s", python_venv);
-        if (path) snprintf(path, size, old && *old ? "PATH=%s/bin:%s" : "PATH=%s/bin", python_venv, old);
+        if (path) snprintf(path, size, "PATH=%s/" WSAP_PYTHON_BIN "%s%s", python_venv,
+                           old && *old ? WSAP_PATH_SEPARATOR : "", old ? old : "");
     }
     bool ok = command && env;
     if (ok) {

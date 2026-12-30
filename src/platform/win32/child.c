@@ -1,5 +1,6 @@
 #include "platform/win32/child.h"
 #include "platform/win32/utf.h"
+#include "platform/program.h"
 
 #include <wchar.h>
 
@@ -103,12 +104,28 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
     wchar_t *cwd = needs_cwd ? wsap_wide(spec->cwd) : NULL;
     wchar_t *line = command ? command : command_line(spec->argv);
     wchar_t *env = spec->env_count ? environment(spec->env, spec->env_count) : NULL;
+    wchar_t *image = NULL;
     STARTUPINFOEXW start = {0};
     PROCESS_INFORMATION proc = {0};
     DWORD flags = CREATE_UNICODE_ENVIRONMENT;
     start.StartupInfo.cb = sizeof(STARTUPINFOW);
     HANDLE job = NULL;
     if ((needs_cwd && !cwd) || !line || (spec->env_count && !env)) goto done;
+    if (!command && !strpbrk(spec->argv[0], "/\\")) {
+        /* CreateProcess searches the parent's environment, ignoring a PATH
+         * override passed to a language server. Resolve the image explicitly. */
+        const char *path = NULL;
+        for (size_t i = 0; i < spec->env_count; ++i)
+            if (spec->env[i] && !_strnicmp(spec->env[i], "PATH=", 5)) path = spec->env[i] + 5;
+        char *file = wsap_find_program(spec->argv[0], path);
+        if (!file) {
+            errno = ENOENT;
+            goto done;
+        }
+        image = wsap_wide(file);
+        free(file);
+        if (!image) goto done;
+    }
     if (child) {
         job = CreateJobObjectW(NULL, NULL);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
@@ -141,7 +158,7 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
             flags |= CREATE_NO_WINDOW;
         }
     }
-    if (!CreateProcessW(NULL, line, NULL, NULL, stdio != NULL, flags, env, cwd,
+    if (!CreateProcessW(image, line, NULL, NULL, stdio != NULL, flags, env, cwd,
                         &start.StartupInfo, &proc)) goto failed;
     if (child) {
         if (!AssignProcessToJobObject(job, proc.hProcess) || ResumeThread(proc.hThread) == (DWORD)-1) {
@@ -166,6 +183,7 @@ done:
     if (initialized) DeleteProcThreadAttributeList(start.lpAttributeList);
     free(start.lpAttributeList);
     if (!command) free(line);
+    free(image);
     free(cwd);
     free(env);
     return launched;

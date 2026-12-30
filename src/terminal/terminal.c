@@ -2,6 +2,7 @@
 
 #include "terminal/terminal.h"
 #include "platform/bytes.h"
+#include "platform/path.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1721,7 +1722,9 @@ char *wsap_term_cwd(const struct wsap_term *t)
 {
     if (!t) return NULL;
     char *reported = wsap_vtcore_cwd(t->core);
-    char *cwd = reported && reported[0] == '/' ? dup_cstr(reported) : NULL;
+    const char *path = reported;
+    if (path && path[0] == '/' && wsap_drive_path(path + 1)) ++path;
+    char *cwd = wsap_path_absolute(path) ? dup_cstr(path) : NULL;
     wsap_vtcore_text_free(reported);
     if (!cwd) cwd = wsap_pty_cwd(&t->pty);
     if (!cwd && t->initial_cwd) cwd = dup_cstr(t->initial_cwd);

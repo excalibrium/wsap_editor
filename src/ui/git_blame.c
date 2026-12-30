@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ui/git_blame.h"
+#include "platform/path.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -126,7 +127,7 @@ static const char *blame_path(const wsap_tab *tab, const char *root)
     if (!root || !ev || !ev->doc) return NULL;
     const char *path = editor_document_path(ev->doc);
     if (!path || !*path) return NULL;
-    if (*path != '/') return path;
+    if (!wsap_path_absolute(path)) return path;
     size_t n = strlen(root);
     if (strncmp(path, root, n) || (n > 1 && path[n] != '/')) return NULL;
     path += n;

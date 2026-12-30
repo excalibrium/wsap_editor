@@ -6,6 +6,7 @@
 
 #include "ide/tasks.h"
 #include "ide/subprocess.h"
+#include "platform/program.h"
 #include "ide/project.h"
 #include "ide/settings.h"
 
@@ -140,43 +141,6 @@ static int next_exec_count_step(wsap_notebook *nb)
     if (nb->next_exec_count < INT_MAX)
         nb->next_exec_count++;
     return cur;
-}
-
-static char *find_in_path(const char *name)
-{
-    if (!name || !name[0])
-        return NULL;
-    if (strchr(name, '/')) {
-        struct stat st;
-        if (stat(name, &st) == 0 && !S_ISDIR(st.st_mode) && access(name, X_OK) == 0)
-            return dup_str(name);
-        return NULL;
-    }
-    const char *env = getenv("PATH");
-    if (!env || !env[0])
-        return NULL;
-    size_t nlen = strlen(name);
-    const char *p = env;
-    while (*p) {
-        const char *sep = strchr(p, ':');
-        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
-        if (dlen > 0) {
-            char *cand = malloc(dlen + 1 + nlen + 1);
-            if (!cand)
-                return NULL;
-            memcpy(cand, p, dlen);
-            cand[dlen] = '/';
-            memcpy(cand + dlen + 1, name, nlen + 1);
-            struct stat st;
-            if (stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) && access(cand, X_OK) == 0)
-                return cand;
-            free(cand);
-        }
-        if (!sep)
-            break;
-        p = sep + 1;
-    }
-    return NULL;
 }
 
 void wsap_tasks_init(wsap_task_list *list)
@@ -500,7 +464,10 @@ size_t wsap_toolchains_detect(wsap_toolchain_registry *reg)
         const char *name;
         const char *lang;
     } k_defaults[] = {
-        { "python3", "python" },
+        { WSAP_PYTHON_EXE, "python" },
+#ifdef _WIN32
+        { "cl", "c" },
+#endif
         { "cc", "c" },
         { "clang", "c" },
         { "rustc", "rust" },
@@ -512,7 +479,7 @@ size_t wsap_toolchains_detect(wsap_toolchain_registry *reg)
     };
     size_t added = 0;
     for (size_t i = 0; i < sizeof(k_defaults) / sizeof(k_defaults[0]); i++) {
-        char *resolved = find_in_path(k_defaults[i].name);
+        char *resolved = wsap_find_program(k_defaults[i].name, NULL);
         if (!resolved)
             continue;
         if (push_toolchain(reg, k_defaults[i].name, resolved, k_defaults[i].lang, false))
@@ -1215,7 +1182,7 @@ bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
     if (nb->kernel && nb->kernel->interpreter && nb->kernel->interpreter[0]) {
         interp = dup_str(nb->kernel->interpreter);
     } else if (!nb->language || strcmp(nb->language, "python") == 0) {
-        interp = dup_str("python3");
+        interp = dup_str(WSAP_PYTHON_EXE);
     }
     kernel_stop(nb);
     if (!interp)
@@ -1250,7 +1217,7 @@ int wsap_notebook_run_cell(wsap_notebook *nb, size_t index,
             interp = "/bin/sh";
             flag = "-s";
         } else {
-            interp = "python3";
+            interp = WSAP_PYTHON_EXE;
             is_python = true;
         }
     } else if (strstr(interp, "python")) {

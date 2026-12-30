@@ -2,6 +2,7 @@
 
 #include "ide/config_file.h"
 #include "editor/file.h"
+#include "platform/path.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -36,7 +37,11 @@ bool wsap_config_prepare_path(const char *path)
     if (!path || !*path) return false;
     char *copy = strdup(path);
     if (!copy) return false;
-    for (char *p = copy + 1; *p; ++p) {
+#ifdef _WIN32
+    for (char *p = copy; *p; ++p)
+        if (*p == '\\') *p = '/';
+#endif
+    for (char *p = copy + (wsap_drive_path(copy) ? 3 : 1); *p; ++p) {
         if (*p != '/') continue;
         *p = '\0';
         struct stat st;

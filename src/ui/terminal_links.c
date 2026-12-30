@@ -98,7 +98,10 @@ static void split_location(char *path, wsap_terminal_link *out)
 {
     char *start = strrchr(path, '#');
     bool fragment = start && (start[1] == 'L' || start[1] == 'l');
-    if (!fragment) start = strchr(path, ':');
+    if (!fragment) {
+        char *base = path + (*path == '/');
+        start = strchr(wsap_drive_path(base) ? base + 2 : path, ':');
+    }
     if (!start) return;
     const char *p = start + (fragment ? 2 : 1);
     uint32_t line = 0, col = 0;

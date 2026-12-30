@@ -22,7 +22,11 @@
 
 #include "editor/position.h"
 #include "ide/lsp.h"
+#ifdef _WIN32
+#include "platform/win32/child.h"
+#else
 #include "ide/proc_internal.h"
+#endif
 #include "ide/settings.h"
 #include "../test_support.h"
 
@@ -290,6 +294,18 @@ static void test_uri_conversion(void)
     assert(path != NULL && strcmp(path, "/home/user/a b-\xc3\xa9.c") == 0);
     free(path);
     free(uri);
+    assert(!wsap_lsp_uri_to_path("file:///bad%00file"));
+#ifdef _WIN32
+    uri = wsap_lsp_path_to_uri("D:\\src\\a #b-\xc3\xa9.c");
+    assert(uri && !strcmp(uri, "file:///D:/src/a%20%23b-%C3%A9.c"));
+    path = wsap_lsp_uri_to_path(uri);
+    assert(path && !strcmp(path, "D:/src/a #b-\xc3\xa9.c"));
+    free(path);
+    free(uri);
+    path = wsap_lsp_uri_to_path("file://localhost/C%3A/project/main.c");
+    assert(path && !strcmp(path, "C:/project/main.c"));
+    free(path);
+#endif
     assert(!wsap_lsp_supports_document_highlight(NULL));
     assert(wsap_lsp_document_highlight(NULL, "file:///x.c",
                                        (wsap_lsp_position){ 0, 0 }, NULL, NULL) < 0);
@@ -798,16 +814,30 @@ static void test_server_config(const char *self_exe, const char *root)
 /* A server can end between the check of its pipe and the write. */
 static void test_closed_pipe(void)
 {
+#ifdef _WIN32
+    wsap_pipe pipe = WSAP_NO_PIPE;
+    HANDLE endpoint;
+    assert(wsap_win_pipe_create(&pipe, &endpoint, true));
+    assert(wsap_pipe_write(pipe, "a", 1) == 1);
+    assert(CloseHandle(endpoint));
+    assert(wsap_pipe_write(pipe, "b", 1) < 0 && errno == EPIPE);
+    wsap_pipe_close(&pipe);
+#else
     int fds[2];
     assert(wsap_ide_pipe_cloexec(fds));
     assert(wsap_ide_write_pipe(fds[1], "a", 1) == 1);
     close(fds[0]);
     assert(wsap_ide_write_pipe(fds[1], "b", 1) < 0 && errno == EPIPE);
     close(fds[1]);
+#endif
 }
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
         return fake_lsp_server(argc, argv);
     }

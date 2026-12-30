@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ide/lsp_config.h"
+#include "platform/path.h"
+#include "platform/program.h"
 
 #include <ctype.h>
 #include <limits.h>
@@ -240,7 +242,12 @@ bool wsap_lsp_config_parse(const wsap_lsp_server_spec *spec, const char *path, c
         snprintf(error, error_size, "Out of memory");
         goto fail;
     }
-    if (config->path && strchr(config->path, '/') && *config->path != '/' && strncmp(config->path, "~/", 2)) {
+#ifdef _WIN32
+    for (char *p = config->path; p && *p; ++p)
+        if (*p == '\\') *p = '/';
+#endif
+    if (config->path && strchr(config->path, '/') && !wsap_path_absolute(config->path) &&
+        strncmp(config->path, "~/", 2)) {
         snprintf(error, error_size, "Start the path with / or ~/");
         goto fail;
     }
@@ -301,30 +308,14 @@ char *wsap_lsp_program(const wsap_lsp_server_spec *spec, const struct wsap_lsp_c
     return full;
 }
 
-static bool is_program(const char *path)
-{
-    struct stat info;
-    return !stat(path, &info) && S_ISREG(info.st_mode) && !access(path, X_OK);
-}
-
 bool wsap_lsp_installed(const wsap_lsp_server_spec *spec, const struct wsap_lsp_config *config)
 {
     char *program = wsap_lsp_program(spec, config);
-    bool found = false;
-    if (program && strchr(program, '/')) {
-        /* A relative path would depend on the folder of the editor. */
-        found = *program == '/' && is_program(program);
-    } else if (program) {
-        const char *path = env_value(config, "PATH");
-        if (!path) path = getenv("PATH");
-        while (path && *path && !found) {
-            char full[PATH_MAX];
-            size_t length = strcspn(path, ":");
-            int size = snprintf(full, sizeof(full), "%.*s/%s", (int)length, path, program);
-            found = length && size > 0 && (size_t)size < sizeof(full) && is_program(full);
-            path += length + (path[length] == ':');
-        }
-    }
+    if (!program) return false;
+    bool allowed = !strchr(program, '/') || wsap_path_absolute(program);
+    char *file = allowed ? wsap_find_program(program, env_value(config, "PATH")) : NULL;
+    bool found = file != NULL;
+    free(file);
     free(program);
     return found;
 }

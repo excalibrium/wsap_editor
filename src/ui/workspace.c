@@ -12,6 +12,8 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include "platform/clock.h"
+#include "platform/path.h"
+#include "ide/lsp.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"
 #endif
@@ -4946,7 +4948,7 @@ static bool save_as_version(wsap_ide *ide, wsap_tab *target, const char *path,
     const char *current = editor_document_path(target->editor->doc);
     bool untitled = !current || !*current;
     char resolved[PATH_MAX];
-    if (untitled && path[0] != '/') {
+    if (untitled && !wsap_path_absolute(path)) {
         const char *root = untitled_save_root(ide, target);
         if (root) {
             if (!path_join_name(root, path, resolved, sizeof(resolved))) {
@@ -5963,8 +5965,8 @@ static const char *editor_git_path(const wsap_ide *ide, const wsap_editor_view *
 {
     const char *path = editor_document_path(ev->doc);
     const char *wd = wsap_git_workdir(ide->git);
-    if (!path || !wd || (*path == '/' && !path_is_same_or_descendant(wd, path))) return NULL;
-    if (*path == '/') {
+    if (!path || !wd || (wsap_path_absolute(path) && !path_is_same_or_descendant(wd, path))) return NULL;
+    if (wsap_path_absolute(path)) {
         path += strlen(wd);
         while (*path == '/') path++;
     }
@@ -9953,14 +9955,6 @@ static bool root_key_capture_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev
     return false;
 }
 
-static int hex_digit_val(char c)
-{
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 static bool decode_drop_path_line(const char *line, size_t len, char *out, size_t cap)
 {
     if (!line || !out || cap == 0u) return false;
@@ -9973,35 +9967,20 @@ static bool decode_drop_path_line(const char *line, size_t len, char *out, size_
     }
     if (len == 0u || line[0] == '#') return false;
 
-    const char *src = line;
-    size_t slen = len;
-    if (slen >= 7u && strncasecmp(src, "file://", 7u) == 0) {
-        src += 7u;
-        slen -= 7u;
-        if (slen >= 9u && strncasecmp(src, "localhost", 9u) == 0 &&
-            (slen == 9u || src[9] == '/')) {
-            src += 9u;
-            slen -= 9u;
-        }
-    } else if (src[0] != '/') {
-        return false;
+    if (len >= 7 && !strncasecmp(line, "file://", 7)) {
+        char *uri = strndup(line, len);
+        char *path = wsap_lsp_uri_to_path(uri);
+        free(uri);
+        if (!path) return false;
+        size_t n = strlen(path);
+        if (n < cap) memcpy(out, path, n + 1);
+        free(path);
+        return n < cap;
     }
-
-    size_t oi = 0u;
-    for (size_t i = 0u; i < slen && oi + 1u < cap; i++) {
-        if (src[i] == '%' && i + 2u < slen) {
-            int hi = hex_digit_val(src[i + 1u]);
-            int lo = hex_digit_val(src[i + 2u]);
-            if (hi >= 0 && lo >= 0) {
-                out[oi++] = (char)((hi << 4) | lo);
-                i += 2u;
-                continue;
-            }
-        }
-        out[oi++] = src[i];
-    }
-    out[oi] = '\0';
-    return oi > 0u && out[0] == '/';
+    if (len >= cap) return false;
+    memcpy(out, line, len);
+    out[len] = '\0';
+    return wsap_path_absolute(out);
 }
 
 static void handle_os_drop_files(wsap_ide *ide, wui_tk_str payload, wui_tk_vec2i pos)

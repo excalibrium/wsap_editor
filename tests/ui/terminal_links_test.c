@@ -121,7 +121,8 @@ static void check_links(const char *root, const char *child, const char *target,
     assert(opened.line == 42 && opened.col == 7);
     assert(view.hover_link.end == strlen("src/foo.c:42:7"));
 
-    snprintf(text, sizeof(text), "\033]7;file://localhost%s\007foo.c", child);
+    const char *prefix = child[0] == '/' ? "" : "/";
+    snprintf(text, sizeof(text), "\033]7;file://localhost%s%s\007foo.c", prefix, child);
     output(&term, text);
     click(&view, &surface, 2, 0, WUI_TK_UI_MOD_CTRL);
     assert(opened.files == 2 && !strcmp(opened.target, target) && !opened.line);
@@ -136,8 +137,8 @@ static void check_links(const char *root, const char *child, const char *target,
 
     /* OSC 8 labels, even in TUIs that have requested mouse reporting. */
     snprintf(text, sizeof(text),
-        "\033[?1000h\033]8;;file://%s/caf%%C3%%A9%%20name.py#L7C2\033\\see changes\033]8;;\033\\",
-        child);
+        "\033[?1000h\033]8;;file://%s%s/caf%%C3%%A9%%20name.py#L7C2\033\\see changes\033]8;;\033\\",
+        prefix, child);
     output(&term, text);
     assert(wsap_term_mouse_reporting(&term));
     click(&view, &surface, 8, 0, WUI_TK_UI_MOD_SUPER);
@@ -151,7 +152,7 @@ static void check_links(const char *root, const char *child, const char *target,
     pointer(&view, &surface, WUI_TK_POINTER_MOTION, 4, 0, 0);
     assert(!view.hover_link_valid && !wui_tk_widget_tooltip(&view.widget));
 
-    snprintf(text, sizeof(text), "file://%s:88:2", target);
+    snprintf(text, sizeof(text), "file://%s%s:88:2", prefix, target);
     output(&term, text);
     click(&view, &surface, 6, 0, 0);
     assert(opened.files == 6 && !strcmp(opened.target, target));
