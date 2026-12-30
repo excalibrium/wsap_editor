@@ -2908,6 +2908,14 @@ static wsap_tab *create_file_tab(wsap_ide *ide, const char *path)
     return tab;
 }
 
+static void refresh_git_panel(wsap_ide *ide)
+{
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_GIT);
+    if (!wsap_dock_is_open(ide, dock) || ide->dock_active_panel[dock] != WSAP_PANEL_GIT) return;
+    if (ide->dock_history_input && wsap_history_list_current(ide)) return;
+    wsap_panels_rebuild_slot(ide, dock);
+}
+
 /* Pointer focus can change the active pane without rebuilding the pane tree. */
 static void sync_active_tab(wsap_ide *ide)
 {
@@ -2918,7 +2926,7 @@ static void sync_active_tab(wsap_ide *ide)
     wsap_ide_refresh_git_for_active(ide);
     wsap_ide_ensure_lsp_for_active(ide);
     wsap_panels_rebuild_for(ide, WSAP_PANEL_OUTLINE);
-    wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
+    refresh_git_panel(ide);
     wsap_ide_refresh_active_diagnostics(ide);
     wsap_ide_update_title(ide);
     wsap_ide_update_statusbar(ide);
@@ -7832,10 +7840,7 @@ static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
         if (ide->watch_refresh_git) {
             ide->watch_refresh_git = false;
             wsap_ide_refresh_git_for_active(ide);
-            int git = wsap_ide_dock_of_panel(ide, WSAP_PANEL_GIT);
-            if (git >= 0 && wsap_dock_is_open(ide, git) &&
-                ide->dock_active_panel[git] == WSAP_PANEL_GIT)
-                wsap_panels_rebuild_slot(ide, git);
+            refresh_git_panel(ide);
         }
         changed = true;
     }

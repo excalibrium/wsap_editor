@@ -71,6 +71,19 @@ static void *list_worker(void *data)
     return NULL;
 }
 
+static bool same_head(const struct wsap_history_list *list, const char *root, const char *head)
+{
+    return list && root && !strcmp(root, list->root) && !strcmp(head, list->head);
+}
+
+bool wsap_history_list_current(const wsap_ide *ide)
+{
+    const struct wsap_history_list *list = ide ? ide->history_list : NULL;
+    char head[65];
+    return list && (!atomic_load(&list->ready) || list->error == WSAP_GIT_OK) &&
+           wsap_git_head_id(ide->git, head) && same_head(list, wsap_git_workdir(ide->git), head);
+}
+
 wsap_history_state wsap_history_list_request(wsap_ide *ide, const char *path,
                                              const wsap_git_commit_info **rows, size_t *count)
 {
@@ -81,7 +94,7 @@ wsap_history_state wsap_history_list_request(wsap_ide *ide, const char *path,
     char head[65];
     struct wsap_history_list *list = ide->history_list;
     bool has_head = wsap_git_head_id(ide->git, head);
-    if (list && !strcmp(root, list->root) && !strcmp(head, list->head) &&
+    if (same_head(list, root, head) &&
         !strcmp(path ? path : "", list->path ? list->path : "")) {
         if (!atomic_load(&list->ready)) return WSAP_HISTORY_LOADING;
         list->applied = true;

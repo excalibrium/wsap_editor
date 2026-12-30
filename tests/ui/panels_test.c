@@ -820,13 +820,16 @@ static void test_git_history_and_close(const char *root)
     assert(!strcmp(ide.git_history_selected, first));
     wsap_panels_rebuild_left(&ide);
     assert(wui_tk_widget_has_focus(ide.dock_git_commit));
+    selected_row = ide.dock_git_commit;
     press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
     wsap_tab *commit = check_clean_diff(&ide, "one");
+    assert(ide.dock_git_commit == selected_row);
     assert(!strcmp(commit->commit_hash, first) && !wsap_ide_has_dirty_tabs(&ide));
     snprintf(short_id, sizeof(short_id), "%.7s", first);
     assert(wsap_ide_open_commit(&ide, short_id) == commit);
     assert(pane->tab_count == start_count + 1);
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    assert(ide.dock_git_commit == selected_row);
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_OPEN_LINE_COMMIT, NULL));
     assert(!strcmp(check_clean_diff(&ide, "one")->commit_hash, first));
@@ -888,6 +891,9 @@ static void test_git_history_and_close(const char *root)
      * graph batch has been applied. Neither view should lose its totals. */
     wsap_git_commit_info head = {0};
     assert(wsap_git_commit(ide.git, "Third revision", false, head.hash) == WSAP_GIT_OK);
+    wsap_ide_activate_tab(&ide, pane, 0);
+    await_history(&ide, &surface);
+    assert(find_widget_containing(ide.dock_left_body, "Third revision"));
     wsap_history_clear(&ide);
     wsap_git_commit_info *rows = graph->graph_view->commits;
     rows[0].shortstat = rows[1].shortstat = (wsap_git_shortstat){0};

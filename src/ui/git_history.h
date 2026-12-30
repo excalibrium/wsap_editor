@@ -18,6 +18,10 @@ typedef enum wsap_history_state {
 wsap_history_state wsap_history_list_request(wsap_ide *ide, const char *path,
                                              const wsap_git_commit_info **rows, size_t *count);
 
+/* Returns true if the pending or displayed list still represents the
+ * repository's HEAD. A failed request can be retried on the next refresh. */
+bool wsap_history_list_current(const wsap_ide *ide);
+
 /* Copy known totals immediately, and queue any remaining commits in display order. */
 void wsap_history_request(wsap_ide *ide, wsap_git_commit_info *commits, size_t count);
 /* Returns true until the UI consumes both metadata and change totals. */
