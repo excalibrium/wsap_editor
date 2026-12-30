@@ -58,8 +58,8 @@ size_t editor_diagnostics_count(const struct editor_diagnostics *diagnostics);
 /* Reads one diagnostic. Returns false past the last one. */
 bool editor_diagnostics_get(const struct editor_diagnostics *diagnostics, size_t index,
                             struct editor_diagnostic *diagnostic);
-/* Finds the first diagnostic that holds `offset`. Returns false when none
- * does. */
+/* Returns the first diagnostic covering offset. A zero-length diagnostic
+ * matches only its start. Returns false when no diagnostic matches. */
 bool editor_diagnostics_at(const struct editor_diagnostics *diagnostics, uint64_t offset,
                            struct editor_diagnostic *diagnostic);
 /* The number of diagnostics of one severity. */

@@ -55,11 +55,14 @@ static void test_diagnostics(void)
     assert(strcmp(found.message, "syntax error") == 0 && !found.code);
     struct editor_diagnostics *report = editor_diagnostics_create();
     assert(report);
-    struct editor_diagnostic item = { .source = "clang", .message = "first" };
+    struct editor_diagnostic item = { .range = { 9, 0 }, .source = "clang", .message = "first" };
     assert(editor_diagnostics_add(report, &item));
     assert(!editor_diagnostics_replace_provider(diagnostics, 0, report));
     assert(!editor_diagnostics_replace_provider(report, 1, report));
     assert(editor_diagnostics_replace_provider(diagnostics, 1, report));
+    assert(editor_diagnostics_at(diagnostics, 9, &found));
+    assert(strcmp(found.message, "first") == 0);
+    assert(!editor_diagnostics_at(diagnostics, 10, &found));
     assert(!editor_diagnostics_count(report));
     item.message = "second";
     assert(editor_diagnostics_add(report, &item));

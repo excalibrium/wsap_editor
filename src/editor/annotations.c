@@ -177,8 +177,8 @@ bool editor_diagnostics_at(const struct editor_diagnostics *diagnostics, uint64_
         return false;
     for (size_t i = 0; i < diagnostics->count; i++) {
         const struct editor_diagnostic *item = &diagnostics->items[i].diagnostic;
-        if (offset >= item->range.start &&
-            offset - item->range.start < item->range.length) {
+        if (offset == item->range.start ||
+            (offset > item->range.start && offset - item->range.start < item->range.length)) {
             if (diagnostic)
                 *diagnostic = *item;
             return true;
