@@ -11,6 +11,9 @@ struct editor_text;
 /* Project searches skip files larger than this many bytes. */
 #define WSAP_SEARCH_MAX_FILE_BYTES (8u * 1024u * 1024u)
 
+/* Maximum byte length of a project search preview, excluding the terminator. */
+#define WSAP_SEARCH_PREVIEW_MAX 240u
+
 /* Capacity of the search query history ring buffer. */
 #define WSAP_SEARCH_HISTORY_CAP 32u
 
@@ -44,6 +47,8 @@ typedef struct wsap_project_search_hit {
     uint32_t col;
     uint64_t offset;
     uint32_t len;
+    /* Byte offset of the match within the clipped preview. */
+    uint32_t preview_offset;
     char *preview;
     /* Replace All compares the current text with the version that produced this hit. */
     uint64_t content_hash;

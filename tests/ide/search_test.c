@@ -240,12 +240,29 @@ static void test_dense_project_search(const char *root_base)
             assert(hit->len == 2u - shift);
             size_t start = i > 0u && pos > 120u ? pos - 120u : 0u;
             size_t plen = i == 1u ? 241u - start : 240u;
+            assert(hit->preview_offset == pos - start);
             assert(strlen(hit->preview) == plen);
             assert(memcmp(hit->preview, text + line_start + start, plen) == 0);
         }
         wsap_search_project_hits_free(res.hits, res.count);
     }
     free(text);
+
+    /* Both ends of the raw preview cut through three-byte characters. */
+    char unicode[420];
+    memset(unicode, 'x', sizeof(unicode));
+    memcpy(unicode + 79u, "\xe2\x98\x83", 3);
+    memcpy(unicode + 200u, "token", 5);
+    memcpy(unicode + 321u, "\xe2\x98\x83", 3);
+    test_write_file(path, unicode, sizeof(unicode));
+    wsap_project_search_hit *unicode_hits = NULL;
+    size_t unicode_count = 0;
+    assert(wsap_search_project(root, "token", NULL, 1u, NULL,
+                               &unicode_hits, &unicode_count, NULL, 0u));
+    assert(unicode_count == 1u && unicode_hits[0].preview_offset == 118u);
+    assert(strlen(unicode_hits[0].preview) == 239u);
+    assert(memcmp(unicode_hits[0].preview, unicode + 82u, 239u) == 0);
+    wsap_search_project_hits_free(unicode_hits, unicode_count);
 
     /* A suffix that exceeds the regex match limit must not discard a full result set. */
     test_write_string(path, "@A@A@Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb!");

@@ -25,7 +25,6 @@
 
 #define WSAP_SEARCH_BINARY_PROBE_BYTES 4096u
 #define WSAP_SEARCH_DEFAULT_MAX_HITS 10000u
-#define WSAP_SEARCH_PREVIEW_MAX 240u
 
 static void set_err(char *buf, size_t size, const char *msg)
 {
@@ -961,8 +960,7 @@ static inline bool search_cancelled(const project_search_ctx *ctx)
 }
 
 static char *extract_preview(const char *data, size_t len, size_t offset,
-                             line_cursor *cursor,
-                             uint32_t *out_line, uint32_t *out_col)
+                             line_cursor *cursor, wsap_project_search_hit *hit)
 {
     if (offset < cursor->offset) {
         cursor->offset = 0u;
@@ -981,7 +979,6 @@ static char *extract_preview(const char *data, size_t len, size_t offset,
     }
     cursor->offset = offset;
 
-    uint32_t line = cursor->line;
     size_t line_start = cursor->line_start;
     size_t line_end = offset;
     /* A longer suffix cannot change the preview window, even on a minified line. */
@@ -990,21 +987,22 @@ static char *extract_preview(const char *data, size_t len, size_t offset,
     while (line_end < limit && data[line_end] != '\n' && data[line_end] != '\r') {
         line_end++;
     }
-    *out_line = line;
-    *out_col = (uint32_t)(offset - line_start + 1u);
+    hit->line = cursor->line;
+    hit->col = (uint32_t)(offset - line_start + 1u);
 
-    size_t plen = line_end - line_start;
     size_t start = line_start;
-    if (plen > WSAP_SEARCH_PREVIEW_MAX) {
-        if (offset - line_start > WSAP_SEARCH_PREVIEW_MAX / 2u) {
+    if (line_end - line_start > WSAP_SEARCH_PREVIEW_MAX) {
+        if (offset - start > WSAP_SEARCH_PREVIEW_MAX / 2u)
             start = offset - WSAP_SEARCH_PREVIEW_MAX / 2u;
-        }
-        plen = line_end - start;
-        if (plen > WSAP_SEARCH_PREVIEW_MAX) {
-            plen = WSAP_SEARCH_PREVIEW_MAX;
-        }
+        /* Keep both ends on UTF-8 boundaries when clipping a long line. */
+        while (start < offset && (data[start] & 0xc0) == 0x80) start++;
+        if (line_end - start > WSAP_SEARCH_PREVIEW_MAX)
+            line_end = start + WSAP_SEARCH_PREVIEW_MAX;
     }
-    return dup_str_n(data + start, plen);
+    while (line_end > offset && line_end < len && (data[line_end] & 0xc0) == 0x80)
+        line_end--;
+    hit->preview_offset = (uint32_t)(offset - start);
+    return dup_str_n(data + start, line_end - start);
 }
 
 static void search_text(project_search_ctx *ctx, const char *path, const char *buf, size_t got)
@@ -1039,20 +1037,16 @@ static void search_text(project_search_ctx *ctx, const char *path, const char *b
                 ctx->hits = nh;
                 ctx->cap = ncap;
             }
-            uint32_t line = 1u;
-            uint32_t col = 1u;
-            char *preview = extract_preview(buf, got, (size_t)matches[i].start, &lcur,
-                                            &line, &col);
+            wsap_project_search_hit *hit = &ctx->hits[ctx->count];
+            char *preview = extract_preview(buf, got, (size_t)matches[i].start, &lcur, hit);
             char *pdup = dup_str(path);
             if (!preview || !pdup) {
                 free(preview);
                 free(pdup);
                 break;
             }
-            wsap_project_search_hit *hit = &ctx->hits[ctx->count++];
+            ctx->count++;
             hit->path = pdup;
-            hit->line = line;
-            hit->col = col;
             hit->offset = matches[i].start;
             hit->len = (uint32_t)(matches[i].end - matches[i].start);
             hit->preview = preview;

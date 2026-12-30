@@ -29,10 +29,9 @@ static void submit(wui_tk_surface *surface, wui_tk_input *input)
     assert(wui_tk_surface_dispatch(surface, &event));
 }
 
-static void click_field(wui_tk_surface *surface, wui_tk_input *input)
+static void click_widget(wui_tk_surface *surface, wui_tk_widget *widget)
 {
     wui_tk_surface_prepare(surface);
-    wui_tk_widget *widget = wui_tk_input_widget(input);
     wui_tk_rect2i bounds = wui_tk_widget_bounds(widget);
     assert(bounds.width > 0 && bounds.height > 0);
     wui_tk_pointer_event click = {
@@ -44,7 +43,6 @@ static void click_field(wui_tk_surface *surface, wui_tk_input *input)
     click.kind = WUI_TK_POINTER_RELEASE;
     event = wui_tk_ui_event_pointer(click, 4);
     (void)wui_tk_surface_dispatch(surface, &event);
-    assert(wui_tk_widget_has_focus(widget));
 }
 
 static void test_dock_focus(wsap_ide *ide, wui_tk_surface *surface)
@@ -54,7 +52,15 @@ static void test_dock_focus(wsap_ide *ide, wui_tk_surface *surface)
     wui_tk_input *query = ide->dock_search_input;
     wsap_tab *tab = wsap_ide_open_new_file(ide);
     assert(tab && wui_tk_widget_has_focus(&tab->editor->widget));
-    click_field(surface, query);
+    wui_tk_widget *field = wui_tk_input_widget(query);
+    click_widget(surface, field->next_sibling);
+    assert(ide->project_search_opts.case_sensitive && !ide->active_pane->search_opts.case_sensitive);
+    assert(wui_tk_widget_has_focus(field));
+    click_widget(surface, field->next_sibling);
+    assert(!ide->project_search_opts.case_sensitive);
+    wsap_ide_focus_active_content(ide);
+    click_widget(surface, field);
+    assert(wui_tk_widget_has_focus(field));
     assert(ide->focused_dock == WSAP_DOCK_LEFT && ide->focus_part == WSAP_FOCUS_SEARCH_PANEL);
     /* Menu actions can run before any key event reconciles shortcut focus. */
     assert(wsap_panels_invoke_menu(ide, WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE));
@@ -68,7 +74,17 @@ static void test_dock_focus(wsap_ide *ide, wui_tk_surface *surface)
     assert(wui_tk_widget_has_focus(wui_tk_input_widget(query)));
     assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REPLACE, NULL));
     wui_tk_widget *replace = wui_tk_surface_focused(surface);
-    assert(wui_tk_input_of(replace) && replace != wui_tk_input_widget(query));
+    assert(wui_tk_input_of(replace) && replace != field);
+    type_field(surface, wui_tk_input_of(replace), "replacement");
+    click_widget(surface, field->parent->first_child);
+    assert(!replace->parent && wui_tk_widget_has_focus(field));
+    click_widget(surface, field->parent->first_child);
+    assert(wui_tk_widget_has_focus(replace));
+    assert(!strcmp(wui_tk_input_text(wui_tk_input_of(replace)), "replacement"));
+    click_widget(surface, field->parent->first_child);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PANE_DEPLOY_SEARCH, "{\"replace_enabled\":true}"));
+    assert(wui_tk_widget_has_focus(replace));
+    assert(wui_tk_input_command(wui_tk_input_of(replace), WUI_TK_EDIT_UNDO));
     wsap_ide_move_dock_panel(ide, WSAP_PANEL_SEARCH, WSAP_DOCK_RIGHT, 0);
     assert(ide->focused_dock == WSAP_DOCK_RIGHT && wui_tk_widget_has_focus(replace));
     wsap_ide_move_dock_panel(ide, WSAP_PANEL_SEARCH, WSAP_DOCK_LEFT, 1);
@@ -410,7 +426,8 @@ static void test_debug_fields(wsap_ide *ide, wui_tk_surface *surface)
     assert(wui_tk_widget_has_focus(wui_tk_input_widget(console)));
     assert(!strcmp(wui_tk_input_text(watch), "frame.value"));
     wsap_ide_focus_active_content(ide);
-    click_field(surface, watch);
+    click_widget(surface, wui_tk_input_widget(watch));
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(watch)));
     assert(ide->focused_dock == WSAP_DOCK_LEFT && ide->focus_part == WSAP_FOCUS_DEBUG_PANEL);
     submit(surface, watch);
     assert(wsap_dap_watch_count(ide->dap) == 1);

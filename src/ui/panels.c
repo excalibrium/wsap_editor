@@ -512,6 +512,7 @@ typedef struct panel_extra_state {
     bool search_cancelling;
     bool search_cancelled;
     bool search_truncated;
+    bool search_replace_open;
 
     /* Git panel async remote job, collapsible sections, inline hunks, and pending discard payload. */
     wsap_git_async_job *git_job;
@@ -2352,13 +2353,30 @@ static void search_replace_all_confirmed_cb(void *ud)
     wsap_ide_show_toast(ide, msg, NULL);
 }
 
+static void set_project_replace(wsap_ide *ide, panel_extra_state *ps, bool open)
+{
+    if (ps->search_replace_open != open) {
+        ps->search_replace_open = open;
+        wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
+    }
+    wui_tk_widget_focus(wui_tk_input_widget(ps->inputs[open ? FIELD_REPLACE : FIELD_QUERY]));
+}
+
 void wsap_panels_toggle_project_replace(wsap_ide *ide)
 {
     panel_extra_state *ps = panel_extra_for(ide);
     if (!ps || !ide->dock_search_input) return;
-    wui_tk_widget *replace = wui_tk_input_widget(ps->inputs[FIELD_REPLACE]);
-    wui_tk_widget_focus(wui_tk_widget_has_focus(replace)
-                        ? wui_tk_input_widget(ide->dock_search_input) : replace);
+    if (wui_tk_widget_has_focus(wui_tk_input_widget(ps->inputs[FIELD_REPLACE])))
+        wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
+    else
+        set_project_replace(ide, ps, true);
+}
+
+static void search_replace_toggle(wui_tk_button *button, void *ud)
+{
+    (void)button;
+    panel_extra_state *ps = panel_extra_for(ud);
+    if (ps) set_project_replace(ud, ps, !ps->search_replace_open);
 }
 
 void wsap_panels_replace_project_matches(wsap_ide *ide)
@@ -2439,105 +2457,43 @@ static void search_cancel_cb(wui_tk_button *btn, void *ud)
     wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
 }
 
-typedef struct search_opt_ctx {
-    wsap_ide *ide;
-    void (*toggle)(wsap_ide *ide, panel_extra_state *ps);
-} search_opt_ctx;
-
-static void search_toggle_case(wsap_ide *ide, panel_extra_state *ps)
-{
-    (void)ps;
-    ide->project_search_opts.case_sensitive = !ide->project_search_opts.case_sensitive;
-}
-
-static void search_toggle_word(wsap_ide *ide, panel_extra_state *ps)
-{
-    (void)ps;
-    ide->project_search_opts.whole_word = !ide->project_search_opts.whole_word;
-}
-
-static void search_toggle_regex(wsap_ide *ide, panel_extra_state *ps)
-{
-    (void)ps;
-    ide->project_search_opts.regex = !ide->project_search_opts.regex;
-}
-
-static void search_toggle_ignored(wsap_ide *ide, panel_extra_state *ps)
-{
-    (void)ps;
-    ide->project_search_opts.include_ignored = !ide->project_search_opts.include_ignored;
-}
-
-static void search_toggle_filters(wsap_ide *ide, panel_extra_state *ps)
-{
-    (void)ps;
-    ide->project_search_show_filters = !ide->project_search_show_filters;
-}
-
-static void search_toggle_groups(wsap_ide *ide, panel_extra_state *ps)
-{
-    bool next_exp = !ide->project_search_expand_all;
-    ide->project_search_expand_all = next_exp;
-    memset(ps->search_group_collapsed, next_exp ? 0u : 1u,
-           sizeof(ps->search_group_collapsed));
-}
-
 void wsap_panels_toggle_search_results(wsap_ide *ide)
 {
     panel_extra_state *ps = panel_extra_for(ide);
     if (!ps) return;
-    search_toggle_groups(ide, ps);
+    ide->project_search_expand_all = !ide->project_search_expand_all;
+    memset(ps->search_group_collapsed, ide->project_search_expand_all ? 0 : 1,
+           sizeof(ps->search_group_collapsed));
     wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
 }
 
-static void search_opt_click_cb(wui_tk_button *btn, void *ud)
+static void clear_search_clicked(wui_tk_button *button, void *ud)
 {
-    (void)btn;
-    search_opt_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ctx->toggle) {
-        return;
-    }
-    panel_extra_state *ps = panel_extra_for(ctx->ide);
-    if (!ps) {
-        return;
-    }
-    ps->search_cancelled = false;
-    ctx->toggle(ctx->ide, ps);
-    if (ctx->toggle == search_toggle_filters || ctx->toggle == search_toggle_groups)
-        wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_SEARCH);
-    else
-        wsap_panels_run_project_search(ctx->ide);
+    (void)button;
+    wsap_ide *ide = ud;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    clear_project_search(ide, ps);
+    wui_tk_input_set_text(ps->inputs[FIELD_QUERY], "");
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
+    wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
 }
 
-static wui_tk_button *add_search_opt_btn(wui_tk_widget *parent, const char *label,
-                                         wsap_icon_id icon,
-                                         bool active, const char *tooltip,
-                                         void (*toggle)(wsap_ide *ide, panel_extra_state *ps),
-                                         wsap_ide *ide)
+static void search_action_clicked(wui_tk_button *button, void *ud)
 {
-    search_opt_ctx *ctx = calloc(1u, sizeof(*ctx));
-    if (!ctx) {
-        return NULL;
-    }
-    ctx->ide = ide;
-    ctx->toggle = toggle;
-    const char *cls = icon != WSAP_ICON_NONE
-        ? (active ? "ide-icon-btn active" : "ide-icon-btn")
-        : (active ? "ide-btn-accent" : "ide-btn-compact");
-    wui_tk_button *b = add_btn(parent, label, cls, search_opt_click_cb, ctx, 0u);
-    if (!b) {
-        free(ctx);
-        return NULL;
-    }
-    wui_tk_widget *bw = wui_tk_button_widget(b);
-    if (icon != WSAP_ICON_NONE) {
-        wsap_icon_set_button(ide->icon_cache, b, icon);
-    }
-    if (tooltip && tooltip[0]) {
-        wui_tk_widget_set_tooltip(bw, tooltip);
-    }
-    wui_tk_widget_set_destroy_observer(bw, free_ud_cb, ctx);
-    return b;
+    wsap_ide *ide = ud;
+    /* The keyboard shortcut and button must target the same search, even
+     * when the active editor had focus immediately before the click. */
+    wsap_ide_record_dock_focus(ide, wui_tk_button_widget(button));
+    dispatch_btn_cb(button, ide);
+    wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
+}
+
+static void add_search_action(wsap_ide *ide, wui_tk_widget *parent, const char *label,
+                              wsap_icon_id icon, bool active, wsap_action_id action)
+{
+    add_svg_btn(ide, parent, label, icon, active ? "ide-search-opt active" : "ide-search-opt",
+                NULL, search_action_clicked, ide, (uintptr_t)action);
 }
 
 /* Virtualized custom-painted search results list (O(N) grouping, O(visible) paint). */
@@ -2652,6 +2608,40 @@ static wui_tk_vec2f search_view_content_size(const wui_tk_widget *widget)
     return (wui_tk_vec2f){ 0.0f, pad.top + pad.bottom + (float)v->row_count * rh };
 }
 
+static void draw_search_preview(const wui_tk_widget *widget, wui_tk_canvas *canvas,
+                                const wsap_project_search_hit *hit, wui_tk_rect2f box,
+                                float fs, wui_tk_color fg, wui_tk_color highlight)
+{
+    if (!hit->preview || box.width <= 4.0f) return;
+    const char *p = hit->preview;
+    size_t prefix = hit->preview_offset;
+    while (prefix && (*p == ' ' || *p == '\t')) {
+        p++;
+        prefix--;
+    }
+    char line[WSAP_SEARCH_PREVIEW_MAX];
+    size_t len = 0;
+    /* One space per tab preserves the byte offsets of the match. */
+    while (len < sizeof(line) && p[len] && p[len] != '\n' && p[len] != '\r') {
+        line[len] = p[len] == '\t' ? ' ' : p[len];
+        len++;
+    }
+    if (prefix > len || !wui_tk_canvas_push_clip(canvas, box)) return;
+    size_t span = hit->len < len - prefix ? hit->len : len - prefix;
+    float before = panel_measure_text(widget, line, prefix, WUI_TK_FONT_REGULAR, 400u, fs);
+    float width = panel_measure_text(widget, line + prefix, span, WUI_TK_FONT_REGULAR, 400u, fs);
+    width = fmaxf(width, 2.0f);
+    /* Pan only when the match would otherwise disappear behind the right edge. */
+    float shift = fminf(before, fmaxf(0.0f, before + width + fs - box.width));
+    box.x -= shift;
+    box.width += shift;
+    (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){
+        box.x + before, box.y, width, box.height
+    }, highlight);
+    panel_draw_text(canvas, box, line, len, WUI_TK_FONT_REGULAR, 400u, fs, fg);
+    (void)wui_tk_canvas_pop_clip(canvas);
+}
+
 static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     const search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
@@ -2721,7 +2711,7 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
             wsap_icon_for_file(th, gpath, &fid, &fcol);
             panel_draw_icon(canvas, widget, ide, fid, fcol, gpath,
                             (wui_tk_rect2f){ x, y + (rh - 16.0f) * 0.5f, 16.0f, 16.0f });
-            x += 20.0f;
+            x += 24.0f;
 
             char cnt_buf[24];
             int cn = snprintf(cnt_buf, sizeof(cnt_buf), "%u", ge->hit_count);
@@ -2748,7 +2738,7 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
                     if (rel && rel != base && strlen(rel) > blen + 1u) {
                         float bw = panel_measure_text(widget, base, blen,
                                                       WUI_TK_FONT_REGULAR, 500u, fs);
-                        float dir_x = x + bw + 6.0f;
+                        float dir_x = x + bw + 9.0f;
                         float dir_w = (x + name_max_w) - dir_x;
                         if (dir_w > 24.0f) {
                             size_t dlen = strlen(rel) - blen;
@@ -2789,20 +2779,9 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
                     }
                     float prev_x = x + loc_w;
                     float prev_w = (x + max_w) - prev_x;
-                    if (prev_w > 4.0f && h->preview && h->preview[0]) {
-                        const char *p = h->preview;
-                        while (*p == ' ' || *p == '\t') {
-                            p++;
-                        }
-                        char line_buf[256];
-                        size_t plen = sanitize_single_line(p, line_buf, sizeof(line_buf));
-                        if (plen > 0u) {
-                            panel_draw_text(
-                                canvas,
-                                (wui_tk_rect2f){ prev_x, y + text_off_y, prev_w, text_h },
-                                line_buf, plen, WUI_TK_FONT_REGULAR, 400u, fs, fg_col);
-                        }
-                    }
+                    draw_search_preview(widget, canvas, h,
+                        (wui_tk_rect2f){ prev_x, y + text_off_y, prev_w, text_h },
+                        fs, fg_col, th ? th->find_match : wui_tk_rgba(230, 192, 120, 72));
                     (void)wui_tk_canvas_pop_clip(canvas);
                 }
             }
@@ -3034,62 +3013,68 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
     (void)harvest_search_job(ide, ps, false);
+    wui_tk_widget *toolbar = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(toolbar, "ide-panel-toolbar");
+    wui_tk_label *title = wui_tk_label_new(toolbar, "Search");
+    wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-panel-heading");
+    wui_tk_label_set_wrap(title, WUI_TK_LABEL_ELLIPSIS);
+    if (ps->search_running) {
+        wui_tk_button *cancel = add_svg_btn(ide, toolbar,
+            ps->search_cancelling ? "Canceling Search" : "Cancel Search",
+            WSAP_ICON_SEARCH_STOP, NULL, NULL, search_cancel_cb, ide, 0);
+        wui_tk_widget_set_disabled(wui_tk_button_widget(cancel), ps->search_cancelling);
+    } else {
+        add_svg_btn(ide, toolbar, "Run Search", WSAP_ICON_REFRESH, NULL, NULL, search_go_cb, ide, 0);
+    }
+    add_svg_btn(ide, toolbar, "Clear Search Results", WSAP_ICON_CLEAR_ALL,
+                NULL, NULL, clear_search_clicked, ide, 0);
+    bool filtered = ide->project_search_opts.include_ignored ||
+                    *wui_tk_input_text(ps->inputs[FIELD_INCLUDE]) ||
+                    *wui_tk_input_text(ps->inputs[FIELD_EXCLUDE]);
+    add_search_action(ide, toolbar, "Toggle Search Details", WSAP_ICON_FILTER,
+                      ide->project_search_show_filters || filtered, WSAP_ACT_PROJECT_SEARCH_TOGGLE_FILTERS);
+    add_search_action(ide, toolbar, ide->project_search_expand_all ? "Collapse All" : "Expand All",
+                      ide->project_search_expand_all ? WSAP_ICON_COLLAPSE : WSAP_ICON_EXPAND,
+                      false, WSAP_ACT_PROJECT_SEARCH_TOGGLE_ALL_SEARCH_RESULTS);
+
     wui_tk_widget *row = wui_tk_row_new(parent);
-    wui_tk_widget_set_class(row, "ide-search-bar");
-    wui_tk_input *in = mount_dock_input(ide, row, FIELD_QUERY, "Search in project...");
+    wui_tk_widget_set_class(row, "ide-project-query");
+    add_svg_btn(ide, row, ps->search_replace_open ? "Hide Replace" : "Show Replace",
+                ps->search_replace_open ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
+                "ide-icon-btn ide-search-disclosure", NULL, search_replace_toggle, ide, 0);
+    wui_tk_input *in = mount_dock_input(ide, row, FIELD_QUERY, "Search");
     wui_tk_input_on_change(in, search_input_change_cb, ide);
     wui_tk_input_on_submit(in, search_input_submit_cb, ide);
     ide->dock_search_input = in;
-    add_svg_btn(ide, row, "Search", WSAP_ICON_SEARCH, "ide-icon-btn", "Search",
-                search_go_cb, ide, 0u);
-    if (ps->search_running) {
-        add_svg_btn(ide, row, ps->search_cancelling ? "Cancelling Search" : "Cancel Search",
-                    WSAP_ICON_CLOSE, "ide-icon-btn", "Cancel Search",
-                    search_cancel_cb, ide, 0u);
+    add_search_action(ide, row, "Match Case", WSAP_ICON_CASE_SENSITIVE,
+                      ide->project_search_opts.case_sensitive, WSAP_ACT_SEARCH_TOGGLE_CASE_SENSITIVE);
+    add_search_action(ide, row, "Match Whole Word", WSAP_ICON_WHOLE_WORD,
+                      ide->project_search_opts.whole_word, WSAP_ACT_SEARCH_TOGGLE_WHOLE_WORD);
+    add_search_action(ide, row, "Use Regular Expression", WSAP_ICON_REGEX,
+                      ide->project_search_opts.regex, WSAP_ACT_SEARCH_TOGGLE_REGEX);
+
+    if (ps->search_replace_open) {
+        wui_tk_widget *replace = wui_tk_row_new(parent);
+        wui_tk_widget_set_class(replace, "ide-project-query inset");
+        wui_tk_input *replacement = mount_dock_input(ide, replace, FIELD_REPLACE, "Replace");
+        wui_tk_input_on_change(replacement, search_replace_or_filter_change_cb, ide);
+        wui_tk_input_on_submit(replacement, search_replace_submit_cb, ide);
+        add_svg_btn(ide, replace, "Replace All", WSAP_ICON_REPLACE_ALL,
+                    NULL, NULL, search_replace_all_btn_cb, ide, 0);
     }
-
-    wui_tk_widget *repl_row = wui_tk_row_new(parent);
-    wui_tk_widget_set_class(repl_row, "ide-search-bar");
-    wui_tk_input *rin = mount_dock_input(ide, repl_row, FIELD_REPLACE, "Replace with...");
-    wui_tk_input_on_change(rin, search_replace_or_filter_change_cb, ide);
-    wui_tk_input_on_submit(rin, search_replace_submit_cb, ide);
-    add_btn(repl_row, "Replace All", "ide-btn-compact", search_replace_all_btn_cb, ide, 0u);
-
-    wui_tk_widget *opts = wui_tk_row_new(parent);
-    wui_tk_widget_set_class(opts, "ide-dock-header");
-    add_search_opt_btn(opts, "Aa", WSAP_ICON_CASE_SENSITIVE,
-                       ide->project_search_opts.case_sensitive, "Case Sensitive",
-                       search_toggle_case, ide);
-    add_search_opt_btn(opts, "W", WSAP_ICON_WHOLE_WORD,
-                       ide->project_search_opts.whole_word, "Whole Word",
-                       search_toggle_word, ide);
-    add_search_opt_btn(opts, ".*", WSAP_ICON_REGEX,
-                       ide->project_search_opts.regex, "Regular Expression",
-                       search_toggle_regex, ide);
-    add_search_opt_btn(opts, "Ignored", WSAP_ICON_NONE,
-                       ide->project_search_opts.include_ignored, "Include Ignored Files",
-                       search_toggle_ignored, ide);
-
-    wui_tk_widget *view_opts = wui_tk_row_new(parent);
-    wui_tk_widget_set_class(view_opts, "ide-dock-header");
-    add_search_opt_btn(view_opts, "Filters", WSAP_ICON_FILTER,
-                       ide->project_search_show_filters, "Show Include/Exclude Globs",
-                       search_toggle_filters, ide);
-    add_search_opt_btn(view_opts,
-                       ide->project_search_expand_all ? "Collapse All" : "Expand All",
-                       ide->project_search_expand_all ? WSAP_ICON_COLLAPSE : WSAP_ICON_EXPAND,
-                       false, "Toggle File Groups", search_toggle_groups, ide);
-
     if (ide->project_search_show_filters) {
-        wui_tk_widget *inc_row = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(inc_row, "ide-search-bar");
-        wui_tk_input *iin = mount_dock_input(ide, inc_row, FIELD_INCLUDE, "Include (e.g. *.c, *.h)");
+        wui_tk_widget *include = wui_tk_row_new(parent);
+        wui_tk_widget_set_class(include, "ide-project-query inset");
+        wui_tk_input *iin = mount_dock_input(ide, include, FIELD_INCLUDE, "Files to include");
+        wui_tk_widget_set_tooltip(wui_tk_input_widget(iin), "Include files matching globs such as *.c, *.h");
         wui_tk_input_on_change(iin, search_replace_or_filter_change_cb, ide);
-
-        wui_tk_widget *exc_row = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(exc_row, "ide-search-bar");
-        wui_tk_input *ein = mount_dock_input(ide, exc_row, FIELD_EXCLUDE, "Exclude (e.g. build/*, *.o)");
+        wui_tk_widget *exclude = wui_tk_row_new(parent);
+        wui_tk_widget_set_class(exclude, "ide-project-query inset");
+        wui_tk_input *ein = mount_dock_input(ide, exclude, FIELD_EXCLUDE, "Files to exclude");
+        wui_tk_widget_set_tooltip(wui_tk_input_widget(ein), "Exclude files matching globs such as build/*, *.o");
         wui_tk_input_on_change(ein, search_replace_or_filter_change_cb, ide);
+        add_search_action(ide, exclude, "Include Ignored Files", WSAP_ICON_SHOW_IGNORED,
+                          ide->project_search_opts.include_ignored, WSAP_ACT_SEARCH_TOGGLE_INCLUDE_IGNORED);
     }
 
     if (ps->search_running) {
@@ -3098,7 +3083,7 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         assign_left_list(ide, list, WSAP_PANEL_SEARCH);
         wake_panel_async_ticker(ide, ps);
         add_empty_state(list, ps->search_cancelling
-            ? "Cancelling search..." : "Searching across project roots...");
+            ? "Canceling search..." : "Searching across project roots...");
         return;
     }
 
@@ -3123,7 +3108,7 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_widget *list = wui_tk_column_new(parent);
         wui_tk_widget_set_class(list, "ide-scroll-list");
         assign_left_list(ide, list, WSAP_PANEL_SEARCH);
-        add_empty_state(list, "No matches match active filters");
+        add_empty_state(list, "No results for these filters");
         return;
     }
 
@@ -3132,7 +3117,8 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
              visible_hits, visible_hits == 1u ? "" : "s",
              group_count, group_count == 1u ? "" : "s",
              ps->search_truncated ? " (truncated)" : "");
-    add_section_title(parent, summary);
+    wui_tk_label *count = wui_tk_label_new(parent, summary);
+    wui_tk_widget_set_class(wui_tk_label_widget(count), "ide-panel-summary");
 
     if (!wui_tk_widget_add_child(parent, &view->widget)) {
         wui_tk_widget_destroy(&view->widget);

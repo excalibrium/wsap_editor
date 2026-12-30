@@ -141,6 +141,12 @@
 .wsap-notebook-view { width: grow; height: grow; }
 .wsap-git-graph-view { width: grow; height: grow; }
 .ide-search-bar { flex-direction: row; align-items: center; width: grow; padding: 4px 8px; gap: 4px; background: var(--surface); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
+.ide-panel-toolbar { width: grow; flex-direction: row; align-items: center; flex-shrink: 0; min-height: 32px; padding: 2px 7px 2px 11px; gap: 2px; }
+.ide-panel-summary { color: var(--muted); font-size: 13px; padding: 6px 12px; }
+.ide-panel-heading { width: grow; min-width: 0; color: var(--fg); font-size: 13px; }
+.ide-project-query { width: grow; flex-direction: row; flex-shrink: 0; align-items: center; padding: 1px 8px 3px 4px; gap: 4px; }
+.ide-project-query.inset { padding-left: 32px; }
+.ide-project-query .text-input { min-width: 0; width: grow; font-size: 14px; padding: 3px 6px; background: var(--control-bg); }
 .ide-buffer-search { flex-direction: column; align-items: stretch; }
 .ide-search-row { flex-direction: row; align-items: center; width: grow; gap: 4px; flex-shrink: 0; }
 .ide-search-bar .text-input { min-width: 0; width: grow; }
