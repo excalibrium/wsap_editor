@@ -1775,7 +1775,7 @@ static void git_toast_err(wsap_ide *ide, const char *prefix, wsap_git_err err)
     wsap_ide_show_toast(ide, msg, NULL);
 }
 
-static void git_show_blame(wsap_ide *ide)
+static void git_show_blame(wsap_ide *ide, bool open_commit)
 {
     if (!ide || !ide->git || !wsap_ide_active_editor(ide)) {
         wsap_ide_show_toast(ide, "No active Git repository or file", NULL);
@@ -1784,17 +1784,22 @@ static void git_show_blame(wsap_ide *ide)
     wsap_git_blame bl;
     wsap_git_err err = wsap_ide_blame_current_line(ide, &bl);
     if (err == WSAP_GIT_ERR_NOT_FOUND) {
-        if (ide->blame_status_line) wsap_ide_show_toast(ide, NULL, NULL);
+        if (open_commit) wsap_ide_show_toast(ide, "No commit for this line", NULL);
+        else if (ide->blame_status_line) wsap_ide_show_toast(ide, NULL, NULL);
         return;
     }
     if (err) {
         git_toast_err(ide, "Git blame failed", err);
         return;
     }
-    char body[512];
-    snprintf(body, sizeof(body), "%s  %s\n%s", bl.short_hash, bl.author, bl.summary);
-    wsap_ide_show_toast(ide, body, NULL);
-    ide->blame_status_line = bl.line;
+    if (open_commit) {
+        wsap_ide_open_commit(ide, bl.hash);
+    } else {
+        char body[512];
+        snprintf(body, sizeof(body), "%s  %s\n%s", bl.short_hash, bl.author, bl.summary);
+        wsap_ide_show_toast(ide, body, NULL);
+        ide->blame_status_line = bl.line;
+    }
     wsap_git_blame_free(&bl);
 }
 
@@ -4073,8 +4078,15 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         ide->git_commit_expanded = !ide->git_commit_expanded;
         wsap_ide_focus_dock_panel(ide, WSAP_PANEL_GIT);
         return true;
+    case WSAP_ACT_GIT_SEARCH_COMMITS:
+        wsap_panels_open_history(ide, NULL, "");
+        return true;
+    case WSAP_ACT_GIT_SHOW_FILE_HISTORY:
+        wsap_panels_open_file_history(ide);
+        return true;
+    case WSAP_ACT_GIT_OPEN_LINE_COMMIT:
     case WSAP_ACT_GIT_BLAME:
-        git_show_blame(ide);
+        git_show_blame(ide, id == WSAP_ACT_GIT_OPEN_LINE_COMMIT);
         return true;
     case WSAP_ACT_GIT_DIFF:
     case WSAP_ACT_GIT_REVIEW_DIFF: {

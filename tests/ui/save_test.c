@@ -161,6 +161,8 @@ static void test_background_blame(const char *root)
     ide.toast_text[0] = '\0';
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_BLAME, NULL));
     assert(!ide.toast_text[0] && !wsap_blame_get(&ev->blame, 1));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_OPEN_LINE_COMMIT, NULL));
+    assert(wsap_ide_active_tab(&ide) == tab && strstr(ide.toast_text, "No commit"));
     ev->inline_blame_enabled = true;
 
     assert(editor_document_undo(ev->doc, NULL));

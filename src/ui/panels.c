@@ -9178,6 +9178,11 @@ bool wsap_panels_invoke_tab_menu(wsap_ide *ide, wsap_action_id id)
     case WSAP_ACT_PANE_TOGGLE_PIN_TAB:
         wsap_ide_toggle_tab_pin(ide, tab);
         break;
+    case WSAP_ACT_GIT_SHOW_FILE_HISTORY: {
+        const char *path = wsap_editor_git_path(tab->editor, wsap_git_workdir(ide->git));
+        if (path) wsap_panels_open_history(ide, path, "");
+        break;
+    }
     case WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION:
         wsap_dispatch_copy_file_location(ide, tab);
         break;
@@ -9256,7 +9261,7 @@ void wsap_panels_open_editor_context_menu(wsap_ide *ide, wui_tk_vec2i pos)
     if (!ide || !ide->window) {
         return;
     }
-    wui_tk_menu_item items[20] = {
+    wui_tk_menu_item items[22] = {
         MENU_ITEM("Cut", WSAP_ACT_EDITOR_CUT),
         MENU_ITEM("Copy", WSAP_ACT_EDITOR_COPY),
         MENU_ITEM("Paste", WSAP_ACT_EDITOR_PASTE),
@@ -9271,11 +9276,15 @@ void wsap_panels_open_editor_context_menu(wsap_ide *ide, wui_tk_vec2i pos)
         MENU_ITEM("Toggle Comment", WSAP_ACT_EDITOR_TOGGLE_COMMENTS),
         MENU_ITEM("Toggle Breakpoint", WSAP_ACT_EDITOR_TOGGLE_BREAKPOINT),
         MENU_ITEM("Toggle Fold", WSAP_ACT_EDITOR_TOGGLE_FOLD),
-        MENU_ITEM("Blame Hover", WSAP_ACT_EDITOR_BLAME_HOVER),
+        MENU_ITEM("Toggle Inline Blame", WSAP_ACT_EDITOR_BLAME_HOVER),
     };
     int count = 15;
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (tab && tab->path) {
+        if (wsap_editor_git_path(tab->editor, wsap_git_workdir(ide->git))) {
+            items[count++] = (wui_tk_menu_item)MENU_ITEM("Open Line Commit", WSAP_ACT_GIT_OPEN_LINE_COMMIT);
+            items[count++] = (wui_tk_menu_item)MENU_ITEM("Show File History", WSAP_ACT_GIT_SHOW_FILE_HISTORY);
+        }
         if (tab->editor)
             items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy File Location", WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION);
         if (has_ext_ci(tab->path, ".md") || has_ext_ci(tab->path, ".markdown")) {
@@ -9363,6 +9372,8 @@ void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
     int count = 9;
     if (t->path && t->path[0]) {
         items[count++] = (wui_tk_menu_item)MENU_SEP();
+        if (wsap_editor_git_path(t->editor, wsap_git_workdir(ide->git)))
+            items[count++] = (wui_tk_menu_item)MENU_ITEM("Show File History", WSAP_ACT_GIT_SHOW_FILE_HISTORY);
         if (t->editor)
             items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy File Location", WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION);
         items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy Path", WSAP_ACT_WORKSPACE_COPY_PATH);

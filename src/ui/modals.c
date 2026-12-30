@@ -5905,47 +5905,56 @@ static void np_tabs_sync_chrome(wsap_ide *ide)
     }
 }
 
+static const struct {
+    const char *label;
+    wsap_modal_kind picker;
+    wsap_dock_panel_id panel;
+} search_modes[] = {
+    { "Files", WSAP_MODAL_FILE_FINDER, WSAP_PANEL_FILES },
+    { "Find in Files", WSAP_MODAL_NONE, WSAP_PANEL_SEARCH },
+    { "Symbols", WSAP_MODAL_PROJECT_SYMBOLS, WSAP_PANEL_FILES },
+    { "Commands", WSAP_MODAL_COMMAND_PALETTE, WSAP_PANEL_FILES },
+    { "Commits", WSAP_MODAL_NONE, WSAP_PANEL_GIT },
+};
+
 static void select_search_mode(wui_tk_button *button, void *ud)
 {
     wsap_ide *ide = ud;
-    wsap_modal_kind kind = (wsap_modal_kind)(intptr_t)wui_tk_button_widget(button)->userdata;
+    size_t i = (size_t)(uintptr_t)wui_tk_button_widget(button)->userdata;
+    wsap_modal_kind kind = search_modes[i].picker;
     if (kind == ide->modal_kind) {
         wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
-    } else if (kind == WSAP_MODAL_NONE) {
+    } else if (kind != WSAP_MODAL_NONE) {
+        open_modal(ide, kind, true);
+    } else {
         char query[sizeof(ide->modal_query)];
         snprintf(query, sizeof(query), "%s", ide->modal_query);
         wsap_modals_close(ide);
+        if (search_modes[i].panel == WSAP_PANEL_GIT) {
+            wsap_panels_open_history(ide, NULL, query);
+            return;
+        }
         wsap_panels_open_search(ide, NULL);
         if (!ide->dock_search_input) return;
         if (*query && wui_tk_input_set_text(ide->dock_search_input, query) == WUI_TK_OK)
             wsap_panels_run_project_search(ide);
         wui_tk_input_select_all(ide->dock_search_input);
-    } else {
-        open_modal(ide, kind, true);
     }
 }
 
 static void add_search_modes(wsap_ide *ide)
 {
-    static const struct {
-        wsap_modal_kind kind;
-        const char *label;
-    } modes[] = {
-        { WSAP_MODAL_FILE_FINDER, "Files" },
-        { WSAP_MODAL_NONE, "Find in Files" },
-        { WSAP_MODAL_PROJECT_SYMBOLS, "Symbols" },
-        { WSAP_MODAL_COMMAND_PALETTE, "Commands" },
-    };
     wui_tk_widget *row = wui_tk_row_new(ide->modal_list);
     if (!row) return;
     wui_tk_widget_set_class(row, "ide-search-modes");
-    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
-        wui_tk_button *button = wui_tk_button_new(row, modes[i].label);
+    for (size_t i = 0; i < sizeof(search_modes) / sizeof(search_modes[0]); ++i) {
+        if (search_modes[i].panel == WSAP_PANEL_GIT && !ide->git) continue;
+        wui_tk_button *button = wui_tk_button_new(row, search_modes[i].label);
         if (!button) continue;
         wui_tk_widget *widget = wui_tk_button_widget(button);
-        wui_tk_widget_set_class(widget, ide->modal_kind == modes[i].kind
+        wui_tk_widget_set_class(widget, ide->modal_kind == search_modes[i].picker
             ? "ide-search-mode active" : "ide-search-mode");
-        widget->userdata = (void *)(intptr_t)modes[i].kind;
+        widget->userdata = (void *)(uintptr_t)i;
         wui_tk_button_on_click(button, select_search_mode, ide);
     }
 }

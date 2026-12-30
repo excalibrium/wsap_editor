@@ -751,6 +751,30 @@ static void test_git_history_and_close(const char *root)
     assert(pane->tab_count == start_count + 1);
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_OPEN_LINE_COMMIT, NULL));
+    assert(!strcmp(check_clean_diff(&ide, "one")->commit_hash, first));
+    ide.tab_ctx_id = file_tab->id;
+    assert(wsap_panels_invoke_tab_menu(&ide, WSAP_ACT_GIT_SHOW_FILE_HISTORY));
+    await_history(&ide, &surface);
+    assert(wsap_ide_active_tab(&ide) != file_tab && find_widget_with_tooltip(ide.dock_left_body, "example.txt"));
+    wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+    wui_tk_ui_event query = wui_tk_ui_event_text("body", 4, 0);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &query));
+    wui_tk_widget *mode = find_widget_containing(ide.modal_list->first_child, "Commits");
+    wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .action = WUI_TK_UI_KEY_PRESS,
+    }, 3);
+    assert(mode && wui_tk_widget_event(mode, &enter));
+    await_history(&ide, &surface);
+    assert(ide.modal_kind == WSAP_MODAL_NONE && !strcmp(wui_tk_input_text(filter), "body"));
+    assert(!find_widget_with_tooltip(ide.dock_left_body, "Show Repository History"));
+    assert(ide.dock_git_commit && !strcmp(ide.git_history_selected, last));
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(!strcmp(check_clean_diff(&ide, "two")->commit_hash, last));
+    wsap_ide_close_tab(&ide, pane, pane->active_index, false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_SEARCH_COMMITS, NULL));
+    assert(ide.dock_history_input == filter && !*wui_tk_input_text(filter));
 
     assert(editor_document_insert(file_tab->editor->doc, 0, "local", 5));
     assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "Second revision")));
