@@ -232,7 +232,26 @@ int main(void)
         assert(wui_tk_surface_set_root(&surface, NULL));
         check_preview(&surface, ide.theme, fonts, scale);
     }
+    /* A label skips painting when its row shrinks below one line of text. */
+    wui_tk_css_sheet large = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 24, &large));
+    wui_tk_surface_set_sheet(&surface, &large);
+    assert(wui_tk_surface_set_root(&surface, ide.dock_left_body));
+    for (int scale = 1; scale <= 2; scale++) {
+        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(360 * scale, 228 * scale));
+        wui_tk_surface_prepare(&surface);
+        wui_tk_widget *tree = wsap_panels_project_tree(&ide);
+        assert(tree && tree->first_child);
+        for (const wui_tk_widget *row = tree->first_child; row; row = row->next_sibling) {
+            const wui_tk_widget *label = row->last_child;
+            assert(label && label->bounds.height >= label->measured_size.y);
+        }
+    }
+    assert(wui_tk_surface_set_root(&surface, NULL));
     assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&large);
     wui_tk_css_sheet_destroy(&sheet);
     wui_tk_font_done_session(fonts);
     wui_tk_widget_destroy(ide.dock_left_body);
