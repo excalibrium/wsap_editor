@@ -9415,6 +9415,51 @@ void wsap_ide_rebuild_panes(wsap_ide *ide)
     rebuild_panes(ide, false);
 }
 
+struct hidden_cache {
+    wsap_tab *oldest;
+    uint64_t bytes;
+    size_t count;
+};
+
+static void count_cache(struct hidden_cache *cache, wsap_tab *tab, uint64_t bytes)
+{
+    if (!bytes) return;
+    if (!cache->oldest || tab->last_visible < cache->oldest->last_visible)
+        cache->oldest = tab;
+    cache->bytes += bytes;
+    ++cache->count;
+}
+
+/* Each 5K window at scale 2 can keep two full-height minimaps in 3 MiB.
+ * Exclude visible panes and keep the previous editor warm even when its
+ * syntax tree alone exceeds the budget. */
+static void trim_hidden_editors(wsap_ide *ide)
+{
+    uint64_t now = ++ide->pane_generation;
+    for (;;) {
+        struct hidden_cache syntax = {0}, bitmaps = {0};
+        for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
+            wsap_pane *pane = n->pane;
+            for (size_t i = 0; i < pane->tab_count; ++i) {
+                wsap_tab *tab = pane->tabs[i];
+                if (!tab || tab->kind != WSAP_ITEM_EDITOR || !tab->editor) continue;
+                if (i == pane->active_index) {
+                    tab->last_visible = now;
+                    continue;
+                }
+                wsap_editor_view *view = tab->editor;
+                count_cache(&syntax, tab, wsap_syntax_cache_size(view->syntax));
+                count_cache(&bitmaps, tab, view->minimap_pixel_cap * sizeof(*view->minimap_pixels));
+            }
+        }
+        bool drop_tree = syntax.bytes > 16 * 1024 * 1024 && syntax.count > 1;
+        bool drop_pixels = bitmaps.bytes > 3 * 1024 * 1024 && bitmaps.count > 1;
+        if (!drop_tree && !drop_pixels) return;
+        if (drop_tree) wsap_syntax_clear_cache(syntax.oldest->editor->syntax);
+        if (drop_pixels) wsap_editor_view_drop_minimap_bitmap(bitmaps.oldest->editor);
+    }
+}
+
 static void rebuild_panes(wsap_ide *ide, bool activate)
 {
     if (!ide) return;
@@ -9422,6 +9467,7 @@ static void rebuild_panes(wsap_ide *ide, bool activate)
     if (wsap_dnd_is_tracking(ide->dnd) && ide->dnd->payload.kind == WSAP_DND_TAB)
         cancel_drag(ide, ide->dnd->last_tick_ms);
     ide->pane_root = prune_empty_splits(ide, ide->pane_root);
+    trim_hidden_editors(ide);
     if (!ide->panes_host) {
         for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n))
             wsap_buffer_search_attach(ide, n->pane, NULL);

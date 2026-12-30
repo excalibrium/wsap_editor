@@ -760,6 +760,55 @@ static void test_git_history_and_close(const char *root)
 }
 #endif
 
+#ifdef WSAP_HAS_TS_C
+static void test_syntax_across_splits(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "heavy.c");
+    FILE *file = fopen(path, "w");
+    assert(file);
+    for (size_t i = 0; i < 32000; ++i) fputs("int n = 1;\n", file);
+    assert(fclose(file) == 0);
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_tab *left = wsap_ide_open_new_file(&ide);
+    struct wsap_tok tokens[16];
+    const char *line = "int n = 1;";
+    assert(left && wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false));
+    wsap_tab *old = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(old && old->editor);
+    size_t index = ide.active_pane->active_index;
+    wsap_editor_view *editor = old->editor;
+    assert(editor_document_insert(editor->doc, 0, "int n = 1;\n", 11));
+    wsap_editor_view_reparse(editor, true);
+    size_t n = wsap_syntax_tokens_for_line(editor->syntax, 0, 0, 10, line, tokens, 16);
+    assert(n && wsap_syntax_cache_size(editor->syntax) > 16u * 1024u * 1024u);
+
+    wsap_tab *previous = wsap_ide_open_new_file(&ide);
+    assert(previous && wsap_syntax_cache_size(editor->syntax));
+    wsap_tab *visible[] = {left, previous};
+    for (size_t i = 0; i < 2; ++i) {
+        wsap_editor_view *view = visible[i]->editor;
+        assert(editor_document_insert(view->doc, 0, line, 10));
+        wsap_editor_view_set_lang(view, WSAP_LANG_C);
+        wsap_editor_view_reparse(view, true);
+        assert(wsap_syntax_tokens_for_line(view->syntax, 0, 0, 10, line, tokens, 16));
+    }
+    assert(wsap_ide_open_new_file(&ide));
+    assert(!wsap_syntax_cache_size(editor->syntax));
+    assert(wsap_syntax_cache_size(left->editor->syntax));
+    assert(wsap_syntax_cache_size(previous->editor->syntax));
+
+    wsap_ide_activate_tab(&ide, ide.active_pane, index);
+    assert(wsap_ide_active_editor(&ide) == editor);
+    assert(wsap_syntax_tokens_for_line(editor->syntax, 0, 0, 10, line, tokens, 16) == n);
+    assert(editor_document_undo(editor->doc, NULL));
+    assert(!editor_document_modified(editor->doc));
+    wsap_ide_destroy(&ide);
+}
+#endif
+
 static void test_outline_panel_selected_entry_expand_collapse(const char *root)
 {
     char lua_path[PATH_MAX];
@@ -2031,6 +2080,9 @@ int main(void)
     test_git_discard(root);
     test_git_selection(root);
     test_git_drafts(root);
+#endif
+#ifdef WSAP_HAS_TS_C
+    test_syntax_across_splits(root);
 #endif
     test_outline_panel_selected_entry_expand_collapse(root);
     test_settings_nav_collapse_expand_and_state_cleanup();

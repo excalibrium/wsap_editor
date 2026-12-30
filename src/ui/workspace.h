@@ -189,6 +189,7 @@ typedef struct wsap_lsp_doc_request {
 /* One open tab item inside a workspace pane. */
 typedef struct wsap_tab {
     uint64_t id; /* Stable within this window, including across pane moves. */
+    uint64_t last_visible;
     uint64_t preview_source_id, preview_revision;
     size_t preview_count; /* Live previews connected to this editor. */
     struct wsap_outline_state *outline;
@@ -448,7 +449,7 @@ typedef struct wsap_ide {
     wsap_toolchain_registry toolchains;
 
     /* Workspace layout and panes. */
-    uint64_t next_tab_id;
+    uint64_t next_tab_id, pane_generation;
     wsap_pane_node *pane_root;
     wsap_pane *active_pane;
     bool zoomed;
