@@ -3981,27 +3981,112 @@ static const char *ts_read_span(void *payload, uint32_t offset, TSPoint position
     return p;
 }
 
-/* Between ordinary word characters in a C comment or a string fragment,
- * another word cannot open or close a delimiter or extend an escape.
- * Tree-sitter still needs the byte and column shifts in every ancestor. */
-static bool ts_content_edit(struct wsap_syntax *syn, const TSInputEdit *edit)
+enum ts_edit_kind {
+    TS_PARSE_EDIT,
+    TS_SHIFT_CONTENT,
+    TS_CHECK_IDENTIFIER,
+};
+
+/* The old leaf must contain the entire replacement. Between word
+ * characters in a C comment or a string fragment another word cannot
+ * open a delimiter, close one, or extend an escape. */
+static enum ts_edit_kind ts_classify_edit(struct wsap_syntax *syn, const TSInputEdit *edit)
 {
     if (syn->lang != WSAP_LANG_C || !edit->start_byte || edit->new_end_byte >= syn->len ||
         edit->start_point.row != edit->old_end_point.row ||
-        edit->start_point.row != edit->new_end_point.row)
-        return false;
-    size_t n = edit->new_end_byte - edit->start_byte + 2u;
-    if (n > 256) return false;
+        edit->start_point.row != edit->new_end_point.row ||
+        edit->new_end_byte - edit->start_byte > 256)
+        return TS_PARSE_EDIT;
     TSNode node = ts_node_descendant_for_byte_range(ts_tree_root_node(syn->tree),
-                                                     edit->start_byte - 1, edit->old_end_byte + 1);
-    if (ts_node_is_null(node) || ts_node_child_count(node)) return false;
+                                                     edit->start_byte - 1, edit->old_end_byte);
+    if (ts_node_is_null(node) || ts_node_child_count(node)) return TS_PARSE_EDIT;
     const char *type = ts_node_type(node);
-    if (strcmp(type, "comment") && strcmp(type, "string_content")) return false;
+    bool identifier = !strcmp(type, "identifier");
+    if (!identifier && (edit->old_end_byte >= ts_node_end_byte(node) ||
+                        (strcmp(type, "comment") && strcmp(type, "string_content"))))
+        return TS_PARSE_EDIT;
+    size_t n = edit->new_end_byte - edit->start_byte + (identifier ? 1u : 2u);
     const char *bytes = syntax_bytes(syn, edit->start_byte - 1, n);
-    if (!bytes) return false;
+    if (!bytes) return TS_PARSE_EDIT;
     for (size_t i = 0; i < n; ++i)
-        if ((unsigned char)bytes[i] >= 128 || !is_ident_cont(bytes[i])) return false;
-    return true;
+        if ((unsigned char)bytes[i] >= 128 || !is_ident_cont(bytes[i])) return TS_PARSE_EDIT;
+    return identifier ? TS_CHECK_IDENTIFIER : TS_SHIFT_CONTENT;
+}
+
+/* Compare every child, field, and byte range, including punctuation.
+ * The local parse starts at byte zero. Tree-sitter has already shifted
+ * the nodes in the document tree to their new positions. */
+static bool ts_same_function(TSTreeCursor *old, TSTreeCursor *fresh, uint32_t base)
+{
+    for (;;) {
+        TSNode a = ts_tree_cursor_current_node(old);
+        TSNode b = ts_tree_cursor_current_node(fresh);
+        if (ts_node_symbol(a) != ts_node_symbol(b) ||
+            ts_node_start_byte(a) - base != ts_node_start_byte(b) ||
+            ts_node_end_byte(a) - base != ts_node_end_byte(b) ||
+            ts_tree_cursor_current_field_id(old) != ts_tree_cursor_current_field_id(fresh) ||
+            ts_node_child_count(a) != ts_node_child_count(b))
+            return false;
+        if (ts_tree_cursor_goto_first_child(old)) {
+            if (!ts_tree_cursor_goto_first_child(fresh)) return false;
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(old)) {
+            if (!ts_tree_cursor_goto_parent(old)) return true;
+            if (!ts_tree_cursor_goto_parent(fresh)) return false;
+        }
+        if (!ts_tree_cursor_goto_next_sibling(fresh)) return false;
+    }
+}
+
+/* Validating a small top-level function costs less than walking thousands
+ * of unchanged siblings. Parse with the installed C grammar so a new keyword,
+ * type, or literal always takes the normal incremental parse path. */
+static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
+                               bool had_structure)
+{
+    TSNode root = ts_tree_root_node(syn->tree);
+    TSNode fn = ts_node_first_child_for_byte(root, edit->start_byte - 1);
+    if (ts_node_is_null(fn) || ts_node_has_error(fn)) return false;
+    uint32_t start = ts_node_start_byte(fn), end = ts_node_end_byte(fn);
+    uint32_t length = end - start;
+    if (start >= edit->start_byte || edit->new_end_byte >= end ||
+        length > 4096 || length > syn->len / 64 || strcmp(ts_node_type(fn), "function_definition"))
+        return false;
+    const char *bytes = syntax_bytes(syn, start, length);
+    if (!bytes) return false;
+    TSTree *local = ts_parser_parse_string(syn->parser, NULL, bytes, length);
+    if (!local) return false;
+    TSNode unit = ts_tree_root_node(local);
+    bool same = false;
+    if (!ts_node_has_error(unit) && ts_node_child_count(unit) == 1) {
+        TSTreeCursor a = ts_tree_cursor_new(fn);
+        TSTreeCursor b = ts_tree_cursor_new(ts_node_child(unit, 0));
+        same = ts_same_function(&a, &b, start);
+        ts_tree_cursor_delete(&b);
+        ts_tree_cursor_delete(&a);
+    }
+    ts_tree_delete(local);
+    if (same && had_structure) {
+        /* A body edit leaves the outline intact when this is the only
+         * symbol in the function's rows. Nested declarations and names
+         * on the same line can change their text or starting column. */
+        TSPoint pos = ts_node_start_point(fn);
+        uint32_t last = ts_node_end_point(fn).row;
+        size_t lo = 0, hi = syn->sym_count;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (syn->symbols[mid].start_line < pos.row) lo = mid + 1;
+            else hi = mid;
+        }
+        TSNode body = ts_node_child_by_field_name(fn, "body", 4);
+        syn->structure_valid = !ts_node_is_null(body) && ts_node_start_byte(body) < edit->start_byte &&
+            lo < syn->sym_count && syn->symbols[lo].kind == WSAP_SYM_FUNCTION &&
+            syn->symbols[lo].start_line == pos.row && syn->symbols[lo].start_col == pos.column &&
+            syn->symbols[lo].end_line == last &&
+            (lo + 1 == syn->sym_count || syn->symbols[lo + 1].start_line > last);
+    }
+    return same;
 }
 
 static bool ts_node_is_symbol_node(enum wsap_lang lang, TSNode node)
@@ -4147,6 +4232,9 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
     syn->len = (size_t)length;
     syn->previous_revision = syn->revision;
     syn->revision = editor_text_revision(syn->source);
+#ifdef WSAP_HAS_TREE_SITTER
+    bool had_structure = syn->structure_valid;
+#endif
     syn->structure_valid = false;
     syn->parsed = true;
     uint32_t first = 0, last = 0;
@@ -4194,9 +4282,11 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
                 .old_end_point = {(uint32_t)(lines.old_tail - 1), (uint32_t)old_col},
                 .new_end_point = {last, (uint32_t)end_col},
             };
-            bool content_only = ts_content_edit(syn, &edit);
+            enum ts_edit_kind kind = ts_classify_edit(syn, &edit);
             ts_tree_edit(syn->tree, &edit);
-            if (content_only) return true;
+            if (kind == TS_SHIFT_CONTENT ||
+                (kind == TS_CHECK_IDENTIFIER && ts_identifier_edit(syn, &edit, had_structure)))
+                return true;
         }
         struct ts_reader reader;
         reader.source = syn->source;

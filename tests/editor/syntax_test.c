@@ -1054,6 +1054,40 @@ static void test_content_edits(void)
     editor_text_destroy(text);
 }
 
+static void test_local_function_edits(void)
+{
+    const char *src = "int compute(int value) {\n"
+                      "    int x = tRue;\n"
+                      "    return value + x;\n"
+                      "}\n";
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    struct editor_text *text = editor_text_create();
+    assert(syn && text);
+    for (int i = 0; i < 128; ++i)
+        assert(editor_text_insert(text, editor_text_length(text), src, strlen(src)));
+    wsap_syntax_bind(syn, text);
+    assert(wsap_syntax_symbols(syn, NULL, 0) == 128);
+    const char *words[] = {"compute", "value", "return value", "tRue"};
+    size_t offsets[] = {3, 5, 9, 1};
+    const char *edits[] = {"extra", "_", "r", "Z9"};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        size_t at = 63 * strlen(src) + (size_t)(strstr(src, words[i]) - src) + offsets[i];
+        size_t old = i == 3 ? 1 : 0;
+        for (size_t j = 0; j <= sizeof(edits) / sizeof(edits[0]); ++j) {
+            const char *next = j == sizeof(edits) / sizeof(edits[0]) ? (i == 3 ? "R" : "") : edits[j];
+            size_t len;
+            assert(editor_text_replace(text, at, old, next, strlen(next)));
+            old = strlen(next);
+            char *copy = editor_text_dup(text, &len);
+            assert(copy);
+            check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
+            free(copy);
+        }
+    }
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
 static void test_adjacent_edits(void)
 {
     struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
@@ -1133,6 +1167,7 @@ int main(void)
     test_edits_match_new_parse();
     test_cache_rebuild();
     test_content_edits();
+    test_local_function_edits();
     test_adjacent_edits();
     test_syntax_change_ranges();
     printf("editor syntax tests passed\n");
