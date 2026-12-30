@@ -1358,6 +1358,43 @@ static void test_large_project_tree(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_GO_BACK, NULL));
     wui_tk_surface_prepare(&surface);
     assert(find_widget_containing(selected_project_row(&ide, tree), "very_long_name"));
+
+    /* Wayland can send the output scale after the first window layout. */
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1 });
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1120, 600});
+    wsap_panels_reveal_project_selection(&ide);
+    wui_tk_surface_prepare(&surface);
+    assert(selected_project_row(&ide, tree));
+    wui_tk_font_begin_frame(fonts, 2);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 2 });
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){2240, 1200});
+    assert(selected_project_row(&ide, tree));
+
+    /* Scrolling away from the selection must survive a scale change too. */
+    assert(wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){0, 101 * 48 + 16}) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_font_begin_frame(fonts, 1.25f);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.25f });
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1400, 750});
+    assert(wui_tk_widget_scroll_offset(tree).y == 101 * 30 + 10);
+    wsap_panels_rebuild_left(&ide);
+    tree = wsap_panels_project_tree(&ide);
+    wui_tk_font_begin_frame(fonts, 2);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 2 });
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){2240, 1200});
+    assert(wui_tk_widget_scroll_offset(tree).y == 101 * 48 + 16);
+
+    /* A distant selection can land at the bottom on the first frame. */
+    wsap_panels_reset_project_scroll(&ide);
+    wsap_panels_rebuild_left(&ide);
+    tree = wsap_panels_project_tree(&ide);
+    test_path_join(path, sizeof(path), src, "unit158.c");
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    wui_tk_surface_prepare(&surface);
+    assert(find_widget_containing(selected_project_row(&ide, tree), "unit158.c"));
+    assert(tree->first_child->bounds.y <= tree->bounds.y);
+    assert(wui_tk_rect2i_end(tree->last_child->bounds).y >= wui_tk_rect2i_end(tree->bounds).y);
     check_project_scroll(&ide, &surface, tree, fonts, 2.0f);
     check_project_scroll(&ide, &surface, tree, fonts, 1.25f);
     check_project_scroll(&ide, &surface, tree, fonts, 1.0f);

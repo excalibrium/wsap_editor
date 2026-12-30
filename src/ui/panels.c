@@ -592,6 +592,8 @@ struct wsap_panel_state {
     panel_extra_state extra;
     dock_anim_slot dock_anim[WSAP_DOCK_CAP];
     dock_anim_slot dock_anim_fallback;
+    int project_pitch;
+    float project_scale;
 };
 
 static dock_anim_slot *dock_anim_slot_for(const wsap_ide *ide, int dock)
@@ -1978,11 +1980,12 @@ static uint32_t git_flag_map_lookup(const git_flag_map *map,
     return 0u;
 }
 
+static const wui_tk_widget_ops PROJECT_ROWS_OPS;
+
 wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide)
 {
     wui_tk_widget *tree = ide->dock_left_list;
-    const char *classes = tree ? tree->impl.style_class : NULL;
-    return classes && strstr(classes, "ide-file-tree") ? tree : NULL;
+    return tree && tree->ops == &PROJECT_ROWS_OPS ? tree : NULL;
 }
 
 void wsap_panels_reset_project_scroll(wsap_ide *ide)
@@ -2104,21 +2107,23 @@ static bool add_visible_row(project_rows *rows, wui_tk_widget *before, size_t in
 static void prepare_project_rows(wui_tk_widget *widget)
 {
     project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
+    if (rows->count <= PROJECT_SMALL_TREE) return;
     wui_tk_surface *surface = wui_tk_widget_surface(widget);
     float scale = wui_tk_surface_scale(surface).dpi_scale;
-    if (rows->scale != scale || !rows->pitch) {
-        rows->scale = scale;
-        rows->width = 0;
-        rows->pitch = wui_tk_max_i32(1, wui_tk_px(scale, 24));
-    }
+    int minimum = wui_tk_max_i32(1, wui_tk_px(scale, 24));
+    int previous = rows->pitch ? rows->pitch : minimum;
     int height = wui_tk_surface_viewport(surface).y;
-    size_t visible = (size_t)(height / rows->pitch) + 2;
-    size_t top = (size_t)(wui_tk_widget_scroll_offset(widget).y / rows->pitch);
+    size_t visible = (size_t)(height / minimum) + 2;
+    size_t top = (size_t)(wui_tk_widget_scroll_offset(widget).y / previous);
     if (rows->reveal_on_layout) top = rows->ide->project_selected;
     size_t max_top = rows->count > visible ? rows->count - visible : 0;
     if (top > max_top) top = max_top;
     size_t block = top / PROJECT_ROW_BLOCK * PROJECT_ROW_BLOCK;
     size_t first = block > PROJECT_ROW_BLOCK ? block - PROJECT_ROW_BLOCK : 0;
+    if (rows->reveal_on_layout && first + visible > rows->ide->project_selected) {
+        size_t index = rows->ide->project_selected;
+        first = index > visible ? index - visible : 0;
+    }
     size_t end = block + visible + 2 * PROJECT_ROW_BLOCK;
     if (end > rows->count) end = rows->count;
     if (rows->first == first && rows->end == end) return;
@@ -2176,13 +2181,26 @@ static wui_tk_vec2i project_rows_extent(const wui_tk_widget *widget)
 static void layout_project_rows(wui_tk_widget *widget, wui_tk_rect2i bounds)
 {
     project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
+    float scale = wui_tk_widget_scale(widget);
+    if (rows->scale != scale) rows->width = 0;
     int pitch = wui_tk_max_i32(1, wui_tk_widget_px(widget, 24));
     for (wui_tk_widget *row = widget->first_child; row; row = row->next_sibling) {
         wui_tk_vec2i size = wui_tk_widget_measure(row, wui_tk_constraints_unbounded());
         pitch = wui_tk_max_i32(pitch, size.y);
         rows->width = wui_tk_max_i32(rows->width, size.x);
     }
+    if (rows->pitch && (rows->pitch != pitch || rows->scale != scale)) {
+        wui_tk_vec2i offset = wui_tk_widget_scroll_offset(widget);
+        if (offset.x || offset.y) {
+            offset.x = wui_tk_snap_px(scale, offset.x / rows->scale);
+            offset.y = wui_tk_sat_i32(((int64_t)offset.y * pitch + rows->pitch / 2) / rows->pitch);
+            /* Defer clamping until the toolkit knows the new scroll range. */
+            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+            (void)wui_tk_widget_set_scroll_offset(widget, offset);
+        }
+    }
     rows->pitch = pitch;
+    rows->scale = scale;
     size_t index = rows->first;
     for (wui_tk_widget *row = widget->first_child; row; row = row->next_sibling, ++index) {
         int y = wui_tk_sat_i32((int64_t)bounds.y + project_row_top(widget, index, pitch));
@@ -2208,17 +2226,14 @@ void wsap_panels_reveal_project_selection(wsap_ide *ide)
     wui_tk_widget *tree = wsap_panels_project_tree(ide);
     if (!tree) return;
     int pitch = tree->first_child ? tree->first_child->bounds.height : 0;
-    if (pitch <= 0 && tree->ops == &PROJECT_ROWS_OPS) {
+    if (pitch <= 0) {
         /* Before layout the surface scale and font can still change. Load the
          * target row first, then reveal it using the measured height. */
         project_rows *rows = WUI_TK_CONTAINER_OF(tree, project_rows, widget);
         rows->reveal_on_layout = true;
         return;
     }
-    float scale = wui_tk_surface_scale(wui_tk_widget_surface(tree)).dpi_scale;
-    if (pitch <= 0) pitch = wui_tk_px(scale, 24);
-    int height = tree->bounds.height > 0 ? tree->bounds.height : wui_tk_px(scale, 400);
-    reveal_project_row(ide, tree, pitch, height);
+    reveal_project_row(ide, tree, pitch, tree->bounds.height);
 }
 
 static project_rows *new_project_rows(wsap_ide *ide, wui_tk_widget *parent, size_t count)
@@ -2228,6 +2243,8 @@ static project_rows *new_project_rows(wsap_ide *ide, wui_tk_widget *parent, size
     if (!rows) return NULL;
     rows->ide = ide;
     rows->count = count;
+    rows->pitch = ide->panel_state->project_pitch;
+    rows->scale = ide->panel_state->project_scale;
     wui_tk_widget_init(&rows->widget, &PROJECT_ROWS_OPS, rows);
     rows->widget.impl.owns_storage = true;
     if (!wui_tk_widget_add_child(parent, &rows->widget)) {
@@ -2294,9 +2311,9 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
 
-    project_rows *rows = count > PROJECT_SMALL_TREE ? new_project_rows(ide, parent, count) : NULL;
-    wui_tk_widget *list = rows ? &rows->widget : wui_tk_column_new(parent);
-    if (!list) return;
+    project_rows *rows = new_project_rows(ide, parent, count);
+    if (!rows) return;
+    wui_tk_widget *list = &rows->widget;
     wui_tk_widget_set_class(list, "ide-scroll-list ide-wide-list ide-file-tree");
     ide->dock_left_list = list;
 
@@ -2314,11 +2331,11 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         }
     }
 
-    if (!rows || git_count) {
+    if (count <= PROJECT_SMALL_TREE || git_count) {
         for (size_t i = 0; i < count; ++i) {
             const wsap_project_entry *entry = wsap_project_entry_get(ide->project, i);
             uint32_t flags = git_flag_map_lookup(&git_map, wd, wd_len, entry->path, entry->is_dir);
-            if (rows) rows->flags[i] = (uint8_t)flags;
+            if (count > PROJECT_SMALL_TREE) rows->flags[i] = (uint8_t)flags;
             else if (!add_project_row(ide, list, NULL, i, entry, flags)) break;
         }
     }
@@ -7330,6 +7347,11 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
             }
         } else if (old_list) {
             ide->dock_scroll[slot->active_panel] = wui_tk_widget_scroll_offset(old_list);
+            if (old_list->ops == &PROJECT_ROWS_OPS) {
+                project_rows *rows = WUI_TK_CONTAINER_OF(old_list, project_rows, widget);
+                ide->panel_state->project_pitch = rows->pitch;
+                ide->panel_state->project_scale = rows->scale;
+            }
         }
     }
 

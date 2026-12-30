@@ -96,6 +96,14 @@ static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
     assert(tree && wui_tk_vec2i_eq(wui_tk_widget_scroll_offset(tree), offset));
     assert(tree->first_child->bounds.x == box.x - offset.x);
 
+    int other = scale == 1 ? 2 : 1;
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)other });
+    wui_tk_vec2i moved = wui_tk_widget_scroll_offset(tree);
+    assert(moved.x == wui_tk_snap_px((float)other, (float)offset.x / scale));
+    assert(moved.y == 7 * other);
+    assert(tree->first_child->bounds.x == tree->bounds.x - moved.x);
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
+
     wsap_panels_reset_project_scroll(ide);
     pointer(surface, (wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_MOTION, .pos = {x, box.y + box.height - 5 * scale},
