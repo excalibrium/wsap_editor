@@ -52,6 +52,8 @@ struct wsap_syntax {
 #ifdef WSAP_HAS_TREE_SITTER
     TSParser *parser;
     TSTree *tree;
+    TSTree *function;
+    uint32_t function_start;
     struct ts_role *roles;
     uint32_t role_count;
 #endif
@@ -4040,11 +4042,31 @@ static bool ts_same_subtree(TSTreeCursor *old, TSTreeCursor *fresh, uint32_t bas
     }
 }
 
+/* A function parse starts at (0, 0). Only the first line loses columns
+ * when the function starts partway through a document line. */
+static void ts_edit_function(TSTree *tree, TSNode node, TSInputEdit edit)
+{
+    uint32_t start = ts_node_start_byte(node);
+    TSPoint origin = ts_node_start_point(node);
+    edit.start_byte -= start;
+    edit.old_end_byte -= start;
+    edit.new_end_byte -= start;
+    if (edit.start_point.row == origin.row) {
+        edit.start_point.column -= origin.column;
+        edit.old_end_point.column -= origin.column;
+        edit.new_end_point.column -= origin.column;
+    }
+    edit.start_point.row -= origin.row;
+    edit.old_end_point.row -= origin.row;
+    edit.new_end_point.row -= origin.row;
+    ts_tree_edit(tree, &edit);
+}
+
 /* A top-level statement can be incomplete while the user types it. Include
  * both neighbors so the parser has the same boundaries for error recovery.
  * Verify every subtree before accepting a change to the identifier alone. */
 static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
-                               bool had_structure)
+                               bool had_structure, TSTree *previous)
 {
     TSNode root = ts_tree_root_node(syn->tree);
     TSNode node = ts_node_first_child_for_byte(root, edit->start_byte - 1);
@@ -4074,7 +4096,14 @@ static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
         return false;
     const char *bytes = syntax_bytes(syn, start, length);
     if (!bytes) return false;
-    TSTree *local = ts_parser_parse_string(syn->parser, NULL, bytes, length);
+    /* Reuse only the last verified, error-free function. Incomplete
+     * statements need fresh error recovery on every edit. */
+    if (function && previous && syn->function_start == start) {
+        ts_edit_function(previous, node, *edit);
+    } else {
+        previous = NULL;
+    }
+    TSTree *local = ts_parser_parse_string(syn->parser, previous, bytes, length);
     if (!local) return false;
     TSNode unit = ts_tree_root_node(local);
     bool same = ts_node_child_count(unit) == count;
@@ -4085,7 +4114,12 @@ static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
         ts_tree_cursor_delete(&b);
         ts_tree_cursor_delete(&a);
     }
-    ts_tree_delete(local);
+    if (same && function) {
+        syn->function = local;
+        syn->function_start = start;
+    } else {
+        ts_tree_delete(local);
+    }
     if (same && had_structure) {
         /* Names on the same line can change their text or starting column.
          * A body edit leaves the enclosing function's name intact. */
@@ -4188,6 +4222,8 @@ uint64_t wsap_syntax_cache_size(const struct wsap_syntax *syn)
      * A representative C tree consumes about 96 bytes per node. */
     if (syn->tree)
         bytes += UINT64_C(96) * ts_node_descendant_count(ts_tree_root_node(syn->tree));
+    if (syn->function)
+        bytes += UINT64_C(96) * ts_node_descendant_count(ts_tree_root_node(syn->function));
     bytes += syn->role_count * sizeof(*syn->roles);
 #endif
     return bytes;
@@ -4198,6 +4234,7 @@ void wsap_syntax_clear_cache(struct wsap_syntax *syn)
     if (!syn) return;
 #ifdef WSAP_HAS_TREE_SITTER
     ts_tree_delete(syn->tree);
+    ts_tree_delete(syn->function);
     if (syn->parser) ts_parser_delete(syn->parser);
     free(syn->roles);
 #endif
@@ -4289,6 +4326,9 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
         syn->parser = ts_parser_new();
     if (lang && syn->parser && (ts_parser_language(syn->parser) == lang ||
                                ts_parser_set_language(syn->parser, lang))) {
+        TSTree *previous = syn->function;
+        syn->function = NULL;
+        bool shifted = false;
         if (syn->tree && change) {
             uint64_t old_col = change->removed_tail;
             if (change->old_end - change->start == change->removed_tail)
@@ -4303,10 +4343,11 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
             };
             enum ts_edit_kind kind = ts_classify_edit(syn, &edit);
             ts_tree_edit(syn->tree, &edit);
-            if (kind == TS_SHIFT_CONTENT ||
-                (kind == TS_CHECK_IDENTIFIER && ts_identifier_edit(syn, &edit, had_structure)))
-                return true;
+            shifted = kind == TS_SHIFT_CONTENT ||
+                (kind == TS_CHECK_IDENTIFIER && ts_identifier_edit(syn, &edit, had_structure, previous));
         }
+        ts_tree_delete(previous);
+        if (shifted) return true;
         struct ts_reader reader;
         reader.source = syn->source;
         TSInput input = {

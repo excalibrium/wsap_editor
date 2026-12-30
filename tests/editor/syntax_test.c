@@ -997,6 +997,15 @@ static void test_edits_match_new_parse(void)
     }
 }
 
+static void check_c_document(struct wsap_syntax *syn, const struct editor_text *text)
+{
+    size_t len;
+    char *copy = editor_text_dup(text, &len);
+    assert(copy);
+    check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
+    free(copy);
+}
+
 static void test_cache_rebuild(void)
 {
     const char *src = "int f(void) {\n  return 42;\n}\n";
@@ -1014,11 +1023,7 @@ static void test_cache_rebuild(void)
     }
     wsap_syntax_clear_cache(syn);
     assert(editor_text_insert(text, 0, "// note\n", 8));
-    size_t len;
-    char *copy = editor_text_dup(text, &len);
-    assert(copy);
-    check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
-    free(copy);
+    check_c_document(syn, text);
     wsap_syntax_destroy(syn);
     editor_text_destroy(text);
 }
@@ -1041,11 +1046,7 @@ static void test_content_edits(void)
         for (size_t j = 0; j < sizeof(edits) / sizeof(edits[0]); ++j) {
             assert(editor_text_replace(text, at, removed, edits[j], strlen(edits[j])));
             removed = strlen(edits[j]);
-            size_t len;
-            char *copy = editor_text_dup(text, &len);
-            assert(copy);
-            check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
-            free(copy);
+            check_c_document(syn, text);
         }
         assert(editor_text_delete(text, at, removed));
         check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
@@ -1056,7 +1057,8 @@ static void test_content_edits(void)
 
 static void test_local_function_edits(void)
 {
-    const char *src = "int compute(int value) {\n"
+    const char *src = "  int compute(int value) {\n"
+                      "    /* local name */\n"
                       "    int x = tRue;\n"
                       "    return value + x;\n"
                       "}\n";
@@ -1075,14 +1077,23 @@ static void test_local_function_edits(void)
         size_t old = i == 3 ? 1 : 0;
         for (size_t j = 0; j <= sizeof(edits) / sizeof(edits[0]); ++j) {
             const char *next = j == sizeof(edits) / sizeof(edits[0]) ? (i == 3 ? "R" : "") : edits[j];
-            size_t len;
             assert(editor_text_replace(text, at, old, next, strlen(next)));
             old = strlen(next);
-            char *copy = editor_text_dup(text, &len);
-            assert(copy);
-            check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
-            free(copy);
+            check_c_document(syn, text);
         }
+    }
+    /* Switch functions, shift a comment, and revisit the first line.
+     * Its origin is two columns into the document. */
+    const char *sites[] = {"compute", "compute", "local", "compute", "return value", "value"};
+    const size_t functions[] = {63, 64, 64, 64, 64, 64};
+    for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); ++i) {
+        size_t at = functions[i] * strlen(src) + (size_t)(strstr(src, sites[i]) - src) +
+                    strlen(sites[i]) - 1;
+        assert(editor_text_insert(text, at, "added", 5));
+        check_c_document(syn, text);
+        if (i == 4) wsap_syntax_clear_cache(syn);
+        assert(editor_text_delete(text, at, 5));
+        check_c_document(syn, text);
     }
     wsap_syntax_destroy(syn);
     editor_text_destroy(text);
@@ -1113,11 +1124,7 @@ static void test_local_statement_edits(void)
             const char *next = words[i] + 1;
             assert(editor_text_replace(text, at, remove, next, strlen(next)));
             remove = strlen(next);
-            size_t len;
-            char *copy = editor_text_dup(text, &len);
-            assert(copy);
-            check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
-            free(copy);
+            check_c_document(syn, text);
         }
     }
     wsap_syntax_destroy(syn);
@@ -1147,11 +1154,7 @@ static void test_adjacent_edits(void)
         }
         assert(wsap_syntax_changed_lines(syn, revision, &first, &after));
         assert(first == 0 && after >= 1);
-        size_t len;
-        char *copy = editor_text_dup(text, &len);
-        assert(copy);
-        check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
-        free(copy);
+        check_c_document(syn, text);
     }
     wsap_syntax_destroy(syn);
     editor_text_destroy(text);
