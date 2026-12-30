@@ -404,40 +404,39 @@ bool vim_symbol(const struct editor_text *text, struct wsap_syntax *syntax, uint
     return found;
 }
 
-/* Finds the first comment on a line, and whether it is all that the line has. */
-static bool line_comment(const struct editor_text *text, const struct wsap_syntax *syntax,
+static bool line_comment(const struct editor_text *text, struct wsap_syntax *syntax,
                          uint32_t line, uint64_t *start, bool *whole)
 {
     struct editor_line ln = vim_line(text, line);
     if (ln.start > UINT32_MAX || !ln.length || ln.length > UINT32_MAX) return false;
-    char *bytes = vim_copy(text, ln.start, ln.start + ln.length, NULL);
+    char local[512], *heap;
+    const char *bytes = editor_text_read(text, ln.start, ln.length, local, sizeof(local), &heap);
     if (!bytes) return false;
     struct wsap_tok tokens[LINE_TOKENS];
     size_t count = wsap_syntax_tokens_for_line(syntax, line, (uint32_t)ln.start, (uint32_t)ln.length,
                                                bytes, tokens, LINE_TOKENS);
-    uint64_t indent = strspn(bytes, " \t");
-    bool found = false;
-    for (size_t i = 0u; !found && i < count; ++i) {
+    size_t indent = 0;
+    while (indent < ln.length && (bytes[indent] == ' ' || bytes[indent] == '\t')) ++indent;
+    free(heap);
+    for (size_t i = 0; i < count; ++i) {
+        if (tokens[i].kind != WSAP_TOK_COMMENT) continue;
         uint64_t from = tokens[i].start > indent ? tokens[i].start : indent;
-        found = tokens[i].kind == WSAP_TOK_COMMENT && from < (uint64_t)tokens[i].start + tokens[i].len;
+        if (from >= (uint64_t)tokens[i].start + tokens[i].len) continue;
         *start = ln.start + from;
         *whole = from == indent;
+        return true;
     }
-    free(bytes);
-    return found;
+    return false;
 }
 
-/* Consecutive lines that hold only a comment are one comment. */
-static bool continues_comment(const struct editor_text *text, const struct wsap_syntax *syntax,
-                              uint32_t line)
+static bool whole_comment(const struct editor_text *text, struct wsap_syntax *syntax, uint32_t line)
 {
     uint64_t start;
-    bool whole = false;
-    return line && line_comment(text, syntax, line, &start, &whole) && whole &&
-           line_comment(text, syntax, line - 1u, &start, &whole) && whole;
+    bool whole;
+    return line_comment(text, syntax, line, &start, &whole) && whole;
 }
 
-bool vim_comment(const struct editor_text *text, const struct wsap_syntax *syntax, uint64_t off,
+bool vim_comment(const struct editor_text *text, struct wsap_syntax *syntax, uint64_t off,
                  bool forward, uint64_t *out)
 {
     uint32_t count = editor_text_line_count(text), line = vim_line_of(text, off);
@@ -446,7 +445,7 @@ bool vim_comment(const struct editor_text *text, const struct wsap_syntax *synta
         uint64_t start;
         bool whole;
         if (line_comment(text, syntax, line, &start, &whole) && (forward ? start > off : start < off) &&
-            !continues_comment(text, syntax, line)) {
+            (!whole || !line || !whole_comment(text, syntax, line - 1u))) {
             *out = start;
             return true;
         }
@@ -455,7 +454,7 @@ bool vim_comment(const struct editor_text *text, const struct wsap_syntax *synta
     }
 }
 
-static bool comment_object(const struct editor_text *text, const struct wsap_syntax *syntax,
+static bool comment_object(const struct editor_text *text, struct wsap_syntax *syntax,
                            uint64_t off, struct vim_range *out)
 {
     uint32_t first = vim_line_of(text, off), last = first;
@@ -467,8 +466,8 @@ static bool comment_object(const struct editor_text *text, const struct wsap_syn
         *out = (struct vim_range){start, ln.start + ln.length, false};
         return off >= start;
     }
-    while (continues_comment(text, syntax, first)) first--;
-    while (last + 1u < editor_text_line_count(text) && continues_comment(text, syntax, last + 1u)) last++;
+    while (first && whole_comment(text, syntax, first - 1u)) first--;
+    while (last + 1u < editor_text_line_count(text) && whole_comment(text, syntax, last + 1u)) last++;
     *out = vim_lines(text, first, last);
     return true;
 }

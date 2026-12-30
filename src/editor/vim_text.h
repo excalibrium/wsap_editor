@@ -74,11 +74,14 @@ bool vim_unmatched(const struct editor_text *text, uint64_t off, char bracket, u
  * indentation than line. Skips blank lines. */
 bool vim_indent_line(const struct editor_text *text, uint32_t line, bool forward, int more,
                      uint32_t *out);
-/* Find the start or the last character of a symbol, or the start of a
- * comment. Need syntax that describes text, and fail if it is NULL. */
+/* Writes the first or last character offset of the next or previous matching
+ * symbol. Returns false if syntax is NULL or no symbol matches. */
 bool vim_symbol(const struct editor_text *text, struct wsap_syntax *syntax, uint64_t off,
                 enum vim_symbols kind, bool forward, bool end, uint64_t *out);
-bool vim_comment(const struct editor_text *text, const struct wsap_syntax *syntax, uint64_t off,
+/* Writes the start of the next or previous comment, grouping consecutive
+ * full-line comments. Requires syntax for text and can populate its cache.
+ * Returns false if syntax is NULL or no comment matches. */
+bool vim_comment(const struct editor_text *text, struct wsap_syntax *syntax, uint64_t off,
                  bool forward, uint64_t *out);
 
 /* Finds the text object that kind names after i or a. syntax can be NULL,

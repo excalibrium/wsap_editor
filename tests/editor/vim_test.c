@@ -5,6 +5,7 @@
 
 #include "editor/syntax.h"
 #include "editor/vim.h"
+#include "editor/vim_text.h"
 
 static void set_doc(struct editor_document *doc, struct wsap_cursor *sel, const char *text)
 {
@@ -942,6 +943,34 @@ static void test_symbols(void)
     wsap_syntax_destroy(syntax);
 }
 
+static void test_bound_comments(void)
+{
+    struct editor_text *text = editor_text_create();
+    struct wsap_syntax *syntax = wsap_syntax_create(WSAP_LANG_C);
+    const char source[] = "x;\n  // a\n\t// b\ny; // c\n";
+    assert(text && syntax && editor_text_set(text, source, sizeof(source) - 1));
+    wsap_syntax_bind(syntax, text);
+    uint64_t at;
+    assert(vim_comment(text, syntax, 0, true, &at) && at == 5);
+    assert(vim_comment(text, syntax, at, true, &at) && at == 19);
+    assert(vim_comment(text, syntax, at, false, &at) && at == 5);
+    struct vim_range range;
+    assert(vim_object(text, syntax, 12, 'C', false, 1, &range));
+    assert(range.linewise && range.start == 3 && range.end == 16);
+
+    /* The next motion must see the edit without an explicit parse. */
+    assert(editor_text_replace(text, 5, 4, "z;", 2));
+    assert(vim_comment(text, syntax, 0, true, &at) && at == 9);
+    assert(vim_object(text, syntax, at, 'C', false, 1, &range));
+    assert(range.linewise && range.start == 8 && range.end == 14);
+    wsap_syntax_clear_cache(syntax);
+    assert(vim_comment(text, syntax, at, true, &at) && at == 17);
+    assert(vim_object(text, syntax, at, 'C', false, 1, &range));
+    assert(!range.linewise && range.start == 17 && range.end == 21);
+    wsap_syntax_destroy(syntax);
+    editor_text_destroy(text);
+}
+
 static void test_host_requests(void)
 {
     struct wsap_vim_state v;
@@ -1016,6 +1045,7 @@ int main(void)
     test_repeat_and_history();
     test_many_cursors();
     test_symbols();
+    test_bound_comments();
     test_host_requests();
     assert(!failed);
     printf("PASS: vim tests\n");
