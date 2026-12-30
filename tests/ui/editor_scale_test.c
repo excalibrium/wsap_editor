@@ -751,6 +751,9 @@ static void check_text_runs(const wui_tk_scene *before, const wui_tk_scene *afte
         wui_tk_rect2i r = before->ops[a].bounds_px, t = after->ops[b].bounds_px;
         assert(r.x == t.x && r.y == t.y && r.width == t.width && r.height == t.height);
         assert(wui_tk_color_eq(before->ops[a].color0, after->ops[b].color0));
+        assert(before->ops[a].font_role == after->ops[b].font_role);
+        assert(before->ops[a].param0 == after->ops[b].param0);
+        assert(before->ops[a].param2 == after->ops[b].param2);
         wui_tk_str left = wui_tk_scene_op_text(before, &before->ops[a++]);
         wui_tk_str right = wui_tk_scene_op_text(after, &after->ops[b++]);
         assert(left.len == right.len && !memcmp(left.data, right.data, left.len));
@@ -767,6 +770,33 @@ static void setup_text_view(wsap_editor_view *view, wui_tk_surface *surface,
     wsap_editor_view_set_show_minimap(view, false);
     assert(wui_tk_surface_set_root(surface, &view->widget));
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(440, 330));
+}
+
+static void check_text_fallback(wui_tk_font_session *fonts)
+{
+    for (int use_fonts = 0; use_fonts <= 1; ++use_fonts) {
+        wui_tk_surface surface;
+        wsap_editor_view view;
+        setup_text_view(&view, &surface, use_fonts ? fonts : NULL);
+        assert(editor_document_insert(view.doc, 0, "alpha\nbeta", 10));
+        wui_tk_scene scene = {0};
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        int lines = 0;
+        for (uint32_t i = 0; i < scene.op_count; ++i) {
+            const wui_tk_scene_op *op = &scene.ops[i];
+            wui_tk_str text = wui_tk_scene_op_text(&scene, op);
+            if (!wui_tk_str_eq(text, WUI_TK_LIT("alpha")) &&
+                !wui_tk_str_eq(text, WUI_TK_LIT("beta"))) continue;
+            assert(op->kind == (use_fonts ? WUI_TK_OP_TEXT_RUN : WUI_TK_OP_GRID_TEXT));
+            assert(op->bounds_px.height == view.line_h);
+            if (use_fonts) assert(op->font_role == WUI_TK_FONT_MONO);
+            ++lines;
+        }
+        assert(lines == 2);
+        wui_tk_scene_destroy(&scene);
+        wui_tk_surface_destroy(&surface);
+        wsap_editor_view_destroy(&view);
+    }
 }
 
 static void check_large_outline(wui_tk_font_session *fonts)
@@ -1331,6 +1361,7 @@ int main(void)
     check_resize_interactions(fonts);
     check_viewport_reflow(fonts);
     check_incremental_wrap(fonts);
+    check_text_fallback(fonts);
     check_large_outline(fonts);
     check_single_row_edits(fonts);
     check_minimap_columns(fonts);

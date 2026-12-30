@@ -317,17 +317,6 @@ struct pc_ws_strip_op {
     wui_tk_rect2i uv;
 };
 
-struct pc_text_run_op {
-    int x;
-    int y;
-    int w;
-    uint32_t text_off;
-    uint32_t text_len;
-    wui_tk_color color;
-    bool italic;
-    bool bold;
-};
-
 /* Prefix sums of visual rows. Unindexed lines outside [first, end) have one row. */
 struct visual_rows {
     uint32_t *starts;
@@ -488,7 +477,7 @@ struct wsap_editor_paint_cache {
     size_t layer5_ws_strip_count, layer5_ws_strip_cap;
     struct pc_rrect_op *layer5b_rrects;
     size_t layer5b_rrect_count, layer5b_rrect_cap;
-    struct pc_text_run_op *layer6_runs;
+    wui_tk_scene_text_span *layer6_runs;
     size_t layer6_run_count, layer6_run_cap;
     char *text_pool;
     size_t text_pool_cap;
@@ -771,15 +760,16 @@ static inline void pc_push_text_run(struct wsap_editor_paint_cache *pc,
     uint32_t off = pc->text_pool_len;
     memcpy(pc->text_pool + off, utf8, len);
     pc->text_pool_len = need_txt;
-    pc->layer6_runs[pc->layer6_run_count++] = (struct pc_text_run_op){
+    pc->layer6_runs[pc->layer6_run_count++] = (wui_tk_scene_text_span){
         .x = x,
         .y = y,
-        .w = w > 1 ? w : 1,
-        .text_off = off,
+        .width = w > 1 ? w : 1,
+        .text_offset = off,
         .text_len = (uint32_t)len,
         .color = c,
         .italic = italic,
-        .bold = bold,
+        .weight = bold ? 700u : 400u,
+        .role = bold ? WUI_TK_FONT_MONO_BOLD : WUI_TK_FONT_MONO,
     };
 }
 
@@ -5999,13 +5989,15 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
 
 static void paint_cached_run(wui_tk_paint_context *paint, const wsap_editor_view *view,
                              const struct wsap_editor_paint_cache *cache, size_t index,
-                             int dy, const wui_tk_font_text_style styles[4], wui_tk_color color)
+                             int dy, wui_tk_font_text_style font, wui_tk_color color)
 {
-    const struct pc_text_run_op *run = &cache->layer6_runs[index];
-    int style = (run->bold ? 1 : 0) | (run->italic ? 2 : 0);
-    wsap_mono_paint(paint, (wui_tk_rect2i){ run->x, run->y + dy, run->w, view->line_h },
-                    wui_tk_str_from(cache->text_pool + run->text_off, run->text_len),
-                    color, view->fonts, styles[style], view->cell_w);
+    const wui_tk_scene_text_span *run = &cache->layer6_runs[index];
+    font.weight = run->weight;
+    font.role = (wui_tk_font_role)run->role;
+    font.italic = run->italic;
+    wsap_mono_paint(paint, (wui_tk_rect2i){ run->x, run->y + dy, run->width, view->line_h },
+                    wui_tk_str_from(cache->text_pool + run->text_offset, run->text_len),
+                    color, view->fonts, font, view->cell_w);
 }
 
 /* A guide that grows downward while consecutive rows continue it. */
@@ -7537,8 +7529,8 @@ row_overlays:
                             if (nx > cx) bw = nx - cx;
                             int mid = cx + bw / 2;
                             for (size_t ri = first_row_run; ri < pcache->layer6_run_count; ri++) {
-                                const struct pc_text_run_op *run = &pcache->layer6_runs[ri];
-                                if (run->x <= mid && mid < run->x + run->w) {
+                                const wui_tk_scene_text_span *run = &pcache->layer6_runs[ri];
+                                if (run->x <= mid && mid < run->x + run->width) {
                                     caret.run = ri;
                                     break;
                                 }
@@ -7689,14 +7681,22 @@ row_overlays:
         const struct pc_rrect_op *rr = &pcache->layer5b_rrects[i];
         wui_tk_paint_rounded_rect(paint, wui_tk_rect2i_translate(rr->rect, shift), rr->radius, rr->color);
     }
-    wui_tk_font_text_style f_styles[4] = {
-        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false),
-        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true,  false),
-        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, true),
-        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, true,  true),
-    };
-    for (size_t i = 0u; i < pcache->layer6_run_count; i++) {
-        paint_cached_run(paint, view, pcache, i, shift.y, f_styles, pcache->layer6_runs[i].color);
+    wui_tk_font_text_style run_font =
+        wsap_mono_font(&view->mono, &view->widget, view->font_size_px, false, false);
+    if (view->fonts && pcache->layer6_run_count) {
+        wui_tk_scene_add_text_spans_px(paint->scene, &(wui_tk_scene_text_batch){
+            .spans = pcache->layer6_runs,
+            .count = pcache->layer6_run_count,
+            .text = wui_tk_str_from(pcache->text_pool, pcache->text_pool_len),
+            .family = run_font.family,
+            .offset = shift,
+            .size_px = run_font.size_px,
+            .line_height_px = view->line_h,
+        });
+    } else {
+        for (size_t i = 0u; i < pcache->layer6_run_count; i++) {
+            paint_cached_run(paint, view, pcache, i, shift.y, run_font, pcache->layer6_runs[i].color);
+        }
     }
     if (pcache->layer7_wave_count > 0u) {
         int amp = editor_px(view, 2);
@@ -7721,7 +7721,7 @@ row_overlays:
             /* Clip the original shaped run to keep the inverted glyph on
              * the same baseline and pixel grid, even inside a ligature. */
             if (op->run != SIZE_MAX && wui_tk_paint_push_clip(paint, rect)) {
-                paint_cached_run(paint, view, pcache, op->run, shift.y, f_styles, th->bg);
+                paint_cached_run(paint, view, pcache, op->run, shift.y, run_font, th->bg);
                 wui_tk_paint_pop_clip(paint);
             }
         }
