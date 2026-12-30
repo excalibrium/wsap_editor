@@ -105,6 +105,7 @@ static wui_tk_widget *make_left_dock(wsap_ide *ide, wsap_dock_panel_id panel)
 {
     ide->dock_left_body = wui_tk_column_new(NULL);
     assert(ide->dock_left_body != NULL);
+    wui_tk_widget_set_class(ide->dock_left_body, "ide-pane-content");
     ide->settings.left_dock_open = true;
     ide->dock_active_panel[WSAP_DOCK_LEFT] = panel;
     wsap_panels_rebuild_left(ide);
@@ -145,17 +146,45 @@ static void test_diagnostic_copy(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE, NULL));
     assert(!strcmp(ide.toast_text, "No diagnostic at the cursor"));
 
+    editor_diagnostics_clear(tab->editor->diagnostics);
+    const struct editor_diagnostic earlier = { .range = { 0, 1 }, .message = "Earlier problem" };
+    for (size_t i = 0; i < 18; ++i)
+        assert(editor_diagnostics_add(tab->editor->diagnostics, &earlier));
+    assert(editor_diagnostics_add(tab->editor->diagnostics, &d));
     ide.dock_panel_count[WSAP_DOCK_LEFT] = 2;
     ide.dock_panels[WSAP_DOCK_LEFT][0] = WSAP_PANEL_PROBLEMS;
     ide.dock_panels[WSAP_DOCK_LEFT][1] = WSAP_PANEL_DIAGNOSTICS;
     wui_tk_widget *body = make_left_dock(&ide, WSAP_PANEL_PROBLEMS);
     wui_tk_widget *list = body->last_child->first_child;
     assert(list && !strcmp(list->ops->name, "wsap_problems_list_view"));
-    list->bounds = wui_tk_rect2i_make(0, 0, 240, 100);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 16, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, body));
     wui_tk_ui_event press = wui_tk_ui_event_pointer((wui_tk_pointer_event){
-        .kind = WUI_TK_POINTER_PRESS, .pos = { 5, 5 }, .button = WUI_TK_POINTER_BUTTON_SECONDARY,
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_SECONDARY,
     }, 1);
-    assert(wui_tk_widget_event(list, &press));
+    for (int scale = 1; scale <= 2; ++scale) {
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(300 * scale, 200 * scale));
+        wui_tk_surface_prepare(&surface);
+        assert(list->bounds.width == body->bounds.width);
+        assert(wui_tk_widget_set_scroll_offset(list, (wui_tk_vec2i){ 0, INT32_MAX }) == WUI_TK_OK);
+        assert(wui_tk_widget_scroll_offset(list).y > list->bounds.height);
+        press.data.pointer.pos = wui_tk_vec2i_make(list->bounds.x + 10 * scale,
+                                                    wui_tk_rect2i_end(list->bounds).y);
+        assert(!wui_tk_widget_event(list, &press));
+        assert(!strcmp(ide.toast_text, scale == 1 ? "No diagnostic at the cursor" : "report.txt:2:3"));
+        press.data.pointer.pos.y -= 12 * scale;
+        assert(wui_tk_surface_dispatch(&surface, &press));
+        if (scale == 1) {
+            assert(wsap_panels_invoke_menu(&ide, WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION));
+            assert(!strcmp(ide.toast_text, "report.txt:2:3"));
+        }
+    }
+    assert(wui_tk_surface_set_root(&surface, NULL));
     editor_diagnostics_clear(tab->editor->diagnostics);
     wsap_panels_rebuild_left(&ide);
     assert(wsap_panels_invoke_menu(&ide, WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE));
@@ -166,17 +195,13 @@ static void test_diagnostic_copy(const char *root)
     wsap_panels_rebuild_left(&ide);
     wui_tk_widget *card = find_widget_containing(body, "Unexpected value")->parent;
     card->bounds = wui_tk_rect2i_make(0, 0, 240, 100);
+    press.data.pointer.pos = wui_tk_vec2i_make(5, 5);
     assert(wui_tk_widget_event(card, &press));
     assert(wsap_panels_invoke_menu(&ide, WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION));
     assert(!strcmp(ide.toast_text, "report.txt:2:3"));
 
     wui_tk_widget *view = wsap_panels_build_diagnostics_view(&ide);
     card = find_widget_containing(view, "Unexpected value")->parent;
-    wui_tk_css_sheet sheet = { 0 };
-    assert(wsap_theme_build_css(ide.theme, "sans-serif", 16, &sheet));
-    wui_tk_surface surface;
-    wui_tk_surface_init(&surface, NULL, NULL);
-    wui_tk_surface_set_sheet(&surface, &sheet);
     assert(wui_tk_surface_set_root(&surface, view));
     for (int scale = 1; scale <= 2; ++scale) {
         wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
