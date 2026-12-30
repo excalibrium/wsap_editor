@@ -209,12 +209,77 @@ void wsap_icon_cache_destroy(wsap_icon_cache *cache)
     free(cache);
 }
 
+#if !defined(WSAP_HAS_RSVG) && !defined(WSAP_HAS_LUNASVG) && !defined(__APPLE__)
+/* The toolkit has vertical arrows and a single sidebar symbol. Keep the
+ * title controls distinct on builds without an SVG renderer. */
+static bool title_ink(wsap_icon_id id, float x, float y)
+{
+    if (id == WSAP_ICON_SEARCH) {
+        float dx = x - 6.5f, dy = y - 6.5f;
+        float r2 = dx * dx + dy * dy;
+        return (r2 >= 18 && r2 <= 31) ||
+               (x + y >= 20 && x + y <= 29 && fabsf(x - y) <= 1);
+    }
+    if (id == WSAP_ICON_ARROW_LEFT || id == WSAP_ICON_ARROW_RIGHT) {
+        if (id == WSAP_ICON_ARROW_RIGHT) x = 16 - x;
+        return (x >= 2 && x <= 14 && fabsf(y - 8) <= 0.75f) ||
+               (x >= 1 && x <= 7 && fabsf(x - 2 - fabsf(y - 8)) <= 1);
+    }
+    if (x < 1 || x > 15 || y < 2 || y > 14) return false;
+    if (x < 2 || x > 14 || y < 3 || y > 13) return true;
+    switch (id) {
+    case WSAP_ICON_SIDEBAR: return x < 6;
+    case WSAP_ICON_SIDEBAR_OFF: return x >= 5 && x < 6;
+    case WSAP_ICON_RIGHT_SIDEBAR: return x >= 10;
+    case WSAP_ICON_RIGHT_SIDEBAR_OFF: return x >= 10 && x < 11;
+    case WSAP_ICON_PANEL: return y >= 9;
+    default: return y >= 9 && y < 10;
+    }
+}
+
+static uint32_t *title_mask(wsap_icon_id id, uint32_t size)
+{
+    switch (id) {
+    case WSAP_ICON_SEARCH:
+    case WSAP_ICON_ARROW_LEFT:
+    case WSAP_ICON_ARROW_RIGHT:
+    case WSAP_ICON_SIDEBAR:
+    case WSAP_ICON_SIDEBAR_OFF:
+    case WSAP_ICON_RIGHT_SIDEBAR:
+    case WSAP_ICON_RIGHT_SIDEBAR_OFF:
+    case WSAP_ICON_PANEL:
+    case WSAP_ICON_PANEL_OFF: break;
+    default: return NULL;
+    }
+    uint32_t *mask = malloc((size_t)size * size * sizeof(*mask));
+    if (!mask) return NULL;
+    unsigned samples = size <= 48 ? 4 : 1;
+    float step = 16.0f / (size * samples);
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            unsigned hits = 0;
+            for (unsigned j = 0; j < samples; ++j)
+                for (unsigned i = 0; i < samples; ++i)
+                    hits += title_ink(id, (x * samples + i + 0.5f) * step,
+                                     (y * samples + j + 0.5f) * step);
+            mask[y * size + x] = (hits * 255u / (samples * samples)) * UINT32_C(0x01010101);
+        }
+    }
+    return mask;
+}
+#endif
+
 static uint32_t *render_icon(wsap_icon_cache *cache, wsap_icon_id id, wui_tk_color color,
                              uint32_t size_px)
 {
-    const char *svg = icons[id].svg;
-    if (wui_tk_color_to_argb32(color) == 0xffffffffu)
+    if (wui_tk_color_to_argb32(color) == 0xffffffffu) {
+#if !defined(WSAP_HAS_RSVG) && !defined(WSAP_HAS_LUNASVG) && !defined(__APPLE__)
+        return title_mask(id, size_px);
+#else
+        const char *svg = icons[id].svg;
         return wsap_icon_rasterize_svg((const uint8_t *)svg, strlen(svg), size_px);
+#endif
+    }
 
     /* The same shape appears in many tints. Rasterize it once at each
      * physical size and cache premultiplied copies for static file icons. */

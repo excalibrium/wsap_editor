@@ -9,6 +9,7 @@
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
 #include "ui/docking.h"
+#include "ui/icons.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/workspace.h"
@@ -122,6 +123,21 @@ static void test_title_actions(const char *root)
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     wsap_ide_build_ui(&ide);
+    const wsap_icon_id controls[] = {
+        WSAP_ICON_SEARCH, WSAP_ICON_ARROW_LEFT, WSAP_ICON_ARROW_RIGHT,
+        WSAP_ICON_SIDEBAR, WSAP_ICON_SIDEBAR_OFF,
+        WSAP_ICON_PANEL, WSAP_ICON_PANEL_OFF,
+        WSAP_ICON_RIGHT_SIDEBAR, WSAP_ICON_RIGHT_SIDEBAR_OFF,
+    };
+    for (unsigned size = 16; size <= 32; size += 16) {
+        wui_tk_image_ref masks[sizeof(controls) / sizeof(*controls)];
+        for (size_t i = 0; i < sizeof(controls) / sizeof(*controls); ++i) {
+            assert(wsap_icon_cache_get(ide.icon_cache, controls[i],
+                                       wui_tk_rgb(255, 255, 255), size, &masks[i]));
+            for (size_t j = 0; j < i; ++j)
+                assert(memcmp(masks[i].pixels, masks[j].pixels, size * size * sizeof(uint32_t)));
+        }
+    }
     wui_tk_surface surface;
     wui_tk_css_sheet sheet = {0};
     mount_workspace(&ide, &surface, &sheet, 1);
