@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +64,8 @@ static int fake_action_server(const char *name)
             const char *result = signature ?
                 "{\"signatures\":[{\"label\":\"one()\"},{\"label\":\"two()\"}]}" :
                 "[{\"label\":\"example\"}]";
+            if (!signature && !strcmp(name, "completion") && strstr(body, "\"character\":0"))
+                result = "[]";
             char reply[256];
             int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":%s}",
                              strtoll(id + 5, NULL, 10), result);
@@ -1129,6 +1132,44 @@ static void test_language_and_root(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void test_completion_frames(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){960, 540});
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "completion.c");
+    test_write_string(path, "int x;");
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(tab);
+    const char *args[] = { "--fake-actions", "completion" };
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    struct pollfd fd = { .fd = wsap_lsp_poll_fd(client), .events = POLLIN };
+    /* Empty, open, dismiss, and cancel before the reply arrives. */
+    for (int i = 0; i < 4; ++i) {
+        int offset = i & 1;
+        wsap_cursors_set(&tab->editor->cursors, offset, offset);
+        wsap_dispatch_trigger_completion(&ide, 'i', false);
+        if (i == 3) wsap_dispatch_cancel_lookups(&ide);
+        (void)wui_tk_surface_take_frame_request(&surface);
+        assert(poll(&fd, 1, 5000) == 1 && (fd.revents & POLLIN));
+        bool changed = wsap_ide_poll_io(&ide);
+        assert(tab->editor->popup_visible == (i == 1));
+        assert(wui_tk_surface_frame_pending(&surface) == (i == 1 || i == 2));
+        assert(changed == wui_tk_surface_frame_pending(&surface));
+    }
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
 static void test_command_origin(const char *root, const char *self_exe)
 {
     char path[PATH_MAX], other[PATH_MAX];
@@ -1337,6 +1378,7 @@ int main(int argc, char **argv)
     test_edit_group();
     test_language_and_root(root, self_exe);
     test_command_origin(root, self_exe);
+    test_completion_frames(root, self_exe);
     test_restart_clears_pool(root, self_exe);
     test_edit_notifications(root, self_exe);
     test_outline_delivery(root, self_exe);

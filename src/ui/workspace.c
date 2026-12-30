@@ -8305,10 +8305,17 @@ bool wsap_ide_poll_io(wsap_ide *ide)
         wsap_lsp_pool_slot *slot = &ide->lsp_pool[i / 2];
         bool aux = i % 2;
         wsap_lsp_client *client = aux ? slot->aux : slot->primary;
-        int count = client ? wsap_lsp_poll(client) : 0;
-        if (count) changed = true;
+        if (!client) continue;
+        int count = wsap_lsp_poll(client);
+        if (count > 0 && !changed) {
+            /* LSP callbacks invalidate the widgets they change. An empty
+             * completion or a stale reply can leave the surface untouched. */
+            wui_tk_surface *surface = wui_tk_widget_surface(ide->ui_root);
+            changed = !surface || wui_tk_surface_frame_pending(surface);
+        }
         if (count >= 0) continue;
         lsp_client_ended(ide, slot, aux);
+        changed = true;
         server_ended = true;
         if (!slot->primary && !slot->aux) lsp_pool_stop_slot(ide, i / 2);
         else if (i / 2 == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
