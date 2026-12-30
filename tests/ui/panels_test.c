@@ -475,8 +475,8 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
 #endif
 }
 
-/* In a dock that is too narrow, Git rows and inline hunks keep their text on one line and the
- * list scrolls sideways. Short rows still end at the view, and every Git button stays visible. */
+/* Only hunk code scrolls past the edge. Long names leave room for each file
+ * action and expose the full repository-relative path on hover. */
 static void test_git_panel_scrolls_wide_rows(const char *root)
 {
 #ifdef WSAP_HAS_LIBGIT2
@@ -519,12 +519,20 @@ static void test_git_panel_scrolls_wide_rows(const char *root)
         wui_tk_widget *code = find_widget_containing(list, "def a_function");
         int view_end = wui_tk_rect2i_end(list->bounds).x;
         assert(list->bounds.width == 200 * scale);
-        assert(wide->bounds.width > list->bounds.width && small->bounds.width == list->bounds.width);
+        assert(wide->bounds.width == list->bounds.width && small->bounds.width == list->bounds.width);
+        assert(!strcmp(wui_tk_widget_tooltip(wide), "a_module_with_a_name_that_no_narrow_dock_can_show.py"));
+        wui_tk_widget *label = find_widget_containing(wide, "a_module_with");
+        assert(label->bounds.width > 0 && label->bounds.x >=
+               wui_tk_rect2i_end(label->prev_sibling->first_child->bounds).x + 8 * scale);
+        assert(wui_tk_rect2i_end(label->bounds).x < label->next_sibling->bounds.x);
+        assert(wui_tk_rect2i_end(wide->last_child->bounds).x <= view_end);
         assert(wide->bounds.height == small->bounds.height);
         assert(code->bounds.height == code->parent->first_child->bounds.height);
         assert(code->bounds.width > list->bounds.width);
         assert(wui_tk_rect2i_end(small->last_child->bounds).x <= view_end);
-        static const char *const buttons[] = { "Commit", "Amend", "Stage All", "Unstage", "Push" };
+        static const char *const buttons[] = {
+            "Commit", "More Git Actions", "Stage All", "Unstage All", "Push", "Refresh Git",
+        };
         for (size_t i = 0; i < sizeof(buttons) / sizeof(*buttons); i++) {
             wui_tk_widget *button = find_widget_containing(body, buttons[i]);
             assert(button && wui_tk_rect2i_end(button->bounds).x <= view_end);
@@ -1217,7 +1225,8 @@ static void test_git_remote_buttons(const char *root)
 {
     char repo[PATH_MAX], file[PATH_MAX], remote[PATH_MAX];
     init_git_fixture(root, "local", repo, file);
-    init_git_fixture(root, "remote", remote, file);
+    char other[PATH_MAX];
+    init_git_fixture(root, "remote", remote, other);
     test_run_tool(repo, (const char *const[]){ "git", "remote", "add", "origin", remote, NULL });
 
     wsap_ide ide;
@@ -1227,6 +1236,16 @@ static void test_git_remote_buttons(const char *root)
     wsap_ide_open_folder(&ide, repo);
     wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
     wui_tk_widget *body = wsap_dock_body_for(&ide, ide.focused_dock);
+    assert(click_widget(&surface, find_widget_with_tooltip(body, "Collapse Changes")));
+    assert(!find_widget_containing(body, "example.txt"));
+    assert(click_widget(&surface, find_widget_with_tooltip(body, "Expand Changes")));
+    assert(click_widget(&surface, find_widget_with_tooltip(body, "Stage File")));
+    assert_git_selection(&ide, "example.txt", true);
+    assert(click_widget(&surface, find_widget_with_tooltip(body, "Unstage File")));
+    assert_git_selection(&ide, "example.txt", false);
+    assert(click_widget(&surface, find_widget_with_tooltip(body, "Open File")));
+    assert(wsap_ide_active_tab(&ide) && !strcmp(wsap_ide_active_tab(&ide)->path, file));
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
     for (int i = 0; i < 2; i++) {
         if (!i) assert(click_widget(&surface, find_widget_containing(body, "Fetch")));
         else assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_FETCH, NULL));

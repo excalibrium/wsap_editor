@@ -997,7 +997,7 @@ static wsap_icon_id dock_panel_icon(wsap_dock_panel_id panel_id)
     switch (panel_id) {
     case WSAP_PANEL_FILES:          return WSAP_ICON_FOLDER;
     case WSAP_PANEL_SEARCH:         return WSAP_ICON_SEARCH;
-    case WSAP_PANEL_GIT:            return WSAP_ICON_FILE_GIT;
+    case WSAP_PANEL_GIT:            return WSAP_ICON_SOURCE_CONTROL;
     case WSAP_PANEL_OUTLINE:        return WSAP_ICON_OUTLINE;
     case WSAP_PANEL_ROOTS:          return WSAP_ICON_ROOTS;
     case WSAP_PANEL_PROBLEMS:       return WSAP_ICON_PROBLEMS;
@@ -3282,10 +3282,7 @@ void wsap_panels_git_sync(wsap_ide *ide, wsap_git_async_op op)
     }
 }
 
-static void git_commit_cb(wui_tk_button *btn, void *ud)
-{
-    wsap_panels_git_commit(ud, wui_tk_button_widget(btn)->userdata != NULL, NULL);
-}
+static void git_more_actions(wui_tk_button *btn, void *ud);
 
 static void git_commit_submit_cb(wui_tk_input *in, void *ud)
 {
@@ -3293,122 +3290,42 @@ static void git_commit_submit_cb(wui_tk_input *in, void *ud)
     wsap_panels_git_commit(ud, false, NULL);
 }
 
-typedef struct git_sec_ctx {
-    wsap_ide *ide;
-    int sec;
-} git_sec_ctx;
-
-static bool git_sec_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
+static void git_section_toggle(wui_tk_button *btn, void *ud)
 {
-    (void)widget;
-    git_sec_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev || ev->kind != WUI_TK_EVENT_POINTER) {
-        return false;
-    }
-    const wui_tk_pointer_event *p = &ev->data.pointer;
-    if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-        if (ctx->sec >= 0 && ctx->sec < 3) {
-            panel_extra_state *ps = panel_extra_for(ctx->ide);
-            if (ps) {
-                ps->git_sec_collapsed[ctx->sec] = !ps->git_sec_collapsed[ctx->sec];
-                wsap_panels_rebuild_for(ctx->ide, WSAP_PANEL_GIT);
-            }
-        }
-        return true;
-    }
-    return false;
+    panel_extra_state *ps = panel_extra_for(ud);
+    uintptr_t sec = (uintptr_t)wui_tk_button_widget(btn)->userdata;
+    if (!ps || sec >= 3) return;
+    ps->git_sec_collapsed[sec] = !ps->git_sec_collapsed[sec];
+    wsap_panels_rebuild_for(ud, WSAP_PANEL_GIT);
 }
 
-typedef struct git_hunk_ctx {
+typedef struct git_change_ctx {
     wsap_ide *ide;
-    char *rel_path;
+    const char *rel_path;
+    uint64_t patch_hash;
+    uint32_t hunk_idx;
     bool staged;
     bool untracked;
-    size_t hunk_idx;
-    uint64_t patch_hash;
-} git_hunk_ctx;
-
-static void git_hunk_ctx_free(wui_tk_widget *widget, void *ud)
-{
-    (void)widget;
-    git_hunk_ctx *ctx = ud;
-    if (!ctx) {
-        return;
-    }
-    free(ctx->rel_path);
-    free(ctx);
-}
-
-static wui_tk_button *add_git_btn(wui_tk_widget *parent, const char *label,
-                                  const char *cls, wui_tk_button_click_fn cb,
-                                  wsap_ide *ide, const char *rel_path,
-                                  bool staged, bool untracked, size_t hunk_idx,
-                                  uint64_t patch_hash, const char *tooltip)
-{
-    git_hunk_ctx *ctx = calloc(1u, sizeof(*ctx));
-    if (!ctx) {
-        return NULL;
-    }
-    ctx->ide = ide;
-    ctx->rel_path = rel_path ? strdup(rel_path) : NULL;
-    ctx->staged = staged;
-    ctx->untracked = untracked;
-    ctx->hunk_idx = hunk_idx;
-    ctx->patch_hash = patch_hash;
-    if (rel_path && !ctx->rel_path) {
-        free(ctx);
-        return NULL;
-    }
-    wui_tk_button *btn = add_btn(parent, label, cls, cb, ctx, 0u);
-    if (!btn) {
-        free(ctx->rel_path);
-        free(ctx);
-        return NULL;
-    }
-    wui_tk_widget *bw = wui_tk_button_widget(btn);
-    if (tooltip && tooltip[0]) {
-        wui_tk_widget_set_tooltip(bw, tooltip);
-    }
-    wui_tk_widget_set_destroy_observer(bw, git_hunk_ctx_free, ctx);
-    return btn;
-}
-
-static void git_stage_toggle_cb(wui_tk_button *btn, void *ud)
-{
-    (void)btn;
-    git_hunk_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ctx->ide->git || !ctx->rel_path || !ctx->rel_path[0]) {
-        return;
-    }
-    wsap_ide *ide = ctx->ide;
-    wsap_git_err err = ctx->staged
-        ? wsap_git_unstage_file(ide->git, ctx->rel_path)
-        : wsap_git_stage_file(ide->git, ctx->rel_path);
-    if (err != WSAP_GIT_OK) {
-        wsap_ide_show_toast(ide, wsap_git_last_error(ide->git), NULL);
-    }
-    wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
-}
-
-typedef struct git_row_ctx {
-    wsap_ide *ide;
-    int section;
-    char *path;
-    char *rel_path;
+    bool deleted;
     bool pressed;
     bool started_dnd;
-} git_row_ctx;
+} git_change_ctx;
 
-static void git_row_ctx_free(wui_tk_widget *widget, void *ud)
+/* A row and its buttons share the same path, hunk index and patch version. */
+static git_change_ctx *git_row_context(wui_tk_widget *row, wsap_ide *ide, const char *path,
+                                       bool staged, bool untracked, uint32_t hunk, uint64_t hash)
 {
-    (void)widget;
-    git_row_ctx *ctx = ud;
-    if (!ctx) {
-        return;
-    }
-    free(ctx->path);
-    free(ctx->rel_path);
-    free(ctx);
+    size_t len = strlen(path) + 1;
+    git_change_ctx *ctx = calloc(1, sizeof(*ctx) + len);
+    if (!ctx) return NULL;
+    ctx->ide = ide;
+    ctx->rel_path = memcpy(ctx + 1, path, len);
+    ctx->staged = staged;
+    ctx->untracked = untracked;
+    ctx->hunk_idx = hunk;
+    ctx->patch_hash = hash;
+    wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
+    return ctx;
 }
 
 static void git_remember_status(panel_extra_state *ps, const char *rel, int section)
@@ -3420,7 +3337,7 @@ static void git_remember_status(panel_extra_state *ps, const char *rel, int sect
 static void git_expand_btn_cb(wui_tk_button *btn, void *ud)
 {
     (void)btn;
-    git_hunk_ctx *ctx = ud;
+    git_change_ctx *ctx = ud;
     if (!ctx || !ctx->ide || !ctx->rel_path) {
         return;
     }
@@ -3445,41 +3362,31 @@ static void git_expand_btn_cb(wui_tk_button *btn, void *ud)
 
 static bool git_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
-    git_row_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev) {
-        return false;
-    }
+    git_change_ctx *ctx = ud;
+    if (!ctx || !ctx->ide || !ev) return false;
     wsap_ide *ide = ctx->ide;
-    if (ev->kind == WUI_TK_EVENT_POINTER) {
-        const wui_tk_pointer_event *p = &ev->data.pointer;
-        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-            ctx->pressed = true;
-            ctx->started_dnd = begin_file_dnd_candidate(
-                ide, widget, ctx->path, basename_of(ctx->path), false, false, p->pos);
-            wui_tk_widget_capture_pointer(widget);
-            return true;
-        }
+    if (ev->kind == WUI_TK_EVENT_POINTER && ev->data.pointer.kind == WUI_TK_POINTER_PRESS &&
+        ev->data.pointer.button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+        ctx->pressed = true;
+        char path[PATH_MAX] = { 0 };
+        if (!ctx->deleted)
+            join_abs_path(path, sizeof(path), wsap_git_workdir(ide->git), ctx->rel_path);
+        ctx->started_dnd = begin_file_dnd_candidate(
+            ide, widget, path, basename_of(ctx->rel_path), false, false, ev->data.pointer.pos);
+        wui_tk_widget_capture_pointer(widget);
+        return true;
     }
     bool clicked = false;
-    if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
+    if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked))
         return false;
-    }
-    if (clicked && ctx->rel_path) {
-        git_remember_status(panel_extra_for(ide), ctx->rel_path, ctx->section);
-        wsap_ide_open_git_diff(ide, ctx->rel_path, ctx->section == 0);
+    if (clicked) {
+        char rel[PATH_MAX];
+        copy_str(rel, sizeof(rel), ctx->rel_path);
+        git_remember_status(panel_extra_for(ide), rel, ctx->staged ? 0 : ctx->untracked ? 2 : 1);
+        wsap_ide_open_git_diff(ide, rel, ctx->staged);
         wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
     }
     return true;
-}
-
-static void git_branches_cb(wui_tk_button *btn, void *ud)
-{
-    (void)btn;
-    wsap_ide *ide = ud;
-    if (ide) {
-        ide->git_picker_tab = 0;
-        wsap_modals_open(ide, WSAP_MODAL_BRANCHES);
-    }
 }
 
 static void git_stash_save_cb(wui_tk_button *btn, void *ud)
@@ -3585,7 +3492,7 @@ static void git_discard_confirmed_cb(void *ud)
     wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
 }
 
-static void queue_git_discard_confirm(git_hunk_ctx *ctx, bool is_hunk)
+static void queue_git_discard_confirm(git_change_ctx *ctx, bool is_hunk)
 {
     if (!ctx || !ctx->ide || !ctx->ide->git || !ctx->rel_path || !ctx->rel_path[0]) return;
     wsap_ide *ide = ctx->ide;
@@ -3610,7 +3517,7 @@ static void queue_git_discard_confirm(git_hunk_ctx *ctx, bool is_hunk)
                  basename_of(rel));
     } else if (is_hunk) {
         snprintf(msg, sizeof(msg),
-                 "Discard hunk %zu in \"%s\"? This cannot be undone.",
+                 "Discard hunk %u in \"%s\"? This cannot be undone.",
                  ctx->hunk_idx + 1u, basename_of(rel));
     } else {
         snprintf(msg, sizeof(msg),
@@ -3625,46 +3532,68 @@ static void queue_git_discard_confirm(git_hunk_ctx *ctx, bool is_hunk)
                                git_discard_confirmed_cb, ide);
 }
 
-static void git_discard_click_cb(wui_tk_button *btn, void *ud)
+void wsap_panels_git_change(wsap_ide *ide, const char *path, bool staged, bool untracked,
+                            uint32_t hunk, uint64_t patch_hash, bool discard)
 {
-    (void)btn;
-    queue_git_discard_confirm((git_hunk_ctx *)ud, false);
-}
-
-static void git_hunk_stage_cb(wui_tk_button *btn, void *ud)
-{
-    (void)btn;
-    git_hunk_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ctx->ide->git || !ctx->rel_path) return;
-    wsap_ide *ide = ctx->ide;
-    uint64_t version;
-    if (!git_patch_version(ide, ctx->rel_path, ctx->staged, &version) || version != ctx->patch_hash) {
-        git_stale_target(ide);
+    if (!ide || !ide->git || !path || !*path) return;
+    bool whole = hunk == WSAP_DIFF_NONE;
+    if (discard) {
+        git_change_ctx ctx = {
+            .ide = ide, .rel_path = path, .staged = staged, .untracked = untracked,
+            .hunk_idx = whole ? 0u : hunk, .patch_hash = patch_hash,
+        };
+        queue_git_discard_confirm(&ctx, !whole);
         return;
     }
-    wsap_git_err err = ctx->staged ? wsap_git_unstage_hunk(ide->git, ctx->rel_path, ctx->hunk_idx)
-                                   : wsap_git_stage_hunk(ide->git, ctx->rel_path, ctx->hunk_idx);
+    wsap_git_err err;
+    if (whole) {
+        err = staged ? wsap_git_unstage_file(ide->git, path) : wsap_git_stage_file(ide->git, path);
+    } else {
+        uint64_t version;
+        if (!git_patch_version(ide, path, staged, &version) || version != patch_hash) {
+            git_stale_target(ide);
+            return;
+        }
+        err = staged ? wsap_git_unstage_hunk(ide->git, path, hunk)
+                     : wsap_git_stage_hunk(ide->git, path, hunk);
+    }
     if (err != WSAP_GIT_OK) wsap_ide_show_toast(ide, wsap_git_last_error(ide->git), NULL);
     wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
 }
 
-static void git_hunk_discard_cb(wui_tk_button *btn, void *ud)
+static void git_change_clicked(wui_tk_button *btn, void *ud)
 {
-    (void)btn;
-    queue_git_discard_confirm((git_hunk_ctx *)ud, true);
+    git_change_ctx *ctx = ud;
+    wsap_panels_git_change(ctx->ide, ctx->rel_path, ctx->staged, ctx->untracked,
+                           ctx->hunk_idx, ctx->patch_hash, wui_tk_button_widget(btn)->userdata != NULL);
 }
 
-void wsap_panels_git_change(wsap_ide *ide, const char *path, bool staged, bool untracked,
-                            uint32_t hunk, uint64_t patch_hash, bool discard)
+static void git_open_file_clicked(wui_tk_button *button, void *ud)
 {
-    bool whole = hunk == WSAP_DIFF_NONE;
-    git_hunk_ctx ctx = {
-        .ide = ide, .rel_path = (char *)path, .staged = staged, .untracked = untracked,
-        .hunk_idx = whole ? 0u : hunk, .patch_hash = patch_hash,
-    };
-    if (discard) queue_git_discard_confirm(&ctx, !whole);
-    else if (whole) git_stage_toggle_cb(NULL, &ctx);
-    else git_hunk_stage_cb(NULL, &ctx);
+    (void)button;
+    git_change_ctx *ctx = ud;
+    char path[PATH_MAX];
+    join_abs_path(path, sizeof(path), wsap_git_workdir(ctx->ide->git), ctx->rel_path);
+    if (path[0]) wsap_ide_open_file(ctx->ide, path, 0u, 0u);
+}
+
+static void git_change_buttons(wui_tk_widget *row, git_change_ctx *ctx)
+{
+    if (!ctx) return;
+    bool file = ctx->hunk_idx == WSAP_DIFF_NONE;
+    wsap_ide *ide = ctx->ide;
+    if (file && !ctx->deleted)
+        add_svg_btn(ide, row, "Open File", WSAP_ICON_OPEN_FILE, NULL, NULL, git_open_file_clicked, ctx, 0u);
+    if (!ctx->staged) {
+        const char *label = ctx->untracked ? "Move Untracked File to Trash"
+                          : file ? "Discard Changes" : "Discard Hunk";
+        add_svg_btn(ide, row, label, ctx->untracked ? WSAP_ICON_TRASH : WSAP_ICON_DISCARD,
+                    NULL, NULL, git_change_clicked, ctx, 1u);
+    }
+    const char *stage = ctx->staged ? (file ? "Unstage File" : "Unstage Hunk")
+                                    : (file ? "Stage File" : "Stage Hunk");
+    add_svg_btn(ide, row, stage, ctx->staged ? WSAP_ICON_MINUS : WSAP_ICON_PLUS,
+                NULL, NULL, git_change_clicked, ctx, 0u);
 }
 
 static void add_git_hunk_preview(wsap_ide *ide, wui_tk_widget *list,
@@ -3714,26 +3643,13 @@ static void add_git_hunk_preview(wsap_ide *ide, wui_tk_widget *list,
 
             wui_tk_widget *hrow = wui_tk_row_new(list);
             if (hrow) {
-                wui_tk_widget_set_class(hrow, "ide-row");
+                wui_tk_widget_set_class(hrow, "ide-git-hunk");
                 wui_tk_widget_set_tooltip(hrow, full_hdr);
                 wui_tk_label *hl = wui_tk_label_new(hrow, short_hdr);
-                if (hl) {
-                    wui_tk_widget_set_class(wui_tk_label_widget(hl), "ide-row-muted");
-                }
-                wui_tk_widget *sp = wui_tk_row_new(hrow);
-                if (sp) {
-                    wui_tk_widget_set_class(sp, "ide-spacer");
-                }
-                if (staged) {
-                    add_git_btn(hrow, "Unstage", "ide-btn-compact", git_hunk_stage_cb,
-                                ide, rel_path, true, false, hidx, patch_hash, "Unstage Hunk");
-                } else {
-                    add_git_btn(hrow, "Stage", "ide-btn-compact", git_hunk_stage_cb,
-                                ide, rel_path, false, untracked, hidx, patch_hash, "Stage Hunk");
-                    add_git_btn(hrow, "Discard", "ide-btn-compact", git_hunk_discard_cb,
-                                ide, rel_path, false, untracked, hidx, patch_hash,
-                                untracked ? "Move Untracked File to Trash" : "Discard Hunk");
-                }
+                wui_tk_label_set_wrap(hl, WUI_TK_LABEL_ELLIPSIS);
+                wui_tk_widget_set_class(wui_tk_label_widget(hl), "ide-git-hunk-label");
+                git_change_buttons(hrow, git_row_context(hrow, ide, rel_path, staged, untracked,
+                                                         (uint32_t)hidx, patch_hash));
             }
 
             wui_tk_widget *code = wui_tk_column_new(list);
@@ -3821,7 +3737,7 @@ static void git_sec_show_more_cb(wui_tk_button *btn, void *ud)
 }
 
 static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
-                               const char *wd, const wsap_git_status_entry *ent,
+                               const wsap_git_status_entry *ent,
                                int section, bool selected, bool reveal)
 {
     bool staged = section == 0, untracked = section == 2;
@@ -3834,65 +3750,27 @@ static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
     if (!row) {
         return;
     }
-    wui_tk_widget_set_class(row, selected ? "ide-tree-row active" : "ide-tree-row");
-    git_row_ctx *ctx = calloc(1u, sizeof(*ctx));
+    wui_tk_widget_set_class(row, selected ? "ide-tree-row ide-git-file active" : "ide-tree-row ide-git-file");
+    wui_tk_widget_set_tooltip(row, path);
+    git_change_ctx *ctx = git_row_context(row, ide, path, staged, untracked, WSAP_DIFF_NONE, 0u);
     if (ctx) {
-        ctx->ide = ide;
-        ctx->section = section;
-        if (path[0]) {
-            ctx->rel_path = strdup(path);
-        }
-        if (wd && wd[0] && path[0] && (ent->status_flags & WSAP_GIT_STATUS_DELETED) == 0u) {
-            char abs_path[PATH_MAX];
-            join_abs_path(abs_path, sizeof(abs_path), wd, path);
-            if (abs_path[0]) {
-                ctx->path = strdup(abs_path);
-            }
-        }
+        ctx->deleted = (ent->status_flags & WSAP_GIT_STATUS_DELETED) != 0u;
         wui_tk_widget_set_event_handler(row, git_row_event_cb, ctx);
-        wui_tk_widget_set_destroy_observer(row, git_row_ctx_free, ctx);
+        add_svg_btn(ide, row, expanded ? "Hide Hunks" : "Show Hunks",
+                    expanded ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
+                    "ide-icon-btn ide-git-chevron", NULL, git_expand_btn_cb, ctx, 0u);
     }
-
-    git_hunk_ctx *ectx = calloc(1u, sizeof(*ectx));
-    if (ectx) {
-        ectx->ide = ide;
-        ectx->rel_path = path[0] ? strdup(path) : NULL;
-        ectx->staged = staged;
-        ectx->untracked = untracked;
-        const char *hunks_label = expanded ? "Hide Hunks" : "Show Hunks";
-        wui_tk_button *chev = add_svg_btn(ide,
-            row, hunks_label,
-            expanded ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
-            "ide-icon-btn", hunks_label, git_expand_btn_cb, ectx, 0u);
-        if (chev) {
-            wui_tk_widget_set_destroy_observer(wui_tk_button_widget(chev),
-                                               git_hunk_ctx_free, ectx);
-        } else {
-            git_hunk_ctx_free(NULL, ectx);
-        }
-    }
-
-    wui_tk_label *badge = wui_tk_label_new(row, git_status_badge(ent->status_flags));
-    if (badge) {
-        wui_tk_widget_set_class(wui_tk_label_widget(badge), "ide-git-badge");
-    }
-    wsap_icon_add_file(ide->icon_cache, ide->theme, row, path, 14u, "ide-row-icon");
+    wsap_icon_add_file(ide->icon_cache, ide->theme, row, path, 16u, "ide-tree-icon-slot");
     wui_tk_label *lbl = wui_tk_label_new(row, basename_of(path));
-    if (lbl) {
-        wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-tree-label");
-    }
-    if (!staged) {
-        add_git_btn(row, "Discard", "ide-btn-compact", git_discard_click_cb,
-                    ide, path, false, untracked, 0u, 0,
-                    untracked ? "Move Untracked File to Trash" : "Discard Changes");
-    }
-    const char *stage_label = staged ? "Unstage File" : "Stage File";
-    wui_tk_button *stage_btn = add_git_btn(row, stage_label, "ide-icon-btn",
-                                           git_stage_toggle_cb, ide, path,
-                                           staged, untracked, 0u, 0, stage_label);
-    if (stage_btn) {
-        wsap_icon_set_button(ide->icon_cache, stage_btn, staged ? WSAP_ICON_MINUS : WSAP_ICON_PLUS);
-    }
+    wui_tk_label_set_wrap(lbl, WUI_TK_LABEL_ELLIPSIS);
+    wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-git-filename");
+    git_change_buttons(row, ctx);
+    const char *status = git_status_badge(ent->status_flags);
+    wui_tk_label *badge = wui_tk_label_new(row, status);
+    const char *color = *status == 'C' || *status == 'D' ? "ide-tree-badge-del ide-tree-status"
+                      : *status == 'A' || *status == 'U' ? "ide-tree-badge-add ide-tree-status"
+                                                         : "ide-tree-badge-mod ide-tree-status";
+    wui_tk_widget_set_class(wui_tk_label_widget(badge), color);
     if (expanded && path[0]) {
         add_git_hunk_preview(ide, list, path, staged, untracked);
     }
@@ -4134,6 +4012,81 @@ static void git_resolve_selection(panel_extra_state *ps, const wsap_git_status_e
     ps->git_selected_rel[0] = '\0';
 }
 
+static void git_refresh_cb(wui_tk_button *btn, void *ud)
+{
+    (void)btn;
+    wsap_panels_git_refresh(ud, WSAP_ACT_NONE);
+}
+
+static void git_toolbar(wsap_ide *ide, wui_tk_widget *parent)
+{
+    wui_tk_widget *tabs = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(tabs, "ide-dock-header ide-git-tabs");
+    add_btn(tabs, "Changes", ide->git_tab == 0 ? "ide-git-tab active" : "ide-git-tab",
+            git_tab_cb, ide, 0u);
+    add_btn(tabs, "History", ide->git_tab == 1 ? "ide-git-tab active" : "ide-git-tab",
+            git_tab_cb, ide, 1u);
+    wui_tk_widget_set_class(wui_tk_row_new(tabs), "ide-spacer");
+    add_panel_action_btn(tabs, "Open Commit Graph", WSAP_ICON_OPEN_IN_TAB, "ide-icon-btn",
+                         "Open Commit Graph in Tab", wsap_ide_open_git_graph, ide);
+    add_svg_btn(ide, tabs, "Refresh Git", WSAP_ICON_REFRESH, NULL, NULL, git_refresh_cb, ide, 0u);
+}
+
+static void git_composer(wsap_ide *ide, panel_extra_state *ps, wui_tk_widget *parent)
+{
+    wui_tk_widget *tools = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(tools, "ide-git-tools");
+    char name[256] = { 0 };
+    if (wsap_git_current_branch(ide->git, name, sizeof(name)) != WSAP_GIT_OK || !name[0])
+        copy_str(name, sizeof(name), "Branches");
+    char tip[320];
+    snprintf(tip, sizeof(tip), "Switch or Create Branch (%s)", name);
+    wui_tk_widget *slot = wui_tk_stack_new(tools);
+    wui_tk_widget_set_class(slot, "ide-git-branch-slot");
+    wui_tk_label *caption;
+    wui_tk_button *branch = wsap_icon_label_button(ide->icon_cache, slot, WSAP_ICON_FILE_GIT,
+        ide->theme->fg_muted, tip, name, &caption);
+    wui_tk_widget_set_class(wui_tk_label_widget(caption), "ide-git-branch");
+    wui_tk_widget_set_class(wui_tk_button_widget(branch), "ide-status-item ide-status-action");
+    wui_tk_button_set_action_id(branch, WSAP_ACT_GIT_PICKER_ACTIVATE_BRANCHES_TAB);
+
+    if (ps->git_job) {
+        wui_tk_label *progress = wui_tk_label_new(tools, git_async_op_busy(wsap_git_async_get_op(ps->git_job)));
+        wui_tk_widget_set_class(wui_tk_label_widget(progress), "ide-git-branch");
+    } else {
+        add_svg_btn(ide, tools, "Fetch", WSAP_ICON_GIT_FETCH,
+                    NULL, NULL, dispatch_btn_cb, ide, WSAP_ACT_GIT_FETCH);
+        add_svg_btn(ide, tools, "Pull", WSAP_ICON_GIT_PULL,
+                    NULL, NULL, dispatch_btn_cb, ide, WSAP_ACT_GIT_PULL);
+        add_svg_btn(ide, tools, "Push", WSAP_ICON_GIT_PUSH,
+                    NULL, NULL, dispatch_btn_cb, ide, WSAP_ACT_GIT_PUSH);
+    }
+    add_svg_btn(ide, tools, "Stash Changes", WSAP_ICON_GIT_STASH, NULL,
+                "Stash Changes Including Untracked Files", git_stash_save_cb, ide, 0u);
+
+    wui_tk_widget *msg = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(msg, "ide-git-message");
+    if (!ps->active_draft) ps->active_draft = draft_for_workdir(ps, wsap_git_workdir(ide->git));
+    ide->dock_commit_input = mount_dock_input(ide, msg, FIELD_COMMIT, "Commit message");
+    wui_tk_input_on_submit(ide->dock_commit_input, git_commit_submit_cb, ide);
+
+    wui_tk_widget *actions = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(actions, "ide-git-actions");
+    slot = wui_tk_stack_new(actions);
+    wui_tk_widget_set_class(slot, "ide-git-primary");
+    wui_tk_button *commit = wsap_icon_label_button(ide->icon_cache, slot, WSAP_ICON_CHECK,
+        ide->theme->accent_fg, "Commit Staged Changes", "Commit", &caption);
+    wui_tk_widget_set_class(wui_tk_label_widget(caption), "ide-git-primary-label");
+    wui_tk_widget_set_class(wui_tk_button_widget(commit), "ide-btn-accent ide-git-commit-btn");
+    wui_tk_button_set_action_id(commit, WSAP_ACT_GIT_COMMIT);
+    add_svg_btn(ide, actions, "More Git Actions", WSAP_ICON_CHEVRON_DOWN,
+                "ide-icon-btn ide-git-more", "More Git Actions", git_more_actions, ide, 0u);
+    add_svg_btn(ide, actions, "Stage All", WSAP_ICON_PLUS, NULL, "Stage All Changes",
+                dispatch_btn_cb, ide, WSAP_ACT_GIT_STAGE_ALL);
+    add_svg_btn(ide, actions, "Unstage All", WSAP_ICON_MINUS, NULL, "Unstage All Changes",
+                dispatch_btn_cb, ide, WSAP_ACT_GIT_UNSTAGE_ALL);
+}
+
 static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
 {
     if (!ide->git) {
@@ -4141,69 +4094,12 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
     panel_extra_state *ps = panel_extra_for(ide);
-    if (!ps) {
-        return;
-    }
-    wui_tk_widget *tabs = wui_tk_row_new(parent);
-    wui_tk_widget_set_class(tabs, "ide-dock-header");
-    add_btn(tabs, "Changes", ide->git_tab == 0 ? "ide-dock-tab ide-git-tab active" : "ide-dock-tab",
-            git_tab_cb, ide, 0u);
-    add_btn(tabs, "History", ide->git_tab == 1 ? "ide-dock-tab ide-git-tab active" : "ide-dock-tab",
-            git_tab_cb, ide, 1u);
-
-    wui_tk_widget *tsp = wui_tk_row_new(tabs);
-    if (tsp) {
-        wui_tk_widget_set_class(tsp, "ide-spacer");
-    }
-    if (ide->git_tab == 1) {
-        add_panel_action_btn(tabs, "Open Commit Graph", WSAP_ICON_OPEN_IN_TAB, "ide-icon-btn",
-                             "Open Commit Graph in Tab", wsap_ide_open_git_graph, ide);
-    }
-    char branch_name[64] = { 0 };
-    const char *branch_lbl = "Branches";
-    if (wsap_git_current_branch(ide->git, branch_name, sizeof(branch_name)) == WSAP_GIT_OK &&
-        branch_name[0]) {
-        if (strlen(branch_name) > 16u) {
-            branch_name[15] = '\0';
-        }
-        branch_lbl = branch_name;
-    }
-    wui_tk_button *br_btn = add_btn(tabs, branch_lbl, "ide-btn-compact",
-                                    git_branches_cb, ide, 0u);
-    if (br_btn) {
-        wui_tk_widget_set_tooltip(wui_tk_button_widget(br_btn), "Switch or Create Branch");
-    }
-
+    if (!ps) return;
+    git_toolbar(ide, parent);
     if (ide->git_tab == 0) {
-        wui_tk_widget *msg_row = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(msg_row, "ide-search-bar");
-        if (!ps->active_draft)
-            ps->active_draft = draft_for_workdir(ps, wsap_git_workdir(ide->git));
-        wui_tk_input *in = mount_dock_input(ide, msg_row, FIELD_COMMIT, "Commit message...");
-        wui_tk_input_on_submit(in, git_commit_submit_cb, ide);
-        ide->dock_commit_input = in;
-
-        wui_tk_widget *actions = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(actions, "ide-dock-header ide-git-actions");
-        add_btn(actions, "Commit", "ide-btn-accent", git_commit_cb, ide, 0u);
-        add_btn(actions, "Amend", "ide-btn-compact", git_commit_cb, ide, 1u);
-        add_btn(actions, "Stage All", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_STAGE_ALL);
-        add_btn(actions, "Unstage", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_UNSTAGE_ALL);
-
-        const char *progress = ps->git_job ? git_async_op_busy(wsap_git_async_get_op(ps->git_job)) : NULL;
-        wui_tk_widget *sync_row = wui_tk_row_new(parent);
-        wui_tk_widget_set_class(sync_row, "ide-dock-header ide-git-actions");
-        add_btn(sync_row, "Stash", "ide-btn-compact", git_stash_save_cb, ide, 0u);
-        if (progress) {
-            wui_tk_label_new(sync_row, progress);
-        } else {
-            add_btn(sync_row, "Fetch", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_FETCH);
-            add_btn(sync_row, "Pull", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_PULL);
-            add_btn(sync_row, "Push", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_GIT_PUSH);
-        }
-
+        git_composer(ide, ps, parent);
         wui_tk_widget *list = wui_tk_column_new(parent);
-        wui_tk_widget_set_class(list, "ide-scroll-list ide-wide-list");
+        wui_tk_widget_set_class(list, "ide-scroll-list ide-git-list");
         assign_left_list(ide, list, WSAP_PANEL_GIT);
 
         wsap_git_status_entry *entries = NULL;
@@ -4221,38 +4117,30 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
         size_t sec_counts[3] = {0}, position = 0;
         git_resolve_selection(ps, entries, count, sec_counts, move);
         static const char *const sec_names[3] = { "Staged", "Changes", "Untracked" };
-        wui_tk_color chev_col = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(130, 136, 148);
-        const char *wd = wsap_git_workdir(ide->git);
 
         for (int sec = 0; sec < 3; sec++) {
             if (sec_counts[sec] == 0u) {
                 continue;
             }
             bool collapsed = ps->git_sec_collapsed[sec];
-            wui_tk_widget *hdr = wui_tk_row_new(list);
-            if (hdr) {
-                wui_tk_widget_set_class(hdr, "ide-tree-row");
-                git_sec_ctx *sctx = malloc(sizeof(*sctx));
-                if (sctx) {
-                    sctx->ide = ide;
-                    sctx->sec = sec;
-                    wui_tk_widget_set_event_handler(hdr, git_sec_event_cb, sctx);
-                    wui_tk_widget_set_destroy_observer(hdr, free_ud_cb, sctx);
-                }
-                wsap_icon_add_widget(ide->icon_cache, hdr,
-                                     collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL : WSAP_ICON_CHEVRON_DOWN_SMALL,
-                                     chev_col, 12u, "ide-tree-chev");
-                wui_tk_label *sl = wui_tk_label_new(hdr, sec_names[sec]);
-                if (sl) {
-                    wui_tk_widget_set_class(wui_tk_label_widget(sl), "ide-tree-dir");
-                }
-                char cbuf[24];
-                snprintf(cbuf, sizeof(cbuf), "%zu", sec_counts[sec]);
-                wui_tk_label *cl = wui_tk_label_new(hdr, cbuf);
-                if (cl) {
-                    wui_tk_widget_set_class(wui_tk_label_widget(cl), "ide-tree-badge");
-                }
-            }
+            wui_tk_widget *hdr = wui_tk_stack_new(list);
+            wui_tk_widget_set_class(hdr, "ide-git-group");
+            char hint[96];
+            snprintf(hint, sizeof(hint), "%s %s", collapsed ? "Expand" : "Collapse", sec_names[sec]);
+            wui_tk_label *caption;
+            wui_tk_button *toggle = wsap_icon_label_button(ide->icon_cache, hdr,
+                collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
+                ide->theme->fg_muted, hint, sec_names[sec], &caption);
+            wui_tk_widget *button = wui_tk_button_widget(toggle);
+            wui_tk_widget_set_class(button, "ide-git-toggle");
+            button->userdata = (void *)(uintptr_t)sec;
+            wui_tk_button_on_click(toggle, git_section_toggle, ide);
+            wui_tk_widget *label = wui_tk_label_widget(caption);
+            wui_tk_widget_set_class(label, "ide-git-group-name");
+            char cbuf[24];
+            snprintf(cbuf, sizeof(cbuf), "%zu", sec_counts[sec]);
+            wui_tk_label *count_label = wui_tk_label_new(label->parent, cbuf);
+            wui_tk_widget_set_class(wui_tk_label_widget(count_label), "ide-git-count");
             if (collapsed) {
                 continue;
             }
@@ -4267,7 +4155,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
                 bool selected = position++ == ps->git_position;
                 if (selected) git_remember_status(ps, entries[i].path, sec);
                 if (shown_in_sec < sec_limit || selected) {
-                    add_git_status_row(ide, list, wd, &entries[i], sec, selected, move != WSAP_ACT_NONE);
+                    add_git_status_row(ide, list, &entries[i], sec, selected, move != WSAP_ACT_NONE);
                     shown_in_sec++;
                 } else {
                     hidden_in_sec++;
@@ -9116,6 +9004,25 @@ static bool project_menu_cb(wui_tk_widget *widget, const wui_tk_action *action, 
 
 #define MENU_ITEM(lbl, act) { (lbl), NULL, (int32_t)(act), 0u, NULL }
 #define MENU_SEP()          { NULL, NULL, 0, WUI_TK_LIST_ITEM_SEPARATOR, NULL }
+
+static void git_more_actions(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    wui_tk_widget *anchor = wui_tk_button_widget(btn);
+    wui_tk_yasl_window *window = wsap_widget_window(ide, anchor);
+    if (!window) return;
+    static const wui_tk_menu_item actions[] = {
+        MENU_ITEM("Commit Staged Changes", WSAP_ACT_GIT_COMMIT),
+        MENU_ITEM("Amend Last Commit", WSAP_ACT_GIT_AMEND),
+        MENU_SEP(),
+        MENU_ITEM("Switch or Create Branch", WSAP_ACT_GIT_PICKER_ACTIVATE_BRANCHES_TAB),
+        MENU_ITEM("View Stashes", WSAP_ACT_GIT_PICKER_ACTIVATE_STASH_TAB),
+        MENU_ITEM("Pull with Rebase", WSAP_ACT_GIT_PULL_REBASE),
+    };
+    wui_tk_rect2i bounds = wui_tk_widget_bounds(anchor);
+    wui_tk_vec2i pos = { bounds.x, bounds.y + bounds.height };
+    wui_tk_yasl_menu_open(window, actions, sizeof(actions) / sizeof(*actions), pos, menu_action_cb, NULL, ide);
+}
 
 void wsap_panels_open_editor_context_menu(wsap_ide *ide, wui_tk_vec2i pos)
 {

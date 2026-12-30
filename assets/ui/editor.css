@@ -264,9 +264,35 @@
 .ide-keymap-rows { width: grow; min-width: 300px; flex-shrink: 0; align-items: stretch; }
 .ide-km-key { width: 136px; color: var(--accent); }
 .ide-km-action { width: grow; min-width: 0; color: var(--fg); }
-.ide-git-actions { flex-wrap: wrap; flex-shrink: 0; padding: 2px 6px; }
-.ide-git-badge { width: 18px; color: var(--accent); }
-.ide-git-tab.active { border-width: 0; border-bottom-width: 2px; border-color: var(--accent); padding: 2px 3px 0 3px; }
+.ide-git-tabs { flex-shrink: 0; padding: 0 6px; min-height: 32px; gap: 3px; overflow-x: auto; overflow-y: clip; }
+.ide-git-tab { flex-shrink: 0; font-size: 13px; min-height: 31px; padding: 2px 6px 0 6px; color: var(--muted); background: transparent; border-width: 0; border-radius: 0; border-bottom-width: 2px; border-color: transparent; }
+.ide-git-tab:hover { color: var(--fg); background: var(--control-hover-bg); }
+.ide-git-tab.active { color: var(--fg); border-color: var(--accent); }
+.ide-git-tools { flex-direction: row; width: grow; align-items: center; gap: 3px; padding: 3px 8px 3px 2px; flex-shrink: 0; }
+.ide-git-branch-slot { width: grow; min-width: 0; min-height: 26px; overflow: clip; }
+.ide-git-branch-slot .ide-action-content { justify-content: flex-start; }
+.ide-git-branch { font-size: 13px; color: var(--fg); min-width: 0; flex-shrink: 1; }
+.ide-git-message { width: grow; padding: 2px 9px; flex-shrink: 0; }
+.ide-git-message .text-input { width: grow; min-width: 0; padding: 4px 8px; font-size: 14px; background: var(--control-bg); }
+.ide-git-actions { flex-direction: row; align-items: center; width: grow; flex-shrink: 0; padding: 5px 8px 8px 9px; gap: 2px; }
+.ide-git-primary { width: grow; min-width: 0; height: 28px; }
+.ide-git-primary .ide-action-content { padding: 0 4px; }
+.ide-git-primary-label { color: var(--accent-fg); font-size: 13px; min-width: 0; }
+.ide-git-commit-btn { width: grow; height: grow; min-width: 0; padding: 0; }
+.ide-git-more { height: 28px; width: 28px; background: var(--accent); color: var(--accent-fg); margin-right: 3px; }
+.ide-git-more:hover { background: var(--accent-hover); color: var(--accent-fg); }
+.ide-git-list { padding: 0 0 12px 0; }
+.ide-git-list .ide-diag-code { min-width: max-content; padding-right: 12px; }
+.ide-git-group { width: grow; min-height: 29px; flex-shrink: 0; }
+.ide-git-toggle { width: grow; height: grow; border-width: 0; border-top-width: 1px; border-color: var(--border); padding: 0; border-radius: 0; background: var(--panel); }
+.ide-git-toggle:hover { background: var(--control-hover-bg); }
+.ide-git-group-name { width: grow; min-width: 0; color: var(--fg); font-size: 13px; }
+.ide-git-count { font-size: 12px; flex-shrink: 0; padding: 0 7px; margin-right: 4px; background: var(--control-active-bg); border-radius: 9px; color: var(--fg); }
+.ide-git-file { min-height: 28px; padding: 0 2px 0 3px; }
+.ide-git-chevron { width: 22px; margin-right: 3px; }
+.ide-git-filename { width: grow; min-width: 0; margin-right: 6px; color: var(--fg); font-size: 14px; }
+.ide-git-hunk { width: grow; min-height: 26px; padding: 0 10px 0 24px; align-items: center; flex-shrink: 0; }
+.ide-git-hunk-label { min-width: 0; width: grow; margin-right: 6px; color: var(--muted); font-family: var(--buffer-family); font-size: 12px; }
 .ide-git-commit { flex-direction: column; align-items: stretch; width: grow; flex-shrink: 0; gap: 3px; padding: 6px 10px; border-left-width: 2px; border-color: transparent; background: transparent; cursor: hand; }
 .ide-git-commit:hover { background: var(--control-hover-bg); }
 .ide-git-commit.active { background: var(--control-active-bg); border-color: var(--accent); }
