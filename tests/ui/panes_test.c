@@ -252,6 +252,43 @@ static void test_move_between_splits(wsap_ide *ide, wui_tk_surface *surface)
     assert(ide->active_pane == left && wsap_ide_active_tab(ide) == left_tab);
 }
 
+static void test_recent_split_positions(const char *root)
+{
+    char path[PATH_MAX], other[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "split.c");
+    test_path_join(other, sizeof(other), root, "other.c");
+    test_write_string(path, "first\nsecond\nthird\n");
+    test_write_string(other, "other\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_tab *first = wsap_ide_open_file(&ide, path, 1, 2);
+    wsap_pane *left = ide.active_pane;
+    wsap_tab *second = wsap_ide_open_file_beside(&ide, path, NULL);
+    assert(first && second && first != second && ide.active_pane != left);
+    wsap_cursors_set(&second->editor->cursors, 13, 6);
+    wsap_pane *right = ide.active_pane;
+    assert(wsap_ide_open_file(&ide, other, 1, 1));
+    wsap_recent_file recent[3];
+    assert(wsap_ide_recent_files(&ide, recent, 3) == 2 && recent[1].tab == second);
+
+    /* The most recently visited split closes first. */
+    wsap_ide_close_tab(&ide, right, 0, false);
+    wsap_ide_close_tab(&ide, left, left->active_index, false);
+    assert(ide.closed_count == 2 && ide.closed_tabs[0].last_visit > ide.closed_tabs[1].last_visit);
+    assert(wsap_ide_recent_files(&ide, recent, 3) == 2 && !recent[1].tab);
+    assert(recent[1].last_visit == ide.closed_tabs[0].last_visit);
+    assert(wsap_ide_open_recent_file(&ide, recent[1].path));
+    const wsap_tab *tab = wsap_ide_active_tab(&ide);
+    const struct wsap_cursor *c = wsap_cursors_primary_const(&tab->editor->cursors);
+    assert(c && c->head == 6 && c->anchor == 13);
+    assert(ide.closed_count == 1);
+    wsap_ide_reopen_closed_tab(&ide);
+    assert(!ide.closed_count && wsap_editor_view_caret_offset(tab->editor) == 1);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_recent_files(const char *root)
 {
     char dir[PATH_MAX], a[PATH_MAX], b[PATH_MAX], moved[PATH_MAX];
@@ -376,6 +413,7 @@ int main(void)
     test_move_between_splits(&ide, &surface);
     test_session_restore(&ide, &surface, root);
     test_recent_files(root);
+    test_recent_split_positions(root);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);

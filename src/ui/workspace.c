@@ -2542,6 +2542,15 @@ static void editor_on_code_action_click_cb(void *ud)
 static void write_and_close(wsap_ide *ide, wsap_tab *tab);
 static bool prepare_inline_changes(wsap_ide *ide, wsap_editor_view *ev);
 
+static void *grow_history(void *entries, size_t *capacity, size_t stride)
+{
+    if (*capacity > SIZE_MAX / (2 * stride)) return NULL;
+    size_t cap = *capacity ? *capacity * 2 : 8;
+    void *next = realloc(entries, cap * stride);
+    if (next) *capacity = cap;
+    return next;
+}
+
 static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t line, uint32_t col)
 {
     if (ide->nav_pos) {
@@ -2552,18 +2561,12 @@ static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t 
     char *copy = path ? strdup(path) : NULL;
     if (path && !copy) return;
     if (ide->nav_pos == ide->nav_capacity) {
-        if (ide->nav_capacity > SIZE_MAX / (2 * sizeof(*ide->nav_hist))) {
-            free(copy);
-            return;
-        }
-        size_t cap = ide->nav_capacity ? ide->nav_capacity * 2 : 16;
-        wsap_nav_entry *entries = realloc(ide->nav_hist, cap * sizeof(*entries));
+        wsap_nav_entry *entries = grow_history(ide->nav_hist, &ide->nav_capacity, sizeof(*entries));
         if (!entries) {
             free(copy);
             return;
         }
         ide->nav_hist = entries;
-        ide->nav_capacity = cap;
     }
     for (size_t i = ide->nav_pos; i < ide->nav_count; ++i) free(ide->nav_hist[i].path);
     ide->nav_hist[ide->nav_pos++] = (wsap_nav_entry){tab_id, copy, line, col};
@@ -3712,14 +3715,15 @@ static void remember_closed_item(wsap_ide *ide, wsap_item_kind kind, char *path,
                                  const wsap_tab *tab)
 {
     if (!path) return;
-    wsap_closed_tab *items = realloc(ide->closed_tabs,
-                                     (ide->closed_count + 1u) * sizeof(*items));
-    if (!items) {
-        free(path);
-        return;
+    if (ide->closed_count == ide->closed_capacity) {
+        wsap_closed_tab *items = grow_history(ide->closed_tabs, &ide->closed_capacity, sizeof(*items));
+        if (!items) {
+            free(path);
+            return;
+        }
+        ide->closed_tabs = items;
     }
-    ide->closed_tabs = items;
-    wsap_closed_tab *closed = &items[ide->closed_count++];
+    wsap_closed_tab *closed = &ide->closed_tabs[ide->closed_count++];
     *closed = (wsap_closed_tab){ .path = path, .kind = kind };
     if (tab) {
         closed->last_visit = tab->last_visit;
@@ -5476,6 +5480,16 @@ static bool restore_file(wsap_ide *ide, const char *path, wsap_editor_position p
     return tab != NULL;
 }
 
+static wsap_closed_tab take_closed_tab(wsap_ide *ide, size_t index)
+{
+    wsap_closed_tab *item = &ide->closed_tabs[index];
+    wsap_closed_tab closed = *item;
+    --ide->closed_count;
+    if (index < ide->closed_count)
+        memmove(item, item + 1, (ide->closed_count - index) * sizeof(*item));
+    return closed;
+}
+
 bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path)
 {
     if (!ide || !path || !*path) return false;
@@ -5501,16 +5515,16 @@ bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path)
         wsap_ide_show_toast(ide, "Recent file is no longer available", NULL);
         return false;
     }
+    size_t latest = SIZE_MAX;
     for (size_t i = ide->closed_count; i; --i) {
-        wsap_closed_tab *closed = &ide->closed_tabs[i - 1];
-        if (!is_file_tab(closed->kind) || strcmp(closed->path, path)) continue;
-        if (!restore_file(ide, path, closed->position)) return false;
-        free(closed->path);
-        memmove(closed, closed + 1, (ide->closed_count - i) * sizeof(*closed));
-        --ide->closed_count;
-        return true;
+        const wsap_closed_tab *closed = &ide->closed_tabs[i - 1];
+        if (latest != SIZE_MAX && closed->last_visit <= ide->closed_tabs[latest].last_visit) continue;
+        if (is_file_tab(closed->kind) && !strcmp(closed->path, path)) latest = i - 1;
     }
-    return wsap_ide_open_file(ide, path, 0, 0) != NULL;
+    if (latest == SIZE_MAX) return wsap_ide_open_file(ide, path, 0, 0) != NULL;
+    if (!restore_file(ide, path, ide->closed_tabs[latest].position)) return false;
+    free(take_closed_tab(ide, latest).path);
+    return true;
 }
 
 void wsap_ide_reopen_closed_tab(wsap_ide *ide)
@@ -5521,10 +5535,7 @@ void wsap_ide_reopen_closed_tab(wsap_ide *ide)
     size_t i = ide->closed_count;
     while (i && (ide->closed_tabs[i - 1u].kind == WSAP_ITEM_TERMINAL) != terminal) --i;
     if (!i) return;
-    wsap_closed_tab ct = ide->closed_tabs[i - 1u];
-    memmove(&ide->closed_tabs[i - 1u], &ide->closed_tabs[i],
-            (ide->closed_count - i) * sizeof(ct));
-    --ide->closed_count;
+    wsap_closed_tab ct = take_closed_tab(ide, i - 1);
     if (terminal) {
         const char *cwd = is_dir_path(ct.path) ? ct.path : NULL;
         bool dock = wsap_dock_is_open(ide, ide->focused_dock) &&

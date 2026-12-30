@@ -550,6 +550,7 @@ typedef struct wsap_ide {
     size_t nav_pos;
     wsap_closed_tab *closed_tabs;
     size_t closed_count;
+    size_t closed_capacity;
     uint64_t file_visit;
 
     /* Search state. */
