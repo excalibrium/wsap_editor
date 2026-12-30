@@ -6037,7 +6037,7 @@ static void flush_guide(struct wsap_editor_paint_cache *pc, const wsap_editor_vi
     wui_tk_color line, background;
     guide_colors(guides, th, depth, span->active, &line, &background);
     int line_w = line.a > 0u
-        ? editor_px(view, (float)(int)(span->active ? guides->active_line_width : guides->line_width)) : 0;
+        ? editor_px(view, (float)(span->active ? guides->active_line_width : guides->line_width)) : 0;
     const struct { int x0, x1; wui_tk_color color; } parts[] = {
         { span->x + line_w, span->x + indent_w, background },
         { span->x, span->x + line_w, line },
