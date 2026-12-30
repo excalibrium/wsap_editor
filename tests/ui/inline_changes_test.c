@@ -120,7 +120,7 @@ static void click(struct fixture *f, wsap_editor_view *ev, uint32_t line, int ro
 
 static void click_bar(struct fixture *f, wsap_editor_view *ev, uint32_t line, int row)
 {
-    click(f, ev, line, row, ev->gutter_w - 1);
+    click(f, ev, line, row, 1);
 }
 
 static uint32_t caret_line(const wsap_editor_view *ev)
@@ -163,9 +163,9 @@ static void test_clicks(struct fixture *f)
     click(f, ev, 3, 0, ev->gutter_w + 20);
     click(f, ev, 1, 1, ev->gutter_w + 20);
     assert(caret_line(ev) == 3);
-    click(f, ev, 1, 1, 2);
+    click(f, ev, 1, 1, 10);
     assert(!ev->breakpoints.count);
-    click(f, ev, 1, 3, 2);
+    click(f, ev, 1, 3, 10);
     assert(ev->breakpoints.count == 1 && wsap_breakpoints_find(&ev->breakpoints, 1));
     wsap_breakpoints_toggle(&ev->breakpoints, 1);
 
@@ -173,7 +173,8 @@ static void test_clicks(struct fixture *f)
     click_bar(f, ev, 5, 0);
     assert(removed_rows(ev, 5) == 1 && ev->changes->open_count == 2);
     click_bar(f, ev, 5, 1);
-    assert(!ev->breakpoints.count && removed_rows(ev, 5) == 1);
+    assert(ev->breakpoints.count == 1 && removed_rows(ev, 5) == 1);
+    click_bar(f, ev, 5, 1);
     click_bar(f, ev, 5, 0);
     assert(removed_rows(ev, 5) == 0 && ev->changes->open_count == 1);
 
@@ -186,6 +187,66 @@ static void test_clicks(struct fixture *f)
     /* The bar of an unchanged line does nothing. */
     click_bar(f, ev, 3, 0);
     assert(!ev->changes);
+}
+
+static void hover(struct fixture *f, wsap_editor_view *ev, uint32_t line, int x)
+{
+    int y = wsap_editor_view_line_offset(ev, line) + ev->pad_y + ev->line_h / 2;
+    wui_tk_ui_event event = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION, .pos = { ev->widget.bounds.x + x, ev->widget.bounds.y + y },
+    }, f->time_ms += 1000);
+    wui_tk_surface_dispatch(&f->surface, &event);
+    render(f);
+}
+
+/* Returns the opacity of the only circle left of the text, or 0 without one. */
+static uint8_t breakpoint_opacity(const struct fixture *f, const wsap_editor_view *ev)
+{
+    uint8_t opacity = 0;
+    for (uint32_t i = 0; i < f->scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &f->scene.ops[i];
+        if (op->kind != WUI_TK_OP_CIRCLE || op->bounds_px.x < ev->widget.bounds.x ||
+            op->bounds_px.x >= ev->widget.bounds.x + ev->gutter_w) continue;
+        assert(!opacity);
+        opacity = op->opacity;
+    }
+    return opacity;
+}
+
+/* Returns the width of the bar at the left edge of a line. */
+static int bar_width(const struct fixture *f, wsap_editor_view *ev, uint32_t line, wui_tk_color color)
+{
+    int y = ev->widget.bounds.y + ev->pad_y + wsap_editor_view_line_offset(ev, line), width = 0;
+    for (uint32_t i = 0; i < f->scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &f->scene.ops[i];
+        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.x == ev->widget.bounds.x && op->bounds_px.y <= y &&
+            op->bounds_px.y + op->bounds_px.height >= y + ev->line_h && !memcmp(&op->color0, &color, sizeof(color)))
+            width = op->bounds_px.width;
+    }
+    return width;
+}
+
+static void test_gutter(struct fixture *f)
+{
+    wsap_editor_view *ev = open_file(f, "gutter.txt", "a\nb\nc\n", "a\nB\nc\n");
+    const wsap_theme *th = f->ide.theme;
+    wui_tk_color color = th->diff_modified.a ? th->diff_modified : th->git_modified;
+    hover(f, ev, 0, ev->gutter_w + 40);
+    int width = bar_width(f, ev, 1, color);
+    assert(width > 0 && !bar_width(f, ev, 0, color) && !breakpoint_opacity(f, ev));
+
+    /* The bar grows under the pointer, and the place for a breakpoint starts after it. */
+    hover(f, ev, 1, 1);
+    int hot = bar_width(f, ev, 1, color);
+    assert(hot > width && !breakpoint_opacity(f, ev));
+    hover(f, ev, 1, hot);
+    assert(bar_width(f, ev, 1, color) == width);
+    uint8_t faint = breakpoint_opacity(f, ev);
+    assert(faint > 0 && faint < 128);
+    click(f, ev, 1, 0, hot);
+    assert(ev->breakpoints.count == 1 && breakpoint_opacity(f, ev) == 255 && !ev->changes);
+    click(f, ev, 1, 0, hot);
+    assert(!ev->breakpoints.count && breakpoint_opacity(f, ev) == faint);
 }
 
 static void test_edits(struct fixture *f)
@@ -449,6 +510,7 @@ int main(void)
     struct fixture f;
     start(&f, fonts, root);
     test_clicks(&f);
+    test_gutter(&f);
     test_edits(&f);
     test_commands(&f);
     test_line_endings(&f);
