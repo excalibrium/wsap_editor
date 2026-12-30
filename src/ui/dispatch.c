@@ -4172,9 +4172,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         char rel[PATH_MAX];
         if (ev && ev->doc && git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
-            uint32_t sl = 0u, el = 0u;
-            editor_text_locate(editor_document_text(ev->doc), wsap_cursor_start(*pc), &sl, NULL);
-            editor_text_locate(editor_document_text(ev->doc), wsap_cursor_end(*pc), &el, NULL);
+            uint32_t sl, el;
+            if (!pc || !wsap_cursor_line_range(editor_document_text(ev->doc), *pc, &sl, &el))
+                return true;
             wsap_git_err err = wsap_git_stage_range(ide->git, rel, sl + 1u, el + 1u);
             if (err == WSAP_GIT_OK) {
                 wsap_ide_show_toast(ide, "Staged selected range", NULL);

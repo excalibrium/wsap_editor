@@ -1264,6 +1264,27 @@ static void test_git_remote_buttons(const char *root)
     wui_tk_font_done_session(fonts);
 }
 
+static void test_git_line_selection(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX];
+    init_git_fixture(root, "selected-lines", repo, file);
+    test_write_string(file, "base\nfirst\nsecond\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_ide_open_folder(&ide, repo);
+    wsap_tab *tab = wsap_ide_open_file(&ide, file, 1, 1);
+    assert(tab && tab->editor);
+    wsap_cursors_set(&tab->editor->cursors, 11, 5);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_STAGE_RANGE, NULL));
+    wsap_git_diff staged = {0};
+    assert(wsap_git_diff_file(ide.git, "example.txt", true, &staged) == WSAP_GIT_OK);
+    assert(staged.patch && strstr(staged.patch, "+first\n") && !strstr(staged.patch, "+second"));
+    wsap_git_diff_free(&staged);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_git_selection(const char *root)
 {
     char repo[PATH_MAX], file[PATH_MAX], earlier[PATH_MAX];
@@ -2144,6 +2165,7 @@ int main(void)
     test_git_history_and_close(root);
     test_git_discard(root);
     test_git_remote_buttons(root);
+    test_git_line_selection(root);
     test_git_selection(root);
     test_git_drafts(root);
 #endif
