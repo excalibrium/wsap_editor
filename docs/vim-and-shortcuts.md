@@ -1,10 +1,8 @@
 # Vim navigation and Zed shortcuts
 
-This guide covers Vim mode, register styles, and the optional Zed Shortcuts preset in `wsap_editor`.
-
 ## Vim mode
 
-Enable "Settings → Editor → Vim Mode" and click "Save Settings". Press `Escape` to enter Normal mode. Type multi-key sequences such as `gd` one key at a time; in Insert mode, those characters insert text.
+Enable "Settings → Editor → Vim Mode" and click "Save Settings". Press `Escape` to enter Normal mode; enter multi-key sequences such as `gd` sequentially.
 
 Vim bindings follow Zed Vim mode. A numeric count before a key repeats the operation, and `.` repeats the last edit. Most commands operate on every active cursor.
 
@@ -39,15 +37,15 @@ Vim bindings follow Zed Vim mode. A numeric count before a key repeats the opera
 
 "Settings → Editor → Vim Style" selects how `y`, `d`, `c`, `x`, `p`, and `P` store and paste text:
 
-- **Modern** (default): `y`, `d`, `c`, and `x` write to the system clipboard, and `p` pastes the current clipboard contents, including text copied from other applications. Pasting with `p` over a selection preserves the clipboard so you can paste the same text repeatedly.
+- **Modern** (default): `y`, `d`, `c`, and `x` write to the system clipboard, and `p` pastes the current clipboard contents, including text copied from other applications. Pasting with `p` over a selection preserves the clipboard for repeated pastes.
 - **Traditional**: `y`, `d`, `c`, `x`, `p`, and `P` use the unnamed Vim register shared across all tabs without reading or writing the system clipboard. Pasting with `p` over a selection stores the replaced text in the register, whereas `P` preserves the register.
 
-`Escape` in Insert mode preserves all cursors, whereas `Escape` in Normal mode collapses to a single cursor. The `Ctrl` shortcuts are defined in `assets/keymaps/editor-shortcuts.json` and can be rebound in the Keymap tab. On Linux and Windows, those bindings override shortcuts such as `Ctrl+F` and `Ctrl+A` while focus is inside an editor with Vim mode enabled.
+`Escape` in Insert mode preserves all cursors, whereas `Escape` in Normal mode collapses to a single cursor. `assets/keymaps/editor-shortcuts.json` defines the `Ctrl` shortcuts; rebind those shortcuts in the Keymap tab. On Linux and Windows, those bindings override shortcuts such as `Ctrl+F` and `Ctrl+A` while focus is inside an editor with Vim mode enabled.
 
 Marks, macros, named registers, block selection, Replace mode, and `:s` are not implemented.
 
 ## Zed shortcuts preset
 
-"Settings → Editor → Zed Shortcuts" is an optional built-in preset that never reads external Zed configuration files. It adds `Cmd+Shift+H`, `Cmd+Shift+J`, `Cmd+Shift+K`, and `Cmd+Shift+L` to move focus to the pane on the left, below, above, or right, and maps `Shift+Enter` in the terminal to send `Escape` followed by a carriage return. When enabled, `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle directly through the focused editor pane; when disabled, regular editor tabs retain the tab switcher.
+"Settings → Editor → Zed Shortcuts" is an optional built-in preset that never reads external Zed configuration files. The preset adds `Cmd+Shift+H`, `Cmd+Shift+J`, `Cmd+Shift+K`, and `Cmd+Shift+L` to move focus to the pane on the left, below, above, or right, and maps `Shift+Enter` in the terminal to send `Escape` followed by a carriage return. When enabled, `Ctrl+Tab` and `Ctrl+Shift+Tab` cycle directly through the focused editor pane; when disabled, regular editor tabs retain the tab switcher.
 
 When both Vim Mode and Zed Shortcuts are enabled, `Option+Escape` requests completions in Insert mode, and the `b` and `q` text objects target the nearest bracket or quote pair (for example, `dib` deletes bracket contents, `ciq` changes quoted text, and `csb]` replaces surrounding brackets with square brackets).

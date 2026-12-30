@@ -11,7 +11,7 @@
 
 ## Install on Linux
 
-Choose a [0.2.0 release](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) package for x86-64 and run the command from the download directory:
+[0.2.0 release](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) packages for Linux x86-64 (run from the download directory):
 
 | Package | Install or run |
 |---|---|
@@ -20,7 +20,7 @@ Choose a [0.2.0 release](https://github.com/wenekar/wsap_editor/releases/tag/v0.
 | [Fedora 44 and 45](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/wsap-editor-0.2.0-1.fc44.x86_64.rpm) | `sudo dnf install ./wsap-editor-0.2.0-1.fc44.x86_64.rpm && wsap_editor` |
 | [Arch Linux package](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/wsap_editor-0.2.0-1-x86_64.pkg.tar.zst) | `sudo pacman -U ./wsap_editor-0.2.0-1-x86_64.pkg.tar.zst && wsap_editor` |
 
-All four builds support Wayland and X11 with CPU fallback when Vulkan 1.3 is unavailable; the AppImage requires glibc 2.38 or newer, Fontconfig, Expat, `libxkbcommon`, and `libwayland-client` (`--appimage-extract-and-run` without FUSE), and the release includes the [SVG icon](assets/wsap_editor.svg) and [SHA-256 checksums](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/SHA256SUMS).
+All four builds support Wayland and X11 and fall back to CPU rendering when Vulkan 1.3 is unavailable. The AppImage requires glibc 2.38 or newer, Fontconfig, Expat, `libxkbcommon`, and `libwayland-client`; pass `--appimage-extract-and-run` when FUSE is unavailable. The release includes the [SVG icon](assets/wsap_editor.svg) and [SHA-256 checksums](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/SHA256SUMS).
 
 ## Build and run
 
@@ -33,7 +33,12 @@ build/src/app/wsap_editor --dir .
 
 ## Documentation
 
-See the [documentation index](docs/README.md) for all guides, including [build and run](docs/build.md), [local workflows](docs/workflows.md), [Vim navigation and Zed shortcuts](docs/vim-and-shortcuts.md), [language servers](docs/language-servers.md), and [local editor feature audit](docs/feature-parity-audit.md).
+- [Documentation index](docs/README.md)
+- [Build and run](docs/build.md)
+- [Local workflows](docs/workflows.md)
+- [Vim navigation and Zed shortcuts](docs/vim-and-shortcuts.md)
+- [Language servers](docs/language-servers.md)
+- [Local editor feature audit](docs/feature-parity-audit.md)
 
 ## License
 

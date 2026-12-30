@@ -1,8 +1,8 @@
 # Typing latency benchmark (0.2.0)
 
-**Status:** Measured during `0.2.0` development; raw samples are stored in [`typing-0.2.0.tsv`](typing-0.2.0.tsv).
+**Scope:** 21-keystroke CPU trace from `0.2.0` development; raw samples are stored in [`typing-0.2.0.tsv`](typing-0.2.0.tsv).
 
-During `0.2.0` development, a 21-keystroke trace recorded process CPU time from the key callback after XKB processing through Vulkan frame submission. The virtual displays ran at 60 Hz; GPU completion, compositor scheduling, and display latency fall outside this CPU measurement.
+The trace records process CPU time from the post-XKB key callback through Vulkan frame submission. Both virtual displays ran at 60 Hz; GPU completion, compositor scheduling, and display scanout fall outside this measurement.
 
 ## CPU time per keystroke
 
