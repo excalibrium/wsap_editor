@@ -36,7 +36,6 @@ struct wsap_notebook_kernel {
     char *rx_buf;
     size_t rx_len;
     size_t rx_cap;
-    bool running;
 };
 
 static const char WSAP_NB_PYTHON_KERNEL[] =
@@ -45,6 +44,18 @@ static const char WSAP_NB_PYTHON_KERNEL[] =
     "_out = sys.stdout\n"
     "_ns = {'__name__': '__main__'}\n"
     "_pfx = '" WSAP_NB_FRAME_PREFIX "'\n"
+#ifdef _WIN32
+    /* A console control event cannot target a hidden interpreter. The event
+     * only wakes this kernel and preserves its namespace between cells. */
+    "import ctypes, _thread, threading\n"
+    "_event = ctypes.c_void_p(int(sys.argv.pop()))\n"
+    "_executing = False\n"
+    "def _interrupt():\n"
+    "    wait = ctypes.windll.kernel32.WaitForSingleObject\n"
+    "    while wait(_event, -1) == 0:\n"
+    "        if _executing: _thread.interrupt_main()\n"
+    "threading.Thread(target=_interrupt, daemon=True).start()\n"
+#endif
     "while True:\n"
     "    line = _in.readline()\n"
     "    if not line:\n"
@@ -58,6 +69,9 @@ static const char WSAP_NB_PYTHON_KERNEL[] =
     "    buf = io.StringIO()\n"
     "    rc = 0\n"
     "    try:\n"
+#ifdef _WIN32
+    "        _executing = True\n"
+#endif
     "        compiled = compile(code, '<cell>', 'exec')\n"
     "        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n"
     "            exec(compiled, _ns)\n"
@@ -73,6 +87,10 @@ static const char WSAP_NB_PYTHON_KERNEL[] =
     "    except BaseException:\n"
     "        traceback.print_exc(file=buf)\n"
     "        rc = 1\n"
+#ifdef _WIN32
+    "    finally:\n"
+    "        _executing = False\n"
+#endif
     "    _out.write(_pfx + json.dumps({'id': rid, 'rc': rc, 'output': buf.getvalue()}) + '\\n')\n"
     "    _out.flush()\n";
 
@@ -913,9 +931,7 @@ void wsap_notebook_set_command_mode(wsap_notebook *nb, bool command_mode)
 
 static bool kernel_refresh_alive(wsap_notebook_kernel *k)
 {
-    if (!k) return false;
-    k->running = !wsap_process_wait(&k->child, 0);
-    return k->running;
+    return k && !wsap_process_wait(&k->child, 0);
 }
 
 static void kernel_stop(wsap_notebook *nb)
@@ -936,14 +952,16 @@ static bool kernel_spawn(wsap_notebook *nb, const char *interp)
     if (!k) return false;
     k->next_seq = 1;
     k->interpreter = dup_str(interp);
-    char *argv[] = {(char *)interp, "-u", "-c", (char *)WSAP_NB_PYTHON_KERNEL, NULL};
+    char *argv[] = {(char *)interp, "-u", "-X", "utf8", "-c", (char *)WSAP_NB_PYTHON_KERNEL, NULL};
     struct wsap_spawn spec = {.argv = argv, .input = true, .output = true, .errors = WSAP_MERGE};
+#ifdef _WIN32
+    spec.interrupt_event = true;
+#endif
     if (!k->interpreter || !wsap_process_start(&k->child, &spec)) {
         free(k->interpreter);
         free(k);
         return false;
     }
-    k->running = true;
     nb->kernel = k;
     return true;
 }
@@ -1165,13 +1183,7 @@ static int run_cell_oneshot(wsap_notebook *nb, wsap_notebook_cell *cell,
 
 bool wsap_notebook_kernel_interrupt(struct wsap_notebook *nb)
 {
-    if (!nb || !nb->kernel)
-        return false;
-    if (!kernel_refresh_alive(nb->kernel)) {
-        kernel_stop(nb);
-        return false;
-    }
-    return wsap_process_interrupt(&nb->kernel->child);
+    return nb && nb->kernel && wsap_process_interrupt(&nb->kernel->child);
 }
 
 bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
@@ -1194,8 +1206,7 @@ bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
 
 bool wsap_notebook_kernel_running(const struct wsap_notebook *nb)
 {
-    return nb && nb->kernel && nb->kernel->running &&
-           wsap_process_running(&nb->kernel->child);
+    return nb && nb->kernel && wsap_process_running(&nb->kernel->child);
 }
 
 int wsap_notebook_run_cell(wsap_notebook *nb, size_t index,

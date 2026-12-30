@@ -176,7 +176,7 @@ void wsap_notebook_set_command_mode(wsap_notebook *nb, bool command_mode);
 
 /* Executes a code cell using interpreter (or python3/sh when NULL depending on
  * nb->language). Python interpreters run inside a persistent subprocess kernel
- * that preserves globals across cells and supports interrupt/restart; other
+ * that preserves globals across cells and supports interrupts and restarts. Other
  * interpreters run per-cell via pipe without invoking a shell command string.
  * Captures combined stdout and stderr into outputs_text and assigns the next
  * execution_count. Returns the execution status (130 on interrupt), or -1 on
@@ -184,9 +184,8 @@ void wsap_notebook_set_command_mode(wsap_notebook *nb, bool command_mode);
 int wsap_notebook_run_cell(wsap_notebook *nb, size_t index,
                            const char *interpreter);
 
-/* Sends SIGINT to the running persistent notebook kernel, interrupting active
- * cell execution without discarding kernel state. Returns false when no kernel
- * is running. */
+/* Requests KeyboardInterrupt through a Windows event or POSIX SIGINT.
+ * Returns false if there is no running kernel or the request fails. */
 bool wsap_notebook_kernel_interrupt(struct wsap_notebook *nb);
 
 /* Stops any active persistent kernel process and spawns a fresh one using the

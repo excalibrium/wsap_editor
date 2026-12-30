@@ -6,9 +6,9 @@
 
 /* Every argument is quoted. The CRT halves runs of backslashes before a
  * closing quote and treats an odd backslash before a quote as an escape. */
-static wchar_t *command_line(char *const argv[])
+static wchar_t *command_line(char *const argv[], HANDLE interrupt)
 {
-    size_t cap = 1;
+    size_t cap = interrupt ? 32 : 1;
     for (size_t i = 0; argv[i]; ++i) {
         size_t n = strlen(argv[i]);
         if (n > 4 * 32767u || cap > SIZE_MAX - 2 * n - 3) {
@@ -36,7 +36,8 @@ static wchar_t *command_line(char *const argv[])
         }
         *out++ = '"';
     }
-    *out = 0;
+    if (interrupt) snprintf(out, 32, " %lu", HandleToULong(interrupt));
+    else *out = 0;
     wchar_t *line = wsap_wide(buf);
     free(buf);
     return line;
@@ -102,7 +103,9 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
     bool launched = false, initialized = false;
     bool needs_cwd = spec->cwd && *spec->cwd;
     wchar_t *cwd = needs_cwd ? wsap_wide(spec->cwd) : NULL;
-    wchar_t *line = command ? command : command_line(spec->argv);
+    HANDLE inherit[4];
+    HANDLE interrupt = child ? child->interrupt : NULL;
+    wchar_t *line = command ? command : command_line(spec->argv, interrupt);
     wchar_t *env = spec->env_count ? environment(spec->env, spec->env_count) : NULL;
     wchar_t *image = NULL;
     STARTUPINFOEXW start = {0};
@@ -152,8 +155,10 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
             start.StartupInfo.hStdOutput = stdio[1];
             start.StartupInfo.hStdError = stdio[2];
             SIZE_T count = stdio[2] == stdio[1] ? 2 : 3;
+            memcpy(inherit, stdio, count * sizeof(HANDLE));
+            if (interrupt) inherit[count++] = interrupt;
             if (!UpdateProcThreadAttribute(start.lpAttributeList, 0,
-                                           PROC_THREAD_ATTRIBUTE_HANDLE_LIST, stdio,
+                                           PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
                                            sizeof(HANDLE) * count, NULL, NULL)) goto failed;
             flags |= CREATE_NO_WINDOW;
         }
@@ -217,6 +222,11 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
         if (spec->errors == WSAP_MERGE) stdio[2] = stdio[1];
         else ok = redirect(&child->err, &stdio[2], false, spec->errors == WSAP_CAPTURE);
     }
+    if (ok && spec->interrupt_event) {
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        child->interrupt = CreateEventW(&sa, FALSE, FALSE, NULL);
+        ok = child->interrupt != NULL;
+    }
     if (ok) ok = wsap_win_launch(child, spec, stdio, NULL, NULL);
     for (int i = 0; i < 3; ++i)
         if (stdio[i] && stdio[i] != INVALID_HANDLE_VALUE && (i != 2 || stdio[i] != stdio[1]))
@@ -249,6 +259,8 @@ void wsap_process_stop(struct wsap_process *child, int grace_ms)
     }
     if (child->job) CloseHandle(child->job);
     child->job = NULL;
+    if (child->interrupt) CloseHandle(child->interrupt);
+    child->interrupt = NULL;
 }
 
 bool wsap_process_running(const struct wsap_process *child)
@@ -258,5 +270,5 @@ bool wsap_process_running(const struct wsap_process *child)
 
 bool wsap_process_interrupt(struct wsap_process *child)
 {
-    return child->handle && TerminateProcess(child->handle, 130);
+    return child->interrupt && wsap_process_running(child) && SetEvent(child->interrupt);
 }

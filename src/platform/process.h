@@ -27,6 +27,10 @@ struct wsap_spawn {
     bool input;
     bool output;
     enum wsap_stderr_mode errors;
+#ifdef _WIN32
+    /* Append a private, inheritable auto-reset event as the last argument. */
+    bool interrupt_event;
+#endif
 };
 
 /* Owns the child's streams and process. A wait retains the exit code or signal
@@ -37,6 +41,7 @@ struct wsap_process {
 #ifdef _WIN32
     void *handle;
     void *job;
+    void *interrupt;
 #endif
 };
 

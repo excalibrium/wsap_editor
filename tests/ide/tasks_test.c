@@ -72,6 +72,53 @@ static void test_toolchains(void)
     wsap_toolchains_free(&reg);
 }
 
+#ifdef _WIN32
+struct interrupt_case {
+    wsap_notebook *nb;
+    const char *ready;
+};
+
+static DWORD WINAPI interrupt_cell(void *data)
+{
+    const struct interrupt_case *test = data;
+    for (int i = 0; i < 500; ++i) {
+        if (access(test->ready, F_OK) == 0)
+            return wsap_notebook_kernel_interrupt(test->nb) ? 0 : 1;
+        Sleep(10);
+    }
+    return 2;
+}
+
+static void test_interrupt(const char *dir)
+{
+    wsap_notebook nb;
+    wsap_notebook_init(&nb);
+    assert(!wsap_notebook_kernel_interrupt(&nb));
+    assert(wsap_notebook_add_cell(&nb, WSAP_CELL_CODE, 0, "name = '世界'"));
+    assert(wsap_notebook_run_cell(&nb, 0, NULL) == 0);
+    char path[PATH_MAX], code[PATH_MAX + 256];
+    test_path_join(path, sizeof(path), dir, "running");
+    snprintf(code, sizeof(code),
+             "import time\nlimit = time.monotonic() + 8\nopen(r'%s', 'w').close()\n"
+             "while time.monotonic() < limit: time.sleep(0.01)\n", path);
+    assert(wsap_notebook_set_cell_source(&nb, 0, code));
+    struct interrupt_case test = { &nb, path };
+    HANDLE thread = CreateThread(NULL, 0, interrupt_cell, &test, 0, NULL);
+    assert(thread);
+    int status = wsap_notebook_run_cell(&nb, 0, NULL);
+    assert(WaitForSingleObject(thread, 6000) == WAIT_OBJECT_0);
+    DWORD result;
+    assert(GetExitCodeThread(thread, &result) && !result);
+    CloseHandle(thread);
+    assert(status == 130 && strstr(nb.cells[0].outputs_text, "KeyboardInterrupt"));
+    assert(wsap_notebook_kernel_running(&nb));
+    assert(wsap_notebook_set_cell_source(&nb, 0, "print(name)"));
+    assert(wsap_notebook_run_cell(&nb, 0, NULL) == 0);
+    assert(!strcmp(nb.cells[0].outputs_text, "世界\n"));
+    wsap_notebook_free(&nb);
+}
+#endif
+
 static void test_notebook(const char *dir)
 {
     wsap_notebook nb;
@@ -147,6 +194,9 @@ int main(void)
     test_tasks(root);
     test_toolchains();
     test_notebook(root);
+#ifdef _WIN32
+    test_interrupt(root);
+#endif
     test_temp_dir_remove(root);
     printf("PASS: tasks tests\n");
     return 0;
