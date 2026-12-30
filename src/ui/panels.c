@@ -10061,6 +10061,7 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Find", WSAP_ACT_BUFFER_SEARCH_DEPLOY),
         MENU_ITEM("Replace", WSAP_ACT_BUFFER_SEARCH_DEPLOY_REPLACE),
         MENU_ITEM("Find in Project", WSAP_ACT_PANE_DEPLOY_SEARCH),
+        MENU_ITEM("Open Search Results in Editor Tab", WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW),
 #ifdef WSAP_HAS_PCRE2
         MENU_ITEM("Find TODO and FIXME", WSAP_ACT_PROJECT_SEARCH_FIND_TODO_AND_FIXME),
 #endif

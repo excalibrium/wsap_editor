@@ -121,10 +121,17 @@ def camel_to_label(text: str) -> str:
     return s.strip()
 
 
+ACTION_VERBS = {
+    "project_panel::NewSearchInDirectory": "Search in Directory",
+    "project_search::FindTodoAndFixme": "Find TODO and FIXME",
+    "project_search::SearchInNew": "Open Search Results in Editor Tab",
+}
+
+
 def action_to_label(name: str) -> str:
     ns, verb = name.split("::", 1) if "::" in name else ("app", name)
     ns_label = camel_to_label(ns).title()
-    verb_label = "Find TODO and FIXME" if verb == "FindTodoAndFixme" else camel_to_label(verb)
+    verb_label = ACTION_VERBS.get(name) or camel_to_label(verb)
     return f"{ns_label}: {verb_label}"
 
 

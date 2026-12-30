@@ -25,10 +25,13 @@ Each editor pane retains its own Find query, replacement, and search options. Pr
 |---|---|
 | Revisit a file | Choose "File → Open Recent Files" or Recent in the picker. The picker lists up to 64 distinct paths from this window. It focuses a live tab across splits or restores the last visited selection and viewport for a closed file. |
 | Search one directory | In Files, right-click a directory or a file inside it and choose "Search in Directory". Clear the directory above the query to search all roots again. Expand the filters for include and exclude globs. |
+| Keep search results | In Search, press `Ctrl+Enter` on Linux and Windows or `Cmd+Enter` on macOS. You can also choose "Edit → Open Search Results in Editor Tab". The read-only tab retains the filtered matches while you run another search. Use the arrow keys to select a result, `Enter` to open it, and Back to return. |
 | Find task markers | Choose "Edit → Find TODO and FIXME". The search matches uppercase whole words in the current scope, including unsaved edits. It requires PCRE2. Editing the preset query restores your earlier search options. |
 | Match capitalization | In Find or project search, enable Preserve Case for a literal replacement. Replacing `red` with `blue` in a case-insensitive search changes `red`, `Red`, and `RED` to `blue`, `Blue`, and `BLUE`. Mixed case and non-ASCII text keep the replacement as typed. |
 | Reorder lines | In Selection, choose "Sort Lines Ascending", "Sort Lines Descending", or "Remove Duplicate Lines". A single caret applies the command to the entire document. Each command takes one undo step. Sorting compares bytes. Removing duplicates keeps the first occurrence. |
 | Copy a source reference | Choose "Copy File Location" on an editor tab for `path:line` or `path:first-last`. Right-click a problem or diagnostic for "Copy Message" or "Copy Location" (`path:line:column`). |
+
+Project Search reports when it truncates results at 5,000 matches. Result tabs last until you close the tab or window. If a file has changed at a match, the editor goes to the recorded location, displays a warning, and leaves the selection empty.
 
 Typing either side of `()`, `[]`, `{}`, `<>`, a single or double quote, or a backtick wraps selected text. Each selection remains inside its pair for nested wrapping, and Undo removes one layer across all selections.
 

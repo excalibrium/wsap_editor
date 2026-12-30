@@ -7249,7 +7249,7 @@
     {
       "enum": "WSAP_ACT_PROJECT_PANEL_NEW_SEARCH_IN_DIRECTORY",
       "name": "project_panel::NewSearchInDirectory",
-      "label": "Project Panel: New Search In Directory",
+      "label": "Project Panel: Search in Directory",
       "namespace": "project_panel",
       "platforms": [
         "linux",
@@ -7517,7 +7517,7 @@
     {
       "enum": "WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW",
       "name": "project_search::SearchInNew",
-      "label": "Project Search: Search In New",
+      "label": "Project Search: Open Search Results in Editor Tab",
       "namespace": "project_search",
       "platforms": [
         "linux",
