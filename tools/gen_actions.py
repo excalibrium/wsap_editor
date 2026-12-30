@@ -54,6 +54,7 @@ OWN_ACTIONS = (
     "vim::Redo",
     "vim::ScrollDown",
     "vim::ScrollUp",
+    "workspace::CopyFileLocation",
 )
 
 PLAT_BIT = {"linux": 1, "macos": 2, "windows": 4}

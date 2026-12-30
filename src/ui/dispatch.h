@@ -10,10 +10,15 @@
 size_t wsap_focused_tab_count(const wsap_ide *ide);
 bool wsap_action_enabled_for_focus(const wsap_ide *ide, wsap_action_id id);
 
-/* Executes any of the 509 registered IDE actions on ide. arg_json may be NULL
+/* Executes a registered IDE action on ide. arg_json can be NULL
  * or a borrowed JSON string matching the binding argument from keymap.c.
  * Returns true when the action was recognized and handled. */
 bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json);
+
+/* Copies the tab's project-relative path and the primary selection's
+ * one-based line range. Leaves the active tab and clipboard unchanged if
+ * the target has no file or editor. */
+void wsap_dispatch_copy_file_location(wsap_ide *ide, const wsap_tab *tab);
 
 /* Copies and displays path, optionally relative to the containing project or Git root. */
 void wsap_dispatch_copy_path(wsap_ide *ide, const char *path, bool relative);

@@ -270,15 +270,38 @@ static const char *path_relative_to(const char *path, const char *base)
     return path;
 }
 
+static const char *relative_file_path(const wsap_ide *ide, const char *path)
+{
+    const char *rel = wsap_project_relative_path(ide->project, path, NULL);
+    return rel ? rel : path_relative_to(path, ide->git ? wsap_git_workdir(ide->git) : NULL);
+}
+
 void wsap_dispatch_copy_path(wsap_ide *ide, const char *path, bool relative)
 {
     if (!ide || !path || !*path) return;
-    if (relative) {
-        const char *rel = wsap_project_relative_path(ide->project, path, NULL);
-        path = rel ? rel : path_relative_to(path, ide->git ? wsap_git_workdir(ide->git) : NULL);
-    }
+    if (relative) path = relative_file_path(ide, path);
     copy_text_to_clipboard(ide, path);
     wsap_ide_show_toast(ide, path, NULL);
+}
+
+void wsap_dispatch_copy_file_location(wsap_ide *ide, const wsap_tab *tab)
+{
+    if (!ide || !tab || !tab->editor || !tab->editor->doc || !tab->path || !*tab->path) {
+        wsap_ide_show_toast(ide, "Open a saved file to copy its location", NULL);
+        return;
+    }
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&tab->editor->cursors);
+    const struct editor_text *text = editor_document_text(tab->editor->doc);
+    uint32_t first, last;
+    if (!cursor || !wsap_cursor_line_range(text, *cursor, &first, &last)) return;
+    const char *path = relative_file_path(ide, tab->path);
+    size_t cap = strlen(path) + 24;
+    char *location = malloc(cap);
+    if (!location) return;
+    if (first == last) snprintf(location, cap, "%s:%u", path, first + 1);
+    else snprintf(location, cap, "%s:%u-%u", path, first + 1, last + 1);
+    wsap_dispatch_copy_path(ide, location, false);
+    free(location);
 }
 
 static void parent_dir_of(const char *path, char *out, size_t cap)
@@ -5306,6 +5329,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_WORKSPACE_CLOSE_WINDOW:
         if (wsap_is_float(focused_dock(ide))) wsap_ide_close_dock(ide, ide->focused_dock);
         else wsap_ide_request_quit(ide);
+        return true;
+    case WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION:
+        wsap_dispatch_copy_file_location(ide, wsap_ide_active_tab(ide));
         return true;
     case WSAP_ACT_WORKSPACE_COPY_PATH:
     case WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH: {

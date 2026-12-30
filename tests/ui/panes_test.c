@@ -55,12 +55,19 @@ static void test_menu_targets(wsap_ide *ide, const char *root)
     test_path_join(folder, sizeof(folder), root, "workspace");
     test_mkdir_p(folder);
     test_path_join(file, sizeof(file), folder, "notes.txt");
-    test_write_string(file, "notes");
+    test_write_string(file, "notes\nsecond\nthird");
     test_path_join(earlier, sizeof(earlier), folder, "earlier.txt");
     wsap_pane *pane = ide->active_pane;
     wsap_ide_close_all_tabs(ide, pane);
     wsap_ide_open_folder(ide, folder);
     wsap_tab *notes = wsap_ide_open_file(ide, file, 0, 0);
+    assert(notes && notes->editor);
+    wsap_cursors_set(&notes->editor->cursors, 6, 6);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION, NULL));
+    assert(!strcmp(ide->toast_text, "notes.txt:2"));
+    wsap_cursors_set(&notes->editor->cursors, 13, 2);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION, NULL));
+    assert(!strcmp(ide->toast_text, "notes.txt:1-2"));
     wsap_tab *other = wsap_ide_open_new_file(ide);
     assert(notes && other && pane->tab_count == 2);
     wui_tk_vec2i pos = {0};
@@ -71,6 +78,9 @@ static void test_menu_targets(wsap_ide *ide, const char *root)
     wsap_panels_open_tab_context_menu(ide, 0, 1, pos);
     assert(wsap_panels_invoke_tab_menu(ide, WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH));
     assert(!strcmp(ide->toast_text, "notes.txt") && wsap_ide_active_tab(ide) == other);
+    wsap_panels_open_tab_context_menu(ide, 0, 1, pos);
+    assert(wsap_panels_invoke_tab_menu(ide, WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION));
+    assert(!strcmp(ide->toast_text, "notes.txt:1-2") && wsap_ide_active_tab(ide) == other);
 
     assert(wsap_project_expand_all(ide->project));
     ide->project_selected = (size_t)wsap_project_find_entry(ide->project, file);

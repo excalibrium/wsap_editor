@@ -8954,6 +8954,9 @@ bool wsap_panels_invoke_tab_menu(wsap_ide *ide, wsap_action_id id)
     case WSAP_ACT_PANE_TOGGLE_PIN_TAB:
         wsap_ide_toggle_tab_pin(ide, tab);
         break;
+    case WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION:
+        wsap_dispatch_copy_file_location(ide, tab);
+        break;
     case WSAP_ACT_WORKSPACE_COPY_PATH:
     case WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH:
         wsap_dispatch_copy_path(ide, tab->path, id == WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH);
@@ -9049,6 +9052,8 @@ void wsap_panels_open_editor_context_menu(wsap_ide *ide, wui_tk_vec2i pos)
     int count = 15;
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (tab && tab->path) {
+        if (tab->editor)
+            items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy File Location", WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION);
         if (has_ext_ci(tab->path, ".md") || has_ext_ci(tab->path, ".markdown")) {
             items[count++] = (wui_tk_menu_item)MENU_SEP();
             items[count++] = (wui_tk_menu_item)MENU_ITEM("Open Preview", WSAP_ACT_MARKDOWN_OPEN_PREVIEW);
@@ -9134,6 +9139,8 @@ void wsap_panels_open_tab_context_menu(wsap_ide *ide, size_t pane_idx,
     int count = 9;
     if (t->path && t->path[0]) {
         items[count++] = (wui_tk_menu_item)MENU_SEP();
+        if (t->editor)
+            items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy File Location", WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION);
         items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy Path", WSAP_ACT_WORKSPACE_COPY_PATH);
         items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy Relative Path", WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH);
         items[count++] = (wui_tk_menu_item)MENU_ITEM("Reveal in File Manager", WSAP_ACT_PROJECT_PANEL_REVEAL_IN_FILE_MANAGER);

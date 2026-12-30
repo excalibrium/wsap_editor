@@ -1981,6 +1981,18 @@ bool wsap_edit_delete_to_line_end(struct wsap_cursors *cursors,
 
 /* --- Line-span grouping for line-oriented edits --- */
 
+bool wsap_cursor_line_range(const struct editor_text *text, struct wsap_cursor cursor,
+                            uint32_t *first, uint32_t *last)
+{
+    uint64_t start = wsap_cursor_start(cursor);
+    uint64_t end = wsap_cursor_end(cursor);
+    uint64_t column;
+    if (!text || !first || !last || !editor_text_locate(text, start, first, NULL) ||
+        !editor_text_locate(text, end, last, &column)) return false;
+    if (end > start && *last > *first && column == 0) --*last;
+    return true;
+}
+
 struct line_span {
     uint32_t start_line;
     uint32_t end_line;
@@ -1996,21 +2008,8 @@ static struct line_span *collect_line_spans(const struct wsap_cursors *cursors,
     }
     size_t count = 0;
     for (size_t i = 0; i < cursors->count; i++) {
-        uint64_t s = wsap_cursor_start(cursors->items[i]);
-        uint64_t e = wsap_cursor_end(cursors->items[i]);
-        uint32_t l0 = 0, l1 = 0;
-        if (!editor_text_locate(text, s, &l0, NULL) ||
-            !editor_text_locate(text, e, &l1, NULL)) {
-            continue;
-        }
-        /* A selection ending right at column 0 of the next line covers only
-         * the preceding line(s). */
-        if (e > s && l1 > l0) {
-            struct editor_line end_line;
-            if (editor_text_line(text, l1, &end_line) && e == end_line.start) {
-                l1--;
-            }
-        }
+        uint32_t l0, l1;
+        if (!wsap_cursor_line_range(text, cursors->items[i], &l0, &l1)) continue;
         if (count > 0 && l0 <= spans[count - 1].end_line + 1) {
             if (l1 > spans[count - 1].end_line) {
                 spans[count - 1].end_line = l1;

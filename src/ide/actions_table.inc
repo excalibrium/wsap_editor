@@ -472,6 +472,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_WORKSPACE_CLOSE_ALL_ITEMS_AND_PANES, "workspace::CloseAllItemsAndPanes", "Workspace: Close All Items And Panes", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_CLOSE_INACTIVE_TABS_AND_PANES, "workspace::CloseInactiveTabsAndPanes", "Workspace: Close Inactive Tabs And Panes", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_CLOSE_WINDOW, "workspace::CloseWindow", "Workspace: Close Window", "workspace", 7u, false },
+    { WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION, "workspace::CopyFileLocation", "Workspace: Copy File Location", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_COPY_PATH, "workspace::CopyPath", "Workspace: Copy Path", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_COPY_RELATIVE_PATH, "workspace::CopyRelativePath", "Workspace: Copy Relative Path", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_DECREASE_ACTIVE_DOCK_SIZE, "workspace::DecreaseActiveDockSize", "Workspace: Decrease Active Dock Size", "workspace", 7u, true },

@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 614,
-  "ide_count": 521,
+  "total_union": 615,
+  "ide_count": 522,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -9363,6 +9363,20 @@
         "SkillCreator > Editor",
         "Terminal"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_WORKSPACE_COPY_FILE_LOCATION",
+      "name": "workspace::CopyFileLocation",
+      "label": "Workspace: Copy File Location",
+      "namespace": "workspace",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_WORKSPACE_COPY_PATH",

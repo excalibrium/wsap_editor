@@ -196,6 +196,11 @@ uint64_t wsap_cursor_start(struct wsap_cursor cursor);
 /* Returns the larger byte offset of cursor. */
 uint64_t wsap_cursor_end(struct wsap_cursor cursor);
 
+/* Writes the inclusive zero-based lines touched by cursor. An exclusive end
+ * at the start of a line omits that line. Returns false for invalid offsets. */
+bool wsap_cursor_line_range(const struct editor_text *text, struct wsap_cursor cursor,
+                            uint32_t *first, uint32_t *last);
+
 /* Returns true when anchor equals head. */
 bool wsap_cursor_empty(struct wsap_cursor cursor);
 
