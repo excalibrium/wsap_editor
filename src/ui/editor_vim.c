@@ -97,6 +97,7 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
     struct wsap_vim_result result = wsap_vim_handle_key(vim, view->doc, &selection,
                                                        cp, special, ctrl, alt);
     if (!result.consumed) return false;
+    if (vim->yanked.length) wsap_editor_view_flash(view, &vim->yanked, 1u);
 
     if (result.action == WSAP_VIM_ACT_INSERT_LINE_ENDS) {
         if (!wsap_cursors_set_line_ends(&view->cursors, view->doc,

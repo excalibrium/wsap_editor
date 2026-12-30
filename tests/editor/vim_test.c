@@ -530,8 +530,11 @@ static void test_yank_clipboard(void)
     set_doc(doc, &sel, "a café_name!\nsecond");
     send_str(&v, doc, &sel, "4lyiw");
     assert(copy && !strcmp(copy, "café_name") && !strcmp(copy, v.yank_buf));
+    assert(v.yanked.offset == 2 && v.yanked.length == strlen("café_name"));
+    send_str(&v, doc, &sel, "h");
+    assert(!v.yanked.length);
     send_str(&v, doc, &sel, "dd");
-    assert(!strcmp(copy, "café_name"));
+    assert(!strcmp(copy, "café_name") && !v.yanked.length);
     send_str(&v, doc, &sel, "viwy");
     assert(!strcmp(copy, "second"));
     char large[9001];

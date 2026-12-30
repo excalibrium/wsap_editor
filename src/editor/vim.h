@@ -79,6 +79,7 @@ struct wsap_vim_state {
     void *yank_ud;
     size_t yank_len;
     bool yank_linewise;
+    struct editor_edit_range yanked; /* What the last key yanked. Empty if it yanked nothing. */
     uint64_t visual_anchor;
     uint64_t visual_head; /* Character under the block, independent of selection direction. */
 };

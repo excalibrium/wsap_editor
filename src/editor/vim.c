@@ -245,7 +245,9 @@ static void store_yank(struct wsap_vim_state *v, const struct editor_text *text,
     v->yank_buf = copy;
     v->yank_len = len;
     v->yank_linewise = linewise;
-    if (publish && v->on_yank) v->on_yank(v->yank_ud, copy);
+    if (!publish) return;
+    v->yanked = (struct editor_edit_range){ start, len };
+    if (v->on_yank) v->on_yank(v->yank_ud, copy);
 }
 
 static uint64_t first_non_blank(const struct editor_text *text, uint32_t line_idx)
@@ -1941,6 +1943,7 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                                            enum wsap_vim_special_key special,
                                            bool ctrl, bool alt)
 {
+    if (v) v->yanked = (struct editor_edit_range){ 0 };
     if (!v || !doc || !sel || !editor_document_read_only(doc))
         return handle_key(v, doc, sel, cp, special, ctrl, alt);
     /* The document refuses every edit, but a command still places the caret

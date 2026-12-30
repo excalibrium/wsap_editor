@@ -4230,6 +4230,7 @@ static bool point_in_popup_or_bridge(const wsap_editor_view *view, wui_tk_vec2i 
 #define WSAP_ITEM_PREVIEW_SIDE_ROWS 6
 #define WSAP_ITEM_PREVIEW_MAX_ROWS 24
 #define WSAP_DRAG_AUTOSCROLL_MS 45u
+#define WSAP_FLASH_MS 200u
 #define WSAP_BRACKET_SCAN_WINDOW 65536u
 
 static unsigned char ascii_lower(unsigned char c)
@@ -5536,6 +5537,30 @@ static void batch_lsp_doc_highlights_for_span(struct wsap_editor_paint_cache *pc
     }
 }
 
+/* Paints on every row of a multiline range, also on its empty lines. */
+static void batch_flashes_for_span(struct wsap_editor_paint_cache *pc,
+                                   const wsap_editor_view *view, const wsap_theme *th,
+                                   const char *rbytes, uint64_t rlen,
+                                   const struct wsap_tok *rtoks, size_t nrtoks,
+                                   uint64_t r_start, int text_x0, int py, int lh, uint32_t tab_sz,
+                                   const struct span_inlay_hint *sh, size_t nsh)
+{
+    for (size_t i = 0u; i < view->flash_count; i++) {
+        uint64_t start = view->flashes[i].offset;
+        uint64_t end = start + view->flashes[i].length;
+        if (end <= r_start || start > r_start + rlen || (start == r_start + rlen && rlen)) continue;
+        uint64_t cs = start > r_start ? start - r_start : 0u;
+        uint64_t ce = end < r_start + rlen ? end - r_start : rlen;
+        int x0 = text_x0 - view->scroll_x_px +
+                 line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks, cs, tab_sz, sh, nsh, true);
+        int x1 = text_x0 - view->scroll_x_px +
+                 line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks, ce, tab_sz, sh, nsh, false);
+        pc_push_rect(&pc->layer3_rects, &pc->layer3_rect_count, &pc->layer3_rect_cap,
+                     (wui_tk_rect2i){ x0, py, wui_tk_max_i32(x1 - x0, view->cell_w), lh },
+                     wui_tk_color_scale_alpha(th->accent, 0.32f));
+    }
+}
+
 static int find_active_param_index(const wsap_editor_view *view, uint64_t caret_off)
 {
     if (!view || !view->doc || caret_off == 0u) {
@@ -6037,6 +6062,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
     h = mix_u64(h, view->search_gen);
     h = mix_u64(h, view->search_active_index);
     h = mix_u64(h, view->doc_hl_gen);
+    h = mix_u64(h, view->flash_gen);
     if (view->popup_has_anchor || view->popup_visible) {
         h = mix_u64(h, view->popup_anchor_line);
         h = mix_u64(h, view->popup_anchor_off);
@@ -7101,6 +7127,11 @@ measure_viewport:
                     batch_doc_highlights_for_span(pcache, view, th, rbytes, rlen, use_toks, use_ntoks,
                                                   r_start, hl_word, hl_word_len, hl_self_s, hl_self_e,
                                                   text_x0, py, lh, tab_sz, span_hints, nsh);
+                }
+
+                if (view->flash_count && view->flash_revision == doc_rev) {
+                    batch_flashes_for_span(pcache, view, th, rbytes, rlen, use_toks, use_ntoks,
+                                           r_start, text_x0, py, lh, tab_sz, span_hints, nsh);
                 }
 
                 if (view->search_match_count > 0u) {
@@ -8708,6 +8739,14 @@ static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
             open_blame_hover_popup(view, bline);
         }
     }
+    if (view->flash_count) {
+        if (!view->flash_end_ms) view->flash_end_ms = now_ms + WSAP_FLASH_MS;
+        if (now_ms >= view->flash_end_ms || !view->doc ||
+            view->flash_revision != editor_document_revision(view->doc))
+            wsap_editor_view_flash(view, NULL, 0u);
+        else if (next == 0u || view->flash_end_ms < next)
+            next = view->flash_end_ms;
+    }
     if (view->dragging && view->doc) {
         int top_edge = widget->bounds.y + view->pad_y;
         int bot_edge = widget->bounds.y + widget->bounds.height - view->pad_y;
@@ -8929,6 +8968,7 @@ void wsap_editor_view_destroy(wsap_editor_view *view)
     free(view->popup_rows);
     free(view->fold_candidates);
     free(view->doc_highlights);
+    free(view->flashes);
     free(view->minimap_pixels);
     free(view->ws_dot_pixels);
     destroy_paint_cache(view->paint_cache);
@@ -8960,6 +9000,7 @@ void wsap_editor_view_set_document(wsap_editor_view *view, struct editor_documen
     wsap_editor_view_set_fold_candidates(view, NULL, 0u);
     wsap_editor_view_set_matches(view, NULL, 0u, 0u);
     wsap_editor_view_clear_doc_highlights(view);
+    wsap_editor_view_flash(view, NULL, 0u);
     wsap_editor_view_clear_blame(view);
     editor_diagnostics_clear(view->diagnostics);
     wsap_inlay_hints_clear(&view->inlay_hints);
@@ -9243,6 +9284,20 @@ void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
             }
         }
     }
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_flash(wsap_editor_view *view, const struct editor_edit_range *ranges,
+                            size_t count)
+{
+    if (!view || !view->doc || (!count && !view->flash_count)) return;
+    free(view->flashes);
+    view->flashes = count ? malloc(count * sizeof(*ranges)) : NULL;
+    view->flash_count = view->flashes ? count : 0u;
+    if (view->flashes) memcpy(view->flashes, ranges, count * sizeof(*ranges));
+    view->flash_revision = editor_document_revision(view->doc);
+    view->flash_end_ms = 0u;
+    view->flash_gen++;
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 

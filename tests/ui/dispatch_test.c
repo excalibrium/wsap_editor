@@ -417,6 +417,43 @@ static void test_vim_key_delivery(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_vim_yank_flash(void)
+{
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, wsap_theme_at(0), NULL, 14));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(400, 200));
+    wsap_editor_view_insert_text(&view, "one two\n\nthree", 14);
+    wsap_cursors_set(&view.cursors, 5, 5);
+    wsap_editor_view_set_vim_enabled(&view, true);
+
+    type_keys(&view, "yiw");
+    assert(view.flash_count == 1 && view.flashes[0].offset == 4 && view.flashes[0].length == 3);
+    wui_tk_surface_tick(&surface, 1000);
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    /* A motion keeps the highlight, which ends by itself. */
+    type_keys(&view, "h");
+    wui_tk_surface_tick(&surface, 1199);
+    assert(view.flash_count == 1);
+    wui_tk_surface_tick(&surface, 1200);
+    assert(!view.flash_count);
+
+    type_keys(&view, "Vjy");
+    assert(view.flash_count == 1 && !view.flashes[0].offset && view.flashes[0].length == 9);
+    type_keys(&view, "x");
+    wui_tk_surface_tick(&surface, 1300);
+    assert(!view.flash_count);
+    type_keys(&view, "dw");
+    assert(!view.flash_count);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static void test_vim_append_to_lines(const char *root)
 {
     char path[PATH_MAX];
@@ -1396,6 +1433,7 @@ int main(void)
     test_caret_navigation(root);
     test_vim_key_delivery(root);
     test_selection_wrapping(root);
+    test_vim_yank_flash();
     test_vim_append_to_lines(root);
     test_tab_focus(root);
     test_empty_splits();

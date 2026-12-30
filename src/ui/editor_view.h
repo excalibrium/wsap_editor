@@ -419,6 +419,13 @@ typedef struct wsap_editor_view {
     wsap_vim_cmd_cb on_vim_cmd;
     void *vim_cmd_ud;
 
+    /* Text that is highlighted for a moment. */
+    struct editor_edit_range *flashes;
+    size_t flash_count;
+    uint64_t flash_revision; /* Document revision of the ranges. */
+    uint64_t flash_end_ms;   /* Zero until the first tick starts the time. */
+    uint64_t flash_gen;
+
     /* Interactive debugger hover tree state inside the unified hover popup. */
     bool debug_hover_active;
     bool debug_hover_expandable;
@@ -533,6 +540,10 @@ void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
  * if view is NULL. */
 void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
 
+/* Highlights copies of ranges for a moment, in place of an earlier highlight.
+ * An edit ends the highlight. Count 0 only removes the earlier highlight. */
+void wsap_editor_view_flash(wsap_editor_view *view, const struct editor_edit_range *ranges,
+                            size_t count);
 /* Apply Vim's normal-mode bounds after restoring insertion positions. */
 void wsap_editor_view_normalize_carets(wsap_editor_view *view);
 
