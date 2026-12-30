@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 
+#include "platform/fd_io.h"
 #include "ide/icon_pack.h"
 #include "ide/subprocess.h"
 
@@ -501,36 +502,7 @@ static bool copy_file_contents(const char *src, const char *dst, mode_t mode)
         close(in_fd);
         return false;
     }
-    char buf[32768];
-    bool ok = true;
-    for (;;) {
-        ssize_t n = read(in_fd, buf, sizeof(buf));
-        if (n == 0) {
-            break;
-        }
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ok = false;
-            break;
-        }
-        size_t off = 0u;
-        while (off < (size_t)n) {
-            ssize_t w = write(out_fd, buf + off, (size_t)n - off);
-            if (w < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                ok = false;
-                break;
-            }
-            off += (size_t)w;
-        }
-        if (!ok) {
-            break;
-        }
-    }
+    bool ok = wsap_fd_copy(in_fd, out_fd);
     if (close(out_fd) != 0) {
         ok = false;
     }

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "platform/fd_io.h"
 #include "ide/snippets.h"
 
 #include <ctype.h>
@@ -565,17 +566,7 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
         free(tmp_path);
         return false;
     }
-    size_t written = 0u;
-    bool write_ok = true;
-    while (written < json_len) {
-        ssize_t n = write(fd, json + written, json_len - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            write_ok = false;
-            break;
-        }
-        written += (size_t)n;
-    }
+    bool write_ok = wsap_fd_write_all(fd, json, json_len);
     while (write_ok && fsync(fd) != 0) {
         if (errno == EINTR) continue;
         write_ok = false;

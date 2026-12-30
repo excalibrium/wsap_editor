@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "platform/fd_io.h"
 #include "editor/largefile.h"
 #include "../test_support.h"
 
@@ -54,7 +55,7 @@ static void test_large_file_mode(const char *directory)
     uint64_t done = 0;
     while (done < size) {
         uint64_t take = size - done < sizeof(block) ? size - done : sizeof(block);
-        assert(write(fd, block, (size_t)take) == (ssize_t)take);
+        assert(wsap_fd_write_all(fd, block, (size_t)take));
         done += take;
     }
     assert(close(fd) == 0);

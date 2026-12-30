@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "platform/fd_io.h"
 #include "editor/journal.h"
 
 #include <errno.h>
@@ -124,30 +125,6 @@ static void payload_free(struct payload *payload)
     *payload = (struct payload){0};
 }
 
-static bool write_all(int fd, const void *bytes, size_t length)
-{
-    const char *data = bytes;
-    size_t done = 0;
-    while (done < length) {
-#ifdef _WIN32
-        ssize_t wrote = _write(fd, data + done, wsap_io_size(length - done));
-#else
-        ssize_t wrote = write(fd, data + done, length - done);
-#endif
-        if (wrote < 0) {
-            if (errno == EINTR)
-                continue;
-            return false;
-        }
-        if (wrote == 0) {
-            errno = EIO;
-            return false;
-        }
-        done += (size_t)wrote;
-    }
-    return true;
-}
-
 static bool journal_write(struct editor_journal *journal, uint8_t kind,
                           const struct payload *payload)
 {
@@ -162,7 +139,7 @@ static bool journal_write(struct editor_journal *journal, uint8_t kind,
     write_u32(frame + 5, journal_crc(payload->bytes, payload->length));
     if (payload->length)
         memcpy(frame + EDITOR_JOURNAL_RECORD_HEADER, payload->bytes, payload->length);
-    bool ok = write_all(journal->fd, frame, size);
+    bool ok = wsap_fd_write_all(journal->fd, frame, size);
     free(frame);
     return ok;
 }
@@ -208,7 +185,7 @@ struct editor_journal *editor_journal_create(const char *path,
         free(journal);
         return NULL;
     }
-    if (!write_all(journal->fd, EDITOR_JOURNAL_MAGIC, EDITOR_JOURNAL_MAGIC_SIZE) ||
+    if (!wsap_fd_write_all(journal->fd, EDITOR_JOURNAL_MAGIC, EDITOR_JOURNAL_MAGIC_SIZE) ||
         !journal_session_record(journal, session) || !editor_journal_sync(journal)) {
         editor_journal_destroy(journal, true);
         return NULL;

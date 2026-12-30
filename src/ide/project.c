@@ -6,6 +6,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "platform/fd_io.h"
 #include "ide/project.h"
 #include "ide/glob_internal.h"
 #include "platform/path.h"
@@ -493,40 +494,7 @@ static bool copy_file_raw(const char *src, const char *dst, mode_t mode)
         close(in_fd);
         return false;
     }
-    char buf[16384];
-    bool ok = true;
-    for (;;) {
-        ssize_t n = read(in_fd, buf, sizeof(buf));
-        if (n == 0) {
-            break;
-        }
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            ok = false;
-            break;
-        }
-        ssize_t written = 0;
-        while (written < n) {
-            ssize_t w = write(out_fd, buf + written, (size_t)(n - written));
-            if (w < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                ok = false;
-                break;
-            }
-            if (w == 0) {
-                ok = false;
-                break;
-            }
-            written += w;
-        }
-        if (!ok) {
-            break;
-        }
-    }
+    bool ok = wsap_fd_copy(in_fd, out_fd);
     if (close(out_fd) != 0) {
         ok = false;
     }

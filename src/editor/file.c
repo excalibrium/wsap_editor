@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include "platform/fd_io.h"
 #include "editor/file.h"
 
 #include <errno.h>
@@ -130,11 +131,7 @@ char *editor_file_read_limited(const char *path, size_t limit, size_t *length,
     size_t done = 0;
     while (done < (size_t)size) {
         size_t remaining = (size_t)size - done;
-#ifdef _WIN32
-        ssize_t got = _read(fd, bytes + done, wsap_io_size(remaining));
-#else
-        ssize_t got = read(fd, bytes + done, remaining);
-#endif
+        ssize_t got = wsap_fd_read(fd, bytes + done, remaining);
         if (got < 0) {
             if (errno == EINTR)
                 continue;

@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "platform/fd_io.h"
 #include "editor/document.h"
 #include "editor/encoding.h"
 #include "../test_support.h"
@@ -33,7 +34,7 @@ static char *read_file(const char *path, size_t *length)
     assert(bytes);
     size_t done = 0;
     while (done < (size_t)st.st_size) {
-        ssize_t got = read(fd, bytes + done, (size_t)st.st_size - done);
+        ssize_t got = wsap_fd_read(fd, bytes + done, (size_t)st.st_size - done);
         assert(got > 0);
         done += (size_t)got;
     }

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "platform/fd_io.h"
 #include "ui/theme_import.h"
 
 #include <errno.h>
@@ -185,7 +186,7 @@ static bool read_store_file(const char *path, char **out_data, size_t *out_len, 
                 char extra;
                 ssize_t n;
                 do {
-                    n = read(fd, &extra, 1u);
+                    n = wsap_fd_read(fd, &extra, 1u);
                 } while (n < 0 && errno == EINTR);
                 if (n != 0) {
                     free(buf);
@@ -204,7 +205,7 @@ static bool read_store_file(const char *path, char **out_data, size_t *out_len, 
             buf = grown;
             cap = next;
         }
-        ssize_t n = read(fd, buf + got, cap - got);
+        ssize_t n = wsap_fd_read(fd, buf + got, cap - got);
         if (n < 0) {
             if (errno == EINTR) continue;
             free(buf);
@@ -303,22 +304,7 @@ static bool replace_file(char *path, const char *data, size_t len)
     }
     if (fd < 0) return false;
 
-    size_t written = 0u;
-    bool ok = true;
-    while (written < len) {
-        ssize_t n = write(fd, data + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        if (n == 0) {
-            errno = EIO;
-            ok = false;
-            break;
-        }
-        written += (size_t)n;
-    }
+    bool ok = wsap_fd_write_all(fd, data, len);
     while (ok && fsync(fd) != 0) {
         if (errno == EINTR) continue;
         ok = false;
