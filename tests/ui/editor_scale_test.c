@@ -1167,11 +1167,18 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(editor_diagnostics_add(view.diagnostics, &diag));
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    uint32_t paths = 0;
+    uint32_t paths = 0, waves = 0;
     for (uint32_t i = 0; i < scene.op_count; ++i) {
         if (scene.ops[i].kind == WUI_TK_OP_PATH) paths++;
+        if (scene.ops[i].kind == WUI_TK_OP_WAVY_UNDERLINE) {
+            const wui_tk_scene_op *wave = &scene.ops[i];
+            assert(wave->wave.half_period == 3 && wave->wave.steps == 2);
+            assert(wave->bounds_px.width > 6 && wave->bounds_px.height == 2);
+            waves++;
+        }
     }
     assert(paths >= 1u);
+    assert(waves == 1u);
 
     /* The marks of the change and the error end on one line, clear of the thin bar. */
     assert(wsap_diff_hunks_add(&view.diff_hunks, 1, 2, WSAP_DIFF_ADDED));
