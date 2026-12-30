@@ -1,6 +1,7 @@
 build/
 build-*/
 compile_commands.json
+__pycache__/
 .cache/
 .clangd/
 .gdb_history
