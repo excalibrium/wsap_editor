@@ -9272,6 +9272,9 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Move Line Down", WSAP_ACT_EDITOR_MOVE_LINE_DOWN),
         MENU_ITEM("Duplicate Line Down", WSAP_ACT_EDITOR_DUPLICATE_LINE_DOWN),
         MENU_ITEM("Join Lines", WSAP_ACT_EDITOR_JOIN_LINES),
+        MENU_ITEM("Sort Lines Ascending", WSAP_ACT_EDITOR_SORT_LINES_ASCENDING),
+        MENU_ITEM("Sort Lines Descending", WSAP_ACT_EDITOR_SORT_LINES_DESCENDING),
+        MENU_ITEM("Remove Duplicate Lines", WSAP_ACT_EDITOR_REMOVE_DUPLICATE_LINES),
     };
     static const wui_tk_menu_item view_items[] = {
         MENU_ITEM("Command Palette", WSAP_ACT_COMMAND_PALETTE_TOGGLE),

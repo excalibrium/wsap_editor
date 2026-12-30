@@ -502,6 +502,62 @@ static void test_line_edits_comments_and_kill_ring(void)
     editor_document_destroy(doc);
 }
 
+static void test_line_transforms(void)
+{
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    struct editor_document *doc = doc_with("blue\r\nred\nblue\r\ngreen");
+    wsap_cursors_set(&cs, 2, 2);
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_ASCENDING));
+    assert_doc_eq(doc, "blue\r\nblue\ngreen\r\nred");
+    assert(cs.items[0].anchor == 2 && cs.items[0].head == 2);
+    uint64_t revision = editor_document_revision(doc);
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_ASCENDING));
+    assert(editor_document_revision(doc) == revision);
+    assert(editor_document_undo(doc, NULL));
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_UNIQUE));
+    assert_doc_eq(doc, "blue\r\nred\ngreen");
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "blue\r\nred\nblue\r\ngreen");
+    editor_document_set_read_only(doc, true);
+    assert(!wsap_edit_transform_lines(&cs, doc, WSAP_LINES_DESCENDING));
+    assert_doc_eq(doc, "blue\r\nred\nblue\r\ngreen");
+    editor_document_destroy(doc);
+
+    doc = doc_with("b\na\nx\nc\nunchanged\n");
+    wsap_cursors_set(&cs, 4, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){.anchor = 4, .head = 8}, doc));
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_ASCENDING));
+    assert_doc_eq(doc, "a\nb\nc\nx\nunchanged\n");
+    assert(cs.count == 2 && cs.items[0].head == 0 && cs.items[0].anchor == 4);
+    assert(cs.items[1].anchor == 4 && cs.items[1].head == 8);
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "b\na\nx\nc\nunchanged\n");
+    assert(editor_document_redo(doc, NULL));
+    assert_doc_eq(doc, "a\nb\nc\nx\nunchanged\n");
+    editor_document_destroy(doc);
+
+    doc = doc_with("x\nx\nkeep\ny\ny\n");
+    wsap_cursors_set(&cs, 0, 4);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){.anchor = 13, .head = 9}, doc));
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_UNIQUE));
+    assert_doc_eq(doc, "x\nkeep\ny\n");
+    assert(cs.count == 2 && cs.items[0].anchor == 0 && cs.items[0].head == 2);
+    assert(cs.items[1].anchor == 9 && cs.items[1].head == 7);
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "x\nx\nkeep\ny\ny\n");
+    editor_document_destroy(doc);
+
+    doc = doc_with("\nB\nb\n\nB\né\n");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_UNIQUE));
+    assert_doc_eq(doc, "\nB\nb\né\n");
+    assert(wsap_edit_transform_lines(&cs, doc, WSAP_LINES_DESCENDING));
+    assert_doc_eq(doc, "é\nb\nB\n\n");
+    editor_document_destroy(doc);
+    wsap_cursors_free(&cs);
+}
+
 static void test_ide_stores_and_wrap(void)
 {
     /* Breakpoints. */
@@ -606,6 +662,7 @@ int main(void)
     test_word_and_enclosing_bracket();
     test_multicursor_select_and_edit();
     test_line_edits_comments_and_kill_ring();
+    test_line_transforms();
     test_ide_stores_and_wrap();
     printf("editor multicursor tests passed\n");
     return 0;

@@ -3262,6 +3262,20 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
+    case WSAP_ACT_EDITOR_SORT_LINES_ASCENDING:
+    case WSAP_ACT_EDITOR_SORT_LINES_DESCENDING:
+    case WSAP_ACT_EDITOR_REMOVE_DUPLICATE_LINES: {
+        wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        if (!ev || !ev->doc || ev->read_only) return true;
+        enum wsap_line_operation op = id == WSAP_ACT_EDITOR_REMOVE_DUPLICATE_LINES ? WSAP_LINES_UNIQUE
+            : id == WSAP_ACT_EDITOR_SORT_LINES_DESCENDING ? WSAP_LINES_DESCENDING : WSAP_LINES_ASCENDING;
+        uint64_t revision = editor_document_revision(ev->doc);
+        if (!wsap_edit_transform_lines(&ev->cursors, ev->doc, op))
+            wsap_ide_show_toast(ide, "Could not update the selected lines", NULL);
+        else if (revision != editor_document_revision(ev->doc))
+            reparse_and_refresh_editor(ide, ev);
+        return true;
+    }
     case WSAP_ACT_EDITOR_JOIN_LINES: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc && !ev->read_only) {

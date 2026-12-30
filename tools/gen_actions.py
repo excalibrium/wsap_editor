@@ -42,7 +42,10 @@ CLOUD_EXACT = {
 
 # Actions that the default keymaps do not bind. editor-shortcuts.json can.
 OWN_ACTIONS = (
+    "editor::RemoveDuplicateLines",
     "editor::RestartLanguageServer",
+    "editor::SortLinesAscending",
+    "editor::SortLinesDescending",
     "editor::ToggleFoldRecursive",
     "language_servers::Configure",
     "vim::Decrement",

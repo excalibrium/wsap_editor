@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 615,
-  "ide_count": 522,
+  "total_union": 618,
+  "ide_count": 525,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -2894,6 +2894,20 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_EDITOR_REMOVE_DUPLICATE_LINES",
+      "name": "editor::RemoveDuplicateLines",
+      "label": "Editor: Remove Duplicate Lines",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_EDITOR_RENAME",
       "name": "editor::Rename",
       "label": "Editor: Rename",
@@ -3640,6 +3654,34 @@
       "contexts": [
         "Editor && showing_signature_help && !showing_completions"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_EDITOR_SORT_LINES_ASCENDING",
+      "name": "editor::SortLinesAscending",
+      "label": "Editor: Sort Lines Ascending",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_EDITOR_SORT_LINES_DESCENDING",
+      "name": "editor::SortLinesDescending",
+      "label": "Editor: Sort Lines Descending",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_EDITOR_TAB",

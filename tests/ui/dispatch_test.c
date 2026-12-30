@@ -90,6 +90,26 @@ static void check_editor(const wsap_editor_view *view, const char *expected, uin
     check_selection(view, expected, caret, caret);
 }
 
+static void test_line_commands(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_editor_view *view = wsap_ide_open_new_file(&ide)->editor;
+    assert(editor_document_insert(view->doc, 0, "b\na\na\n", 6));
+    wsap_cursors_set(&view->cursors, 0, 0);
+    view->read_only = true;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SORT_LINES_ASCENDING, NULL));
+    check_editor(view, "b\na\na\n", 0);
+    view->read_only = false;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SORT_LINES_ASCENDING, NULL));
+    check_editor(view, "a\na\nb\n", 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SORT_LINES_DESCENDING, NULL));
+    check_editor(view, "b\na\na\n", 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_REMOVE_DUPLICATE_LINES, NULL));
+    check_editor(view, "b\na\n", 0);
+    wsap_ide_destroy(&ide);
+}
+
 static void type_keys(wsap_editor_view *view, const char *keys)
 {
     wui_tk_ui_event text = wui_tk_ui_event_text(keys, strlen(keys), 0);
@@ -1709,6 +1729,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "dispatch");
     test_env_isolate(root);
     test_default_shortcuts(root);
+    test_line_commands();
     test_shifted_shortcuts();
     test_vim_shortcuts(root);
     test_search_shortcuts(root);

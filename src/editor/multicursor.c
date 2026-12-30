@@ -1998,9 +1998,8 @@ struct line_span {
     uint32_t end_line;
 };
 
-static struct line_span *collect_line_spans(const struct wsap_cursors *cursors,
-                                            const struct editor_text *text,
-                                            size_t *out_count)
+static struct line_span *line_spans(const struct wsap_cursors *cursors, const struct editor_text *text,
+                                    size_t *out_count, bool merge_adjacent)
 {
     struct line_span *spans = malloc(cursors->count * sizeof(*spans));
     if (!spans) {
@@ -2010,7 +2009,7 @@ static struct line_span *collect_line_spans(const struct wsap_cursors *cursors,
     for (size_t i = 0; i < cursors->count; i++) {
         uint32_t l0, l1;
         if (!wsap_cursor_line_range(text, cursors->items[i], &l0, &l1)) continue;
-        if (count > 0 && l0 <= spans[count - 1].end_line + 1) {
+        if (count > 0 && l0 <= spans[count - 1].end_line + (uint32_t)merge_adjacent) {
             if (l1 > spans[count - 1].end_line) {
                 spans[count - 1].end_line = l1;
             }
@@ -2020,6 +2019,13 @@ static struct line_span *collect_line_spans(const struct wsap_cursors *cursors,
     }
     *out_count = count;
     return spans;
+}
+
+static struct line_span *collect_line_spans(const struct wsap_cursors *cursors,
+                                            const struct editor_text *text,
+                                            size_t *out_count)
+{
+    return line_spans(cursors, text, out_count, true);
 }
 
 struct cursor_lc {
@@ -2865,6 +2871,150 @@ bool wsap_edit_duplicate_line_down(struct wsap_cursors *cursors,
                                    struct editor_document *doc)
 {
     return duplicate_lines(cursors, doc, true);
+}
+
+struct line_ref {
+    const char *bytes;
+    size_t len;
+};
+
+static int compare_lines(const void *left, const void *right)
+{
+    const struct line_ref *a = left, *b = right;
+    int cmp = memcmp(a->bytes, b->bytes, a->len < b->len ? a->len : b->len);
+    return cmp ? cmp : (a->len > b->len) - (a->len < b->len);
+}
+
+static int compare_line_positions(const void *left, const void *right)
+{
+    const struct line_ref *a = left, *b = right;
+    return (a->bytes > b->bytes) - (a->bytes < b->bytes);
+}
+
+static size_t unique_lines(struct line_ref *lines, size_t count)
+{
+    /* qsort is unstable. Use the earliest source address for each equal run
+     * and restore source order after removing duplicates. */
+    size_t kept = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!kept || compare_lines(&lines[kept - 1], &lines[i]))
+            lines[kept++] = lines[i];
+        else if (lines[i].bytes < lines[kept - 1].bytes)
+            lines[kept - 1] = lines[i];
+    }
+    qsort(lines, kept, sizeof(*lines), compare_line_positions);
+    return kept;
+}
+
+static bool transform_line_block(const struct editor_text *text, struct line_span span,
+                                 enum wsap_line_operation op, struct editor_replacement *edit)
+{
+    if (span.start_line == span.end_line) return true;
+    struct editor_line first, last;
+    if (!editor_text_line(text, span.start_line, &first) ||
+        !editor_text_line(text, span.end_line, &last)) return false;
+    size_t count = (size_t)span.end_line - span.start_line + 1;
+    /* A trailing newline creates a caret position, not another sortable line. */
+    if (last.start == last.end) --count;
+    if (count < 2) return true;
+    uint64_t length = last.end - first.start;
+    if (length > SIZE_MAX || count > SIZE_MAX / sizeof(struct line_ref)) return false;
+    char local[512], *heap;
+    const char *src = editor_text_read(text, first.start, length, local, sizeof(local), &heap);
+    if (!src) return false;
+    struct line_ref *lines = malloc(count * sizeof(*lines));
+    unsigned char *endings = malloc(count);
+    char *out = malloc((size_t)length);
+    bool ok = lines && endings && out;
+    if (!ok) goto done;
+    const char *end = src + length;
+    const char *p = src;
+    for (size_t i = 0; i < count; i++) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *next = nl ? nl + 1 : end;
+        endings[i] = !nl ? 0 : nl > p && nl[-1] == '\r' ? 2 : 1;
+        lines[i] = (struct line_ref){p, (size_t)(next - p) - endings[i]};
+        p = next;
+    }
+    qsort(lines, count, sizeof(*lines), compare_lines);
+    size_t kept = op == WSAP_LINES_UNIQUE ? unique_lines(lines, count) : count;
+    size_t n = 0;
+    for (size_t i = 0; i < kept; i++) {
+        struct line_ref line = lines[op == WSAP_LINES_DESCENDING ? kept - 1 - i : i];
+        memcpy(out + n, line.bytes, line.len);
+        n += line.len;
+        unsigned ending = endings[i + 1 < kept ? i : count - 1];
+        if (ending == 2) out[n++] = '\r';
+        if (ending) out[n++] = '\n';
+    }
+    if (n != length || memcmp(src, out, n)) {
+        *edit = (struct editor_replacement){first.start, length, out, n};
+        out = NULL;
+    }
+done:
+    free(heap);
+    free(lines);
+    free(endings);
+    free(out);
+    return ok;
+}
+
+static void select_line_edits(struct wsap_cursors *cursors, const struct editor_replacement *edits,
+                              size_t count)
+{
+    size_t edit = 0;
+    uint64_t removed = 0;
+    for (size_t i = 0; i < cursors->count; i++) {
+        struct wsap_cursor *c = &cursors->items[i];
+        uint64_t start = wsap_cursor_start(*c);
+        while (edit < count && edits[edit].offset + edits[edit].remove <= start) {
+            removed += edits[edit].remove - edits[edit].length;
+            ++edit;
+        }
+        if (edit < count && start >= edits[edit].offset) {
+            uint64_t a = edits[edit].offset - removed;
+            uint64_t b = a + edits[edit].length;
+            bool forward = c->anchor <= c->head;
+            c->anchor = forward ? a : b;
+            c->head = forward ? b : a;
+        } else {
+            c->anchor -= removed;
+            c->head -= removed;
+        }
+        c->has_preferred_col = false;
+    }
+}
+
+bool wsap_edit_transform_lines(struct wsap_cursors *cursors, struct editor_document *doc,
+                               enum wsap_line_operation op)
+{
+    if (!cursors || !cursors->count || !doc || editor_document_read_only(doc) ||
+        (unsigned)op > WSAP_LINES_UNIQUE) return false;
+    const struct editor_text *text = editor_document_text(doc);
+    bool whole = cursors->count == 1 && wsap_cursor_empty(cursors->items[0]);
+    struct cursor_lc *caret = whole ? save_cursor_lc(cursors, text) : NULL;
+    size_t count = 0, changed = 0;
+    struct line_span *spans = line_spans(cursors, text, &count, false);
+    struct editor_replacement *edits = calloc(count, sizeof(*edits));
+    bool ok = count && spans && edits && (!whole || caret);
+    if (whole && ok) spans[0] = (struct line_span){0, editor_text_line_count(text) - 1};
+    for (size_t i = 0; ok && i < count; i++) {
+        ok = transform_line_block(text, spans[i], op, &edits[changed]);
+        if (edits[changed].bytes) changed++;
+    }
+    if (ok && changed) {
+        ok = editor_document_replace_many(doc, edits, changed);
+        if (ok) {
+            if (whole) restore_cursor_lc(cursors, text, caret);
+            else select_line_edits(cursors, edits, changed);
+            wsap_cursors_normalize(cursors, doc);
+        }
+    }
+    for (size_t i = 0; i < changed; i++) free((void *)edits[i].bytes);
+    free(edits);
+    free(spans);
+    free(caret);
+    return ok;
 }
 
 bool wsap_edit_join_lines(struct wsap_cursors *cursors,

@@ -561,6 +561,20 @@ bool wsap_edit_duplicate_line_down(struct wsap_cursors *cursors,
 bool wsap_edit_join_lines(struct wsap_cursors *cursors,
                           struct editor_document *doc);
 
+/* Operations on complete lines. Comparisons use exact bytes. */
+enum wsap_line_operation {
+    WSAP_LINES_ASCENDING,
+    WSAP_LINES_DESCENDING,
+    WSAP_LINES_UNIQUE,
+};
+
+/* Sorts selected line blocks or retains the first occurrence of each line in
+ * its original order. A single caret targets the entire document. Preserves
+ * line endings and applies all changes in one undo step. Returns false on
+ * invalid input, a read-only document, or allocation or edit failure. */
+bool wsap_edit_transform_lines(struct wsap_cursors *cursors, struct editor_document *doc,
+                               enum wsap_line_operation op);
+
 /* Rewraps the paragraph or line range touched by each cursor to target_width
  * columns while preserving leading indentation and common line-comment
  * prefixes. Treats target_width == 0 as 80. Returns false on document edit
