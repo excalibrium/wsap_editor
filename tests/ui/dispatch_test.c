@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include "../terminal/capture.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,9 +28,9 @@ static const char SAMPLE_SOURCE[] =
     "}\n";
 
 #ifdef __APPLE__
-static const uint32_t ACCEL = WUI_TK_UI_MOD_SUPER;
+static const uint32_t TEST_ACCEL = WUI_TK_UI_MOD_SUPER;
 #else
-static const uint32_t ACCEL = WUI_TK_UI_MOD_CTRL;
+static const uint32_t TEST_ACCEL = WUI_TK_UI_MOD_CTRL;
 #endif
 
 static wui_tk_ui_event make_key_press(wui_tk_ui_key key, uint32_t text, uint32_t mods)
@@ -66,9 +67,9 @@ static void test_default_shortcuts(const char *root)
     assert(wsap_cursors_primary_const(&view->cursors)->head == 0);
 
     bool open = ide.settings.bottom_dock_open;
-    press_key(view, WUI_TK_UI_KEY_CHAR, 'j', ACCEL);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'j', TEST_ACCEL);
     assert(ide.settings.bottom_dock_open == !open);
-    press_key(view, WUI_TK_UI_KEY_CHAR, 'p', ACCEL);
+    press_key(view, WUI_TK_UI_KEY_CHAR, 'p', TEST_ACCEL);
     assert(ide.modal_kind == WSAP_MODAL_FILE_FINDER);
     wsap_ide_destroy(&ide);
 }
@@ -615,7 +616,7 @@ static void test_search_shortcuts(const char *root)
     assert(wui_tk_surface_dispatch(&surface, &esc));
     assert(!tab->editor->search_match_count);
     assert(wui_tk_surface_dispatch(&surface, &star));
-    wui_tk_ui_event find = make_key_press(WUI_TK_UI_KEY_CHAR, 'f', ACCEL);
+    wui_tk_ui_event find = make_key_press(WUI_TK_UI_KEY_CHAR, 'f', TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&surface, &find));
 #ifndef __APPLE__
     /* Ctrl+F scrolls by a page while Vim mode has the editor. */
@@ -776,7 +777,7 @@ static void test_tab_focus(const char *root)
     assert(!left->caret.next_ms && right->caret.next_ms == 1535u);
 
     /* Modified shortcuts run at the root before the editor sees the key. */
-    event = make_key_press(WUI_TK_UI_KEY_CHAR, 'a', ACCEL);
+    event = make_key_press(WUI_TK_UI_KEY_CHAR, 'a', TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&surface, &event));
     event = wui_tk_ui_event_text("r", 1, 1400);
     assert(wui_tk_surface_dispatch(&surface, &event));
@@ -814,7 +815,7 @@ static void test_empty_splits(void)
     wsap_pane *original = ide.active_pane;
     wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
     assert(ide.active_pane != original);
-    wui_tk_ui_event close = make_key_press(WUI_TK_UI_KEY_CHAR, 'w', ACCEL);
+    wui_tk_ui_event close = make_key_press(WUI_TK_UI_KEY_CHAR, 'w', TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&surface, &close));
     assert(ide.pane_root->pane == original && ide.active_pane == original);
     assert(wui_tk_widget_has_focus(&left->editor->widget));
@@ -847,12 +848,12 @@ static void test_empty_splits(void)
     wsap_ide_destroy(&ide);
 }
 
-static wsap_terminal_view *test_terminal_view(struct wsap_term **term, int fd)
+static wsap_terminal_view *test_terminal_view(struct wsap_term **term)
 {
     *term = calloc(1, sizeof(**term));
     wsap_terminal_view *view = calloc(1, sizeof(*view));
     assert(*term && view);
-    (*term)->pty.master_fd = fd;
+    (*term)->pty.master_fd = -1;
     (*term)->pty.pid = -1;
     (*term)->core = wsap_vtcore_new(&(struct wsap_vtcore_options){ .size = {80, 20} });
     assert((*term)->core);
@@ -874,8 +875,8 @@ static void test_move_split_terminal(void)
     assert(session);
     ide.dock_terms = session;
     ide.dock_term_count = ide.dock_term_cap = 1;
-    wsap_terminal_view *a = session->view = test_terminal_view(&session->term, -1);
-    wsap_terminal_view *b = session->split_view = test_terminal_view(&session->split_term, -1);
+    wsap_terminal_view *a = session->view = test_terminal_view(&session->term);
+    wsap_terminal_view *b = session->split_view = test_terminal_view(&session->split_term);
     session->active_side = 1;
     session->split_dir = WSAP_SPLIT_HORIZONTAL;
     wsap_ide_select_dock_terminal(&ide, 0);
@@ -921,18 +922,17 @@ static void test_bottom_dock_focus(void)
     wsap_editor_view *editor = wsap_ide_active_editor(&ide);
 
     /* Capture terminal input without launching a shell in the test environment. */
-    int fds[2];
-    assert(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
     wsap_dock_terminal *session = calloc(1, sizeof(*session));
     assert(session);
     ide.dock_terms = session;
     ide.dock_term_count = ide.dock_term_cap = 1;
-    session->view = test_terminal_view(&session->term, -1);
-    session->split_view = test_terminal_view(&session->split_term, fds[1]);
+    session->view = test_terminal_view(&session->term);
+    session->split_view = test_terminal_view(&session->split_term);
+    int shell = test_terminal_capture(&session->split_term->pty);
     wsap_ide_select_dock_terminal(&ide, 0);
     wui_tk_widget_focus(&session->split_view->widget);
 
-    wui_tk_ui_event toggle = make_key_press(WUI_TK_UI_KEY_CHAR, 'j', ACCEL);
+    wui_tk_ui_event toggle = make_key_press(WUI_TK_UI_KEY_CHAR, 'j', TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&surface, &toggle));
     assert(wui_tk_widget_has_focus(&editor->widget));
     assert(wui_tk_surface_dispatch(&surface, &toggle));
@@ -940,20 +940,20 @@ static void test_bottom_dock_focus(void)
     wui_tk_ui_event text = wui_tk_ui_event_text("abc", 3, 10);
     assert(wui_tk_surface_dispatch(&surface, &text));
     char bytes[8];
-    assert(read(fds[0], bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "abc", 3));
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) == 3 && !memcmp(bytes, "abc", 3));
     wui_tk_ui_event back_word = make_key_press(WUI_TK_UI_KEY_CHAR, 'b', WUI_TK_UI_MOD_ALT);
     assert(wui_tk_surface_dispatch(&surface, &back_word));
-    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033b", 2));
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033b", 2));
     /* The pane binds Alt+Enter to a search command that a terminal cannot run. */
     wui_tk_ui_event alt_enter = make_key_press(WUI_TK_UI_KEY_ENTER, 0, WUI_TK_UI_MOD_ALT);
     assert(wui_tk_surface_dispatch(&surface, &alt_enter));
-    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033\r", 2));
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033\r", 2));
     check_editor(editor, "", 0);
     ide.settings.zed_shortcuts = true;
     ide.focus_part = WSAP_FOCUS_TERMINAL;
     wui_tk_ui_event send = make_key_press(WUI_TK_UI_KEY_ENTER, 0, WUI_TK_UI_MOD_SHIFT);
     assert(wsap_ide_handle_key(&ide, &send.data.key));
-    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033\r", 2));
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "\033\r", 2));
 
     assert(wui_tk_surface_dispatch(&surface, &toggle));
     assert(wui_tk_surface_dispatch(&surface, &text));
@@ -973,7 +973,7 @@ static void test_bottom_dock_focus(void)
     assert(wui_tk_surface_finish(&surface));
     wui_tk_css_sheet_destroy(&sheet);
     wsap_ide_destroy(&ide);
-    close(fds[0]);
+    close(shell);
 }
 
 static bool deliver_paste(wui_tk_surface *surface, const char *text)
@@ -1141,8 +1141,8 @@ static void test_focused_tab_shortcuts(void)
     ide.dock_terms = sessions;
     ide.dock_term_count = ide.dock_term_cap = 3;
     for (size_t i = 0; i < 3; ++i)
-        sessions[i].view = test_terminal_view(&sessions[i].term, -1);
-    sessions[0].split_view = test_terminal_view(&sessions[0].split_term, -1);
+        sessions[i].view = test_terminal_view(&sessions[i].term);
+    sessions[0].split_view = test_terminal_view(&sessions[0].split_term);
     sessions[0].active_side = 1;
     wsap_ide_select_dock_terminal(&ide, 0);
 #ifdef __APPLE__
@@ -1175,7 +1175,7 @@ static void test_focused_tab_shortcuts(void)
     assert(ide.focused_dock == slot);
 
     /* The main surface retains its own focus while the tool is active. */
-    wui_tk_ui_event create = make_key_press(WUI_TK_UI_KEY_CHAR, 'n', ACCEL);
+    wui_tk_ui_event create = make_key_press(WUI_TK_UI_KEY_CHAR, 'n', TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&main, &create));
     assert(ide.active_pane == left && left->tab_count == 3 && right->tab_count == 2);
     assert(wsap_ide_active_editor(&ide) && ide.focused_dock < 0);
@@ -1261,15 +1261,14 @@ static void test_terminal_commands(const char *root)
     wsap_ide_close_tab(&ide, ide.active_pane, 1, false);
     assert(ide.closed_count == 1 && wsap_ide_active_tab(&ide) == doc);
 
-    int fds[2];
-    assert(pipe(fds) == 0 && fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
     wsap_dock_terminal *tabs = calloc(3, sizeof(*tabs));
     assert(tabs);
     ide.dock_terms = tabs;
     ide.dock_term_count = ide.dock_term_cap = 3;
     for (size_t i = 0; i < 3; ++i)
-        tabs[i].view = test_terminal_view(&tabs[i].term, -1);
-    wsap_terminal_view *side = tabs[1].split_view = test_terminal_view(&tabs[1].split_term, fds[1]);
+        tabs[i].view = test_terminal_view(&tabs[i].term);
+    wsap_terminal_view *side = tabs[1].split_view = test_terminal_view(&tabs[1].split_term);
+    int shell = test_terminal_capture(&tabs[1].split_term->pty);
     tabs[1].active_side = 1;
     tabs[1].split_dir = WSAP_SPLIT_HORIZONTAL;
     side->term->cols = 80;
@@ -1280,8 +1279,8 @@ static void test_terminal_commands(const char *root)
     assert(wsap_ide_active_term_view(&ide) == side);
     assert(binding(&ide, "secondary-n") == WSAP_ACT_WORKSPACE_NEW_TERMINAL);
 #ifdef __APPLE__
-    wui_tk_ui_event prev = make_key_press(WUI_TK_UI_KEY_CHAR, '[', ACCEL | WUI_TK_UI_MOD_SHIFT);
-    wui_tk_ui_event next = make_key_press(WUI_TK_UI_KEY_CHAR, '}', ACCEL | WUI_TK_UI_MOD_SHIFT);
+    wui_tk_ui_event prev = make_key_press(WUI_TK_UI_KEY_CHAR, '[', TEST_ACCEL | WUI_TK_UI_MOD_SHIFT);
+    wui_tk_ui_event next = make_key_press(WUI_TK_UI_KEY_CHAR, '}', TEST_ACCEL | WUI_TK_UI_MOD_SHIFT);
     assert(wui_tk_surface_dispatch(&main, &prev) && ide.dock_term_active == 0);
     assert(wui_tk_surface_dispatch(&main, &next) && ide.dock_term_view == side);
 #endif
@@ -1314,7 +1313,7 @@ static void test_terminal_commands(const char *root)
     assert(side->search_selected && !side->term->has_selection);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_COPY, NULL) && clipboard.copied);
     clipboard.copied = false;
-    wui_tk_ui_event cut = make_key_press(WUI_TK_UI_KEY_CHAR, 'x', ACCEL);
+    wui_tk_ui_event cut = make_key_press(WUI_TK_UI_KEY_CHAR, 'x', TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&main, &cut));
     assert(clipboard.copied && !side->search_selected && !side->search_query_len);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_PASTE, NULL) && clipboard.requests == 2);
@@ -1323,11 +1322,11 @@ static void test_terminal_commands(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE_TEXT, "\"beta\""));
     assert(!strcmp(side->search_query, "beta"));
 #ifdef __APPLE__
-    wui_tk_ui_event erase = make_key_press(WUI_TK_UI_KEY_BACKSPACE, 0, ACCEL);
+    wui_tk_ui_event erase = make_key_press(WUI_TK_UI_KEY_BACKSPACE, 0, TEST_ACCEL);
     assert(wui_tk_surface_dispatch(&main, &erase) && !side->search_query_len);
 #endif
     char bytes[8];
-    assert(read(fds[0], bytes, sizeof(bytes)) < 0);
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) < 0);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_BUFFER_SEARCH_DISMISS, NULL));
     assert(!side->search_open);
 #ifdef WUI_TK_HAS_CANCEL_PASTE
@@ -1338,11 +1337,11 @@ static void test_terminal_commands(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE, NULL));
     wsap_terminal_view_set_search_open(side, false);
     assert(!deliver_paste(&main, "find text"));
-    assert(read(fds[0], bytes, sizeof(bytes)) < 0);
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) < 0);
 #endif
     assert(wsap_dispatch_action(&ide, WSAP_ACT_TERMINAL_PASTE, NULL));
     assert(deliver_paste(&main, "hi"));
-    assert(read(fds[0], bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "hi", 2));
+    assert(test_terminal_read(shell, bytes, sizeof(bytes)) == 2 && !memcmp(bytes, "hi", 2));
 
     /* A tab swap must preserve the active side. Swapping panes moves the
      * active shell within that tab. Closing the primary keeps the other alive. */
@@ -1354,7 +1353,7 @@ static void test_terminal_commands(const char *root)
     assert(tabs[0].split_view == side && ide.dock_term_view == side);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_ACTIVATE_PANE_LEFT, NULL));
     assert(tabs[0].view == ide.dock_term_view);
-    uint32_t close_mod = ACCEL;
+    uint32_t close_mod = TEST_ACCEL;
 #ifndef __APPLE__
     close_mod |= WUI_TK_UI_MOD_SHIFT;
 #endif
@@ -1382,7 +1381,7 @@ static void test_terminal_commands(const char *root)
     assert(!strcmp(ide.closed_tabs[0].path, root));
     assert(wui_tk_surface_finish(&main));
     wsap_ide_destroy(&ide);
-    close(fds[0]);
+    close(shell);
 }
 
 static void run_dock_command(wsap_ide *ide, const char *label)
@@ -1461,7 +1460,7 @@ static void test_close_during_dispatch(void)
 
     tab = wsap_ide_open_new_file(&ide);
     assert(tab);
-    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', ACCEL);
+    press_key(tab->editor, WUI_TK_UI_KEY_CHAR, 'w', TEST_ACCEL);
     assert(wsap_ide_active_tab(&ide) == keep);
     wsap_ide_destroy(&ide);
 }

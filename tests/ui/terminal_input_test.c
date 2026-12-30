@@ -4,6 +4,7 @@
 #endif
 
 #include <assert.h>
+#include "../terminal/capture.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,17 +25,12 @@ typedef struct input_fixture {
 static void fixture_init(input_fixture *f)
 {
     memset(f, 0, sizeof(*f));
-    int fds[2];
-    assert(pipe(fds) == 0);
-    assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
-    f->shell = fds[0];
     struct wsap_vtcore_options opt = { .size = { 80, 24 }, .scrollback = 100 };
     f->term = calloc(1, sizeof(*f->term));
     assert(f->term);
     f->term->core = wsap_vtcore_new(&opt);
     f->term->snapshot = wsap_vtcore_snapshot_new();
-    f->term->pty.master_fd = fds[1];
-    f->term->pty.pid = -1;
+    f->shell = test_terminal_capture(&f->term->pty);
     f->term->cols = 80;
     f->term->rows = 24;
     assert(f->term->core && f->term->snapshot);
@@ -76,7 +72,7 @@ static void type_key(input_fixture *f, wui_tk_ui_key key, unsigned mods, uint32_
 static void expect_shell(input_fixture *f, const char *want)
 {
     char got[64];
-    ssize_t n = read(f->shell, got, sizeof(got));
+    ssize_t n = test_terminal_read(f->shell, got, sizeof(got));
     size_t len = n > 0 ? (size_t)n : 0u;
     if (len != strlen(want) || memcmp(got, want, len)) {
         fprintf(stderr, "shell received %zu bytes:", len);

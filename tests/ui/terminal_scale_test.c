@@ -1,4 +1,5 @@
 #include <assert.h>
+#include "../terminal/capture.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -194,9 +195,7 @@ static void check_scroll(wsap_terminal_view *view, wui_tk_surface *surface)
     assert(!wui_tk_widget_is_captured(&view->widget) && !view->scrollbar.track.width);
     wui_tk_surface_resize(surface, viewport);
 
-    int fds[2];
-    assert(pipe(fds) == 0);
-    term->pty.master_fd = fds[1];
+    int shell = test_terminal_capture(&term->pty);
     const char tracking[] = "\033[?1000h\033[?1016h";
     assert(wsap_vtcore_feed(term->core, tracking, sizeof(tracking) - 1, 0));
     assert(wui_tk_surface_dispatch(surface, &ev));
@@ -209,13 +208,12 @@ static void check_scroll(wsap_terminal_view *view, wui_tk_surface *surface)
     ev.data.pointer.pos.x++;
     assert(wui_tk_surface_dispatch(surface, &ev));
     assert(wsap_term_scroll_offset(term) == 0);
-    close(fds[1]);
-    term->pty.master_fd = -1;
     const char reports[] = "\033[<64;4;5M\033[<67;5;5M\033[<65;5;5M";
     char buf[128];
-    assert(read(fds[0], buf, sizeof(buf)) == (ssize_t)sizeof(reports) - 1);
+    assert(test_terminal_read(shell, buf, sizeof(buf)) == (ssize_t)sizeof(reports) - 1);
     assert(!memcmp(buf, reports, sizeof(reports) - 1));
-    close(fds[0]);
+    close(shell);
+    wsap_pty_destroy(&term->pty);
 }
 
 static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
@@ -292,7 +290,8 @@ static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
         if (op->bounds_px.y == expected_row1_y && wui_tk_color_eq(op->color0, bg_solid)) {
             solid_rects++;
             assert(op->bounds_px.height == view.cell_h);
-            assert(op->bounds_px.width >= 79 * view.cell_w);
+            /* The scene fallback positions columns using fractional font advances. */
+            assert(op->bounds_px.width == (int)(80 * view.mono.advance + 0.5f));
         }
         if (op->bounds_px.y == expected_row2_y && wui_tk_color_eq(op->color0, bg_left))
             left_rects++;

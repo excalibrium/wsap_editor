@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
+#include "../test_tool.h"
 #include <unistd.h>
 
 #include "../test_support.h"
@@ -56,21 +56,6 @@ static char *read_file(const char *path)
     return buf;
 }
 
-static void run_git(const char *cwd, const char *const *argv)
-{
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        if (cwd)
-            assert(chdir(cwd) == 0);
-        execvp("git", (char *const *)argv);
-        _exit(127);
-    }
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
 static bool has_status_path(const wsap_git_status_entry *entries, size_t count,
                             const char *path, uint32_t must_have_flags)
 {
@@ -103,9 +88,7 @@ static void test_file_diff(const char *root)
     test_path_join(dir, sizeof(dir), root, "file-diff");
     test_path_join(file, sizeof(file), dir, "code.c");
     test_mkdir_p(dir);
-    run_git(dir, (const char *const[]){ "git", "init", "-b", "main", NULL });
-    run_git(dir, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
-    run_git(dir, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+    test_git_init(dir);
     wsap_git *repo = NULL;
     assert(wsap_git_open(dir, &repo) == WSAP_GIT_OK);
 
@@ -217,15 +200,10 @@ int main(void)
 
     assert(wsap_git_init() == WSAP_GIT_OK);
 
-    const char *init_argv[] = { "git", "init", "-b", "main", NULL };
-    run_git(workdir, init_argv);
-    const char *cfg_name[] = { "git", "config", "user.name", "Test User", NULL };
-    const char *cfg_mail[] = { "git", "config", "user.email", "test@example.com", NULL };
-    run_git(workdir, cfg_name);
-    run_git(workdir, cfg_mail);
+    test_git_init(workdir);
 
     const char *bare_init[] = { "git", "init", "--bare", "-b", "main", NULL };
-    run_git(bare_dir, bare_init);
+    test_run_tool(bare_dir, bare_init);
 
     char sub_dir[PATH_MAX];
     test_path_join(sub_dir, sizeof(sub_dir), workdir, "sub");
@@ -430,7 +408,7 @@ int main(void)
 
     /* Remote sync via safe git CLI subprocess against local bare remote. */
     const char *add_remote[] = { "git", "remote", "add", "origin", bare_dir, NULL };
-    run_git(workdir, add_remote);
+    test_run_tool(workdir, add_remote);
     wsap_git_sync_result sres = { 0 };
     assert(wsap_git_push(repo, "origin", "main", &sres) == WSAP_GIT_OK);
     assert(sres.exit_code == 0);
@@ -449,7 +427,7 @@ int main(void)
     assert(wsap_git_stage_file(repo, "scratch.tmp") == WSAP_GIT_OK);
     assert(wsap_git_commit(repo, "Feature", false, full) == WSAP_GIT_OK);
     assert(wsap_git_checkout_branch(repo, "main") == WSAP_GIT_OK);
-    run_git(workdir, (const char *const[]){ "git", "merge", "--no-ff", "to-merge",
+    test_run_tool(workdir, (const char *const[]){ "git", "merge", "--no-ff", "to-merge",
                                              "-m", "Merge feature", NULL });
     assert(wsap_git_list_commits(repo, 1, &commits, &ccount) == WSAP_GIT_OK && ccount == 1);
     assert(commits[0].parent_count == 2);
@@ -463,7 +441,7 @@ int main(void)
     wsap_git_commits_free(commits, ccount);
 
     /* The merge and rename replaced the on-disk index outside the editor. */
-    run_git(workdir, (const char *const[]){ "git", "mv", "hello.txt", "renamed.txt", NULL });
+    test_run_tool(workdir, (const char *const[]){ "git", "mv", "hello.txt", "renamed.txt", NULL });
     assert(wsap_git_commit(repo, "Rename a file", false, full) == WSAP_GIT_OK);
     assert(wsap_git_commit_shortstat(repo, full, &totals) == WSAP_GIT_OK);
     assert(totals.available && totals.deletions == 0 && totals.additions == 0);
@@ -474,13 +452,13 @@ int main(void)
     wsap_diff_clear(&change);
 
     test_write_string(f2, "external addition\n");
-    run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
+    test_run_tool(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
     assert(wsap_git_diff_file(repo, "scratch.tmp", true, &diff) == WSAP_GIT_OK);
     assert(diff.patch && strstr(diff.patch, "+external addition"));
     wsap_git_diff_free(&diff);
 
     test_write_string(f2, "another external addition\n");
-    run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
+    test_run_tool(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
     test_write_string(f1, "new file\n");
     assert(wsap_git_stage_file(repo, "hello.txt") == WSAP_GIT_OK);
     assert(wsap_git_diff_file(repo, "scratch.tmp", true, &diff) == WSAP_GIT_OK);
@@ -488,7 +466,7 @@ int main(void)
     wsap_git_diff_free(&diff);
 
     test_write_string(f2, "keep this staged\n");
-    run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
+    test_run_tool(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
     assert(wsap_git_unstage_file(repo, "hello.txt") == WSAP_GIT_OK);
     assert(wsap_git_diff_file(repo, "scratch.tmp", true, &diff) == WSAP_GIT_OK);
     assert(diff.patch && strstr(diff.patch, "+keep this staged"));

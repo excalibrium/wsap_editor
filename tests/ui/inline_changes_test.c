@@ -10,16 +10,13 @@
 
 #include <assert.h>
 #include <limits.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
+#include "../test_tool.h"
 #include <unistd.h>
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
-
-extern char **environ;
 
 #ifdef WSAP_HAS_LIBGIT2
 struct fixture {
@@ -30,17 +27,6 @@ struct fixture {
     wui_tk_scene scene;
     uint64_t time_ms;
 };
-
-static void run_git(const char *repo, const char *const args[])
-{
-    char *argv[16] = { "git", "-C", (char *)repo };
-    size_t count = 3;
-    for (size_t i = 0; args[i]; ++i) argv[count++] = (char *)args[i];
-    pid_t pid;
-    int status;
-    assert(posix_spawnp(&pid, "git", NULL, NULL, argv, environ) == 0);
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
 
 static void render(struct fixture *f)
 {
@@ -53,8 +39,8 @@ static wsap_editor_view *open_file(struct fixture *f, const char *path, const ch
     char full[PATH_MAX];
     test_path_join(full, sizeof(full), f->repo, path);
     test_write_string(full, before);
-    run_git(f->repo, (const char *const[]){ "add", path, NULL });
-    run_git(f->repo, (const char *const[]){ "commit", "-q", "-m", path, NULL });
+    test_run_tool(f->repo, (const char *const[]){ "git", "add", path, NULL });
+    test_run_tool(f->repo, (const char *const[]){ "git", "commit", "-q", "-m", path, NULL });
     test_write_string(full, after);
     wsap_tab *tab = wsap_ide_open_file(&f->ide, full, 0, 0);
     assert(tab && tab->editor);
@@ -68,10 +54,7 @@ static void start(struct fixture *f, wui_tk_font_session *fonts, const char *roo
     *f = (struct fixture){ .time_ms = 1000 };
     test_path_join(f->repo, sizeof(f->repo), root, "repo");
     test_mkdir_p(f->repo);
-    run_git(f->repo, (const char *const[]){ "init", "-q", "-b", "main", NULL });
-    run_git(f->repo, (const char *const[]){ "config", "user.name", "Test User", NULL });
-    run_git(f->repo, (const char *const[]){ "config", "user.email", "test@example.com", NULL });
-    run_git(f->repo, (const char *const[]){ "config", "core.autocrlf", "false", NULL });
+    test_git_init(f->repo);
     assert(wsap_ide_init(&f->ide, true));
     f->ide.settings.lsp_enabled = false;
     f->ide.session_disabled = true;
@@ -301,13 +284,13 @@ static void test_commands(struct fixture *f)
     char path[PATH_MAX];
     test_path_join(path, sizeof(path), f->repo, "keys.txt");
     test_write_string(path, "a\nB\nc\nd\ne\nf\ng\nh\n");
-    run_git(f->repo, (const char *const[]){ "add", "keys.txt", NULL });
+    test_run_tool(f->repo, (const char *const[]){ "git", "add", "keys.txt", NULL });
     test_write_string(path, "a\nB\nc\nd\ne\nf\nG\nh\n");
     wsap_ide_refresh_git_views(&f->ide, false);
     render(f);
     assert(ev->changes && ev->changes->open_count == 1);
     assert(removed_rows(ev, 6) == 1 && removed_rows(ev, 1) == 0 && bar_kind(ev, 1) == UINT8_MAX);
-    run_git(f->repo, (const char *const[]){ "add", "keys.txt", NULL });
+    test_run_tool(f->repo, (const char *const[]){ "git", "add", "keys.txt", NULL });
     wsap_ide_refresh_git_views(&f->ide, false);
     render(f);
     assert(!ev->changes && removed_rows(ev, 6) == 0 && !ev->diff_hunks.count);

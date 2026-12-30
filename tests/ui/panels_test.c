@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
+#include "../test_tool.h"
 #include <unistd.h>
 
 #include <wui_tk/font.h>
@@ -148,28 +148,10 @@ static void test_search_list_direct_scroll(void)
 }
 
 #ifdef WSAP_HAS_LIBGIT2
-static void run_git(const char *cwd, const char *const *argv)
-{
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        if (cwd) {
-            assert(chdir(cwd) == 0);
-        }
-        execvp("git", (char *const *)argv);
-        _exit(127);
-    }
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
 static void init_git_repo(const char *repo)
 {
     test_mkdir_p(repo);
-    run_git(repo, (const char *const[]){ "git", "init", "-b", "main", NULL });
-    run_git(repo, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
-    run_git(repo, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+    test_git_init(repo);
 }
 #endif
 
@@ -465,8 +447,8 @@ static void test_git_panel_selected_entry_expand_collapse(const char *root)
     test_mkdir_p(dir);
     test_path_join(file, sizeof(file), dir, "sample.txt");
     test_write_string(file, "one\n");
-    run_git(repo, (const char *const[]){ "git", "add", "services/sample.txt", NULL });
-    run_git(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "add", "services/sample.txt", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
     test_write_string(file, "one\ntwo\n");
 
     wsap_ide ide;
@@ -503,8 +485,8 @@ static void test_git_panel_scrolls_wide_rows(const char *root)
     init_git_repo(repo);
     test_path_join(file, sizeof(file), repo, "a_module_with_a_name_that_no_narrow_dock_can_show.py");
     test_write_string(file, "one\n");
-    run_git(repo, (const char *const[]){ "git", "add", "-A", NULL });
-    run_git(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "add", "-A", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
     test_write_string(file, "one\ndef a_function_with_a_name_that_no_narrow_dock_can_show(first_argument, second):\n");
     test_path_join(file, sizeof(file), repo, "b.py");
     test_write_string(file, "new\n");
@@ -674,7 +656,7 @@ static void test_git_history_and_close(const char *root)
         /* Isolate the status update. A separate file watcher poll can
          * legitimately rebuild every row after staging the file above. */
         wsap_history_poll(&ide);
-        usleep(1000);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
     assert(!wsap_history_pending(&ide));
     assert(ide.dock_git_commit == selected_row && wui_tk_widget_has_focus(selected_row));
@@ -743,7 +725,7 @@ static void test_git_history_and_close(const char *root)
     wsap_history_request(&ide, &head, 1);
     for (int i = 0; i < 2000 && wsap_history_pending(&ide); ++i) {
         wsap_history_poll(&ide);
-        usleep(1000);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
     }
     assert(!wsap_history_pending(&ide));
     assert(rows[0].shortstat.available && rows[1].shortstat.available);
@@ -1201,8 +1183,8 @@ static void init_git_fixture(const char *root, const char *name, char *repo, cha
     init_git_repo(repo);
     test_path_join(file, PATH_MAX, repo, "example.txt");
     test_write_string(file, "base\n");
-    run_git(repo, (const char *const[]){ "git", "add", "example.txt", NULL });
-    run_git(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "add", "example.txt", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
     test_write_string(file, "base\nmodified\n");
 }
 
@@ -1382,6 +1364,12 @@ static void test_settings_switch_callback_without_action_handler(void)
 
 static void test_project_config_lifetime(const char *root)
 {
+#ifdef _WIN32
+    const char *reader = "more.com";
+#else
+    const char *reader = "/bin/cat";
+#endif
+    char config[256];
     char a[PATH_MAX], b[PATH_MAX], path[PATH_MAX];
     test_path_join(a, sizeof(a), root, "alpha");
     test_path_join(b, sizeof(b), root, "beta");
@@ -1390,7 +1378,8 @@ static void test_project_config_lifetime(const char *root)
     test_path_join(path, sizeof(path), a, ".zed/tasks.json");
     test_write_string(path, "[{\"label\":\"Alpha\",\"command\":\"echo\",\"args\":[\"alpha\"]}]");
     test_path_join(path, sizeof(path), a, ".zed/debug.json");
-    test_write_string(path, "[{\"label\":\"Debug Alpha\",\"adapter\":\"/bin/cat\",\"program\":\"alpha\"}]");
+    snprintf(config, sizeof(config), "[{\"label\":\"Debug Alpha\",\"adapter\":\"%s\",\"program\":\"alpha\"}]", reader);
+    test_write_string(path, config);
     test_path_join(path, sizeof(path), b, ".zed");
     test_mkdir_p(path);
     test_path_join(path, sizeof(path), b, ".zed/tasks.json");
@@ -1398,7 +1387,8 @@ static void test_project_config_lifetime(const char *root)
     test_path_join(path, sizeof(path), b, ".wsap");
     test_mkdir_p(path);
     test_path_join(path, sizeof(path), b, ".wsap/debug.json");
-    test_write_string(path, "[{\"label\":\"Debug Beta\",\"adapter\":\"/bin/cat\",\"program\":\"beta\"}]");
+    snprintf(config, sizeof(config), "[{\"label\":\"Debug Beta\",\"adapter\":\"%s\",\"program\":\"beta\"}]", reader);
+    test_write_string(path, config);
     test_path_join(path, sizeof(path), getenv("XDG_CONFIG_HOME"), "wsap_editor");
     test_mkdir_p(path);
     char *user = wsap_settings_tasks_path();
@@ -1539,7 +1529,7 @@ static void test_git_drafts(const char *root)
     char repo[PATH_MAX], file[PATH_MAX], other[PATH_MAX], second[PATH_MAX];
     init_git_fixture(root, "drafts", repo, file);
     init_git_fixture(root, "more-drafts", other, second);
-    run_git(other, (const char *const[]){ "git", "commit", "-am", "second", NULL });
+    test_run_tool(other, (const char *const[]){ "git", "commit", "-am", "second", NULL });
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     ide.settings.lsp_enabled = false;
@@ -1580,7 +1570,7 @@ static void test_git_drafts(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_AMEND, NULL));
     assert(ide.prompt_kind == WSAP_PROMPT_GIT_AMEND);
     type_text(&surface, "amended");
-    run_git(repo, (const char *const[]){ "git", "commit", "--allow-empty", "-m", "intervening", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "commit", "--allow-empty", "-m", "intervening", NULL });
     assert(!wsap_modals_confirm(&ide, false));
     assert_latest_commit(&ide, "intervening", 3);
     assert(ide.prompt_kind == WSAP_PROMPT_GIT_AMEND);

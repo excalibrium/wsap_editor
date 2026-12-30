@@ -11,17 +11,14 @@
 
 #include <assert.h>
 #include <limits.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
+#include "../test_tool.h"
 #include <unistd.h>
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 #include <wui_tk/widgets.h>
-
-extern char **environ;
 
 static uint64_t time_ms;
 
@@ -401,17 +398,6 @@ static void test_commit(wui_tk_font_session *fonts)
 }
 
 #ifdef WSAP_HAS_LIBGIT2
-static void run_git(const char *repo, const char *const args[])
-{
-    char *argv[16] = { "git", "-C", (char *)repo };
-    size_t count = 3;
-    for (size_t i = 0; args[i]; ++i) argv[count++] = (char *)args[i];
-    pid_t pid;
-    int status;
-    assert(posix_spawnp(&pid, "git", NULL, NULL, argv, environ) == 0);
-    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-}
-
 static char *read_text(const char *path)
 {
     size_t length = 0;
@@ -432,12 +418,10 @@ static void test_repository(wui_tk_font_session *fonts, const char *root)
     test_path_join(repo, sizeof(repo), root, "repo");
     test_mkdir_p(repo);
     test_path_join(path, sizeof(path), repo, "a.txt");
-    run_git(repo, (const char *const[]){ "init", "-q", "-b", "main", NULL });
-    run_git(repo, (const char *const[]){ "config", "user.name", "Test User", NULL });
-    run_git(repo, (const char *const[]){ "config", "user.email", "test@example.com", NULL });
+    test_git_init(repo);
     test_write_string(path, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
-    run_git(repo, (const char *const[]){ "add", ".", NULL });
-    run_git(repo, (const char *const[]){ "commit", "-q", "-m", "First", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "add", ".", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "commit", "-q", "-m", "First", NULL });
     test_write_string(path, "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\neleven\n12\n");
 
     wsap_ide ide;
@@ -494,10 +478,10 @@ static void test_repository(wui_tk_font_session *fonts, const char *root)
     assert(diff->files[0].block_count == 2 && diff->files[0].blocks[1].count[1] == 2);
 
     /* So does one to the index. */
-    run_git(repo, (const char *const[]){ "add", "a.txt", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "add", "a.txt", NULL });
     poll_files(&ide);
     assert(!wsap_diff_view_diff(tab->diff_view)->file_count);
-    run_git(repo, (const char *const[]){ "reset", "-q", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "reset", "-q", NULL });
     poll_files(&ide);
     assert(wsap_diff_view_diff(tab->diff_view)->file_count == 1);
 
