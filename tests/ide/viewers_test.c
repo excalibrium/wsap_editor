@@ -262,7 +262,7 @@ static void test_images_and_svg(void)
     assert(info.has_height && info.height == 16.0);
     assert(info.has_viewbox && info.viewbox_w == 32.0 && info.viewbox_h == 16.0);
 
-#ifdef WSAP_HAS_RSVG
+#if defined(WSAP_HAS_RSVG) || defined(WSAP_HAS_LUNASVG)
     assert(wsap_svg_rasterize((const uint8_t *)svg, strlen(svg), 16, 8, &img));
     assert(img.width == 16 && img.height == 8);
     assert(img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[2] == 0 && img.rgba[3] == 255);
@@ -467,7 +467,7 @@ static void test_svg_extreme_dims(void)
     assert(wsap_svg_parse_info(nonfinite_svg, strlen(nonfinite_svg), &info));
     assert(!info.has_width && !info.has_height);
 
-#ifdef WSAP_HAS_RSVG
+#if defined(WSAP_HAS_RSVG) || defined(WSAP_HAS_LUNASVG)
     struct wsap_image img = { 0 };
     const char *huge_svg =
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1e30\" height=\"1e30\"/>";

@@ -142,6 +142,12 @@ if webp_dep.found()
     feature_deps += [webp_dep]
 endif
 has_rsvg = rsvg_dep.found() and cairo_dep.found()
+use_lunasvg = system == 'windows' and not has_rsvg
+if use_lunasvg
+    add_languages('cpp', native: false)
+    feature_defines += ['-DWSAP_HAS_LUNASVG=1']
+    feature_deps += [dependency('lunasvg', static: true), dependency('plutovg', static: true)]
+endif
 use_appkit_icons = system == 'darwin' and not has_rsvg
 if has_rsvg
     feature_defines += ['-DWSAP_HAS_RSVG=1']
@@ -151,6 +157,9 @@ add_project_arguments(feature_defines, language: 'c')
 if system == 'windows'
     add_project_arguments('-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',
                           '-DUNICODE', '-D_UNICODE', '-DPATH_MAX=4096', language: 'c')
+    manifest = meson.current_source_dir() / 'assets/windows/wsap_editor.manifest'
+    add_project_link_arguments('/MANIFEST:EMBED', '/MANIFESTINPUT:' + manifest,
+                               language: use_lunasvg ? ['c', 'cpp'] : ['c'])
     subdir('src/platform/win32')
     core_deps += [win32_dep]
     feature_deps += [win32_dep]
@@ -199,9 +208,6 @@ vtcore_dep = dependency('wsap_vtcore')
 has_cpu_render = wui_tk_sub.get_variable('has_cpu_render')
 has_metal = wui_tk_sub.get_variable('has_metal')
 has_vulkan = wui_tk_sub.get_variable('has_vulkan')
-if has_vulkan
-    vulkan_dep = dependency('vulkan', version: '>=1.3.0')
-endif
 
 ui_deps = [
     wui_tk_base_dep,
@@ -215,9 +221,6 @@ ui_deps = [
     util_dep,
 ] + feature_deps
 
-if has_vulkan
-    ui_deps += [vulkan_dep]
-endif
 if system == 'darwin'
     add_languages('objc', native: false)
     ui_deps += [dependency('appleframeworks', modules: ['AppKit', 'CoreGraphics'])]
@@ -261,7 +264,7 @@ if system == 'linux'
     install_data('assets/wsap_editor.svg',
                  install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
 endif
-if has_vulkan
+if has_vulkan and system == 'linux'
     install_data('assets/70-wsap-editor.conf', install_dir: get_option('datadir') / 'drirc.d')
 endif
 
@@ -282,4 +285,5 @@ summary({
     'libjpeg': jpeg_dep.found(),
     'libwebp': webp_dep.found(),
     'librsvg': has_rsvg,
+    'LunaSVG': use_lunasvg,
 }, section: 'wsap_editor', bool_yn: true)

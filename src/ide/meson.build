@@ -20,6 +20,10 @@ ide_src = files(
     'watcher.c',
 )
 
+if use_lunasvg
+    ide_src += files('svg.cpp')
+endif
+
 if system != 'windows'
     ide_src += files('process_posix.c')
 endif
@@ -45,6 +49,7 @@ editor_shortcuts_header = custom_target(
 ide_lib = static_library(
     'wsap-editor-ide',
     ide_src + [keymap_header, editor_shortcuts_header],
+    override_options: use_lunasvg ? ['cpp_std=c++17', 'cpp_eh=sc'] : [],
     c_args: ['-DWSAP_DEFAULT_KEYMAP_FILE="' + default_keymap + '"'],
     include_directories: inc,
     dependencies: feature_deps,

@@ -32,6 +32,8 @@
 #ifdef WSAP_HAS_RSVG
 #include <cairo.h>
 #include <librsvg/rsvg.h>
+#elif defined(WSAP_HAS_LUNASVG)
+#include "ide/svg.h"
 #endif
 
 #define WSAP_MAX_IMAGE_DIM 16384u
@@ -1277,6 +1279,13 @@ bool wsap_svg_rasterize(const uint8_t *svg, size_t len, uint32_t width,
     }
     cairo_surface_destroy(surface);
     return true;
+#elif defined(WSAP_HAS_LUNASVG)
+    uint8_t *pixels = wsap_svg_render(svg, len, &width, &height, WSAP_MAX_IMAGE_DIM, false);
+    if (!pixels) return false;
+    out->width = width;
+    out->height = height;
+    out->rgba = pixels;
+    return true;
 #else
     (void)width;
     (void)height;
@@ -1306,7 +1315,7 @@ bool wsap_image_decode(const uint8_t *data, size_t len, struct wsap_image *out)
     if (len >= 12 && memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0)
         return decode_webp(data, len, out);
 #endif
-#ifdef WSAP_HAS_RSVG
+#if defined(WSAP_HAS_RSVG) || defined(WSAP_HAS_LUNASVG)
     wsap_svg_info info;
     if (wsap_svg_parse_info((const char *)data, len, &info))
         return wsap_svg_rasterize(data, len, 0, 0, out);
@@ -1334,7 +1343,7 @@ static bool has_supported_image_header(const uint8_t *hdr, size_t hdr_len,
         memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WEBP", 4) == 0)
         return true;
 #endif
-#ifdef WSAP_HAS_RSVG
+#if defined(WSAP_HAS_RSVG) || defined(WSAP_HAS_LUNASVG)
     size_t i = 0;
     if (hdr_len >= 3 && hdr[0] == 0xef && hdr[1] == 0xbb && hdr[2] == 0xbf)
         i = 3;

@@ -539,7 +539,9 @@ static wui_tk_yasl_window *open_window(wsap_ide *ide, wui_tk_yasl_open_spec *spe
     wsap_window_render *render = calloc(1, sizeof(*render));
     if (!render) return NULL;
     render->app = ctx;
+    const char *requested = getenv("WSAP_RENDERER");
     render->renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .gpu.allow_software_vulkan = requested && !strcasecmp(requested, "vulkan"),
 #ifdef YASL_HAS_FIFO_PACING
         /* Older Wayland hosts can block inside a FIFO present while hidden. */
         .gpu.flags = WUI_TK_GPU_FLAG_PREFER_FEWER_IMAGES,

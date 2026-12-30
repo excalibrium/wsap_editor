@@ -11,6 +11,8 @@
 #ifdef WSAP_HAS_RSVG
 #include <cairo.h>
 #include <librsvg/rsvg.h>
+#elif defined(WSAP_HAS_LUNASVG)
+#include "ide/svg.h"
 #endif
 
 #include <wui_tk/dpi.h>
@@ -535,7 +537,7 @@ void wsap_icon_add_widget(wsap_icon_cache *cache,
     add_icon(cache, parent, id, color, size_px, slot_cls, NULL, NULL);
 }
 
-#ifdef WSAP_HAS_RSVG
+#if defined(WSAP_HAS_RSVG) || defined(WSAP_HAS_LUNASVG)
 static float srgb_to_linear_u8(uint8_t u)
 {
     float c = (float)u / 255.0f;
@@ -563,6 +565,7 @@ static uint32_t round_clamp_u8(float v)
     return (uint32_t)(v + 0.5f);
 }
 
+#ifdef WSAP_HAS_RSVG
 static RsvgRectangle centered_svg_viewport(RsvgHandle *handle,
                                            const uint8_t *svg, size_t len,
                                            double target_w, double target_h)
@@ -602,6 +605,7 @@ static RsvgRectangle centered_svg_viewport(RsvgHandle *handle,
     }
     return vp;
 }
+#endif
 
 static uint32_t *downsample_premul_linear(const uint8_t *src_data, int stride,
                                           uint32_t size_px, uint32_t ss)
@@ -686,6 +690,16 @@ uint32_t *wsap_icon_rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_
     if (!svg || len == 0u || size_px == 0u || size_px > 4096u) {
         return NULL;
     }
+    uint32_t ss = (size_px <= 16u) ? 4u : ((size_px <= 48u) ? 2u : 1u);
+    uint32_t rw = size_px * ss;
+    uint32_t rh = size_px * ss;
+#ifdef WSAP_HAS_LUNASVG
+    uint8_t *raw = wsap_svg_render(svg, len, &rw, &rh, 4096u, true);
+    if (!raw || ss == 1) return (uint32_t *)raw;
+    uint32_t *argb = downsample_premul_linear(raw, (int)rw * 4, size_px, ss);
+    free(raw);
+    return argb;
+#else
     GError *err = NULL;
     RsvgHandle *handle = rsvg_handle_new_from_data(svg, len, &err);
     if (!handle) {
@@ -695,9 +709,6 @@ uint32_t *wsap_icon_rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_
         return NULL;
     }
 
-    uint32_t ss = (size_px <= 16u) ? 4u : ((size_px <= 48u) ? 2u : 1u);
-    uint32_t rw = size_px * ss;
-    uint32_t rh = size_px * ss;
     /* Render directly into Cairo premultiplied ARGB32 (matching wui_tk's native
      * 0xAARRGGBB layout) to skip the straight-RGBA round-trip in wsap_svg_rasterize(). */
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)rw, (int)rh);
@@ -726,6 +737,7 @@ uint32_t *wsap_icon_rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_
         size_px, ss);
     cairo_surface_destroy(surface);
     return argb;
+#endif
 }
 #elif !defined(__APPLE__)
 uint32_t *wsap_icon_rasterize_svg(const uint8_t *svg, size_t len, uint32_t size_px)
