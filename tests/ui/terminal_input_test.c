@@ -14,7 +14,7 @@
 #include "ui/terminal_view.h"
 
 typedef struct input_fixture {
-    struct wsap_term term;
+    struct wsap_term *term;
     wui_tk_font_session *fonts;
     wui_tk_surface surface;
     wsap_terminal_view view;
@@ -29,18 +29,20 @@ static void fixture_init(input_fixture *f)
     assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
     f->shell = fds[0];
     struct wsap_vtcore_options opt = { .size = { 80, 24 }, .scrollback = 100 };
-    f->term.core = wsap_vtcore_new(&opt);
-    f->term.snapshot = wsap_vtcore_snapshot_new();
-    f->term.pty.master_fd = fds[1];
-    f->term.pty.pid = -1;
-    f->term.cols = 80;
-    f->term.rows = 24;
-    assert(f->term.core && f->term.snapshot);
+    f->term = calloc(1, sizeof(*f->term));
+    assert(f->term);
+    f->term->core = wsap_vtcore_new(&opt);
+    f->term->snapshot = wsap_vtcore_snapshot_new();
+    f->term->pty.master_fd = fds[1];
+    f->term->pty.pid = -1;
+    f->term->cols = 80;
+    f->term->rows = 24;
+    assert(f->term->core && f->term->snapshot);
     assert(wui_tk_font_new_session(&f->fonts) == WUI_TK_OK);
     wui_tk_font_begin_frame(f->fonts, 1);
     wui_tk_surface_init(&f->surface, NULL, NULL);
     wui_tk_surface_set_fonts(&f->surface, f->fonts);
-    wsap_terminal_view_init(&f->view, &f->term, NULL, f->fonts, 14);
+    wsap_terminal_view_init(&f->view, f->term, NULL, f->fonts, 14);
     assert(wui_tk_surface_set_root(&f->surface, &f->view.widget));
     wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(700, 400));
     wui_tk_surface_prepare(&f->surface);
@@ -51,11 +53,8 @@ static void fixture_destroy(input_fixture *f)
 {
     wsap_terminal_view_destroy(&f->view);
     wui_tk_surface_destroy(&f->surface);
-    wsap_vtcore_snapshot_free(f->term.snapshot);
-    wsap_vtcore_free(f->term.core);
-    free(f->term.write_buf);
+    wsap_term_destroy(f->term);
     close(f->shell);
-    close(f->term.pty.master_fd);
     wui_tk_font_done_session(f->fonts);
 }
 
@@ -89,8 +88,8 @@ static void expect_shell(input_fixture *f, const char *want)
 
 static void feed(input_fixture *f, const char *bytes)
 {
-    assert(wsap_vtcore_feed(f->term.core, bytes, strlen(bytes), 0));
-    f->term.snapshot_dirty = true;
+    assert(wsap_vtcore_feed(f->term->core, bytes, strlen(bytes), 0));
+    f->term->snapshot_dirty = true;
 }
 
 /* Option+7 types { on a Turkish keyboard, and Option+Shift+7 can type \. */
@@ -149,11 +148,11 @@ static void test_vi_mode_receives_typed_text(void)
     input_fixture f;
     fixture_init(&f);
     feed(&f, "one\r\ntwo\r\nthree");
-    wsap_term_toggle_vi_mode(&f.term);
-    int row = f.term.vi_row, col = f.term.vi_col;
+    wsap_term_toggle_vi_mode(f.term);
+    int row = f.term->vi_row, col = f.term->vi_col;
     type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'k', "k");
     type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'h', "h");
-    assert(f.term.vi_row == row - 1 && f.term.vi_col == col - 1);
+    assert(f.term->vi_row == row - 1 && f.term->vi_col == col - 1);
     type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_SHIFT, '/', "/");
     assert(f.view.search_open);
     type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'o', "o");
