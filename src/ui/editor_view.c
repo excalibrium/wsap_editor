@@ -4302,7 +4302,11 @@ void wsap_editor_view_language(const wsap_editor_view *view, struct editor_langu
         break;
     }
     out->indent = indent_buf;
-    out->block = lang == WSAP_LANG_PYTHON || lang == WSAP_LANG_YAML ? ':' : '\0';
+    out->blocks = lang == WSAP_LANG_PYTHON  ? EDITOR_BLOCKS_PYTHON
+                  : lang == WSAP_LANG_YAML  ? EDITOR_BLOCKS_COLON
+                  : lang == WSAP_LANG_SHELL ? EDITOR_BLOCKS_SHELL
+                  : lang == WSAP_LANG_LUA   ? EDITOR_BLOCKS_LUA
+                                            : EDITOR_BLOCKS_BRACKETS;
 }
 
 static bool is_pairable_bracket(char c)
@@ -4533,6 +4537,23 @@ static bool is_offset_in_comment_or_string(const wsap_editor_view *view,
         }
     }
     return false;
+}
+
+bool wsap_editor_view_type(wsap_editor_view *view, const char *text, size_t len)
+{
+    if (!view || !view->doc || view->read_only) return false;
+    char indent[17];
+    struct editor_language language;
+    wsap_editor_view_language(view, &language, indent);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&view->cursors);
+    /* Words in a string or a comment are text. */
+    if (language.blocks != EDITOR_BLOCKS_BRACKETS && cursor && is_offset_in_comment_or_string(view, cursor->head, true))
+        language.blocks = EDITOR_BLOCKS_BRACKETS;
+    size_t moved = view->block_move.length;
+    bool ok = wsap_edit_type(&view->cursors, view->doc, &language, text, len, &view->block_move);
+    /* The popup still points to the old place of the word. */
+    if (moved != view->block_move.length) wsap_editor_view_popup_dismiss(view);
+    return ok;
 }
 
 static void clear_item_preview(struct wsap_item_preview *preview)
@@ -8558,7 +8579,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return true;
             }
             if (!(single_ascii && apply_auto_close_char(view, typed))) {
-                wsap_edit_insert(&view->cursors, view->doc, ev->data.text.data, ev->data.text.len);
+                wsap_editor_view_type(view, ev->data.text.data, ev->data.text.len);
             }
             wsap_editor_view_notify_change(view);
             if (view->popup_mode == WSAP_POPUP_COMPLETIONS && view->popup_visible) {

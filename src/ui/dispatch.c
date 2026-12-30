@@ -780,6 +780,7 @@ static void popup_accept_cb(void *ud, enum wsap_popup_mode mode,
         editor_document_replace(ev->doc, start, end - start, ins, ins_len);
         uint64_t caret = start + (uint64_t)ins_len;
         wsap_cursors_set(&ev->cursors, caret, caret);
+        wsap_editor_view_type(ev, "", 0u);
         reparse_and_refresh_editor(ide, ev);
         return;
     }

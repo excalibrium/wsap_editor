@@ -53,6 +53,48 @@ static const struct newline_case typed[] = {
     { "a.c", "a {|}\nb {|}", "\nx", "a {\n    x|\n}\nb {\n    x|\n}" },
     { "a.c", "a {|}\r\n", "\nx", "a {\r\n    x|\r\n}\r\n" },
     { "a.txt", "  note:|", "\nx", "  note:\n  x|" },
+    /* The last line of a block in Python. */
+    { "a.py", "def a():\n    if b:\n        return 1|", "\nx", "def a():\n    if b:\n        return 1\n    x|" },
+    { "a.py", "def a():\n    return (|)", "1)\nx", "def a():\n    return (1)\nx|" },
+    { "a.py", "def a():\n    return b(1,|", "\nx", "def a():\n    return b(1,\n    x|" },
+    { "a.py", "def a():\n    return 1 + \\|", "\nx", "def a():\n    return 1 + \\\n    x|" },
+    { "a.py", "def a():\n    return| 1", "\n", "def a():\n    return\n    |1" },
+    { "a.py", "if a:\n    passed = 1|", "\nx", "if a:\n    passed = 1\n    x|" },
+    { "a.py", "if a:\n  while b:\n    # c\n    break  # d|", "\nx", "if a:\n  while b:\n    # c\n    break  # d\n  x|" },
+    { "a.py", "pass|", "\nx", "pass\nx|" },
+    /* The next part of a block. */
+    { "a.py", "if a:\n    b|", "\nelse:\nc", "if a:\n    b\nelse:\n    c|" },
+    { "a.py", "def a():\n    if b:\n        return 1|", "\nelif c:", "def a():\n    if b:\n        return 1\n    elif c:|" },
+    { "a.py", "if a:\n    if b:\n        c\n    else:\n        d|", "\nelse:",
+      "if a:\n    if b:\n        c\n    else:\n        d\nelse:|" },
+    { "a.py", "if a:\n    with b:\n        c|", "\nelse:", "if a:\n    with b:\n        c\nelse:|" },
+    { "a.py", "try:\n    a|", "\nexcept B:\nc\nfinally:\nd", "try:\n    a\nexcept B:\n    c\nfinally:\n    d|" },
+    { "a.py", "if a:\n    b|", "\nelse_value: int", "if a:\n    b\n    else_value: int|" },
+    { "a.py", "if a:\n    \"\"\"b|", "\nelse:", "if a:\n    \"\"\"b\n    else:|" },
+    { "a.py", "a\n    |", "else:", "a\n    else:|" },
+    { "a.lua", "|", "if a then\nb\nelseif c then\nd\nelse\ne\nend\nf",
+      "if a then\n    b\nelseif c then\n    d\nelse\n    e\nend\nf|" },
+    { "a.lua", "|", "local function a(b, ...) -- c\nfor i = 1, 2 do\nb()\nend\nend",
+      "local function a(b, ...) -- c\n    for i = 1, 2 do\n        b()\n    end\nend|" },
+    { "a.lua", "|", "a.b = function()\nrepeat\nc()\nuntil d\nend", "a.b = function()\n    repeat\n        c()\n    until d\nend|" },
+    { "a.lua", "|", "a(function()\nb()\nend", "a(function()\n    b()\nend|)" },
+    { "a.lua", "do\n    |", "endpoint = 1", "do\n    endpoint = 1|" },
+    { "a.lua", "do\n    |", "end_", "do\n    end_|" },
+    { "a.lua", "do\n    |s", "end", "do\n    end|s" },
+    { "a.lua", "f(function() return 1 end)|", "\na", "f(function() return 1 end)\na|" },
+    { "a.sh", "|", "if [ $# -gt 1 ]; then\na\nelif b; then\nc\nelse\nd\nfi\ne",
+      "if [ $# -gt 1 ]; then\n    a\nelif b; then\n    c\nelse\n    d\nfi\ne|" },
+    { "a.sh", "|", "a | while read b; do\nfor c in d\ndo\ne\ndone\ndone",
+      "a | while read b; do\n    for c in d\n    do\n        e\n    done\ndone|" },
+    { "a.sh", "if a; then\n    |", "find b", "if a; then\n    find b|" },
+    { "a.sh", "if a; then\n    |", "find b\nfi", "if a; then\n    find b\nfi|" },
+    { "a.sh", "echo what to do|", "\na", "echo what to do\na|" },
+    { "a.sh", "case a in|", "\nb)\nc\n;;\n*) d ;;\nesac",
+      "case a in\n    b)\n        c\n        ;;\n    *) d ;;\nesac|" },
+    { "a.sh", "a=(\n    b)|", "\nc", "a=(\n    b)\n    c|" },
+    { "a.yaml", "a: b#c:|", "\nd", "a: b#c:\n    d|" },
+    { "a.c", "if (a)\n    |", "else", "if (a)\n    else|" },
+    { "a.txt", "if a:\n    |", "else:", "if a:\n    else:|" },
     /* The command does what the key does. */
     { "a.py", "def a():|", NEWLINE "x", "def a():\n    x|" },
     { "a.c", "int main() {|}", NEWLINE "x", "int main() {\n    x|\n}" },
@@ -67,6 +109,7 @@ static const struct newline_case tabs[] = {
     { "a.c", "a {\n|b;\n\nc;", ">>", "a {\n\t|b;\n\nc;" },
     { "a.c", "a {\n\t|b;", "<<", "a {\n|b;" },
     { "a.c", "|a {", "ox", "a {\n\tx|" },
+    { "a.lua", "do\n\tdo\n\t\t|a", "oend\nend", "do\n\tdo\n\t\ta\n\tend\nend|" },
 };
 static const struct newline_case narrow[] = {
     { "a.c", "a {\n|b;\n\nc;", ">3j", "a {\n  |b;\n\n  c;" },
@@ -84,6 +127,10 @@ static const struct newline_case vim[] = {
     { "a.c", "a {|\r\n}", "ox", "a {\r\n    x|\r\n}" },
     { "a.py", "|if a:\nif b:", "ox" ESC "jj.", "if a:\n    x\nif b:\n    |x" },
     { "a.py", "|if a:", "ox" ESC "u", "if a|:" },
+    { "a.py", "if a:\n    if b:\n        |return", "ox", "if a:\n    if b:\n        return\n    x|" },
+    { "a.py", "if a:\n    b\nel|se:\n    c", "Ox", "if a:\n    b\n    x|\nelse:\n    c" },
+    { "a.lua", "if a then\n    b\ne|nd", "Ox", "if a then\n    b\n    x|\nend" },
+    { "a.lua", "do\n    |a", "oend" ESC "u", "do\n    |a" },
 };
 
 static char *read_marked(const wsap_editor_view *ev)
@@ -151,7 +198,10 @@ static int run(const char *root, const struct newline_case *test, bool vim_mode,
     for (size_t i = 1; i < count; ++i)
         assert(wsap_cursors_add(&tab->editor->cursors, (struct wsap_cursor){ .anchor = at[i], .head = at[i] },
                                 tab->editor->doc));
-    for (const char *c = test->keys; *c; ++c) press(&ide, &surface, *c);
+    for (const char *c = test->keys; *c; ++c) {
+        press(&ide, &surface, *c);
+        wsap_editor_view_reparse(tab->editor, false); /* A frame does this. */
+    }
     char *result = read_marked(tab->editor);
     bool ok = !strcmp(result, test->expected);
     if (!ok) fprintf(stderr, "--- %s%s\n%s\n--- expected\n%s\n--- got\n%s\n", test->file, vim_mode ? " (vim)" : "",

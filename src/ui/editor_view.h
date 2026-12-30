@@ -179,6 +179,7 @@ typedef struct wsap_editor_view {
     wui_tk_widget widget;
     struct editor_document *doc;
     struct wsap_cursors cursors;
+    struct wsap_block_move block_move; /* For wsap_edit_type(). */
     struct wsap_syntax *syntax;
     struct editor_folds *folds;
     struct editor_diagnostics *diagnostics;
@@ -525,6 +526,10 @@ void wsap_editor_view_language(const wsap_editor_view *view, struct editor_langu
 /* Starts an indented line at each cursor. See wsap_edit_newline(). Returns
  * false if the view is read-only or the edit fails. */
 bool wsap_editor_view_newline(wsap_editor_view *view, enum wsap_newline where);
+
+/* Inserts typed text at each cursor. See wsap_edit_type(). The caller notifies
+ * the view of the change. */
+bool wsap_editor_view_type(wsap_editor_view *view, const char *text, size_t len);
 
 /* Reparses syntax highlighting, folds, and outline symbols when doc revision
  * changed (or immediately when force is true). */
