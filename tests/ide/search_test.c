@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "ide/search.h"
+#include "editor/text.h"
 #include "../test_support.h"
 
 static void test_buffer_search_and_replace(void)
@@ -695,6 +696,48 @@ static void test_fuzzy_score(void)
     }
 }
 
+static void test_piece_search(void)
+{
+    const char pattern[] = "Foo bar foofoo AAAaa βfoo.[FoO] Ä foo\r\n";
+    char input[25000];
+    for (size_t i = 0; i < sizeof(input); ++i) input[i] = pattern[i % (sizeof(pattern) - 1)];
+    struct editor_text *text = editor_text_create();
+    assert(text && editor_text_set(text, input, sizeof(input)));
+    /* Split words, adjacent matches, CRLF pairs, and UTF-8 sequences
+     * across pieces near both ends of a search window. */
+    for (size_t i = 1; i < sizeof(input); i += 113)
+        assert(editor_text_replace(text, i, 1, input + i, 1));
+    const char *queries[] = {"foo", "a", "Aa", "aaA", " foo", "βfoo", "[foo]", "o\r\nF", "\r\n", "zzz"};
+    for (unsigned flags = 0; flags < 8; ++flags) {
+        wsap_search_options opts = {.case_sensitive = flags & 1, .whole_word = flags & 2};
+        size_t begin = (flags & 4) ? 9 : 0;
+        size_t end = sizeof(input) - begin;
+        for (size_t i = 0; i < sizeof(queries) / sizeof(*queries); ++i) {
+            wsap_search_match *flat = NULL, *pieces = NULL;
+            size_t nf, np;
+            assert(wsap_search_buffer(input + begin, end - begin, queries[i], &opts,
+                                      &flat, &nf, NULL, 0));
+            assert(wsap_search_text(text, begin, end, queries[i], &opts, &pieces, &np));
+            assert(nf == np);
+            for (size_t j = 0; j < nf; ++j) {
+                assert(flat[j].start + begin == pieces[j].start);
+                assert(flat[j].end + begin == pieces[j].end);
+            }
+            free(flat);
+            free(pieces);
+        }
+    }
+    wsap_search_match *hits = NULL;
+    size_t n = 0;
+    wsap_search_options opts = {.regex = true};
+    assert(wsap_search_text(text, 4, 80, "bar", &opts, &hits, &n));
+    assert(n == 2 && hits[0].start == 4 && hits[1].start == 4 + sizeof(pattern) - 1);
+    free(hits);
+    assert(!wsap_search_text(text, 20, 10, "x", NULL, &hits, &n));
+    assert(!hits && n == 0);
+    editor_text_destroy(text);
+}
+
 static void test_literal_search_edge_cases(const char *root_base)
 {
     char err[128] = { 0 };
@@ -1016,6 +1059,7 @@ int main(void)
     test_async_search_job(root);
     test_dense_project_search(root);
     test_fuzzy_score();
+    test_piece_search();
     test_literal_search_edge_cases(root);
     test_pathological_glob_filter(root);
     benchmark_fuzzy_16k();

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 struct editor_document;
+struct editor_text;
 
 /* Project searches skip files larger than this many bytes. */
 #define WSAP_SEARCH_MAX_FILE_BYTES (8u * 1024u * 1024u)
@@ -47,6 +48,13 @@ typedef struct wsap_project_search_hit {
     /* Replace All compares the current text with the version that produced this hit. */
     uint64_t content_hash;
 } wsap_project_search_hit;
+
+/* Searches [begin, end) and returns sorted, nonoverlapping matches in
+ * document coordinates. Free the resulting array with free(). Returns
+ * false for invalid ranges or patterns and on allocation failure. */
+bool wsap_search_text(const struct editor_text *text, size_t begin, size_t end,
+                      const char *query, const wsap_search_options *opts,
+                      wsap_search_match **matches, size_t *count);
 
 /* Searches text for query using PCRE2 when compiled with WSAP_HAS_PCRE2, or
  * literal matching otherwise. Allocates *out_matches (release with free()) and

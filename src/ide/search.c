@@ -4,6 +4,7 @@
 #include "ide/glob_internal.h"
 #include "editor/document.h"
 #include "editor/file.h"
+#include "editor/literal.h"
 
 #include <dirent.h>
 #include <limits.h>
@@ -109,31 +110,11 @@ static bool check_whole_word(const char *text, size_t text_len, size_t start, si
     return true;
 }
 
-static inline bool bytes_equal_ci_mid(const uint8_t *a,
-                                      const uint8_t *qlo,
-                                      const char *query,
-                                      size_t qlen)
-{
-    if (qlen <= 256u) {
-        for (size_t i = 1u; i + 1u < qlen; i++) {
-            if (ASCII_LOWER[a[i]] != qlo[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
-    for (size_t i = 1u; i + 1u < qlen; i++) {
-        if (ASCII_LOWER[a[i]] != ASCII_LOWER[(uint8_t)query[i]]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 static bool push_match(wsap_search_match **arr, size_t *count, size_t *cap,
                        uint64_t start, uint64_t end)
 {
     if (*count == *cap) {
+        if (*cap > SIZE_MAX / sizeof(**arr) / 2) return false;
         size_t ncap = *cap ? *cap * 2u : 32u;
         wsap_search_match *na = realloc(*arr, ncap * sizeof(**arr));
         if (!na) {
@@ -148,130 +129,48 @@ static bool push_match(wsap_search_match **arr, size_t *count, size_t *cap,
     return true;
 }
 
-static bool search_literal(const char *text,
-                           size_t text_len,
-                           const char *query,
-                           const wsap_search_options *opts,
-                           size_t from_offset,
-                           size_t max_matches,
-                           wsap_search_match **out_matches,
+struct literal_results {
+    wsap_search_match *items;
+    size_t count, capacity;
+};
+
+static bool scan_literal(struct literal_results *out, const struct editor_literal *q,
+                         bool whole, const char *text, size_t length, size_t pos,
+                         size_t after, size_t base, size_t max_matches)
+{
+    while (pos < after) {
+        const char *hit = editor_literal_find(q, text + pos, after - pos);
+        if (!hit) break;
+        pos = (size_t)(hit - text);
+        if (whole && !check_whole_word(text, length, pos, pos + q->length)) {
+            ++pos;
+            continue;
+        }
+        if (!push_match(&out->items, &out->count, &out->capacity,
+                        base + pos, base + pos + q->length)) return false;
+        if (out->count == max_matches) break;
+        pos += q->length;
+    }
+    return true;
+}
+
+static bool search_literal(const char *text, size_t text_len, const char *query,
+                           const wsap_search_options *opts, size_t from_offset,
+                           size_t max_matches, wsap_search_match **out_matches,
                            size_t *out_count)
 {
-    size_t qlen = strlen(query);
-    if (qlen == 0u || from_offset > text_len || qlen > text_len - from_offset) {
-        *out_matches = NULL;
-        *out_count = 0u;
-        return true;
-    }
-    wsap_search_match *matches = NULL;
-    size_t count = 0u;
-    size_t cap = 0u;
-    size_t limit = text_len - qlen;
-    size_t pos = from_offset;
-
-    if (opts->case_sensitive) {
-        unsigned char first = (unsigned char)query[0];
-        unsigned char last = (unsigned char)query[qlen - 1u];
-        while (pos <= limit) {
-            const char *hit = memchr(text + pos, first, (limit - pos) + 1u);
-            if (!hit) {
-                break;
-            }
-            pos = (size_t)(hit - text);
-            bool eq = (qlen == 1u) ||
-                      ((unsigned char)text[pos + qlen - 1u] == last &&
-                       (qlen == 2u || memcmp(text + pos + 1u, query + 1u, qlen - 2u) == 0));
-            if (eq && (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen))) {
-                if (!push_match(&matches, &count, &cap, (uint64_t)pos,
-                                (uint64_t)(pos + qlen))) {
-                    free(matches);
-                    return false;
-                }
-                if (count == max_matches) {
-                    break;
-                }
-                pos += qlen;
-                continue;
-            }
-            pos++;
-        }
-    } else {
-        uint8_t first_lo = ASCII_LOWER[(uint8_t)query[0]];
-        uint8_t first_hi = ((unsigned)(first_lo - 'a') < 26u)
-                           ? (uint8_t)(first_lo - 32u)
-                           : first_lo;
-        uint8_t last_lo = ASCII_LOWER[(uint8_t)query[qlen - 1u]];
-        uint8_t qlo[256];
-        if (qlen > 2u && qlen <= sizeof(qlo)) {
-            for (size_t i = 1u; i + 1u < qlen; i++) {
-                qlo[i] = ASCII_LOWER[(uint8_t)query[i]];
-            }
-        }
-        const uint8_t *utext = (const uint8_t *)text;
-        if (first_lo == first_hi) {
-            while (pos <= limit) {
-                const char *hit = memchr(text + pos, first_lo, (limit - pos) + 1u);
-                if (!hit) {
-                    break;
-                }
-                pos = (size_t)(hit - text);
-                bool eq = (qlen == 1u) ||
-                          (ASCII_LOWER[utext[pos + qlen - 1u]] == last_lo &&
-                           (qlen == 2u || bytes_equal_ci_mid(utext + pos, qlo, query, qlen)));
-                if (eq && (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen))) {
-                    if (!push_match(&matches, &count, &cap, (uint64_t)pos,
-                                    (uint64_t)(pos + qlen))) {
-                        free(matches);
-                        return false;
-                    }
-                    if (count == max_matches) {
-                        break;
-                    }
-                    pos += qlen;
-                    continue;
-                }
-                pos++;
-            }
-        } else {
-            uint64_t lo_mask = (uint64_t)first_lo * 0x0101010101010101ULL;
-            while (pos <= limit) {
-                while (pos + 8u <= limit + 1u) {
-                    uint64_t word;
-                    memcpy(&word, utext + pos, sizeof(word));
-                    uint64_t v = (word | 0x2020202020202020ULL) ^ lo_mask;
-                    if (((v - 0x0101010101010101ULL) & ~v & 0x8080808080808080ULL) != 0u) {
-                        break;
-                    }
-                    pos += 8u;
-                }
-                while (pos <= limit && (utext[pos] | 0x20u) != first_lo) {
-                    pos++;
-                }
-                if (pos > limit) {
-                    break;
-                }
-                bool eq = (qlen == 1u) ||
-                          (ASCII_LOWER[utext[pos + qlen - 1u]] == last_lo &&
-                           (qlen == 2u || bytes_equal_ci_mid(utext + pos, qlo, query, qlen)));
-                if (eq && (!opts->whole_word || check_whole_word(text, text_len, pos, pos + qlen))) {
-                    if (!push_match(&matches, &count, &cap, (uint64_t)pos,
-                                    (uint64_t)(pos + qlen))) {
-                        free(matches);
-                        return false;
-                    }
-                    if (count == max_matches) {
-                        break;
-                    }
-                    pos += qlen;
-                    continue;
-                }
-                pos++;
-            }
+    size_t n = strlen(query);
+    struct literal_results out = {0};
+    if (n && n <= text_len) {
+        struct editor_literal q = editor_literal_make(query, n, opts->case_sensitive);
+        if (!scan_literal(&out, &q, opts->whole_word, text, text_len, from_offset,
+                          text_len - n + 1, 0, max_matches)) {
+            free(out.items);
+            return false;
         }
     }
-
-    *out_matches = matches;
-    *out_count = count;
+    *out_matches = out.items;
+    *out_count = out.count;
     return true;
 }
 
@@ -463,6 +362,56 @@ bool wsap_search_buffer(const char *text,
         set_err(err_buf, err_buf_size, "out of memory");
     }
     return ok;
+}
+
+bool wsap_search_text(const struct editor_text *text, size_t begin, size_t end,
+                      const char *query, const wsap_search_options *opts,
+                      wsap_search_match **matches, size_t *count)
+{
+    if (!matches || !count) return false;
+    *matches = NULL;
+    *count = 0;
+    if (!text || begin > end || end > editor_text_length(text)) return false;
+    if (!query || !query[0]) return true;
+    wsap_search_options o = normalize_opts(opts);
+    size_t n = strlen(query);
+    char local[8192];
+    if (o.regex || n > sizeof(local) / 2) {
+        char *heap;
+        const char *p = editor_text_read(text, begin, end - begin, local, sizeof(local), &heap);
+        bool ok = p && wsap_search_buffer(p, end - begin, query, &o, matches, count, NULL, 0);
+        free(heap);
+        if (begin) {
+            for (size_t i = 0; i < *count; ++i) {
+                (*matches)[i].start += begin;
+                (*matches)[i].end += begin;
+            }
+        }
+        return ok;
+    }
+
+    struct editor_literal q = editor_literal_make(query, n, o.case_sensitive);
+    struct literal_results out = {0};
+    size_t pos = begin;
+    while (end - pos >= n) {
+        /* Keep a byte of context on each side for whole-word searches.
+         * Borrow long spans and copy only windows that cross pieces. */
+        size_t from = pos - (o.whole_word && pos > begin);
+        size_t length;
+        const char *bytes = editor_literal_window(text, from, end, n, local, sizeof(local), &length);
+        size_t after = length - n + 1 - (o.whole_word && length < end - from);
+        if (!scan_literal(&out, &q, o.whole_word, bytes, length, pos - from, after,
+                          from, SIZE_MAX)) {
+            free(out.items);
+            return false;
+        }
+        pos = from + after;
+        if (out.count && pos < out.items[out.count - 1].end)
+            pos = out.items[out.count - 1].end;
+    }
+    *matches = out.items;
+    *count = out.count;
+    return true;
 }
 
 static bool buf_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n)
