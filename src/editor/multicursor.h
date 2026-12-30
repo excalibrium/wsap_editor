@@ -475,11 +475,31 @@ enum wsap_newline {
 
 /* Starts a new line at each cursor with the indentation that language asks for,
  * and puts the cursor after it. A break between two brackets of a pair moves the
- * closing one to a line of its own. Every command that starts a line uses this.
+ * closing one to a line of its own. After the last line of a block, such as a
+ * return in Python, the indentation is that of the line that starts the block. Every command that starts a line uses this.
  * language can be NULL, which keeps the indentation of the line. Returns false
  * on document edit failure. */
 bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc,
                        const struct editor_language *language, enum wsap_newline where);
+
+/* The indentation that a line had before wsap_edit_type moved it. Start with
+ * zeros, and keep it between calls. */
+struct wsap_block_move {
+    uint64_t revision;   /* Of the document after the last call. */
+    uint64_t line;       /* Where the line starts. */
+    size_t length;       /* Zero if no move can be taken back. */
+    char indentation[64]; /* Lines with more than this do not move. */
+};
+
+/* Inserts typed text at each cursor. A word that ends a block, such as `end` in
+ * Lua, moves its line to the level of the line that starts the block. If the
+ * next characters make another word of it, such as `endpoint`, the line moves
+ * back. Only a single cursor without a selection moves its line. len can be 0,
+ * which looks at the text in front of the cursor. Returns false on document
+ * edit failure. */
+bool wsap_edit_type(struct wsap_cursors *cursors, struct editor_document *doc,
+                    const struct editor_language *language, const char *utf8, size_t len,
+                    struct wsap_block_move *move);
 
 /* Indents every unique line touched by any cursor by one tab stop (tab_size
  * spaces when soft_tabs is true, or one '\t' otherwise). Treats tab_size == 0

@@ -209,7 +209,6 @@ static void update_metrics(wsap_editor_view *view)
     }
     view->pad_y = editor_px(view, 4);
     view->scrollbar_lane = editor_px(view, WSAP_SCROLLBAR_LANE);
-    view->scrollbar_pad = editor_px(view, WSAP_SCROLLBAR_PAD);
     view->minimap_pitch = wui_tk_max_i32(1, editor_px(view, 3));
     view->popup_pad = editor_px(view, 10);
     view->popup_rule_h = editor_px(view, 15);
@@ -1027,7 +1026,7 @@ struct gutter_layout {
     int num_right_x;
     int fold_x;
     int fold_w;
-    int diff_x;
+    int mark_x; /* The bar of a change, or of the selected rows with decor. */
     int gutter_w;
     int text_x0;
 };
@@ -1046,13 +1045,13 @@ static struct gutter_layout compute_gutter_layout(const wsap_editor_view *view)
         }
         gl.fold_x = gl.num_right_x + editor_px(view, 4);
         gl.fold_w = wui_tk_max_i32(cell, editor_px(view, 10));
-        gl.diff_x = gl.fold_x + gl.fold_w + editor_px(view, 2);
-        gl.gutter_w = gl.diff_x + editor_px(view, 2);
+        gl.mark_x = gl.fold_x + gl.fold_w + editor_px(view, 2);
+        gl.gutter_w = gl.mark_x + editor_px(view, 2);
         gl.text_x0 = gl.gutter_w + editor_px(view, 3);
         return gl;
     }
-    gl.bp_cx = editor_px(view, 6);
-    gl.num_left_x = editor_px(view, 12);
+    gl.bp_cx = editor_px(view, 10);
+    gl.num_left_x = editor_px(view, 16);
     gl.fold_w = editor_px(view, 10);
     if (!view->doc || view->line_numbers == 0u) {
         gl.num_right_x = 0;
@@ -1068,8 +1067,7 @@ static struct gutter_layout compute_gutter_layout(const wsap_editor_view *view)
         gl.num_right_x = gl.num_left_x + digits * cw;
         gl.fold_x = gl.num_right_x + editor_px(view, 1);
     }
-    gl.diff_x = gl.fold_x + gl.fold_w;
-    gl.gutter_w = gl.diff_x + editor_px(view, 2);
+    gl.gutter_w = gl.fold_x + gl.fold_w;
     gl.text_x0 = gl.gutter_w + editor_px(view, 2);
     return gl;
 }
@@ -1958,13 +1956,14 @@ static uint32_t open_change_at(const wsap_editor_view *view, uint32_t line)
     return block != WSAP_DIFF_NONE && view->changes->items[block].open ? block : WSAP_DIFF_NONE;
 }
 
-/* Finds the changed line whose bar is under a point. The bar is thin, so a
- * few pixels around it count too. */
+#define CHANGE_BAR_WIDTH 4
+#define CHANGE_BAR_HOT_WIDTH 6 /* Under the pointer. Ends where the breakpoints start. */
+
+/* Finds the changed line whose bar is under a point. */
 static bool change_bar_at(wsap_editor_view *view, wui_tk_vec2i pos, uint32_t *line)
 {
-    struct gutter_layout gl = compute_gutter_layout(view);
     if (view->decor || !view->on_change_click || !view->diff_hunks.count || pos.y < view->pad_y ||
-        pos.x < gl.diff_x - editor_px(view, 3) || pos.x >= gl.text_x0) return false;
+        pos.x < 0 || pos.x >= editor_px(view, CHANGE_BAR_HOT_WIDTH)) return false;
     uint32_t subrow;
     *line = line_at_y(view, pos.y, &subrow);
     if (subrow < rows_above(view, *line)) return true;
@@ -2097,7 +2096,7 @@ static void update_scrollbar_layout(wsap_editor_view *view,
     }
 
     int lane = view->scrollbar_lane;
-    int min_track = editor_px(view, WSAP_SCROLLBAR_MIN) + view->scrollbar_pad * 2;
+    int min_track = editor_px(view, WSAP_SCROLLBAR_MIN);
     uint32_t page = wsap_editor_view_page_lines(view);
     bool vertical = rows->total > page && right >= lane && bounds.height > min_track;
     struct gutter_layout gl = compute_gutter_layout(view);
@@ -2189,15 +2188,15 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
               view->scrollbar_lane,
               bounds.height - (view->hbar.track.width ? view->scrollbar_lane : 0),
           };
-    int tx = lane.x;
-    int ty = lane.y + view->scrollbar_pad;
+    /* All marks end here, one pixel before the thin bar at rest. */
+    int right = lane.x + lane.width - editor_px(view, 3);
+    int ty = lane.y;
     int tick = editor_px(view, 2);
-    int track_h = lane.height - view->scrollbar_pad * 2;
+    int track_h = lane.height;
     if (track_h < 8) {
         return;
     }
 
-    /* Git diff hunk bands along the inner edge of the vertical scrollbar lane. */
     if (nh > 512u) nh = 512u;
     for (size_t i = 0u; i < nh; i++) {
         const struct wsap_diff_hunk *h = &view->diff_hunks.items[i];
@@ -2209,11 +2208,10 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
         if (y0 + hh > ty + track_h) hh = ty + track_h - y0;
         if (hh <= 0) continue;
         wui_tk_color dc = diff_color(th, h->kind);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 1), y0, tick, hh },
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ right - tick, y0, tick, hh },
                           wui_tk_color_scale_alpha(dc, 0.78f));
     }
 
-    /* Search match ticks centered in the scrollbar lane. */
     if (nm > 512u) nm = 512u;
     for (size_t i = 0u; i < nm; i++) {
         uint32_t mline = 0u;
@@ -2225,7 +2223,7 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
         wui_tk_color mc = (i == view->search_active_index)
             ? th->find_active
             : wui_tk_color_scale_alpha(th->warning, 0.72f);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 3), my, editor_px(view, 4), tick }, mc);
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ right - editor_px(view, 4), my, editor_px(view, 4), tick }, mc);
     }
 
     /* Diagnostic severity ticks drawn last so errors remain legible over hunk bands. */
@@ -2247,7 +2245,7 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
                         : th->hint;
         float alpha = (d.severity == EDITOR_SEVERITY_ERROR || d.severity == EDITOR_SEVERITY_WARNING)
             ? 0.92f : 0.65f;
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 4), dy, editor_px(view, 5), tick },
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ right - editor_px(view, 5), dy, editor_px(view, 5), tick },
                           wui_tk_color_scale_alpha(dc, alpha));
     }
 }
@@ -4188,7 +4186,11 @@ void wsap_editor_view_language(const wsap_editor_view *view, struct editor_langu
         break;
     }
     out->indent = indent_buf;
-    out->block = lang == WSAP_LANG_PYTHON || lang == WSAP_LANG_YAML ? ':' : '\0';
+    out->blocks = lang == WSAP_LANG_PYTHON  ? EDITOR_BLOCKS_PYTHON
+                  : lang == WSAP_LANG_YAML  ? EDITOR_BLOCKS_COLON
+                  : lang == WSAP_LANG_SHELL ? EDITOR_BLOCKS_SHELL
+                  : lang == WSAP_LANG_LUA   ? EDITOR_BLOCKS_LUA
+                                            : EDITOR_BLOCKS_BRACKETS;
 }
 
 static bool is_pairable_bracket(char c)
@@ -4429,6 +4431,23 @@ static bool is_offset_in_comment_or_string(wsap_editor_view *view,
         }
     }
     return false;
+}
+
+bool wsap_editor_view_type(wsap_editor_view *view, const char *text, size_t len)
+{
+    if (!view || !view->doc || view->read_only) return false;
+    char indent[17];
+    struct editor_language language;
+    wsap_editor_view_language(view, &language, indent);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&view->cursors);
+    /* Words in a string or a comment are text. */
+    if (language.blocks != EDITOR_BLOCKS_BRACKETS && cursor && is_offset_in_comment_or_string(view, cursor->head, true))
+        language.blocks = EDITOR_BLOCKS_BRACKETS;
+    size_t moved = view->block_move.length;
+    bool ok = wsap_edit_type(&view->cursors, view->doc, &language, text, len, &view->block_move);
+    /* The popup still points to the old place of the word. */
+    if (moved != view->block_move.length) wsap_editor_view_popup_dismiss(view);
+    return ok;
 }
 
 static void clear_item_preview(struct wsap_item_preview *preview)
@@ -5026,7 +5045,10 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
         }
     }
 
-    wsap_scrollbar_paint(NULL, paint, th, pr, false, vis,
+    /* Keep the bar off the border and the round corners. */
+    int pad = editor_px(view, 4);
+    wsap_scrollbar_paint(NULL, paint, th,
+                         (wui_tk_rect2i){ pr.x + 1, pr.y + pad, pr.width - 2, pr.height - 2 * pad }, false, vis,
                          view->popup_filtered_count, view->popup_scroll);
     wui_tk_paint_pop_clip(paint);
 
@@ -6095,7 +6117,7 @@ static void paint_popup_rows(wui_tk_paint_context *paint, const wsap_editor_view
     }
     wui_tk_paint_pop_clip(paint);
     wsap_scrollbar_paint(NULL, paint, th,
-                         (wui_tk_rect2i){ pr.x, body.y, pr.width, body.height },
+                         (wui_tk_rect2i){ pr.x + 1, body.y, pr.width - 2, body.height },
                          false, body.height, body.height + card->scroll_max, card->scroll_px);
 }
 
@@ -6161,14 +6183,13 @@ static void batch_row_fill(struct wsap_editor_paint_cache *pc, const struct gutt
                  (wui_tk_rect2i){ gl->gutter_w, py, content_right - gl->gutter_w, lh }, fill);
 }
 
-/* Queues the bar of a changed row. An open change has no gaps in its bar. */
+/* Queues the bar of a changed row. */
 static void batch_change_bar(struct wsap_editor_paint_cache *pc, const wsap_editor_view *view,
-                             const struct gutter_layout *gl, int py, int lh, wui_tk_color color,
-                             bool open, bool hot)
+                             const struct gutter_layout *gl, int py, int lh, wui_tk_color color, bool hot)
 {
-    int width = editor_px(view, 2), grow = hot ? width : 0, inset = open ? 0 : 1;
+    int width = editor_px(view, hot ? CHANGE_BAR_HOT_WIDTH : CHANGE_BAR_WIDTH);
     pc_push_rect(&pc->gutter_rects, &pc->gutter_rect_count, &pc->gutter_rect_cap,
-                 (wui_tk_rect2i){ gl->diff_x - grow, py + inset, width + grow, lh - 2 * inset }, color);
+                 (wui_tk_rect2i){ gl->mark_x, py, width, lh }, color);
 }
 
 /* Queues the text of a removed row. Returns the position after its end. */
@@ -6283,7 +6304,7 @@ static int batch_removed_rows(struct wsap_editor_paint_cache *pc, wsap_editor_vi
                 use = row_toks;
             }
             batch_row_fill(pc, gl, py, lh, at->content_right, wui_tk_color_scale_alpha(th->git_deleted, 0.13f));
-            batch_change_bar(pc, view, gl, py, lh, bar, true, at->hot);
+            batch_change_bar(pc, view, gl, py, lh, bar, at->hot);
             if (at->guides) {
                 extend_guides(pc, view, th, at->guides, at->line, s ? 0u : depth, x0,
                               (float)at->tab_size * space_advance_px(view), py, lh);
@@ -6334,7 +6355,7 @@ static void batch_row_decor(struct wsap_editor_paint_cache *pc, const wsap_edito
     if (fill.a) batch_row_fill(pc, gl, py, lh, content_right, fill);
     if (row->selected) {
         pc_push_rect(&pc->gutter_rects, &pc->gutter_rect_count, &pc->gutter_rect_cap,
-                     (wui_tk_rect2i){ gl->diff_x, py, editor_px(view, 2), lh }, th->accent);
+                     (wui_tk_rect2i){ gl->mark_x, py, editor_px(view, 2), lh }, th->accent);
     }
     if (!first_wrap) return;
     for (uint32_t i = 0u; view->line_numbers && i < view->decor->columns; i++) {
@@ -6832,8 +6853,7 @@ measure_viewport:
                     batch_row_fill(pcache, &gl, py, lh, content_right, wui_tk_color_scale_alpha(th->git_added, 0.13f));
                 }
                 if (hunk) {
-                    batch_change_bar(pcache, view, &gl, py, lh, diff_color(th, hunk->kind),
-                                     change != WSAP_DIFF_NONE, hunk == hot_hunk);
+                    batch_change_bar(pcache, view, &gl, py, lh, diff_color(th, hunk->kind), hunk == hot_hunk);
                 }
                 if (row_span_count) {
                     for (size_t di = 0u; di < row_span_count; di++) {
@@ -7511,7 +7531,8 @@ measure_viewport:
     }
     for (size_t i = 0u; i < pcache->gutter_circle_count; i++) {
         const struct pc_circle_op *c = &pcache->gutter_circles[i];
-        wui_tk_scene_add_circle_px(paint->scene, wui_tk_vec2i_add(c->center, shift), c->radius, c->color, 255u);
+        wui_tk_scene_add_circle_px(paint->scene, wui_tk_vec2i_add(c->center, shift), c->radius, c->color,
+                                   c->color.a);
     }
     for (size_t i = 0u; i < pcache->gutter_chev_count; i++) {
         const struct pc_fold_chev_op *ch = &pcache->gutter_chevs[i];
@@ -8497,7 +8518,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return true;
             }
             if (!(single_ascii && apply_auto_close_char(view, typed))) {
-                wsap_edit_insert(&view->cursors, view->doc, ev->data.text.data, ev->data.text.len);
+                wsap_editor_view_type(view, ev->data.text.data, ev->data.text.len);
             }
             wsap_editor_view_notify_change(view);
             if (view->popup_mode == WSAP_POPUP_COMPLETIONS && view->popup_visible) {

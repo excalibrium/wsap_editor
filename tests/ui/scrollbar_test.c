@@ -24,16 +24,18 @@ static void pointer(wui_tk_surface *surface, wui_tk_pointer_event pointer)
     wui_tk_surface_dispatch(surface, &event);
 }
 
+enum thumb_state { REST, HOVER, DRAG };
+
 /* Check the final pixels, not just CSS values. A toolkit part and a custom
  * overlay should have the same radius, tint, opacity and edge inset. */
 static void check_thumb(wui_tk_surface *surface, const wsap_theme *theme, int scale,
-                        wui_tk_rect2i viewport, bool horizontal, bool hot)
+                        wui_tk_rect2i viewport, bool horizontal, enum thumb_state state)
 {
     wui_tk_scene scene = { 0 };
     assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
-    int thickness = scale * (hot ? 6 : 4);
-    int inset = scale * (hot ? 2 : 3);
-    wui_tk_color color = wui_tk_color_scale_alpha(theme->fg_muted, hot ? 0.65f : 0.35f);
+    int thickness = scale * (state == REST ? 2 : 6);
+    int inset = scale * (state == REST ? 0 : 1);
+    wui_tk_color color = wui_tk_color_scale_alpha(theme->fg_muted, state == DRAG ? 1.0f : state == HOVER ? 0.65f : 0.5f);
     bool found = false;
     for (uint32_t i = 0; i < scene.op_count; i++) {
         const wui_tk_scene_op *op = &scene.ops[i];
@@ -72,8 +74,8 @@ static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
     }
     assert(widest->bounds.width >= 420 * scale);
     assert(tree->last_child->bounds.width == box.width);
-    check_thumb(surface, ide->theme, scale, box, true, false);
-    check_thumb(surface, ide->theme, scale, box, false, false);
+    check_thumb(surface, ide->theme, scale, box, true, REST);
+    check_thumb(surface, ide->theme, scale, box, false, REST);
     int x = box.x + 20 * scale, y = box.y + 10 * scale;
     pointer(surface, (wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_SCROLL, .pos = {x, y}, .scroll_x = 13 * scale, .scroll_y = -7 * scale,
@@ -98,11 +100,12 @@ static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
     pointer(surface, (wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_MOTION, .pos = {x, box.y + box.height - 5 * scale},
     });
-    check_thumb(surface, ide->theme, scale, box, true, true);
+    check_thumb(surface, ide->theme, scale, box, true, HOVER);
     pointer(surface, (wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_PRESS, .pos = {x, box.y + box.height - 5 * scale},
         .button = WUI_TK_POINTER_BUTTON_PRIMARY,
     });
+    check_thumb(surface, ide->theme, scale, box, true, DRAG);
     int end = box.x + box.width;
     pointer(surface, (wui_tk_pointer_event){
         .kind = WUI_TK_POINTER_MOTION, .pos = {end, box.y + box.height - 5 * scale},
@@ -135,16 +138,17 @@ static void check_preview(wui_tk_surface *surface, const wsap_theme *theme,
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(420 * scale, 160 * scale));
     wui_tk_surface_prepare(surface);
     wui_tk_rect2i box = md.widget.bounds;
-    check_thumb(surface, theme, scale, box, false, false);
+    check_thumb(surface, theme, scale, box, false, REST);
     wui_tk_pointer_event p = {
         .kind = WUI_TK_POINTER_MOTION, .pos = { box.width - 5 * scale, 10 * scale },
     };
     pointer(surface, p);
-    check_thumb(surface, theme, scale, box, false, true);
+    check_thumb(surface, theme, scale, box, false, HOVER);
     p.button = WUI_TK_POINTER_BUTTON_PRIMARY;
     p.kind = WUI_TK_POINTER_PRESS;
     pointer(surface, p);
     assert(wui_tk_widget_is_captured(&md.widget));
+    check_thumb(surface, theme, scale, box, false, DRAG);
     p.kind = WUI_TK_POINTER_MOTION;
     p.pos = wui_tk_vec2i_make(20 * scale, box.height - 1);
     pointer(surface, p);

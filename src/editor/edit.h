@@ -24,6 +24,15 @@ struct editor_comment_style {
     const char *block_end;
 };
 
+/* The marks of a block in a language, apart from brackets. */
+enum editor_blocks {
+    EDITOR_BLOCKS_BRACKETS = 0, /* No other marks. */
+    EDITOR_BLOCKS_COLON,        /* A colon at the end of a line, as in YAML. */
+    EDITOR_BLOCKS_PYTHON,
+    EDITOR_BLOCKS_SHELL,
+    EDITOR_BLOCKS_LUA,
+};
+
 /* The language rules that the edit engine uses. */
 struct editor_language {
     const char *name;
@@ -32,9 +41,7 @@ struct editor_language {
     const char *quotes;
     /* One level of indentation, as a byte string. */
     const char *indent;
-    /* The character that starts a block at the end of a line, such as the colon
-     * of Python. NUL turns the rule off. Brackets always start one. */
-    char block;
+    enum editor_blocks blocks;
 };
 
 /* A direction of a bracket match. */
@@ -86,18 +93,47 @@ struct editor_auto_close_result editor_auto_close(const char *text, size_t lengt
                                                   const struct editor_language *language,
                                                   size_t offset, char typed);
 
-/* The indentation in bytes of a new line after a line that ends at `offset`. It
- * holds the indentation of that line, plus one level if the line starts a
- * block. A comment at the end of the line does not matter. A closing bracket
- * already has the level of its block, so it changes nothing. `indent` and
- * `deeper`, which tells if the line starts a block, are optional. */
-size_t editor_smart_indent(const char *text, size_t length,
-                           const struct editor_language *language, size_t offset,
-                           char *indent, size_t capacity, bool *deeper);
+/* The level of the line after a line. */
+enum editor_indent_step {
+    EDITOR_INDENT_KEEP = 0,
+    EDITOR_INDENT_MORE, /* The line starts a block. */
+    EDITOR_INDENT_LESS, /* The line is the last one of its block, such as a return in Python. */
+    /* The line can be a pattern, which starts a block inside the case of a shell only. */
+    EDITOR_INDENT_PATTERN,
+};
+
+/* The functions below take one line. A comment at its end does not matter, and
+ * neither do its line break and the blanks around it. */
+
+/* A closing bracket already has the level of its block, so it changes nothing. */
+enum editor_indent_step editor_indent_step(const char *line, size_t length,
+                                           const struct editor_language *language);
+
+/* False for a line that is blank or holds only a comment. */
+bool editor_has_code(const char *line, size_t length, const struct editor_language *language);
+
+/* True if the line starts with a word that ends a block or starts the next part
+ * of one, such as `end` in Lua and `else` in Python. */
+bool editor_ends_block(const char *line, size_t length, const struct editor_language *language);
+
+/* True if the line starts the block that the first word of `end` ends. */
+bool editor_starts_block(const char *line, size_t length, const char *end, size_t end_length,
+                         const struct editor_language *language);
+
+/* The state of a word that ends a block while it is being typed. */
+enum editor_block_word {
+    EDITOR_BLOCK_WORD_NONE = 0, /* The line does not start with such a word. */
+    EDITOR_BLOCK_WORD_PART,     /* It can become one, or it was one before this character. */
+    EDITOR_BLOCK_WORD_DONE,     /* The character before the caret completes it. */
+};
+
+/* In Python, the colon completes the word. */
+enum editor_block_word editor_block_word(const char *line, size_t length, size_t caret,
+                                         const struct editor_language *language);
 
 /* The byte column of the first comment token of the line that holds `offset`,
  * or the line length when the line has none. A token inside a quoted string
- * does not count. */
+ * does not count. In a shell and in YAML, neither does a token inside a word. */
 size_t editor_comment_start(const char *text, size_t length,
                             const struct editor_language *language, size_t offset);
 

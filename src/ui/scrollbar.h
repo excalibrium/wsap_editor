@@ -4,7 +4,8 @@
 #include <wui_tk/view.h>
 #include "ui/theme.h"
 
-enum { WSAP_SCROLLBAR_LANE = 10, WSAP_SCROLLBAR_PAD = 2, WSAP_SCROLLBAR_MIN = 24 };
+/* The lane takes the pointer, also where the thin bar at rest does not show. */
+enum { WSAP_SCROLLBAR_LANE = 10, WSAP_SCROLLBAR_MIN = 24 };
 
 /* A custom widget's thumb geometry in local device pixels. The page and
  * maximum use the widget's scroll units, including subpixel offsets. */

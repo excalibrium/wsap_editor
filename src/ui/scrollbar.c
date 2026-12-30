@@ -13,18 +13,20 @@ void wsap_scrollbar_paint_thumb(const wsap_scrollbar *bar, wui_tk_paint_context 
                                 const wsap_theme *theme)
 {
     if (!bar->thumb.width) return;
+    /* The same sizes and opacities as the scrollbar parts in editor.css. */
     wui_tk_rect2i thumb = bar->thumb;
     bool hot = bar->hover || bar->dragging;
-    int thickness = wui_tk_widget_px(paint->widget, hot ? 6 : 4);
-    int radius = wui_tk_widget_px(paint->widget, hot ? 3 : 2);
+    int thickness = wui_tk_widget_px(paint->widget, hot ? 6 : 2);
+    int radius = wui_tk_widget_px(paint->widget, hot ? 3 : 1);
+    int inset = wui_tk_widget_px(paint->widget, hot ? 1 : 0);
     if (bar->horizontal) {
-        thumb.y += (thumb.height - thickness) / 2;
+        thumb.y += thumb.height - inset - thickness;
         thumb.height = thickness;
     } else {
-        thumb.x += (thumb.width - thickness) / 2;
+        thumb.x += thumb.width - inset - thickness;
         thumb.width = thickness;
     }
-    wui_tk_color color = wui_tk_color_scale_alpha(theme->fg_muted, hot ? 0.65f : 0.35f);
+    wui_tk_color color = wui_tk_color_scale_alpha(theme->fg_muted, bar->dragging ? 1.0f : hot ? 0.65f : 0.5f);
     float opacity = paint->widget ? wui_tk_css_effective_opacity(&paint->widget->style) : 1;
     wui_tk_paint_rounded_rect(paint, thumb, radius, wui_tk_color_opacity(color, opacity));
 }
@@ -35,9 +37,8 @@ bool wsap_scrollbar_layout(wsap_scrollbar *bar, wui_tk_widget *widget,
 {
     wui_tk_rect2i previous = bar->thumb;
     int lane = wui_tk_widget_px(widget, WSAP_SCROLLBAR_LANE);
-    int pad = wui_tk_widget_px(widget, WSAP_SCROLLBAR_PAD);
     int minimum = wui_tk_max_i32(1, wui_tk_widget_px(widget, WSAP_SCROLLBAR_MIN));
-    int run = wui_tk_sat_i32((int64_t)(horizontal ? viewport.width : viewport.height) - 2LL * pad);
+    int run = horizontal ? viewport.width : viewport.height;
     int cross = horizontal ? viewport.height : viewport.width;
     if (!isfinite(page) || !isfinite(content) || !isfinite(offset) ||
         content <= page || page <= 0 || run <= minimum || lane <= 0 || cross < lane) {
@@ -51,7 +52,7 @@ bool wsap_scrollbar_layout(wsap_scrollbar *bar, wui_tk_widget *widget,
     int length = wui_tk_clamp_i32((int)(run * (page / content)), minimum, run - 1);
     bar->travel = run - length;
     if (bar->dragging) bar->grab = wui_tk_min_i32(bar->grab, length - 1);
-    bar->start = wui_tk_sat_i32((int64_t)(horizontal ? viewport.x : viewport.y) + pad);
+    bar->start = horizontal ? viewport.x : viewport.y;
     double pos_ratio = fmax(0, fmin(1, offset / bar->maximum));
     int at = wui_tk_sat_i32((int64_t)bar->start + (int)round(bar->travel * pos_ratio));
     bar->track = viewport;
