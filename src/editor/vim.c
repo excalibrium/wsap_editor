@@ -11,6 +11,7 @@
 #include "editor/vim_text.h"
 
 #define VIM_MAX_COUNT 9999u
+/* Blanks that < removes when a level is a tab. */
 #define VIM_SHIFT_WIDTH 4u
 #define VIM_CHANGES (WSAP_VIM_MARK_COUNT - WSAP_VIM_MARK_CHANGES)
 
@@ -493,16 +494,17 @@ static uint32_t last_line_of(const struct editor_text *text, struct vim_range ra
 
 static void indent_lines(struct pass *p, uint32_t first, uint32_t last, bool right, uint32_t count)
 {
-    char spaces[VIM_SHIFT_WIDTH];
-    memset(spaces, ' ', sizeof(spaces));
+    const struct editor_language *language = p->v->language;
+    const char *unit = language && language->indent ? language->indent : "    ";
+    size_t length = strlen(unit), width = *unit == '\t' ? VIM_SHIFT_WIDTH : length;
     for (uint32_t line = last + 1u; line-- > first;) {
         for (uint32_t i = 0u; i < count; ++i) {
             struct editor_line ln = vim_line(p->text, line);
             uint64_t remove = 0u;
-            while (remove < VIM_SHIFT_WIDTH && remove < ln.length &&
+            while (remove < width && remove < ln.length &&
                    vim_byte(p->text, ln.start + remove) == ' ') remove++;
             if (!remove && ln.length && vim_byte(p->text, ln.start) == '\t') remove = 1u;
-            if (right && ln.length) editor_document_insert(p->doc, ln.start, spaces, sizeof(spaces));
+            if (right && ln.length) editor_document_insert(p->doc, ln.start, unit, length);
             if (!right && remove) editor_document_delete(p->doc, ln.start, remove);
         }
     }

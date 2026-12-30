@@ -62,6 +62,18 @@ static const struct newline_case typed[] = {
     { "a.py", "if a:\n    b|", ABOVE "x", "if a:\n    x|\n    b" },
 };
 
+/* These start in Normal mode, with tabs or with two spaces for a level. */
+static const struct newline_case tabs[] = {
+    { "a.c", "a {\n|b;\n\nc;", ">>", "a {\n\t|b;\n\nc;" },
+    { "a.c", "a {\n\t|b;", "<<", "a {\n|b;" },
+    { "a.c", "|a {", "ox", "a {\n\tx|" },
+};
+static const struct newline_case narrow[] = {
+    { "a.c", "a {\n|b;\n\nc;", ">3j", "a {\n  |b;\n\n  c;" },
+    { "a.c", "a {\n    |b;", "<<", "a {\n  |b;" },
+    { "a.py", "|if a:", "ox", "if a:\n  x|" },
+};
+
 /* These start in Normal mode. */
 static const struct newline_case vim[] = {
     { "a.py", "d|ef a():\n    pass", "ox", "def a():\n    x|\n    pass" },
@@ -108,7 +120,9 @@ static void press(wsap_ide *ide, wui_tk_surface *surface, char key)
     wui_tk_surface_dispatch(surface, &event);
 }
 
-static int run(const char *root, const struct newline_case *test, bool vim_mode, const char *before)
+/* Uses tabs if tab_size is 0. */
+static int run(const char *root, const struct newline_case *test, bool vim_mode, const char *before,
+               uint32_t tab_size)
 {
     char path[PATH_MAX], plain[256];
     size_t used = 0, count = 0;
@@ -123,6 +137,8 @@ static int run(const char *root, const struct newline_case *test, bool vim_mode,
     assert(wsap_ide_init(&ide, true));
     ide.settings.lsp_enabled = false;
     ide.settings.vim_mode = vim_mode;
+    ide.settings.soft_tabs = tab_size != 0;
+    if (tab_size) ide.settings.tab_size = tab_size;
     wsap_ide_build_ui(&ide);
     wui_tk_surface surface;
     wui_tk_surface_init(&surface, NULL, NULL);
@@ -153,10 +169,12 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "newline");
     test_env_isolate(root);
     for (size_t i = 0; i < sizeof(typed) / sizeof(*typed); ++i) {
-        failed += run(root, &typed[i], false, "");
-        failed += run(root, &typed[i], true, "i");
+        failed += run(root, &typed[i], false, "", 4);
+        failed += run(root, &typed[i], true, "i", 4);
     }
-    for (size_t i = 0; i < sizeof(vim) / sizeof(*vim); ++i) failed += run(root, &vim[i], true, "");
+    for (size_t i = 0; i < sizeof(vim) / sizeof(*vim); ++i) failed += run(root, &vim[i], true, "", 4);
+    for (size_t i = 0; i < sizeof(tabs) / sizeof(*tabs); ++i) failed += run(root, &tabs[i], true, "", 0);
+    for (size_t i = 0; i < sizeof(narrow) / sizeof(*narrow); ++i) failed += run(root, &narrow[i], true, "", 2);
     test_temp_dir_remove(root);
     if (failed) fprintf(stderr, "%d failed\n", failed);
     return failed != 0;
