@@ -80,6 +80,7 @@ ui_test_src = files(
     'ui/lsp_commands_test.c',
     'ui/lsp_settings_test.c',
     'ui/modals_test.c',
+    'ui/newline_test.c',
     'ui/navigation_test.c',
     'ui/panels_test.c',
     'ui/panes_test.c',

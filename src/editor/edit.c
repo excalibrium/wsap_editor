@@ -278,37 +278,32 @@ static size_t line_indent(const char *text, size_t offset, size_t *start)
 
 size_t editor_smart_indent(const char *text, size_t length,
                            const struct editor_language *language, size_t offset,
-                           char *indent, size_t capacity)
+                           char *indent, size_t capacity, bool *deeper)
 {
+    if (deeper)
+        *deeper = false;
     if (!text || offset > length)
         return 0;
     size_t start = 0;
     size_t base = line_indent(text, offset, &start);
-    /* The last byte of the line before the break selects the level. */
-    size_t last = offset;
-    while (last > start && (text[last - 1] == '\n' || text[last - 1] == '\r' ||
-                            text[last - 1] == ' ' || text[last - 1] == '\t'))
+    size_t comment = start + editor_comment_start(text, length, language, start);
+    size_t last = offset < comment ? offset : comment;
+    while (last > start && strchr(" \t\r\n", text[last - 1]))
         last--;
-    char previous = last > start ? text[last - 1] : '\0';
-    size_t unit = language && language->indent ? strlen(language->indent) : 0;
-    /* An opening bracket adds one level. A closing bracket removes one level
-     * from the line that it starts. */
-    bool deeper = previous != '\0' && is_opening(previous) &&
-                  editor_bracket_kind(previous) != EDITOR_BRACKET_ANGLE;
-    bool shallower = previous != '\0' && !is_opening(previous) &&
-                     editor_bracket_kind(previous) != EDITOR_BRACKET_NONE &&
-                     base >= unit;
-    size_t keep = shallower ? base - unit : base;
-    size_t total = keep + (deeper ? unit : 0);
-    if (!indent || capacity == 0)
-        return total;
+    char previous = last > start + base ? text[last - 1] : '\0';
+    bool opens = previous != '\0' &&
+                 ((language && previous == language->block) ||
+                  (is_opening(previous) && editor_bracket_kind(previous) != EDITOR_BRACKET_ANGLE));
+    if (deeper)
+        *deeper = opens;
+    size_t unit = opens && language && language->indent ? strlen(language->indent) : 0;
+    if (!indent)
+        return base + unit;
     size_t done = 0;
-    for (size_t i = 0; i < keep && done < capacity; i++)
+    for (size_t i = 0; i < base && done < capacity; i++)
         indent[done++] = text[start + i];
-    if (deeper) {
-        for (size_t i = 0; i < unit && done < capacity; i++)
-            indent[done++] = language->indent[i];
-    }
+    for (size_t i = 0; i < unit && done < capacity; i++)
+        indent[done++] = language->indent[i];
     return done;
 }
 

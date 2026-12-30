@@ -123,12 +123,17 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
     }
     /* Objects and motions between symbols read the syntax of the current text. */
     if (vim->pending_argument) wsap_editor_view_reparse(view, false);
+    char indent[17];
+    struct editor_language language;
+    wsap_editor_view_language(view, &language, indent);
     vim->syntax = view->syntax;
+    vim->language = &language;
     vim->view_first = view->scroll_y_lines > 0 ? (uint32_t)view->scroll_y_lines : 0u;
     vim->view_last = wsap_editor_view_last_visible_line(view);
     struct wsap_vim_result result = wsap_vim_handle_keys(
         vim, view->doc, view->cursors.items, view->cursors.count, view->cursors.primary, cp, special,
         ctrl, alt);
+    vim->language = NULL;
     if (!result.consumed) return false;
     if (vim->yanked_count) wsap_editor_view_flash(view, vim->yanked, vim->yanked_count);
 

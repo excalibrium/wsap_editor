@@ -1837,11 +1837,12 @@ static bool visual_key(struct pass *p, uint32_t cp)
 
 static void open_line(struct pass *p, bool below)
 {
-    struct editor_line ln = vim_line(p->text, vim_line_of(p->text, p->sel->head));
-    uint64_t at = below ? ln.start + ln.length : ln.start;
-    editor_document_insert(p->doc, at, "\n", 1u);
+    uint64_t caret = p->sel->head;
+    struct wsap_cursor item = {.anchor = caret, .head = caret};
+    struct wsap_cursors one = {.items = &item, .count = 1u, .capacity = 1u};
+    wsap_edit_newline(&one, p->doc, p->v->language, below ? WSAP_NEWLINE_BELOW : WSAP_NEWLINE_ABOVE);
     p->v->pending_count = p->v->op_count = 0u;
-    start_insert(p, below ? at + 1u : at);
+    start_insert(p, item.head);
 }
 
 static void travel_history(struct pass *p, bool undo)

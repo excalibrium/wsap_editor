@@ -144,6 +144,7 @@ struct wsap_vim_state {
     /* Borrowed, and set by the host before a key. syntax can be NULL. It must
      * describe the current text whenever pending_argument is set. */
     struct wsap_syntax *syntax;
+    const struct editor_language *language; /* For new lines. Can be NULL. */
     uint32_t view_first; /* First and last visible line. */
     uint32_t view_last;
 

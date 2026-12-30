@@ -519,6 +519,13 @@ void wsap_editor_view_clear_blame(wsap_editor_view *view);
  * once per changed revision. Returns true if the callback ran. */
 bool wsap_editor_view_notify_change(wsap_editor_view *view);
 
+/* Describes how to edit the language of the view. out points into indent. */
+void wsap_editor_view_language(const wsap_editor_view *view, struct editor_language *out, char indent[17]);
+
+/* Starts an indented line at each cursor. See wsap_edit_newline(). Returns
+ * false if the view is read-only or the edit fails. */
+bool wsap_editor_view_newline(wsap_editor_view *view, enum wsap_newline where);
+
 /* Reparses syntax highlighting, folds, and outline symbols when doc revision
  * changed (or immediately when force is true). */
 void wsap_editor_view_reparse(wsap_editor_view *view, bool force);

@@ -2486,167 +2486,91 @@ bool wsap_edit_delete_line(struct wsap_cursors *cursors,
     return ok;
 }
 
-static size_t leading_ws_len(const struct editor_text *text, uint32_t line_idx,
-                             uint64_t limit_col, char **out_ws)
+static bool is_blank(char c)
 {
-    struct editor_line line;
-    char *buf = copy_line_bytes(text, line_idx, &line);
-    if (!buf) {
-        if (out_ws) {
-            *out_ws = NULL;
-        }
-        return 0;
-    }
-    size_t max_b = (size_t)u64_min(line.length, limit_col);
-    size_t n = 0;
-    while (n < max_b && (buf[n] == ' ' || buf[n] == '\t')) {
-        n++;
-    }
-    if (out_ws) {
-        char *ws = malloc(n + 1);
-        if (ws) {
-            memcpy(ws, buf, n);
-            ws[n] = '\0';
-        }
-        *out_ws = ws;
-    }
-    free(buf);
-    return n;
+    return c == ' ' || c == '\t';
 }
 
-bool wsap_edit_newline(struct wsap_cursors *cursors,
-                       struct editor_document *doc)
+/* Replaces the item at idx with a new line. */
+static bool insert_newline(struct wsap_cursors *cursors, struct editor_document *doc, size_t idx,
+                           const struct editor_language *language, enum wsap_newline where)
 {
-    if (!cursors || !doc) {
+    const struct editor_text *text = editor_document_text(doc);
+    uint64_t start = wsap_cursor_start(cursors->items[idx]);
+    uint64_t end = wsap_cursor_end(cursors->items[idx]);
+    struct editor_line line, last;
+    uint32_t row = 0, last_row = 0;
+    if (!editor_text_locate(text, where == WSAP_NEWLINE_BELOW ? end : start, &row, NULL) ||
+        !editor_text_locate(text, end, &last_row, NULL)) return false;
+    char *before = copy_line_bytes(text, row, &line);
+    char *after = copy_line_bytes(text, last_row, &last);
+    if (!before || !after) {
+        free(before);
+        free(after);
         return false;
     }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t eol_len = 0;
-    const char *eol = doc_eol(doc, &eol_len);
-    editor_document_break_undo(doc);
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        uint32_t l = 0;
-        uint64_t col = 0;
-        char *ws = NULL;
-        size_t ws_len = 0;
-        if (editor_text_locate(text, s, &l, &col)) {
-            ws_len = leading_ws_len(text, l, col, &ws);
-        }
-        char *ins = malloc(eol_len + ws_len + 1);
-        if (!ins) {
-            free(ws);
-            ok = false;
-            break;
-        }
-        memcpy(ins, eol, eol_len);
-        if (ws_len > 0 && ws) {
-            memcpy(ins + eol_len, ws, ws_len);
-        }
-        free(ws);
-        size_t ins_len = eol_len + ws_len;
-        ok = apply_cursor_replace(cursors, doc, idx, s, e, ins, ins_len,
-                                  s + ins_len, s + ins_len);
-        free(ins);
-        if (!ok) {
-            break;
-        }
+    size_t length = (size_t)line.length, first = 0;
+    while (first < length && is_blank(before[first])) first++;
+    size_t column = where == WSAP_NEWLINE_HERE ? (size_t)u64_min(start - line.start, length) : length;
+    bool deeper = false, split = false;
+    size_t indent = editor_smart_indent(before, length, language, column, NULL, 0, &deeper);
+    if (where == WSAP_NEWLINE_HERE) {
+        /* Blanks at the break would add to the indentation of the text after it. */
+        size_t next = (size_t)u64_min(end - last.start, last.length), opening = column;
+        while (column > first && next < last.length && is_blank(after[next])) next++;
+        while (opening > first && is_blank(before[opening - 1])) opening--;
+        split = deeper && next < last.length && opening &&
+                editor_bracket_kind(before[opening - 1]) != EDITOR_BRACKET_NONE &&
+                after[next] == editor_bracket_close(editor_bracket_kind(before[opening - 1]));
+        if (split) start = line.start + opening;
+        if (column > first) end = last.start + next;
+    } else {
+        start = end = line.start + (where == WSAP_NEWLINE_BELOW ? length : 0);
+        /* The line above a closing bracket belongs to its block. */
+        const char *unit = language ? language->indent : NULL;
+        deeper = where == WSAP_NEWLINE_ABOVE && first < length && unit && strchr(")]}", before[first]);
+        if (where == WSAP_NEWLINE_ABOVE) indent = first + (deeper ? strlen(unit) : 0);
     }
-    wsap_cursors_normalize(cursors, doc);
+
+    size_t eol_len = 0, base = column < first ? column : first, used = 0;
+    const char *eol = doc_eol(doc, &eol_len);
+    char *ins = malloc(2 * eol_len + indent + base + 1);
+    bool ok = ins != NULL;
+    if (ok) {
+        if (where != WSAP_NEWLINE_ABOVE) {
+            memcpy(ins, eol, eol_len);
+            used = eol_len;
+            used += editor_smart_indent(before, length, language, column, ins + used, indent, NULL);
+        } else {
+            memcpy(ins, before, first);
+            if (deeper) memcpy(ins + first, language->indent, indent - first);
+            used = indent;
+        }
+        uint64_t caret = start + used;
+        if (where == WSAP_NEWLINE_ABOVE || split) {
+            memcpy(ins + used, eol, eol_len);
+            used += eol_len;
+        }
+        if (split) {
+            memcpy(ins + used, before, base);
+            used += base;
+        }
+        ok = apply_cursor_replace(cursors, doc, idx, start, end, ins, used, caret, caret);
+    }
+    free(ins);
+    free(before);
+    free(after);
     return ok;
 }
 
-bool wsap_edit_newline_above(struct wsap_cursors *cursors,
-                             struct editor_document *doc)
+bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc,
+                       const struct editor_language *language, enum wsap_newline where)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t eol_len = 0;
-    const char *eol = doc_eol(doc, &eol_len);
+    if (!cursors || !doc) return false;
     editor_document_break_undo(doc);
     bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint32_t l = 0;
-        struct editor_line line;
-        if (!editor_text_locate(text, s, &l, NULL) ||
-            !editor_text_line(text, l, &line)) {
-            continue;
-        }
-        char *ws = NULL;
-        size_t ws_len = leading_ws_len(text, l, line.length, &ws);
-        char *ins = malloc(ws_len + eol_len + 1);
-        if (!ins) {
-            free(ws);
-            ok = false;
-            break;
-        }
-        if (ws_len > 0 && ws) {
-            memcpy(ins, ws, ws_len);
-        }
-        memcpy(ins + ws_len, eol, eol_len);
-        free(ws);
-        size_t ins_len = ws_len + eol_len;
-        ok = apply_cursor_replace(cursors, doc, idx, line.start, line.start,
-                                  ins, ins_len, line.start + ws_len,
-                                  line.start + ws_len);
-        free(ins);
-        if (!ok) {
-            break;
-        }
-    }
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
-}
-
-bool wsap_edit_newline_below(struct wsap_cursors *cursors,
-                             struct editor_document *doc)
-{
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t eol_len = 0;
-    const char *eol = doc_eol(doc, &eol_len);
-    editor_document_break_undo(doc);
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        uint32_t l = 0;
-        struct editor_line line;
-        if (!editor_text_locate(text, e, &l, NULL) ||
-            !editor_text_line(text, l, &line)) {
-            continue;
-        }
-        char *ws = NULL;
-        size_t ws_len = leading_ws_len(text, l, line.length, &ws);
-        char *ins = malloc(eol_len + ws_len + 1);
-        if (!ins) {
-            free(ws);
-            ok = false;
-            break;
-        }
-        memcpy(ins, eol, eol_len);
-        if (ws_len > 0 && ws) {
-            memcpy(ins + eol_len, ws, ws_len);
-        }
-        free(ws);
-        uint64_t at = line.start + line.length;
-        size_t ins_len = eol_len + ws_len;
-        ok = apply_cursor_replace(cursors, doc, idx, at, at, ins, ins_len,
-                                  at + ins_len, at + ins_len);
-        free(ins);
-        if (!ok) {
-            break;
-        }
-    }
+    for (size_t i = cursors->count; ok && i > 0; i--)
+        ok = insert_newline(cursors, doc, i - 1, language, where);
     wsap_cursors_normalize(cursors, doc);
     return ok;
 }

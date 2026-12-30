@@ -319,17 +319,17 @@ static void test_line_edits_comments_and_kill_ring(void)
 
     /* Auto-indented newline, newline_above, newline_below. */
     wsap_cursors_set(&cs, 11, 11);
-    assert(wsap_edit_newline(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_HERE));
     assert_doc_eq(doc, "    noe two\n    \nthree\n");
     assert(wsap_edit_delete_line(&cs, doc));
     assert_doc_eq(doc, "    noe two\nthree\n");
     wsap_cursors_set(&cs, 4, 4);
-    assert(wsap_edit_newline_below(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_BELOW));
     assert_doc_eq(doc, "    noe two\n    \nthree\n");
     assert(wsap_edit_delete_line(&cs, doc));
     assert_doc_eq(doc, "    noe two\nthree\n");
     wsap_cursors_set(&cs, 4, 4);
-    assert(wsap_edit_newline_above(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_ABOVE));
     assert_doc_eq(doc, "    \n    noe two\nthree\n");
     assert(wsap_edit_delete_line(&cs, doc));
     assert_doc_eq(doc, "    noe two\nthree\n");

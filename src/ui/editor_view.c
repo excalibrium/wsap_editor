@@ -4267,9 +4267,7 @@ static bool str_contains_ci(const char *hay, const char *needle, size_t nlen)
     return false;
 }
 
-static void build_editor_language(const wsap_editor_view *view,
-                                  struct editor_language *out,
-                                  char indent_buf[17])
+void wsap_editor_view_language(const wsap_editor_view *view, struct editor_language *out, char indent_buf[17])
 {
     memset(out, 0, sizeof(*out));
     enum wsap_lang lang = view->syntax ? wsap_syntax_lang(view->syntax) : WSAP_LANG_PLAIN;
@@ -4304,6 +4302,7 @@ static void build_editor_language(const wsap_editor_view *view,
         break;
     }
     out->indent = indent_buf;
+    out->block = lang == WSAP_LANG_PYTHON || lang == WSAP_LANG_YAML ? ':' : '\0';
 }
 
 static bool is_pairable_bracket(char c)
@@ -4319,20 +4318,6 @@ static bool is_matching_empty_pair(const struct editor_language *lang, char left
         return true;
     }
     return left == right && lang && lang->quotes && left != '\0' && strchr(lang->quotes, left) != NULL;
-}
-
-static bool doc_detect_crlf(const struct editor_text *txt, uint64_t total_len)
-{
-    if (!txt || total_len < 2u) return false;
-    char sample[512];
-    uint64_t take = total_len < sizeof(sample) ? total_len : sizeof(sample);
-    editor_text_copy(txt, 0u, take, sample);
-    for (uint64_t i = 0u; i < take; i++) {
-        if (sample[i] == '\n') {
-            return i > 0u && sample[i - 1u] == '\r';
-        }
-    }
-    return false;
 }
 
 static bool find_matching_bracket_pair(const wsap_editor_view *view,
@@ -4370,7 +4355,7 @@ static bool find_matching_bracket_pair(const wsap_editor_view *view,
 
     char indent_buf[17];
     struct editor_language lang;
-    build_editor_language(view, &lang, indent_buf);
+    wsap_editor_view_language(view, &lang, indent_buf);
 
     size_t match_rel = 0u;
     bool found = editor_bracket_match(buf, win_len, &lang, (size_t)(probe - win_start), &match_rel);
@@ -4390,7 +4375,7 @@ static bool apply_auto_close_char(wsap_editor_view *view, char typed)
     bool is_quote = false;
     char indent_buf[17];
     struct editor_language lang;
-    build_editor_language(view, &lang, indent_buf);
+    wsap_editor_view_language(view, &lang, indent_buf);
     if (lang.quotes && strchr(lang.quotes, typed) != NULL) {
         is_quote = true;
     }
@@ -4475,7 +4460,7 @@ static bool apply_backspace_pair(wsap_editor_view *view)
     uint64_t total_len = editor_text_length(txt);
     char indent_buf[17];
     struct editor_language lang;
-    build_editor_language(view, &lang, indent_buf);
+    wsap_editor_view_language(view, &lang, indent_buf);
 
     for (size_t i = 0u; i < view->cursors.count; i++) {
         uint64_t s = wsap_cursor_start(view->cursors.items[i]);
@@ -4507,106 +4492,16 @@ static bool apply_backspace_pair(wsap_editor_view *view)
     return true;
 }
 
-static bool apply_smart_enter(wsap_editor_view *view)
+bool wsap_editor_view_newline(wsap_editor_view *view, enum wsap_newline where)
 {
-    if (!view || !view->doc || view->cursors.count == 0u) return false;
-    const struct editor_text *txt = editor_document_text(view->doc);
-    bool crlf = doc_detect_crlf(txt, editor_text_length(txt));
-    const char *eol = crlf ? "\r\n" : "\n";
-    size_t eol_len = crlf ? 2u : 1u;
-    char indent_buf[17];
-    struct editor_language lang;
-    build_editor_language(view, &lang, indent_buf);
-
-    editor_document_break_undo(view->doc);
-    for (size_t i = view->cursors.count; i > 0u; i--) {
-        size_t idx = i - 1u;
-        uint64_t s = wsap_cursor_start(view->cursors.items[idx]);
-        uint64_t e = wsap_cursor_end(view->cursors.items[idx]);
-        uint32_t line_idx = 0u;
-        uint64_t col = 0u;
-        struct editor_line li = { 0 };
-        size_t smart_len = 0u;
-        size_t base_len = 0u;
-        char smart_buf[128];
-        char base_buf[128];
-        bool split_pair = false;
-
-        if (editor_text_locate(txt, s, &line_idx, &col) &&
-            editor_text_line(txt, line_idx, &li)) {
-            char *lbytes = read_line_copy(txt, line_idx, &li);
-            if (lbytes) {
-                size_t prefix = (size_t)(col <= li.length ? col : li.length);
-                while (base_len < prefix && base_len < sizeof(base_buf) &&
-                       (lbytes[base_len] == ' ' || lbytes[base_len] == '\t')) {
-                    base_buf[base_len] = lbytes[base_len];
-                    base_len++;
-                }
-                size_t last = prefix;
-                while (last > 0u && (lbytes[last - 1u] == ' ' || lbytes[last - 1u] == '\t')) {
-                    last--;
-                }
-                char prev = last > 0u ? lbytes[last - 1u] : '\0';
-                smart_len = editor_smart_indent(lbytes, prefix, &lang, prefix,
-                                                smart_buf, sizeof(smart_buf));
-                /* editor_smart_indent() dedents after ')', ']', and '>'; preserve base indent
-                 * unless closing a block brace. */
-                if ((prev == ')' || prev == ']' || prev == '>') && smart_len < base_len) {
-                    memcpy(smart_buf, base_buf, base_len);
-                    smart_len = base_len;
-                }
-                if (s == e && col < li.length) {
-                    char next_ch = lbytes[col];
-                    if ((prev == '{' && next_ch == '}') ||
-                        (prev == '[' && next_ch == ']') ||
-                        (prev == '(' && next_ch == ')')) {
-                        split_pair = true;
-                    }
-                }
-                free(lbytes);
-            }
-        }
-
-        size_t ins_len = eol_len + smart_len + (split_pair ? eol_len + base_len : 0u);
-        char *ins = malloc(ins_len + 1u);
-        if (!ins) {
-            break;
-        }
-        size_t off = 0u;
-        memcpy(ins + off, eol, eol_len);
-        off += eol_len;
-        if (smart_len > 0u) {
-            memcpy(ins + off, smart_buf, smart_len);
-            off += smart_len;
-        }
-        size_t caret_adv = off;
-        if (split_pair) {
-            memcpy(ins + off, eol, eol_len);
-            off += eol_len;
-            if (base_len > 0u) {
-                memcpy(ins + off, base_buf, base_len);
-                off += base_len;
-            }
-        }
-        ins[off] = '\0';
-
-        uint64_t rem = e - s;
-        if (!editor_document_replace(view->doc, s, rem, ins, off)) {
-            free(ins);
-            break;
-        }
-        free(ins);
-        int64_t delta = (int64_t)off - (int64_t)rem;
-        view->cursors.items[idx].anchor = s + caret_adv;
-        view->cursors.items[idx].head = s + caret_adv;
-        view->cursors.items[idx].has_preferred_col = false;
-        for (size_t j = idx + 1u; j < view->cursors.count; j++) {
-            view->cursors.items[j].anchor = (uint64_t)((int64_t)view->cursors.items[j].anchor + delta);
-            view->cursors.items[j].head = (uint64_t)((int64_t)view->cursors.items[j].head + delta);
-        }
-        txt = editor_document_text(view->doc);
-    }
-    wsap_cursors_normalize(&view->cursors, view->doc);
+    if (!view || !view->doc || view->read_only) return false;
+    char indent[17];
+    struct editor_language language;
+    wsap_editor_view_language(view, &language, indent);
+    if (!wsap_edit_newline(&view->cursors, view->doc, &language, where)) return false;
+    wsap_editor_view_popup_dismiss(view);
+    wsap_editor_view_notify_change(view);
+    wsap_editor_view_refresh_caret(view);
     return true;
 }
 
@@ -8621,14 +8516,8 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             if (view->decor->activate(view->decor->ud, view, line, WSAP_ROW_ENTER)) return true;
         }
         if (wsap_editor_vim_key(view, k)) return true;
-        if (!view->read_only && !accel && !alt && k->key == WUI_TK_UI_KEY_ENTER) {
-            if (apply_smart_enter(view)) {
-                wsap_editor_view_popup_dismiss(view);
-                wsap_editor_view_notify_change(view);
-                wsap_editor_view_refresh_caret(view);
-                return true;
-            }
-        }
+        if (!accel && !alt && k->key == WUI_TK_UI_KEY_ENTER && wsap_editor_view_newline(view, WSAP_NEWLINE_HERE))
+            return true;
         if (!view->read_only && !accel && !alt && k->key == WUI_TK_UI_KEY_BACKSPACE) {
             if (apply_backspace_pair(view)) {
                 wsap_editor_view_notify_change(view);

@@ -3373,31 +3373,14 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
-    case WSAP_ACT_EDITOR_NEWLINE: {
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
-            wsap_edit_newline(&ev->cursors, ev->doc);
-            reparse_and_refresh_editor(ide, ev);
-        }
-        return true;
-    }
-    case WSAP_ACT_EDITOR_NEWLINE_ABOVE: {
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
-            wsap_edit_newline_above(&ev->cursors, ev->doc);
-            reparse_and_refresh_editor(ide, ev);
-        }
-        return true;
-    }
+    case WSAP_ACT_EDITOR_NEWLINE:
+    case WSAP_ACT_EDITOR_NEWLINE_ABOVE:
     case WSAP_ACT_EDITOR_NEWLINE_BELOW: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
-            wsap_edit_newline_below(&ev->cursors, ev->doc);
-            reparse_and_refresh_editor(ide, ev);
-        }
+        enum wsap_newline where = id == WSAP_ACT_EDITOR_NEWLINE         ? WSAP_NEWLINE_HERE
+                                  : id == WSAP_ACT_EDITOR_NEWLINE_ABOVE ? WSAP_NEWLINE_ABOVE
+                                                                        : WSAP_NEWLINE_BELOW;
+        if (wsap_editor_view_newline(ev, where)) reparse_and_refresh_editor(ide, ev);
         return true;
     }
     case WSAP_ACT_EDITOR_TAB: {
