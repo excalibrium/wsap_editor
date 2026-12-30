@@ -1,5 +1,7 @@
 # Windows x64
 
+[![A C project in wsap_editor on Windows 11 with MSVC build output and timer measurements in the integrated terminal](screenshots/windows.png)](screenshots/windows.png)
+
 ## Run the portable build
 
 Download the [MSVC ZIP](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/wsap_editor-0.2.0-windows-x86_64-msvc.zip) and [SHA-256 checksum](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/SHA256SUMS-windows) from the same release. Run these commands in PowerShell from the download directory.
