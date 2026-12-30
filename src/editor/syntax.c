@@ -41,10 +41,11 @@ struct wsap_syntax {
     size_t scratch_cap;
     uint8_t *line_states;
     size_t state_cap;
-    bool line_states_valid;
+    uint32_t state_count;
     bool parsed;
     bool no_braces;
     bool structure_valid;
+    bool interactive;
     struct wsap_syntax_fold *folds;
     size_t fold_count;
     size_t fold_cap;
@@ -1897,39 +1898,57 @@ static void extend_change(struct wsap_syntax *syn, uint32_t after)
     }
 }
 
+static bool next_line_state(struct wsap_syntax *syn, uint32_t li, uint8_t *state)
+{
+    uint32_t length;
+    const char *line = syntax_line(syn, li, &length);
+    if (!line) return false;
+    *state = lex_line_state_only(syn->lang, line, length, *state);
+    return true;
+}
+
+/* A viewport rarely needs the entire document. Retain
+ * only the prefix of line starts the lexer has actually visited. */
+static bool ensure_line_states(struct wsap_syntax *syn, uint32_t after)
+{
+    if (after <= syn->state_count || !lang_has_multiline_state(syn->lang)) return true;
+    if (!wsap_array_grow((void **)&syn->line_states, &syn->state_cap, after,
+                         sizeof(*syn->line_states))) return false;
+    if (!syn->state_count) syn->line_states[syn->state_count++] = LEX_NORMAL;
+    uint8_t state = syn->line_states[syn->state_count - 1];
+    while (syn->state_count < after) {
+        if (!next_line_state(syn, syn->state_count - 1, &state)) return false;
+        syn->line_states[syn->state_count++] = state;
+    }
+    return true;
+}
+
 /* Continue until an unchanged line starts in its previous lexer state. */
 static bool update_line_states(struct wsap_syntax *syn, struct wsap_syntax_change ch)
 {
-    if (!lang_has_multiline_state(syn->lang)) {
-        syn->line_states_valid = false;
-        return true;
+    if (!lang_has_multiline_state(syn->lang)) return true;
+    uint32_t lines = (uint32_t)syn->line_count;
+    if (ch.old_after >= syn->state_count) {
+        if (syn->state_count > ch.first) syn->state_count = ch.first + 1;
+        extend_change(syn, lines);
+        return (syn->interactive && !syn->owned) || ensure_line_states(syn, lines);
     }
-    if (!wsap_array_grow((void **)&syn->line_states, &syn->state_cap, syn->line_count,
-                         sizeof(*syn->line_states))) {
-        return false;
-    }
-    if (syn->line_states_valid) {
-        if (ch.new_after != ch.old_after && syn->line_count > ch.new_after) {
-            memmove(syn->line_states + ch.new_after, syn->line_states + ch.old_after,
-                    syn->line_count - ch.new_after);
-        }
-    } else {
-        ch.first = 0;
-        ch.new_after = syn->line_count;
-    }
-    uint8_t state = ch.first ? syn->line_states[ch.first] : LEX_NORMAL;
-    for (size_t li = ch.first; li < syn->line_count; li++) {
-        if (li >= ch.new_after && syn->line_states[li] == state) {
-            break;
-        }
-        extend_change(syn, (uint32_t)li + 1);
+    uint32_t tail = syn->state_count - ch.old_after;
+    uint32_t after = ch.new_after + tail;
+    if (!wsap_array_grow((void **)&syn->line_states, &syn->state_cap, after,
+                         sizeof(*syn->line_states))) return false;
+    if (ch.new_after != ch.old_after)
+        memmove(syn->line_states + ch.new_after, syn->line_states + ch.old_after, tail);
+    syn->state_count = after;
+    uint8_t state = syn->line_states[ch.first];
+    for (uint32_t li = ch.first; li < after; ++li) {
+        if (li >= ch.new_after && syn->line_states[li] == state) return true;
+        extend_change(syn, li + 1);
         syn->line_states[li] = state;
-        uint32_t length;
-        const char *line = syntax_line(syn, li, &length);
-        if (!line) return false;
-        state = lex_line_state_only(syn->lang, line, length, state);
+        if (li + 1 < after && !next_line_state(syn, li, &state)) return false;
     }
-    syn->line_states_valid = true;
+    /* The state can propagate past the cached prefix. */
+    extend_change(syn, lines);
     return true;
 }
 
@@ -2110,7 +2129,7 @@ static void extract_lua_folds_and_symbols(struct wsap_syntax *syn)
         uint32_t ll;
         const char *line = syntax_line(syn, li, &ll);
         if (!line) return;
-        uint8_t entry = syn->line_states_valid ? syn->line_states[li] : LEX_NORMAL;
+        uint8_t entry = li < syn->state_count ? syn->line_states[li] : LEX_NORMAL;
         enum lex_mode mode = state_mode(entry);
         uint8_t depth = state_depth(entry);
 
@@ -2508,7 +2527,7 @@ static void extract_indent_folds_and_symbols(struct wsap_syntax *syn)
         uint32_t ll;
         const char *line = syntax_line(syn, li, &ll);
         if (!line) return;
-        uint8_t entry = syn->line_states_valid ? syn->line_states[li] : LEX_NORMAL;
+        uint8_t entry = li < syn->state_count ? syn->line_states[li] : LEX_NORMAL;
         enum lex_mode mode = state_mode(entry);
 
         if (mode != LEX_NORMAL) {
@@ -3242,7 +3261,7 @@ static void extract_brace_folds_and_symbols(struct wsap_syntax *syn)
         uint32_t ll;
         const char *line = syntax_line(syn, li, &ll);
         if (!line) return;
-        uint8_t entry = syn->line_states_valid ? syn->line_states[li] : LEX_NORMAL;
+        uint8_t entry = li < syn->state_count ? syn->line_states[li] : LEX_NORMAL;
         enum lex_mode mode = state_mode(entry);
         uint8_t cdepth = state_depth(entry);
 
@@ -4240,6 +4259,10 @@ static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t af
     (void)first;
     (void)after;
 #endif
+    if (!ensure_line_states(syn, (uint32_t)syn->line_count)) {
+        syn->structure_valid = false;
+        return;
+    }
     extract_lexer_folds_and_symbols(syn);
 }
 
@@ -4301,6 +4324,7 @@ void wsap_syntax_clear_cache(struct wsap_syntax *syn)
     free(syn->symbols);
     *syn = (struct wsap_syntax){
         .lang = syn->lang, .source = syn->source, .owned = syn->owned,
+        .interactive = syn->interactive,
     };
 }
 
@@ -4334,6 +4358,11 @@ void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text)
     syn->source = text;
 }
 
+void wsap_syntax_enable_interactive(struct wsap_syntax *syn)
+{
+    if (syn) syn->interactive = true;
+}
+
 /* Rows in the unchanged suffix shift by exactly the line count delta.
  * removed_tail supplies the old end column even after a multiline delete. */
 static bool parse_source(struct wsap_syntax *syn, const struct editor_text_change *change)
@@ -4365,7 +4394,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
         lines.new_after = last + 1;
         lines.old_after = (uint32_t)(old_count - (syn->line_count - lines.new_after));
     } else {
-        syn->line_states_valid = false;
+        syn->state_count = 0;
     }
 
     /* Several input events can parse the same lines before the next paint.
@@ -4438,7 +4467,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
         ts_tree_delete(syn->tree);
         syn->tree = next;
         if (next) {
-            syn->line_states_valid = false;
+            syn->state_count = 0;
             return true;
         }
     }
@@ -4446,7 +4475,8 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
     (void)end_col;
 #endif
     if (!update_line_states(syn, lines)) {
-        syn->parsed = syn->line_states_valid = false;
+        syn->parsed = false;
+        syn->state_count = 0;
         return false;
     }
     return true;
@@ -4522,11 +4552,9 @@ size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
     if (!utf8_line) {
         return 0;
     }
-    uint8_t entry =
-        (syn->line_states_valid && line_idx < syn->line_count &&
-         syn->line_states)
-            ? syn->line_states[line_idx]
-            : LEX_NORMAL;
+    if (line_idx >= syn->state_count && line_idx < syn->line_count &&
+        !ensure_line_states(syn, line_idx + 1)) return 0;
+    uint8_t entry = line_idx < syn->state_count ? syn->line_states[line_idx] : LEX_NORMAL;
     size_t count = 0;
     lex_line_impl(syn->lang, utf8_line, line_len, entry, out_toks, max_toks,
                   &count);

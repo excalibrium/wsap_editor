@@ -169,6 +169,10 @@ enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn);
  * Keep text alive and do not mutate it during a query. */
 void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text);
 
+/* Enables on-demand lexer state for a view that borrows text. This mode
+ * persists across cache resets and language changes. */
+void wsap_syntax_enable_interactive(struct wsap_syntax *syn);
+
 /* Parses len UTF-8 bytes from utf8, using tree-sitter when enabled for the
  * active language and falling back to the built-in lexer otherwise. The call
  * compares utf8 with the text parsed before and parses only the part that

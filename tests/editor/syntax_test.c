@@ -1041,6 +1041,42 @@ static void check_c_document(struct wsap_syntax *syn, const struct editor_text *
     free(copy);
 }
 
+static void check_comment_line(struct wsap_syntax *syn, const struct editor_text *text,
+                               uint32_t line, bool comment)
+{
+    struct editor_line info;
+    struct wsap_tok tokens[32];
+    char bytes[80];
+    assert(editor_text_line(text, line, &info) && info.length <= sizeof(bytes));
+    assert(editor_text_copy(text, info.start, info.length, bytes) == info.length);
+    size_t n = wsap_syntax_tokens_for_line(syn, line, (uint32_t)info.start,
+                                          (uint32_t)info.length, bytes, tokens, 32);
+    assert(n && has_tok_kind(tokens, n, WSAP_TOK_COMMENT) == comment);
+}
+
+static void test_lexer_prefix(void)
+{
+    const char *src = "int a;\n/*\nint b;\nint c;\n*/\nint d;\n";
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_CPP);
+    struct editor_text *text = editor_text_create();
+    assert(syn && text && editor_text_set(text, src, strlen(src)));
+    wsap_syntax_enable_interactive(syn);
+    wsap_syntax_bind(syn, text);
+    check_comment_line(syn, text, 2, true);
+    /* Shift the cached prefix, then change the state of lines beyond it. */
+    assert(editor_text_insert(text, 0, "\n", 1));
+    check_comment_line(syn, text, 3, true);
+    assert(editor_text_delete(text, 8, 2));
+    check_comment_line(syn, text, 4, false);
+    assert(editor_text_insert(text, 8, "/*", 2));
+    check_comment_line(syn, text, 4, true);
+    check_comment_line(syn, text, 6, false);
+    wsap_syntax_clear_cache(syn);
+    check_comment_line(syn, text, 3, true);
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
 static void test_cache_rebuild(void)
 {
     const char *src = "int f(void) {\n  return 42;\n}\n";
@@ -1327,6 +1363,7 @@ int main(void)
     test_nested_symbols_python_and_brace_languages();
     test_edits_match_new_parse();
     test_cache_rebuild();
+    test_lexer_prefix();
     test_content_edits();
     test_local_function_edits();
     test_local_statement_edits();

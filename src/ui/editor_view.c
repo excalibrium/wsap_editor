@@ -8871,6 +8871,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
     }
     view->notified_revision = editor_document_revision(view->doc);
     view->syntax = wsap_syntax_create(wsap_lang_detect(path, first_line));
+    wsap_syntax_enable_interactive(view->syntax);
     view->parsed_revision = UINT64_MAX;
     view->minimap_cache_rev = UINT64_MAX;
     view->show_minimap = true;
