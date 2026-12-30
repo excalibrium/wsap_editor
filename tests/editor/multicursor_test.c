@@ -254,6 +254,56 @@ static void test_motion_across_pieces(void)
     wsap_cursors_free(&cs);
 }
 
+static void test_block_typing(void)
+{
+    struct editor_language language = { .indent = "    ", .comments.line = "#", .blocks = EDITOR_BLOCKS_PYTHON };
+    struct wsap_block_move move = {0};
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* The keyword crosses a piece boundary and its colon is outside the prefix. */
+    char code[4098] = "if a:\r\n    elif ";
+    size_t prefix = strlen(code);
+    memset(code + prefix, 'x', 4096 - prefix);
+    code[4096] = 0;
+    struct editor_document *doc = doc_with(code);
+    assert(editor_document_replace(doc, 13, 1, "i", 1));
+    wsap_cursors_set(&cs, 4096, 4096);
+    assert(wsap_edit_type(&cs, doc, &language, ":", 1, &move));
+    assert(cs.items[0].head == 4093 && move.length == 4);
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, code);
+    assert(editor_document_redo(doc, NULL));
+    memmove(code + 7, code + 11, 4096 - 11);
+    strcpy(code + 4092, ":");
+    assert_doc_eq(doc, code);
+    editor_document_destroy(doc);
+
+    language.blocks = EDITOR_BLOCKS_SHELL;
+    move = (struct wsap_block_move){0};
+    doc = doc_with("if a; then\n\t  f");
+    wsap_cursors_set(&cs, 15, 15);
+    assert(wsap_edit_type(&cs, doc, &language, "i", 1, &move));
+    assert_doc_eq(doc, "if a; then\nfi");
+    assert(wsap_edit_type(&cs, doc, &language, "nd", 2, &move));
+    assert_doc_eq(doc, "if a; then\n\t  find");
+    assert(!move.length && cs.items[0].head == 18);
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "if a; then\nfi");
+    editor_document_destroy(doc);
+
+    /* Completions ask for indentation after inserting the word. */
+    language.blocks = EDITOR_BLOCKS_LUA;
+    move = (struct wsap_block_move){0};
+    doc = doc_with("do\n  end)");
+    wsap_cursors_set(&cs, 8, 8);
+    assert(wsap_edit_type(&cs, doc, &language, NULL, 0, &move));
+    assert_doc_eq(doc, "do\nend)");
+    assert(cs.items[0].head == 6);
+    editor_document_destroy(doc);
+    wsap_cursors_free(&cs);
+}
+
 static void test_word_and_enclosing_bracket(void)
 {
     struct editor_document *doc = doc_with("alpha beta(\"(\") { x[0] }");
@@ -552,6 +602,7 @@ int main(void)
     test_history_undo_redo();
     test_movement_and_subwords();
     test_motion_across_pieces();
+    test_block_typing();
     test_word_and_enclosing_bracket();
     test_multicursor_select_and_edit();
     test_line_edits_comments_and_kill_ring();

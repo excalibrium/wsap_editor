@@ -2144,37 +2144,46 @@ static bool is_blank(char c)
     return c == ' ' || c == '\t';
 }
 
-static size_t blanks_of(const char *line, size_t length)
-{
-    size_t count = 0;
-    while (count < length && is_blank(line[count])) count++;
-    return count;
-}
+struct block_line {
+    uint64_t start;
+    size_t indent;
+    bool in_case;
+};
 
-/* Finds the nearest line above row that has code and less than limit bytes of
- * indentation. With end, finds the line that starts the block that end ends
- * instead. Returns a copy that the caller frees, or NULL. */
-static char *line_around(const struct editor_text *text, uint32_t row, size_t limit, const char *end,
-                         const struct editor_language *language, size_t *length, uint64_t *start)
+static bool enclosing_line(const struct editor_text *text, uint32_t row, size_t limit,
+                           const char *end, size_t end_len, const struct editor_language *language,
+                           struct block_line *out)
 {
-    while (row-- > 0 && limit > 0) {
+    while (row && limit) {
         struct editor_line line;
-        char *bytes = copy_line_bytes(text, row, &line);
-        if (!bytes) return NULL;
-        *length = (size_t)line.length;
-        if (start) *start = line.start;
-        size_t blanks = blanks_of(bytes, *length);
-        if (blanks < limit && editor_has_code(bytes, *length, language)) {
-            if (!end || editor_starts_block(bytes, *length, end, strlen(end), language)) return bytes;
-            /* This line is inside the block too, so the block starts further to the left. */
-            limit = blanks;
+        if (!editor_text_line(text, --row, &line)) return false;
+        size_t blanks = leading_space(text, line.start, u64_min(line.length, limit), false);
+        if (blanks == limit || blanks == line.length) continue;
+        char local[512], *heap;
+        const char *bytes = editor_text_read(text, line.start, line.length, local, sizeof(local), &heap);
+        if (!bytes) return false;
+        bool code = editor_has_code(bytes, line.length, language);
+        bool found = code && (!end || editor_starts_block(bytes, line.length, end, end_len, language));
+        if (found) {
+            bool in_case = !end && language && language->blocks == EDITOR_BLOCKS_SHELL &&
+                           editor_starts_block(bytes, line.length, "esac", 4, language);
+            *out = (struct block_line){line.start, blanks, in_case};
         }
-        free(bytes);
+        free(heap);
+        if (found) return true;
+        /* A nonmatching statement belongs to an inner block. */
+        if (code) limit = blanks;
     }
-    return NULL;
+    return false;
 }
 
-/* Replaces the item at idx with a new line. */
+static bool at_line_end(const struct editor_text *text, uint64_t offset)
+{
+    char tail[2];
+    uint64_t n = editor_text_copy(text, offset, sizeof(tail), tail);
+    return !n || tail[0] == '\n' || (n == 2 && tail[0] == '\r' && tail[1] == '\n');
+}
+
 static bool insert_newline(struct wsap_cursors *cursors, struct editor_document *doc, size_t idx,
                            const struct editor_language *language, enum wsap_newline where)
 {
@@ -2215,21 +2224,13 @@ static bool insert_newline(struct wsap_cursors *cursors, struct editor_document 
                 }
             }
             if (step == EDITOR_INDENT_LESS || step == EDITOR_INDENT_PATTERN) {
-                size_t length;
-                uint64_t around_start;
-                char *around = line_around(text, row, base, NULL, language, &length, &around_start);
-                if (around) {
-                    bool in_case = editor_starts_block(around, length, "esac", 4, language);
-                    deeper = in_case && step == EDITOR_INDENT_PATTERN;
-                    if (!in_case && step == EDITOR_INDENT_LESS) {
-                        char tail[2];
-                        uint64_t n = editor_text_copy(text, end, sizeof(tail), tail);
-                        if (!n || tail[0] == '\n' || (n == 2 && tail[0] == '\r' && tail[1] == '\n')) {
-                            base = blanks_of(around, length);
-                            base_start = around_start;
-                        }
+                struct block_line around;
+                if (enclosing_line(text, row, base, NULL, 0, language, &around)) {
+                    deeper = around.in_case && step == EDITOR_INDENT_PATTERN;
+                    if (!around.in_case && step == EDITOR_INDENT_LESS && at_line_end(text, end)) {
+                        base = around.indent;
+                        base_start = around.start;
                     }
-                    free(around);
                 }
             }
         }
@@ -2284,49 +2285,86 @@ static bool replace_indentation(struct wsap_cursors *cursors, struct editor_docu
                                 caret, caret);
 }
 
+/* The first word determines the block. A Python colon can follow an
+ * arbitrarily long condition, so read the previous byte independently. */
+static enum editor_block_word typed_block_word(const struct editor_text *text, struct editor_line line,
+                                               size_t column, size_t blanks, const char *utf8, size_t len,
+                                               const struct editor_language *language,
+                                               char prefix[EDITOR_BLOCK_PREFIX], size_t *length)
+{
+    size_t left = column - blanks;
+    if (!left) {
+        while (len && is_blank(*utf8)) {
+            ++utf8;
+            --len;
+        }
+    }
+    size_t n = u64_min(left, EDITOR_BLOCK_PREFIX);
+    if (n) editor_text_copy(text, line.start + blanks, n, prefix);
+    size_t inserted = u64_min(len, EDITOR_BLOCK_PREFIX - n);
+    if (inserted) memcpy(prefix + n, utf8, inserted);
+    n += inserted;
+    if (n < EDITOR_BLOCK_PREFIX) {
+        uint64_t offset = line.start + column, rest = line.length - column;
+        if (!n) {
+            uint64_t skip = leading_space(text, offset, rest, false);
+            offset += skip;
+            rest -= skip;
+        }
+        n += editor_text_copy(text, offset, u64_min(rest, EDITOR_BLOCK_PREFIX - n), prefix + n);
+    }
+    *length = n;
+    if (left + len <= n) return editor_block_word(prefix, n, left + len, language);
+    char previous = 0;
+    if (len) previous = utf8[len - 1];
+    else editor_text_copy(text, line.start + column - 1, 1, &previous);
+    return editor_block_word_prefix(prefix, n, left + len, previous, language);
+}
+
 bool wsap_edit_type(struct wsap_cursors *cursors, struct editor_document *doc,
                     const struct editor_language *language, const char *utf8, size_t len,
                     struct wsap_block_move *move)
 {
-    if (!cursors || !doc || !move) return false;
+    if (!cursors || !doc || !move || (!utf8 && len)) return false;
     const struct editor_text *text = editor_document_text(doc);
     struct editor_line line;
-    uint32_t row = 0;
-    uint64_t column = 0;
-    char *before = NULL, *typed = NULL;
-    if (cursors->count == 1 && wsap_cursor_empty(cursors->items[0]) &&
-        editor_text_locate(text, cursors->items[0].head, &row, &column))
-        before = copy_line_bytes(text, row, &line);
-    if (before && column <= line.length) typed = malloc((size_t)line.length + len + 1);
-    if (!typed) {
-        free(before);
+    uint32_t row;
+    uint64_t column;
+    if (cursors->count != 1 || !wsap_cursor_empty(cursors->items[0]) ||
+        !editor_text_locate(text, cursors->items[0].head, &row, &column) ||
+        !editor_text_line(text, row, &line) || column > line.length) {
         move->length = 0;
         return wsap_edit_insert(cursors, doc, utf8, len);
     }
-    size_t length = (size_t)line.length + len, blanks = blanks_of(before, (size_t)column);
-    memcpy(typed, before, (size_t)column);
-    if (len) memcpy(typed + column, utf8, len);
-    memcpy(typed + column + len, before + column, (size_t)(line.length - column));
-    typed[length] = '\0';
-
+    if (line.length > SIZE_MAX - len) return false;
     if (move->revision != editor_document_revision(doc) || move->line != line.start) move->length = 0;
-    enum editor_block_word word = editor_block_word(typed, length, (size_t)column + len, language);
+    size_t blanks = 0, length = 0;
+    char prefix[EDITOR_BLOCK_PREFIX];
+    enum editor_block_word word = EDITOR_BLOCK_WORD_NONE;
+    if (move->length || editor_can_end_block(language, utf8, len)) {
+        size_t limit = move->length ? column : u64_min(column, sizeof(move->indentation) + 1);
+        blanks = leading_space(text, line.start, limit, false);
+        if (move->length || blanks <= sizeof(move->indentation))
+            word = typed_block_word(text, line, column, blanks, utf8, len, language, prefix, &length);
+    }
     bool ok = true;
-    if (word == EDITOR_BLOCK_WORD_DONE && !move->length && blanks <= sizeof(move->indentation)) {
-        size_t mark = editor_document_mark_undo(doc), around_len = 0;
-        char *around = line_around(text, row, blanks + 1, typed, language, &around_len, NULL);
-        size_t level = around ? blanks_of(around, around_len) : blanks;
-        if (level != blanks) {
-            ok = replace_indentation(cursors, doc, line.start, before, blanks, around, level);
-            memcpy(move->indentation, before, blanks);
-            move->length = blanks;
+    if (word == EDITOR_BLOCK_WORD_DONE && !move->length) {
+        size_t mark = editor_document_mark_undo(doc);
+        struct block_line around;
+        if (enclosing_line(text, row, blanks + 1, prefix, length, language, &around) && around.indent < blanks) {
+            char indent[sizeof(move->indentation)];
+            editor_text_copy(text, around.start, around.indent, indent);
+            editor_text_copy(text, line.start, blanks, move->indentation);
+            ok = replace_indentation(cursors, doc, line.start, move->indentation, blanks, indent, around.indent);
+            if (ok) move->length = blanks;
         }
-        free(around);
         ok = ok && wsap_edit_insert(cursors, doc, utf8, len);
         editor_document_join_undo(doc, mark);
     } else if (word == EDITOR_BLOCK_WORD_NONE && move->length) {
         size_t mark = editor_document_mark_undo(doc);
-        ok = replace_indentation(cursors, doc, line.start, before, blanks, move->indentation, move->length) &&
+        char indent[sizeof(move->indentation)];
+        editor_text_copy(text, line.start, u64_min(blanks, move->length), indent);
+        ok = replace_indentation(cursors, doc, line.start, indent, blanks, move->indentation, move->length) &&
              wsap_edit_insert(cursors, doc, utf8, len);
         editor_document_join_undo(doc, mark);
         move->length = 0;
@@ -2335,8 +2373,6 @@ bool wsap_edit_type(struct wsap_cursors *cursors, struct editor_document *doc,
     }
     move->revision = editor_document_revision(doc);
     move->line = line.start;
-    free(typed);
-    free(before);
     return ok;
 }
 

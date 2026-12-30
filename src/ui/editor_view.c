@@ -4439,6 +4439,8 @@ bool wsap_editor_view_type(wsap_editor_view *view, const char *text, size_t len)
     char indent[17];
     struct editor_language language;
     wsap_editor_view_language(view, &language, indent);
+    if (!view->block_move.length && !editor_can_end_block(&language, text, len))
+        return wsap_edit_insert(&view->cursors, view->doc, text, len);
     const struct wsap_cursor *cursor = wsap_cursors_primary_const(&view->cursors);
     /* Words in a string or a comment are text. */
     if (language.blocks != EDITOR_BLOCKS_BRACKETS && cursor && is_offset_in_comment_or_string(view, cursor->head, true))

@@ -191,6 +191,20 @@ static void test_block_ends(void)
                cases[i].word);
 }
 
+static void test_block_prefix(void)
+{
+    assert(!editor_can_end_block(&c_language, "else", 4));
+    assert(!editor_can_end_block(&python, "elif", 4));
+    assert(editor_can_end_block(&python, ":", 1));
+    assert(editor_can_end_block(&lua, NULL, 0));
+    assert(editor_can_end_block(&shell, "fi", 2));
+    assert(!editor_can_end_block(&lua, "_", 1));
+    assert(editor_block_word_prefix("finally:", 8, 8, ':', &python) == EDITOR_BLOCK_WORD_DONE);
+    assert(editor_block_word_prefix("finallyx", 8, 9, ':', &python) == EDITOR_BLOCK_WORD_NONE);
+    assert(editor_block_word_prefix("elif con", 8, 4096, ':', &python) == EDITOR_BLOCK_WORD_DONE);
+    assert(editor_block_word_prefix("elif con", 8, 4096, 'a', &python) == EDITOR_BLOCK_WORD_PART);
+}
+
 static void test_comment_start(void)
 {
     const char text[] = "int x; // note\n";
@@ -213,6 +227,7 @@ int main(void)
     test_auto_close_pair();
     test_indent_step();
     test_block_ends();
+    test_block_prefix();
     test_comment_start();
     printf("editor edit tests passed\n");
     return 0;

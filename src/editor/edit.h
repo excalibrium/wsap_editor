@@ -127,7 +127,21 @@ enum editor_block_word {
     EDITOR_BLOCK_WORD_DONE,     /* The character before the caret completes it. */
 };
 
-/* In Python, the colon completes the word. */
+/* The longest block keyword and one byte to distinguish a longer identifier. */
+#define EDITOR_BLOCK_PREFIX 8
+
+/* Returns true if the last input byte can complete a block keyword. With zero bytes,
+ * checks whether the language supports block keywords. */
+bool editor_can_end_block(const struct editor_language *language, const char *input, size_t length);
+
+/* Classifies a line from its first EDITOR_BLOCK_PREFIX bytes after indentation,
+ * or all remaining bytes if shorter. The caret offset excludes indentation.
+ * Pass the byte before the caret as previous, or zero at the start. */
+enum editor_block_word editor_block_word_prefix(const char *prefix, size_t length, uint64_t caret,
+                                                char previous, const struct editor_language *language);
+
+/* Classifies the first word at the given byte offset in a complete line.
+ * In Python, the colon completes the word. */
 enum editor_block_word editor_block_word(const char *line, size_t length, size_t caret,
                                          const struct editor_language *language);
 

@@ -359,7 +359,7 @@ static struct span block_keyword(struct span code, enum editor_blocks blocks)
 
 static const struct {
     enum editor_blocks blocks;
-    const char *word;
+    char word[EDITOR_BLOCK_PREFIX];
     const char *starts; /* The keywords of the blocks that it ends. */
 } block_ends[] = {
     {EDITOR_BLOCKS_PYTHON, "elif", "if elif"},
@@ -417,8 +417,12 @@ enum editor_indent_step editor_indent_step(const char *line, size_t length,
         return EDITOR_INDENT_MORE;
     if (last == ':' && (blocks == EDITOR_BLOCKS_COLON || blocks == EDITOR_BLOCKS_PYTHON))
         return EDITOR_INDENT_MORE;
+    if (blocks == EDITOR_BLOCKS_BRACKETS || blocks == EDITOR_BLOCKS_COLON)
+        return EDITOR_INDENT_KEEP;
     if (blocks != EDITOR_BLOCKS_PYTHON && block_keyword(code, blocks).length)
         return EDITOR_INDENT_MORE;
+    if (blocks == EDITOR_BLOCKS_LUA)
+        return EDITOR_INDENT_KEEP;
     bool quoted;
     int open = open_brackets(code, language, &quoted);
     if (quoted)
@@ -453,16 +457,38 @@ bool editor_starts_block(const char *line, size_t length, const char *end, size_
     return starts && is_one_of(block_keyword(code_of(line, length, language), blocks), starts);
 }
 
+bool editor_can_end_block(const struct editor_language *language, const char *input, size_t length)
+{
+    enum editor_blocks blocks = blocks_of(language);
+    if (blocks == EDITOR_BLOCKS_BRACKETS || blocks == EDITOR_BLOCKS_COLON) return false;
+    if (!length) return true;
+    if (!input) return false;
+    char last = input[length - 1];
+    if (blocks == EDITOR_BLOCKS_PYTHON) return last == ':';
+    for (size_t i = 0; i < sizeof(block_ends) / sizeof(*block_ends); i++) {
+        const char *word = block_ends[i].word;
+        if (block_ends[i].blocks == blocks && last == word[strlen(word) - 1]) return true;
+    }
+    return false;
+}
+
 enum editor_block_word editor_block_word(const char *line, size_t length, size_t caret,
                                          const struct editor_language *language)
 {
+    if (!line || caret > length) return EDITOR_BLOCK_WORD_NONE;
+    return editor_block_word_prefix(line, length, caret, caret ? line[caret - 1] : 0, language);
+}
+
+enum editor_block_word editor_block_word_prefix(const char *line, size_t length, uint64_t caret,
+                                                char previous, const struct editor_language *language)
+{
+    if (!line || !length) return EDITOR_BLOCK_WORD_NONE;
     enum editor_blocks blocks = blocks_of(language);
     struct span word = first_word(code_of(line, length, language));
-    if (!word.length || caret > length)
-        return EDITOR_BLOCK_WORD_NONE;
+    if (!word.length) return EDITOR_BLOCK_WORD_NONE;
     size_t end = (size_t)(word.text - line) + word.length;
     if (ended_by(word, blocks)) {
-        bool done = blocks == EDITOR_BLOCKS_PYTHON ? caret > end && line[caret - 1] == ':' : caret == end;
+        bool done = blocks == EDITOR_BLOCKS_PYTHON ? caret > end && previous == ':' : caret == end;
         return done ? EDITOR_BLOCK_WORD_DONE : EDITOR_BLOCK_WORD_PART;
     }
     for (size_t i = 0; i < sizeof(block_ends) / sizeof(*block_ends); i++) {
