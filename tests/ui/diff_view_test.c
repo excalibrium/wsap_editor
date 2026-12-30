@@ -197,12 +197,40 @@ static void finish(struct fixture *f)
 static const char BEFORE[] = "int one;\nint two;\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\nold end";
 static const char AFTER[] = "int one;\nint 2;\nextra;\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\nnew end";
 
+static void check_toolbar_spacing(struct fixture *f)
+{
+    wui_tk_widget *bar = wsap_diff_view_widget(f->view)->first_child;
+    int full_height = bar->bounds.height;
+    for (int scale = 2; scale >= 1; --scale) {
+        wui_tk_surface_set_scale(&f->surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
+        const int widths[] = { 320, 560, 1000 };
+        for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+            int width = widths[i];
+            wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(width * scale, 700 * scale));
+            render(f);
+            if (width == 320) assert(bar->bounds.height > full_height * scale);
+            wui_tk_widget *previous = NULL;
+            for (wui_tk_widget *w = bar->first_child; w; w = w->next_sibling) {
+                if (wui_tk_widget_is_hidden(w)) continue;
+                assert(w->bounds.x >= bar->bounds.x);
+                assert(wui_tk_rect2i_end(w->bounds).x <= wui_tk_rect2i_end(bar->bounds).x);
+                if (previous) {
+                    wui_tk_vec2i end = wui_tk_rect2i_end(previous->bounds);
+                    assert(w->bounds.x >= end.x + 8 * scale || w->bounds.y >= end.y + 8 * scale);
+                }
+                previous = w;
+            }
+        }
+    }
+}
+
 static void test_layouts(wui_tk_font_session *fonts)
 {
     struct wsap_diff diff = {0};
     add_file(&diff, "a.c", "a.c", BEFORE, AFTER);
     struct fixture f;
     start(&f, fonts, WSAP_DIFF_FROM_WORKTREE, false, &diff);
+    check_toolbar_spacing(&f);
     wsap_editor_view *left = wsap_diff_view_side(f.view, 0), *right = wsap_diff_view_side(f.view, 1);
     assert(wsap_diff_view_editor(f.view) == right && wui_tk_widget_is_hidden(&left->widget));
     static const char unified[] =

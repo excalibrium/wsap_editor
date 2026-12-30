@@ -124,7 +124,7 @@
 .ide-pane-content { flex-direction: column; width: grow; height: grow; align-items: stretch; background: var(--editor-bg); }
 .wsap-editor { width: grow; height: grow; }
 .ide-diff { flex-direction: column; width: grow; height: grow; min-height: 0; align-items: stretch; }
-.ide-diff-bar { flex-direction: row; flex-wrap: wrap; align-items: center; width: grow; padding: 4px 8px; gap: 4px; background: var(--surface); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
+.ide-diff-bar { flex-direction: row; flex-wrap: wrap; align-items: center; width: grow; padding: 4px 8px; gap: 8px; background: var(--surface); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
 .ide-diff-position { color: var(--muted); font-size: 12px; flex-shrink: 0; padding: 0 4px; }
 .ide-diff-path { color: var(--fg); width: grow; min-width: 60px; }
 .ide-diff-commit { flex-direction: column; align-items: stretch; width: grow; max-height: 30%; overflow-y: auto; padding: 8px 12px; gap: 6px; background: var(--panel); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
