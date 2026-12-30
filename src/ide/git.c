@@ -1221,6 +1221,37 @@ wsap_git_err wsap_git_load_file_diff(wsap_git *repo, const char *path, bool stag
     return WSAP_GIT_ERR_IO;
 }
 
+static int add_text_block(const git_diff_delta *delta, const git_diff_hunk *hunk, void *data)
+{
+    (void)delta;
+    /* An empty range names the line before it, and any other its first line. */
+    uint32_t old_start = (uint32_t)hunk->old_start - (hunk->old_lines ? 1u : 0u);
+    uint32_t new_start = (uint32_t)hunk->new_start - (hunk->new_lines ? 1u : 0u);
+    return wsap_diff_file_add_block(data, old_start, (uint32_t)hunk->old_lines,
+                                    new_start, (uint32_t)hunk->new_lines) ? 0 : GIT_EUSER;
+}
+
+wsap_git_err wsap_git_compare_text(struct wsap_diff_file *file)
+{
+    if (!file) return WSAP_GIT_ERR_INVALID;
+    wsap_diff_file_reset(file);
+    git_diff_options opts;
+    (void)git_diff_options_init(&opts, GIT_DIFF_OPTIONS_VERSION);
+    /* Without context, each hunk is one run of changed lines. */
+    opts.context_lines = 0;
+    opts.flags = GIT_DIFF_FORCE_TEXT;
+    const struct wsap_diff_side *old = &file->sides[0], *new = &file->sides[1];
+    int rc = git_diff_buffers(old->text ? old->text : "", old->length, NULL,
+                              new->text ? new->text : "", new->length, NULL,
+                              &opts, NULL, NULL, add_text_block, NULL, file);
+    if (rc) {
+        wsap_diff_file_reset(file);
+        return rc == GIT_EUSER ? WSAP_GIT_ERR_NOMEM : WSAP_GIT_ERR_IO;
+    }
+    wsap_diff_file_finish(file);
+    return WSAP_GIT_OK;
+}
+
 static void hash_file_state(uint64_t *hash, const char *dir, const char *name)
 {
     strbuf path = {0};
@@ -2831,6 +2862,8 @@ wsap_git_err wsap_git_load_file_diff(wsap_git *r, const char *p, bool s, struct 
 { (void)r; (void)p; (void)s; if (d) *d = (struct wsap_diff){0}; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_load_commit_diff(wsap_git *r, const char *h, struct wsap_diff *d)
 { (void)r; (void)h; if (d) *d = (struct wsap_diff){0}; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_compare_text(struct wsap_diff_file *f)
+{ (void)f; return WSAP_GIT_ERR_UNSUPPORTED; }
 uint64_t wsap_git_change_stamp(wsap_git *r, const char *p)
 { (void)r; (void)p; return 0; }
 wsap_git_err wsap_git_list_stashes(wsap_git *r, wsap_git_stash **s, size_t *c)

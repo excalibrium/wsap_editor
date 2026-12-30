@@ -13,6 +13,7 @@ ui_src = files(
     'git_blame.c',
     'git_history.c',
     'icons.c',
+    'inline_changes.c',
     'modals.c',
     'symbol_picker.c',
     'mono.c',

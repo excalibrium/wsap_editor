@@ -26,7 +26,6 @@ The earlier audit classified seven actions as no-ops and ten as partial. The sev
 | Action or feature | Limitation |
 |---|---|
 | `editor::OpenSelectionsInMultibuffer`, `ExpandExcerpts`, `OpenExcerpts`, `OpenExcerptsSplit` | The selection copy and Git hunk views do not maintain live excerpts linked to their source documents. |
-| `editor::ExpandAllDiffHunks` | Refreshes gutter hunks and reports the count rather than expanding inline diffs. |
 | `workspace::NewWindow` | Starts another process using Linux `/proc/self/exe`. Windows do not share an editing session or support dragging tabs between processes. |
 | `zed::Hide`, `zed::HideOthers` | Both request window minimization. Neither implements macOS application hiding. |
 | `zed::Extensions` | Supports selected data formats and local tooling, not a general extension host. No JavaScript activation, marketplace client for snippets, or arbitrary extension commands. |

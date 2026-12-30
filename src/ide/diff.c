@@ -1,8 +1,11 @@
 #include "ide/diff.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "editor/syntax.h"
 
 /* Comparing words is quadratic in the number of differences. Larger blocks
  * keep their line colors only. */
@@ -13,6 +16,8 @@
 #define WORD_MIN_COMMON_PERCENT 30u
 /* Git looks for a heading over any distance. A bound keeps repainting fast. */
 #define HEADING_SCAN_LIMIT 4096u
+/* Larger files show without syntax colors. */
+#define PARSE_LIMIT (2u * 1024u * 1024u)
 
 static void words_free(struct wsap_diff_words *words)
 {
@@ -20,6 +25,20 @@ static void words_free(struct wsap_diff_words *words)
     free(words->spans[0]);
     free(words->spans[1]);
     free(words);
+}
+
+void wsap_diff_blocks_free(struct wsap_diff_block *blocks, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) words_free(blocks[i].words);
+    free(blocks);
+}
+
+void wsap_diff_file_reset(struct wsap_diff_file *file)
+{
+    wsap_diff_blocks_free(file->blocks, file->block_count);
+    file->blocks = NULL;
+    file->block_count = file->block_cap = 0;
+    wsap_diff_file_finish(file);
 }
 
 void wsap_diff_file_clear(struct wsap_diff_file *file)
@@ -30,8 +49,7 @@ void wsap_diff_file_clear(struct wsap_diff_file *file)
         free(file->sides[side].text);
         free(file->sides[side].starts);
     }
-    for (size_t i = 0; i < file->block_count; ++i) words_free(file->blocks[i].words);
-    free(file->blocks);
+    wsap_diff_blocks_free(file->blocks, file->block_count);
     *file = (struct wsap_diff_file){0};
 }
 
@@ -406,6 +424,40 @@ const struct wsap_diff_words *wsap_diff_block_words(struct wsap_diff_file *file,
     free(a);
     free(b);
     return words;
+}
+
+const struct wsap_diff_span *wsap_diff_line_words(struct wsap_diff_file *file, size_t block, int side,
+                                                  uint32_t line, size_t *count)
+{
+    *count = 0;
+    const struct wsap_diff_words *words = wsap_diff_block_words(file, block);
+    if (!words) return NULL;
+    const struct wsap_diff_span *spans = words->spans[side];
+    size_t low = 0, high = words->counts[side];
+    while (low < high) {
+        size_t middle = low + (high - low) / 2;
+        if (spans[middle].line < line) low = middle + 1;
+        else high = middle;
+    }
+    while (low + *count < words->counts[side] && spans[low + *count].line == line) ++*count;
+    return *count ? spans + low : NULL;
+}
+
+struct wsap_syntax *wsap_diff_file_parse(const struct wsap_diff_file *file, int side)
+{
+    const struct wsap_diff_side *text = &file->sides[side];
+    if (text->length > PARSE_LIMIT) return NULL;
+    size_t length = 0;
+    const char *line = wsap_diff_side_line(text, 0, &length);
+    char first[256];
+    snprintf(first, sizeof(first), "%.*s", (int)(length < sizeof(first) ? length : sizeof(first) - 1),
+             line ? line : "");
+    struct wsap_syntax *syntax = wsap_syntax_create(wsap_lang_detect(file->paths[side], first));
+    if (syntax && !wsap_syntax_parse(syntax, text->text, text->length)) {
+        wsap_syntax_destroy(syntax);
+        syntax = NULL;
+    }
+    return syntax;
 }
 
 uint32_t wsap_diff_side_heading(const struct wsap_diff_side *side, uint32_t line)

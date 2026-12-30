@@ -961,6 +961,13 @@ void wsap_ide_refresh_git_for_active(wsap_ide *ide);
  * repository_changed to clear cached annotations on hidden tabs as well. */
 void wsap_ide_refresh_git_views(wsap_ide *ide, bool repository_changed);
 
+/* Shows the removed lines of the change at a zero-based line of ev above its
+ * new lines, or hides them again. Shows a message if there is no change. */
+void wsap_ide_toggle_inline_change(wsap_ide *ide, wsap_editor_view *ev, uint32_t line);
+
+/* Does the same for every change of ev. Hides them only if all are open. */
+void wsap_ide_toggle_all_inline_changes(wsap_ide *ide, wsap_editor_view *ev);
+
 /* Opens or closes the inline Find and Replace bar for pane (active pane when NULL). */
 void wsap_ide_pane_set_search_open(struct wsap_ide *ide, struct wsap_pane *pane,
                                    bool open, bool show_replace,

@@ -2566,6 +2566,11 @@ static void sync_editor_settings(const wsap_ide *ide, wsap_editor_view *ev)
                                                WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+static void editor_on_change_click_cb(void *ud, wsap_editor_view *ev, uint32_t line)
+{
+    wsap_ide_toggle_inline_change(ud, ev, line);
+}
+
 static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
 {
     wsap_editor_view_set_font(ev, ide->settings.buffer_font_family, ide->settings.buffer_font_size);
@@ -2578,6 +2583,7 @@ static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
     ev->on_open_commit_diff = editor_on_open_commit_diff_cb;
     ev->on_open_url = editor_on_open_url_cb;
     ev->on_caret_line_changed = editor_on_caret_line_cb;
+    ev->on_change_click = editor_on_change_click_cb;
     ev->cb_ud = ide;
     ev->caret.window_inactive = &ide->window_inactive;
     wsap_editor_view_set_completion_trigger_cb(ev, editor_on_completion_trigger_cb, ide);
@@ -4636,6 +4642,7 @@ static bool bind_editor_path(wsap_ide *ide, wsap_tab *target, char *new_path, ch
 {
     bool had_reports = unbind_language_server(ide, target);
     clear_editor_git_state(target);
+    wsap_editor_view_set_change_base(target->editor, NULL);
     target->disk_conflict = editor_document_disk_changed(target->editor->doc);
     free(target->untitled_root);
     target->untitled_root = NULL;
@@ -5699,22 +5706,76 @@ bool wsap_ide_handle_key(wsap_ide *ide, const wui_tk_key_event *ev)
     return false;
 }
 
+static void refresh_editor_diff(wsap_ide *ide, wsap_editor_view *ev);
+
+/* Returns the path of an editor within the open repository, or NULL. */
+static const char *editor_git_path(const wsap_ide *ide, const wsap_editor_view *ev)
+{
+    const char *path = editor_document_path(ev->doc);
+    const char *wd = wsap_git_workdir(ide->git);
+    if (!path || !wd || (*path == '/' && !path_is_same_or_descendant(wd, path))) return NULL;
+    if (*path == '/') {
+        path += strlen(wd);
+        while (*path == '/') path++;
+    }
+    return path;
+}
+
+/* Gives the editor the Git version of its file, for the changes that it shows
+ * between its lines. Stores why it cannot in reason. */
+static bool load_inline_changes(wsap_ide *ide, wsap_editor_view *ev, const char **reason)
+{
+    const char *path = editor_git_path(ide, ev);
+    struct wsap_diff diff = {0};
+    *reason = "No changes in this file";
+    if (!path) return false;
+    if (wsap_git_load_file_diff(ide->git, path, false, &diff) != WSAP_GIT_OK) {
+        *reason = "Cannot read the changes of this file";
+        return false;
+    }
+    bool ok = false;
+    if (diff.file_count && diff.files[0].omission != WSAP_DIFF_SHOWN)
+        *reason = diff.files[0].omission == WSAP_DIFF_BINARY ? "Git treats this file as binary"
+                                                             : "This file is too large to compare";
+    else if (diff.file_count) ok = wsap_editor_view_set_change_base(ev, &diff.files[0]);
+    wsap_diff_clear(&diff);
+    return ok;
+}
+
+static bool prepare_inline_changes(wsap_ide *ide, wsap_editor_view *ev)
+{
+    const char *reason;
+    if (ev->changes || load_inline_changes(ide, ev, &reason)) return true;
+    refresh_editor_diff(ide, ev);
+    wsap_ide_show_toast(ide, reason, NULL);
+    return false;
+}
+
+void wsap_ide_toggle_inline_change(wsap_ide *ide, wsap_editor_view *ev, uint32_t line)
+{
+    if (!ide || !ev || !ev->doc || !prepare_inline_changes(ide, ev)) return;
+    if (!wsap_editor_view_toggle_change(ev, line)) wsap_ide_show_toast(ide, "No change on this line", NULL);
+}
+
+void wsap_ide_toggle_all_inline_changes(wsap_ide *ide, wsap_editor_view *ev)
+{
+    if (!ide || !ev || !ev->doc || !prepare_inline_changes(ide, ev)) return;
+    if (!wsap_editor_view_toggle_all_changes(ev)) wsap_ide_show_toast(ide, "No changes in this file", NULL);
+}
+
 static void refresh_editor_diff(wsap_ide *ide, wsap_editor_view *ev)
 {
     if (!ev || !ev->doc) return;
-    const char *path = editor_document_path(ev->doc);
-    const char *wd = wsap_git_workdir(ide->git);
-    if (!path || !wd || (*path == '/' && !path_is_same_or_descendant(wd, path))) {
+    const char *rel = editor_git_path(ide, ev);
+    const char *reason;
+    if (ev->changes && load_inline_changes(ide, ev, &reason)) return;
+    if (ev->changes) wsap_editor_view_set_change_base(ev, NULL);
+    if (!rel) {
         if (ev->diff_hunks.count) {
             wsap_diff_hunks_clear(&ev->diff_hunks);
             wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
         return;
-    }
-    const char *rel = path;
-    if (*path == '/') {
-        rel += strlen(wd);
-        while (*rel == '/') rel++;
     }
     wsap_diff_hunks_clear(&ev->diff_hunks);
     wsap_git_diff diff = { 0 };

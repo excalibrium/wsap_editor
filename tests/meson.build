@@ -83,6 +83,7 @@ ui_test_src = files(
     'ui/panels_test.c',
     'ui/panes_test.c',
     'ui/indent_guide_test.c',
+    'ui/inline_changes_test.c',
     'ui/popup_test.c',
     'ui/project_search_test.c',
     'ui/save_test.c',

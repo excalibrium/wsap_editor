@@ -126,6 +126,8 @@ typedef void (*wsap_vim_cmd_cb)(void *ud, enum wsap_vim_action_kind action, uint
 
 struct wsap_editor_paint_cache;
 struct wsap_editor_view;
+struct wsap_diff_file;
+struct wsap_inline_changes;
 
 /* One line of a view of changes. Copying a selection of several rows leaves
  * out the kinds from WSAP_ROW_FILLER on. */
@@ -181,6 +183,8 @@ typedef struct wsap_editor_view {
     struct wsap_breakpoints breakpoints;
     struct wsap_inlay_hints inlay_hints;
     struct wsap_diff_hunks diff_hunks;
+    /* Changes shown between the lines. NULL while all of them are closed. */
+    struct wsap_inline_changes *changes;
     struct wsap_blame_info blame;
     uint64_t blame_revision;
     struct wsap_snippets snippets;
@@ -357,6 +361,7 @@ typedef struct wsap_editor_view {
     bool lightbulb_visible;
     bool lightbulb_hover;
     int gutter_hover_line;
+    bool gutter_hover_change; /* The pointer is on the change bar of that line. */
     wsap_code_action_click_cb on_code_action_click;
     void *code_action_ud;
 
@@ -437,6 +442,8 @@ typedef struct wsap_editor_view {
     void (*on_change)(void *ud, struct wsap_editor_view *ev);
     void (*on_context_menu)(void *ud, struct wsap_editor_view *ev, wui_tk_vec2i pos);
     void (*on_breakpoint_toggle)(void *ud, struct wsap_editor_view *ev, uint32_t line);
+    /* Runs when the user clicks the change bar beside line. */
+    void (*on_change_click)(void *ud, struct wsap_editor_view *ev, uint32_t line);
     void (*on_hover_request)(void *ud, struct wsap_editor_view *ev,
                              uint32_t line, uint32_t col, uint64_t off,
                              uint64_t word_start, uint64_t word_end);
@@ -641,6 +648,21 @@ void wsap_editor_view_set_code_action_cb(struct wsap_editor_view *ev,
  * when no diagnostic exists on that line. No-op if ev is NULL. */
 void wsap_editor_view_set_has_code_actions(struct wsap_editor_view *ev,
                                            bool has_actions);
+
+/* Sets the Git version behind the changes that the view can show between its
+ * lines, and keeps open changes open. Takes the contents of file and leaves it
+ * empty. NULL closes every change and leaves the change bars as they are.
+ * Returns false on allocation failure. */
+bool wsap_editor_view_set_change_base(struct wsap_editor_view *ev, struct wsap_diff_file *file);
+
+/* Opens the change at a zero-based line, or closes it if it is open. Needs a
+ * base, which it releases with the last open change. Returns false if the line
+ * has no change. */
+bool wsap_editor_view_toggle_change(struct wsap_editor_view *ev, uint32_t line);
+
+/* Opens every change, or closes them if all are open. Returns the number of
+ * changes. Needs a base, as wsap_editor_view_toggle_change does. */
+size_t wsap_editor_view_toggle_all_changes(struct wsap_editor_view *ev);
 
 /* Replaces LSP-supplied expandable fold range candidates with copies of cands,
  * discarding entries where end_line <= start_line. Passing NULL or count 0

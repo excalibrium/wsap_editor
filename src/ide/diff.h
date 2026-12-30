@@ -58,6 +58,8 @@ struct wsap_diff_block {
     struct wsap_diff_words *words; /* Filled on first use. */
 };
 
+struct wsap_syntax;
+
 struct wsap_diff_file {
     char *paths[2]; /* Repository-relative. Equal unless renamed or copied. */
     enum wsap_diff_status status;
@@ -100,6 +102,12 @@ void wsap_diff_clear(struct wsap_diff *diff);
 /* Releases everything owned by file and resets it to zero. */
 void wsap_diff_file_clear(struct wsap_diff_file *file);
 
+/* Removes every block of file, so that its sides can be compared again. */
+void wsap_diff_file_reset(struct wsap_diff_file *file);
+
+/* Releases an array of blocks with their words. */
+void wsap_diff_blocks_free(struct wsap_diff_block *blocks, size_t count);
+
 /* Takes ownership of text, a malloc() allocation of length bytes, and indexes
  * its lines. Frees text and returns false on allocation failure. */
 bool wsap_diff_side_set(struct wsap_diff_side *side, char *text, size_t length);
@@ -121,14 +129,25 @@ bool wsap_diff_file_add_block(struct wsap_diff_file *file, uint32_t old_start, u
 void wsap_diff_file_finish(struct wsap_diff_file *file);
 
 /* Finds the changes between the lines of both sides, including their line
- * endings, adds a block for each, and finishes the file. Sides that differ a lot give one large block. Call on
- * a file without blocks. Returns false on allocation failure. */
+ * endings, adds a block for each, and finishes the file. Sides that differ a
+ * lot give one large block. Call on a file without blocks. Returns false on
+ * allocation failure. */
 bool wsap_diff_file_compare(struct wsap_diff_file *file);
 
 /* Returns the changed words of a block, computing them on first use. The
  * result has no spans when one side is empty, or when the sides have too
  * little in common. Borrowed from the block. NULL on allocation failure. */
 const struct wsap_diff_words *wsap_diff_block_words(struct wsap_diff_file *file, size_t block);
+
+/* Returns the changed words of a block on one line of a side, and stores their
+ * count. Borrowed from the block until its file changes. */
+const struct wsap_diff_span *wsap_diff_line_words(struct wsap_diff_file *file, size_t block, int side,
+                                                  uint32_t line, size_t *count);
+
+/* Parses one side for syntax colors, choosing the language from its path and
+ * first line. Returns NULL if the side is too large or on failure. Release it
+ * with wsap_syntax_destroy. */
+struct wsap_syntax *wsap_diff_file_parse(const struct wsap_diff_file *file, int side);
 
 /* Returns the line of new text that names the function or section enclosing
  * a zero-based line, or WSAP_DIFF_NONE. Uses the default rule of Git. */

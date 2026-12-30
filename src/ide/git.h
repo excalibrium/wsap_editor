@@ -176,6 +176,10 @@ void wsap_git_diff_free(wsap_git_diff *diff);
 wsap_git_err wsap_git_load_file_diff(wsap_git *repo, const char *path, bool staged,
                                      struct wsap_diff *out);
 
+/* Compares both sides of file as Git does and adds a block for each change.
+ * Replaces the blocks of file. Needs no repository. */
+wsap_git_err wsap_git_compare_text(struct wsap_diff_file *file);
+
 /* Returns a value that differs after the file at path, the index, or HEAD
  * changes. Reads file metadata only, so callers can poll it. */
 uint64_t wsap_git_change_stamp(wsap_git *repo, const char *path);

@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include "../test_support.h"
 
 #include "editor/document.h"
@@ -57,13 +59,6 @@ static wui_tk_widget *find_button(wui_tk_widget *root, const char *text)
         if (found) return found;
     }
     return NULL;
-}
-
-static char *document_text(const wsap_editor_view *editor)
-{
-    char *text = editor_text_dup(editor_document_text(editor->doc), NULL);
-    assert(text);
-    return text;
 }
 
 /* Writes each row as "kind old new text", with the kinds " +-~>#!". */

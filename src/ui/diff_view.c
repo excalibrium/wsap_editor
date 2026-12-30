@@ -13,8 +13,6 @@
 
 /* Hiding a single line would not save any room. */
 #define DIFF_MIN_HIDDEN 2u
-/* Colors need a parse of the whole file. */
-#define DIFF_PARSE_LIMIT (2u * 1024u * 1024u)
 
 /* One line of the view. Both columns have the same rows. */
 struct diff_row {
@@ -717,41 +715,20 @@ static size_t describe_spans(void *ud, const wsap_editor_view *editor, uint32_t 
     const struct diff_row *row = &view->rows.items[line];
     int side = row->block == WSAP_DIFF_NONE ? -1 : row_side(view, row, editor_index(view, editor));
     if (side < 0) return 0;
-    const struct wsap_diff_words *words = wsap_diff_block_words(&view->diff.files[row->file], row->block);
-    if (!words) return 0;
-    const struct wsap_diff_span *spans = words->spans[side];
-    size_t low = 0, high = words->counts[side];
-    while (low < high) {
-        size_t middle = low + (high - low) / 2;
-        if (spans[middle].line < row->lines[side]) low = middle + 1;
-        else high = middle;
-    }
-    size_t count = 0;
-    for (; low < words->counts[side] && spans[low].line == row->lines[side] && count < max; ++low)
-        out[count++] = (struct wsap_row_span){ spans[low].start, spans[low].end };
+    size_t found, count = 0;
+    const struct wsap_diff_span *words = wsap_diff_line_words(&view->diff.files[row->file], row->block, side,
+                                                              row->lines[side], &found);
+    for (; count < found && count < max; ++count)
+        out[count] = (struct wsap_row_span){ words[count].start, words[count].end };
     return count;
 }
 
 static const struct wsap_syntax *file_syntax(struct wsap_diff_view *view, uint32_t index, int side)
 {
     struct file_state *state = &view->files[index];
-    const struct wsap_diff_file *file = &view->diff.files[index];
-    const struct wsap_diff_side *text = &file->sides[side];
-    if (state->parsed[side]) return state->syntax[side];
+    if (!state->parsed[side]) state->syntax[side] = wsap_diff_file_parse(&view->diff.files[index], side);
     state->parsed[side] = true;
-    if (text->length > DIFF_PARSE_LIMIT) return NULL;
-    size_t length;
-    const char *line = wsap_diff_side_line(text, 0, &length);
-    char first[256];
-    snprintf(first, sizeof(first), "%.*s", (int)(length < sizeof(first) ? length : sizeof(first) - 1),
-             line ? line : "");
-    struct wsap_syntax *syntax = wsap_syntax_create(wsap_lang_detect(file->paths[side], first));
-    if (syntax && !wsap_syntax_parse(syntax, text->text, text->length)) {
-        wsap_syntax_destroy(syntax);
-        syntax = NULL;
-    }
-    state->syntax[side] = syntax;
-    return syntax;
+    return state->syntax[side];
 }
 
 static size_t header_tokens(const struct wsap_diff_file *file, struct wsap_tok *out, size_t max)

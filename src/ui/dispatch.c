@@ -3760,12 +3760,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_EDITOR_TOGGLE_SELECTED_DIFF_HUNKS: {
-        char rel[PATH_MAX];
-        if (git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
-            wsap_ide_open_git_diff(ide, rel, false);
-        } else {
-            wsap_ide_show_toast(ide, "No diff hunks for active buffer", NULL);
-        }
+        const wsap_tab *shown = wsap_ide_active_tab(ide);
+        wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        if (ev && !(shown && shown->diff_view)) wsap_ide_toggle_inline_change(ide, ev, cursor_line(ev));
         return true;
     }
     case WSAP_ACT_EDITOR_EXPAND_ALL_DIFF_HUNKS: {
@@ -3774,12 +3771,8 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             wsap_diff_view_toggle_unchanged(shown->diff_view);
             return true;
         }
-        wsap_ide_refresh_git_for_active(ide);
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        char msg[96];
-        snprintf(msg, sizeof(msg), "%zu diff hunk(s) loaded",
-                 ev ? ev->diff_hunks.count : 0u);
-        wsap_ide_show_toast(ide, msg, NULL);
+        if (ev) wsap_ide_toggle_all_inline_changes(ide, ev);
         return true;
     }
     case WSAP_ACT_EDITOR_BLAME_HOVER: {
