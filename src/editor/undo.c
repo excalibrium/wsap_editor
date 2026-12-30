@@ -208,6 +208,24 @@ static bool group_add(struct editor_group *group, uint64_t offset,
     return true;
 }
 
+/* Moves the changes of more to the end of group. Changes neither on failure. */
+static bool group_append(struct editor_group *group, struct editor_group *more)
+{
+    if (more->count > INT_MAX - group->count) return false;
+    int count = group->count + more->count;
+    if (count > group->capacity) {
+        struct editor_change *grown = realloc(group->changes, (size_t)count * sizeof(*grown));
+        if (!grown) return false;
+        group->changes = grown;
+        group->capacity = count;
+    }
+    memcpy(group->changes + group->count, more->changes, (size_t)more->count * sizeof(*more->changes));
+    group->count = count;
+    free(more->changes);
+    *more = (struct editor_group){0};
+    return true;
+}
+
 /* Returns true when an edit continues the run of `group`. */
 static bool change_joins(const struct editor_group *group, enum editor_edit_kind kind,
                          uint64_t offset, uint64_t remove_length,
@@ -425,36 +443,22 @@ bool editor_undo_replace(struct editor_undo *undo, struct editor_text *text,
     return true;
 }
 
-/* Reports the text range that `group` covers after an undo or a redo. */
+/* Reports the text range that `group` covers after an undo or a redo. Each
+ * change has an offset in the text that the change before it leaves. */
 static struct editor_edit_range group_range(const struct editor_group *group,
                                             bool undo)
 {
-    uint64_t start = group->changes[0].offset;
-    uint64_t insert = 0;
-    uint64_t remove = 0;
-    /* Command offsets refer to the pre-edit text. The range spans all
-     * unchanged gaps between the outermost replacements. */
-    if (group->kind == EDITOR_EDIT_COMMAND && group->count > 1) {
-        start = group->changes[group->count - 1].offset;
-        uint64_t length = group->changes[0].offset - start + group->changes[0].remove_length;
-        if (!undo) {
-            for (int i = 0; i < group->count; ++i)
-                length = length - group->changes[i].remove_length + group->changes[i].insert_length;
-        }
-        return (struct editor_edit_range){start, length};
-    }
+    uint64_t start = 0, end = 0;
     for (int i = 0; i < group->count; i++) {
-        const struct editor_change *change = &group->changes[i];
-        if (group->kind == EDITOR_EDIT_DELETE && change->offset < start) {
-            start = change->offset;
-        }
-        insert += change->insert_length;
-        remove += change->remove_length;
+        const struct editor_change *change = &group->changes[undo ? group->count - 1 - i : i];
+        uint64_t remove = undo ? change->insert_length : change->remove_length;
+        uint64_t insert = undo ? change->remove_length : change->insert_length;
+        uint64_t last = change->offset + remove;
+        if (!i || change->offset < start) start = change->offset;
+        if (!i || last > end) end = last;
+        end = end - remove + insert;
     }
-    return (struct editor_edit_range){
-        .offset = start,
-        .length = undo ? remove : insert,
-    };
+    return (struct editor_edit_range){ .offset = start, .length = end - start };
 }
 
 static bool apply_group_undo(const struct editor_group *group, struct editor_text *text)
@@ -578,6 +582,36 @@ void editor_undo_break(struct editor_undo *undo)
         return;
     }
     undo->nodes[undo->current].group.closed = true;
+}
+
+size_t editor_undo_mark(struct editor_undo *undo)
+{
+    editor_undo_break(undo);
+    return undo ? undo->count : 0u;
+}
+
+void editor_undo_join(struct editor_undo *undo, size_t mark)
+{
+    if (!undo) return;
+    editor_undo_break(undo);
+    if (undo->saved >= 0 && undo->saved < undo->current && (size_t)undo->saved >= mark)
+        mark = (size_t)undo->saved + 1u;
+    size_t last = (size_t)undo->current;
+    if (!mark || last + 1u != undo->count) return;
+    for (size_t i = mark + 1u; i <= last; ++i)
+        if (undo->nodes[i].parent_id != (int32_t)i - 1) return;
+    while (last > mark) {
+        struct editor_undo_node *node = &undo->nodes[last], *before = node - 1;
+        if (!group_append(&before->group, &node->group)) return;
+        before->group.kind = EDITOR_EDIT_COMMAND;
+        before->group.closed = true;
+        before->active_child = -1;
+        before->child_count = 0u;
+        update_node_label(before);
+        undo->count = last--;
+        undo->current = (int32_t)last;
+        if (undo->saved == (int32_t)last + 1) undo->saved = (int32_t)last;
+    }
 }
 
 bool editor_undo_can_undo(const struct editor_undo *undo)

@@ -46,6 +46,22 @@ const struct editor_text *editor_document_text(const struct editor_document *doc
 void editor_document_set_snippets(struct editor_document *document,
                                   struct wsap_snippets *snippets);
 
+/* Byte offsets that stay at the same text while edits, undos, and redos move
+ * it. The first `stay` offsets remain before text inserted at them, the others
+ * move after it. A load can leave an offset beyond the end of the text. */
+struct editor_marks {
+    uint64_t *offsets; /* Borrowed. */
+    size_t count;
+    size_t stay;
+    struct editor_document *document; /* Owned by editor_document_track. */
+    struct editor_marks *next;
+};
+
+/* Tracks the borrowed marks in document instead of their current one. NULL
+ * stops this, which must happen before marks goes away. The document can go
+ * away first. */
+void editor_document_track(struct editor_document *document, struct editor_marks *marks);
+
 /* How the file holds the text. The document text stays UTF-8, and a save
  * converts it back. A load sets it from the byte order mark or the bytes. */
 struct editor_encoding_info editor_document_encoding(const struct editor_document *document);
@@ -70,6 +86,10 @@ bool editor_document_delete(struct editor_document *document, uint64_t offset,
 
 /* Ends the current undo group. Call it before a command that is not typing. */
 void editor_document_break_undo(struct editor_document *document);
+/* Ends the current undo group and returns a mark for editor_document_join_undo,
+ * which makes the edits since then one undo step. */
+size_t editor_document_mark_undo(struct editor_document *document);
+void editor_document_join_undo(struct editor_document *document, size_t mark);
 bool editor_document_undo(struct editor_document *document,
                           struct editor_edit_range *range);
 bool editor_document_redo(struct editor_document *document,

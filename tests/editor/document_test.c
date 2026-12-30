@@ -743,10 +743,35 @@ static void test_lossy_load_refuses_save(const char *directory)
     unlink(path);
 }
 
+static void test_marks(void)
+{
+    struct editor_document *document = editor_document_create();
+    assert(document && editor_document_insert(document, 0, "one two three", 13));
+    uint64_t at[] = {4, 0, 4, 6, 13}, other[] = {13};
+    struct editor_marks marks = {.offsets = at, .count = 5, .stay = 1};
+    struct editor_marks more = {.offsets = other, .count = 1};
+    editor_document_track(document, &marks);
+    editor_document_track(document, &more);
+    editor_document_break_undo(document);
+    assert(editor_document_replace(document, 4, 3, "2", 1));
+    assert(at[1] == 0 && at[2] == 4 && at[3] == 4 && at[4] == 11 && other[0] == 11);
+    editor_document_break_undo(document);
+    assert(editor_document_insert(document, 4, "xx", 2));
+    assert(at[0] == 4 && at[2] == 6 && at[4] == 13);
+    assert(editor_document_undo(document, NULL) && at[0] == 4 && at[2] == 4);
+    assert(editor_document_undo(document, NULL) && at[2] == 4 && at[4] == 13);
+    assert(editor_document_redo(document, NULL) && at[4] == 11);
+    editor_document_track(NULL, &marks);
+    assert(editor_document_delete(document, 0, 11) && at[4] == 11 && other[0] == 0);
+    editor_document_destroy(document);
+    assert(!more.document && !more.next);
+}
+
 int main(void)
 {
     char directory[PATH_MAX];
     test_temp_dir_create(directory, sizeof(directory), "editor-document");
+    test_marks();
     test_snapshot();
     test_save_and_reload(directory);
     test_crlf_round_trip(directory);
