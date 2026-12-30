@@ -109,7 +109,7 @@
 .ide-tab:hover { background: var(--control-hover-bg); color: var(--fg); }
 .ide-tab:active { background: var(--control-active-bg); color: var(--fg); }
 .ide-tab.active { background: var(--editor-bg); color: var(--fg); border-color: var(--accent); }
-.ide-tab-close, .ide-term-tab-close { background: transparent; border-width: 0; color: var(--muted); padding: 0; width: 20px; height: 20px; border-radius: 4px; transition-duration: 120ms; }
+.ide-tab-close, .ide-term-tab-close { background: transparent; border-width: 0; border-color: transparent; color: var(--muted); padding: 0; width: 20px; height: 20px; border-radius: 4px; transition-duration: 120ms; }
 .ide-tab-close:hover, .ide-term-tab-close:hover { background: var(--control-hover-bg); color: var(--fg); }
 .ide-tab-close:active, .ide-term-tab-close:active { background: var(--control-active-bg); }
 .ide-tab-dirty { width: 8px; height: 8px; margin-left: 2px; margin-right: 2px; border-radius: 4px; background: transparent; flex-shrink: 0; }
@@ -174,7 +174,7 @@
 .ide-call-location { color: var(--muted); font-family: var(--buffer-family); font-size: 12px; min-width: 0; max-width: 48%; }
 .ide-tree-hdr { flex-direction: row; align-items: center; width: grow; min-height: 28px; flex-shrink: 0; overflow-x: auto; overflow-y: hidden; padding: 0 6px 0 10px; gap: 2px; background: var(--panel); border-color: var(--border); border-bottom-width: 1px; }
 .ide-tree-title { color: var(--fg); width: grow; min-width: 0; }
-.ide-icon-btn { width: 24px; height: 24px; padding: 0; flex-shrink: 0; background: transparent; border-width: 0; color: var(--muted); border-radius: 5px; transition-duration: 120ms; }
+.ide-icon-btn { width: 24px; height: 24px; padding: 0; flex-shrink: 0; background: transparent; border-width: 0; border-color: transparent; color: var(--muted); border-radius: 5px; transition-duration: 120ms; }
 .tool-strip .ide-icon-btn { width: 22px; }
 .ide-titlebar .ide-icon-btn { width: 26px; height: 26px; color: var(--fg); }
 .ide-statusbar .ide-icon-btn { width: 22px; height: 20px; }

@@ -113,10 +113,30 @@ static void test_button(wsap_icon_cache *cache)
     wui_tk_image_ref chevron;
     assert(wsap_icon_cache_get(cache, WSAP_ICON_CHEVRON_RIGHT, wui_tk_rgb(255, 255, 255), 16, &chevron));
     assert(scene.cpu_image_count == 1 && scene.cpu_images[0].pixels == chevron.pixels);
-    wui_tk_widget_focus(widget);
+    assert(!widget->style.bg_color.a && !widget->style.border_color.a);
+    uint32_t idle_ops = scene.op_count;
+    wui_tk_surface_tick(&surface, 1000);
+    wui_tk_ui_event move = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION,
+        .pos = { widget->bounds.x + 5, widget->bounds.y + 5 },
+    }, 1000);
+    wui_tk_surface_dispatch(&surface, &move);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_surface_tick(&surface, 1200);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(widget->style.bg_color.a && scene.op_count > idle_ops);
+    assert(scene.cpu_image_count == 1 && scene.cpu_images[0].pixels == chevron.pixels);
+    uint32_t hover_ops = scene.op_count;
+    wui_tk_ui_event tab = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_TAB, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1201);
+    assert(wui_tk_surface_dispatch(&surface, &tab));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE);
+    assert(scene.op_count > hover_ops);
     wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
         .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS,
-    }, 1);
+    }, 1202);
     assert(wui_tk_surface_dispatch(&surface, &enter));
     assert(clicks == 1);
     wsap_icon_set_button(cache, button, WSAP_ICON_NONE);

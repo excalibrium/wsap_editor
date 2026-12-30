@@ -367,14 +367,21 @@ static void paint_icon_button(const wui_tk_widget *widget, wui_tk_paint_context 
         return;
     }
 
-    wui_tk_paint_box_style style = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
-    if (!wui_tk_paint_box(paint, box, &style, NULL)) return;
-    wui_tk_color fg = widget->style.has_flags & WUI_TK_CSS_HAS_TEXT_COLOR
-        ? widget->style.text_color : wui_tk_rgb(255, 255, 255);
-    fg = wui_tk_color_opacity(fg, wui_tk_css_effective_opacity(&widget->style));
+    /* Idle toolbar buttons have transparent backgrounds and borders. Resolve
+     * the rounded box only when the current transition can paint it. */
+    const wui_tk_css_style *css = &widget->style;
+    bool bordered = false;
+    if (((css->has_flags & WUI_TK_CSS_HAS_BG_COLOR) && css->bg_color.a) ||
+        ((css->has_flags & WUI_TK_CSS_HAS_BORDER_COLOR) && css->border_color.a)) {
+        wui_tk_paint_box_style style = wui_tk_paint_box_style_of(css, &widget->style_scale);
+        if (!wui_tk_paint_box(paint, box, &style, NULL)) return;
+        bordered = style.border_width && style.border_color.a;
+    }
+    wui_tk_color fg = css->has_flags & WUI_TK_CSS_HAS_TEXT_COLOR
+        ? css->text_color : wui_tk_rgb(255, 255, 255);
+    fg = wui_tk_color_opacity(fg, wui_tk_css_effective_opacity(css));
     if (!fg.a) return;
-    if ((!style.border_width || !style.border_color.a) &&
-        (wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE)) {
+    if (!bordered && (wui_tk_widget_style_pseudo(widget) & WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE)) {
         wui_tk_paint_rect_stroke(paint, box, wui_tk_max_i32(1, wui_tk_widget_px(widget, 1)), fg);
     }
 
