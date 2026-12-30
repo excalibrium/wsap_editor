@@ -85,6 +85,116 @@ static bool has_status_path(const wsap_git_status_entry *entries, size_t count,
 
 #endif
 
+#ifdef WSAP_HAS_LIBGIT2
+/* Counts the hunks Git writes, to compare with the numbers of the model. */
+static size_t count_patch_hunks(wsap_git *repo, const char *path, bool staged)
+{
+    wsap_git_diff patch;
+    assert(wsap_git_diff_file(repo, path, staged, &patch) == WSAP_GIT_OK);
+    size_t count = 0;
+    for (const char *p = patch.patch; (p = strstr(p, "\n@@ ")); ++p) ++count;
+    wsap_git_diff_free(&patch);
+    return count;
+}
+
+static void test_file_diff(const char *root)
+{
+    char dir[PATH_MAX], file[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "file-diff");
+    test_path_join(file, sizeof(file), dir, "code.c");
+    test_mkdir_p(dir);
+    run_git(dir, (const char *const[]){ "git", "init", "-b", "main", NULL });
+    run_git(dir, (const char *const[]){ "git", "config", "user.name", "Test User", NULL });
+    run_git(dir, (const char *const[]){ "git", "config", "user.email", "test@example.com", NULL });
+    wsap_git *repo = NULL;
+    assert(wsap_git_open(dir, &repo) == WSAP_GIT_OK);
+
+    /* An untracked file is one addition. */
+    test_write_string(file, "a\nb\n");
+    struct wsap_diff diff;
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(diff.file_count == 1 && diff.files[0].untracked && diff.files[0].hunk_count == 1);
+    assert(diff.files[0].status == WSAP_DIFF_FILE_ADDED && diff.additions == 2);
+    wsap_diff_clear(&diff);
+
+    char base[1024] = "", edited[1024] = "";
+    for (int i = 1; i <= 40; ++i) {
+        char line[32];
+        snprintf(line, sizeof(line), "line %d\n", i);
+        strcat(base, line);
+        /* Lines 5 and 12 have six lines between them, so Git keeps one hunk.
+         * Lines 12 and 20 have seven, which starts another. */
+        if (i == 5 || i == 12 || i == 20) snprintf(line, sizeof(line), "changed %d\n", i);
+        if (i == 30) continue;
+        strcat(edited, line);
+    }
+    test_write_string(file, base);
+    assert(wsap_git_stage_file(repo, "code.c") == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Base", false, NULL) == WSAP_GIT_OK);
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(!diff.file_count && !diff.commit);
+    wsap_diff_clear(&diff);
+
+    uint64_t stamp = wsap_git_change_stamp(repo, "code.c");
+    assert(stamp && wsap_git_change_stamp(repo, "code.c") == stamp);
+    test_write_string(file, edited);
+    assert(wsap_git_change_stamp(repo, "code.c") != stamp);
+    stamp = wsap_git_change_stamp(repo, "code.c");
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    const struct wsap_diff_file *f = &diff.files[0];
+    assert(diff.file_count == 1 && f->block_count == 4 && f->hunk_count == 3);
+    assert(f->hunk_count == count_patch_hunks(repo, "code.c", false));
+    assert(f->blocks[0].hunk == 0 && f->blocks[1].hunk == 0 && f->blocks[2].hunk == 1 && f->blocks[3].hunk == 2);
+    assert(!strcmp(f->sides[0].text, base) && !strcmp(f->sides[1].text, edited));
+    assert(f->sides[0].line_count == 40 && f->sides[1].line_count == 39);
+    assert(f->blocks[3].count[0] == 1 && f->blocks[3].count[1] == 0 && f->blocks[3].start[1] == 29);
+    assert(diff.additions == 3 && diff.deletions == 4);
+    uint64_t before = diff.patch_hash;
+    wsap_diff_clear(&diff);
+
+    /* Staging by the model's number moves exactly that change. */
+    assert(wsap_git_stage_hunk(repo, "code.c", 1) == WSAP_GIT_OK);
+    assert(wsap_git_change_stamp(repo, "code.c") != stamp);
+    assert(wsap_git_load_file_diff(repo, "code.c", true, &diff) == WSAP_GIT_OK);
+    size_t length;
+    const char *line = wsap_diff_side_line(&diff.files[0].sides[1], 19, &length);
+    assert(diff.file_count == 1 && diff.files[0].block_count == 1);
+    assert(length == 10 && !strncmp(line, "changed 20", length));
+    wsap_diff_clear(&diff);
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(diff.files[0].block_count == 3 && diff.files[0].hunk_count == 2 && diff.patch_hash != before);
+    wsap_diff_clear(&diff);
+    assert(wsap_git_unstage_hunk(repo, "code.c", 0) == WSAP_GIT_OK);
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(diff.files[0].block_count == 4 && diff.patch_hash == before);
+    wsap_diff_clear(&diff);
+
+    /* A missing final newline is a change, and bytes outside UTF-8 decode. */
+    test_write_string(file, base);
+    base[strlen(base) - 1] = 0;
+    strcat(base, " caf\xe9");
+    test_write_string(file, base);
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(!wsap_diff_side_unterminated(&diff.files[0].sides[0]));
+    assert(wsap_diff_side_unterminated(&diff.files[0].sides[1]));
+    line = wsap_diff_side_line(&diff.files[0].sides[1], 39, &length);
+    assert(!strncmp(line, "line 40 café", length) && length == strlen("line 40 café"));
+    wsap_diff_clear(&diff);
+
+    FILE *binary = fopen(file, "wb");
+    assert(binary && fwrite("\0\1\2binary\0", 1, 10, binary) == 10 && !fclose(binary));
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(diff.file_count == 1 && diff.files[0].omission == WSAP_DIFF_BINARY && !diff.files[0].block_count);
+    wsap_diff_clear(&diff);
+
+    assert(unlink(file) == 0);
+    assert(wsap_git_load_file_diff(repo, "code.c", false, &diff) == WSAP_GIT_OK);
+    assert(diff.files[0].status == WSAP_DIFF_FILE_DELETED && diff.deletions == 40 && !diff.additions);
+    wsap_diff_clear(&diff);
+    wsap_git_close(repo);
+}
+#endif
+
 int main(void)
 {
 #ifndef WSAP_HAS_LIBGIT2
@@ -162,20 +272,21 @@ int main(void)
     assert(totals.available && totals.deletions == 0 && totals.additions == 3);
     assert(wsap_git_commit_shortstat(repo, prefix, &totals) == WSAP_GIT_ERR_INVALID);
     assert(!totals.available);
-    char *details = NULL;
-    size_t length = 0;
-    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
-    assert(length == strlen(details) && strstr(details, h1));
-    assert(strstr(details, "Author: Test User <test@example.com>"));
-    assert(strstr(details, "Date:") && strstr(details, "Initial commit"));
-    assert(strstr(details, "1 file changed") && strstr(details, "hello.txt"));
-    assert(strstr(details, "+line1\n+line2\n+line3\n") && !strstr(details, "line2_mod"));
-    free(details);
+    struct wsap_diff change;
+    assert(wsap_git_load_commit_diff(repo, full, &change) == WSAP_GIT_OK);
+    assert(change.commit && !strcmp(change.commit->hash, h1) && !change.commit->parents);
+    assert(!strcmp(change.commit->author, "Test User <test@example.com>"));
+    assert(change.commit->date[0] && !strcmp(change.commit->message, "Initial commit"));
+    assert(change.file_count == 1 && change.additions == 3 && change.deletions == 0);
+    assert(change.files[0].status == WSAP_DIFF_FILE_ADDED && !strcmp(change.files[0].paths[1], "hello.txt"));
+    assert(!strcmp(change.files[0].sides[1].text, "line1\nline2\nline3\n"));
+    assert(!change.files[0].sides[0].line_count);
+    wsap_diff_clear(&change);
     assert(wsap_git_resolve_commit(repo, "0000000", full) == WSAP_GIT_ERR_INVALID);
     assert(wsap_git_resolve_commit(repo, "bad!", full) == WSAP_GIT_ERR_INVALID);
     assert(wsap_git_resolve_commit(repo, "HEAD", full) == WSAP_GIT_ERR_INVALID);
-    assert(wsap_git_commit_details(repo, prefix, &details, &length) == WSAP_GIT_ERR_INVALID);
-    assert(!details && length == 0);
+    assert(wsap_git_load_commit_diff(repo, prefix, &change) == WSAP_GIT_ERR_INVALID);
+    assert(!change.commit && !change.file_count);
 
     wsap_git_diff diff = { 0 };
     assert(wsap_git_diff_file(repo, "hello.txt", false, &diff) == WSAP_GIT_OK);
@@ -226,10 +337,14 @@ int main(void)
     assert(strcmp(h2, h2_amend) != 0);
     assert(wsap_git_commit_shortstat(repo, h2_amend, &totals) == WSAP_GIT_OK);
     assert(totals.available && totals.deletions == 1 && totals.additions == 1);
-    assert(wsap_git_commit_details(repo, h2_amend, &details, &length) == WSAP_GIT_OK);
-    assert(strstr(details, "Second commit") && strstr(details, "More detail — café"));
-    assert(strstr(details, " line1\n-line2\n+line2_v2\n line3\n"));
-    free(details);
+    assert(wsap_git_load_commit_diff(repo, h2_amend, &change) == WSAP_GIT_OK);
+    assert(!strcmp(change.commit->message, "Second commit\n\nMore detail — café"));
+    assert(change.file_count == 1 && change.files[0].block_count == 1);
+    assert(!strcmp(change.files[0].sides[0].text, "line1\nline2\nline3\n"));
+    assert(!strcmp(change.files[0].sides[1].text, "line1\nline2_v2\nline3\n"));
+    assert(change.files[0].blocks[0].start[0] == 1 && change.files[0].blocks[0].count[0] == 1);
+    assert(change.files[0].blocks[0].start[1] == 1 && change.files[0].blocks[0].count[1] == 1);
+    wsap_diff_clear(&change);
 
     wsap_git_commit_info *commits = NULL;
     size_t ccount = 0;
@@ -340,10 +455,11 @@ int main(void)
     assert(commits[0].parent_count == 2);
     assert(wsap_git_commit_shortstat(repo, commits[0].hash, &totals) == WSAP_GIT_OK);
     assert(totals.available && totals.deletions == 0 && totals.additions == 1);
-    assert(wsap_git_commit_details(repo, commits[0].hash, &details, &length) == WSAP_GIT_OK);
-    assert(strstr(details, "Merge:") && strstr(details, "diff against first parent"));
-    assert(strstr(details, "+from feature"));
-    free(details);
+    assert(wsap_git_load_commit_diff(repo, commits[0].hash, &change) == WSAP_GIT_OK);
+    assert(change.commit->parents && strlen(change.commit->parents) == 25);
+    assert(!strncmp(change.commit->parents, commits[0].parent_hashes[0], 12));
+    assert(change.file_count == 1 && !strcmp(change.files[0].sides[1].text, "from feature\n"));
+    wsap_diff_clear(&change);
     wsap_git_commits_free(commits, ccount);
 
     /* The merge and rename replaced the on-disk index outside the editor. */
@@ -351,10 +467,11 @@ int main(void)
     assert(wsap_git_commit(repo, "Rename a file", false, full) == WSAP_GIT_OK);
     assert(wsap_git_commit_shortstat(repo, full, &totals) == WSAP_GIT_OK);
     assert(totals.available && totals.deletions == 0 && totals.additions == 0);
-    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
-    assert(strstr(details, "rename from hello.txt") && strstr(details, "rename to renamed.txt"));
-    assert(!strstr(details, "scratch.tmp"));
-    free(details);
+    assert(wsap_git_load_commit_diff(repo, full, &change) == WSAP_GIT_OK);
+    assert(change.file_count == 1 && change.files[0].status == WSAP_DIFF_FILE_RENAMED);
+    assert(!strcmp(change.files[0].paths[0], "hello.txt") && !strcmp(change.files[0].paths[1], "renamed.txt"));
+    assert(!change.files[0].block_count && !change.files[0].hunk_count);
+    wsap_diff_clear(&change);
 
     test_write_string(f2, "external addition\n");
     run_git(workdir, (const char *const[]){ "git", "add", "scratch.tmp", NULL });
@@ -377,32 +494,27 @@ int main(void)
     assert(diff.patch && strstr(diff.patch, "+keep this staged"));
     wsap_git_diff_free(&diff);
 
-    /* Oversize patches should preserve the metadata and indicate truncation. */
-    size_t limit = 2u * 1024u * 1024u;
+    /* An oversize file stays in the list without its text. */
+    size_t limit = 8u * 1024u * 1024u + 1u;
     char *large = malloc(limit + 1);
     assert(large);
     memset(large, 'x', limit);
     large[limit] = '\0';
     test_write_string(f2, large);
-    free(large);
     assert(wsap_git_stage_file(repo, "scratch.tmp") == WSAP_GIT_OK);
-    assert(wsap_git_commit(repo, "Large change", false, full) == WSAP_GIT_OK);
-    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
-    assert(strstr(details, "Large change") && strstr(details, "preview truncated"));
-    assert(strlen(details) == length && length < limit);
-    free(details);
+    assert(wsap_git_load_file_diff(repo, "scratch.tmp", true, &change) == WSAP_GIT_OK);
+    assert(change.file_count == 1 && change.files[0].omission == WSAP_DIFF_TOO_LARGE);
+    wsap_diff_clear(&change);
+    memcpy(large, "Long message\n\n", 14);
+    assert(wsap_git_commit(repo, large, false, full) == WSAP_GIT_OK);
+    free(large);
+    assert(wsap_git_load_commit_diff(repo, full, &change) == WSAP_GIT_OK);
+    assert(!strcmp(change.commit->message, "Long message"));
+    assert(change.file_count == 1 && change.files[0].omission == WSAP_DIFF_TOO_LARGE);
+    assert(!change.files[0].sides[1].length && !change.omitted_files);
+    wsap_diff_clear(&change);
 
-    char *message = malloc(limit + 1);
-    assert(message);
-    memset(message, 'm', limit);
-    memcpy(message, "Long message\n\n", 14);
-    message[limit] = '\0';
-    assert(wsap_git_commit(repo, message, true, full) == WSAP_GIT_OK);
-    free(message);
-    assert(wsap_git_commit_details(repo, full, &details, &length) == WSAP_GIT_OK);
-    assert(strstr(details, "Long message") && strstr(details, "preview truncated"));
-    assert(strlen(details) == length && length < limit);
-    free(details);
+    test_file_diff(root);
 
     wsap_git_close(repo);
     wsap_git_shutdown();

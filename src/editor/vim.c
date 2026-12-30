@@ -1781,12 +1781,12 @@ static struct wsap_vim_result handle_argument(struct wsap_vim_state *v,
     return res;
 }
 
-struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
-                                           struct editor_document *doc,
-                                           struct wsap_cursor *sel,
-                                           uint32_t cp,
-                                           enum wsap_vim_special_key special,
-                                           bool ctrl, bool alt)
+static struct wsap_vim_result handle_key(struct wsap_vim_state *v,
+                                         struct editor_document *doc,
+                                         struct wsap_cursor *sel,
+                                         uint32_t cp,
+                                         enum wsap_vim_special_key special,
+                                         bool ctrl, bool alt)
 {
     struct wsap_vim_result res = { 0 };
     if (!v || !v->enabled || !doc || !sel) {
@@ -1932,4 +1932,28 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
     }
 
     return handle_edit_key(v, doc, sel, cp, caret);
+}
+
+struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
+                                           struct editor_document *doc,
+                                           struct wsap_cursor *sel,
+                                           uint32_t cp,
+                                           enum wsap_vim_special_key special,
+                                           bool ctrl, bool alt)
+{
+    if (!v || !doc || !sel || !editor_document_read_only(doc))
+        return handle_key(v, doc, sel, cp, special, ctrl, alt);
+    /* The document refuses every edit, but a command still places the caret
+     * where its edit would have left it. */
+    uint64_t start = sel->head < sel->anchor ? sel->head : sel->anchor;
+    struct wsap_vim_result res = handle_key(v, doc, sel, cp, special, ctrl, alt);
+    if (v->mode == WSAP_VIM_INSERT) {
+        v->mode = WSAP_VIM_NORMAL;
+        reset_pending(v);
+        sel->anchor = sel->head = start;
+        res.action = WSAP_VIM_ACT_NONE;
+    }
+    if (wsap_vim_is_normal(v) && sel->anchor == sel->head)
+        sel->anchor = sel->head = wsap_vim_normal_offset(editor_document_text(doc), sel->head);
+    return res;
 }

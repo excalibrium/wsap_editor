@@ -646,6 +646,12 @@ static void check_change_preview(void)
     assert(preview.count == 3u && !strcmp(preview.rows[2].text, "No changes"));
     wsap_change_preview_clear(&preview);
 
+    /* A fix can change only the end of the last line. */
+    assert(wsap_change_preview_add_file(&preview, NULL, strdup("x"), 1u, strdup("x\n"), 2u, WSAP_LANG_C, 4u));
+    assert(preview.count == 3u && !strcmp(preview.rows[0].text, "x") && !strcmp(preview.rows[2].text, "x"));
+    assert(preview.rows[1].kind == WSAP_ROW_NOTE && !strcmp(preview.rows[1].text, "No newline at end of file"));
+    wsap_change_preview_clear(&preview);
+
     char *large = malloc(200001);
     assert(large);
     for (int i = 0; i < 100000; i++) memcpy(large + i * 2, "x\n", 2u);

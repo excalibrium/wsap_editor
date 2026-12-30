@@ -26,6 +26,7 @@
 #include "ide/symbol_index.h"
 #include "ide/tasks.h"
 #include "terminal/terminal.h"
+#include "ui/diff_view.h"
 #include "ui/editor_view.h"
 #include "ui/icons.h"
 #include "ui/terminal_view.h"
@@ -201,7 +202,14 @@ typedef struct wsap_tab {
      * Discard approval applies only to the revision shown in the dialog. */
     bool close_requested, discard_requested;
     uint64_t close_revision;
-    wsap_editor_view *editor;
+    wsap_editor_view *editor; /* In a diff tab, the borrowed editor with the caret. */
+    struct wsap_diff_view *diff_view;
+    struct {
+        char *root; /* Working directory that path belongs to. */
+        char *path; /* Repository-relative. NULL for a commit. */
+        bool staged;
+        uint64_t stamp;
+    } diff;
     struct wsap_blame_job *blame_cache;
     struct wsap_term *term;
     wsap_terminal_view *term_view;
@@ -868,10 +876,18 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind, const ch
 void wsap_ide_open_preview(wsap_ide *ide, wsap_item_kind kind, bool beside);
 /* Closes an unpinned preview and returns to its source tab if still open. */
 void wsap_ide_close_preview(wsap_ide *ide);
-/* Open a clean, read-only diff for a repository-relative path. */
+/* Opens or focuses the diff of a repository-relative path. The tab follows later
+ * changes to the file and the index. */
 wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged);
 /* Open or focus the details and patch for a commit in the current repository. */
 wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash);
+/* Returns the active diff tab if it shows changes of the open repository that
+ * can be staged. NULL for a commit, a saved patch, and any other tab. */
+wsap_tab *wsap_ide_active_diff(const wsap_ide *ide);
+/* Runs a command on the current change of a tab from wsap_ide_active_diff(), or
+ * on its whole file. Discarding asks for confirmation. */
+void wsap_ide_run_diff_command(wsap_ide *ide, wsap_tab *tab, enum wsap_diff_command command,
+                               bool whole_file);
 /* Show the current repository's graph, refreshing an existing graph in this pane. */
 void wsap_ide_open_git_graph(wsap_ide *ide);
 /* Writes Settings, the Keymap, or an editor document. Queues formatting through

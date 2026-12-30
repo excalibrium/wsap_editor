@@ -19,6 +19,10 @@ struct editor_document *editor_document_create(void);
 struct editor_document *editor_document_create_snapshot(const char *text, size_t length);
 void editor_document_destroy(struct editor_document *document);
 
+/* While set, edits, undo, and redo fail and leave the text as it is. */
+void editor_document_set_read_only(struct editor_document *document, bool read_only);
+bool editor_document_read_only(const struct editor_document *document);
+
 /* Loads the file at `path`. A missing file gives an empty document. A NULL
  * path gives a new empty document with no file. */
 bool editor_document_open(struct editor_document *document, const char *path);

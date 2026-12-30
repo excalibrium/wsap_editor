@@ -180,6 +180,10 @@ static bool add_changes(struct wsap_change_preview *preview, const struct previe
                 if (!add_line(preview, source, side, block->start[side] + line,
                               side ? WSAP_ROW_ADDED : WSAP_ROW_REMOVED, words, &word)) return false;
             }
+            const struct wsap_diff_side *text = &file->sides[side];
+            if (block->count[side] && block->start[side] + block->count[side] == text->line_count &&
+                wsap_diff_side_unterminated(text) &&
+                !wsap_change_preview_add_row(preview, WSAP_ROW_NOTE, "No newline at end of file")) return false;
         }
         shown = start + block->count[1];
         uint32_t next = i + 1 < file->block_count ? file->blocks[i + 1].start[1] : file->sides[1].line_count;

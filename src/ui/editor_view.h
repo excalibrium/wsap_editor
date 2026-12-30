@@ -125,6 +125,49 @@ struct wsap_doc_highlight {
 typedef void (*wsap_vim_cmd_cb)(void *ud, enum wsap_vim_action_kind action, uint64_t origin);
 
 struct wsap_editor_paint_cache;
+struct wsap_editor_view;
+
+/* One line of a view of changes. Copying a selection of several rows leaves
+ * out the kinds from WSAP_ROW_FILLER on. */
+struct wsap_row_info {
+    enum wsap_row_kind kind;
+    uint32_t numbers[2]; /* Line number per column, or 0 for none. */
+    bool selected;       /* Part of the change that commands act on. */
+    bool collapsed;      /* Direction of the arrow of a gap or header. */
+};
+
+/* The input that activated a decorated row. */
+enum wsap_row_input {
+    WSAP_ROW_CLICK = 0,
+    WSAP_ROW_CLICK_GUTTER,
+    WSAP_ROW_OPEN, /* Click with Command or Control. */
+    WSAP_ROW_ENTER,
+};
+
+/* Describes the document lines of a view that shows more than one file or
+ * version. Replaces syntax colors, line numbers, folds, and breakpoints. The
+ * owner keeps it valid until it detaches it or destroys the view. */
+struct wsap_row_decor {
+    void *ud;
+    uint32_t columns;    /* Line number columns, 1 or 2. */
+    uint32_t max_number; /* Greatest line number, for the column width. */
+    uint64_t generation; /* Changes with any row description. */
+    void (*row)(void *ud, const struct wsap_editor_view *view, uint32_t line,
+                struct wsap_row_info *out);
+    /* Stores up to max changed ranges of a line and returns their count. */
+    size_t (*spans)(void *ud, const struct wsap_editor_view *view, uint32_t line,
+                    struct wsap_row_span *out, size_t max);
+    /* Stores up to max sorted tokens of a line and returns their count. */
+    size_t (*tokens)(void *ud, const struct wsap_editor_view *view, uint32_t line,
+                     const char *bytes, uint32_t length, struct wsap_tok *out, size_t max);
+    /* Returns the header that stays above line while scrolling, or UINT32_MAX. */
+    uint32_t (*sticky)(void *ud, const struct wsap_editor_view *view, uint32_t line);
+    /* Returns true if it handled the input. It can replace the document. */
+    bool (*activate)(void *ud, struct wsap_editor_view *view, uint32_t line,
+                     enum wsap_row_input input);
+    void (*focused)(void *ud, struct wsap_editor_view *view);
+    void (*moved)(void *ud, struct wsap_editor_view *view); /* The caret changed lines. */
+};
 
 /* Retained wui_tk code editor viewport backed by editor_document, multi-cursor
  * state, incremental syntax highlighting, folding, and IDE annotations. */
@@ -380,6 +423,12 @@ typedef struct wsap_editor_view {
     char debug_hover_expr[128];
     char debug_hover_value[1024];
 
+    /* Borrowed row descriptions for a view of changes. NULL for a file. */
+    const struct wsap_row_decor *decor;
+    /* Borrowed view with the same rows that scrolls together with this one.
+     * Neither view may wrap lines or hide rows. */
+    struct wsap_editor_view *scroll_peer;
+
     /* A key or Vim command can close the tab that is dispatching it. */
     wui_tk_retired_storage retired;
 
@@ -415,6 +464,25 @@ bool wsap_editor_view_init(wsap_editor_view *view,
 
 /* Releases widget state and owned editor resources without freeing view. */
 void wsap_editor_view_destroy(wsap_editor_view *view);
+
+/* Replaces the document and discards everything derived from the old one,
+ * including selections, folds, matches, and the scroll position. Keeps display
+ * options, callbacks, and Vim mode. The view owns doc if take_ownership is
+ * true, and borrows it otherwise. */
+void wsap_editor_view_set_document(wsap_editor_view *view, struct editor_document *doc,
+                                   bool take_ownership);
+
+/* Moves the caret to a zero-based line and byte column, both clamped to the
+ * document, without scrolling. */
+void wsap_editor_view_set_caret(wsap_editor_view *view, uint32_t line, uint64_t column);
+
+/* Places the top of line offset_px device pixels below the top of the text
+ * area, as far as the scroll range allows. */
+void wsap_editor_view_scroll_line_to(wsap_editor_view *view, uint32_t line, int offset_px);
+
+/* Returns the distance in device pixels from the top of the text area to the
+ * top of line. Negative above the viewport. */
+int wsap_editor_view_line_offset(wsap_editor_view *view, uint32_t line);
 
 /* Applies theme colors and schedules a repaint. */
 void wsap_editor_view_set_theme(wsap_editor_view *view, const wsap_theme *theme);

@@ -109,6 +109,16 @@
 .ide-crumb-sep { width: 12px; height: 12px; align-items: center; justify-content: center; flex-shrink: 0; }
 .ide-pane-content { flex-direction: column; width: grow; height: grow; align-items: stretch; background: var(--editor-bg); }
 .wsap-editor { width: grow; height: grow; }
+.ide-diff { flex-direction: column; width: grow; height: grow; min-height: 0; align-items: stretch; }
+.ide-diff-bar { flex-direction: row; flex-wrap: wrap; align-items: center; width: grow; padding: 4px 8px; gap: 4px; background: var(--surface); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
+.ide-diff-position { color: var(--muted); font-size: 12px; flex-shrink: 0; padding: 0 4px; }
+.ide-diff-path { color: var(--fg); width: grow; min-width: 60px; }
+.ide-diff-commit { flex-direction: column; align-items: stretch; width: grow; max-height: 30%; overflow-y: auto; padding: 8px 12px; gap: 6px; background: var(--panel); border-color: var(--border); border-width: 0; border-bottom-width: 1px; flex-shrink: 0; }
+.ide-diff-message { color: var(--fg); width: grow; }
+.ide-diff-meta { color: var(--muted); font-size: 12px; width: grow; }
+.ide-diff-body { flex-direction: row; align-items: stretch; width: grow; height: grow; min-height: 0; }
+.ide-diff-body .wsap-editor { min-width: 0; }
+.ide-diff-divider { width: 1px; height: grow; flex-shrink: 0; background: var(--border); }
 .wsap-terminal { width: grow; height: grow; }
 .wsap-md-view { width: grow; height: grow; }
 .wsap-img-view { width: grow; height: grow; }

@@ -116,6 +116,7 @@ typedef struct wsap_settings {
     uint8_t line_numbers;
     bool inlay_hints;
     bool show_minimap;
+    bool diff_split; /* Show diffs side by side. */
     wsap_indent_guides indent_guides;
     enum wsap_show_whitespaces show_whitespaces;
     bool server_side_decorations;

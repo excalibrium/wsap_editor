@@ -122,6 +122,12 @@ static void tab_destroy(wsap_tab *tab)
     free(tab->outline);
     discard_pending_diagnostics(tab, 0);
     wsap_blame_job_release(tab->blame_cache);
+    if (tab->diff_view) {
+        wsap_diff_view_destroy(tab->diff_view);
+        tab->editor = NULL;
+    }
+    free(tab->diff.root);
+    free(tab->diff.path);
     if (tab->editor) {
         wui_tk_widget_destroy(&tab->editor->widget);
         tab->editor->retired.release = release_editor;
@@ -259,6 +265,7 @@ static wsap_tab *pane_remove_tab_ptr(wsap_pane *p, size_t idx)
 static wui_tk_widget *tab_widget(wsap_tab *tab)
 {
     if (!tab) return NULL;
+    if (tab->diff_view) return wsap_diff_view_widget(tab->diff_view);
     if (tab->editor) return &tab->editor->widget;
     if (tab->term_view) return &tab->term_view->widget;
     if (tab->md_view) return &tab->md_view->widget;
@@ -827,7 +834,8 @@ void wsap_ide_focus_active_content(wsap_ide *ide)
     if (ide->focused_dock >= 0 || ide->focus_part != tab_focus_part(tab)) wsap_ide_cancel_chord(ide);
     ide->focused_dock = -1;
     ide->focus_part = tab_focus_part(tab);
-    wui_tk_widget_focus(tab ? tab_widget(tab) : ide->panes_host);
+    wui_tk_widget *target = !tab ? ide->panes_host : tab->diff_view ? &tab->editor->widget : tab_widget(tab);
+    wui_tk_widget_focus(target);
 }
 
 wsap_editor_view *wsap_ide_active_editor(const wsap_ide *ide)
@@ -2043,6 +2051,13 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         uint64_t col = 0u;
         editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, &col);
         const char *lang = wsap_lang_name(wsap_syntax_lang(ev->syntax));
+        const wsap_tab *shown = wsap_ide_active_tab(ide);
+        if (shown->diff_view) {
+            const struct wsap_diff_file *file = wsap_diff_view_position(shown->diff_view, &line);
+            lang = wsap_lang_name(file ? wsap_lang_detect(file->paths[1], NULL) : WSAP_LANG_PLAIN);
+            /* Zero marks a row that is not a line of a file. */
+            line = line ? line - 1u : 0u;
+        }
         char lang_buf[128];
         if (strcmp(lang, "Python") == 0) {
             const char *venv = wsap_ide_active_python_venv(ide);
@@ -2488,6 +2503,11 @@ static void editor_on_vim_cmd_cb(void *ud, enum wsap_vim_action_kind action, uin
     if (!tab) return;
     size_t idx = ide->active_pane->active_index;
     wsap_action_id command = WSAP_ACT_NONE;
+    if (tab->diff_view) {
+        /* There is nothing to save, and Save As would write the rows of the view. */
+        if (action == WSAP_VIM_ACT_WRITE) return;
+        if (action == WSAP_VIM_ACT_WRITE_QUIT) action = WSAP_VIM_ACT_QUIT;
+    }
     switch (action) {
     case WSAP_VIM_ACT_WRITE:
         (void)wsap_ide_save_tab(ide, tab, true);
@@ -2564,6 +2584,12 @@ static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
     wsap_editor_view_set_code_action_cb(ev, editor_on_code_action_click_cb, ide);
     wsap_editor_view_set_vim_cmd_cb(ev, editor_on_vim_cmd_cb, ide);
     sync_editor_settings(ide, ev);
+}
+
+static void sync_diff_settings(const wsap_ide *ide, struct wsap_diff_view *view)
+{
+    for (int side = 0; side < 2; ++side) sync_editor_settings(ide, wsap_diff_view_side(view, side));
+    wsap_diff_view_sync(view, ide->settings.soft_wrap);
 }
 
 static bool is_file_tab(wsap_item_kind kind)
@@ -2955,6 +2981,9 @@ static void sync_pane_fonts(wsap_pane_node *node, const wsap_settings *settings)
         wsap_tab *tab = node->pane->tabs[i];
         wsap_editor_view_set_font(tab->editor, settings->buffer_font_family,
                                   settings->buffer_font_size);
+        for (int side = 0; tab->diff_view && side < 2; ++side)
+            wsap_editor_view_set_font(wsap_diff_view_side(tab->diff_view, side),
+                                      settings->buffer_font_family, settings->buffer_font_size);
         wsap_terminal_view_set_font(tab->term_view, settings->terminal_font_family,
                                     settings->terminal_font_size);
         /* These previews also take their text size from the buffer setting. */
@@ -2994,6 +3023,10 @@ void wsap_ide_sync_settings(wsap_ide *ide)
             wsap_tab *tab = n->pane->tabs[i];
             wsap_editor_view *ev = tab->editor;
             if (!ev) continue;
+            if (tab->diff_view) {
+                sync_diff_settings(ide, tab->diff_view);
+                continue;
+            }
             if (!ide->settings.inlay_hints) {
                 tab->inlay_request = (wsap_lsp_doc_request){0};
                 wsap_inlay_hints_clear(&ev->inlay_hints);
@@ -3723,25 +3756,190 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
     return show_new_tab(ide, create_view_tab(ide, kind, title, path));
 }
 
+static bool path_join_name(const char *dir, const char *name, char *out, size_t cap);
+
+/* A diff tab belongs to the repository it was opened from, which the workspace
+ * can switch away from. */
+static bool diff_repository_is_open(const wsap_ide *ide, const wsap_tab *tab)
+{
+    const char *root = ide->git ? wsap_git_workdir(ide->git) : NULL;
+    return root && tab->diff.root && !strcmp(root, tab->diff.root);
+}
+
+static wsap_tab *diff_tab_of(const wsap_ide *ide, const struct wsap_diff_view *view)
+{
+    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n))
+        for (size_t i = 0; i < n->pane->tab_count; ++i)
+            if (n->pane->tabs[i]->diff_view == view) return n->pane->tabs[i];
+    return NULL;
+}
+
+static void diff_editor_changed_cb(void *ud, struct wsap_diff_view *view)
+{
+    wsap_ide *ide = ud;
+    wsap_tab *tab = diff_tab_of(ide, view);
+    if (!tab) return;
+    tab->editor = wsap_diff_view_editor(view);
+    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n))
+        if (wsap_pane_active_tab(n->pane) == tab) wsap_buffer_search_attach(ide, n->pane, NULL);
+}
+
+static void diff_moved_cb(void *ud, struct wsap_diff_view *view)
+{
+    wsap_ide *ide = ud;
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    if (tab && tab->diff_view == view) wsap_ide_update_statusbar(ide);
+}
+
+static void diff_command_cb(void *ud, struct wsap_diff_view *view, enum wsap_diff_command command)
+{
+    wsap_ide *ide = ud;
+    wsap_tab *tab = diff_tab_of(ide, view);
+    if (tab) wsap_ide_run_diff_command(ide, tab, command, false);
+}
+
+static void diff_open_file_cb(void *ud, const char *path, uint32_t line)
+{
+    wsap_ide *ide = ud;
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    char full[PATH_MAX];
+    if (!tab || !tab->diff.root || !path_join_name(tab->diff.root, path, full, sizeof(full))) return;
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+        wsap_ide_show_toast(ide, "This file no longer exists in the working tree", NULL);
+        return;
+    }
+    wsap_ide_open_file(ide, full, line, 1u);
+}
+
+static void diff_layout_cb(void *ud, bool split)
+{
+    wsap_ide *ide = ud;
+    ide->settings.diff_split = split;
+    /* Like the theme, the last choice applies to every later window. */
+    if (!ide->headless) (void)wsap_ide_save_settings(ide);
+}
+
+/* Creates a diff tab and takes the contents of diff. A path is NULL for a commit. */
+static wsap_tab *create_diff_tab(wsap_ide *ide, const char *title, const char *path,
+                                 enum wsap_diff_origin origin, struct wsap_diff *diff)
+{
+    const struct wsap_diff_view_host host = {
+        .ud = ide, .editor_changed = diff_editor_changed_cb, .moved = diff_moved_cb,
+        .command = diff_command_cb, .open_file = diff_open_file_cb, .layout_changed = diff_layout_cb,
+    };
+    wsap_tab *tab = new_tab(ide);
+    if (!tab) return NULL;
+    tab->kind = WSAP_ITEM_DIFF;
+    tab->title = strdup(title);
+    tab->diff.root = strdup(wsap_git_workdir(ide->git));
+    tab->diff.path = path ? strdup(path) : NULL;
+    tab->diff.staged = origin == WSAP_DIFF_FROM_INDEX;
+    tab->diff_view = wsap_diff_view_create(origin, ide->settings.diff_split, &host, ide->theme, ide->fonts,
+                                           ide->icon_cache, ide->settings.buffer_font_size);
+    if (!tab->title || !tab->diff.root || (path && !tab->diff.path) || !tab->diff_view) {
+        tab_destroy(tab);
+        return NULL;
+    }
+    for (int side = 0; side < 2; ++side) {
+        wsap_editor_view *editor = wsap_diff_view_side(tab->diff_view, side);
+        editor->on_key = editor_on_key_cb;
+        editor->cb_ud = ide;
+        editor->caret.window_inactive = &ide->window_inactive;
+        wsap_editor_view_set_vim_cmd_cb(editor, editor_on_vim_cmd_cb, ide);
+        wsap_editor_view_set_font(editor, ide->settings.buffer_font_family, ide->settings.buffer_font_size);
+    }
+    tab->editor = wsap_diff_view_editor(tab->diff_view);
+    sync_diff_settings(ide, tab->diff_view);
+    if (!wsap_diff_view_set_diff(tab->diff_view, diff)) {
+        tab_destroy(tab);
+        return NULL;
+    }
+    return tab;
+}
+
+/* Loads the changes again if they may be different. Without force, checks only
+ * the file and index metadata first. Returns true if the view changed. */
+static bool refresh_diff_tab(wsap_ide *ide, wsap_tab *tab, bool force)
+{
+    if (!tab->diff.path || !diff_repository_is_open(ide, tab)) return false;
+    uint64_t stamp = wsap_git_change_stamp(ide->git, tab->diff.path);
+    if (!force && stamp == tab->diff.stamp) return false;
+    struct wsap_diff diff = { 0 };
+    /* The file can be in the middle of a save. The next check tries again. */
+    if (wsap_git_load_file_diff(ide->git, tab->diff.path, tab->diff.staged, &diff) != WSAP_GIT_OK) {
+        wsap_diff_clear(&diff);
+        return false;
+    }
+    tab->diff.stamp = stamp;
+    bool changed = diff.patch_hash != wsap_diff_view_diff(tab->diff_view)->patch_hash &&
+                   wsap_diff_view_set_diff(tab->diff_view, &diff);
+    wsap_diff_clear(&diff);
+    if (!changed) return false;
+    /* Find highlights belong to the text that was replaced. */
+    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n))
+        if (wsap_pane_active_tab(n->pane) == tab) wsap_buffer_search_attach(ide, n->pane, NULL);
+    return true;
+}
+
+wsap_tab *wsap_ide_active_diff(const wsap_ide *ide)
+{
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    return tab && tab->diff_view && tab->diff.path && diff_repository_is_open(ide, tab) ? tab : NULL;
+}
+
+void wsap_ide_run_diff_command(wsap_ide *ide, wsap_tab *tab, enum wsap_diff_command command,
+                               bool whole_file)
+{
+    if (!tab->diff.path) return;
+    if (!diff_repository_is_open(ide, tab)) {
+        wsap_ide_show_toast(ide, "This diff belongs to another repository", NULL);
+        return;
+    }
+    uint32_t hunk;
+    const struct wsap_diff_file *file = wsap_diff_view_current(tab->diff_view, &hunk);
+    bool discard = command == WSAP_DIFF_COMMAND_DISCARD;
+    if (!file || (discard && tab->diff.staged)) {
+        wsap_ide_show_toast(ide, file ? "Unstage the change before you discard it" : "No changes left", NULL);
+        return;
+    }
+    wsap_panels_git_change(ide, tab->diff.path, tab->diff.staged, file->untracked,
+                           whole_file ? WSAP_DIFF_NONE : hunk,
+                           wsap_diff_view_diff(tab->diff_view)->patch_hash, discard);
+}
+
 wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged)
 {
     if (!ide || !ide->git || !rel_path || !*rel_path) return NULL;
-    wsap_git_diff diff = { 0 };
-    wsap_git_err err = wsap_git_diff_file(ide->git, rel_path, staged, &diff);
+    for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
+        for (size_t ti = 0; ti < leaf->pane->tab_count; ++ti) {
+            wsap_tab *tab = leaf->pane->tabs[ti];
+            if (!tab->diff.path || strcmp(tab->diff.path, rel_path) || tab->diff.staged != staged ||
+                !diff_repository_is_open(ide, tab)) continue;
+            ide->focus_part = WSAP_FOCUS_EDITOR;
+            wsap_ide_activate_tab(ide, leaf->pane, ti);
+            return tab;
+        }
+    }
+
+    uint64_t stamp = wsap_git_change_stamp(ide->git, rel_path);
+    struct wsap_diff diff = { 0 };
     wsap_tab *tab = NULL;
-    if (err != WSAP_GIT_OK) {
+    if (wsap_git_load_file_diff(ide->git, rel_path, staged, &diff) != WSAP_GIT_OK) {
         const char *detail = wsap_git_last_error(ide->git);
         wsap_ide_show_toast(ide, detail && *detail ? detail : "Git diff failed", NULL);
-    } else if (!diff.patch || !diff.patch[0]) {
-        wsap_ide_show_toast(ide, "No diff output", NULL);
+    } else if (!diff.file_count) {
+        wsap_ide_show_toast(ide, "No changes to show", NULL);
     } else {
         char title[160];
         snprintf(title, sizeof(title), "%s: %s", staged ? "Staged" : "Diff", basename_of(rel_path));
-        tab = show_new_tab(ide, create_special_tab(ide, WSAP_ITEM_DIFF, title, NULL,
-                                                   diff.patch, strlen(diff.patch)));
+        tab = create_diff_tab(ide, title, rel_path, staged ? WSAP_DIFF_FROM_INDEX : WSAP_DIFF_FROM_WORKTREE,
+                              &diff);
+        if (tab) tab->diff.stamp = stamp;
+        tab = show_new_tab(ide, tab);
         if (!tab) wsap_ide_show_toast(ide, "Could not open Git diff", NULL);
     }
-    wsap_git_diff_free(&diff);
+    wsap_diff_clear(&diff);
     return tab;
 }
 
@@ -3773,16 +3971,16 @@ wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash)
         }
     }
 
-    char *details = NULL;
-    size_t len = 0;
-    if (wsap_git_commit_details(ide->git, full, &details, &len) != WSAP_GIT_OK) {
+    struct wsap_diff diff = { 0 };
+    if (wsap_git_load_commit_diff(ide->git, full, &diff) != WSAP_GIT_OK) {
+        wsap_diff_clear(&diff);
         wsap_ide_show_toast(ide, "Could not load commit details", NULL);
         return NULL;
     }
     char title[32];
     snprintf(title, sizeof(title), "commit %.8s", full);
-    wsap_tab *tab = create_special_tab(ide, WSAP_ITEM_DIFF, title, NULL, details, len);
-    free(details);
+    wsap_tab *tab = create_diff_tab(ide, title, NULL, WSAP_DIFF_FROM_COMMIT, &diff);
+    wsap_diff_clear(&diff);
     if (tab) memcpy(tab->commit_hash, full, sizeof(full));
     tab = show_new_tab(ide, tab);
     if (!tab) wsap_ide_show_toast(ide, "Could not open commit details", NULL);
@@ -4344,7 +4542,7 @@ bool wsap_ide_save_tab(wsap_ide *ide, wsap_tab *tab, bool format_first)
         wsap_ide_show_toast(ide, saved ? "Settings saved" : "Failed to save settings", NULL);
         return saved;
     }
-    if (!tab->editor || !tab->editor->doc) return false;
+    if (!tab->editor || !tab->editor->doc || tab->diff_view) return false;
     const char *path = editor_document_path(tab->editor->doc);
     if (!path || !path[0]) {
         open_save_as_prompt_for(ide, tab, false);
@@ -4396,8 +4594,6 @@ bool wsap_ide_save_all(wsap_ide *ide)
     }
     return save_all_continue(ide);
 }
-
-static bool path_join_name(const char *dir, const char *name, char *out, size_t cap);
 
 static bool unbind_language_server(wsap_ide *ide, wsap_tab *target)
 {
@@ -5539,7 +5735,9 @@ void wsap_ide_refresh_git_for_active(wsap_ide *ide)
 {
     if (!ide) return;
     wsap_ide_request_blame(ide);
-    refresh_editor_diff(ide, wsap_ide_active_editor(ide));
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    if (tab && tab->diff_view) refresh_diff_tab(ide, tab, true);
+    else refresh_editor_diff(ide, wsap_ide_active_editor(ide));
 }
 
 void wsap_ide_refresh_git_views(wsap_ide *ide, bool repository_changed)
@@ -5557,6 +5755,10 @@ void wsap_ide_refresh_git_views(wsap_ide *ide, bool repository_changed)
                 if (repository_changed || strcmp(head, shown)) refresh_git_graph(ide, graph);
             }
             if (!tab->editor) continue;
+            if (tab->diff_view) {
+                if (i == pane->active_index) refresh_diff_tab(ide, tab, true);
+                continue;
+            }
             if (repository_changed) clear_editor_git_state(tab);
             if (i == pane->active_index) refresh_editor_diff(ide, tab->editor);
         }
@@ -6555,7 +6757,8 @@ void wsap_ide_apply_theme(wsap_ide *ide, const char *theme_name)
     for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
         for (size_t ti = 0; ti < n->pane->tab_count; ti++) {
             wsap_tab *t = n->pane->tabs[ti];
-            if (t->editor) wsap_editor_view_set_theme(t->editor, ide->theme);
+            if (t->diff_view) wsap_diff_view_set_theme(t->diff_view, ide->theme);
+            else if (t->editor) wsap_editor_view_set_theme(t->editor, ide->theme);
             if (t->term_view) wsap_terminal_view_set_theme(t->term_view, ide->theme);
             if (t->md_view) wsap_md_view_set_theme(t->md_view, ide->theme);
             if (t->img_view) wsap_img_view_set_theme(t->img_view, ide->theme);
@@ -6968,6 +7171,8 @@ static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
         for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
             for (size_t ti = 0; ti < leaf->pane->tab_count; ti++) {
                 wsap_tab *tab = leaf->pane->tabs[ti];
+                if (tab && tab->diff_view && ti == leaf->pane->active_index &&
+                    refresh_diff_tab(ide, tab, false)) changed = true;
                 if (!tab || tab->kind != WSAP_ITEM_EDITOR || !tab->editor || !tab->editor->doc)
                     continue;
                 if (!editor_document_disk_changed(tab->editor->doc)) {

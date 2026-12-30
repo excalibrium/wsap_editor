@@ -131,6 +131,7 @@ void wsap_settings_init_defaults(wsap_settings *s)
     s->soft_tabs = true;
     s->inlay_hints = true;
     s->show_minimap = true;
+    s->diff_split = true;
     s->indent_guides = WSAP_INDENT_GUIDES_DEFAULT;
     s->show_whitespaces = WSAP_SHOW_WHITESPACES_SELECTION;
     s->format_on_save = false;
@@ -446,6 +447,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_bool_field(root, "soft_tabs", &s->soft_tabs);
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
     load_bool_field(root, "show_minimap", &s->show_minimap);
+    load_bool_field(root, "diff_split", &s->diff_split);
     load_indent_guides(root, &s->indent_guides);
     s->show_whitespaces = load_choice(root, "show_whitespaces", SHOW_WHITESPACES_NAMES, 5u,
                                       s->show_whitespaces);
@@ -541,6 +543,7 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
     yyjson_mut_obj_add_uint(mdoc, root, "line_numbers", s->line_numbers);
     yyjson_mut_obj_add_bool(mdoc, root, "inlay_hints", s->inlay_hints);
     yyjson_mut_obj_add_bool(mdoc, root, "show_minimap", s->show_minimap);
+    yyjson_mut_obj_add_bool(mdoc, root, "diff_split", s->diff_split);
     unsigned ws_idx = (unsigned)s->show_whitespaces < 5u ? (unsigned)s->show_whitespaces : 0u;
     unsigned gc_idx = (unsigned)s->indent_guides.coloring < 3u
         ? (unsigned)s->indent_guides.coloring : 0u;

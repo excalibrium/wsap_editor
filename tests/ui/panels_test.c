@@ -573,7 +573,7 @@ static void test_git_history_and_close(const char *root)
     wsap_pane *pane = ide.active_pane;
     size_t start_count = pane->tab_count;
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_DIFF, NULL));
-    check_clean_diff(&ide, "+working copy");
+    check_clean_diff(&ide, "working copy");
     assert(!wsap_ide_has_dirty_tabs(&ide) && wsap_ide_save_all(&ide));
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
@@ -581,7 +581,7 @@ static void test_git_history_and_close(const char *root)
     assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
     wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
     assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "example.txt")));
-    wsap_tab *staged = check_clean_diff(&ide, "+working copy");
+    wsap_tab *staged = check_clean_diff(&ide, "working copy");
     assert(strstr(staged->title, "Staged"));
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
@@ -612,7 +612,7 @@ static void test_git_history_and_close(const char *root)
     wsap_panels_rebuild_left(&ide);
     assert(wui_tk_widget_has_focus(ide.dock_git_commit));
     press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
-    wsap_tab *commit = check_clean_diff(&ide, "+one");
+    wsap_tab *commit = check_clean_diff(&ide, "one");
     assert(!strcmp(commit->commit_hash, first) && !wsap_ide_has_dirty_tabs(&ide));
     snprintf(short_id, sizeof(short_id), "%.7s", first);
     assert(wsap_ide_open_commit(&ide, short_id) == commit);
@@ -622,7 +622,8 @@ static void test_git_history_and_close(const char *root)
 
     assert(editor_document_insert(file_tab->editor->doc, 0, "local", 5));
     assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "Second revision")));
-    commit = check_clean_diff(&ide, "Body of message");
+    commit = check_clean_diff(&ide, "two");
+    assert(find_widget_containing(ide.ui_root, "Body of message"));
     assert(!strcmp(commit->commit_hash, last) && wsap_ide_has_dirty_tabs(&ide));
     assert(click_widget(&surface, find_widget_with_tooltip(ide.dock_left_body, "Open Commit Graph in Tab")));
     wsap_tab *graph = wsap_ide_active_tab(&ide);
@@ -644,7 +645,8 @@ static void test_git_history_and_close(const char *root)
     assert(wsap_ide_active_tab(&ide) == graph);
     press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
     press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
-    check_clean_diff(&ide, "First revision");
+    check_clean_diff(&ide, "one");
+    assert(find_widget_containing(ide.ui_root, "First revision"));
     assert(!strcmp(ide.git_history_selected, first));
     wsap_ide_open_git_graph(&ide);
     assert(wsap_ide_active_tab(&ide) == graph && graph->graph_view->selected == 1);

@@ -137,7 +137,9 @@ static void test_compare(void)
     check_compare("a\nb\nc\n", "a\nx\ny\nc\n", "1,1 1,2;");
     check_compare("a\nb\nc\nd\n", "b\nc\nz\nd\n", "0,1 0,0;3,0 2,1;");
     check_compare("a\na\na\n", "a\na\n", "2,1 2,0;");
-    check_compare("one\ntwo", "one\ntwo\nthree", "2,0 2,1;");
+    /* A line ending is part of its line. */
+    check_compare("one\ntwo", "one\ntwo\nthree", "1,1 1,2;");
+    check_compare("one\r\ntwo\r\n", "one\ntwo\r\n", "0,1 0,1;");
 }
 
 static void test_hunks(void)

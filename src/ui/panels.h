@@ -78,6 +78,12 @@ void wsap_panels_git_clear_draft(wsap_ide *ide);
  * Returns false when the commit fails or the editor prompts for a message. */
 bool wsap_panels_git_commit(wsap_ide *ide, bool amend, const char *message);
 
+/* Stages one hunk of path, or unstages it if staged is true. Discards it after
+ * confirmation if discard is true. Does nothing but refresh when the patch no
+ * longer has patch_hash. WSAP_DIFF_NONE selects the whole file. */
+void wsap_panels_git_change(wsap_ide *ide, const char *path, bool staged, bool untracked,
+                            uint32_t hunk, uint64_t patch_hash, bool discard);
+
 /* Refreshes the Git panel after an action. Navigation actions move the selection
  * in visible section order. WSAP_ACT_NONE preserves the current selection. */
 void wsap_panels_git_refresh(wsap_ide *ide, wsap_action_id action);

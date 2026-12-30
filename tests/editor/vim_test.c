@@ -599,6 +599,45 @@ static void test_word_search(void)
     editor_document_destroy(doc);
 }
 
+/* A read-only document moves, searches, and yanks, and every edit is refused. */
+static void test_read_only(void)
+{
+    static const char content[] = "one two\nthree four\nfive";
+    struct editor_document *doc = editor_document_create_snapshot(content, strlen(content));
+    struct wsap_vim_state v;
+    struct wsap_cursor sel = { 0 };
+    assert(doc);
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    editor_document_set_read_only(doc, true);
+    assert(editor_document_read_only(doc));
+    static const char *const edits[] = {
+        "ix", "ax", "Ax", "Ix", "ox", "Ox", "cwx", "ccx", "sx", "Cx", "vcx", "Vd", "x", "dd", "dw", "D",
+        "J", ">>", "<<", "yyp", "yyP", "rz", "~", "u", "vS)", "GA", "Gox", "Gp", "Gdd",
+    };
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); ++i) {
+        sel = (struct wsap_cursor){ 0 };
+        send_str(&v, doc, &sel, edits[i]);
+        send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
+        size_t length = 0;
+        char *text = editor_text_dup(editor_document_text(doc), &length);
+        assert(text && length == strlen(content) && !strcmp(text, content));
+        assert(v.mode == WSAP_VIM_NORMAL && sel.head < length && sel.anchor == sel.head);
+        free(text);
+    }
+    assert(!editor_document_modified(doc) && !editor_document_can_undo(doc));
+    sel = (struct wsap_cursor){ 0 };
+    send_str(&v, doc, &sel, "jw");
+    assert(sel.head == 14);
+    send_str(&v, doc, &sel, "yiw");
+    assert(v.yank_len == 4 && !memcmp(v.yank_buf, "four", 4));
+    editor_document_set_read_only(doc, false);
+    send_str(&v, doc, &sel, "x");
+    assert(editor_document_modified(doc));
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
 int main(void)
 {
     test_yank_clipboard();
@@ -611,6 +650,7 @@ int main(void)
     test_operators_text_objects_and_undo();
     test_pending_arguments();
     test_insert_visual_and_ex_commands();
+    test_read_only();
     printf("PASS: vim tests\n");
     return 0;
 }

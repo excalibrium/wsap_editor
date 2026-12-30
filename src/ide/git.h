@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ide/diff.h"
+
 /* Status codes returned by repository operations. */
 typedef enum wsap_git_err {
     WSAP_GIT_OK = 0,
@@ -166,6 +168,18 @@ wsap_git_err wsap_git_diff_file(wsap_git *repo, const char *path, bool staged,
 /* Releases buffers owned by diff and zeros diff. Safe to call with NULL. */
 void wsap_git_diff_free(wsap_git_diff *diff);
 
+/* Loads both versions of path with their changes, choosing the sides as
+ * wsap_git_diff_file does. Hunk numbers match wsap_git_stage_hunk,
+ * wsap_git_unstage_hunk, and wsap_git_discard_hunk while patch_hash still
+ * matches the current patch. A path without changes gives an empty diff.
+ * Release *out with wsap_diff_clear. */
+wsap_git_err wsap_git_load_file_diff(wsap_git *repo, const char *path, bool staged,
+                                     struct wsap_diff *out);
+
+/* Returns a value that differs after the file at path, the index, or HEAD
+ * changes. Reads file metadata only, so callers can poll it. */
+uint64_t wsap_git_change_stamp(wsap_git *repo, const char *path);
+
 /* Stages changes for repository-relative path into the index, recording
  * deletions when path no longer exists on disk. */
 wsap_git_err wsap_git_stage_file(wsap_git *repo, const char *path);
@@ -320,10 +334,10 @@ wsap_git_err wsap_git_commit_shortstat(wsap_git *repo, const char *full_hash,
 /* Resolve a full or unambiguous abbreviated commit ID to its full hex form. */
 wsap_git_err wsap_git_resolve_commit(wsap_git *repo, const char *hash, char full[41]);
 
-/* Format metadata, message, changed files and a unified diff against the
- * first parent (empty tree for a root). Free *text with free(). */
-wsap_git_err wsap_git_commit_details(wsap_git *repo, const char *full_hash,
-                                     char **text, size_t *length);
+/* Loads the metadata of a commit and its changed files against the first
+ * parent, or the empty tree for a root. Release *out with wsap_diff_clear. */
+wsap_git_err wsap_git_load_commit_diff(wsap_git *repo, const char *full_hash,
+                                       struct wsap_diff *out);
 
 /* Lists all stash entries in newest-first order. Release *out_stashes with
  * wsap_git_stashes_free. */

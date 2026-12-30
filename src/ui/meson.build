@@ -3,6 +3,7 @@ ui_src = files(
     'buffer_search.c',
     'call_preview.c',
     'change_preview.c',
+    'diff_view.c',
     'chrome.c',
     'dispatch.c',
     'dnd.c',

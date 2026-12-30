@@ -120,8 +120,8 @@ bool wsap_diff_file_add_block(struct wsap_diff_file *file, uint32_t old_start, u
  * counts the changed lines. Call after adding every block. */
 void wsap_diff_file_finish(struct wsap_diff_file *file);
 
-/* Finds the changes between the lines of both sides, adds a block for each,
- * and finishes the file. Sides that differ a lot give one large block. Call on
+/* Finds the changes between the lines of both sides, including their line
+ * endings, adds a block for each, and finishes the file. Sides that differ a lot give one large block. Call on
  * a file without blocks. Returns false on allocation failure. */
 bool wsap_diff_file_compare(struct wsap_diff_file *file);
 

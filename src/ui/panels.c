@@ -3691,6 +3691,19 @@ static void git_hunk_discard_cb(wui_tk_button *btn, void *ud)
     queue_git_discard_confirm((git_hunk_ctx *)ud, true);
 }
 
+void wsap_panels_git_change(wsap_ide *ide, const char *path, bool staged, bool untracked,
+                            uint32_t hunk, uint64_t patch_hash, bool discard)
+{
+    bool whole = hunk == WSAP_DIFF_NONE;
+    git_hunk_ctx ctx = {
+        .ide = ide, .rel_path = (char *)path, .staged = staged, .untracked = untracked,
+        .hunk_idx = whole ? 0u : hunk, .patch_hash = patch_hash,
+    };
+    if (discard) queue_git_discard_confirm(&ctx, !whole);
+    else if (whole) git_stage_toggle_cb(NULL, &ctx);
+    else git_hunk_stage_cb(NULL, &ctx);
+}
+
 static void add_git_hunk_preview(wsap_ide *ide, wui_tk_widget *list,
                                  const char *rel_path, bool staged, bool untracked)
 {

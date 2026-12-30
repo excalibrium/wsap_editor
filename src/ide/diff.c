@@ -272,10 +272,10 @@ static struct word_token *line_tokens(const struct wsap_diff_side *side)
 {
     struct word_token *tokens = malloc(((size_t)side->line_count + 1) * sizeof(*tokens));
     for (uint32_t i = 0; tokens && i < side->line_count; ++i) {
-        size_t length;
-        const char *text = wsap_diff_side_line(side, i, &length);
+        /* Like Git, count a different line ending as a change. */
         tokens[i] = (struct word_token){
-            .text = text, .line = i, .length = (uint32_t)length, .match = WSAP_DIFF_NONE,
+            .text = side->text + side->starts[i], .line = i,
+            .length = side->starts[i + 1] - side->starts[i], .match = WSAP_DIFF_NONE,
         };
     }
     return tokens;

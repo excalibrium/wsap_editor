@@ -130,7 +130,8 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
 
 static bool accepts_input(const wsap_editor_view *view)
 {
-    return view->vim && view->vim->enabled && !view->read_only && view->doc && view->cursors.count;
+    return view->vim && view->vim->enabled && view->doc && view->cursors.count &&
+           (!view->read_only || editor_document_read_only(view->doc));
 }
 
 bool wsap_editor_vim_key(wsap_editor_view *view, const wui_tk_key_event *key)

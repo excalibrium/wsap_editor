@@ -1750,6 +1750,13 @@ static bool git_target_rel_path(wsap_ide *ide, char *out, size_t cap, bool *stag
 {
     if (staged) *staged = false;
     if (!ide || !ide->git) return false;
+    const wsap_tab *diff = ide->focus_part == WSAP_FOCUS_GIT_PANEL ? NULL : wsap_ide_active_diff(ide);
+    if (diff) {
+        if (strlen(diff->diff.path) >= cap) return false;
+        memcpy(out, diff->diff.path, strlen(diff->diff.path) + 1);
+        if (staged) *staged = diff->diff.staged;
+        return true;
+    }
     const char *path = active_file_path(ide);
     if (ide->focus_part == WSAP_FOCUS_GIT_PANEL || !path || !*path)
         return wsap_panels_git_selected_path(ide, out, cap, staged);
@@ -1768,6 +1775,34 @@ static bool git_target_rel_path(wsap_ide *ide, char *out, size_t cap, bool *stag
         }
         wsap_git_status_free(entries, count);
     }
+    return true;
+}
+
+static bool step_diff(wsap_ide *ide, int direction)
+{
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    if (!tab || !tab->diff_view) return false;
+    if (!wsap_diff_view_step(tab->diff_view, direction)) wsap_ide_show_toast(ide, "No changes", NULL);
+    return true;
+}
+
+/* Runs a Git command on the change at the caret of a diff tab. Commands that
+ * name a file act on the whole file. Returns false outside a diff tab. */
+static bool run_diff_action(wsap_ide *ide, wsap_action_id action)
+{
+    wsap_tab *tab = ide->focus_part == WSAP_FOCUS_GIT_PANEL ? NULL : wsap_ide_active_diff(ide);
+    if (!tab) return false;
+    bool whole = action == WSAP_ACT_GIT_STAGE_FILE || action == WSAP_ACT_GIT_UNSTAGE_FILE ||
+                 action == WSAP_ACT_GIT_RESTORE_FILE;
+    bool stages = action == WSAP_ACT_GIT_STAGE_FILE || action == WSAP_ACT_GIT_STAGE_AND_NEXT ||
+                  action == WSAP_ACT_GIT_STAGE_RANGE;
+    bool unstages = action == WSAP_ACT_GIT_UNSTAGE_FILE || action == WSAP_ACT_GIT_UNSTAGE_AND_NEXT;
+    if ((stages && tab->diff.staged) || (unstages && !tab->diff.staged)) {
+        wsap_ide_show_toast(ide, stages ? "This change is already staged" : "This change is not staged", NULL);
+        return true;
+    }
+    bool discard = !stages && !unstages && action != WSAP_ACT_GIT_TOGGLE_STAGED;
+    wsap_ide_run_diff_command(ide, tab, discard ? WSAP_DIFF_COMMAND_DISCARD : WSAP_DIFF_COMMAND_STAGE, whole);
     return true;
 }
 
@@ -3702,6 +3737,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_GO_TO_NEXT_CHANGE:
     case WSAP_ACT_EDITOR_GO_TO_HUNK: {
+        if (step_diff(ide, 1)) return true;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         uint32_t next = 0u;
         if (ev && wsap_diff_hunks_next(&ev->diff_hunks, cursor_line(ev), &next)) {
@@ -3713,6 +3749,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_GO_TO_PREVIOUS_CHANGE:
     case WSAP_ACT_EDITOR_GO_TO_PREVIOUS_HUNK: {
+        if (step_diff(ide, -1)) return true;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         uint32_t prev = 0u;
         if (ev && wsap_diff_hunks_prev(&ev->diff_hunks, cursor_line(ev), &prev)) {
@@ -3732,6 +3769,11 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_EDITOR_EXPAND_ALL_DIFF_HUNKS: {
+        const wsap_tab *shown = wsap_ide_active_tab(ide);
+        if (shown && shown->diff_view) {
+            wsap_diff_view_toggle_unchanged(shown->diff_view);
+            return true;
+        }
         wsap_ide_refresh_git_for_active(ide);
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         char msg[96];
@@ -4244,6 +4286,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_GIT_STAGE_FILE:
     case WSAP_ACT_GIT_STAGE_AND_NEXT: {
+        if (run_diff_action(ide, id)) return true;
         char rel[PATH_MAX];
         if (git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
             wsap_git_err err = wsap_git_stage_file(ide->git, rel);
@@ -4259,6 +4302,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_GIT_UNSTAGE_FILE:
     case WSAP_ACT_GIT_UNSTAGE_AND_NEXT: {
+        if (run_diff_action(ide, id)) return true;
         char rel[PATH_MAX];
         if (git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
             wsap_git_err err = wsap_git_unstage_file(ide->git, rel);
@@ -4273,6 +4317,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_GIT_TOGGLE_STAGED: {
+        if (run_diff_action(ide, id)) return true;
         char rel[PATH_MAX];
         bool staged;
         if (git_target_rel_path(ide, rel, sizeof(rel), &staged)) {
@@ -4287,6 +4332,8 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_GIT_STAGE_RANGE: {
+        /* The lines of a diff view are not the lines of the file. */
+        if (run_diff_action(ide, id)) return true;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         char rel[PATH_MAX];
         if (ev && ev->doc && git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
@@ -4309,6 +4356,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_GIT_RESTORE:
     case WSAP_ACT_GIT_RESTORE_FILE:
     case WSAP_ACT_GIT_RESTORE_AND_NEXT: {
+        if (run_diff_action(ide, id)) return true;
         char rel[PATH_MAX];
         if (git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
             wsap_git_err err = wsap_git_restore_file(ide->git, rel);

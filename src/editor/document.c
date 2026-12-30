@@ -37,6 +37,7 @@ struct editor_document {
     bool lossy;
     /* The file starts with a UTF-8 byte order mark, but it is not UTF-8. */
     bool mark_ignored;
+    bool read_only;
     /* The active snippet state that follows text changes. */
     struct wsap_snippets *snippets;
     /* The count of text changes. */
@@ -324,11 +325,21 @@ static void note_edit(struct editor_document *document, uint64_t total, uint64_t
         document->journal_ok = false;
 }
 
+void editor_document_set_read_only(struct editor_document *document, bool read_only)
+{
+    if (document) document->read_only = read_only;
+}
+
+bool editor_document_read_only(const struct editor_document *document)
+{
+    return document && document->read_only;
+}
+
 bool editor_document_replace(struct editor_document *document, uint64_t offset,
                              uint64_t remove, const char *insert,
                              size_t insert_length)
 {
-    if (!document)
+    if (!document || document->read_only)
         return false;
     uint64_t total = editor_text_length(document->text);
     if (offset > total || remove > total - offset)
@@ -350,7 +361,7 @@ bool editor_document_insert(struct editor_document *document, uint64_t offset,
 bool editor_document_replace_many(struct editor_document *document,
                                  const struct editor_replacement *items, size_t count)
 {
-    if (!document) return false;
+    if (!document || document->read_only) return false;
     uint64_t total = editor_text_length(document->text);
     if (!editor_undo_replace_many(document->undo, document->text, items, count)) return false;
     /* Replay the same descending offsets for snippets and journal recovery. */
@@ -366,7 +377,7 @@ bool editor_document_replace_many(struct editor_document *document,
 bool editor_document_delete(struct editor_document *document, uint64_t offset,
                             uint64_t length)
 {
-    if (!document)
+    if (!document || document->read_only)
         return false;
     uint64_t total = editor_text_length(document->text);
     if (offset > total || length > total - offset)
@@ -404,7 +415,7 @@ void editor_document_break_undo(struct editor_document *document)
 bool editor_document_undo(struct editor_document *document,
                           struct editor_edit_range *range)
 {
-    if (!document)
+    if (!document || document->read_only)
         return false;
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_undo(document->undo, document->text, range))
@@ -419,7 +430,7 @@ bool editor_document_undo(struct editor_document *document,
 bool editor_document_redo(struct editor_document *document,
                           struct editor_edit_range *range)
 {
-    if (!document)
+    if (!document || document->read_only)
         return false;
     uint64_t old_length = editor_text_length(document->text);
     if (!editor_undo_redo(document->undo, document->text, range))

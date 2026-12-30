@@ -114,7 +114,8 @@ const char *wsap_vim_status_label(const struct wsap_vim_state *v);
 
 /* Processes one key or character event against doc and sel (struct wsap_cursor from
  * editor/multicursor.h). Returns consumed=false when disabled, when NULL pointers are passed,
- * or when Insert mode lets ordinary input pass through to the editor view. */
+ * or when Insert mode lets ordinary input pass through to the editor view. A read-only
+ * document allows motions, searches, and yanks, and never enters Insert mode. */
 struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                                            struct editor_document *doc,
                                            struct wsap_cursor *sel,
