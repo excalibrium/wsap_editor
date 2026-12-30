@@ -495,6 +495,12 @@ static void test_render_cache_spans_tick_and_search(wui_tk_font_session *fonts)
     assert(view.caret.off);
     assert(wui_tk_surface_next_deadline(&surface) == 11060u);
     assert(wui_tk_surface_frame_pending(&surface));
+    (void)wui_tk_surface_take_frame_request(&surface);
+    wui_tk_ui_event shift = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_NONE, .mods = WUI_TK_UI_MOD_SHIFT, .pressed = true,
+    }, 10550u);
+    (void)wui_tk_widget_event(&view.widget, &shift);
+    assert(!view.caret.off && wui_tk_surface_take_frame_request(&surface));
     wui_tk_ui_event activation = wui_tk_ui_event_window_focus(false, 10600u);
     (void)wui_tk_surface_dispatch(&surface, &activation);
     wui_tk_surface_tick(&surface, 11100u);

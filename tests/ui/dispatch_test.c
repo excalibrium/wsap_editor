@@ -784,6 +784,16 @@ static void test_tab_focus(const char *root)
     assert(!right->caret.off && right->caret.next_ms == 1930u);
     check_editor(right, "r", 1);
     check_editor(left, "abq", 2);
+
+    /* A modifier restarts a hidden caret without editing the document. */
+    wui_tk_surface_tick(&surface, 1930u);
+    assert(right->caret.off);
+    (void)wui_tk_surface_take_frame_request(&surface);
+    event = make_key_press(WUI_TK_UI_KEY_NONE, 0, WUI_TK_UI_MOD_SHIFT);
+    (void)wui_tk_widget_event(&right->widget, &event);
+    assert(!right->caret.off && wui_tk_surface_take_frame_request(&surface));
+    (void)wui_tk_widget_event(&right->widget, &event);
+    assert(!wui_tk_surface_frame_pending(&surface));
     assert(wui_tk_surface_finish(&surface));
     wui_tk_css_sheet_destroy(&sheet);
     wsap_ide_destroy(&ide);

@@ -8124,7 +8124,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             /* Focus updates the status bar before this click places the caret.
              * Report the new column even when the line stays the same. */
             view->last_caret_line_valid = false;
-            wsap_caret_reset(&view->caret);
+            wsap_caret_restart(&view->caret, widget);
             view->hover_pending = false;
             view->hover_has_sent = false;
             view->blame_hover_pending = false;
@@ -8484,7 +8484,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             return false;
         }
-        wsap_caret_reset(&view->caret);
+        wsap_caret_restart(&view->caret, widget);
         bool accel = (k->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER)) != 0u;
         bool alt = (k->mods & WUI_TK_UI_MOD_ALT) != 0u;
         if (wsap_editor_view_popup_is_interactive(view)) {
@@ -8596,7 +8596,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     }
     case WUI_TK_EVENT_TEXT:
         if (wsap_editor_vim_hold(view, ev)) return true;
-        wsap_caret_reset(&view->caret);
+        wsap_caret_restart(&view->caret, widget);
         if (wsap_editor_vim_text(view, ev->data.text.data, ev->data.text.len)) return true;
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
             /* Ignore ASCII control characters delivered alongside Ctrl combos. */

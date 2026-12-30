@@ -2509,7 +2509,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         }
         bool ctrl = (k->mods & WUI_TK_UI_MOD_CTRL) != 0u;
         bool shift = (k->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
-        wsap_caret_reset(&view->caret);
+        wsap_caret_restart(&view->caret, widget);
         uint32_t key_cp = key_event_cp(k);
         /* Search and vi mode take every key but read characters from the TEXT
          * event. The host drops that event unless the key keeps its text. */
@@ -2632,7 +2632,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         return false;
     }
     case WUI_TK_EVENT_TEXT:
-        wsap_caret_reset(&view->caret);
+        wsap_caret_restart(&view->caret, widget);
         if (view->search_open && ev->data.text.data && ev->data.text.len > 0u) {
             search_query_append(view, ev->data.text.data, ev->data.text.len);
             wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
