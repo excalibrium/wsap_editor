@@ -51,6 +51,7 @@ OWN_ACTIONS = (
     "git::SearchCommits",
     "git::ShowFileHistory",
     "language_servers::Configure",
+    "project_search::FindTodoAndFixme",
     "search::TogglePreserveCase",
     "vim::Decrement",
     "vim::Increment",
@@ -117,7 +118,7 @@ def camel_to_label(text: str) -> str:
 def action_to_label(name: str) -> str:
     ns, verb = name.split("::", 1) if "::" in name else ("app", name)
     ns_label = camel_to_label(ns).title()
-    verb_label = camel_to_label(verb)
+    verb_label = "Find TODO and FIXME" if verb == "FindTodoAndFixme" else camel_to_label(verb)
     return f"{ns_label}: {verb_label}"
 
 

@@ -32,6 +32,10 @@ void wsap_panels_invalidate_search(wsap_ide *ide);
  * supplied, or clears a previous directory restriction when passed NULL. */
 void wsap_panels_open_search(wsap_ide *ide, const char *directory);
 
+/* Searches for whole-word TODO and FIXME text in the current project scope.
+ * Uses the project search worker and reports when PCRE2 is unavailable. */
+void wsap_panels_find_markers(wsap_ide *ide);
+
 /* Searches the selected directory or every project root with the current options. */
 void wsap_panels_run_project_search(wsap_ide *ide);
 

@@ -516,6 +516,8 @@ typedef struct panel_extra_state {
     bool search_cancelled;
     bool search_truncated;
     bool search_replace_open;
+    bool marker_search;
+    wsap_search_options before_markers;
     wui_tk_button *preserve_button;
 
     /* Git panel async remote job, collapsible sections, inline hunks, and pending discard payload. */
@@ -2136,8 +2138,22 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
 
 /* Search panel callbacks */
 
+static const char marker_pattern[] = "TODO|FIXME";
+
 static void clear_project_search(wsap_ide *ide, panel_extra_state *ps)
 {
+    /* The marker preset changes only these three flags. Restore the previous
+     * search when the query changes, unless the user chose different flags. */
+    if (ps->marker_search && strcmp(wui_tk_input_text(ps->inputs[FIELD_QUERY]), marker_pattern)) {
+        wsap_search_options *opts = &ide->project_search_opts;
+        if (opts->case_sensitive && opts->whole_word && opts->regex) {
+            opts->case_sensitive = ps->before_markers.case_sensitive;
+            opts->whole_word = ps->before_markers.whole_word;
+            opts->regex = ps->before_markers.regex;
+        }
+        ps->marker_search = false;
+    }
+
     /* Let the ticker collect a canceled worker without blocking input. */
     wsap_search_job_cancel(ps->search_job);
     ps->search_gen++;
@@ -2160,7 +2176,7 @@ void wsap_panels_invalidate_search(wsap_ide *ide)
     if (ide->project_search_dir && !wsap_project_root_for_path(ide->project, ide->project_search_dir)) {
         free(ide->project_search_dir);
         ide->project_search_dir = NULL;
-    } else if (!ps->submitted_query && !ide->project_hit_count) {
+    } else if (!ps->submitted_query && !ide->project_hit_count && !ps->marker_search) {
         return;
     }
     clear_project_search(ide, ps);
@@ -2186,6 +2202,26 @@ void wsap_panels_open_search(wsap_ide *ide, const char *directory)
     }
     wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
     if (ide->dock_search_input) wui_tk_input_select_all(ide->dock_search_input);
+}
+
+void wsap_panels_find_markers(wsap_ide *ide)
+{
+#ifdef WSAP_HAS_PCRE2
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    wsap_panels_open_search(ide, ide->project_search_dir);
+    if (!ide->dock_search_input ||
+        wui_tk_input_set_text(ide->dock_search_input, marker_pattern) != WUI_TK_OK) return;
+    if (!ps->marker_search) ps->before_markers = ide->project_search_opts;
+    ps->marker_search = true;
+    ide->project_search_opts.regex = true;
+    ide->project_search_opts.case_sensitive = true;
+    ide->project_search_opts.whole_word = true;
+    wsap_panels_run_project_search(ide);
+    wui_tk_input_select_all(ide->dock_search_input);
+#else
+    wsap_ide_show_toast(ide, "Finding TODO and FIXME requires PCRE2 support", NULL);
+#endif
 }
 
 static void clear_search_directory(wui_tk_button *button, void *ud)
@@ -2549,8 +2585,8 @@ static void clear_search_clicked(wui_tk_button *button, void *ud)
     wsap_ide *ide = ud;
     panel_extra_state *ps = panel_extra_for(ide);
     if (!ps) return;
-    clear_project_search(ide, ps);
     wui_tk_input_set_text(ps->inputs[FIELD_QUERY], "");
+    clear_project_search(ide, ps);
     wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
     wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
 }
@@ -9511,6 +9547,9 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Find", WSAP_ACT_BUFFER_SEARCH_DEPLOY),
         MENU_ITEM("Replace", WSAP_ACT_BUFFER_SEARCH_DEPLOY_REPLACE),
         MENU_ITEM("Find in Project", WSAP_ACT_PANE_DEPLOY_SEARCH),
+#ifdef WSAP_HAS_PCRE2
+        MENU_ITEM("Find TODO and FIXME", WSAP_ACT_PROJECT_SEARCH_FIND_TODO_AND_FIXME),
+#endif
         MENU_SEP(),
         MENU_ITEM("Toggle Comment", WSAP_ACT_EDITOR_TOGGLE_COMMENTS),
         MENU_ITEM("Toggle Block Comment", WSAP_ACT_EDITOR_TOGGLE_BLOCK_COMMENTS),

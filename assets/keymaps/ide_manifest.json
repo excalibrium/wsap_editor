@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 622,
-  "ide_count": 529,
+  "total_union": 623,
+  "ide_count": 530,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -7408,6 +7408,20 @@
       "contexts": [
         "ProjectPanel"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_PROJECT_SEARCH_FIND_TODO_AND_FIXME",
+      "name": "project_search::FindTodoAndFixme",
+      "label": "Project Search: Find TODO and FIXME",
+      "namespace": "project_search",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_PROJECT_SEARCH_OPEN_TEXT_FINDER",

@@ -353,6 +353,30 @@ static void test_directory_search(wsap_ide *ide, wui_tk_surface *surface, const 
     submit(surface, query);
     await_results(ide, surface, 1);
     expect_hit(ide, file[0], 0);
+#ifdef WSAP_HAS_PCRE2
+    test_write_string(file[1], "TODO outside\n");
+    test_path_join(path, PATH_MAX, dir[0], "ignored.txt");
+    test_write_string(path, "TODO ignored\n");
+    test_path_join(path, PATH_MAX, dir[0], "closed.txt");
+    test_write_string(path, "FIXME: test\nTODOs TODO_more todo FIXME2\n");
+    wsap_tab *tab = wsap_ide_open_file(ide, file[0], 1, 1);
+    assert(tab && editor_document_insert(tab->editor->doc, 0, "// TODO: fix\n", 13));
+    assert(wsap_editor_view_notify_change(tab->editor));
+    wsap_search_options saved = ide->project_search_opts;
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_FIND_TODO_AND_FIXME, NULL));
+    await_results(ide, surface, 2);
+    expect_hit(ide, file[0], 3);
+    expect_hit(ide, path, 0);
+    assert(!strcmp(wui_tk_input_text(query), "TODO|FIXME"));
+    assert(ide->project_search_opts.regex && ide->project_search_opts.whole_word);
+    type_field(surface, query, "needle");
+    assert(!ide->project_hit_count && ide->project_search_opts.regex == saved.regex &&
+           ide->project_search_opts.whole_word == saved.whole_word &&
+           ide->project_search_opts.case_sensitive == saved.case_sensitive);
+    assert(editor_document_undo(tab->editor->doc, NULL));
+    assert(wsap_editor_view_notify_change(tab->editor));
+    wsap_ide_close_tab(ide, ide->active_pane, ide->active_pane->active_index, false);
+#endif
     wsap_ide_close_folder(ide, 0);
     assert(!ide->project_search_dir && !ide->project_hit_count);
     wsap_ide_close_all_folders(ide);

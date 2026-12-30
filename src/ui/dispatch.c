@@ -4879,6 +4879,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (arg_bool(arg_json, "replace_enabled", false))
             wsap_panels_toggle_project_replace(ide);
         return true;
+    case WSAP_ACT_PROJECT_SEARCH_FIND_TODO_AND_FIXME:
+        wsap_panels_find_markers(ide);
+        return true;
     case WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW:
         wsap_ide_open_new_file(ide);
         deploy_buffer_search(ide, false, false);

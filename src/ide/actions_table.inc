@@ -375,6 +375,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_PROJECT_PANEL_TOGGLE_FOCUS, "project_panel::ToggleFocus", "Project Panel: Toggle Focus", "project_panel", 7u, false },
     { WSAP_ACT_PROJECT_PANEL_TRASH, "project_panel::Trash", "Project Panel: Trash", "project_panel", 7u, true },
     { WSAP_ACT_PROJECT_PANEL_UNDO, "project_panel::Undo", "Project Panel: Undo", "project_panel", 7u, false },
+    { WSAP_ACT_PROJECT_SEARCH_FIND_TODO_AND_FIXME, "project_search::FindTodoAndFixme", "Project Search: Find TODO and FIXME", "project_search", 7u, false },
     { WSAP_ACT_PROJECT_SEARCH_OPEN_TEXT_FINDER, "project_search::OpenTextFinder", "Project Search: Open Text Finder", "project_search", 7u, false },
     { WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW, "project_search::SearchInNew", "Project Search: Search In New", "project_search", 7u, false },
     { WSAP_ACT_PROJECT_SEARCH_TOGGLE_ALL_SEARCH_RESULTS, "project_search::ToggleAllSearchResults", "Project Search: Toggle All Search Results", "project_search", 7u, false },
