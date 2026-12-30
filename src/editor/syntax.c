@@ -30,9 +30,10 @@ struct wsap_syntax {
     /* Views lend their text. Callers with a string use an owned snapshot. */
     const struct editor_text *source;
     struct editor_text *owned;
-    uint64_t revision, previous_revision;
+    uint64_t revision, change_since;
     struct wsap_syntax_change change;
     bool incremental;
+    bool consecutive;
     size_t len;
     size_t line_count;
     char *scratch;
@@ -4349,7 +4350,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
     size_t old_count = syn->line_count;
     syn->line_count = editor_text_line_count(syn->source);
     syn->len = (size_t)length;
-    syn->previous_revision = syn->revision;
+    uint64_t previous_revision = syn->revision;
     syn->revision = editor_text_revision(syn->source);
 #ifdef WSAP_HAS_TREE_SITTER
     bool had_structure = syn->structure_valid;
@@ -4374,6 +4375,16 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
         syn->line_states_valid = false;
     }
 
+    /* Several input events can parse the same lines before the next paint.
+     * Extend the revision range only when the last edit left the suffix in
+     * place and the new edit covers every line it affected. The parser can
+     * still widen the range below. Skipped revisions have no known tokens. */
+    bool consecutive = syn->revision == previous_revision + 1;
+    if (!consecutive || !syn->consecutive || !syn->incremental ||
+        syn->change.old_after != syn->change.new_after ||
+        lines.first > syn->change.first || lines.old_after < syn->change.new_after)
+        syn->change_since = previous_revision;
+    syn->consecutive = consecutive;
     syn->incremental = change && !syn->owned;
     syn->change = lines;
     if (syn->lang == WSAP_LANG_PLAIN) {
@@ -4484,7 +4495,8 @@ bool wsap_syntax_changed_lines(struct wsap_syntax *syn, uint64_t revision,
                                struct wsap_syntax_change *change)
 {
     if (!syn || !change || !ensure_parsed(syn) || !syn->incremental ||
-        revision != syn->previous_revision)
+        revision < syn->change_since || revision >= syn->revision ||
+        (!syn->consecutive && revision != syn->change_since))
         return false;
     *change = syn->change;
     return true;

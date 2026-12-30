@@ -1231,6 +1231,46 @@ static void test_adjacent_edits(void)
     editor_text_destroy(text);
 }
 
+static void test_changes_between_frames(void)
+{
+    const char src[] = "int a;\nint b;\nint c;\n";
+    struct editor_text *text = editor_text_create();
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    assert(syn && text && editor_text_set(text, src, sizeof(src) - 1));
+    wsap_syntax_bind(syn, text);
+    struct wsap_syntax_change change;
+    uint64_t first = editor_text_revision(text);
+    assert(!wsap_syntax_changed_lines(syn, first, &change));
+    for (unsigned i = 0; i < 24; ++i) {
+        uint64_t rev = editor_text_revision(text);
+        assert(editor_text_insert(text, 5 + i, "x", 1));
+        assert(wsap_syntax_changed_lines(syn, rev, &change));
+        assert(change.first == 0 && change.old_after == 1 && change.new_after == 1);
+    }
+    uint64_t last = editor_text_revision(text);
+    for (uint64_t rev = first; rev < last; ++rev) {
+        assert(wsap_syntax_changed_lines(syn, rev, &change));
+        assert(change.first == 0 && change.old_after == 1 && change.new_after == 1);
+    }
+    assert(!wsap_syntax_changed_lines(syn, last, &change));
+    assert(!wsap_syntax_changed_lines(syn, last + 1, &change));
+    size_t second = strlen("int a;\nint b") + 24;
+    assert(editor_text_insert(text, second, "y", 1));
+    assert(wsap_syntax_changed_lines(syn, last, &change));
+    assert(change.first == 1 && change.old_after == 2 && change.new_after == 2);
+    assert(!wsap_syntax_changed_lines(syn, first, &change));
+
+    uint64_t before = editor_text_revision(text);
+    assert(editor_text_insert(text, second + 1, "y", 1));
+    assert(editor_text_insert(text, second + 2, "y", 1));
+    assert(wsap_syntax_changed_lines(syn, before, &change));
+    assert(!wsap_syntax_changed_lines(syn, before + 1, &change));
+    wsap_syntax_set_lang(syn, WSAP_LANG_PLAIN);
+    assert(!wsap_syntax_changed_lines(syn, before, &change));
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
 static void test_syntax_change_ranges(void)
 {
     struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_CPP);
@@ -1290,6 +1330,7 @@ int main(void)
     test_c_name_boundaries();
     test_adjacent_edits();
     test_syntax_change_ranges();
+    test_changes_between_frames();
     printf("editor syntax tests passed\n");
     return 0;
 }
