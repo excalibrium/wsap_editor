@@ -6,6 +6,7 @@ test_support_args = system == 'darwin' ? ['-D_DARWIN_C_SOURCE'] : []
 
 editor_test_src = files(
     'editor/annotations_test.c',
+    'editor/array_test.c',
     'editor/document_test.c',
     'editor/edit_test.c',
     'editor/encoding_test.c',

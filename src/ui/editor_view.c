@@ -12,6 +12,7 @@
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 
+#include "editor/array.h"
 #include "editor/edit.h"
 #include "editor/position.h"
 #include "editor/text.h"
@@ -490,7 +491,8 @@ struct wsap_editor_paint_cache {
     struct pc_text_run_op *layer6_runs;
     size_t layer6_run_count, layer6_run_cap;
     char *text_pool;
-    uint32_t text_pool_len, text_pool_cap;
+    size_t text_pool_cap;
+    uint32_t text_pool_len;
     struct pc_rect_op *layer7_waves;
     size_t layer7_wave_count, layer7_wave_cap;
     struct pc_rect_op *layer7_rects;
@@ -629,22 +631,6 @@ static void ensure_sorted_diags_cached(struct wsap_editor_paint_cache *pc,
     pc->sorted_diag_max_len = max_len;
 }
 
-static bool pc_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz)
-{
-    if (need <= *cap) return true;
-    size_t ncap = *cap ? *cap * 2u : 64u;
-    while (ncap < need) {
-        if (ncap > SIZE_MAX / 2u) { ncap = need; break; }
-        ncap *= 2u;
-    }
-    if (elem_sz > 0u && ncap > SIZE_MAX / elem_sz) return false;
-    void *grown = realloc(*ptr, ncap * elem_sz);
-    if (!grown) return false;
-    *ptr = grown;
-    *cap = ncap;
-    return true;
-}
-
 static struct run_counts run_counts(const struct wsap_editor_paint_cache *pc)
 {
     return (struct run_counts){ pc->layer3_rect_count, pc->layer4_chev_count,
@@ -698,7 +684,7 @@ static inline void pc_push_rect(struct pc_rect_op **arr, size_t *cnt, size_t *ca
                                 wui_tk_rect2i r, wui_tk_color c)
 {
     if (c.a == 0u || r.width <= 0 || r.height <= 0) return;
-    if (!pc_grow((void **)arr, cap, *cnt + 1u, sizeof(**arr))) return;
+    if (!wsap_array_grow((void **)arr, cap, *cnt + 1u, sizeof(**arr))) return;
     (*arr)[(*cnt)++] = (struct pc_rect_op){ r, c };
 }
 
@@ -706,7 +692,7 @@ static inline void pc_push_rrect(struct pc_rrect_op **arr, size_t *cnt, size_t *
                                  wui_tk_rect2i r, int radius, wui_tk_color c)
 {
     if (c.a == 0u || r.width <= 0 || r.height <= 0) return;
-    if (!pc_grow((void **)arr, cap, *cnt + 1u, sizeof(**arr))) return;
+    if (!wsap_array_grow((void **)arr, cap, *cnt + 1u, sizeof(**arr))) return;
     (*arr)[(*cnt)++] = (struct pc_rrect_op){ r, radius, c };
 }
 
@@ -714,8 +700,8 @@ static inline void pc_push_circle(struct wsap_editor_paint_cache *pc,
                                   wui_tk_vec2i center, int radius, wui_tk_color c)
 {
     if (c.a == 0u || radius <= 0) return;
-    if (!pc_grow((void **)&pc->gutter_circles, &pc->gutter_circle_cap,
-                 pc->gutter_circle_count + 1u, sizeof(*pc->gutter_circles))) return;
+    if (!wsap_array_grow((void **)&pc->gutter_circles, &pc->gutter_circle_cap,
+                         pc->gutter_circle_count + 1u, sizeof(*pc->gutter_circles))) return;
     pc->gutter_circles[pc->gutter_circle_count++] = (struct pc_circle_op){ center, radius, c };
 }
 
@@ -723,8 +709,8 @@ static inline void pc_push_fold_chev(struct wsap_editor_paint_cache *pc,
                                      int cx, int cy, bool collapsed, wui_tk_color c)
 {
     if (c.a == 0u) return;
-    if (!pc_grow((void **)&pc->gutter_chevs, &pc->gutter_chev_cap,
-                 pc->gutter_chev_count + 1u, sizeof(*pc->gutter_chevs))) return;
+    if (!wsap_array_grow((void **)&pc->gutter_chevs, &pc->gutter_chev_cap,
+                         pc->gutter_chev_count + 1u, sizeof(*pc->gutter_chevs))) return;
     pc->gutter_chevs[pc->gutter_chev_count++] = (struct pc_fold_chev_op){ cx, cy, collapsed, c };
 }
 
@@ -733,8 +719,8 @@ static inline void pc_push_gnum(struct wsap_editor_paint_cache *pc,
                                 const char *text, size_t len)
 {
     if (c.a == 0u || len == 0u || len >= 16u) return;
-    if (!pc_grow((void **)&pc->gutter_nums, &pc->gutter_num_cap,
-                 pc->gutter_num_count + 1u, sizeof(*pc->gutter_nums))) return;
+    if (!wsap_array_grow((void **)&pc->gutter_nums, &pc->gutter_num_cap,
+                         pc->gutter_num_count + 1u, sizeof(*pc->gutter_nums))) return;
     struct pc_gnum_op *op = &pc->gutter_nums[pc->gutter_num_count++];
     op->x = x;
     op->y = y;
@@ -750,8 +736,8 @@ static inline void pc_push_tab_chev(struct wsap_editor_paint_cache *pc,
                                     const wui_tk_vec2f pts[3], float width, wui_tk_color c)
 {
     if (c.a == 0u) return;
-    if (!pc_grow((void **)&pc->layer4_chevs, &pc->layer4_chev_cap,
-                 pc->layer4_chev_count + 1u, sizeof(*pc->layer4_chevs))) return;
+    if (!wsap_array_grow((void **)&pc->layer4_chevs, &pc->layer4_chev_cap,
+                         pc->layer4_chev_count + 1u, sizeof(*pc->layer4_chevs))) return;
     struct pc_tab_chev_op *op = &pc->layer4_chevs[pc->layer4_chev_count++];
     op->pts[0] = pts[0];
     op->pts[1] = pts[1];
@@ -764,8 +750,8 @@ static inline void pc_push_ws_strip(struct wsap_editor_paint_cache *pc,
                                     wui_tk_rect2i dst, wui_tk_rect2i uv)
 {
     if (dst.width <= 0 || dst.height <= 0 || uv.width <= 0 || uv.height <= 0) return;
-    if (!pc_grow((void **)&pc->layer5_ws_strips, &pc->layer5_ws_strip_cap,
-                 pc->layer5_ws_strip_count + 1u, sizeof(*pc->layer5_ws_strips))) return;
+    if (!wsap_array_grow((void **)&pc->layer5_ws_strips, &pc->layer5_ws_strip_cap,
+                         pc->layer5_ws_strip_count + 1u, sizeof(*pc->layer5_ws_strips))) return;
     pc->layer5_ws_strips[pc->layer5_ws_strip_count++] = (struct pc_ws_strip_op){ dst, uv };
 }
 
@@ -777,19 +763,11 @@ static inline void pc_push_text_run(struct wsap_editor_paint_cache *pc,
     if (!utf8 || len == 0u || c.a == 0u) return;
     if (len > UINT32_MAX - pc->text_pool_len) return;
     uint32_t need_txt = pc->text_pool_len + (uint32_t)len;
-    if (need_txt > pc->text_pool_cap) {
-        uint32_t ncap = pc->text_pool_cap ? pc->text_pool_cap * 2u : 4096u;
-        while (ncap < need_txt) {
-            if (ncap > UINT32_MAX / 2u) { ncap = need_txt; break; }
-            ncap *= 2u;
-        }
-        char *grown = realloc(pc->text_pool, ncap);
-        if (!grown) return;
-        pc->text_pool = grown;
-        pc->text_pool_cap = ncap;
-    }
-    if (!pc_grow((void **)&pc->layer6_runs, &pc->layer6_run_cap,
-                 pc->layer6_run_count + 1u, sizeof(*pc->layer6_runs))) return;
+    if (need_txt > pc->text_pool_cap &&
+        !wsap_array_grow((void **)&pc->text_pool, &pc->text_pool_cap,
+                         need_txt < 4096u ? 4096u : need_txt, 1)) return;
+    if (!wsap_array_grow((void **)&pc->layer6_runs, &pc->layer6_run_cap,
+                         pc->layer6_run_count + 1u, sizeof(*pc->layer6_runs))) return;
     uint32_t off = pc->text_pool_len;
     memcpy(pc->text_pool + off, utf8, len);
     pc->text_pool_len = need_txt;
@@ -1009,8 +987,8 @@ static void ensure_view_outline(wsap_editor_view *view, enum wsap_lang lang,
         uint32_t start = fold->start_line;
         if (start < first || start >= after || fold->end_line <= start) continue;
         size_t n = pc->fold_start_count;
-        if (!pc_grow((void **)&pc->fold_starts, &pc->fold_start_cap, n + 1,
-                     sizeof(*pc->fold_starts))) return;
+        if (!wsap_array_grow((void **)&pc->fold_starts, &pc->fold_start_cap, n + 1,
+                             sizeof(*pc->fold_starts))) return;
         if (n && pc->fold_starts[n - 1] > start) sorted = false;
         pc->fold_starts[pc->fold_start_count++] = start;
     }
@@ -1020,8 +998,8 @@ static void ensure_view_outline(wsap_editor_view *view, enum wsap_lang lang,
         const struct wsap_symbol *sym = &outline.symbols[i];
         if (sym->start_line >= after || sym->end_line < first ||
             sym->end_line <= sym->start_line || !is_sticky_scope_kind(sym->kind)) continue;
-        if (!pc_grow((void **)&pc->sticky_scopes, &pc->sticky_scope_cap,
-                     pc->sticky_scope_count + 1, sizeof(*pc->sticky_scopes))) return;
+        if (!wsap_array_grow((void **)&pc->sticky_scopes, &pc->sticky_scope_cap,
+                             pc->sticky_scope_count + 1, sizeof(*pc->sticky_scopes))) return;
         pc->sticky_scopes[pc->sticky_scope_count++] = (struct wsap_sticky_scope_span){
             .start_line = sym->start_line, .end_line = sym->end_line,
         };
@@ -1893,8 +1871,8 @@ static const struct visual_rows *editor_rows(wsap_editor_view *view, uint32_t fo
     }
     uint32_t n = rows->end - rows->first;
     if (n) {
-        if (!pc_grow((void **)&rows->starts, &rows->cap, (size_t)n + 1u,
-                     sizeof(*rows->starts))) return NULL;
+        if (!wsap_array_grow((void **)&rows->starts, &rows->cap, (size_t)n + 1u,
+                             sizeof(*rows->starts))) return NULL;
         for (uint32_t i = 0; i < n; i++) rows->starts[i] = 1u;
         for (size_t i = 0; i < editor_folds_count(view->folds); i++) {
             struct editor_fold_range r;
@@ -2632,8 +2610,8 @@ static void draw_minimap(wui_tk_paint_context *paint,
         if (!layout_match || !same_text || delta || !view->minimap_pixels) {
             bool rebuild = !view->minimap_pixels || !layout_match;
             size_t need = (size_t)inner_w * tex_h;
-            if (!pc_grow((void **)&pc->minimap_rows, &pc->minimap_row_cap,
-                         draw_rows, sizeof(*pc->minimap_rows))) return;
+            if (!wsap_array_grow((void **)&pc->minimap_rows, &pc->minimap_row_cap,
+                                 draw_rows, sizeof(*pc->minimap_rows))) return;
             if (need > view->minimap_pixel_cap) {
                 uint32_t *grown = realloc(view->minimap_pixels, need * sizeof(*grown));
                 if (!grown) return;
@@ -4873,8 +4851,8 @@ static bool wrap_preview_row(wsap_editor_view *view, uint32_t row, float max_w)
                 break;
             }
         }
-        if (!pc_grow((void **)&preview->lines, &preview->line_cap, preview->line_count + 1u,
-                     sizeof(*preview->lines))) return false;
+        if (!wsap_array_grow((void **)&preview->lines, &preview->line_cap, preview->line_count + 1u,
+                             sizeof(*preview->lines))) return false;
         preview->lines[preview->line_count++] =
             (struct wsap_preview_line){ row, (uint32_t)pos, (uint32_t)end };
         pos = end;
@@ -7569,8 +7547,8 @@ row_overlays:
                         caret.rect = (wui_tk_rect2i){ cx, py, bw, lh };
                     }
                     if (cursor == pc) pcache->primary_rect = caret.rect;
-                    if (pc_grow((void **)&pcache->carets, &pcache->caret_cap,
-                                pcache->caret_count + 1u, sizeof(*pcache->carets))) {
+                    if (wsap_array_grow((void **)&pcache->carets, &pcache->caret_cap,
+                                        pcache->caret_count + 1u, sizeof(*pcache->carets))) {
                         pcache->carets[pcache->caret_count++] = caret;
                     }
                 }

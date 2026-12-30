@@ -1,4 +1,5 @@
 #include "editor/syntax.h"
+#include "editor/array.h"
 #include "editor/text.h"
 
 #include <ctype.h>
@@ -61,31 +62,6 @@ struct wsap_syntax {
 #endif
 };
 
-static bool grow_buf(void **ptr, size_t *cap, size_t needed, size_t elem_size)
-{
-    if (needed <= *cap) {
-        return true;
-    }
-    size_t next = *cap ? *cap * 2 : 32;
-    while (next < needed) {
-        if (next > SIZE_MAX / 2) {
-            next = needed;
-            break;
-        }
-        next *= 2;
-    }
-    if (elem_size != 0 && next > SIZE_MAX / elem_size) {
-        return false;
-    }
-    void *mem = realloc(*ptr, next * elem_size);
-    if (!mem) {
-        return false;
-    }
-    *ptr = mem;
-    *cap = next;
-    return true;
-}
-
 static bool str_ieq(const char *a, const char *b)
 {
     while (*a && *b) {
@@ -134,8 +110,8 @@ static void push_fold(struct wsap_syntax *syn, uint32_t start_line,
     if (end_line <= start_line) {
         return;
     }
-    if (!grow_buf((void **)&syn->folds, &syn->fold_cap, syn->fold_count + 1,
-                  sizeof(*syn->folds))) {
+    if (!wsap_array_grow((void **)&syn->folds, &syn->fold_cap, syn->fold_count + 1,
+                         sizeof(*syn->folds))) {
         return;
     }
     syn->folds[syn->fold_count++] = (struct wsap_syntax_fold){
@@ -153,8 +129,8 @@ static void push_symbol(struct wsap_syntax *syn, const char *name,
     if (name_len == 0) {
         return;
     }
-    if (!grow_buf((void **)&syn->symbols, &syn->sym_cap, syn->sym_count + 1,
-                  sizeof(*syn->symbols))) {
+    if (!wsap_array_grow((void **)&syn->symbols, &syn->sym_cap, syn->sym_count + 1,
+                         sizeof(*syn->symbols))) {
         return;
     }
     struct wsap_symbol *sym = &syn->symbols[syn->sym_count++];
@@ -1832,7 +1808,7 @@ static const char *syntax_bytes(struct wsap_syntax *syn, uint32_t start, size_t 
     size_t n;
     const char *p = editor_text_span(syn->source, start, &n);
     if (n >= length) return p;
-    if (!grow_buf((void **)&syn->scratch, &syn->scratch_cap, length, 1))
+    if (!wsap_array_grow((void **)&syn->scratch, &syn->scratch_cap, length, 1))
         return NULL;
     if (editor_text_copy(syn->source, start, length, syn->scratch) != length)
         return NULL;
@@ -1928,8 +1904,8 @@ static bool update_line_states(struct wsap_syntax *syn, struct wsap_syntax_chang
         syn->line_states_valid = false;
         return true;
     }
-    if (!grow_buf((void **)&syn->line_states, &syn->state_cap, syn->line_count,
-                  sizeof(*syn->line_states))) {
+    if (!wsap_array_grow((void **)&syn->line_states, &syn->state_cap, syn->line_count,
+                         sizeof(*syn->line_states))) {
         return false;
     }
     if (syn->line_states_valid) {
