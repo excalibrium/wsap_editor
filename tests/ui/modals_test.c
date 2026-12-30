@@ -252,7 +252,7 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
     size_t child_count = wui_tk_widget_child_count(ide.modal_list);
     assert(child_count == 3u);
     wui_tk_widget *modes = ide.modal_list->first_child;
-    assert(wui_tk_widget_child_count(modes) == 4u);
+    assert(wui_tk_widget_child_count(modes) == 5u);
     wui_tk_widget *footer = ide.modal_list->last_child;
     wui_tk_widget *list_w = picker_list_at(&ide, 1);
     assert(footer);

@@ -496,6 +496,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_WORKSPACE_NEW_WINDOW, "workspace::NewWindow", "Workspace: New Window", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_OPEN, "workspace::Open", "Workspace: Open", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_OPEN_FILES, "workspace::OpenFiles", "Workspace: Open Files", "workspace", 5u, false },
+    { WSAP_ACT_WORKSPACE_OPEN_RECENT_FILES, "workspace::OpenRecentFiles", "Workspace: Open Recent Files", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_OPEN_WITH_SYSTEM, "workspace::OpenWithSystem", "Workspace: Open With System", "workspace", 3u, false },
     { WSAP_ACT_WORKSPACE_REOPEN_LAST_PICKER, "workspace::ReopenLastPicker", "Workspace: Reopen Last Picker", "workspace", 7u, false },
     { WSAP_ACT_WORKSPACE_RESET_ACTIVE_DOCK_SIZE, "workspace::ResetActiveDockSize", "Workspace: Reset Active Dock Size", "workspace", 7u, false },

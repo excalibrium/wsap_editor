@@ -4906,6 +4906,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS) wsap_modals_close(ide);
         else wsap_modals_open(ide, WSAP_MODAL_PROJECT_SYMBOLS);
         return true;
+    case WSAP_ACT_WORKSPACE_OPEN_RECENT_FILES:
+        wsap_modals_open(ide, WSAP_MODAL_RECENT_FILES);
+        return true;
     case WSAP_ACT_PROJECTS_OPEN_RECENT:
         wsap_modals_open(ide, WSAP_MODAL_RECENT_PROJECTS);
         return true;

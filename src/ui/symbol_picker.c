@@ -226,7 +226,7 @@ void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
     }
     wui_tk_color color = project ? fg : muted;
     size_t start = 0;
-    if (project || ide->modal_kind == WSAP_MODAL_FILE_FINDER ||
+    if (project || wsap_modal_lists_files(ide->modal_kind) ||
         ide->modal_kind == WSAP_MODAL_TAB_SWITCHER || ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS)
         start = path_start(widget, canvas, font, color, &detail, e->detail, matches, count);
     draw_matched(widget, canvas, font, detail, color, match, e->detail, start, matches, count);
@@ -325,7 +325,7 @@ void wsap_symbol_preview_update(wui_tk_widget *widget, const wsap_picker_entry *
     }
     p->source[used] = 0;
     enum wsap_lang lang = entry->symbol_lang;
-    if (ide->modal_kind == WSAP_MODAL_FILE_FINDER || ide->modal_kind == WSAP_MODAL_REFERENCES)
+    if (wsap_modal_lists_files(ide->modal_kind) || ide->modal_kind == WSAP_MODAL_REFERENCES)
         lang = wsap_lang_detect(entry->payload, p->source);
     if (!p->syntax) p->syntax = wsap_syntax_create(lang);
     if (p->syntax) {

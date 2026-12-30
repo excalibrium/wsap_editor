@@ -2912,6 +2912,7 @@ static wsap_tab *create_file_tab(wsap_ide *ide, const char *path)
 static void sync_active_tab(wsap_ide *ide)
 {
     wsap_tab *tab = wsap_ide_active_tab(ide);
+    if (tab && is_file_tab(tab->kind) && tab->path) tab->last_visit = ++ide->file_visit;
     if (tab && tab->commit_hash[0]) wsap_panels_git_reveal_commit(ide, tab->commit_hash);
     if (tab && tab->path && tab->path[0]) wsap_ide_reveal_path_in_tree(ide, tab->path, false);
     wsap_ide_refresh_git_for_active(ide);
@@ -3690,7 +3691,7 @@ static void restore_editor_position(wsap_editor_view *ev, wsap_editor_position p
 
 /* Reopening a terminal starts a fresh shell. Never record or replay a command. */
 static void remember_closed_item(wsap_ide *ide, wsap_item_kind kind, char *path,
-                                 const wsap_editor_view *view)
+                                 const wsap_tab *tab)
 {
     if (!path) return;
     wsap_closed_tab *items = realloc(ide->closed_tabs,
@@ -3702,7 +3703,10 @@ static void remember_closed_item(wsap_ide *ide, wsap_item_kind kind, char *path,
     ide->closed_tabs = items;
     wsap_closed_tab *closed = &items[ide->closed_count++];
     *closed = (wsap_closed_tab){ .path = path, .kind = kind };
-    if (view) closed->position = editor_position(view);
+    if (tab) {
+        closed->last_visit = tab->last_visit;
+        if (tab->editor) closed->position = editor_position(tab->editor);
+    }
 }
 
 static void release_drag_capture(wui_tk_widget *root)
@@ -4933,6 +4937,7 @@ static bool bind_editor_path(wsap_ide *ide, wsap_tab *target, char *new_path, ch
             }
         }
     }
+    if (wsap_ide_active_tab(ide) == target) target->last_visit = ++ide->file_visit;
     for (size_t i = 0; i < ide->nav_count; ++i) {
         wsap_nav_entry *entry = &ide->nav_hist[i];
         if (entry->tab_id != target->id) continue;
@@ -5151,7 +5156,7 @@ static void remove_tab(wsap_ide *ide, wsap_pane *pane, size_t index, close_chang
     if (t->kind == WSAP_ITEM_TERMINAL)
         remember_closed_item(ide, t->kind, wsap_term_cwd(t->term), NULL);
     else if (t->path)
-        remember_closed_item(ide, t->kind, strdup(t->path), t->editor);
+        remember_closed_item(ide, t->kind, strdup(t->path), t);
     if (ide->ctx_term_view == t->term_view) ide->ctx_term_view = NULL;
     if (ide->hover_req_ev == t->editor) ide->hover_req_ev = NULL;
     if (t->editor && ide->dap_hover_ev == t->editor) {
@@ -5400,6 +5405,96 @@ void wsap_ide_close_all_tabs(wsap_ide *ide, wsap_pane *pane)
     wsap_ide_close_items(ide, pane, WSAP_ACT_PANE_CLOSE_ALL_ITEMS, false);
 }
 
+/* Tab activation updates one counter. Only the picker pays for collecting
+ * paths. The existing tab records already follow file and directory renames. */
+static void add_recent_file(wsap_recent_file *out, size_t *count, size_t capacity,
+                            wsap_recent_file item)
+{
+    size_t n = *count;
+    if (n == capacity && item.last_visit <= out[n - 1].last_visit) return;
+    size_t insert = 0;
+    while (insert < n && out[insert].last_visit >= item.last_visit) ++insert;
+    size_t end = 0;
+    while (end < n && strcmp(out[end].path, item.path)) ++end;
+    if (end < n) {
+        if (end < insert || (out[end].tab && !item.tab)) return;
+    } else if (n < capacity) {
+        ++*count;
+    } else {
+        --end;
+    }
+    if (end > insert) memmove(out + insert + 1, out + insert, (end - insert) * sizeof(*out));
+    out[insert] = item;
+}
+
+size_t wsap_ide_recent_files(const wsap_ide *ide, wsap_recent_file *out, size_t capacity)
+{
+    if (!ide || !out || !capacity) return 0;
+    size_t n = 0;
+    for (wsap_pane_node *node = wsap_pane_first_leaf(ide->pane_root); node; node = wsap_pane_next_leaf(node)) {
+        const wsap_pane *pane = node->pane;
+        for (size_t i = 0; i < pane->tab_count; ++i) {
+            const wsap_tab *tab = pane->tabs[i];
+            if (is_file_tab(tab->kind) && tab->path && *tab->path)
+                add_recent_file(out, &n, capacity, (wsap_recent_file){tab->path, tab, tab->last_visit});
+        }
+    }
+    for (size_t i = ide->closed_count; i; --i) {
+        const wsap_closed_tab *tab = &ide->closed_tabs[i - 1];
+        if (is_file_tab(tab->kind) && tab->path && *tab->path)
+            add_recent_file(out, &n, capacity, (wsap_recent_file){tab->path, NULL, tab->last_visit});
+    }
+    return n;
+}
+
+static bool restore_file(wsap_ide *ide, const char *path, wsap_editor_position position)
+{
+    wsap_tab *tab = wsap_ide_open_file(ide, path, 0, 0);
+    if (tab && tab->editor) {
+        restore_editor_position(tab->editor, position);
+        nav_record(ide, tab, tab_caret(tab), true);
+        wsap_ide_update_statusbar(ide);
+    }
+    return tab != NULL;
+}
+
+bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path)
+{
+    if (!ide || !path || !*path) return false;
+    wsap_pane *found = NULL;
+    size_t index = 0;
+    for (wsap_pane_node *node = wsap_pane_first_leaf(ide->pane_root); node; node = wsap_pane_next_leaf(node)) {
+        wsap_pane *pane = node->pane;
+        for (size_t i = 0; i < pane->tab_count; ++i) {
+            const wsap_tab *tab = pane->tabs[i];
+            if (is_file_tab(tab->kind) && tab->path && !strcmp(tab->path, path) &&
+                (!found || found->tabs[index]->last_visit < tab->last_visit)) {
+                found = pane;
+                index = i;
+            }
+        }
+    }
+    if (found) {
+        wsap_ide_visit_tab(ide, found, index);
+        return true;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        wsap_ide_show_toast(ide, "Recent file is no longer available", NULL);
+        return false;
+    }
+    for (size_t i = ide->closed_count; i; --i) {
+        wsap_closed_tab *closed = &ide->closed_tabs[i - 1];
+        if (!is_file_tab(closed->kind) || strcmp(closed->path, path)) continue;
+        if (!restore_file(ide, path, closed->position)) return false;
+        free(closed->path);
+        memmove(closed, closed + 1, (ide->closed_count - i) * sizeof(*closed));
+        --ide->closed_count;
+        return true;
+    }
+    return wsap_ide_open_file(ide, path, 0, 0) != NULL;
+}
+
 void wsap_ide_reopen_closed_tab(wsap_ide *ide)
 {
     if (!ide || ide->closed_count == 0u) return;
@@ -5422,12 +5517,7 @@ void wsap_ide_reopen_closed_tab(wsap_ide *ide)
             return;
         }
     } else if (is_file_tab(ct.kind)) {
-        wsap_tab *tab = wsap_ide_open_file(ide, ct.path, 0u, 0u);
-        if (tab && tab->editor) {
-            restore_editor_position(tab->editor, ct.position);
-            nav_record(ide, tab, tab_caret(tab), true);
-            wsap_ide_update_statusbar(ide);
-        }
+        restore_file(ide, ct.path, ct.position);
     } else {
         wsap_ide_open_special_tab(ide, ct.kind, basename_of(ct.path), ct.path);
     }

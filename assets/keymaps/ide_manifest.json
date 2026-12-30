@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 625,
-  "ide_count": 532,
+  "total_union": 626,
+  "ide_count": 533,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -9776,6 +9776,20 @@
         "linux": "ctrl-o",
         "windows": "ctrl-o"
       },
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_WORKSPACE_OPEN_RECENT_FILES",
+      "name": "workspace::OpenRecentFiles",
+      "label": "Workspace: Open Recent Files",
+      "namespace": "workspace",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
       "contexts": []
     },
     {

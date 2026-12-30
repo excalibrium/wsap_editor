@@ -9536,7 +9536,8 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
     file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Open File", WSAP_ACT_WORKSPACE_OPEN_FILES);
     file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Open Folder", WSAP_ACT_WORKSPACE_OPEN);
     file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Add Folder to Project", WSAP_ACT_WORKSPACE_ADD_FOLDER_TO_PROJECT);
-    file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Open Recent", WSAP_ACT_PROJECTS_OPEN_RECENT);
+    file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Open Recent Files", WSAP_ACT_WORKSPACE_OPEN_RECENT_FILES);
+    file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Open Recent Projects", WSAP_ACT_PROJECTS_OPEN_RECENT);
     if (rc > 0u) {
         file_items[fc++] = (wui_tk_menu_item)MENU_ITEM("Close Folder", WSAP_MENU_CLOSE_FOLDER);
         if (rc > 1u) {

@@ -65,6 +65,7 @@ OWN_ACTIONS = (
     "vim::ScrollDown",
     "vim::ScrollUp",
     "workspace::CopyFileLocation",
+    "workspace::OpenRecentFiles",
 )
 
 PLAT_BIT = {"linux": 1, "macos": 2, "windows": 4}

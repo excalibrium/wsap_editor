@@ -102,6 +102,7 @@ typedef enum wsap_modal_kind {
     WSAP_MODAL_OUTLINE,
     WSAP_MODAL_TAB_SWITCHER,
     WSAP_MODAL_RECENT_PROJECTS,
+    WSAP_MODAL_RECENT_FILES,
     WSAP_MODAL_BRANCHES,
     WSAP_MODAL_STASHES,
     WSAP_MODAL_WORKTREES,
@@ -126,6 +127,12 @@ typedef enum wsap_modal_kind {
     WSAP_MODAL_DIAGNOSTICS,
     WSAP_MODAL_REFERENCES,
 } wsap_modal_kind;
+
+/* Identifies pickers whose rows contain a file path and can preview its source. */
+static inline bool wsap_modal_lists_files(wsap_modal_kind kind)
+{
+    return kind == WSAP_MODAL_FILE_FINDER || kind == WSAP_MODAL_RECENT_FILES;
+}
 
 /* Split orientation for internal pane tree nodes. */
 typedef enum wsap_split_dir {
@@ -177,6 +184,7 @@ typedef struct wsap_closed_tab {
     char *path;
     wsap_item_kind kind;
     wsap_editor_position position;
+    uint64_t last_visit;
 } wsap_closed_tab;
 
 /* An LSP response belongs to the requesting server session and document revision. */
@@ -189,7 +197,7 @@ typedef struct wsap_lsp_doc_request {
 /* One open tab item inside a workspace pane. */
 typedef struct wsap_tab {
     uint64_t id; /* Stable within this window, including across pane moves. */
-    uint64_t last_visible;
+    uint64_t last_visible, last_visit;
     uint64_t preview_source_id, preview_revision;
     size_t preview_count; /* Live previews connected to this editor. */
     struct wsap_outline_state *outline;
@@ -542,6 +550,7 @@ typedef struct wsap_ide {
     size_t nav_pos;
     wsap_closed_tab *closed_tabs;
     size_t closed_count;
+    uint64_t file_visit;
 
     /* Search state. */
     wsap_search_options project_search_opts;
@@ -961,7 +970,23 @@ void wsap_ide_close_side_tabs(wsap_ide *ide, wsap_pane *pane, bool right_side);
 void wsap_ide_close_clean_tabs(wsap_ide *ide, wsap_pane *pane);
 /* Closes all unpinned tabs in pane after resolving unsaved changes. */
 void wsap_ide_close_all_tabs(wsap_ide *ide, wsap_pane *pane);
+/* Reopens the latest closed item for the focused editor or terminal. */
 void wsap_ide_reopen_closed_tab(wsap_ide *ide);
+
+/* A file from this window's history. The tab is NULL for a closed file.
+ * Both pointers are borrowed until the next change to the tab list or paths. */
+typedef struct wsap_recent_file {
+    const char *path;
+    const wsap_tab *tab;
+    uint64_t last_visit;
+} wsap_recent_file;
+
+/* Fills up to capacity unique paths in most-recently-used order. A live tab
+ * takes precedence over an older closed copy. Returns the number written. */
+size_t wsap_ide_recent_files(const wsap_ide *ide, wsap_recent_file *out, size_t capacity);
+/* Focuses a live file in its pane or restores a closed file's selection and
+ * viewport. Returns false for missing files without creating an empty tab. */
+bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path);
 /* Toggles the pin on an open tab and schedules a session save. */
 void wsap_ide_toggle_tab_pin(wsap_ide *ide, wsap_tab *tab);
 /* Activates a tab without recording a navigation stop. */

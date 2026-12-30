@@ -5,6 +5,7 @@
 
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
+#include "ui/modals.h"
 #include "ui/panels.h"
 #include "../test_support.h"
 
@@ -251,6 +252,72 @@ static void test_move_between_splits(wsap_ide *ide, wui_tk_surface *surface)
     assert(ide->active_pane == left && wsap_ide_active_tab(ide) == left_tab);
 }
 
+static void test_recent_files(const char *root)
+{
+    char dir[PATH_MAX], a[PATH_MAX], b[PATH_MAX], moved[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "recent");
+    test_mkdir_p(dir);
+    test_path_join(a, sizeof(a), dir, "first.c");
+    test_path_join(b, sizeof(b), dir, "second.c");
+    test_path_join(moved, sizeof(moved), dir, "renamed.c");
+    test_write_string(a, "first\nsecond\nthird\n");
+    test_write_string(b, "other file\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.session_disabled = true;
+    wsap_ide_build_ui(&ide);
+    wsap_ide_open_folder(&ide, dir);
+    wsap_tab *first = wsap_ide_open_file(&ide, a, 1, 1);
+    assert(first && wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false));
+    wsap_pane *right = ide.active_pane;
+    wsap_tab *other = wsap_ide_open_file(&ide, b, 1, 1);
+    assert(other);
+    wsap_cursors_set(&first->editor->cursors, 13, 6);
+    wsap_recent_file top[1];
+    assert(wsap_ide_recent_files(&ide, top, 1) == 1 && top[0].tab == other);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_OPEN_RECENT_FILES, NULL));
+    assert(ide.modal_kind == WSAP_MODAL_RECENT_FILES && ide.picker_count == 2);
+    assert(ide.picker_items[0].tab_id == other->id && ide.picker_items[1].tab_id == first->id);
+    assert(ide.picker_items[1].line == 2);
+    wui_tk_ui_event query = wui_tk_ui_event_text("frst", 4, 1);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &query));
+    assert(wsap_modals_confirm(&ide, false));
+    assert(wsap_ide_active_tab(&ide) == first && ide.active_pane != right && right->tab_count == 2);
+    const struct wsap_cursor *c = wsap_cursors_primary_const(&first->editor->cursors);
+    assert(c && c->head == 6 && c->anchor == 13);
+    assert(wsap_ide_recent_files(&ide, top, 1) == 1 && top[0].tab == first);
+
+    wsap_ide_close_tab(&ide, ide.active_pane, ide.active_pane->active_index, false);
+    assert(ide.active_pane == right && wsap_ide_active_tab(&ide) == other);
+    assert(wsap_project_rename(ide.project, a, moved));
+    wsap_modals_open(&ide, WSAP_MODAL_RECENT_FILES);
+    assert(ide.picker_count == 2 && !strcmp(ide.picker_items[1].payload, moved));
+    ide.picker_selected = 1;
+    assert(wsap_modals_confirm(&ide, false));
+    wsap_tab *restored = wsap_ide_active_tab(&ide);
+    assert(restored && !strcmp(restored->path, moved));
+    c = wsap_cursors_primary_const(&restored->editor->cursors);
+    assert(c && c->head == 6 && c->anchor == 13);
+
+    wsap_ide_close_tab(&ide, right, right->active_index, false);
+    assert(wsap_ide_open_file(&ide, moved, 1, 1));
+    wsap_modals_open(&ide, WSAP_MODAL_RECENT_FILES);
+    assert(ide.picker_count == 2 && !strcmp(ide.picker_items[0].payload, moved));
+    wsap_modals_close(&ide);
+    wsap_ide_close_tab(&ide, right, right->active_index, false);
+    wsap_modals_open(&ide, WSAP_MODAL_RECENT_FILES);
+    assert(ide.picker_count == 2 && !strcmp(ide.picker_items[1].payload, moved));
+    assert(unlink(moved) == 0);
+    ide.picker_selected = 1;
+    assert(!wsap_modals_confirm(&ide, false));
+    assert(wsap_ide_active_tab(&ide) == other && right->tab_count == 2);
+    wsap_modals_open(&ide, WSAP_MODAL_RECENT_FILES);
+    assert(ide.picker_count == 1 && !strcmp(ide.picker_items[0].payload, b));
+    wsap_modals_close(&ide);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_session_restore(wsap_ide *ide, wui_tk_surface *surface, const char *root)
 {
     wsap_ide_close_all_tabs(ide, ide->active_pane);
@@ -308,6 +375,7 @@ int main(void)
     test_split_selection(&ide);
     test_move_between_splits(&ide, &surface);
     test_session_restore(&ide, &surface, root);
+    test_recent_files(root);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);

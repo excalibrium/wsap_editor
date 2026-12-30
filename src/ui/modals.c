@@ -2148,6 +2148,7 @@ static void modal_placeholder_for(const wsap_ide *ide, char *out, size_t cap)
     case WSAP_MODAL_PROJECT_SYMBOLS: snprintf(out, cap, "Search project symbols..."); break;
     case WSAP_MODAL_OUTLINE: snprintf(out, cap, "Filter symbols in active file..."); break;
     case WSAP_MODAL_TAB_SWITCHER: snprintf(out, cap, "Switch tab (Shift+Del to close)..."); break;
+    case WSAP_MODAL_RECENT_FILES: snprintf(out, cap, "Search recent files..."); break;
     case WSAP_MODAL_RECENT_PROJECTS: snprintf(out, cap, "Open recent project (Shift+Del to remove)..."); break;
     case WSAP_MODAL_BRANCHES: snprintf(out, cap, "Checkout branch..."); break;
     case WSAP_MODAL_STASHES: snprintf(out, cap, "Apply stash (Shift+Enter to pop)..."); break;
@@ -2675,6 +2676,32 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
         break;
     }
 
+    case WSAP_MODAL_RECENT_FILES: {
+        snprintf(ide->modal_title, sizeof(ide->modal_title), "Recent Files");
+        wsap_recent_file recent[64];
+        size_t n = wsap_ide_recent_files(ide, recent, sizeof(recent) / sizeof(recent[0]));
+        for (size_t i = 0; i < n; ++i) {
+            const char *path = recent[i].path;
+            const wsap_tab *tab = recent[i].tab;
+            struct stat st;
+            if (!tab && (stat(path, &st) != 0 || !S_ISREG(st.st_mode))) continue;
+            bool dirty = tab && tab->editor && editor_document_modified(tab->editor->doc);
+            char label[512];
+            snprintf(label, sizeof(label), "%s%s", basename_of(path), dirty ? " *" : "");
+            const char *detail = wsap_project_root_count(ide->project) > 1
+                ? path : relative_to_root(ide, path);
+            if (picker_push(&items, &count, &cap, label, detail, path, (int)i) && tab) {
+                wsap_picker_entry *row = &items[count - 1];
+                row->tab_id = tab->id;
+                row->pinned = tab->pinned;
+                if (tab->editor && editor_text_locate(editor_document_text(tab->editor->doc),
+                        wsap_editor_view_caret_offset(tab->editor), &row->line, NULL))
+                    ++row->line;
+            }
+        }
+        break;
+    }
+
     case WSAP_MODAL_RECENT_PROJECTS: {
         snprintf(ide->modal_title, sizeof(ide->modal_title), "Recent Projects");
         for (size_t i = 0u; i < ide->settings.recent_project_count; i++) {
@@ -3163,7 +3190,7 @@ void wsap_modals_keystroke_action(wsap_ide *ide, wsap_action_id action)
 
 static bool picker_has_preview(wsap_modal_kind kind)
 {
-    return kind == WSAP_MODAL_PROJECT_SYMBOLS || kind == WSAP_MODAL_FILE_FINDER ||
+    return kind == WSAP_MODAL_PROJECT_SYMBOLS || wsap_modal_lists_files(kind) ||
            kind == WSAP_MODAL_OUTLINE || kind == WSAP_MODAL_REFERENCES;
 }
 
@@ -5192,7 +5219,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
 
     /* Navigation moves to the main pane. A command runs back at its source,
      * including a detached tool that opened the palette in the main window. */
-    if (kind == WSAP_MODAL_FILE_FINDER || kind == WSAP_MODAL_PROJECT_SYMBOLS ||
+    if (wsap_modal_lists_files(kind) || kind == WSAP_MODAL_PROJECT_SYMBOLS ||
         kind == WSAP_MODAL_OUTLINE || kind == WSAP_MODAL_REFERENCES ||
         kind == WSAP_MODAL_TAB_SWITCHER || kind == WSAP_MODAL_RECENT_PROJECTS)
         ide->focused_dock = -1;
@@ -5255,12 +5282,15 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
                       : wsap_ide_jump_to(ide, symbol_line, symbol_col);
         break;
 
+    case WSAP_MODAL_RECENT_FILES:
     case WSAP_MODAL_TAB_SWITCHER: {
         wsap_pane *pane;
         size_t idx;
         if (wsap_ide_tab_by_id(ide, tab_id, &pane, &idx)) {
             wsap_ide_visit_tab(ide, pane, idx);
             ok = true;
+        } else if (kind == WSAP_MODAL_RECENT_FILES) {
+            ok = wsap_ide_open_recent_file(ide, payload);
         }
         break;
     }
@@ -5630,7 +5660,7 @@ static bool picker_resolve_row_icon(const wsap_ide *ide,
 {
     if (!ide || !ide->icon_cache || !e || !out_ref) return false;
     const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
-    if (ide->modal_kind == WSAP_MODAL_FILE_FINDER || ide->modal_kind == WSAP_MODAL_REFERENCES) {
+    if (wsap_modal_lists_files(ide->modal_kind) || ide->modal_kind == WSAP_MODAL_REFERENCES) {
         const char *path = (e->payload && e->payload[0]) ? e->payload : e->label;
         return picker_resolve_file_icon(ide, path, icon_px, out_ref);
     }
@@ -5705,7 +5735,7 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     bool scrollable = content_h > bounds.height + 0.5f;
 
     bool has_icons = ide->icon_cache != NULL &&
-                     (ide->modal_kind == WSAP_MODAL_FILE_FINDER ||
+                     (wsap_modal_lists_files(ide->modal_kind) ||
                       ide->modal_kind == WSAP_MODAL_TAB_SWITCHER ||
                       ide->modal_kind == WSAP_MODAL_REFERENCES);
     float scale = wui_tk_widget_scale(widget);
@@ -5911,6 +5941,7 @@ static const struct {
     wsap_dock_panel_id panel;
 } search_modes[] = {
     { "Files", WSAP_MODAL_FILE_FINDER, WSAP_PANEL_FILES },
+    { "Recent", WSAP_MODAL_RECENT_FILES, WSAP_PANEL_FILES },
     { "Find in Files", WSAP_MODAL_NONE, WSAP_PANEL_SEARCH },
     { "Symbols", WSAP_MODAL_PROJECT_SYMBOLS, WSAP_PANEL_FILES },
     { "Commands", WSAP_MODAL_COMMAND_PALETTE, WSAP_PANEL_FILES },
@@ -5975,7 +6006,7 @@ static void ensure_picker_ui(wsap_ide *ide)
     wui_tk_widget_set_class(ide->modal_list, "ide-pane-col");
     wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
 
-    if (ide->modal_kind == WSAP_MODAL_FILE_FINDER ||
+    if (wsap_modal_lists_files(ide->modal_kind) ||
         ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS ||
         ide->modal_kind == WSAP_MODAL_COMMAND_PALETTE)
         add_search_modes(ide);
