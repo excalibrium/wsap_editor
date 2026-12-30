@@ -1,5 +1,6 @@
 #include "editor/multicursor.h"
 #include "editor/edit.h"
+#include "editor/literal.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -235,90 +236,108 @@ static char *copy_line_bytes(const struct editor_text *text, uint32_t line_idx,
     return buf;
 }
 
-static uint64_t display_col_of(const char *line, size_t byte_len,
-                               size_t byte_col, uint32_t tab_size)
+/* Advance over complete characters up to either limit. A tab spanning
+ * the requested column leaves the cursor at its leading edge. */
+static size_t advance_columns(const char *bytes, size_t length, size_t limit,
+                              uint32_t tab, uint64_t target, uint64_t *column)
 {
-    if (tab_size == 0) {
-        tab_size = WSAP_DEFAULT_TAB_SIZE;
-    }
-    if (byte_col > byte_len) {
-        byte_col = byte_len;
-    }
-    uint64_t col = 0;
-    size_t pos = 0;
-    while (pos < byte_col) {
-        size_t clen = 0;
-        uint32_t cp = utf8_decode_one(line, byte_len, pos, &clen);
-        if (clen == 0) {
-            break;
+    size_t i = 0;
+    uint64_t col = *column;
+    while (i < limit && col < target) {
+        if (limit - i >= 8 && target - col >= 8) {
+            uint64_t word;
+            memcpy(&word, bytes + i, sizeof(word));
+            /* A high bit signals UTF-8. A zero byte after XOR signals a tab. */
+            uint64_t x = word ^ UINT64_C(0x0909090909090909);
+            if (!((word | ((x - UINT64_C(0x0101010101010101)) & ~x)) &
+                  UINT64_C(0x8080808080808080))) {
+                col += 8;
+                i += 8;
+                continue;
+            }
         }
-        if (cp == '\t') {
-            col += tab_size - (col % tab_size);
+        unsigned char c = (unsigned char)bytes[i];
+        if (c == '\t') {
+            uint64_t width = tab - col % tab;
+            if (width > target - col) break;
+            col += width;
         } else {
-            col += 1;
+            ++col;
         }
-        pos += clen;
+        i += c < 128 ? 1 : utf8_char_len(bytes, length, i);
     }
+    *column = col;
+    return i;
+}
+
+static uint64_t display_col_of(const char *line, size_t length, uint32_t tab_size)
+{
+    uint64_t col = 0;
+    advance_columns(line, length, length, tab_size ? tab_size : WSAP_DEFAULT_TAB_SIZE,
+                    UINT64_MAX, &col);
     return col;
 }
 
-static size_t byte_col_for_display_col(const char *line, size_t byte_len,
-                                       uint64_t target_col, uint32_t tab_size)
+/* Read three extra bytes so a character at the end of a block can span
+ * the next block or the next piece without an allocation. */
+static uint64_t scan_columns(const struct editor_text *text, struct editor_line line,
+                             uint64_t bytes, uint64_t target, uint32_t tab_size,
+                             uint64_t *col)
 {
-    if (tab_size == 0) {
-        tab_size = WSAP_DEFAULT_TAB_SIZE;
+    char local[1024];
+    uint64_t pos = 0;
+    *col = 0;
+    bytes = u64_min(bytes, line.length);
+    if (!tab_size) tab_size = WSAP_DEFAULT_TAB_SIZE;
+    while (pos < bytes && *col < target) {
+        size_t size = u64_min(line.length - pos, sizeof(local));
+        size_t limit = u64_min(bytes - pos, sizeof(local) - 3);
+        char *heap;
+        const char *buf = editor_text_read(text, line.start + pos, size, local, sizeof(local), &heap);
+        if (!buf) break;
+        size_t step = advance_columns(buf, size, limit, tab_size, target, col);
+        pos += step;
+        if (step < limit) break;
     }
-    uint64_t col = 0;
-    size_t pos = 0;
-    while (pos < byte_len) {
-        size_t clen = 0;
-        uint32_t cp = utf8_decode_one(line, byte_len, pos, &clen);
-        if (clen == 0) {
-            break;
-        }
-        uint64_t w = (cp == '\t') ? (tab_size - (col % tab_size)) : 1u;
-        if (col + w > target_col) {
-            break;
-        }
-        col += w;
-        pos += clen;
-    }
-    return pos;
+    return line.start + pos;
 }
 
 static uint64_t offset_display_col(const struct editor_text *text,
                                    uint64_t offset, uint32_t tab_size)
 {
-    uint32_t line_idx = 0;
-    uint64_t byte_col = 0;
-    if (!editor_text_locate(text, offset, &line_idx, &byte_col)) {
-        return 0;
-    }
+    uint32_t index;
+    uint64_t bytes, col;
     struct editor_line line;
-    char *buf = copy_line_bytes(text, line_idx, &line);
-    if (!buf) {
-        return byte_col;
-    }
-    uint64_t col = display_col_of(buf, (size_t)line.length, (size_t)byte_col, tab_size);
-    free(buf);
+    if (!editor_text_locate(text, offset, &index, &bytes) ||
+        !editor_text_line(text, index, &line)) return 0;
+    scan_columns(text, line, bytes, UINT64_MAX, tab_size, &col);
     return col;
 }
 
 static uint64_t line_col_to_offset(const struct editor_text *text,
-                                   uint32_t line_idx, uint64_t target_col,
-                                   uint32_t tab_size)
+                                   uint32_t index, uint64_t target, uint32_t tab_size)
 {
     struct editor_line line;
-    char *buf = copy_line_bytes(text, line_idx, &line);
-    if (!buf) {
-        if (editor_text_line(text, line_idx, &line)) {
-            return line.start;
+    uint64_t col;
+    if (!editor_text_line(text, index, &line)) return editor_text_length(text);
+    return scan_columns(text, line, line.length, target, tab_size, &col);
+}
+
+static uint64_t leading_space(const struct editor_text *text, uint64_t start,
+                              uint64_t length, bool allow_cr)
+{
+    uint64_t count = 0;
+    while (count < length) {
+        size_t n;
+        const char *p = editor_text_span(text, start + count, &n);
+        if (!p) break;
+        n = u64_min(n, length - count);
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] != ' ' && p[i] != '\t' && !(allow_cr && p[i] == '\r')) return count + i;
         }
-        return editor_text_length(text);
+        count += n;
     }
-    size_t bcol = byte_col_for_display_col(buf, (size_t)line.length, target_col, tab_size);
-    free(buf);
-    return line.start + bcol;
+    return count;
 }
 
 /* --- Cursor lifecycle and normalization --- */
@@ -486,8 +505,10 @@ void wsap_cursors_normalize(struct wsap_cursors *cursors,
     const struct editor_text *text = doc ? editor_document_text(doc) : NULL;
     if (text) {
         for (size_t i = 0; i < cursors->count; i++) {
-            cursors->items[i].anchor = text_clamp_utf8(text, cursors->items[i].anchor);
-            cursors->items[i].head = text_clamp_utf8(text, cursors->items[i].head);
+            struct wsap_cursor *c = &cursors->items[i];
+            bool empty = c->anchor == c->head;
+            c->head = text_clamp_utf8(text, c->head);
+            c->anchor = empty ? c->head : text_clamp_utf8(text, c->anchor);
         }
     }
     if (cursors->count == 1) {
@@ -495,6 +516,13 @@ void wsap_cursors_normalize(struct wsap_cursors *cursors,
         return;
     }
 
+    size_t i = 1;
+    for (; i < cursors->count; ++i) {
+        struct wsap_cursor a = cursors->items[i - 1], b = cursors->items[i];
+        uint64_t next = wsap_cursor_start(b), last = wsap_cursor_end(a);
+        if (next < last || (next == last && wsap_cursor_empty(a) && wsap_cursor_empty(b))) break;
+    }
+    if (i == cursors->count) return;
     struct sort_cursor *tmp = malloc(cursors->count * sizeof(*tmp));
     if (!tmp) {
         return;
@@ -722,374 +750,72 @@ bool wsap_cursors_redo(struct wsap_cursors *cursors,
 
 /* --- Character classification and word/subword scanning --- */
 
-enum char_class {
-    CHAR_SPACE = 0,
-    CHAR_WORD,
-    CHAR_PUNCT,
+enum word_motion {
+    WORD_FORWARD = 0,
+    WORD_BACKWARD = 1,
+    WORD_END = 2,
+    WORD_SUB = 4,
 };
 
-static bool is_ascii_space(uint32_t cp)
-{
-    return cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n' || cp == '\v' ||
-           cp == '\f';
-}
+enum word_kind {
+    WORD_SPACE, WORD_LETTER, WORD_UPPER, WORD_DIGIT, WORD_PUNCT,
+};
 
 static bool is_word_cp(uint32_t cp)
 {
-    if (cp >= 0x80u) {
-        return true;
-    }
-    return isalnum((int)cp) || cp == '_';
+    return cp >= 0x80u || cp == '_' || (cp >= '0' && cp <= '9') ||
+           ((cp | 32u) >= 'a' && (cp | 32u) <= 'z');
 }
 
-static enum char_class classify_cp(uint32_t cp)
+/* All bytes of a non-ASCII code point have the same class, so a boundary
+ * can never split a UTF-8 sequence, even across two pieces. */
+static enum word_kind word_kind(unsigned char c, bool sub)
 {
-    if (is_ascii_space(cp)) {
-        return CHAR_SPACE;
-    }
-    if (is_word_cp(cp)) {
-        return CHAR_WORD;
-    }
-    return CHAR_PUNCT;
+    if (c == ' ' || (c >= '\t' && c <= '\r')) return WORD_SPACE;
+    if (!sub) return is_word_cp(c) ? WORD_LETTER : WORD_PUNCT;
+    if (c == '_') return WORD_SPACE;
+    if (c >= 'A' && c <= 'Z') return WORD_UPPER;
+    if (c >= '0' && c <= '9') return WORD_DIGIT;
+    if (c >= 0x80 || (c >= 'a' && c <= 'z')) return WORD_LETTER;
+    return WORD_PUNCT;
 }
 
-enum sub_kind {
-    SUB_UPPER = 0,
-    SUB_LOWER,
-    SUB_DIGIT,
-    SUB_SEP,
-    SUB_SPACE,
-    SUB_PUNCT,
-};
-
-static enum sub_kind classify_sub(uint32_t cp)
+static uint64_t word_target(const struct editor_text *text, uint64_t pos, unsigned motion)
 {
-    if (is_ascii_space(cp)) {
-        return SUB_SPACE;
-    }
-    if (cp == '_') {
-        return SUB_SEP;
-    }
-    if (cp >= 'A' && cp <= 'Z') {
-        return SUB_UPPER;
-    }
-    if (cp >= 'a' && cp <= 'z') {
-        return SUB_LOWER;
-    }
-    if (cp >= '0' && cp <= '9') {
-        return SUB_DIGIT;
-    }
-    if (cp >= 0x80u) {
-        return SUB_LOWER;
-    }
-    return SUB_PUNCT;
-}
-
-/* Tokenizes the next non-space word run starting at or after pos. */
-static bool next_word_token(const char *buf, size_t len, size_t pos,
-                            size_t *out_s, size_t *out_e)
-{
-    while (pos < len) {
-        size_t clen = 0;
-        uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-        if (clen == 0) {
-            return false;
+    const bool back = motion & WORD_BACKWARD;
+    const bool end = motion & WORD_END;
+    const bool sub = motion & WORD_SUB;
+    const uint64_t len = editor_text_length(text);
+    pos = u64_min(pos, len);
+    /* Each block includes the byte before the first boundary and one
+     * lookahead byte for an acronym followed by a title (HTTPServer). */
+    enum { BLOCK = 512 };
+    char local[BLOCK + 2];
+    while (back ? pos > 1 : len - pos > 1) {
+        size_t count = u64_min(BLOCK, back ? pos - 1 : len - pos - 1);
+        uint64_t start = back ? pos - 1 - count : pos;
+        size_t size = count + 1 + (start + count + 1 < len);
+        char *heap;
+        const char *buf = editor_text_read(text, start, size, local, sizeof(local), &heap);
+        if (!buf) return pos;
+        enum word_kind adjacent = word_kind(buf[back ? count : 0], sub);
+        for (size_t j = 0; j < count; ++j) {
+            size_t i = back ? count - j : j + 1;
+            enum word_kind next = word_kind(buf[back ? i - 1 : i], sub);
+            enum word_kind left = back ? next : adjacent;
+            enum word_kind right = back ? adjacent : next;
+            adjacent = next;
+            if ((end ? left : right) == WORD_SPACE) continue;
+            if (left == WORD_UPPER && right == WORD_LETTER) continue;
+            if (left == right && (right != WORD_UPPER || i + 1 >= size ||
+                word_kind(buf[i + 1], true) != WORD_LETTER)) continue;
+            /* A previous subword end must precede the line break. */
+            if (back && sub && end && buf[i] == '\n') continue;
+            return start + i;
         }
-        if (classify_cp(cp) != CHAR_SPACE) {
-            break;
-        }
-        pos += clen;
+        pos = back ? pos - count : pos + count;
     }
-    if (pos >= len) {
-        return false;
-    }
-    size_t start = pos;
-    size_t clen = 0;
-    uint32_t first = utf8_decode_one(buf, len, pos, &clen);
-    enum char_class cls = classify_cp(first);
-    pos += clen;
-    while (pos < len) {
-        uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-        if (clen == 0 || classify_cp(cp) != cls) {
-            break;
-        }
-        pos += clen;
-    }
-    *out_s = start;
-    *out_e = pos;
-    return true;
-}
-
-static size_t word_prev_start(const char *buf, size_t len, size_t pos)
-{
-    while (pos > 0) {
-        size_t p = utf8_prev_pos(buf, pos);
-        uint32_t cp = utf8_decode_one(buf, len, p, NULL);
-        if (classify_cp(cp) != CHAR_SPACE) {
-            break;
-        }
-        pos = p;
-    }
-    if (pos == 0) {
-        return 0;
-    }
-    size_t p = utf8_prev_pos(buf, pos);
-    enum char_class cls = classify_cp(utf8_decode_one(buf, len, p, NULL));
-    pos = p;
-    while (pos > 0) {
-        size_t prev = utf8_prev_pos(buf, pos);
-        uint32_t cp = utf8_decode_one(buf, len, prev, NULL);
-        if (classify_cp(cp) != cls) {
-            break;
-        }
-        pos = prev;
-    }
-    return pos;
-}
-
-static size_t word_prev_end(const char *buf, size_t len, size_t pos)
-{
-    size_t s = 0, e = 0;
-    /* Find the last word token that ends strictly before pos. */
-    size_t last_end = 0;
-    size_t cur = 0;
-    while (cur < pos && next_word_token(buf, len, cur, &s, &e)) {
-        if (e < pos) {
-            last_end = e;
-            cur = e;
-        } else {
-            break;
-        }
-    }
-    return last_end;
-}
-
-static size_t word_next_start(const char *buf, size_t len, size_t pos)
-{
-    if (pos >= len) {
-        return len;
-    }
-    size_t clen = 0;
-    uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-    enum char_class cls = classify_cp(cp);
-    if (cls != CHAR_SPACE) {
-        while (pos < len) {
-            cp = utf8_decode_one(buf, len, pos, &clen);
-            if (clen == 0 || classify_cp(cp) != cls) {
-                break;
-            }
-            pos += clen;
-        }
-    }
-    while (pos < len) {
-        cp = utf8_decode_one(buf, len, pos, &clen);
-        if (clen == 0 || classify_cp(cp) != CHAR_SPACE) {
-            break;
-        }
-        pos += clen;
-    }
-    return pos;
-}
-
-static size_t word_next_end(const char *buf, size_t len, size_t pos)
-{
-    size_t s = 0, e = 0;
-    if (!next_word_token(buf, len, pos, &s, &e)) {
-        return len;
-    }
-    if (e > pos) {
-        return e;
-    }
-    if (next_word_token(buf, len, e, &s, &e)) {
-        return e;
-    }
-    return len;
-}
-
-/* Scans one subword token starting at or after pos, skipping spaces and '_'. */
-static bool next_subword_token(const char *buf, size_t len, size_t pos,
-                               size_t *out_s, size_t *out_e)
-{
-    while (pos < len) {
-        size_t clen = 0;
-        uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-        if (clen == 0) {
-            return false;
-        }
-        enum sub_kind k = classify_sub(cp);
-        if (k != SUB_SPACE && k != SUB_SEP) {
-            break;
-        }
-        pos += clen;
-    }
-    if (pos >= len) {
-        return false;
-    }
-    size_t start = pos;
-    size_t clen = 0;
-    uint32_t first = utf8_decode_one(buf, len, pos, &clen);
-    enum sub_kind k = classify_sub(first);
-    pos += clen;
-    if (k == SUB_PUNCT) {
-        while (pos < len) {
-            uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-            if (clen == 0 || classify_sub(cp) != SUB_PUNCT) {
-                break;
-            }
-            pos += clen;
-        }
-    } else if (k == SUB_DIGIT) {
-        while (pos < len) {
-            uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-            if (clen == 0 || classify_sub(cp) != SUB_DIGIT) {
-                break;
-            }
-            pos += clen;
-        }
-    } else if (k == SUB_LOWER) {
-        while (pos < len) {
-            uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-            if (clen == 0 || classify_sub(cp) != SUB_LOWER) {
-                break;
-            }
-            pos += clen;
-        }
-    } else if (k == SUB_UPPER) {
-        size_t uppers = 1;
-        size_t prev_pos = pos;
-        while (pos < len) {
-            uint32_t cp = utf8_decode_one(buf, len, pos, &clen);
-            if (clen == 0) {
-                break;
-            }
-            enum sub_kind nk = classify_sub(cp);
-            if (nk == SUB_UPPER) {
-                prev_pos = pos;
-                pos += clen;
-                uppers++;
-            } else if (nk == SUB_LOWER) {
-                if (uppers > 1) {
-                    /* Leave the final uppercase letter attached to the
-                     * lowercase tail (e.g. HTTPServer -> HTTP + Server). */
-                    pos = prev_pos;
-                } else {
-                    while (pos < len) {
-                        uint32_t lc = utf8_decode_one(buf, len, pos, &clen);
-                        if (clen == 0 || classify_sub(lc) != SUB_LOWER) {
-                            break;
-                        }
-                        pos += clen;
-                    }
-                }
-                break;
-            } else {
-                break;
-            }
-        }
-    }
-    *out_s = start;
-    *out_e = pos;
-    return true;
-}
-
-static size_t subword_scan_limit(const char *buf, size_t pos, bool backward)
-{
-    /* Bound token scans to the enclosing line when possible so repeated
-     * subword jumps stay fast even on large files. */
-    if (backward) {
-        size_t p = pos;
-        while (p > 0 && buf[p - 1] != '\n') {
-            p--;
-        }
-        return p;
-    }
-    return pos;
-}
-
-static size_t subword_prev_start(const char *buf, size_t len, size_t pos)
-{
-    while (pos > 0) {
-        size_t line_s = subword_scan_limit(buf, pos, true);
-        if (line_s == pos) {
-            pos--;
-            continue;
-        }
-        size_t last_s = line_s;
-        bool found = false;
-        size_t cur = line_s;
-        size_t s = 0, e = 0;
-        while (cur < pos && next_subword_token(buf, len, cur, &s, &e)) {
-            if (s < pos) {
-                last_s = s;
-                found = true;
-                cur = e;
-            } else {
-                break;
-            }
-        }
-        if (found) {
-            return last_s;
-        }
-        pos = line_s;
-    }
-    return 0;
-}
-
-static size_t subword_prev_end(const char *buf, size_t len, size_t pos)
-{
-    while (pos > 0) {
-        size_t line_s = subword_scan_limit(buf, pos, true);
-        if (line_s == pos) {
-            pos--;
-            continue;
-        }
-        size_t last_e = 0;
-        bool found = false;
-        size_t cur = line_s;
-        size_t s = 0, e = 0;
-        while (cur < pos && next_subword_token(buf, len, cur, &s, &e)) {
-            if (e < pos) {
-                last_e = e;
-                found = true;
-                cur = e;
-            } else {
-                break;
-            }
-        }
-        if (found) {
-            return last_e;
-        }
-        pos = line_s;
-    }
-    return 0;
-}
-
-static size_t subword_next_start(const char *buf, size_t len, size_t pos)
-{
-    size_t s = 0, e = 0;
-    size_t cur = subword_scan_limit(buf, pos, true);
-    /* Re-tokenize from the line start so acronym splits stay consistent even
-     * when pos sits inside an identifier. */
-    while (next_subword_token(buf, len, cur, &s, &e)) {
-        if (s > pos) {
-            return s;
-        }
-        cur = e;
-    }
-    return len;
-}
-
-static size_t subword_next_end(const char *buf, size_t len, size_t pos)
-{
-    size_t s = 0, e = 0;
-    size_t cur = subword_scan_limit(buf, pos, true);
-    while (next_subword_token(buf, len, cur, &s, &e)) {
-        if (e > pos) {
-            return e;
-        }
-        cur = e;
-    }
-    return len;
+    return back ? 0 : len;
 }
 
 /* --- Movement helpers --- */
@@ -1225,17 +951,8 @@ void wsap_cursors_move_line_start(struct wsap_cursors *cursors,
             continue;
         }
         struct editor_line line;
-        char *buf = copy_line_bytes(text, line_idx, &line);
-        if (!buf) {
-            continue;
-        }
-        size_t first_nb = 0;
-        while (first_nb < line.length &&
-               (buf[first_nb] == ' ' || buf[first_nb] == '\t')) {
-            first_nb++;
-        }
-        free(buf);
-        uint64_t fn_off = line.start + first_nb;
+        if (!editor_text_line(text, line_idx, &line)) continue;
+        uint64_t fn_off = line.start + leading_space(text, line.start, line.length, false);
         uint64_t target = (c->head == fn_off) ? line.start : fn_off;
         apply_target(c, target, extend);
     }
@@ -1319,19 +1036,8 @@ void wsap_cursors_move_doc_end(struct wsap_cursors *cursors,
 static bool line_is_blank(const struct editor_text *text, uint32_t line_idx)
 {
     struct editor_line line;
-    char *buf = copy_line_bytes(text, line_idx, &line);
-    if (!buf) {
-        return true;
-    }
-    bool blank = true;
-    for (size_t i = 0; i < line.length; i++) {
-        if (buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r') {
-            blank = false;
-            break;
-        }
-    }
-    free(buf);
-    return blank;
+    return !editor_text_line(text, line_idx, &line) ||
+           leading_space(text, line.start, line.length, true) == line.length;
 }
 
 void wsap_cursors_move_paragraph_prev(struct wsap_cursors *cursors,
@@ -1398,28 +1104,17 @@ void wsap_cursors_move_paragraph_next(struct wsap_cursors *cursors,
     wsap_cursors_normalize(cursors, doc);
 }
 
-typedef size_t (*motion_fn)(const char *buf, size_t len, size_t pos);
-
-static void apply_buffer_motion(struct wsap_cursors *cursors,
-                                const struct editor_document *doc,
-                                motion_fn fn, bool extend)
+static void apply_word_motion(struct wsap_cursors *cursors,
+                              const struct editor_document *doc,
+                              unsigned motion, bool extend)
 {
-    if (!cursors || !doc) {
-        return;
-    }
-    size_t len = 0;
-    char *buf = editor_text_dup(editor_document_text(doc), &len);
-    if (!buf) {
-        return;
-    }
+    if (!cursors || !doc) return;
+    const struct editor_text *text = editor_document_text(doc);
     for (size_t i = 0; i < cursors->count; i++) {
         struct wsap_cursor *c = &cursors->items[i];
         c->has_preferred_col = false;
-        size_t pos = c->head <= len ? (size_t)c->head : len;
-        size_t target = fn(buf, len, pos);
-        apply_target(c, (uint64_t)target, extend);
+        apply_target(c, word_target(text, c->head, motion), extend);
     }
-    free(buf);
     wsap_cursors_normalize(cursors, doc);
 }
 
@@ -1427,56 +1122,56 @@ void wsap_cursors_move_word_prev_start(struct wsap_cursors *cursors,
                                        const struct editor_document *doc,
                                        bool extend)
 {
-    apply_buffer_motion(cursors, doc, word_prev_start, extend);
+    apply_word_motion(cursors, doc, WORD_BACKWARD, extend);
 }
 
 void wsap_cursors_move_word_prev_end(struct wsap_cursors *cursors,
                                      const struct editor_document *doc,
                                      bool extend)
 {
-    apply_buffer_motion(cursors, doc, word_prev_end, extend);
+    apply_word_motion(cursors, doc, WORD_BACKWARD | WORD_END, extend);
 }
 
 void wsap_cursors_move_word_next_start(struct wsap_cursors *cursors,
                                        const struct editor_document *doc,
                                        bool extend)
 {
-    apply_buffer_motion(cursors, doc, word_next_start, extend);
+    apply_word_motion(cursors, doc, WORD_FORWARD, extend);
 }
 
 void wsap_cursors_move_word_next_end(struct wsap_cursors *cursors,
                                      const struct editor_document *doc,
                                      bool extend)
 {
-    apply_buffer_motion(cursors, doc, word_next_end, extend);
+    apply_word_motion(cursors, doc, WORD_FORWARD | WORD_END, extend);
 }
 
 void wsap_cursors_move_subword_prev_start(struct wsap_cursors *cursors,
                                           const struct editor_document *doc,
                                           bool extend)
 {
-    apply_buffer_motion(cursors, doc, subword_prev_start, extend);
+    apply_word_motion(cursors, doc, WORD_SUB | WORD_BACKWARD, extend);
 }
 
 void wsap_cursors_move_subword_prev_end(struct wsap_cursors *cursors,
                                         const struct editor_document *doc,
                                         bool extend)
 {
-    apply_buffer_motion(cursors, doc, subword_prev_end, extend);
+    apply_word_motion(cursors, doc, WORD_SUB | WORD_BACKWARD | WORD_END, extend);
 }
 
 void wsap_cursors_move_subword_next_start(struct wsap_cursors *cursors,
                                           const struct editor_document *doc,
                                           bool extend)
 {
-    apply_buffer_motion(cursors, doc, subword_next_start, extend);
+    apply_word_motion(cursors, doc, WORD_SUB | WORD_FORWARD, extend);
 }
 
 void wsap_cursors_move_subword_next_end(struct wsap_cursors *cursors,
                                         const struct editor_document *doc,
                                         bool extend)
 {
-    apply_buffer_motion(cursors, doc, subword_next_end, extend);
+    apply_word_motion(cursors, doc, WORD_SUB | WORD_FORWARD | WORD_END, extend);
 }
 
 static bool is_open_bracket(char c)
@@ -1777,160 +1472,132 @@ void wsap_cursors_collapse_to_primary(struct wsap_cursors *cursors)
     cursors->primary = 0;
 }
 
-static unsigned char ascii_fold(unsigned char c, bool case_sensitive)
+static bool selection_bounds(const struct editor_text *text, struct wsap_cursor cursor,
+                             size_t *start, size_t *end)
 {
-    if (case_sensitive) {
-        return c;
+    uint64_t length = editor_text_length(text);
+    if (!length || length > SIZE_MAX || wsap_cursor_end(cursor) > length) return false;
+    if (!wsap_cursor_empty(cursor)) {
+        *start = (size_t)wsap_cursor_start(cursor);
+        *end = (size_t)wsap_cursor_end(cursor);
+        return true;
     }
-    return (unsigned char)tolower(c);
+    uint64_t pos = cursor.head;
+    size_t n;
+    const char *p = editor_text_span(text, pos, &n);
+    if (!p || !is_word_cp((unsigned char)*p)) {
+        if (!pos) return false;
+        p = editor_text_span(text, --pos, &n);
+        if (!p || !is_word_cp((unsigned char)*p)) return false;
+    }
+    *start = (size_t)word_target(text, pos + 1, WORD_BACKWARD);
+    *end = (size_t)word_target(text, pos, WORD_END);
+    return *start < *end;
 }
 
-static bool match_at(const char *hay, size_t hay_len, size_t pos,
-                     const char *needle, size_t needle_len, bool case_sensitive)
+static bool already_selected(const struct wsap_cursors *cursors, size_t start, size_t length)
 {
-    if (needle_len == 0 || pos + needle_len > hay_len) {
-        return false;
+    size_t lo = 0, hi = cursors->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (wsap_cursor_start(cursors->items[mid]) <= start) lo = mid + 1;
+        else hi = mid;
     }
-    for (size_t i = 0; i < needle_len; i++) {
-        if (ascii_fold((unsigned char)hay[pos + i], case_sensitive) !=
-            ascii_fold((unsigned char)needle[i], case_sensitive)) {
-            return false;
-        }
-    }
-    return true;
+    return lo && wsap_cursor_start(cursors->items[lo - 1]) == start &&
+           wsap_cursor_end(cursors->items[lo - 1]) == start + length;
 }
 
-static bool word_bounds_at(const char *buf, size_t len, size_t pos,
-                           size_t *out_s, size_t *out_e)
+struct occurrence_search {
+    struct editor_literal query;
+    char local[8192];
+    char *buf;
+    size_t capacity;
+};
+
+static bool start_search(struct occurrence_search *search, const char *needle,
+                         size_t n, bool sensitive)
 {
-    if (len == 0) {
-        return false;
-    }
-    size_t p = pos < len ? pos : len - 1;
-    size_t clen = 0;
-    uint32_t cp = utf8_decode_one(buf, len, p, &clen);
-    if (!is_word_cp(cp)) {
-        if (pos == 0) {
-            return false;
+    if (!needle || !n || n > SIZE_MAX / 2) return false;
+    search->query = editor_literal_make(needle, n, sensitive);
+    search->capacity = n > sizeof(search->local) / 2 ? 2 * n : sizeof(search->local);
+    search->buf = search->capacity > sizeof(search->local) ? malloc(search->capacity) : search->local;
+    return search->buf != NULL;
+}
+
+static size_t find_occurrence(struct occurrence_search *search, const struct editor_text *text,
+                              const struct wsap_cursors *cursors, bool forward,
+                              size_t begin, size_t end)
+{
+    const struct editor_literal *q = &search->query;
+    while (end - begin >= q->length) {
+        if (forward) {
+            size_t length;
+            const char *p = editor_literal_window(text, begin, end, q->length, search->buf,
+                                                   search->capacity, &length);
+            size_t after = length - q->length + 1;
+            size_t pos = 0;
+            while (pos < after) {
+                const char *hit = editor_literal_find(q, p + pos, after - pos);
+                if (!hit) break;
+                pos = (size_t)(hit - p);
+                if (!already_selected(cursors, begin + pos, q->length)) return begin + pos;
+                ++pos;
+            }
+            begin += after;
+        } else {
+            size_t length = u64_min(end - begin, search->capacity);
+            size_t from = end - length;
+            char *heap;
+            const char *p = editor_text_read(text, from, length, search->buf, search->capacity, &heap);
+            if (!p) return SIZE_MAX;
+            for (size_t pos = length - q->length + 1; pos > 0; ) {
+                unsigned char c = (unsigned char)p[--pos];
+                if ((q->fold_first ? literal_lower(c) : c) == q->first &&
+                    literal_tail(q, p + pos) &&
+                    !already_selected(cursors, from + pos, q->length)) return from + pos;
+            }
+            end = from + q->length - 1;
         }
-        p = utf8_prev_pos(buf, pos);
-        cp = utf8_decode_one(buf, len, p, &clen);
-        if (!is_word_cp(cp)) {
-            return false;
-        }
     }
-    size_t s = p;
-    while (s > 0) {
-        size_t prev = utf8_prev_pos(buf, s);
-        if (!is_word_cp(utf8_decode_one(buf, len, prev, NULL))) {
-            break;
-        }
-        s = prev;
-    }
-    size_t e = p + clen;
-    while (e < len) {
-        size_t nlen = 0;
-        if (!is_word_cp(utf8_decode_one(buf, len, e, &nlen))) {
-            break;
-        }
-        e += nlen;
-    }
-    *out_s = s;
-    *out_e = e;
-    return e > s;
+    return SIZE_MAX;
 }
 
 static bool select_match_step(struct wsap_cursors *cursors,
                               const struct editor_document *doc, bool forward,
                               bool case_sensitive)
 {
-    if (!cursors || !doc || cursors->count == 0) {
-        return false;
-    }
-    size_t len = 0;
-    char *buf = editor_text_dup(editor_document_text(doc), &len);
-    if (!buf) {
-        return false;
-    }
+    if (!cursors || !doc || !cursors->count) return false;
+    const struct editor_text *text = editor_document_text(doc);
     struct wsap_cursor *p = wsap_cursors_primary(cursors);
+    size_t ns, ne;
+    if (!selection_bounds(text, *p, &ns, &ne)) return false;
     if (wsap_cursor_empty(*p)) {
-        size_t ws = 0, we = 0;
-        bool ok = word_bounds_at(buf, len, (size_t)p->head, &ws, &we);
-        free(buf);
-        if (!ok) {
-            return false;
-        }
-        p->anchor = ws;
-        p->head = we;
+        p->anchor = ns;
+        p->head = ne;
         p->has_preferred_col = false;
         wsap_cursors_normalize(cursors, doc);
         return true;
     }
-    size_t ns = (size_t)wsap_cursor_start(*p);
-    size_t ne = (size_t)wsap_cursor_end(*p);
-    size_t nlen = ne - ns;
-    const char *needle = buf + ns;
-
-    bool found = false;
-    size_t hit_s = 0;
-    if (forward) {
-        size_t start_from = (size_t)wsap_cursor_end(cursors->items[cursors->count - 1]);
-        for (size_t pass = 0; pass < 2 && !found; pass++) {
-            size_t begin = pass == 0 ? start_from : 0;
-            size_t limit = pass == 0 ? len : start_from;
-            for (size_t pos = begin; pos + nlen <= limit; pos++) {
-                if (match_at(buf, len, pos, needle, nlen, case_sensitive)) {
-                    bool already = false;
-                    for (size_t k = 0; k < cursors->count; k++) {
-                        if (wsap_cursor_start(cursors->items[k]) == pos &&
-                            wsap_cursor_end(cursors->items[k]) == pos + nlen) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) {
-                        hit_s = pos;
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
-    } else {
-        size_t start_from = (size_t)wsap_cursor_start(cursors->items[0]);
-        for (size_t pass = 0; pass < 2 && !found; pass++) {
-            size_t high = pass == 0 ? start_from : len;
-            size_t low = pass == 0 ? 0 : start_from;
-            if (high < nlen) {
-                continue;
-            }
-            for (size_t pos = high - nlen + 1; pos > low; pos--) {
-                size_t idx = pos - 1;
-                if (idx + nlen <= high &&
-                    match_at(buf, len, idx, needle, nlen, case_sensitive)) {
-                    bool already = false;
-                    for (size_t k = 0; k < cursors->count; k++) {
-                        if (wsap_cursor_start(cursors->items[k]) == idx &&
-                            wsap_cursor_end(cursors->items[k]) == idx + nlen) {
-                            already = true;
-                            break;
-                        }
-                    }
-                    if (!already) {
-                        hit_s = idx;
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    free(buf);
-    if (!found) {
+    char local[256], *heap;
+    const char *needle = editor_text_read(text, ns, ne - ns, local, sizeof(local), &heap);
+    struct occurrence_search search;
+    if (!start_search(&search, needle, ne - ns, case_sensitive)) {
+        free(heap);
         return false;
     }
-    struct wsap_cursor added = {hit_s, hit_s + nlen, 0, false};
-    return wsap_cursors_add(cursors, added, doc);
+    size_t len = (size_t)editor_text_length(text);
+    size_t pivot = forward ? wsap_cursor_end(cursors->items[cursors->count - 1])
+                           : wsap_cursor_start(cursors->items[0]);
+    if (pivot > len) pivot = len;
+    size_t hit = find_occurrence(&search, text, cursors, forward,
+                                 forward ? pivot : 0, forward ? len : pivot);
+    if (hit == SIZE_MAX)
+        hit = find_occurrence(&search, text, cursors, forward,
+                              forward ? 0 : pivot, forward ? pivot : len);
+    if (search.buf != search.local) free(search.buf);
+    free(heap);
+    if (hit == SIZE_MAX) return false;
+    return wsap_cursors_add(cursors, (struct wsap_cursor){hit, hit + ne - ns, 0, false}, doc);
 }
 
 bool wsap_cursors_select_next_match(struct wsap_cursors *cursors,
@@ -1951,66 +1618,55 @@ size_t wsap_cursors_select_all_matches(struct wsap_cursors *cursors,
                                        const struct editor_document *doc,
                                        bool case_sensitive)
 {
-    if (!cursors || !doc || cursors->count == 0) {
+    if (!cursors || !doc || !cursors->count) return 0;
+    const struct editor_text *text = editor_document_text(doc);
+    size_t ns, ne;
+    if (!selection_bounds(text, *wsap_cursors_primary_const(cursors), &ns, &ne)) return 0;
+    char local[256], *heap;
+    const char *needle = editor_text_read(text, ns, ne - ns, local, sizeof(local), &heap);
+    struct occurrence_search search;
+    if (!start_search(&search, needle, ne - ns, case_sensitive)) {
+        free(heap);
         return 0;
     }
-    size_t len = 0;
-    char *buf = editor_text_dup(editor_document_text(doc), &len);
-    if (!buf) {
-        return 0;
-    }
-    const struct wsap_cursor *p = wsap_cursors_primary_const(cursors);
-    size_t ns = 0, ne = 0;
-    if (wsap_cursor_empty(*p)) {
-        if (!word_bounds_at(buf, len, (size_t)p->head, &ns, &ne)) {
-            free(buf);
-            return 0;
-        }
-    } else {
-        ns = (size_t)wsap_cursor_start(*p);
-        ne = (size_t)wsap_cursor_end(*p);
-    }
-    size_t nlen = ne - ns;
-    char *needle = malloc(nlen + 1);
-    if (!needle) {
-        free(buf);
-        return 0;
-    }
-    memcpy(needle, buf + ns, nlen);
-    needle[nlen] = '\0';
-
+    size_t n = ne - ns, len = (size_t)editor_text_length(text);
     struct wsap_cursor *matches = NULL;
-    size_t mcount = 0, mcap = 0;
-    size_t primary_idx = 0;
-    size_t pos = 0;
-    while (pos + nlen <= len) {
-        if (match_at(buf, len, pos, needle, nlen, case_sensitive)) {
-            if (!grow_array((void **)&matches, &mcap, mcount + 1,
-                            sizeof(*matches))) {
-                break;
+    size_t count = 0, cap = 0, primary = 0, begin = 0;
+    while (len - begin >= n) {
+        size_t length;
+        const char *p = editor_literal_window(text, begin, len, n, search.buf, search.capacity, &length);
+        size_t after = length - n + 1;
+        size_t pos = 0;
+        while (pos < after) {
+            const char *hit = editor_literal_find(&search.query, p + pos, after - pos);
+            if (!hit) break;
+            pos = (size_t)(hit - p);
+            if (!grow_array((void **)&matches, &cap, count + 1, sizeof(*matches))) {
+                free(matches);
+                count = 0;
+                goto done;
             }
-            if (pos == ns) {
-                primary_idx = mcount;
-            }
-            matches[mcount++] = (struct wsap_cursor){pos, pos + nlen, 0, false};
-            pos += nlen;
-        } else {
-            pos++;
+            if (begin + pos == ns) primary = count;
+            matches[count++] = (struct wsap_cursor){begin + pos, begin + pos + n, 0, false};
+            pos += n;
         }
+        begin += pos > after ? pos : after;
     }
-    free(needle);
-    free(buf);
-    if (mcount == 0) {
-        free(matches);
-        return 0;
+    if (count) {
+        free(cursors->items);
+        cursors->items = matches;
+        cursors->count = count;
+        cursors->capacity = cap;
+        cursors->primary = primary;
+        /* Exact matches of a character-aligned selection are already
+         * aligned, sorted, and nonoverlapping. */
+        if (text_clamp_utf8(text, ns) != ns || text_clamp_utf8(text, ne) != ne)
+            wsap_cursors_normalize(cursors, doc);
     }
-    free(cursors->items);
-    cursors->items = matches;
-    cursors->count = mcount;
-    cursors->capacity = mcap;
-    cursors->primary = primary_idx;
-    wsap_cursors_normalize(cursors, doc);
-    return mcount;
+done:
+    if (search.buf != search.local) free(search.buf);
+    free(heap);
+    return count;
 }
 
 /* --- Multi-cursor edit helpers --- */
@@ -2182,38 +1838,35 @@ bool wsap_edit_delete(struct wsap_cursors *cursors,
 }
 
 static bool edit_delete_motion(struct wsap_cursors *cursors,
-                               struct editor_document *doc, motion_fn fn,
-                               bool backward)
+                               struct editor_document *doc, unsigned motion)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
-    size_t len = 0;
-    char *buf = editor_text_dup(editor_document_text(doc), &len);
-    if (!buf) {
-        return false;
+    if (!cursors || !doc) return false;
+    /* Resolve every target before deleting anything. Later cursors can
+     * remove the separator that defines an earlier cursor's target. */
+    uint64_t local[8];
+    uint64_t *targets = cursors->count <= 8 ? local : malloc(cursors->count * sizeof(*targets));
+    if (!targets) return false;
+    const struct editor_text *text = editor_document_text(doc);
+    for (size_t i = 0; i < cursors->count; ++i) {
+        struct wsap_cursor c = cursors->items[i];
+        if (wsap_cursor_empty(c)) targets[i] = word_target(text, c.head, motion);
     }
     editor_document_break_undo(doc);
     bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
+    for (size_t i = cursors->count; i > 0; --i) {
         size_t idx = i - 1;
         uint64_t s = wsap_cursor_start(cursors->items[idx]);
         uint64_t e = wsap_cursor_end(cursors->items[idx]);
         if (s == e) {
-            size_t pos = s <= len ? (size_t)s : len;
-            size_t target = fn(buf, len, pos);
-            if (backward) {
-                s = target;
-            } else {
-                e = target;
-            }
+            if (motion & WORD_BACKWARD) s = targets[idx];
+            else e = targets[idx];
         }
         if (!apply_cursor_replace(cursors, doc, idx, s, e, "", 0, s, s)) {
             ok = false;
             break;
         }
     }
-    free(buf);
+    if (targets != local) free(targets);
     wsap_cursors_normalize(cursors, doc);
     return ok;
 }
@@ -2221,25 +1874,25 @@ static bool edit_delete_motion(struct wsap_cursors *cursors,
 bool wsap_edit_delete_word_prev(struct wsap_cursors *cursors,
                                 struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, word_prev_start, true);
+    return edit_delete_motion(cursors, doc, WORD_BACKWARD);
 }
 
 bool wsap_edit_delete_word_next(struct wsap_cursors *cursors,
                                 struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, word_next_end, false);
+    return edit_delete_motion(cursors, doc, WORD_FORWARD | WORD_END);
 }
 
 bool wsap_edit_delete_subword_prev(struct wsap_cursors *cursors,
                                    struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, subword_prev_start, true);
+    return edit_delete_motion(cursors, doc, WORD_SUB | WORD_BACKWARD);
 }
 
 bool wsap_edit_delete_subword_next(struct wsap_cursors *cursors,
                                    struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, subword_next_end, false);
+    return edit_delete_motion(cursors, doc, WORD_SUB | WORD_FORWARD | WORD_END);
 }
 
 bool wsap_edit_delete_to_line_start(struct wsap_cursors *cursors,
@@ -2486,169 +2139,65 @@ bool wsap_edit_delete_line(struct wsap_cursors *cursors,
     return ok;
 }
 
-static size_t leading_ws_len(const struct editor_text *text, uint32_t line_idx,
-                             uint64_t limit_col, char **out_ws)
-{
-    struct editor_line line;
-    char *buf = copy_line_bytes(text, line_idx, &line);
-    if (!buf) {
-        if (out_ws) {
-            *out_ws = NULL;
-        }
-        return 0;
-    }
-    size_t max_b = (size_t)u64_min(line.length, limit_col);
-    size_t n = 0;
-    while (n < max_b && (buf[n] == ' ' || buf[n] == '\t')) {
-        n++;
-    }
-    if (out_ws) {
-        char *ws = malloc(n + 1);
-        if (ws) {
-            memcpy(ws, buf, n);
-            ws[n] = '\0';
-        }
-        *out_ws = ws;
-    }
-    free(buf);
-    return n;
-}
+enum newline_location { AT_CURSOR, ABOVE_LINE, BELOW_LINE };
 
-bool wsap_edit_newline(struct wsap_cursors *cursors,
-                       struct editor_document *doc)
+static bool insert_newline(struct wsap_cursors *cursors, struct editor_document *doc,
+                           enum newline_location where)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
+    if (!cursors || !doc) return false;
     const struct editor_text *text = editor_document_text(doc);
-    size_t eol_len = 0;
+    size_t eol_len;
     const char *eol = doc_eol(doc, &eol_len);
     editor_document_break_undo(doc);
     bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
+    for (size_t i = cursors->count; i > 0; --i) {
         size_t idx = i - 1;
         uint64_t s = wsap_cursor_start(cursors->items[idx]);
         uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        uint32_t l = 0;
-        uint64_t col = 0;
-        char *ws = NULL;
-        size_t ws_len = 0;
-        if (editor_text_locate(text, s, &l, &col)) {
-            ws_len = leading_ws_len(text, l, col, &ws);
-        }
-        char *ins = malloc(eol_len + ws_len + 1);
-        if (!ins) {
-            free(ws);
+        uint32_t index;
+        struct editor_line line;
+        if (!editor_text_locate(text, where == BELOW_LINE ? e : s, &index, NULL) ||
+            !editor_text_line(text, index, &line)) continue;
+        if (where == ABOVE_LINE) s = e = line.start;
+        if (where == BELOW_LINE) s = e = line.start + line.length;
+        uint64_t limit = where == AT_CURSOR ? u64_min(s - line.start, line.length) : line.length;
+        uint64_t indent = leading_space(text, line.start, limit, false);
+        if (indent > SIZE_MAX - eol_len) {
             ok = false;
             break;
         }
-        memcpy(ins, eol, eol_len);
-        if (ws_len > 0 && ws) {
-            memcpy(ins + eol_len, ws, ws_len);
-        }
-        free(ws);
-        size_t ins_len = eol_len + ws_len;
-        ok = apply_cursor_replace(cursors, doc, idx, s, e, ins, ins_len,
-                                  s + ins_len, s + ins_len);
-        free(ins);
-        if (!ok) {
+        size_t size = (size_t)indent + eol_len;
+        char local[128];
+        char *ins = size <= sizeof(local) ? local : malloc(size);
+        if (!ins) {
+            ok = false;
             break;
         }
+        bool above = where == ABOVE_LINE;
+        memcpy(ins + (above ? indent : 0), eol, eol_len);
+        if (indent) editor_text_copy(text, line.start, indent, ins + (above ? 0 : eol_len));
+        uint64_t caret = s + (above ? indent : size);
+        ok = apply_cursor_replace(cursors, doc, idx, s, e, ins, size, caret, caret);
+        if (ins != local) free(ins);
+        if (!ok) break;
     }
     wsap_cursors_normalize(cursors, doc);
     return ok;
 }
 
-bool wsap_edit_newline_above(struct wsap_cursors *cursors,
-                             struct editor_document *doc)
+bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t eol_len = 0;
-    const char *eol = doc_eol(doc, &eol_len);
-    editor_document_break_undo(doc);
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint32_t l = 0;
-        struct editor_line line;
-        if (!editor_text_locate(text, s, &l, NULL) ||
-            !editor_text_line(text, l, &line)) {
-            continue;
-        }
-        char *ws = NULL;
-        size_t ws_len = leading_ws_len(text, l, line.length, &ws);
-        char *ins = malloc(ws_len + eol_len + 1);
-        if (!ins) {
-            free(ws);
-            ok = false;
-            break;
-        }
-        if (ws_len > 0 && ws) {
-            memcpy(ins, ws, ws_len);
-        }
-        memcpy(ins + ws_len, eol, eol_len);
-        free(ws);
-        size_t ins_len = ws_len + eol_len;
-        ok = apply_cursor_replace(cursors, doc, idx, line.start, line.start,
-                                  ins, ins_len, line.start + ws_len,
-                                  line.start + ws_len);
-        free(ins);
-        if (!ok) {
-            break;
-        }
-    }
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
+    return insert_newline(cursors, doc, AT_CURSOR);
 }
 
-bool wsap_edit_newline_below(struct wsap_cursors *cursors,
-                             struct editor_document *doc)
+bool wsap_edit_newline_above(struct wsap_cursors *cursors, struct editor_document *doc)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t eol_len = 0;
-    const char *eol = doc_eol(doc, &eol_len);
-    editor_document_break_undo(doc);
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        uint32_t l = 0;
-        struct editor_line line;
-        if (!editor_text_locate(text, e, &l, NULL) ||
-            !editor_text_line(text, l, &line)) {
-            continue;
-        }
-        char *ws = NULL;
-        size_t ws_len = leading_ws_len(text, l, line.length, &ws);
-        char *ins = malloc(eol_len + ws_len + 1);
-        if (!ins) {
-            free(ws);
-            ok = false;
-            break;
-        }
-        memcpy(ins, eol, eol_len);
-        if (ws_len > 0 && ws) {
-            memcpy(ins + eol_len, ws, ws_len);
-        }
-        free(ws);
-        uint64_t at = line.start + line.length;
-        size_t ins_len = eol_len + ws_len;
-        ok = apply_cursor_replace(cursors, doc, idx, at, at, ins, ins_len,
-                                  at + ins_len, at + ins_len);
-        free(ins);
-        if (!ok) {
-            break;
-        }
-    }
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
+    return insert_newline(cursors, doc, ABOVE_LINE);
+}
+
+bool wsap_edit_newline_below(struct wsap_cursors *cursors, struct editor_document *doc)
+{
+    return insert_newline(cursors, doc, BELOW_LINE);
 }
 
 bool wsap_edit_indent(struct wsap_cursors *cursors,
@@ -3268,7 +2817,7 @@ static bool rewrap_line_span(struct editor_document *doc,
     memcpy(prefix, first_buf, pref_len);
     prefix[pref_len] = '\0';
     free(first_buf);
-    uint64_t pref_cols = display_col_of(prefix, pref_len, pref_len,
+    uint64_t pref_cols = display_col_of(prefix, pref_len,
                                         WSAP_DEFAULT_TAB_SIZE);
 
     size_t words_len = 0, words_cap = 0;
@@ -3338,7 +2887,7 @@ static bool rewrap_line_span(struct editor_document *doc,
         if (wl == 0) {
             break;
         }
-        uint64_t wcols = display_col_of(words_buf + ws, wl, wl,
+        uint64_t wcols = display_col_of(words_buf + ws, wl,
                                         WSAP_DEFAULT_TAB_SIZE);
         if (!line_has_word) {
             if (!grow_array((void **)&out, &out_cap, out_len + pref_len + wl + 1, 1)) {
@@ -4413,7 +3962,7 @@ size_t wsap_wrap_line(const char *utf8, size_t byte_len, uint32_t max_cols,
         return 1;
     }
     if (max_cols == 0) {
-        uint32_t total_cols = (uint32_t)display_col_of(utf8, byte_len, byte_len,
+        uint32_t total_cols = (uint32_t)display_col_of(utf8, byte_len,
                                                        tab_size);
         if (out && max_out > 0) {
             out[0] = (struct wsap_wrap_seg){0, (uint32_t)byte_len, 0, total_cols};

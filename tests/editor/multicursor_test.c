@@ -183,6 +183,66 @@ static void test_movement_and_subwords(void)
     editor_document_destroy(doc);
 }
 
+static void test_motion_across_pieces(void)
+{
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    char bytes[2200];
+    memset(bytes, 'A', 512);
+    strcpy(bytes + 512, "Server_δ_42\r\n");
+    struct editor_document *doc = doc_with(bytes);
+    assert(editor_document_replace(doc, 512, 1, "S", 1));
+    wsap_cursors_set(&cs, 0, 0);
+    wsap_cursors_move_subword_next_start(&cs, doc, true);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 512);
+    wsap_cursors_move_subword_next_end(&cs, doc, false);
+    assert(cs.items[0].head == 518);
+    wsap_cursors_move_subword_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 519);
+    wsap_cursors_move_subword_next_start(&cs, doc, false);
+    assert(cs.items[0].head == 522);
+    wsap_cursors_move_word_prev_start(&cs, doc, false);
+    assert(cs.items[0].head == 0);
+    wsap_cursors_move_word_next_end(&cs, doc, false);
+    assert(cs.items[0].head == 524);
+    wsap_cursors_move_subword_prev_end(&cs, doc, false);
+    assert(cs.items[0].head == 521);
+    editor_document_destroy(doc);
+
+    /* A four-byte character straddles both a block and a piece boundary. */
+    memset(bytes, 'x', 1020);
+    memcpy(bytes + 1020, "\xf0\x9f\x98\x80\tZ\n", 7);
+    memset(bytes + 1027, 'y', 1036);
+    bytes[2063] = 0;
+    doc = doc_with(bytes);
+    assert(editor_document_replace(doc, 1022, 1, "\x98", 1));
+    wsap_cursors_set(&cs, 1025, 1025);
+    wsap_cursors_move_down(&cs, doc, false);
+    assert(cs.items[0].head == 1027 + 1024);
+    wsap_cursors_move_up(&cs, doc, false);
+    assert(cs.items[0].head == 1025);
+    wsap_cursors_set(&cs, 1027 + 1023, 1027 + 1023);
+    wsap_cursors_move_up(&cs, doc, false);
+    assert(cs.items[0].head == 1024);
+    editor_document_destroy(doc);
+
+    memset(bytes, ' ', 513);
+    strcpy(bytes + 513, "code\r\n");
+    doc = doc_with(bytes);
+    assert(editor_document_replace(doc, 300, 1, "\t", 1));
+    bytes[300] = '\t';
+    wsap_cursors_set(&cs, 516, 516);
+    wsap_cursors_move_line_start(&cs, doc, false);
+    assert(cs.items[0].head == 513);
+    assert(wsap_edit_newline_above(&cs, doc));
+    assert(cs.items[0].head == 513);
+    memmove(bytes + 515, bytes, 520);
+    memcpy(bytes + 513, "\r\n", 2);
+    assert_doc_eq(doc, bytes);
+    editor_document_destroy(doc);
+    wsap_cursors_free(&cs);
+}
+
 static void test_word_and_enclosing_bracket(void)
 {
     struct editor_document *doc = doc_with("alpha beta(\"(\") { x[0] }");
@@ -480,6 +540,7 @@ int main(void)
     test_normalize_and_utf8();
     test_history_undo_redo();
     test_movement_and_subwords();
+    test_motion_across_pieces();
     test_word_and_enclosing_bracket();
     test_multicursor_select_and_edit();
     test_line_edits_comments_and_kill_ring();
