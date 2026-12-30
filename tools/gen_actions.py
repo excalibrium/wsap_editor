@@ -42,6 +42,8 @@ CLOUD_EXACT = {
 
 # Actions that the default keymaps do not bind. editor-shortcuts.json can.
 OWN_ACTIONS = (
+    "editor::CopyDiagnosticLocation",
+    "editor::CopyDiagnosticMessage",
     "editor::RemoveDuplicateLines",
     "editor::RestartLanguageServer",
     "editor::SortLinesAscending",

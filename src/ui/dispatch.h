@@ -20,6 +20,11 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
  * the target has no file or editor. */
 void wsap_dispatch_copy_file_location(wsap_ide *ide, const wsap_tab *tab);
 
+/* Copies the full diagnostic message or its project-relative location.
+ * Coordinates are one-based. Missing data leaves the clipboard unchanged. */
+void wsap_dispatch_copy_diagnostic(wsap_ide *ide, bool location, const char *message,
+                                   const char *path, uint32_t line, uint32_t column);
+
 /* Copies and displays path, optionally relative to the containing project or Git root. */
 void wsap_dispatch_copy_path(wsap_ide *ide, const char *path, bool relative);
 

@@ -494,6 +494,13 @@ typedef struct git_discard_target {
     bool untracked, is_hunk;
 } git_discard_target;
 
+typedef struct diagnostic_menu {
+    wsap_ide *ide;
+    uint32_t line, column;
+    const char *path;
+    char message[];
+} diagnostic_menu;
+
 typedef struct panel_extra_state {
     wsap_ide *ide;
     wsap_tab_strip_state terminal_tabs;
@@ -541,6 +548,7 @@ typedef struct panel_extra_state {
     /* Diagnostics panel progressive display limit. */
     size_t diag_display_limit;
     char diag_limit_path[PATH_MAX];
+    diagnostic_menu *diag_menu; /* Owned by the panel only without a native window. */
 
     /* Debug Console virtual log follow-tail state. */
     bool console_follow_bottom;
@@ -758,6 +766,7 @@ static void panel_extra_release(panel_extra_state *ps)
     }
     panel_extra_destroy_jobs(ps);
     free(ps->history_path);
+    free(ps->diag_menu);
     free(ps->project_menu_path);
     clear_outline(&ps->outline);
     free(ps->submitted_query);
@@ -1509,12 +1518,6 @@ typedef struct project_row_ctx {
     bool started_dnd;
 } project_row_ctx;
 
-static void project_row_ctx_free(wui_tk_widget *widget, void *ud)
-{
-    (void)widget;
-    free(ud);
-}
-
 static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
     project_row_ctx *ctx = ud;
@@ -2054,7 +2057,7 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
             ctx->ide = ide;
             ctx->idx = i;
             wui_tk_widget_set_event_handler(row, project_row_event_cb, ctx);
-            wui_tk_widget_set_destroy_observer(row, project_row_ctx_free, ctx);
+            wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
         }
 
         uint32_t guides = e->depth <= 10u ? e->depth : 10u;
@@ -4883,7 +4886,7 @@ static void build_left_outline(wsap_ide *ide, wui_tk_widget *parent)
             ctx->ide = ide;
             ctx->idx = i;
             wui_tk_widget_set_event_handler(row, outline_row_event_cb, ctx);
-            wui_tk_widget_set_destroy_observer(row, project_row_ctx_free, ctx);
+            wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
         }
         for (uint32_t g = 0u; g < entries[i].depth; g++) {
             wui_tk_widget *gw = wui_tk_row_new(row);
@@ -4977,35 +4980,6 @@ static void build_left_workspaces(wsap_ide *ide, wui_tk_widget *parent)
         }
         add_btn(list, rp, "ide-row", recent_project_cb, ide, (uintptr_t)i);
     }
-}
-
-static bool diag_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
-{
-    (void)widget;
-    project_row_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev || ev->kind != WUI_TK_EVENT_POINTER) {
-        return false;
-    }
-    const wui_tk_pointer_event *p = &ev->data.pointer;
-    if (p->kind != WUI_TK_POINTER_PRESS || p->button != WUI_TK_POINTER_BUTTON_PRIMARY) {
-        return false;
-    }
-    wsap_ide *ide = ctx->ide;
-    size_t idx = ctx->idx;
-    wsap_editor_view *ev_act = wsap_ide_active_editor(ide);
-    if (!ev_act || !ev_act->doc || !ev_act->diagnostics) {
-        return true;
-    }
-    struct editor_diagnostic d = { 0 };
-    if (!editor_diagnostics_get(ev_act->diagnostics, idx, &d)) {
-        return true;
-    }
-    uint32_t line = 0u;
-    uint64_t col = 0u;
-    editor_text_locate(editor_document_text(ev_act->doc), d.range.start, &line, &col);
-    wsap_ide_jump_to(ide, line + 1u, (uint32_t)(col + 1u));
-    wsap_panels_rebuild_for(ide, WSAP_PANEL_DIAGNOSTICS);
-    return true;
 }
 
 static const char *diag_sev_label(enum editor_severity sev)
@@ -5363,9 +5337,55 @@ static void diag_show_more_cb(wui_tk_button *btn, void *ud)
     wsap_panels_rebuild_for(ide, WSAP_PANEL_DIAGNOSTICS);
 }
 
+static bool open_diagnostic_menu(wsap_ide *ide, wui_tk_widget *widget, wui_tk_vec2i pos,
+                                 const char *message, const char *path, uint32_t line, uint32_t column);
+
+typedef struct diag_jump_ctx {
+    wsap_ide *ide;
+    wui_tk_label *message;
+    uint32_t line, col;
+    bool local, pressed, started_dnd;
+    char path[];
+} diag_jump_ctx;
+
+static bool diag_jump_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
+{
+    diag_jump_ctx *ctx = ud;
+    if (!ctx || !ev) return false;
+    wsap_ide *ide = ctx->ide;
+    if (ev->kind == WUI_TK_EVENT_POINTER) {
+        const wui_tk_pointer_event *p = &ev->data.pointer;
+        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_SECONDARY) {
+            const wsap_tab *tab = ctx->local ? wsap_ide_active_tab(ide) : NULL;
+            return open_diagnostic_menu(ide, widget, p->pos, wui_tk_label_text(ctx->message),
+                                        tab ? tab->path : ctx->path, ctx->line, ctx->col);
+        }
+        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+            if (ctx->local) {
+                wsap_ide_jump_to(ide, ctx->line, ctx->col);
+                wsap_panels_rebuild_for(ide, WSAP_PANEL_DIAGNOSTICS);
+                return true;
+            }
+            if (!ctx->path[0]) return false;
+            ctx->pressed = true;
+            ctx->started_dnd = begin_file_dnd_candidate(
+                ide, widget, ctx->path, basename_of(ctx->path), false, false, p->pos);
+            wui_tk_widget_capture_pointer(widget);
+            return true;
+        }
+    }
+    bool clicked = false;
+    if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
+        return false;
+    }
+    if (clicked && ctx->path[0]) wsap_ide_open_file(ide, ctx->path, ctx->line, ctx->col);
+    return true;
+}
+
 static wui_tk_widget *add_diagnostic_card(wsap_ide *ide, wui_tk_widget *list,
                                           const struct editor_diagnostic *d,
-                                          const char *location, const char *file)
+                                          const char *location, const char *file,
+                                          const char *path, uint32_t line, uint32_t col)
 {
     static const struct {
         const char *card, *label, *name;
@@ -5398,6 +5418,18 @@ static wui_tk_widget *add_diagnostic_card(wsap_ide *ide, wui_tk_widget *list,
     if (message) {
         wui_tk_widget_set_class(wui_tk_label_widget(message), "ide-diag-msg");
         wui_tk_label_set_wrap(message, WUI_TK_LABEL_WRAP_WORD);
+        size_t len = path ? strlen(path) : 0;
+        diag_jump_ctx *ctx = calloc(1, sizeof(*ctx) + len + 1);
+        if (ctx) {
+            ctx->ide = ide;
+            ctx->message = message;
+            ctx->line = line;
+            ctx->col = col;
+            ctx->local = !file;
+            if (len) memcpy(ctx->path, path, len);
+            wui_tk_widget_set_event_handler(card, diag_jump_event_cb, ctx);
+            wui_tk_widget_set_destroy_observer(card, free_ud_cb, ctx);
+        }
     }
     return card;
 }
@@ -5438,15 +5470,7 @@ static void build_panel_diagnostics(wsap_ide *ide, wui_tk_widget *parent)
         editor_text_locate(text, d.range.start, &line, &col);
         char loc[48];
         snprintf(loc, sizeof(loc), "%u:%llu", line + 1u, (unsigned long long)(col + 1u));
-        wui_tk_widget *card = add_diagnostic_card(ide, list, &d, loc, NULL);
-        if (!card) continue;
-        project_row_ctx *ctx = calloc(1u, sizeof(*ctx));
-        if (ctx) {
-            ctx->ide = ide;
-            ctx->idx = i;
-            wui_tk_widget_set_event_handler(card, diag_row_event_cb, ctx);
-            wui_tk_widget_set_destroy_observer(card, project_row_ctx_free, ctx);
-        }
+        add_diagnostic_card(ide, list, &d, loc, NULL, NULL, line + 1, (uint32_t)col + 1);
     }
     if (count > show_count) {
         char mbuf[96];
@@ -5529,49 +5553,6 @@ typedef struct dock_term_tab_ctx {
     bool pressed;
     bool started_dnd;
 } dock_term_tab_ctx;
-
-typedef struct diag_jump_ctx {
-    wsap_ide *ide;
-    char *path;
-    uint32_t line;
-    uint32_t col;
-    bool pressed;
-    bool started_dnd;
-} diag_jump_ctx;
-
-static void diag_jump_free(wui_tk_widget *widget, void *ud)
-{
-    (void)widget;
-    diag_jump_ctx *ctx = ud;
-    if (!ctx) return;
-    free(ctx->path);
-    free(ctx);
-}
-
-static bool diag_jump_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
-{
-    diag_jump_ctx *ctx = ud;
-    if (!ctx || !ctx->ide || !ev) return false;
-    wsap_ide *ide = ctx->ide;
-    if (ev->kind == WUI_TK_EVENT_POINTER) {
-        const wui_tk_pointer_event *p = &ev->data.pointer;
-        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
-            ctx->pressed = true;
-            ctx->started_dnd = begin_file_dnd_candidate(
-                ide, widget, ctx->path, basename_of(ctx->path), false, false, p->pos);
-            wui_tk_widget_capture_pointer(widget);
-            return true;
-        }
-    }
-    bool clicked = false;
-    if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
-        return false;
-    }
-    if (clicked && ctx->path && ctx->path[0]) {
-        wsap_ide_open_file(ide, ctx->path, ctx->line, ctx->col);
-    }
-    return true;
-}
 
 static void count_all_diagnostics(const wsap_ide *ide, size_t *out_err,
                                   size_t *out_wrn, size_t *out_other)
@@ -5962,13 +5943,18 @@ static bool problems_view_event(wui_tk_widget *widget, const wui_tk_custom_event
             }
             return false;
         }
-        if (p->kind == WUI_TK_POINTER_PRESS && p->button == WUI_TK_POINTER_BUTTON_PRIMARY) {
+        if (p->kind == WUI_TK_POINTER_PRESS &&
+            (p->button == WUI_TK_POINTER_BUTTON_PRIMARY || p->button == WUI_TK_POINTER_BUTTON_SECONDARY)) {
             size_t ridx = problems_view_row_at(widget, v, event->pos);
             if (ridx == SIZE_MAX) {
                 return false;
             }
             const problem_row_item *it = &v->items[ridx];
             const char *fpath = (it->path_off != UINT32_MAX && v->pool) ? v->pool + it->path_off : NULL;
+            if (p->button == WUI_TK_POINTER_BUTTON_SECONDARY) {
+                const char *msg = it->msg_off != UINT32_MAX ? v->pool + it->msg_off : "";
+                return open_diagnostic_menu(ide, widget, p->pos, msg, fpath, it->line, it->col);
+            }
             v->pressed = true;
             v->pressed_row = ridx;
             v->started_dnd = (fpath && fpath[0]) && begin_file_dnd_candidate(
@@ -6514,7 +6500,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
                     vctx->ide = ide;
                     vctx->idx = i;
                     wui_tk_widget_set_event_handler(vrow, debug_var_row_event_cb, vctx);
-                    wui_tk_widget_set_destroy_observer(vrow, project_row_ctx_free, vctx);
+                    wui_tk_widget_set_destroy_observer(vrow, free_ud_cb, vctx);
                 }
                 if (vars[i].variables_ref > 0) {
                     bool collapsed = debug_ref_is_collapsed(ps, vars[i].variables_ref);
@@ -8969,20 +8955,9 @@ static void refresh_diagnostics_tab(wsap_ide *ide, wui_tk_widget *root,
                 char loc[320];
                 snprintf(loc, sizeof(loc), "%s:%u:%llu",
                          display_path, line + 1u, (unsigned long long)(col + 1u));
-                wui_tk_widget *card = add_diagnostic_card(ide, list, &d, loc,
-                                                          fpath ? fpath : display_path);
+                wui_tk_widget *card = add_diagnostic_card(
+                    ide, list, &d, loc, fpath ? fpath : display_path, fpath, line + 1, (uint32_t)col + 1);
                 if (!card) continue;
-                if (fpath && fpath[0]) {
-                    diag_jump_ctx *ctx = calloc(1u, sizeof(*ctx));
-                    if (ctx) {
-                        ctx->ide = ide;
-                        ctx->path = strdup(fpath);
-                        ctx->line = line + 1u;
-                        ctx->col = (uint32_t)(col + 1u);
-                        wui_tk_widget_set_event_handler(card, diag_jump_event_cb, ctx);
-                        wui_tk_widget_set_destroy_observer(card, diag_jump_free, ctx);
-                    }
-                }
 
                 struct editor_line li;
                 if (editor_text_line(text, line, &li)) {
@@ -9307,6 +9282,54 @@ static bool project_menu_cb(wui_tk_widget *widget, const wui_tk_action *action, 
 #define MENU_ITEM(lbl, act) { (lbl), NULL, (int32_t)(act), 0u, NULL }
 #define MENU_SEP()          { NULL, NULL, 0, WUI_TK_LIST_ITEM_SEPARATOR, NULL }
 
+static bool diagnostic_menu_cb(wui_tk_widget *widget, const wui_tk_action *action, void *ud)
+{
+    (void)widget;
+    diagnostic_menu *menu = ud;
+    if (action->kind == WUI_TK_ACTION_CLOSE) free(menu);
+    if (action->kind != WUI_TK_ACTION_ACTIVATE) return false;
+    wsap_dispatch_copy_diagnostic(menu->ide, action->id == WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION,
+                                 menu->message, menu->path, menu->line, menu->column);
+    return true;
+}
+
+static bool open_diagnostic_menu(wsap_ide *ide, wui_tk_widget *widget, wui_tk_vec2i pos,
+                                 const char *message, const char *path, uint32_t line, uint32_t column)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return false;
+    wui_tk_menu_item items[2];
+    int count = 0;
+    if (message && *message)
+        items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy Message", WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE);
+    if (path && *path)
+        items[count++] = (wui_tk_menu_item)MENU_ITEM("Copy Location", WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION);
+    if (!count) return false;
+
+    /* A diagnostic update can destroy the source row before menu activation. */
+    size_t mlen = message ? strlen(message) : 0;
+    size_t plen = path ? strlen(path) : 0;
+    diagnostic_menu *menu = calloc(1, sizeof(*menu) + mlen + plen + 2);
+    if (!menu) return false;
+    menu->ide = ide;
+    menu->line = line;
+    menu->column = column;
+    if (mlen) memcpy(menu->message, message, mlen);
+    char *target = menu->message + mlen + 1;
+    if (plen) memcpy(target, path, plen);
+    menu->path = target;
+    wui_tk_yasl_window *window = wsap_widget_window(ide, widget);
+    ide->app_menu_active = false;
+    if (!window) {
+        free(ps->diag_menu);
+        ps->diag_menu = menu;
+        return true;
+    }
+    if (wui_tk_yasl_menu_open(window, items, count, pos, diagnostic_menu_cb, NULL, menu)) return true;
+    free(menu);
+    return false;
+}
+
 static void git_more_actions(wui_tk_button *btn, void *ud)
 {
     wsap_ide *ide = ud;
@@ -9522,6 +9545,15 @@ static wui_tk_widget *app_menu_anchor(const wsap_ide *ide, int menu_index)
 bool wsap_panels_invoke_menu(wsap_ide *ide, int32_t action_id)
 {
     wui_tk_action action = { .kind = WUI_TK_ACTION_ACTIVATE, .id = action_id };
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (ps && ps->diag_menu && (action_id == WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE ||
+                                action_id == WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION)) {
+        diagnostic_menu *menu = ps->diag_menu;
+        ps->diag_menu = NULL;
+        bool copied = diagnostic_menu_cb(NULL, &action, menu);
+        free(menu);
+        return copied;
+    }
     return menu_action_cb(NULL, &action, ide);
 }
 

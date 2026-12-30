@@ -284,6 +284,35 @@ void wsap_dispatch_copy_path(wsap_ide *ide, const char *path, bool relative)
     wsap_ide_show_toast(ide, path, NULL);
 }
 
+static void copy_location(wsap_ide *ide, const char *path, uint32_t first,
+                          uint32_t last, uint32_t column)
+{
+    path = relative_file_path(ide, path);
+    size_t cap = strlen(path) + 24;
+    char *location = malloc(cap);
+    if (!location) return;
+    if (column) snprintf(location, cap, "%s:%u:%u", path, first, column);
+    else if (first != last) snprintf(location, cap, "%s:%u-%u", path, first, last);
+    else snprintf(location, cap, "%s:%u", path, first);
+    wsap_dispatch_copy_path(ide, location, false);
+    free(location);
+}
+
+void wsap_dispatch_copy_diagnostic(wsap_ide *ide, bool location, const char *message,
+                                   const char *path, uint32_t line, uint32_t column)
+{
+    if (!ide) return;
+    if (location) {
+        if (path && *path) copy_location(ide, path, line, line, column);
+        else wsap_ide_show_toast(ide, "Save the file to copy its location", NULL);
+    } else if (message && *message) {
+        copy_text_to_clipboard(ide, message);
+        wsap_ide_show_toast(ide, message, NULL);
+    } else {
+        wsap_ide_show_toast(ide, "The diagnostic has no message", NULL);
+    }
+}
+
 void wsap_dispatch_copy_file_location(wsap_ide *ide, const wsap_tab *tab)
 {
     if (!ide || !tab || !tab->editor || !tab->editor->doc || !tab->path || !*tab->path) {
@@ -294,14 +323,7 @@ void wsap_dispatch_copy_file_location(wsap_ide *ide, const wsap_tab *tab)
     const struct editor_text *text = editor_document_text(tab->editor->doc);
     uint32_t first, last;
     if (!cursor || !wsap_cursor_line_range(text, *cursor, &first, &last)) return;
-    const char *path = relative_file_path(ide, tab->path);
-    size_t cap = strlen(path) + 24;
-    char *location = malloc(cap);
-    if (!location) return;
-    if (first == last) snprintf(location, cap, "%s:%u", path, first + 1);
-    else snprintf(location, cap, "%s:%u-%u", path, first + 1, last + 1);
-    wsap_dispatch_copy_path(ide, location, false);
-    free(location);
+    copy_location(ide, tab->path, first + 1, last + 1, 0);
 }
 
 static void parent_dir_of(const char *path, char *out, size_t cap)
@@ -3634,6 +3656,23 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             }
             wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
+        return true;
+    }
+    case WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE:
+    case WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION: {
+        wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        const struct wsap_cursor *cursor = ev ? wsap_cursors_primary_const(&ev->cursors) : NULL;
+        struct editor_diagnostic d;
+        uint32_t line;
+        uint64_t column;
+        if (!cursor || !ev->doc || !editor_diagnostics_at(ev->diagnostics, cursor->head, &d) ||
+            !editor_text_locate(editor_document_text(ev->doc), d.range.start, &line, &column)) {
+            wsap_ide_show_toast(ide, "No diagnostic at the cursor", NULL);
+            return true;
+        }
+        wsap_dispatch_copy_diagnostic(ide, id == WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION,
+                                     d.message, editor_document_path(ev->doc), line + 1,
+                                     (uint32_t)column + 1);
         return true;
     }
     case WSAP_ACT_EDITOR_GO_TO_DIAGNOSTIC:

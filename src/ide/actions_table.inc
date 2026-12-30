@@ -57,6 +57,8 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_EDITOR_CONTEXT_MENU_NEXT, "editor::ContextMenuNext", "Editor: Context Menu Next", "editor", 7u, false },
     { WSAP_ACT_EDITOR_CONTEXT_MENU_PREVIOUS, "editor::ContextMenuPrevious", "Editor: Context Menu Previous", "editor", 7u, false },
     { WSAP_ACT_EDITOR_COPY, "editor::Copy", "Editor: Copy", "editor", 7u, false },
+    { WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION, "editor::CopyDiagnosticLocation", "Editor: Copy Diagnostic Location", "editor", 7u, false },
+    { WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE, "editor::CopyDiagnosticMessage", "Editor: Copy Diagnostic Message", "editor", 7u, false },
     { WSAP_ACT_EDITOR_COPY_PATH, "editor::CopyPath", "Editor: Copy Path", "editor", 7u, false },
     { WSAP_ACT_EDITOR_CUT, "editor::Cut", "Editor: Cut", "editor", 7u, false },
     { WSAP_ACT_EDITOR_DEBUGGER_HOVER_COLLAPSE_SELECTED, "editor::DebuggerHoverCollapseSelected", "Editor: Debugger Hover Collapse Selected", "editor", 7u, false },

@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 626,
-  "ide_count": 533,
+  "total_union": 628,
+  "ide_count": 535,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -1106,6 +1106,34 @@
       "contexts": [
         "Editor"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION",
+      "name": "editor::CopyDiagnosticLocation",
+      "label": "Editor: Copy Diagnostic Location",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE",
+      "name": "editor::CopyDiagnosticMessage",
+      "label": "Editor: Copy Diagnostic Message",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_EDITOR_COPY_PATH",
