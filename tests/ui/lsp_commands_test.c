@@ -771,6 +771,16 @@ static void test_doc_feature_delivery(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static bool diagnostic_title_contains(const wui_tk_widget *view, const char *needle)
+{
+    wui_tk_str title = wui_tk_widget_text(view->first_child->first_child);
+    size_t n = strlen(needle);
+    for (size_t i = 0; i + n <= title.len; ++i) {
+        if (!memcmp(title.data + i, needle, n)) return true;
+    }
+    return false;
+}
+
 static const char *problems_tooltip(wsap_ide *ide)
 {
     int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_PROBLEMS);
@@ -844,8 +854,8 @@ static void test_diagnostic_refresh(const char *root, const char *self_exe)
     wui_tk_surface_prepare(&surface);
     assert(wui_tk_widget_has_focus(focus) && wui_tk_widget_scroll_offset(list).y == 96);
     assert(ide.active_pane == right && right->tabs[1]->custom_root == b);
-    assert(strstr(wui_tk_label_text(a->userdata), "20 errors, 1 warning"));
-    assert(!strcmp(wui_tk_label_text(a->userdata), wui_tk_label_text(b->userdata)));
+    assert(diagnostic_title_contains(a, "20 errors, 1 warning"));
+    assert(diagnostic_title_contains(b, "20 errors, 1 warning"));
     assert(!strcmp(problems_tooltip(&ide), "Problems (21)"));
     assert(!strcmp(wui_tk_label_text(ide.status_errors), "20"));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_DEPLOY, NULL));
@@ -858,13 +868,13 @@ static void test_diagnostic_refresh(const char *root, const char *self_exe)
     wsap_ide_lsp_diagnostics_cb(uri, &warning, 1, related);
     wsap_ide_lsp_diagnostics_cb(uri, NULL, 0, aux);
     assert(editor_diagnostics_count(file->editor->diagnostics) == 21);
-    assert(strstr(wui_tk_label_text(a->userdata), "Paused"));
+    assert(diagnostic_title_contains(a, "Paused"));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
     assert(editor_diagnostics_count(file->editor->diagnostics) == 3);
-    assert(strstr(wui_tk_label_text(a->userdata), "2 errors, 1 warning"));
+    assert(diagnostic_title_contains(a, "2 errors, 1 warning"));
     wsap_ide_lsp_diagnostics_cb(uri, NULL, 0, related);
     assert(editor_diagnostics_count(file->editor->diagnostics) == 2);
-    assert(strstr(wui_tk_label_text(a->userdata), "2 errors, 0 warnings"));
+    assert(diagnostic_title_contains(a, "2 errors, 0 warnings"));
     assert(!strcmp(problems_tooltip(&ide), "Problems (2)"));
     wsap_ide_activate_tab(&ide, left, 0);
     wsap_ide_activate_dock_panel(&ide, WSAP_PANEL_DIAGNOSTICS);
@@ -906,7 +916,7 @@ static void test_diagnostic_refresh(const char *root, const char *self_exe)
     wsap_ide_set_lsp_enabled(&ide, false);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
     assert(!editor_diagnostics_count(file->editor->diagnostics));
-    assert(strstr(wui_tk_label_text(a->userdata), "0 errors, 0 warnings"));
+    assert(diagnostic_title_contains(a, "0 errors, 0 warnings"));
     assert(!strcmp(problems_tooltip(&ide), "Problems"));
     assert(wui_tk_widget_has_focus(&file->editor->widget));
     assert(editor_diagnostics_add(file->editor->diagnostics,
@@ -915,7 +925,7 @@ static void test_diagnostic_refresh(const char *root, const char *self_exe)
     assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
     wsap_ide_close_tab(&ide, left, 0, true);
     assert(!strcmp(problems_tooltip(&ide), "Problems"));
-    assert(strstr(wui_tk_label_text(b->userdata), "0 errors, 0 warnings"));
+    assert(diagnostic_title_contains(b, "0 errors, 0 warnings"));
     free(uri);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);

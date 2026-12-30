@@ -8908,9 +8908,15 @@ static void diag_tab_refresh_cb(wui_tk_button *btn, void *ud)
     wsap_ide_refresh_diagnostics(ud);
 }
 
+typedef struct diagnostics_tab {
+    wsap_ide *ide;
+    wui_tk_label *title;
+} diagnostics_tab;
+
 static bool diag_tab_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
-    if (ev->kind == WUI_TK_EVENT_FOCUS_IN) wsap_ide_record_pane_focus(ud, widget);
+    const diagnostics_tab *tab = ud;
+    if (ev->kind == WUI_TK_EVENT_FOCUS_IN) wsap_ide_record_pane_focus(tab->ide, widget);
     return false;
 }
 
@@ -8918,9 +8924,10 @@ static void refresh_diagnostics_tab(wsap_ide *ide, wui_tk_widget *root,
                                     size_t err_total, size_t wrn_total, size_t other_total)
 {
     /* Keep the scroll container and header alive during asynchronous updates. */
+    const diagnostics_tab *tab = root->impl.event_userdata;
     wui_tk_widget *list = root->last_child;
     wsap_ui_clear_children(list);
-    wui_tk_label_set_textf(root->userdata, "Project Diagnostics  —  %zu error%s, %zu warning%s%s",
+    wui_tk_label_set_textf(tab->title, "Project Diagnostics  —  %zu error%s, %zu warning%s%s",
                            err_total, err_total == 1u ? "" : "s",
                            wrn_total, wrn_total == 1u ? "" : "s",
                            ide->diag_refresh_paused ? "  —  Paused" : "");
@@ -8990,14 +8997,16 @@ wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide)
     wui_tk_widget *hdr = wui_tk_row_new(root);
     wui_tk_label *title = hdr ? wui_tk_label_new(hdr, "") : NULL;
     wui_tk_widget *list = wui_tk_column_new(root);
-    if (!title || !list) {
+    diagnostics_tab *tab = title && list ? malloc(sizeof(*tab)) : NULL;
+    if (!tab) {
         wui_tk_widget_destroy(root);
         return NULL;
     }
-    root->userdata = title;
+    *tab = (diagnostics_tab){ .ide = ide, .title = title };
     wui_tk_widget_set_class(root, "ide-center");
     wui_tk_widget_set_focusable(root, true);
-    wui_tk_widget_set_event_handler(root, diag_tab_event_cb, ide);
+    wui_tk_widget_set_event_handler(root, diag_tab_event_cb, tab);
+    wui_tk_widget_set_destroy_observer(root, free_ud_cb, tab);
     wui_tk_widget_set_class(hdr, "ide-search-bar");
     wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-tree-title");
     add_svg_btn(ide, hdr, "Refresh", WSAP_ICON_REFRESH, "ide-icon-btn",

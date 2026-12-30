@@ -172,8 +172,25 @@ static void test_diagnostic_copy(const char *root)
 
     wui_tk_widget *view = wsap_panels_build_diagnostics_view(&ide);
     card = find_widget_containing(view, "Unexpected value")->parent;
-    card->bounds = wui_tk_rect2i_make(0, 0, 240, 100);
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 16, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, view));
+    for (int scale = 1; scale <= 2; ++scale) {
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
+        wui_tk_surface_resize(&surface, wui_tk_vec2i_make(640 * scale, 400 * scale));
+        wui_tk_rect2i header = view->first_child->bounds;
+        assert(header.width == view->bounds.width);
+        assert(wui_tk_rect2i_end(header).y <= card->bounds.y);
+        assert(card->bounds.width == header.width && card->bounds.height > 0);
+    }
+    press.data.pointer.pos = wui_tk_vec2i_make(card->bounds.x + 5, card->bounds.y + 5);
     assert(wui_tk_widget_event(card, &press));
+    assert(wui_tk_surface_set_root(&surface, NULL));
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
     wui_tk_widget_destroy(view);
     assert(wsap_panels_invoke_menu(&ide, WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_MESSAGE));
     assert(!strcmp(ide.toast_text, d.message));
