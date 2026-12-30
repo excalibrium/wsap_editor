@@ -227,11 +227,26 @@ static void update_metrics(wsap_editor_view *view)
 #define WSAP_TOK_CACHE_MASK (WSAP_TOK_CACHE_SLOTS - 1u)
 #define WSAP_TOK_POOL_LIMIT 16384u
 
+#define WSAP_MINIMAP_MAX_BANDS_PER_LINE 6u
+#define WSAP_MINIMAP_STRIPS 16
+
+struct minimap_band {
+    int begin, end;
+    uint32_t color;
+};
+
+/* Retain the bands when a tab is hidden so it can restore its bitmap
+ * without a new syntax tree. An empty interval ends the row. */
+struct minimap_row {
+    struct minimap_band bands[WSAP_MINIMAP_MAX_BANDS_PER_LINE];
+};
+
 struct wsap_tok_cache_slot {
     uint32_t gen;
     uint32_t line_idx;
     uint32_t offset;
     uint16_t count;
+    uint16_t capacity;
 };
 
 struct wsap_sticky_scope_span {
@@ -347,6 +362,7 @@ struct wsap_editor_paint_cache {
 
     /* Direct-mapped per-line syntax token cache. */
     uint64_t tok_rev;
+    uint64_t tok_text_rev;
     enum wsap_lang tok_lang;
     uint32_t tok_gen;
     struct wsap_tok_cache_slot tok_slots[WSAP_TOK_CACHE_SLOTS];
@@ -354,7 +370,7 @@ struct wsap_editor_paint_cache {
     uint32_t tok_pool_used;
     uint32_t tok_pool_cap;
 
-    /* Deferred full-file reparse tracking for large single-line edits. */
+    /* Caret and paint state for the current document revision. */
     uint64_t syntax_gen;
     uint64_t primary_line_rev;
     uint64_t primary_line_head;
@@ -422,12 +438,10 @@ struct wsap_editor_paint_cache {
     uint64_t hl_self_s;
     uint64_t hl_self_e;
 
-    /* Per-row content hashes for incremental minimap updates on edits. */
-    uint64_t *minimap_row_hashes;
-    size_t minimap_row_hash_cap;
-    uint32_t minimap_hash_total_lines;
-    uint64_t minimap_hash_syntax_gen;
-    bool minimap_hashes_valid;
+    uint64_t minimap_text_rev;
+    struct minimap_row *minimap_rows;
+    size_t minimap_row_cap;
+    uint64_t strip_gen[WSAP_MINIMAP_STRIPS];
 
     /* Reusable per-frame deferred batch arrays (zero per-frame mallocs after warmup). */
     struct pc_circle_op *gutter_circles;
@@ -493,16 +507,6 @@ static struct wsap_editor_paint_cache *ensure_paint_cache(wsap_editor_view *view
     return pc;
 }
 
-static void invalidate_syntax_paint_cache(wsap_editor_view *view)
-{
-    if (!view || !view->paint_cache) return;
-    struct wsap_editor_paint_cache *pc = view->paint_cache;
-    pc->tok_rev = UINT64_MAX;
-    pc->bmatch_valid = false;
-    pc->hl_valid = false;
-    pc->batch_valid = false;
-}
-
 static inline uint64_t mix_u64(uint64_t h, uint64_t v)
 {
     h ^= v + UINT64_C(0x9e3779b97f4a7c15) + (h << 6) + (h >> 2);
@@ -528,8 +532,8 @@ static void destroy_paint_cache(struct wsap_editor_paint_cache *pc)
 {
     if (!pc) return;
     free(pc->rows.starts);
+    free(pc->minimap_rows);
     free(pc->tok_pool);
-    free(pc->minimap_row_hashes);
     free(pc->gutter_circles);
     free(pc->gutter_rects);
     free(pc->gutter_chevs);
@@ -781,6 +785,15 @@ static struct wsap_row_info row_info(const wsap_editor_view *view, uint32_t line
     return info;
 }
 
+static void reset_token_pool(struct wsap_editor_paint_cache *pc)
+{
+    pc->tok_pool_used = 0;
+    if (++pc->tok_gen == 0) {
+        memset(pc->tok_slots, 0, sizeof(pc->tok_slots));
+        pc->tok_gen = 1;
+    }
+}
+
 static bool is_wrap_break_byte(unsigned char c)
 {
     return c == ' ' || c == '\t' || c == '-' || c == '/' || c == ',' || c == ';' ||
@@ -836,6 +849,26 @@ static bool printable_line(struct wsap_editor_paint_cache *pc, const struct edit
     return true;
 }
 
+static void update_token_cache(wsap_editor_view *view, struct wsap_editor_paint_cache *pc,
+                               enum wsap_lang lang, uint64_t doc_rev)
+{
+    uint32_t first, after;
+    if (!view->decor && pc->tok_rev != UINT64_MAX && pc->tok_lang == lang &&
+        wsap_syntax_changed_lines(view->syntax, pc->tok_text_rev, &first, &after) &&
+        after - first < WSAP_TOK_CACHE_SLOTS) {
+        for (uint32_t i = first; i < after; ++i) {
+            struct wsap_tok_cache_slot *slot = &pc->tok_slots[i & WSAP_TOK_CACHE_MASK];
+            if (slot->line_idx == i)
+                slot->line_idx = UINT32_MAX;
+        }
+    } else {
+        reset_token_pool(pc);
+    }
+    pc->tok_rev = doc_rev;
+    pc->tok_lang = lang;
+    pc->tok_text_rev = editor_text_revision(editor_document_text(view->doc));
+}
+
 static const struct wsap_tok *get_line_tokens_cached(wsap_editor_view *view,
                                                      uint64_t doc_rev,
                                                      uint32_t line_idx,
@@ -845,69 +878,45 @@ static const struct wsap_tok *get_line_tokens_cached(wsap_editor_view *view,
                                                      struct wsap_tok fallback[256],
                                                      size_t *out_count)
 {
-    *out_count = 0u;
-    if (!view->syntax || line_len == 0u) {
+    *out_count = 0;
+    if (!view->syntax || !line_len)
         return NULL;
-    }
-    struct wsap_editor_paint_cache *pc = ensure_paint_cache(view);
-    if (!pc) {
-        *out_count = line_tokens(view, line_idx, line_start, line_len, bytes, fallback);
-        return fallback;
-    }
     enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-    if (pc->tok_rev != doc_rev || pc->tok_lang != lang) {
-        pc->tok_rev = doc_rev;
-        pc->tok_lang = lang;
-        pc->tok_pool_used = 0u;
-        pc->tok_gen++;
-        if (pc->tok_gen == 0u) {
-            memset(pc->tok_slots, 0, sizeof(pc->tok_slots));
-            pc->tok_gen = 1u;
-        }
-    }
+    if (!view->decor && lang == WSAP_LANG_PLAIN)
+        return NULL;
+    struct wsap_editor_paint_cache *pc = view->paint_cache;
+    if (pc->tok_rev != doc_rev || pc->tok_lang != lang)
+        update_token_cache(view, pc, lang, doc_rev);
     struct wsap_tok_cache_slot *slot = &pc->tok_slots[line_idx & WSAP_TOK_CACHE_MASK];
     if (slot->gen == pc->tok_gen && slot->line_idx == line_idx) {
         *out_count = slot->count;
-        return slot->count > 0u ? (pc->tok_pool + slot->offset) : NULL;
+        return slot->count ? pc->tok_pool + slot->offset : NULL;
     }
     size_t n = line_tokens(view, line_idx, line_start, line_len, bytes, fallback);
-    if (n == 0u) {
-        slot->gen = pc->tok_gen;
-        slot->line_idx = line_idx;
-        slot->offset = 0u;
-        slot->count = 0u;
-        *out_count = 0u;
-        return NULL;
-    }
-    if (pc->tok_pool_used + (uint32_t)n > WSAP_TOK_POOL_LIMIT) {
-        pc->tok_pool_used = 0u;
-        pc->tok_gen++;
-        if (pc->tok_gen == 0u) {
-            memset(pc->tok_slots, 0, sizeof(pc->tok_slots));
-            pc->tok_gen = 1u;
-        }
-    }
-    uint32_t need = pc->tok_pool_used + (uint32_t)n;
-    if (need > pc->tok_pool_cap) {
-        uint32_t ncap = pc->tok_pool_cap ? pc->tok_pool_cap * 2u : 2048u;
-        while (ncap < need) ncap *= 2u;
-        struct wsap_tok *grown = realloc(pc->tok_pool, (size_t)ncap * sizeof(*grown));
-        if (!grown) {
-            *out_count = n;
-            return fallback;
-        }
-        pc->tok_pool = grown;
-        pc->tok_pool_cap = ncap;
-    }
-    uint32_t off = pc->tok_pool_used;
-    memcpy(pc->tok_pool + off, fallback, n * sizeof(*fallback));
-    pc->tok_pool_used = need;
-    slot->gen = pc->tok_gen;
-    slot->line_idx = line_idx;
-    slot->offset = off;
-    slot->count = (uint16_t)n;
     *out_count = n;
-    return pc->tok_pool + off;
+    /* An invalidated line keeps its storage until the pool is reset. */
+    if (slot->gen != pc->tok_gen || n > slot->capacity) {
+        if (pc->tok_pool_used + n > WSAP_TOK_POOL_LIMIT)
+            reset_token_pool(pc);
+        uint32_t need = pc->tok_pool_used + (uint32_t)n;
+        if (need > pc->tok_pool_cap) {
+            uint32_t cap = pc->tok_pool_cap ? pc->tok_pool_cap * 2 : 256;
+            while (cap < need) cap *= 2;
+            struct wsap_tok *grown = realloc(pc->tok_pool, (size_t)cap * sizeof(*grown));
+            if (!grown) return fallback;
+            pc->tok_pool = grown;
+            pc->tok_pool_cap = cap;
+        }
+        slot->gen = pc->tok_gen;
+        slot->capacity = (uint16_t)n;
+        slot->offset = pc->tok_pool_used;
+        pc->tok_pool_used = need;
+    }
+    slot->line_idx = line_idx;
+    slot->count = (uint16_t)n;
+    if (!n) return NULL;
+    memcpy(pc->tok_pool + slot->offset, fallback, n * sizeof(*fallback));
+    return pc->tok_pool + slot->offset;
 }
 
 static size_t ensure_syn_folds_cached(wsap_editor_view *view, uint64_t doc_rev,
@@ -1438,7 +1447,6 @@ struct wrap_span {
 #define WSAP_MINIMAP_W 72
 #define WSAP_MINIMAP_MIN_VIEW_W 640
 #define WSAP_MINIMAP_MIN_VIEW_H 80
-#define WSAP_MINIMAP_MAX_BANDS_PER_LINE 6u
 
 static bool minimap_should_show(const wsap_editor_view *view, int bounds_w, int bounds_h)
 {
@@ -1623,27 +1631,6 @@ static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
 
     wrap_push(&out, row_start, len);
     return out.count;
-}
-
-static bool append_carry_bytes(char **carry, size_t *len, size_t *cap,
-                               const char *src, size_t n)
-{
-    if (n == 0u) return true;
-    size_t need = *len + n;
-    if (need > *cap) {
-        size_t ncap = *cap ? *cap * 2u : 1024u;
-        while (ncap < need) {
-            if (ncap > SIZE_MAX / 2u) return false;
-            ncap *= 2u;
-        }
-        char *grown = realloc(*carry, ncap);
-        if (!grown) return false;
-        *carry = grown;
-        *cap = ncap;
-    }
-    memcpy(*carry + *len, src, n);
-    *len = need;
-    return true;
 }
 
 static uint32_t wrap_rows_for_line(const wsap_editor_view *view, const struct editor_text *text,
@@ -2265,68 +2252,34 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
     }
 }
 
-static void minimap_fill_band_px(uint32_t *pixels, int tex_w, int tex_h,
-                                 uint32_t rel_row, int pitch, int band_h,
-                                 int x0, int x1, uint32_t src_argb)
+static void minimap_fill_band_px(uint32_t *row, int begin, int end, uint32_t color)
 {
-    if (x0 < 0) x0 = 0;
-    if (x1 > tex_w) x1 = tex_w;
-    if (x1 <= x0 || src_argb == 0u) return;
-    int y0 = (int)rel_row * pitch;
-    int y1 = y0 + band_h;
-    if (y0 >= tex_h) return;
-    if (y1 > tex_h) y1 = tex_h;
-    for (int y = y0; y < y1; y++) {
-        uint32_t *row = pixels + (size_t)y * (size_t)tex_w;
-        for (int x = x0; x < x1; x++) {
-            row[x] = premul_over_argb32(row[x], src_argb);
-        }
-    }
+    for (int x = begin; x < end; ++x)
+        row[x] = premul_over_argb32(row[x], color);
 }
 
-static inline bool line_may_affect_multiline_state(const char *s, size_t n)
-{
-    for (size_t i = 0u; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '/' || c == '*' || c == '"' || c == '\'' || c == '`' || c == '\\' ||
-            c == '[' || c == ']' || c == '<' || c == '-') {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void minimap_clear_row_px(uint32_t *pixels, int tex_w, int tex_h,
-                                 uint32_t rel_row, int pitch, int band_h)
-{
-    int y0 = (int)rel_row * pitch;
-    int y1 = y0 + band_h;
-    if (y0 >= tex_h) return;
-    if (y1 > tex_h) y1 = tex_h;
-    size_t row_bytes = (size_t)tex_w * sizeof(uint32_t);
-    for (int y = y0; y < y1; y++) {
-        memset(pixels + (size_t)y * (size_t)tex_w, 0, row_bytes);
-    }
-}
-
-static void minimap_rasterize_line_bytes(const wsap_editor_view *view,
+static void minimap_line_bands(const wsap_editor_view *view,
                                          uint32_t li_idx, uint64_t line_start,
                                          const char *bytes, size_t len,
-                                         uint32_t rel_row,
-                                         uint32_t *pixels, int inner_w, int tex_h,
-                                         int pitch, int band_h,
+                                         struct minimap_row *row, int inner_w,
                                          float column_w, int min_band_w,
                                          uint32_t tab_sz, const uint32_t tok_argb[20])
 {
-    if (!bytes || len == 0u) {
-        return;
+    struct wsap_tok fallback[64];
+    const struct wsap_tok *toks = fallback;
+    size_t ntoks = 0;
+    if (view->syntax && wsap_syntax_lang(view->syntax) != WSAP_LANG_PLAIN) {
+        const struct wsap_editor_paint_cache *pc = view->paint_cache;
+        const struct wsap_tok_cache_slot *slot = &pc->tok_slots[li_idx & WSAP_TOK_CACHE_MASK];
+        if (!view->decor && pc->tok_rev == view->parsed_revision &&
+            slot->gen == pc->tok_gen && slot->line_idx == li_idx && slot->count < 64) {
+            ntoks = slot->count;
+            if (ntoks) toks = pc->tok_pool + slot->offset;
+        } else {
+            ntoks = wsap_syntax_tokens_for_line(view->syntax, li_idx, (uint32_t)line_start,
+                                               (uint32_t)len, bytes, fallback, 64);
+        }
     }
-    struct wsap_tok toks[64];
-    size_t ntoks = view->syntax
-        ? wsap_syntax_tokens_for_line(view->syntax, li_idx, (uint32_t)line_start,
-                                      (uint32_t)len, bytes, toks,
-                                      sizeof(toks) / sizeof(toks[0]))
-        : 0u;
     uint32_t vcol = 0u;
     size_t ti = 0u;
     size_t emitted = 0u;
@@ -2363,9 +2316,7 @@ static void minimap_rasterize_line_bytes(const wsap_editor_view *view,
             run_x1 = x1;
         } else {
             if (run_open) {
-                minimap_fill_band_px(pixels, inner_w, tex_h, rel_row, pitch, band_h,
-                                     run_x0, run_x1, tok_argb[run_kind]);
-                emitted++;
+                row->bands[emitted++] = (struct minimap_band){run_x0, run_x1, tok_argb[run_kind]};
                 if (emitted >= WSAP_MINIMAP_MAX_BANDS_PER_LINE) {
                     run_open = false;
                     break;
@@ -2384,127 +2335,78 @@ static void minimap_rasterize_line_bytes(const wsap_editor_view *view,
         else bi += 4u;
     }
     if (run_open && emitted < WSAP_MINIMAP_MAX_BANDS_PER_LINE) {
-        minimap_fill_band_px(pixels, inner_w, tex_h, rel_row, pitch, band_h,
-                             run_x0, run_x1, tok_argb[run_kind]);
+        row->bands[emitted] = (struct minimap_band){run_x0, run_x1, tok_argb[run_kind]};
     }
 }
 
-/* Streams [start_line, start_line + count) sequentially in 16 KiB chunks so minimap
- * rebuilds and edit diffs avoid per-line piece walks and heap allocations. */
-static bool minimap_stream_rasterize(wsap_editor_view *view,
-                                     const struct editor_text *txt,
-                                     uint32_t start_line,
-                                     uint32_t rel_base,
-                                     uint32_t count,
-                                     bool diff_only,
-                                     uint64_t *row_hashes,
-                                     uint32_t *pixels, int inner_w, int tex_h,
-                                     int pitch, int band_h,
-                                     float column_w, int min_band_w,
-                                     uint32_t tab_sz, const uint32_t tok_argb[20])
+static void minimap_update_rows(wsap_editor_view *view, const struct editor_text *txt,
+                                uint32_t start, uint32_t *begin, uint32_t *end,
+                                int width, uint32_t tab_sz, const wsap_theme *theme,
+                                bool compare)
 {
-    if (count == 0u) return false;
-    struct editor_line li0;
-    if (!editor_text_line(txt, start_line, &li0)) {
-        return false;
+    uint32_t colors[20];
+    enum wsap_lang lang = wsap_syntax_lang(view->syntax);
+    for (size_t k = 0; k < 20; ++k) {
+        wui_tk_color color = token_color(theme, lang, k);
+        colors[k] = color_to_premul_argb32(wui_tk_color_scale_alpha(color, 0.48f));
     }
-    uint64_t total_bytes = editor_text_length(txt);
-    uint64_t offset = li0.start;
-    uint64_t line_start_off = li0.start;
-    uint32_t ri = 0u;
-    bool any_changed = !diff_only;
-    bool cascade = false;
-    enum wsap_lang lang = view->syntax ? wsap_syntax_lang(view->syntax) : WSAP_LANG_PLAIN;
-    bool always_cascade = (lang == WSAP_LANG_HTML || lang == WSAP_LANG_MARKDOWN ||
-                           lang == WSAP_LANG_DIFF);
-
-    char chunk[16384];
-    char *carry = NULL;
-    size_t carry_len = 0u;
-    size_t carry_cap = 0u;
-
-    while (offset < total_bytes && ri < count) {
-        uint64_t want = total_bytes - offset;
-        if (want > sizeof(chunk)) want = sizeof(chunk);
-        uint64_t got = editor_text_copy(txt, offset, want, chunk);
-        if (got == 0u) break;
-        offset += got;
-
-        size_t pos = 0u;
-        while (pos < (size_t)got && ri < count) {
-            const char *nl = memchr(chunk + pos, '\n', (size_t)got - pos);
-            if (!nl) {
-                (void)append_carry_bytes(&carry, &carry_len, &carry_cap,
-                                         chunk + pos, (size_t)got - pos);
-                break;
-            }
-            size_t seg_len = (size_t)(nl - (chunk + pos));
-            const char *line_ptr = NULL;
-            size_t line_len = 0u;
-            uint64_t raw_bytes = 0u;
-            if (carry_len == 0u) {
-                line_ptr = chunk + pos;
-                line_len = seg_len;
-                raw_bytes = (uint64_t)seg_len + 1u;
-                if (line_len > 0u && line_ptr[line_len - 1u] == '\r') line_len--;
-            } else {
-                if (append_carry_bytes(&carry, &carry_len, &carry_cap,
-                                       chunk + pos, seg_len)) {
-                    line_ptr = carry;
-                    line_len = carry_len;
-                    raw_bytes = (uint64_t)carry_len + 1u;
-                    if (line_len > 0u && line_ptr[line_len - 1u] == '\r') line_len--;
-                }
-                carry_len = 0u;
-            }
-
-            uint32_t out_row = rel_base + ri;
-            bool has_ml = (line_ptr && line_may_affect_multiline_state(line_ptr, line_len));
-            uint64_t h = (hash_line_bytes(line_ptr ? line_ptr : "", line_len) << 1) |
-                         (has_ml ? 1u : 0u);
-            if (!diff_only || cascade || !row_hashes || row_hashes[out_row] != h) {
-                if (diff_only) {
-                    bool prev_had_ml = row_hashes && ((row_hashes[out_row] & 1u) != 0u);
-                    minimap_clear_row_px(pixels, inner_w, tex_h, out_row, pitch, band_h);
-                    if (!cascade && (always_cascade || has_ml || prev_had_ml)) {
-                        cascade = true;
-                    }
-                    any_changed = true;
-                }
-                if (row_hashes) row_hashes[out_row] = h;
-                minimap_rasterize_line_bytes(view, start_line + ri, line_start_off,
-                                             line_ptr, line_len, out_row,
-                                             pixels, inner_w, tex_h, pitch, band_h,
-                                             column_w, min_band_w, tab_sz, tok_argb);
-            }
-            line_start_off += raw_bytes;
-            ri++;
-            pos += seg_len + 1u;
+    float column_w = 0.85f * view->mono.scale;
+    int min_band_w = wui_tk_max_i32(1, editor_px(view, 1));
+    uint32_t first = *end, after = 0;
+    for (uint32_t i = *begin; i < *end; ++i) {
+        struct editor_line line;
+        struct line_buffer buffer;
+        struct minimap_row row = {0};
+        const char *p = read_line(txt, start + i, &line, &buffer);
+        if (p && line.length) {
+            minimap_line_bands(view, start + i, line.start, p, line.length, &row,
+                               width, column_w, min_band_w, tab_sz, colors);
         }
+        if (buffer.heap) free(buffer.heap);
+        struct minimap_row *saved = &view->paint_cache->minimap_rows[i];
+        if (compare && !memcmp(saved, &row, sizeof(row))) continue;
+        *saved = row;
+        if (i < first) first = i;
+        after = i + 1;
     }
+    *begin = first;
+    *end = after;
+}
 
-    if (ri < count) {
-        size_t line_len = carry_len;
-        const char *line_ptr = carry ? carry : "";
-        if (line_len > 0u && line_ptr[line_len - 1u] == '\r') line_len--;
-        uint32_t out_row = rel_base + ri;
-        bool has_ml = line_may_affect_multiline_state(line_ptr, line_len);
-        uint64_t h = (hash_line_bytes(line_ptr, line_len) << 1) | (has_ml ? 1u : 0u);
-        if (!diff_only || cascade || !row_hashes || row_hashes[out_row] != h) {
-            if (diff_only) {
-                minimap_clear_row_px(pixels, inner_w, tex_h, out_row, pitch, band_h);
-                any_changed = true;
-            }
-            if (row_hashes) row_hashes[out_row] = h;
-            minimap_rasterize_line_bytes(view, start_line + ri, line_start_off,
-                                         line_ptr, line_len, out_row,
-                                         pixels, inner_w, tex_h, pitch, band_h,
-                                         column_w, min_band_w, tab_sz, tok_argb);
+/* Bound the upload and repaint of a local edit to a strip of the minimap.
+ * Avoid tiny images on short viewports. */
+static int minimap_strip_height(int height)
+{
+    return wui_tk_max_i32(160, 1 + (height - 1) / WSAP_MINIMAP_STRIPS);
+}
+
+static void minimap_rasterize(wsap_editor_view *view, int width, int pitch, int band_h,
+                              uint32_t begin, uint32_t end)
+{
+    const size_t row_bytes = (size_t)width * sizeof(uint32_t);
+    uint32_t *pixels = view->minimap_pixels + (size_t)begin * pitch * width;
+    size_t scanlines = (size_t)(end - begin - 1) * pitch + band_h;
+    memset(pixels, 0, scanlines * row_bytes);
+    for (uint32_t i = begin; i < end; ++i) {
+        const struct minimap_row *row = &view->paint_cache->minimap_rows[i];
+        uint32_t *dst = view->minimap_pixels + (size_t)i * pitch * width;
+        if (!row->bands[0].end) continue;
+        for (size_t j = 0; j < WSAP_MINIMAP_MAX_BANDS_PER_LINE; ++j) {
+            struct minimap_band b = row->bands[j];
+            if (!b.end) break;
+            minimap_fill_band_px(dst, b.begin, b.end, b.color);
         }
+        for (int y = 1; y < band_h; ++y)
+            memcpy(dst + (size_t)y * width, dst, row_bytes);
     }
+}
 
-    free(carry);
-    return any_changed;
+void wsap_editor_view_drop_minimap_bitmap(wsap_editor_view *view)
+{
+    if (!view) return;
+    free(view->minimap_pixels);
+    view->minimap_pixels = NULL;
+    view->minimap_pixel_cap = 0;
 }
 
 static void minimap_compute_window(const wsap_editor_view *view,
@@ -2607,128 +2509,80 @@ static void draw_minimap(wui_tk_paint_context *paint,
 
     uint32_t tab_sz = view->tab_size > 0u ? view->tab_size : 4u;
     if (draw_rows > 0u && tex_h > 0) {
-        struct wsap_editor_paint_cache *pc = ensure_paint_cache(view);
-        uint64_t *row_hashes = NULL;
-        if (pc && pc_grow((void **)&pc->minimap_row_hashes, &pc->minimap_row_hash_cap,
-                          draw_rows, sizeof(*pc->minimap_row_hashes))) {
-            row_hashes = pc->minimap_row_hashes;
-        }
-        bool syn_match = (!pc || pc->minimap_hash_syntax_gen == pc->syntax_gen);
-        bool layout_match = (view->minimap_pixels != NULL &&
-                             view->minimap_cache_theme == th &&
-                             view->minimap_tex_w == inner_w &&
-                             view->minimap_tex_h == tex_h &&
-                             view->minimap_cache_pitch == pitch &&
-                             view->minimap_cache_band_h == band_h &&
-                             view->minimap_cache_scale == view->mono.scale &&
-                             view->minimap_cache_tab_sz == tab_sz &&
-                             syn_match);
-        bool rev_match = (view->minimap_cache_rev == doc_rev);
-        if (!(layout_match && rev_match &&
-              view->minimap_cache_start == start_line &&
-              view->minimap_cache_lines == draw_rows)) {
-            uint32_t tok_argb[20];
-            enum wsap_lang lang = wsap_syntax_lang(view->syntax);
-            for (size_t k = 0u; k < 20u; k++) {
-                wui_tk_color tc = token_color(th, lang, k);
-                tok_argb[k] = color_to_premul_argb32(wui_tk_color_scale_alpha(tc, 0.48f));
+        struct wsap_editor_paint_cache *pc = view->paint_cache;
+        bool layout_match = pc->minimap_rows && view->minimap_cache_theme == th &&
+                            view->minimap_tex_w == inner_w && view->minimap_tex_h == tex_h &&
+                            view->minimap_cache_pitch == pitch &&
+                            view->minimap_cache_band_h == band_h &&
+                            view->minimap_cache_scale == view->mono.scale &&
+                            view->minimap_cache_tab_sz == tab_sz &&
+                            view->minimap_cache_lines == draw_rows;
+        bool same_text = view->minimap_cache_rev == doc_rev;
+        int64_t delta = (int64_t)start_line - view->minimap_cache_start;
+        if (!layout_match || !same_text || delta || !view->minimap_pixels) {
+            bool rebuild = !view->minimap_pixels || !layout_match;
+            size_t need = (size_t)inner_w * tex_h;
+            if (!pc_grow((void **)&pc->minimap_rows, &pc->minimap_row_cap,
+                         draw_rows, sizeof(*pc->minimap_rows))) return;
+            if (need > view->minimap_pixel_cap) {
+                uint32_t *grown = realloc(view->minimap_pixels, need * sizeof(*grown));
+                if (!grown) return;
+                view->minimap_pixels = grown;
+                view->minimap_pixel_cap = need;
             }
-            float column_w = 0.85f * view->mono.scale;
-            int min_band_w = wui_tk_max_i32(1, editor_px(view, 1));
-            int64_t delta = (int64_t)start_line - (int64_t)view->minimap_cache_start;
-            bool can_shift = layout_match && rev_match &&
-                             view->minimap_cache_lines == draw_rows &&
-                             delta != 0 &&
-                             (delta > 0 ? (uint64_t)delta : (uint64_t)(-delta)) < (uint64_t)draw_rows;
-            bool can_diff = layout_match && !rev_match &&
-                            view->minimap_cache_rev != UINT64_MAX &&
-                            view->minimap_cache_start == start_line &&
-                            view->minimap_cache_lines == draw_rows &&
-                            pc && pc->minimap_hashes_valid && row_hashes &&
-                            pc->minimap_hash_total_lines == total_lines;
-            if (can_shift) {
-                uint32_t d = (uint32_t)(delta > 0 ? delta : -delta);
-                int shift_y = (int)d * pitch;
-                if (shift_y > 0 && shift_y < tex_h) {
-                    size_t row_bytes = (size_t)inner_w * sizeof(uint32_t);
-                    size_t move_rows = (size_t)(tex_h - shift_y);
-                    if (delta > 0) {
-                        memmove(view->minimap_pixels,
-                                view->minimap_pixels + (size_t)shift_y * (size_t)inner_w,
-                                move_rows * row_bytes);
-                        memset(view->minimap_pixels + move_rows * (size_t)inner_w,
-                               0, (size_t)shift_y * row_bytes);
-                        if (row_hashes && pc->minimap_hashes_valid) {
-                            memmove(row_hashes, row_hashes + d,
-                                    (size_t)(draw_rows - d) * sizeof(uint64_t));
-                        }
-                        (void)minimap_stream_rasterize(
-                            view, txt, start_line + (draw_rows - d), draw_rows - d, d,
-                            false, row_hashes, view->minimap_pixels, inner_w, tex_h,
-                            pitch, band_h, column_w, min_band_w, tab_sz, tok_argb);
-                    } else {
-                        memmove(view->minimap_pixels + (size_t)shift_y * (size_t)inner_w,
-                                view->minimap_pixels,
-                                move_rows * row_bytes);
-                        memset(view->minimap_pixels, 0, (size_t)shift_y * row_bytes);
-                        if (row_hashes && pc->minimap_hashes_valid) {
-                            memmove(row_hashes + d, row_hashes,
-                                    (size_t)(draw_rows - d) * sizeof(uint64_t));
-                        }
-                        (void)minimap_stream_rasterize(
-                            view, txt, start_line, 0u, d,
-                            false, row_hashes, view->minimap_pixels, inner_w, tex_h,
-                            pitch, band_h, column_w, min_band_w, tab_sz, tok_argb);
-                    }
-                    view->minimap_cache_start = start_line;
-                    view->minimap_tex_gen = next_image_gen();
-                } else {
-                    can_shift = false;
+
+            uint32_t begin = 0, end = draw_rows;
+            uint32_t first, after;
+            if (layout_match && same_text && !delta) {
+                end = 0;
+            } else if (layout_match && !same_text && !delta &&
+                       view->minimap_cache_rev != UINT64_MAX &&
+                       wsap_syntax_changed_lines(view->syntax, pc->minimap_text_rev, &first, &after)) {
+                begin = first > start_line ? first - start_line : 0;
+                if (after <= start_line) end = 0;
+                else if (after - start_line < end) end = after - start_line;
+            } else if (layout_match && same_text && delta &&
+                       delta > -(int64_t)draw_rows && delta < (int64_t)draw_rows) {
+                uint32_t rows = (uint32_t)(delta > 0 ? delta : -delta);
+                uint32_t from = delta > 0 ? rows : 0;
+                uint32_t to = delta > 0 ? 0 : rows;
+                memmove(pc->minimap_rows + to, pc->minimap_rows + from,
+                        (draw_rows - rows) * sizeof(*pc->minimap_rows));
+                if (!rebuild) {
+                    size_t stride = (size_t)pitch * inner_w;
+                    memmove(view->minimap_pixels + to * stride, view->minimap_pixels + from * stride,
+                            (need - rows * stride) * sizeof(*view->minimap_pixels));
                 }
+                if (delta > 0) begin = draw_rows - rows;
+                else end = rows;
             }
-            if (!can_shift && can_diff) {
-                bool changed = minimap_stream_rasterize(
-                    view, txt, start_line, 0u, draw_rows,
-                    true, row_hashes, view->minimap_pixels, inner_w, tex_h,
-                    pitch, band_h, column_w, min_band_w, tab_sz, tok_argb);
-                view->minimap_cache_rev = doc_rev;
-                if (changed) {
-                    view->minimap_tex_gen = next_image_gen();
-                }
-            } else if (!can_shift) {
-                size_t need_px = (size_t)inner_w * (size_t)tex_h;
-                if (need_px > view->minimap_pixel_cap) {
-                    uint32_t *grown = realloc(view->minimap_pixels, need_px * sizeof(uint32_t));
-                    if (!grown) {
-                        return;
-                    }
-                    view->minimap_pixels = grown;
-                    view->minimap_pixel_cap = need_px;
-                }
-                memset(view->minimap_pixels, 0, need_px * sizeof(uint32_t));
-                (void)minimap_stream_rasterize(
-                    view, txt, start_line, 0u, draw_rows,
-                    false, row_hashes, view->minimap_pixels, inner_w, tex_h,
-                    pitch, band_h, column_w, min_band_w, tab_sz, tok_argb);
-                if (pc && row_hashes) {
-                    pc->minimap_hash_total_lines = total_lines;
-                    pc->minimap_hash_syntax_gen = pc->syntax_gen;
-                    pc->minimap_hashes_valid = true;
-                } else if (pc) {
-                    pc->minimap_hash_syntax_gen = pc->syntax_gen;
-                }
-                view->minimap_tex_w = inner_w;
-                view->minimap_tex_h = tex_h;
+            if (begin < end)
+                minimap_update_rows(view, txt, start_line, &begin, &end, inner_w,
+                                    tab_sz, th, layout_match && !delta &&
+                                    view->minimap_cache_rev != UINT64_MAX);
+            if (rebuild) {
+                begin = 0;
+                end = draw_rows;
+            }
+            if (begin < end) {
+                minimap_rasterize(view, inner_w, pitch, band_h, begin, end);
+                int h = minimap_strip_height(tex_h);
+                int lo = delta ? 0 : (int)begin * pitch / h;
+                int hi = delta ? (tex_h - 1) / h : ((int)(end - 1) * pitch + band_h - 1) / h;
                 view->minimap_tex_gen = next_image_gen();
-                view->minimap_cache_rev = doc_rev;
-                view->minimap_cache_theme = th;
-                view->minimap_cache_start = start_line;
-                view->minimap_cache_lines = draw_rows;
-                view->minimap_cache_pitch = pitch;
-                view->minimap_cache_band_h = band_h;
-                view->minimap_cache_scale = view->mono.scale;
-                view->minimap_cache_tab_sz = tab_sz;
+                for (int i = lo; i <= hi; ++i) pc->strip_gen[i] = view->minimap_tex_gen;
             }
+            pc->minimap_text_rev = editor_text_revision(txt);
+            view->minimap_tex_w = inner_w;
+            view->minimap_tex_h = tex_h;
+            view->minimap_cache_rev = doc_rev;
+            view->minimap_cache_theme = th;
+            view->minimap_cache_start = start_line;
+            view->minimap_cache_lines = draw_rows;
+            view->minimap_cache_pitch = pitch;
+            view->minimap_cache_band_h = band_h;
+            view->minimap_cache_scale = view->mono.scale;
+            view->minimap_cache_tab_sz = tab_sz;
         }
     }
 
@@ -2762,12 +2616,15 @@ static void draw_minimap(wui_tk_paint_context *paint,
     }
 
     if (draw_rows > 0u && tex_h > 0 && view->minimap_pixels) {
-        wui_tk_image_ref ref = {
-            .pixels = view->minimap_pixels,
-            .size = { inner_w, tex_h },
-            .gen = view->minimap_tex_gen,
-        };
-        wui_tk_paint_image(paint, (wui_tk_vec2i){ mr.x + pad_x, mr.y + pad_y }, &ref);
+        int h = minimap_strip_height(tex_h);
+        for (int y = 0, i = 0; y < tex_h; y += h, ++i) {
+            wui_tk_image_ref ref = {
+                .pixels = view->minimap_pixels + (size_t)y * inner_w,
+                .size = { inner_w, wui_tk_min_i32(h, tex_h - y) },
+                .gen = view->paint_cache->strip_gen[i],
+            };
+            wui_tk_paint_image(paint, (wui_tk_vec2i){ mr.x + pad_x, mr.y + pad_y + y }, &ref);
+        }
     }
 }
 
@@ -8985,7 +8842,7 @@ void wsap_editor_view_destroy(wsap_editor_view *view)
     free(view->popup_rows);
     free(view->fold_candidates);
     free(view->doc_highlights);
-    free(view->minimap_pixels);
+    wsap_editor_view_drop_minimap_bitmap(view);
     free(view->ws_dot_pixels);
     destroy_paint_cache(view->paint_cache);
     wsap_vim_destroy(view->vim);
@@ -9006,6 +8863,7 @@ void wsap_editor_view_set_document(wsap_editor_view *view, struct editor_documen
     wsap_editor_view_popup_dismiss(view);
     wsap_editor_view_set_popup(view, NULL, NULL, NULL, false);
     editor_document_set_snippets(view->doc, NULL);
+    wsap_syntax_bind(view->syntax, editor_document_text(doc));
     if (view->owns_doc) editor_document_destroy(view->doc);
     view->doc = doc;
     view->owns_doc = take_ownership;
@@ -9212,24 +9070,20 @@ void wsap_editor_view_reparse(wsap_editor_view *view, bool force)
     if (!force && view->parsed_revision == rev) {
         return;
     }
-    const struct editor_text *txt = editor_document_text(view->doc);
-    size_t len = 0u;
-    char *all = editor_text_dup(txt, &len);
-    if (all) {
-        wsap_syntax_parse(view->syntax, all, len);
-        free(all);
-    }
+    wsap_syntax_bind(view->syntax, editor_document_text(view->doc));
     view->parsed_revision = rev;
-    struct wsap_editor_paint_cache *pc = ensure_paint_cache(view);
+    struct wsap_editor_paint_cache *pc = view->paint_cache;
     if (pc) {
         pc->syntax_gen++;
+        pc->bmatch_valid = false;
+        pc->hl_valid = false;
+        pc->batch_valid = false;
     }
-    invalidate_syntax_paint_cache(view);
     if (force) {
         view->minimap_cache_rev = UINT64_MAX;
         if (pc) {
             pc->structure_rev = UINT64_MAX;
-            pc->minimap_hashes_valid = false;
+            pc->tok_rev = UINT64_MAX;
         }
     }
 }
@@ -9916,7 +9770,10 @@ void wsap_editor_view_set_show_minimap(struct wsap_editor_view *ev, bool show)
     if (ev->show_minimap != show) {
         ev->show_minimap = show;
         ev->cached_wrap_rows_valid = false;
-        if (!show) hide_minimap(ev);
+        if (!show) {
+            hide_minimap(ev);
+            wsap_editor_view_drop_minimap_bitmap(ev);
+        }
         wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
 }

@@ -807,6 +807,34 @@ static void check_incremental_wrap(wui_tk_font_session *fonts)
     wsap_editor_view_destroy(&view);
 }
 
+/* Compare the incremental minimap and text colors with an uncached paint of
+ * the same syntax tree. The syntax tests compare that tree with a fresh parse. */
+static void check_repaint(wsap_editor_view *view, wui_tk_surface *surface)
+{
+    wui_tk_scene before = {0}, after = {0};
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(surface, &before) == WUI_TK_OK);
+    size_t bytes = (size_t)view->minimap_tex_w * view->minimap_tex_h * sizeof(uint32_t);
+    assert(bytes && view->minimap_pixels);
+    uint32_t *copy = malloc(bytes);
+    assert(copy);
+    memcpy(copy, view->minimap_pixels, bytes);
+    wsap_editor_view_drop_minimap_bitmap(view);
+    assert(!view->minimap_pixels && !view->minimap_pixel_cap);
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(surface, &after) == WUI_TK_OK);
+    assert(memcmp(copy, view->minimap_pixels, bytes) == 0);
+    wsap_editor_view_reparse(view, true);
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(surface, &after) == WUI_TK_OK);
+    assert((size_t)view->minimap_tex_w * view->minimap_tex_h * sizeof(uint32_t) == bytes);
+    assert(memcmp(copy, view->minimap_pixels, bytes) == 0);
+    free(copy);
+    check_text_runs(&before, &after);
+    wui_tk_scene_destroy(&before);
+    wui_tk_scene_destroy(&after);
+}
+
 static void check_paint_optimizations(wui_tk_font_session *fonts)
 {
     /* Build a >20 KiB indented C source document so minimap, indent guides, space dots,
@@ -997,6 +1025,34 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     assert(!view.structure_deferred);
     assert(view.parsed_revision == editor_document_revision(doc));
 
+    wui_tk_scene_destroy(&scene);
+    view.scroll_y_lines = 0;
+    const struct editor_text *text = editor_document_text(doc);
+    struct editor_line line;
+    assert(editor_text_line(text, 4, &line));
+    check_repaint(&view, &surface);
+    assert(editor_document_insert(doc, line.start, "/*", 2));
+    check_repaint(&view, &surface);
+    assert(editor_document_delete(doc, line.start, 2));
+    check_repaint(&view, &surface);
+    wsap_editor_view_set_lang(&view, WSAP_LANG_CPP);
+    check_repaint(&view, &surface);
+    assert(editor_document_insert(doc, line.start, "/*", 2));
+    check_repaint(&view, &surface);
+    assert(editor_document_undo(doc, NULL));
+    check_repaint(&view, &surface);
+    assert(editor_document_insert(doc, line.start, "//\r\n", 4));
+    check_repaint(&view, &surface);
+    assert(editor_document_insert(doc, line.start, "X", 1));
+    assert(editor_document_insert(doc, line.start, "Y", 1));
+    check_repaint(&view, &surface);
+    wsap_editor_view_set_lang(&view, WSAP_LANG_PLAIN);
+    check_repaint(&view, &surface);
+    uint64_t before = view.minimap_tex_gen;
+    assert(editor_document_insert(doc, editor_text_length(text), "more", 4));
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.minimap_tex_gen == before);
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);

@@ -510,8 +510,8 @@ void wsap_editor_view_clear_blame(wsap_editor_view *view);
  * once per changed revision. Returns true if the callback ran. */
 bool wsap_editor_view_notify_change(wsap_editor_view *view);
 
-/* Reparses syntax highlighting, folds, and outline symbols when doc revision
- * changed (or immediately when force is true). */
+/* Binds the current text for on-demand syntax queries. Invalidates cached
+ * paint data when the document revision changes or force is true. */
 void wsap_editor_view_reparse(wsap_editor_view *view, bool force);
 
 /* Takes ownership of sorted matches from wsap_search_text(). Pass the
@@ -675,6 +675,10 @@ size_t wsap_editor_view_toggle_all_changes(struct wsap_editor_view *ev);
 void wsap_editor_view_set_fold_candidates(struct wsap_editor_view *ev,
                                           const struct wsap_fold_candidate *cands,
                                           size_t count);
+
+/* Releases a hidden view's bitmap. The next paint restores it from the
+ * cached syntax bands. The view must have finished its previous paint. */
+void wsap_editor_view_drop_minimap_bitmap(wsap_editor_view *view);
 
 /* Shows or hides the right-edge code minimap when the viewport is wide enough.
  * No-op if ev is NULL. */
