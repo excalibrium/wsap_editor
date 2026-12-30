@@ -68,8 +68,8 @@ static bool scene_has_caret(wui_tk_surface *surface, int height)
     bool found = false;
     for (uint32_t i = 0; i < scene.op_count; i++) {
         const wui_tk_scene_op *op = &scene.ops[i];
-        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.width == 2 &&
-            op->bounds_px.height == height - 2) found = true;
+        if (op->kind == WUI_TK_OP_RECT && op->bounds_px.width == 2 && op->bounds_px.height == height - 2 &&
+            wui_tk_color_eq(op->color0, wsap_theme_at(0)->caret)) found = true;
     }
     wui_tk_scene_destroy(&scene);
     return found;

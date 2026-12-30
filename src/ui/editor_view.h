@@ -225,7 +225,6 @@ typedef struct wsap_editor_view {
     int gutter_w;
     int pad_y;
     int scrollbar_lane;
-    int scrollbar_pad;
     int minimap_pitch;
     int popup_pad;
     int popup_rule_h;

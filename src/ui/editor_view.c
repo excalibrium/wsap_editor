@@ -172,7 +172,6 @@ static void update_metrics(wsap_editor_view *view)
     }
     view->pad_y = editor_px(view, 4);
     view->scrollbar_lane = editor_px(view, WSAP_SCROLLBAR_LANE);
-    view->scrollbar_pad = editor_px(view, WSAP_SCROLLBAR_PAD);
     view->minimap_pitch = wui_tk_max_i32(1, editor_px(view, 3));
     view->popup_pad = editor_px(view, 10);
     view->popup_rule_h = editor_px(view, 15);
@@ -2080,7 +2079,7 @@ static void update_scrollbar_layout(wsap_editor_view *view,
     }
 
     int lane = view->scrollbar_lane;
-    int min_track = editor_px(view, WSAP_SCROLLBAR_MIN) + view->scrollbar_pad * 2;
+    int min_track = editor_px(view, WSAP_SCROLLBAR_MIN);
     uint32_t page = wsap_editor_view_page_lines(view);
     bool vertical = rows->total > page && right >= lane && bounds.height > min_track;
     struct gutter_layout gl = compute_gutter_layout(view);
@@ -2173,9 +2172,9 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
               bounds.height - (view->hbar.track.width ? view->scrollbar_lane : 0),
           };
     int tx = lane.x;
-    int ty = lane.y + view->scrollbar_pad;
+    int ty = lane.y;
     int tick = editor_px(view, 2);
-    int track_h = lane.height - view->scrollbar_pad * 2;
+    int track_h = lane.height;
     if (track_h < 8) {
         return;
     }
@@ -5151,7 +5150,10 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
         }
     }
 
-    wsap_scrollbar_paint(NULL, paint, th, pr, false, vis,
+    /* Keep the bar off the border and the round corners. */
+    int pad = editor_px(view, 4);
+    wsap_scrollbar_paint(NULL, paint, th,
+                         (wui_tk_rect2i){ pr.x + 1, pr.y + pad, pr.width - 2, pr.height - 2 * pad }, false, vis,
                          view->popup_filtered_count, view->popup_scroll);
     wui_tk_paint_pop_clip(paint);
 
@@ -6188,7 +6190,7 @@ static void paint_popup_rows(wui_tk_paint_context *paint, const wsap_editor_view
     }
     wui_tk_paint_pop_clip(paint);
     wsap_scrollbar_paint(NULL, paint, th,
-                         (wui_tk_rect2i){ pr.x, body.y, pr.width, body.height },
+                         (wui_tk_rect2i){ pr.x + 1, body.y, pr.width - 2, body.height },
                          false, body.height, body.height + card->scroll_max, card->scroll_px);
 }
 

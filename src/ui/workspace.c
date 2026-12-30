@@ -6926,7 +6926,7 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
         ? tree->first_child->bounds.height : 24;
     /* The horizontal scrollbar can cover the end of the view. */
     view_h -= wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE);
-    int row_top = (int)fidx * row_h + wui_tk_widget_px(tree, WSAP_SCROLLBAR_PAD);
+    int row_top = (int)fidx * row_h + wui_tk_widget_px(tree, 2); /* The top padding of the list. */
     int row_bot = row_top + row_h;
     int next_y = cur_y;
     if (row_top < cur_y) {

@@ -1,9 +1,12 @@
 .ide-root { flex-direction: column; width: grow; height: grow; background: var(--surface); color: var(--fg); align-items: stretch; }
 .ide-root.floating { background: transparent; border-radius: 10px; overflow: clip; }
-/* Match the editor's overlay scrollbars, including the hit area around the thumb. */
-.scrollbar, .scrollbar:hover, .scrollbar:active { width: 10px; height: 10px; padding: 2px; background: transparent; }
-.scrollbar-thumb { width: 4px; height: 4px; min-width: 24px; min-height: 24px; border-radius: 2px; background: var(--muted); opacity: 0.35; }
+/* A thin line on the edge, which grows while the pointer is near it. ui/scrollbar.c
+   draws the same bars in the editor, the terminal, and the viewers. */
+.scrollbar { width: 2px; height: 2px; padding: 0; background: transparent; }
+.scrollbar:hover, .scrollbar:active { width: 8px; height: 8px; padding: 0; background: transparent; }
+.scrollbar-thumb { width: 2px; height: 2px; min-width: 24px; min-height: 24px; border-radius: 1px; background: var(--muted); opacity: 0.5; }
 .scrollbar-thumb:hover, .scrollbar-thumb:active { width: 6px; height: 6px; border-radius: 3px; background: var(--muted); opacity: 0.65; }
+.scrollbar-thumb:active { opacity: 1; }
 .ide-titlebar { flex-direction: row; align-items: center; width: grow; min-height: 36px; padding: 0 6px; gap: 2px; background: var(--panel); border-color: var(--border); border-bottom-width: 1px; overflow: hidden; flex-shrink: 0; }
 .ide-window-controls { flex-direction: row; align-items: center; gap: 2px; padding-left: 6px; flex-shrink: 0; }
 .ide-menu-strip { flex-direction: row; align-items: center; gap: 0; min-width: 0; flex-shrink: 1; overflow: hidden; }
