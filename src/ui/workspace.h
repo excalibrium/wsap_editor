@@ -695,6 +695,7 @@ typedef struct wsap_ide {
     wui_tk_button *title_docks[3];
     bool controls_on_left;
     wui_tk_widget *status_left;
+    wui_tk_widget *status_branch_btn;
     wui_tk_label *status_branch;
     wui_tk_label *status_errors;
     wui_tk_label *status_warnings;

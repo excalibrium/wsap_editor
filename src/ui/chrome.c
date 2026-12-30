@@ -133,19 +133,11 @@ void wsap_ide_build_titlebar(wsap_ide *ide)
 
     wui_tk_widget *slot = wui_tk_stack_new(bar);
     wui_tk_widget_set_class(slot, "ide-title-slot");
-    wui_tk_button *search = wui_tk_button_new(slot, "");
+    wui_tk_button *search = wsap_icon_label_button(ide->icon_cache, slot, WSAP_ICON_SEARCH,
+        ide->theme->fg_muted, "Search files and commands", "wsap_editor", &ide->title_label);
     wui_tk_button_set_action_id(search, WSAP_ACT_FILE_FINDER_TOGGLE);
     ide->title_search = wui_tk_button_widget(search);
     wui_tk_widget_set_class(ide->title_search, "ide-title-search");
-    wui_tk_widget_set_accessible_name(ide->title_search, "Search files and commands");
-    wui_tk_widget_set_tooltip(ide->title_search, "Search files and commands");
-    wui_tk_widget *content = wui_tk_row_new(slot);
-    wui_tk_widget_set_class(content, "ide-title-content");
-    wui_tk_widget_set_pointer_transparent(content, true);
-    wsap_icon_add_widget(ide->icon_cache, content, WSAP_ICON_SEARCH, ide->theme->fg_muted,
-                         16, "ide-row-icon");
-    ide->title_label = wui_tk_label_new(content, "wsap_editor");
-    wui_tk_label_set_wrap(ide->title_label, WUI_TK_LABEL_ELLIPSIS);
     wui_tk_widget_set_class(wui_tk_label_widget(ide->title_label), "ide-title-crumb");
 
     wui_tk_widget *right = wui_tk_row_new(bar);

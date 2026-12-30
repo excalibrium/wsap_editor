@@ -2042,8 +2042,13 @@ static void build_status_left(wsap_ide *ide)
     if (!row) return;
     wsap_ui_clear_children(row);
     wui_tk_color color = ide->theme->fg_muted;
-    add_inline_icon(ide, row, WSAP_ICON_FILE_GIT, color, 16, "ide-status-icon", NULL);
-    ide->status_branch = wui_tk_label_new(row, "");
+    wui_tk_widget *slot = wui_tk_stack_new(row);
+    wui_tk_widget_set_class(slot, "ide-status-branch-slot");
+    wui_tk_button *branch = wsap_icon_label_button(ide->icon_cache, slot, WSAP_ICON_FILE_GIT,
+        color, "Switch Branch", "", &ide->status_branch);
+    wui_tk_button_set_action_id(branch, WSAP_ACT_GIT_PICKER_ACTIVATE_BRANCHES_TAB);
+    ide->status_branch_btn = wui_tk_button_widget(branch);
+    wui_tk_widget_set_class(ide->status_branch_btn, "ide-status-item ide-status-action");
     add_inline_icon(ide, row, WSAP_ICON_PROBLEMS, color, 16, "ide-status-icon", "E:");
     ide->status_errors = wui_tk_label_new(row, "");
     add_inline_icon(ide, row, WSAP_ICON_DIAGNOSTICS, color, 16, "ide-status-icon", "W:");
@@ -2053,7 +2058,6 @@ static void build_status_left(wsap_ide *ide)
     wui_tk_widget_set_class(wui_tk_label_widget(ide->status_errors), "ide-status-count");
     wui_tk_widget_set_class(wui_tk_label_widget(ide->status_warnings), "ide-status-count");
     wui_tk_widget_set_class(wui_tk_label_widget(ide->status_message), "ide-status-message");
-    wui_tk_label_set_wrap(ide->status_branch, WUI_TK_LABEL_ELLIPSIS);
     wui_tk_label_set_wrap(ide->status_errors, WUI_TK_LABEL_CLIP);
     wui_tk_label_set_wrap(ide->status_warnings, WUI_TK_LABEL_CLIP);
     wui_tk_label_set_wrap(ide->status_message, WUI_TK_LABEL_ELLIPSIS);
@@ -2136,11 +2140,10 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
     if (!ide) return;
     sync_terminal_button(ide);
     if (!ide->status_left || !ide->status_right) return;
-    char branch[128] = { 0 };
-    if (ide->git && wsap_git_current_branch(ide->git, branch, sizeof(branch)) == WSAP_GIT_OK) {
-    } else {
-        snprintf(branch, sizeof(branch), "no-git");
-    }
+    char branch[256] = { 0 };
+    if (ide->git && wsap_git_current_branch(ide->git, branch, sizeof(branch)) != WSAP_GIT_OK)
+        snprintf(branch, sizeof(branch), "Switch Branch");
+    wui_tk_widget_set_hidden(ide->status_branch_btn->parent, !ide->git);
     size_t errs = 0u, warns = 0u;
     for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
         for (size_t ti = 0u; ti < leaf->pane->tab_count; ti++) {
@@ -2160,8 +2163,13 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
     wui_tk_label_set_text(ide->status_message, ide->last_status_msg);
     wui_tk_widget_set_hidden(wui_tk_label_widget(ide->status_message), !ide->last_status_msg[0]);
     char left_tip[512];
-    snprintf(left_tip, sizeof(left_tip), "Branch: %s • Errors: %zu • Warnings: %zu — Open Diagnostics%s%s",
-             branch, errs, warns, ide->last_status_msg[0] ? "\n" : "", ide->last_status_msg);
+    if (ide->git) {
+        snprintf(left_tip, sizeof(left_tip), "Switch Branch (%s)", branch);
+        wui_tk_widget_set_tooltip(ide->status_branch_btn, left_tip);
+        wui_tk_widget_set_accessible_name(ide->status_branch_btn, left_tip);
+    }
+    snprintf(left_tip, sizeof(left_tip), "Errors: %zu • Warnings: %zu — Open Diagnostics%s%s",
+             errs, warns, ide->last_status_msg[0] ? "\n" : "", ide->last_status_msg);
     wui_tk_widget_set_tooltip(ide->status_left, left_tip);
     wui_tk_widget_set_accessible_name(ide->status_left, left_tip);
 

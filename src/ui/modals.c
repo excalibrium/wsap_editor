@@ -5744,7 +5744,7 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
             else
                 wui_tk_canvas_text(canvas, ir, WUI_TK_LIT("P"),
                                    wui_tk_color_opacity(th->fg_muted, opacity), wsap_picker_font(ide));
-            x += 20;
+            x += 24;
         }
 
         row.x = (float)wui_tk_snap_px(scale, x) / scale;

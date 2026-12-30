@@ -140,7 +140,12 @@ static void test_title_actions(const char *root)
             assert(search.width >= wui_tk_px(scale, 28));
             if (width >= 580) {
                 assert(abs(2 * search.x + search.width - px) <= 4);
-                assert(wui_tk_label_widget(ide.title_label)->bounds.width > 0);
+                wui_tk_widget *label = wui_tk_label_widget(ide.title_label);
+                assert(label->bounds.width > 0);
+                if (label->prev_sibling) {
+                    int gap = label->bounds.x - wui_tk_rect2i_end(label->prev_sibling->bounds).x;
+                    assert(gap >= wui_tk_px(scale, 8) - 1);
+                }
             }
             assert(ide.title_back->bounds.x < ide.title_forward->bounds.x);
             assert(wui_tk_rect2i_end(ide.title_forward->bounds).x <= search.x);

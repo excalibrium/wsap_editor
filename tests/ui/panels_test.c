@@ -633,6 +633,15 @@ static void test_git_history_and_close(const char *root)
     test_write_string(file, "one\ntwo\nworking copy\n");
     wsap_tab *file_tab = wsap_ide_open_file(&ide, file, 1, 1);
     assert(file_tab);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_widget *branch = wui_tk_label_widget(ide.status_branch);
+    wui_tk_widget *errors = wui_tk_label_widget(ide.status_errors);
+    assert(*wui_tk_label_text(ide.status_branch) && branch->bounds.height >= errors->bounds.height);
+    if (branch->prev_sibling)
+        assert(branch->bounds.x - wui_tk_rect2i_end(branch->prev_sibling->bounds).x >= 8);
+    assert(click_widget(&surface, branch));
+    assert(ide.modal_kind == WSAP_MODAL_BRANCHES);
+    wsap_modals_close(&ide);
     wsap_pane *pane = ide.active_pane;
     size_t start_count = pane->tab_count;
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_DIFF, NULL));

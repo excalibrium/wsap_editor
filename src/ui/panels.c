@@ -5719,7 +5719,7 @@ static void problems_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canv
         wsap_icon_for_file(th, icon_name, &fid, &fcol);
         panel_draw_icon(canvas, widget, ide, fid, fcol, icon_name,
                         (wui_tk_rect2f){ x, y + (rh - 16.0f) * 0.5f, 16.0f, 16.0f });
-        x += 22.0f;
+        x += 24.0f;
 
         const char *sev_txt = diag_sev_label((enum editor_severity)it->severity);
         wui_tk_color sev_col = muted_col;

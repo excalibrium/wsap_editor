@@ -8,6 +8,7 @@
 
 struct wui_tk_widget;
 struct wui_tk_button;
+struct wui_tk_label;
 struct wui_tk_paint_context;
 struct wsap_theme;
 struct wsap_icon_pack;
@@ -128,6 +129,14 @@ bool wsap_icon_paint(wsap_icon_cache *cache, struct wui_tk_paint_context *paint,
  * Pass WSAP_ICON_NONE to restore the text, or NULL for cache to use the
  * toolkit's fallback icon. */
 void wsap_icon_set_button(wsap_icon_cache *cache, struct wui_tk_button *button, wsap_icon_id id);
+
+/* Adds a button with an icon and a caption to an empty stack. The stack owns
+ * both layers and borrows cache. Set the returned button's action and style.
+ * If caption is non-NULL, it receives the label for subsequent text changes. */
+struct wui_tk_button *wsap_icon_label_button(wsap_icon_cache *cache, struct wui_tk_widget *stack,
+                                             wsap_icon_id id, wui_tk_color color,
+                                             const char *name, const char *text,
+                                             struct wui_tk_label **caption);
 
 /* Maps a filename or path to a semantic file icon and theme-tinted color.
  * Strips directory prefixes before matching extensions and exact names. */

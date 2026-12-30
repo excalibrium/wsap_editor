@@ -334,6 +334,30 @@ void wsap_icon_set_button(wsap_icon_cache *cache, wui_tk_button *button, wsap_ic
     }
 }
 
+wui_tk_button *wsap_icon_label_button(wsap_icon_cache *cache, wui_tk_widget *stack,
+                                      wsap_icon_id id, wui_tk_color color,
+                                      const char *name, const char *text, wui_tk_label **caption)
+{
+    wui_tk_button *button = wui_tk_button_new(stack, "");
+    wui_tk_widget *target = wui_tk_button_widget(button);
+    wui_tk_widget_set_accessible_name(target, name);
+    wui_tk_widget_set_tooltip(target, name);
+
+    /* The button owns input and focus. The other layer supplies intrinsic
+     * width and ellipsizes its caption without shrinking the icon. */
+    wui_tk_widget *content = wui_tk_row_new(stack);
+    wui_tk_widget_set_class(content, "ide-action-content");
+    wui_tk_widget_set_pointer_transparent(content, true);
+    wui_tk_widget_set_accessibility_ignored(content, true);
+    wui_tk_image_ref image;
+    if (wsap_icon_cache_get(cache, id, color, 16, &image))
+        wsap_icon_add_widget(cache, content, id, color, 16, "ide-row-icon");
+    wui_tk_label *label = wui_tk_label_new(content, text);
+    wui_tk_label_set_wrap(label, WUI_TK_LABEL_ELLIPSIS);
+    if (caption) *caption = label;
+    return button;
+}
+
 static bool name_has_ext_ci(const char *name, const char *ext)
 {
     size_t nlen = strlen(name);
