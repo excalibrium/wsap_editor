@@ -6,6 +6,7 @@
 
 #ifdef _WIN32
 #include "ide/watcher.h"
+#include "platform/win32/utf.h"
 #include <unistd.h>
 #endif
 #include <ctype.h>
@@ -3707,6 +3708,12 @@ static char *copy_prompt_text(wsap_ide *ide)
     return strdup(text ? text : "");
 }
 
+static bool project_path_prompt(wsap_prompt_kind kind)
+{
+    return kind == WSAP_PROMPT_RENAME_FILE || kind == WSAP_PROMPT_NEW_FILE ||
+           kind == WSAP_PROMPT_NEW_DIR;
+}
+
 void wsap_modals_open_prompt(wsap_ide *ide, wsap_prompt_kind prompt_kind,
                              const char *title, const char *initial_text)
 {
@@ -3722,8 +3729,7 @@ void wsap_modals_open_prompt(wsap_ide *ide, wsap_prompt_kind prompt_kind,
         ide->save_as_target = wsap_ide_active_tab(ide);
         ide->save_as_target_lost = !ide->save_as_target;
         ide->save_as_from_save_all = false;
-    } else if (ex && (prompt_kind == WSAP_PROMPT_RENAME_FILE ||
-                      prompt_kind == WSAP_PROMPT_NEW_FILE || prompt_kind == WSAP_PROMPT_NEW_DIR)) {
+    } else if (ex && project_path_prompt(prompt_kind)) {
         const char *path = NULL;
         if (prompt_kind == WSAP_PROMPT_RENAME_FILE) {
             const wsap_project_entry *entry = wsap_project_entry_get(ide->project, ide->project_selected);
@@ -4665,8 +4671,7 @@ static bool confirm_project_prompt(wsap_ide *ide, wsap_prompt_kind prompt, const
 static bool confirm_prompt(wsap_ide *ide, char *val)
 {
     wsap_prompt_kind prompt = ide->prompt_kind;
-    if (prompt == WSAP_PROMPT_RENAME_FILE || prompt == WSAP_PROMPT_NEW_FILE ||
-        prompt == WSAP_PROMPT_NEW_DIR)
+    if (project_path_prompt(prompt))
         return confirm_project_prompt(ide, prompt, val);
     if (prompt == WSAP_PROMPT_RENAME_SYMBOL) {
         if (!val[0]) {
@@ -5102,6 +5107,10 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         bool normalize = ide->prompt_kind == WSAP_PROMPT_OPEN_FILE ||
                          ide->prompt_kind == WSAP_PROMPT_OPEN_FOLDER ||
                          ide->prompt_kind == WSAP_PROMPT_PYTHON_VENV;
+#ifdef _WIN32
+        if (normalize || project_path_prompt(ide->prompt_kind) || ide->prompt_kind == WSAP_PROMPT_SAVE_AS)
+            wsap_forward_slashes(val);
+#endif
         bool ok = (!normalize || normalize_path_input(&val)) && confirm_prompt(ide, val);
         free(val);
         return ok;

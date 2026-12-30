@@ -16,6 +16,7 @@
 #include "ide/lsp.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"
+#include "platform/win32/utf.h"
 #endif
 #include <unistd.h>
 #include <yyjson.h>
@@ -6632,11 +6633,19 @@ enum wsap_lsp_state wsap_ide_lsp_state(const wsap_ide *ide, const char *name, ch
 
 typedef struct open_dialog_post {
     wsap_ide *ide;
+    yasl_loop *loop;
     bool folder;
     char **paths;
     size_t count;
     wui_tk_status status;
 } open_dialog_post;
+
+static void open_dialog_free(open_dialog_post *p)
+{
+    for (size_t i = 0; i < p->count; ++i) free(p->paths[i]);
+    free(p->paths);
+    free(p);
+}
 
 static void open_dialog_apply(void *ud)
 {
@@ -6656,48 +6665,37 @@ static void open_dialog_apply(void *ud)
         wsap_modals_open_prompt(ide, p->folder ? WSAP_PROMPT_OPEN_FOLDER : WSAP_PROMPT_OPEN_FILE,
                                 p->folder ? "Open Folder or File" : "Open File", "");
     }
-    for (size_t i = 0u; i < p->count; i++) free(p->paths[i]);
-    free(p->paths);
-    free(p);
+    open_dialog_free(p);
 }
-
-typedef struct open_dialog_ctx {
-    wsap_ide *ide;
-    yasl_loop *loop;
-    bool folder;
-} open_dialog_ctx;
 
 static void open_dialog_done(void *ud, const wui_tk_file_dialog_result *result)
 {
-    open_dialog_ctx *ctx = ud;
-    if (!ctx) return;
-    open_dialog_post *post = calloc(1u, sizeof(*post));
-    if (post) {
-        post->ide = ctx->ide;
-        post->folder = ctx->folder;
-        post->status = result ? result->status : WUI_TK_ERR_IO;
-        if (result && result->status == WUI_TK_OK && result->count > 0u && result->paths) {
-            post->paths = calloc(result->count, sizeof(*post->paths));
-            if (post->paths) {
-                for (size_t i = 0u; i < result->count; i++) {
-                    if (result->paths[i]) post->paths[post->count++] = strdup(result->paths[i]);
-                }
+    open_dialog_post *post = ud;
+    post->status = result ? result->status : WUI_TK_ERR_IO;
+    if (post->status == WUI_TK_OK && result->count && result->paths) {
+        post->paths = calloc(result->count, sizeof(*post->paths));
+        if (!post->paths) post->status = WUI_TK_ERR_OUT_OF_MEMORY;
+        for (size_t i = 0; post->paths && i < result->count; ++i) {
+            if (!result->paths[i]) continue;
+            char *path = strdup(result->paths[i]);
+            if (!path) {
+                post->status = WUI_TK_ERR_OUT_OF_MEMORY;
+                break;
             }
-        }
-        if (ctx->loop && yasl_loop_post(ctx->loop, open_dialog_apply, post) != 0) {
-            for (size_t i = 0u; i < post->count; i++) free(post->paths[i]);
-            free(post->paths);
-            free(post);
+#ifdef _WIN32
+            wsap_forward_slashes(path);
+#endif
+            post->paths[post->count++] = path;
         }
     }
-    free(ctx);
+    if (yasl_loop_post(post->loop, open_dialog_apply, post) != 0) open_dialog_free(post);
 }
 
 void wsap_ide_request_open_dialog(wsap_ide *ide, bool folder)
 {
     if (!ide) return;
     if (!ide->headless && ide->loop) {
-        open_dialog_ctx *ctx = calloc(1u, sizeof(*ctx));
+        open_dialog_post *ctx = calloc(1u, sizeof(*ctx));
         if (ctx) {
             ctx->ide = ide;
             ctx->loop = ide->loop;

@@ -1035,10 +1035,20 @@ static void test_autosave_during_quit(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static const char *native_input(char input[PATH_MAX], const char *path)
+{
+    assert(strlen(path) < PATH_MAX);
+    strcpy(input, path);
+#ifdef _WIN32
+    for (char *p = input; *p; ++p) if (*p == '/') *p = '\\';
+#endif
+    return input;
+}
+
 static void test_long_prompt_paths(const char *root)
 {
     char parent[PATH_MAX], folder[PATH_MAX], file[PATH_MAX], renamed[PATH_MAX], other[PATH_MAX];
-    char component[133];
+    char component[133], input[PATH_MAX];
     memset(component, 'a', sizeof(component) - 1);
     component[sizeof(component) - 1] = '\0';
     test_path_join(parent, sizeof(parent), root, component);
@@ -1055,7 +1065,7 @@ static void test_long_prompt_paths(const char *root)
     wsap_tab *tab = wsap_ide_open_new_file(&ide);
     edit_append(tab, "preserve");
     assert(!wsap_ide_save_tab(&ide, tab, false));
-    set_modal_query(&ide, file);
+    set_modal_query(&ide, native_input(input, file));
     assert(wsap_modals_confirm(&ide, false));
     assert(!strcmp(file, tab->path));
     check_versions(tab, "preserve", "preserve");
@@ -1063,20 +1073,22 @@ static void test_long_prompt_paths(const char *root)
     assert(!strcmp(wui_tk_input_text(ide.modal_input), file));
     wsap_modals_close(&ide);
     wsap_modals_open_prompt(&ide, WSAP_PROMPT_RENAME_FILE, "Rename", file);
-    set_modal_query(&ide, renamed);
+    set_modal_query(&ide, native_input(input, renamed));
     assert(wsap_modals_confirm(&ide, false));
     assert(!strcmp(renamed, tab->path) && access(file, F_OK) != 0);
     check_versions(tab, "preserve", "preserve");
-    wsap_modals_open_prompt(&ide, WSAP_PROMPT_NEW_FILE, "New File", other);
+    wsap_modals_open_prompt(&ide, WSAP_PROMPT_NEW_FILE, "New File", native_input(input, other));
     assert(wsap_modals_confirm(&ide, false));
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
     wsap_ide_destroy(&ide);
 
     assert(wsap_ide_init(&ide, true));
     ide.settings.lsp_enabled = false;
-    wsap_modals_open_prompt(&ide, WSAP_PROMPT_OPEN_FILE, "Open", renamed);
+    wsap_modals_open_prompt(&ide, WSAP_PROMPT_OPEN_FILE, "Open", native_input(input, renamed));
     assert(wsap_modals_confirm(&ide, false));
-    assert(!strcmp(wsap_ide_active_tab(&ide)->path, renamed));
+    tab = wsap_ide_active_tab(&ide);
+    assert(tab && !strcmp(tab->path, renamed) && !strcmp(tab->title, "renamed.txt"));
+    assert(wsap_ide_open_file(&ide, renamed, 0u, 0u) == tab);
     wsap_ide_destroy(&ide);
 }
 
