@@ -229,6 +229,12 @@ static void update_metrics(wsap_editor_view *view)
 #define WSAP_MINIMAP_MAX_BANDS_PER_LINE 6u
 #define WSAP_MINIMAP_STRIPS 16
 
+/* Repeated edits in a row keep the images above and below that row valid. */
+struct minimap_strip {
+    uint64_t gen, row_gen;
+    int row_begin, row_end;
+};
+
 struct minimap_band {
     int begin, end;
     uint32_t color;
@@ -440,7 +446,7 @@ struct wsap_editor_paint_cache {
     uint64_t minimap_text_rev;
     struct minimap_row *minimap_rows;
     size_t minimap_row_cap;
-    uint64_t strip_gen[WSAP_MINIMAP_STRIPS];
+    struct minimap_strip strips[WSAP_MINIMAP_STRIPS];
 
     /* Reusable per-frame deferred batch arrays (zero per-frame mallocs after warmup). */
     struct pc_circle_op *gutter_circles;
@@ -2378,6 +2384,44 @@ static int minimap_strip_height(int height)
     return wui_tk_max_i32(160, 1 + (height - 1) / WSAP_MINIMAP_STRIPS);
 }
 
+static void minimap_mark_rows(wsap_editor_view *view, int height, int pitch, int band_h,
+                              uint32_t begin, uint32_t end, bool replace_all)
+{
+    int h = minimap_strip_height(height);
+    int first = replace_all ? 0 : (int)begin * pitch;
+    int after = replace_all ? height : (int)(end - 1) * pitch + band_h;
+    const uint64_t gen = next_image_gen();
+    view->minimap_tex_gen = gen;
+    for (int i = first / h; i <= (after - 1) / h; ++i) {
+        struct minimap_strip *strip = &view->paint_cache->strips[i];
+        if (replace_all || end - begin > 1) {
+            *strip = (struct minimap_strip){ .gen = gen };
+            continue;
+        }
+        /* A band can span two strips when the pitch does not divide h. */
+        int y0 = wui_tk_max_i32(first, i * h);
+        int y1 = i * h + wui_tk_min_i32(after - i * h, h);
+        if (strip->row_begin != y0 || strip->row_end != y1) {
+            strip->gen = gen;
+            strip->row_begin = y0;
+            strip->row_end = y1;
+        }
+        strip->row_gen = gen;
+    }
+}
+
+static void minimap_image(wui_tk_paint_context *paint, const uint32_t *pixels,
+                          int x, int y, int width, int begin, int end, uint64_t gen)
+{
+    if (begin >= end) return;
+    wui_tk_image_ref ref = {
+        .pixels = pixels + (size_t)begin * width,
+        .size = { width, end - begin },
+        .gen = gen,
+    };
+    wui_tk_paint_image(paint, (wui_tk_vec2i){ x, y + begin }, &ref);
+}
+
 static void minimap_rasterize(wsap_editor_view *view, int width, int pitch, int band_h,
                               uint32_t begin, uint32_t end)
 {
@@ -2564,11 +2608,7 @@ static void draw_minimap(wui_tk_paint_context *paint,
             }
             if (begin < end) {
                 minimap_rasterize(view, inner_w, pitch, band_h, begin, end);
-                int h = minimap_strip_height(tex_h);
-                int lo = delta ? 0 : (int)begin * pitch / h;
-                int hi = delta ? (tex_h - 1) / h : ((int)(end - 1) * pitch + band_h - 1) / h;
-                view->minimap_tex_gen = next_image_gen();
-                for (int i = lo; i <= hi; ++i) pc->strip_gen[i] = view->minimap_tex_gen;
+                minimap_mark_rows(view, tex_h, pitch, band_h, begin, end, rebuild || delta);
             }
             pc->minimap_text_rev = editor_text_revision(txt);
             view->minimap_tex_w = inner_w;
@@ -2615,13 +2655,19 @@ static void draw_minimap(wui_tk_paint_context *paint,
 
     if (draw_rows > 0u && tex_h > 0 && view->minimap_pixels) {
         int h = minimap_strip_height(tex_h);
-        for (int y = 0, i = 0; y < tex_h; y += h, ++i) {
-            wui_tk_image_ref ref = {
-                .pixels = view->minimap_pixels + (size_t)y * inner_w,
-                .size = { inner_w, wui_tk_min_i32(h, tex_h - y) },
-                .gen = view->paint_cache->strip_gen[i],
-            };
-            wui_tk_paint_image(paint, (wui_tk_vec2i){ mr.x + pad_x, mr.y + pad_y + y }, &ref);
+        int x = mr.x + pad_x, y = mr.y + pad_y;
+        const uint32_t *pixels = view->minimap_pixels;
+        for (int top = 0, i = 0; top < tex_h; ++i) {
+            const struct minimap_strip *strip = &view->paint_cache->strips[i];
+            int bottom = top + wui_tk_min_i32(h, tex_h - top);
+            if (strip->row_gen) {
+                minimap_image(paint, pixels, x, y, inner_w, top, strip->row_begin, strip->gen);
+                minimap_image(paint, pixels, x, y, inner_w, strip->row_begin, strip->row_end,
+                              strip->row_gen);
+                top = strip->row_end;
+            }
+            minimap_image(paint, pixels, x, y, inner_w, top, bottom, strip->gen);
+            top = bottom;
         }
     }
 }

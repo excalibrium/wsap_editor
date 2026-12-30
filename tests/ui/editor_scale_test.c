@@ -1068,6 +1068,31 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(view.minimap_tex_gen == before);
+
+    /* A repeated local edit changes only the image that covers that line.
+     * Include a band that crosses the boundary of a 160-pixel strip. */
+    const uint32_t lines[] = { 4, 53, 107, 4 };
+    for (size_t n = 0; n < sizeof(lines) / sizeof(lines[0]); ++n) {
+        assert(editor_text_line(text, lines[n], &line));
+        for (int edit = 0; edit < 3; ++edit) {
+            uint64_t old = view.minimap_tex_gen;
+            assert(editor_document_insert(doc, line.start, "abc", 3));
+            wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+            assert(view.minimap_tex_gen != old);
+            if (edit == 0) continue;
+            int height = 0;
+            for (uint32_t i = 0; i < scene.op_count; ++i) {
+                const wui_tk_image_ref *img = wui_tk_scene_op_cpu_image(&scene, &scene.ops[i]);
+                if (img && img->gen == view.minimap_tex_gen) {
+                    assert(img->size.x == view.minimap_tex_w);
+                    height += img->size.y;
+                }
+            }
+            assert(height == view.minimap_cache_band_h);
+        }
+    }
+    check_repaint(&view, &surface);
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);
