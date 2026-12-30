@@ -142,9 +142,8 @@ bool wsap_project_duplicate(wsap_project *proj,
  * refreshes proj. Returns false on a removal or refresh failure. */
 bool wsap_project_delete_permanent(wsap_project *proj, const char *path);
 
-/* Moves the selected entry, including a symbolic link itself, to the XDG Trash
- * directory with a matching .trashinfo file. Returns false on a metadata,
- * move, or refresh failure. */
+/* Moves the entry itself to the Windows Recycle Bin or to XDG Trash with
+ * matching metadata. Returns false on cancellation, move, or refresh failure. */
 bool wsap_project_trash(wsap_project *proj, const char *path);
 
 /* Records the identity and path of an existing item for a move on paste.
@@ -196,7 +195,7 @@ void wsap_project_free_file_list(char **paths, size_t count);
  * invoking a shell. Returns false if path does not exist or exec fails. */
 bool wsap_project_open_with_system(const char *path);
 
-/* Opens an http or https URL, or a file URL except on macOS, in the platform
+/* Opens an HTTP or HTTPS URL, or a file URL on Linux, in the platform
  * default application without invoking a shell. Returns false for any other URL
  * or if exec fails. */
 bool wsap_project_open_url(const char *url);

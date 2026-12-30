@@ -6,11 +6,15 @@ win32_lib = static_library(
     'utf.c',
     'fs.c',
     'child.c',
+    'shell.c',
     'pipe.c',
     include_directories: [include_directories('../..'), win32_inc],
 )
 win32_dep = declare_dependency(
     link_with: win32_lib,
     include_directories: win32_inc,
-    dependencies: [cc.find_library('psapi'), cc.find_library('shell32')],
+    dependencies: [
+        cc.find_library('psapi'), cc.find_library('shell32'), cc.find_library('shlwapi'),
+        cc.find_library('ole32'), cc.find_library('uuid'),
+    ],
 )

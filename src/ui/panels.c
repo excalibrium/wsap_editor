@@ -4,7 +4,11 @@
 
 #include <ctype.h>
 #include <errno.h>
+#ifdef _WIN32
+#include "platform/win32/shell.h"
+#else
 #include <fnmatch.h>
+#endif
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -959,7 +963,12 @@ static bool match_glob_list(const char *patterns, const wsap_ide *ide, const cha
     const char *rel = rel_path_from_roots(ide, path);
     const char *base = basename_of(path);
     for (const char *p = patterns; *p; p += strlen(p) + 1)
+#ifdef _WIN32
+        if (wsap_win_match(p, rel) || wsap_win_match(p, base) || wsap_win_match(p, path)) return true;
+#else
         if (!fnmatch(p, rel, 0) || !fnmatch(p, base, 0) || !fnmatch(p, path, 0)) return true;
+#endif
+
     return false;
 }
 
@@ -4076,7 +4085,12 @@ static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
     char date[24] = "";
     struct tm tm;
     time_t when = (time_t)commit->timestamp;
-    if (localtime_r(&when, &tm)) strftime(date, sizeof(date), "%Y-%m-%d", &tm);
+#ifdef _WIN32
+    if (!localtime_s(&tm, &when))
+#else
+    if (localtime_r(&when, &tm))
+#endif
+        strftime(date, sizeof(date), "%Y-%m-%d", &tm);
     char tip[1024];
     snprintf(tip, sizeof(tip), "%s  ·  %s  ·  %s\n%s", commit->short_hash, author, date, subject);
     wui_tk_widget_set_tooltip(row, tip);

@@ -14,12 +14,18 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include "platform/win32/child.h"
+#else
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
 #include <wui_tk/platform.h>
 #include <yyjson.h>
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 #include "editor/annotations.h"
 #include "editor/document.h"
@@ -2123,6 +2129,7 @@ static void deploy_buffer_search(wsap_ide *ide, bool with_replace,
     wsap_ide_pane_set_search_open(ide, ide->active_pane, true, with_replace, false);
 }
 
+#ifndef _WIN32
 static char **build_no_session_env(void)
 {
     static char no_session[] = "WSAP_NO_SESSION=1";
@@ -2154,13 +2161,18 @@ static char **build_no_session_env(void)
     envp[out] = NULL;
     return envp;
 }
-
+#endif
 static bool launch_new_window(void)
 {
     char exe[PATH_MAX];
     if (wui_tk_platform_exe_path(exe, sizeof(exe)) != 0 || !exe[0]) {
         return false;
     }
+#ifdef _WIN32
+    char *argv[] = {exe, NULL};
+    const char *env[] = {"WSAP_NO_SESSION=1"};
+    return wsap_win_detach(argv, NULL, env, 1);
+#else
     char **child_env = build_no_session_env();
     if (!child_env) {
         return false;
@@ -2206,6 +2218,8 @@ static bool launch_new_window(void)
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     free(child_env);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+
 }
 
 /* --- Project panel directory helper --- */

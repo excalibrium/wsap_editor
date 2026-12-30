@@ -2281,7 +2281,11 @@ static struct wsap_diff_commit *read_commit(const git_commit *commit, const char
         int64_t stamp = signature->when.time;
         if (stamp > INT64_MIN + 86400 && stamp < INT64_MAX - 86400) {
             time_t local = (time_t)(stamp + (int64_t)offset * 60);
+#ifdef _WIN32
+            if (!gmtime_s(&tm, &local))
+#else
             if (gmtime_r(&local, &tm))
+#endif
                 strftime(local_date, sizeof(local_date), "%Y-%m-%d %H:%M:%S", &tm);
         }
         ok = ok && sb_append_fmt(&author, "%s <%s>", signature->name ? signature->name : "",

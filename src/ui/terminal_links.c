@@ -10,6 +10,10 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "platform/path.h"
+#ifdef _WIN32
+#include "platform/win32/shell.h"
+#endif
 
 #include "ide/lsp.h"
 
@@ -55,7 +59,7 @@ static bool file_above(const struct origin *from, const char *path, wsap_termina
 static bool resolve_file(const struct origin *from, const char *path, wsap_terminal_link *out)
 {
     if (!*path) return false;
-    if (*path == '/') return regular_file(NULL, path, out);
+    if (wsap_path_absolute(path)) return regular_file(NULL, path, out);
     if (!strncmp(path, "~/", 2)) {
         const char *home = getenv("HOME");
         return home && regular_file(home, path + 2, out);
@@ -122,7 +126,12 @@ static bool local_file_uri(char *uri, wsap_terminal_link *out)
     size_t len = (size_t)(slash - host);
     if (len && !(len == 9 && !strncasecmp(host, "localhost", len))) {
         char name[256] = { 0 };
-        if (gethostname(name, sizeof(name) - 1) || strlen(name) != len ||
+#ifdef _WIN32
+        int status = wsap_win_hostname(name, sizeof(name));
+#else
+        int status = gethostname(name, sizeof(name) - 1);
+#endif
+        if (status || strlen(name) != len ||
             strncasecmp(host, name, len)) return false;
     }
     memmove(uri + 7, slash, strlen(slash) + 1);

@@ -8,7 +8,13 @@
 
 #include "ide/project.h"
 #include "ide/glob_internal.h"
+#include "platform/path.h"
+#ifdef _WIN32
+#include "platform/win32/shell.h"
+#else
 #include "ide/proc_internal.h"
+#include <sys/wait.h>
+#endif
 
 #include <ctype.h>
 #include <dirent.h>
@@ -18,7 +24,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -122,6 +127,7 @@ static char *path_dirname(const char *path)
     if (!slash) {
         return dup_str(".");
     }
+    if (wsap_drive_path(path) && slash == path + 2) return dup_str_n(path, 3);
     if (slash == path) {
         return dup_str("/");
     }
@@ -153,7 +159,7 @@ static char *path_join(const char *dir, const char *name)
 char *wsap_project_resolve_path(const char *root, const char *path)
 {
     if (!path || !*path) return dup_str(root ? root : path);
-    return root && *root && path[0] != '/' ? path_join(root, path) : dup_str(path);
+    return root && *root && !wsap_path_absolute(path) ? path_join(root, path) : dup_str(path);
 }
 
 static char *strip_trailing_slashes(const char *path)
@@ -163,7 +169,7 @@ static char *strip_trailing_slashes(const char *path)
         return NULL;
     }
     size_t len = strlen(copy);
-    while (len > 1u && copy[len - 1u] == '/') {
+    while (len > (wsap_drive_path(copy) ? 3u : 1u) && copy[len - 1u] == '/') {
         copy[--len] = '\0';
     }
     return copy;
@@ -1248,7 +1254,7 @@ static char *absolute_entry_path(const char *path)
     if (!clean) return NULL;
     const char *name = path_basename(clean);
     char *entry = NULL;
-    if (strcmp(name, ".") && strcmp(name, "..") && strcmp(name, "/")) {
+    if (!wsap_drive_path(name) && strcmp(name, ".") && strcmp(name, "..") && strcmp(name, "/")) {
         /* Resolve the parent alone so removing a link never removes its target. */
         char *dir = path_dirname(clean);
         char *parent = dir ? realpath(dir, NULL) : NULL;
@@ -1270,6 +1276,7 @@ bool wsap_project_delete_permanent(wsap_project *proj, const char *path)
     return ok && wsap_project_refresh(proj);
 }
 
+#ifndef _WIN32
 static char *xdg_trash_root(void)
 {
     const char *xdg = getenv("XDG_DATA_HOME");
@@ -1364,7 +1371,7 @@ static int reserve_trash_entry(const char *base, char **dest, char **info)
     free(meta);
     return fd;
 }
-
+#endif
 bool wsap_project_trash(wsap_project *proj, const char *path)
 {
     if (!proj) return false;
@@ -1373,6 +1380,9 @@ bool wsap_project_trash(wsap_project *proj, const char *path)
         free(entry);
         return false;
     }
+#ifdef _WIN32
+    bool moved = wsap_win_recycle(entry);
+#else
     char *dest = NULL, *info = NULL;
     int fd = reserve_trash_entry(path_basename(entry), &dest, &info);
     if (fd < 0) {
@@ -1393,9 +1403,10 @@ bool wsap_project_trash(wsap_project *proj, const char *path)
     if (copied) moved = remove_recursive(entry);
     /* A partial source removal can leave the complete copy only in Trash. */
     if (!moved && !copied) unlink(info);
-    if (moved) forget_paths(proj, entry, false);
     free(info);
     free(dest);
+#endif
+    if (moved) forget_paths(proj, entry, false);
     free(entry);
     return moved && wsap_project_refresh(proj);
 }
@@ -1820,6 +1831,7 @@ void wsap_project_free_file_list(char **paths, size_t count)
 
 /* ---------- Safe external open helpers (no shell) ---------- */
 
+#ifndef _WIN32
 static bool spawn_detached_exec(char *const argv[])
 {
     int err_pipe[2] = { -1, -1 };
@@ -1884,15 +1896,20 @@ static bool spawn_detached_exec(char *const argv[])
     close(err_pipe[0]);
     return n == 0;
 }
-
+#endif
 static bool open_with_system(const char *target)
 {
+#ifdef _WIN32
+    return wsap_win_open(target);
+#else
 #if defined(__APPLE__)
     char *argv[] = { "open", (char *)(uintptr_t)target, NULL };
 #else
     char *argv[] = { "xdg-open", (char *)(uintptr_t)target, NULL };
 #endif
     return spawn_detached_exec(argv);
+#endif
+
 }
 
 bool wsap_project_open_with_system(const char *path)
@@ -1906,8 +1923,8 @@ bool wsap_project_open_url(const char *url)
         return false;
     }
     bool allowed = strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0;
-#if !defined(__APPLE__)
-    /* open(1) on macOS would run an application that a link points to. */
+#if !defined(__APPLE__) && !defined(_WIN32)
+    /* Shell file associations can launch an executable supplied by a link. */
     allowed = allowed || strncmp(url, "file://", 7) == 0;
 #endif
     return allowed && open_with_system(url);
@@ -1918,7 +1935,9 @@ bool wsap_project_reveal_in_file_manager(const char *path)
     if (!path || !path[0] || !path_exists(path)) {
         return false;
     }
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    return wsap_win_reveal(path);
+#elif defined(__APPLE__)
     char *argv[] = { "open", "-R", (char *)(uintptr_t)path, NULL };
     return spawn_detached_exec(argv);
 #else
