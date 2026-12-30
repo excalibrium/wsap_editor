@@ -1529,17 +1529,28 @@ static void set_row_checked(wui_tk_widget *row, bool checked)
     wui_tk_widget_set_style_pseudo(row, flags);
 }
 
-wui_tk_widget *wsap_panels_select_project_row(wsap_ide *ide, size_t index)
+size_t wsap_panels_project_row_index(const wui_tk_widget *row)
+{
+    const project_row_ctx *ctx = row ? row->impl.event_userdata : NULL;
+    return ctx ? ctx->idx : SIZE_MAX;
+}
+
+static wui_tk_widget *project_row_at(wui_tk_widget *tree, size_t index)
+{
+    size_t first = wsap_panels_project_row_index(tree->first_child);
+    return index < first ? NULL : wui_tk_widget_child_at(tree, index - first);
+}
+
+void wsap_panels_select_project_row(wsap_ide *ide, size_t index)
 {
     wui_tk_widget *tree = wsap_panels_project_tree(ide);
     size_t previous = ide->project_selected;
     ide->project_selected = index;
-    if (!tree || previous == index) return NULL;
-    wui_tk_widget *old = wui_tk_widget_child_at(tree, previous);
-    wui_tk_widget *row = wui_tk_widget_child_at(tree, index);
+    if (!tree || previous == index) return;
+    wui_tk_widget *old = project_row_at(tree, previous);
+    wui_tk_widget *row = project_row_at(tree, index);
     if (old) set_row_checked(old, false);
     if (row) set_row_checked(row, true);
-    return row;
 }
 
 static bool project_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
@@ -1981,6 +1992,251 @@ void wsap_panels_reset_project_scroll(wsap_ide *ide)
     if (tree) (void)wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){ 0 });
 }
 
+static bool add_project_row(wsap_ide *ide, wui_tk_widget *list, wui_tk_widget *before,
+                            size_t i, const wsap_project_entry *e, uint32_t gflags)
+{
+    wui_tk_widget *row = wui_tk_row_new(NULL);
+    if (!row) return false;
+    project_row_ctx *ctx = calloc(1, sizeof(*ctx));
+    if (!ctx || !wui_tk_widget_insert_child(list, row, before)) {
+        free(ctx);
+        wui_tk_widget_destroy(row);
+        return false;
+    }
+    ctx->ide = ide;
+    ctx->idx = i;
+    wui_tk_widget_set_event_handler(row, project_row_event_cb, ctx);
+    wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
+    wui_tk_widget_set_class(row, "ide-tree-row");
+    if (i == ide->project_selected) set_row_checked(row, true);
+    add_tree_indent(ide, row, e->depth, !e->is_dir);
+
+    const char *lbl_cls = e->is_dir ? "ide-tree-dir" : "ide-tree-label";
+    const char *badge_txt = NULL;
+    const char *badge_cls = NULL;
+    wui_tk_color dir_tint = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(140, 148, 160);
+    if (gflags & WSAP_GIT_STATUS_CONFLICTED) {
+        lbl_cls = "ide-tree-git-del";
+        badge_txt = "!";
+        badge_cls = "ide-tree-badge-del ide-tree-status";
+        if (ide->theme) dir_tint = ide->theme->git_deleted;
+    } else if (e->is_dir) {
+        /* Directories prefer modified over deleted so active work does not look like an error. */
+        if (gflags & (WSAP_GIT_STATUS_UNSTAGED | WSAP_GIT_STATUS_STAGED)) {
+            lbl_cls = "ide-tree-git-mod";
+            if (ide->theme) dir_tint = ide->theme->git_modified;
+        } else if (gflags & WSAP_GIT_STATUS_UNTRACKED) {
+            lbl_cls = "ide-tree-git-add";
+            if (ide->theme) dir_tint = ide->theme->git_added;
+        } else if (gflags & WSAP_GIT_STATUS_DELETED) {
+            lbl_cls = "ide-tree-git-del";
+            if (ide->theme) dir_tint = ide->theme->git_deleted;
+        }
+    } else if (gflags & WSAP_GIT_STATUS_DELETED) {
+        lbl_cls = "ide-tree-git-del";
+        badge_txt = "D";
+        badge_cls = "ide-tree-badge-del ide-tree-status";
+    } else if (gflags & (WSAP_GIT_STATUS_UNSTAGED | WSAP_GIT_STATUS_STAGED)) {
+        lbl_cls = "ide-tree-git-mod";
+        badge_txt = (gflags & WSAP_GIT_STATUS_UNSTAGED) ? "M" : "S";
+        badge_cls = "ide-tree-badge-mod ide-tree-status";
+    } else if (gflags & WSAP_GIT_STATUS_UNTRACKED) {
+        lbl_cls = "ide-tree-git-add";
+        badge_txt = "U";
+        badge_cls = "ide-tree-badge-add ide-tree-status";
+    }
+
+    if (e->is_dir) {
+        wui_tk_color chev_col = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(130, 136, 148);
+        wsap_icon_add_widget(ide->icon_cache, row,
+                             e->is_expanded ? WSAP_ICON_CHEVRON_DOWN_SMALL : WSAP_ICON_CHEVRON_RIGHT_SMALL,
+                             chev_col, 12u, "ide-tree-chev");
+        wsap_icon_add_folder(ide->icon_cache, ide->theme, row,
+                             e->name, e->is_expanded, dir_tint,
+                             14u, "ide-tree-icon-slot");
+    } else {
+        wsap_icon_add_file(ide->icon_cache, ide->theme, row, e->name,
+                           14u, "ide-tree-icon-slot");
+    }
+
+    wui_tk_label *lbl = wui_tk_label_new(row, e->name ? e->name : "?");
+    if (lbl) {
+        wui_tk_widget_set_class(wui_tk_label_widget(lbl), lbl_cls);
+        wui_tk_label_set_wrap(lbl, WUI_TK_LABEL_CLIP);
+    }
+
+    if (e->is_marked) {
+        wui_tk_label *mk = wui_tk_label_new(row, "\xe2\x80\xa2");
+        if (mk) {
+            wui_tk_widget_set_class(wui_tk_label_widget(mk), "ide-tree-badge-mod");
+            wui_tk_widget_set_tooltip(wui_tk_label_widget(mk), "Marked");
+        }
+    }
+    if (badge_txt && !e->is_dir) {
+        wui_tk_label *bg = wui_tk_label_new(row, badge_txt);
+        if (bg) {
+            wui_tk_widget_set_class(wui_tk_label_widget(bg), badge_cls);
+            wui_tk_label_set_align(bg, WUI_TK_LABEL_CENTER);
+        }
+    }
+    return true;
+}
+
+/* Keep a margin of rows above and below the viewport. A scroll inside the
+ * margin moves existing widgets without allocating or measuring new ones. */
+enum { PROJECT_ROW_BLOCK = 16, PROJECT_SMALL_TREE = 128 };
+typedef struct project_rows {
+    wui_tk_widget widget;
+    wsap_ide *ide;
+    size_t count, first, end;
+    int pitch, width;
+    float scale;
+    bool reveal_on_layout;
+    uint8_t flags[];
+} project_rows;
+
+static bool add_visible_row(project_rows *rows, wui_tk_widget *before, size_t index)
+{
+    const wsap_project_entry *entry = wsap_project_entry_get(rows->ide->project, index);
+    return entry && add_project_row(rows->ide, &rows->widget, before, index, entry, rows->flags[index]);
+}
+
+static void prepare_project_rows(wui_tk_widget *widget)
+{
+    project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
+    wui_tk_surface *surface = wui_tk_widget_surface(widget);
+    float scale = wui_tk_surface_scale(surface).dpi_scale;
+    if (rows->scale != scale || !rows->pitch) {
+        rows->scale = scale;
+        rows->width = 0;
+        rows->pitch = wui_tk_max_i32(1, wui_tk_px(scale, 24));
+    }
+    int height = wui_tk_surface_viewport(surface).y;
+    size_t visible = (size_t)(height / rows->pitch) + 2;
+    size_t top = (size_t)(wui_tk_widget_scroll_offset(widget).y / rows->pitch);
+    if (rows->reveal_on_layout) top = rows->ide->project_selected;
+    size_t max_top = rows->count > visible ? rows->count - visible : 0;
+    if (top > max_top) top = max_top;
+    size_t block = top / PROJECT_ROW_BLOCK * PROJECT_ROW_BLOCK;
+    size_t first = block > PROJECT_ROW_BLOCK ? block - PROJECT_ROW_BLOCK : 0;
+    size_t end = block + visible + 2 * PROJECT_ROW_BLOCK;
+    if (end > rows->count) end = rows->count;
+    if (rows->first == first && rows->end == end) return;
+
+    while (rows->first < rows->end && rows->first < first) {
+        wui_tk_widget_destroy(widget->first_child);
+        ++rows->first;
+    }
+    while (rows->end > rows->first && rows->end > end) {
+        wui_tk_widget_destroy(widget->last_child);
+        --rows->end;
+    }
+    if (rows->first == rows->end) rows->first = rows->end = first;
+    while (rows->first > first && add_visible_row(rows, widget->first_child, rows->first - 1))
+        --rows->first;
+    while (rows->end < end && add_visible_row(rows, NULL, rows->end))
+        ++rows->end;
+}
+
+static wui_tk_vec2i measure_project_rows(const wui_tk_widget *widget, wui_tk_constraints limits)
+{
+    (void)widget;
+    return limits.min;
+}
+
+static int project_row_top(const wui_tk_widget *widget, size_t index, int pitch)
+{
+    return wui_tk_sat_i32((int64_t)index * pitch + wui_tk_widget_px(widget, 2));
+}
+
+static void reveal_project_row(wsap_ide *ide, wui_tk_widget *tree, int pitch, int height)
+{
+    wui_tk_vec2i offset = wui_tk_widget_scroll_offset(tree);
+    size_t index = ide->project_selected;
+    int top = project_row_top(tree, index, pitch);
+    int usable = wui_tk_max_i32(pitch, height - wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE));
+    if (top < offset.y) offset.y = top;
+    else if (top - offset.y > usable - pitch) offset.y = top - (usable - pitch);
+    if (offset.x > 0) {
+        wui_tk_widget *row = project_row_at(tree, index);
+        if (!row || offset.x >= row->bounds.width) offset.x = 0;
+    }
+    ide->dock_scroll[WSAP_PANEL_FILES] = offset;
+    if (!wui_tk_vec2i_eq(wui_tk_widget_scroll_offset(tree), offset))
+        (void)wui_tk_widget_set_scroll_offset(tree, offset);
+}
+
+static wui_tk_vec2i project_rows_extent(const wui_tk_widget *widget)
+{
+    const project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
+    int height = project_row_top(widget, rows->count, rows->pitch);
+    return wui_tk_vec2i_make(rows->width, wui_tk_sat_i32((int64_t)height + wui_tk_widget_px(widget, 12)));
+}
+
+static void layout_project_rows(wui_tk_widget *widget, wui_tk_rect2i bounds)
+{
+    project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
+    int pitch = wui_tk_max_i32(1, wui_tk_widget_px(widget, 24));
+    for (wui_tk_widget *row = widget->first_child; row; row = row->next_sibling) {
+        wui_tk_vec2i size = wui_tk_widget_measure(row, wui_tk_constraints_unbounded());
+        pitch = wui_tk_max_i32(pitch, size.y);
+        rows->width = wui_tk_max_i32(rows->width, size.x);
+    }
+    rows->pitch = pitch;
+    size_t index = rows->first;
+    for (wui_tk_widget *row = widget->first_child; row; row = row->next_sibling, ++index) {
+        int y = wui_tk_sat_i32((int64_t)bounds.y + project_row_top(widget, index, pitch));
+        int width = wui_tk_max_i32(bounds.width, row->measured_size.x);
+        wui_tk_widget_place(row, wui_tk_rect2i_make(bounds.x, y, width, pitch));
+    }
+    if (rows->reveal_on_layout) {
+        rows->reveal_on_layout = false;
+        reveal_project_row(rows->ide, widget, pitch, bounds.height);
+    }
+}
+
+static const wui_tk_widget_ops PROJECT_ROWS_OPS = {
+    .name = "wsap_project_rows",
+    .prepare = prepare_project_rows,
+    .measure_px = measure_project_rows,
+    .layout_px = layout_project_rows,
+    .content_size_px = project_rows_extent,
+};
+
+void wsap_panels_reveal_project_selection(wsap_ide *ide)
+{
+    wui_tk_widget *tree = wsap_panels_project_tree(ide);
+    if (!tree) return;
+    int pitch = tree->first_child ? tree->first_child->bounds.height : 0;
+    if (pitch <= 0 && tree->ops == &PROJECT_ROWS_OPS) {
+        /* Before layout the surface scale and font can still change. Load the
+         * target row first, then reveal it using the measured height. */
+        project_rows *rows = WUI_TK_CONTAINER_OF(tree, project_rows, widget);
+        rows->reveal_on_layout = true;
+        return;
+    }
+    float scale = wui_tk_surface_scale(wui_tk_widget_surface(tree)).dpi_scale;
+    if (pitch <= 0) pitch = wui_tk_px(scale, 24);
+    int height = tree->bounds.height > 0 ? tree->bounds.height : wui_tk_px(scale, 400);
+    reveal_project_row(ide, tree, pitch, height);
+}
+
+static project_rows *new_project_rows(wsap_ide *ide, wui_tk_widget *parent, size_t count)
+{
+    if (count > SIZE_MAX - sizeof(project_rows)) return NULL;
+    project_rows *rows = calloc(1, sizeof(*rows) + count);
+    if (!rows) return NULL;
+    rows->ide = ide;
+    rows->count = count;
+    wui_tk_widget_init(&rows->widget, &PROJECT_ROWS_OPS, rows);
+    rows->widget.impl.owns_storage = true;
+    if (!wui_tk_widget_add_child(parent, &rows->widget)) {
+        wui_tk_widget_destroy(&rows->widget);
+        return NULL;
+    }
+    return rows;
+}
+
 static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
 {
     const char *root_title = (ide->project && wsap_project_root_count(ide->project) > 0u)
@@ -2038,7 +2294,8 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
 
-    wui_tk_widget *list = wui_tk_column_new(parent);
+    project_rows *rows = count > PROJECT_SMALL_TREE ? new_project_rows(ide, parent, count) : NULL;
+    wui_tk_widget *list = rows ? &rows->widget : wui_tk_column_new(parent);
     if (!list) return;
     wui_tk_widget_set_class(list, "ide-scroll-list ide-wide-list ide-file-tree");
     ide->dock_left_list = list;
@@ -2057,94 +2314,12 @@ static void build_left_project(wsap_ide *ide, wui_tk_widget *parent)
         }
     }
 
-    for (size_t i = 0u; i < count; i++) {
-        const wsap_project_entry *e = wsap_project_entry_get(ide->project, i);
-        if (!e) {
-            continue;
-        }
-        wui_tk_widget *row = wui_tk_row_new(list);
-        if (!row) continue;
-        wui_tk_widget_set_class(row, "ide-tree-row");
-        if (i == ide->project_selected) set_row_checked(row, true);
-        project_row_ctx *ctx = calloc(1u, sizeof(*ctx));
-        if (ctx) {
-            ctx->ide = ide;
-            ctx->idx = i;
-            wui_tk_widget_set_event_handler(row, project_row_event_cb, ctx);
-            wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
-        }
-
-        uint32_t guides = e->depth <= 10u ? e->depth : 10u;
-        add_tree_indent(ide, row, guides, !e->is_dir);
-
-        uint32_t gflags = git_flag_map_lookup(&git_map, wd, wd_len, e->path, e->is_dir);
-        const char *lbl_cls = e->is_dir ? "ide-tree-dir" : "ide-tree-label";
-        const char *badge_txt = NULL;
-        const char *badge_cls = NULL;
-        wui_tk_color dir_tint = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(140, 148, 160);
-        if (gflags & WSAP_GIT_STATUS_CONFLICTED) {
-            lbl_cls = "ide-tree-git-del";
-            badge_txt = "!";
-            badge_cls = "ide-tree-badge-del ide-tree-status";
-            if (ide->theme) dir_tint = ide->theme->git_deleted;
-        } else if (e->is_dir) {
-            /* Directories prefer modified over deleted so active work does not look like an error. */
-            if (gflags & (WSAP_GIT_STATUS_UNSTAGED | WSAP_GIT_STATUS_STAGED)) {
-                lbl_cls = "ide-tree-git-mod";
-                if (ide->theme) dir_tint = ide->theme->git_modified;
-            } else if (gflags & WSAP_GIT_STATUS_UNTRACKED) {
-                lbl_cls = "ide-tree-git-add";
-                if (ide->theme) dir_tint = ide->theme->git_added;
-            } else if (gflags & WSAP_GIT_STATUS_DELETED) {
-                lbl_cls = "ide-tree-git-del";
-                if (ide->theme) dir_tint = ide->theme->git_deleted;
-            }
-        } else if (gflags & WSAP_GIT_STATUS_DELETED) {
-            lbl_cls = "ide-tree-git-del";
-            badge_txt = "D";
-            badge_cls = "ide-tree-badge-del ide-tree-status";
-        } else if (gflags & (WSAP_GIT_STATUS_UNSTAGED | WSAP_GIT_STATUS_STAGED)) {
-            lbl_cls = "ide-tree-git-mod";
-            badge_txt = (gflags & WSAP_GIT_STATUS_UNSTAGED) ? "M" : "S";
-            badge_cls = "ide-tree-badge-mod ide-tree-status";
-        } else if (gflags & WSAP_GIT_STATUS_UNTRACKED) {
-            lbl_cls = "ide-tree-git-add";
-            badge_txt = "U";
-            badge_cls = "ide-tree-badge-add ide-tree-status";
-        }
-
-        if (e->is_dir) {
-            wui_tk_color chev_col = ide->theme ? ide->theme->fg_muted : wui_tk_rgb(130, 136, 148);
-            wsap_icon_add_widget(ide->icon_cache, row,
-                                 e->is_expanded ? WSAP_ICON_CHEVRON_DOWN_SMALL : WSAP_ICON_CHEVRON_RIGHT_SMALL,
-                                 chev_col, 12u, "ide-tree-chev");
-            wsap_icon_add_folder(ide->icon_cache, ide->theme, row,
-                                 e->name, e->is_expanded, dir_tint,
-                                 14u, "ide-tree-icon-slot");
-        } else {
-            wsap_icon_add_file(ide->icon_cache, ide->theme, row, e->name,
-                               14u, "ide-tree-icon-slot");
-        }
-
-        wui_tk_label *lbl = wui_tk_label_new(row, e->name ? e->name : "?");
-        if (lbl) {
-            wui_tk_widget_set_class(wui_tk_label_widget(lbl), lbl_cls);
-            wui_tk_label_set_wrap(lbl, WUI_TK_LABEL_CLIP);
-        }
-
-        if (e->is_marked) {
-            wui_tk_label *mk = wui_tk_label_new(row, "\xe2\x80\xa2");
-            if (mk) {
-                wui_tk_widget_set_class(wui_tk_label_widget(mk), "ide-tree-badge-mod");
-                wui_tk_widget_set_tooltip(wui_tk_label_widget(mk), "Marked");
-            }
-        }
-        if (badge_txt && !e->is_dir) {
-            wui_tk_label *bg = wui_tk_label_new(row, badge_txt);
-            if (bg) {
-                wui_tk_widget_set_class(wui_tk_label_widget(bg), badge_cls);
-                wui_tk_label_set_align(bg, WUI_TK_LABEL_CENTER);
-            }
+    if (!rows || git_count) {
+        for (size_t i = 0; i < count; ++i) {
+            const wsap_project_entry *entry = wsap_project_entry_get(ide->project, i);
+            uint32_t flags = git_flag_map_lookup(&git_map, wd, wd_len, entry->path, entry->is_dir);
+            if (rows) rows->flags[i] = (uint8_t)flags;
+            else if (!add_project_row(ide, list, NULL, i, entry, flags)) break;
         }
     }
     git_flag_map_free(&git_map);

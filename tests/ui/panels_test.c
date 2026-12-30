@@ -1245,6 +1245,122 @@ static wui_tk_font_session *show_panel_surface(wsap_ide *ide, wui_tk_surface *su
     return fonts;
 }
 
+static wui_tk_widget *selected_project_row(wsap_ide *ide, wui_tk_widget *tree)
+{
+    wui_tk_widget *selected = NULL;
+    size_t index = wsap_panels_project_row_index(tree->first_child);
+    for (wui_tk_widget *row = tree->first_child; row; row = row->next_sibling) {
+        assert(wsap_panels_project_row_index(row) == index);
+        if (wui_tk_widget_style_pseudo(row) & WUI_TK_CSS_PSEUDO_CHECKED) {
+            assert(!selected && ide->project_selected == index);
+            selected = row;
+        }
+        ++index;
+    }
+    assert(selected && selected->bounds.y >= tree->bounds.y);
+    assert(wui_tk_rect2i_end(selected->bounds).y <= wui_tk_rect2i_end(tree->bounds).y);
+    return selected;
+}
+
+static void check_project_scroll(wsap_ide *ide, wui_tk_surface *surface, wui_tk_widget *tree,
+                                 wui_tk_font_session *fonts, float scale)
+{
+    assert(wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){0}) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, scale);
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(wui_tk_px(scale, 1120), wui_tk_px(scale, 600)));
+    wui_tk_surface_prepare(surface);
+    int height = tree->first_child->bounds.height;
+    int count = (int)wsap_project_entry_count(ide->project);
+    for (int step = 0; step < 2 * count; step += 7) {
+        int target = step < count ? step : 2 * count - step;
+        wui_tk_vec2i scroll = { 0, target * height + height / 3 };
+        assert(wui_tk_widget_set_scroll_offset(tree, scroll) == WUI_TK_OK);
+        wui_tk_surface_prepare(surface);
+        assert(wui_tk_widget_child_count(tree) < 80);
+        assert(tree->first_child->bounds.y <= tree->bounds.y + wui_tk_px(scale, 2));
+        assert(wui_tk_rect2i_end(tree->last_child->bounds).y >=
+               wui_tk_rect2i_end(tree->bounds).y - wui_tk_px(scale, 12));
+        int top = tree->bounds.y + wui_tk_px(scale, 2) - wui_tk_widget_scroll_offset(tree).y;
+        for (wui_tk_widget *w = tree->first_child; w; w = w->next_sibling) {
+            size_t index = wsap_panels_project_row_index(w);
+            assert(index < (size_t)count && w->bounds.height == height);
+            assert(w->bounds.y == top + (int)index * height);
+            assert(!!(wui_tk_widget_style_pseudo(w) & WUI_TK_CSS_PSEUDO_CHECKED) ==
+                   (index == ide->project_selected));
+        }
+    }
+}
+
+static void test_large_project_tree(const char *root)
+{
+    char dir[PATH_MAX], src[PATH_MAX], dest[PATH_MAX], path[PATH_MAX], last[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "many");
+    test_path_join(src, sizeof(src), dir, "files");
+    test_path_join(dest, sizeof(dest), dir, "target");
+    test_mkdir_p(src);
+    test_mkdir_p(dest);
+    for (int i = 0; i < 256; ++i) {
+        char name[32];
+        snprintf(name, sizeof(name), "unit%03d.c", i);
+        test_path_join(path, sizeof(path), src, name);
+        test_write_string(path, "test\n");
+    }
+    test_path_join(last, sizeof(last), dir, "very_long_name_that_extends_well_beyond_the_project_sidebar.c");
+    test_write_string(last, "last\n");
+#ifdef WSAP_HAS_LIBGIT2
+    init_git_repo(dir);
+    test_run_tool(dir, (const char *const[]){ "git", "add", ".", NULL });
+    test_run_tool(dir, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
+    test_write_string(last, "changed\n");
+#endif
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){2240, 1200});
+    wsap_ide_open_folder(&ide, dir);
+    assert(wsap_project_expand_all(ide.project));
+    wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_FILES);
+    wui_tk_widget *tree = wsap_panels_project_tree(&ide);
+    assert(tree && wsap_ide_open_file(&ide, last, 1, 1));
+    wui_tk_font_begin_frame(fonts, 2);
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = 2 });
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_child_count(tree) < 80 && wsap_panels_project_row_index(tree->first_child) > 0);
+    wui_tk_widget *row = selected_project_row(&ide, tree);
+    assert(find_widget_containing(row, "very_long_name"));
+#ifdef WSAP_HAS_LIBGIT2
+    assert(find_widget_containing(row, "M"));
+#endif
+    assert(row->bounds.width > tree->bounds.width);
+    wui_tk_widget *folder = find_widget_containing(tree, "target")->parent;
+    wui_tk_vec2i point = wui_tk_vec2i_make(folder->bounds.x + 32, folder->bounds.y + 12);
+    wsap_dnd_payload payload = { .kind = WSAP_DND_FILE };
+    snprintf(payload.path, sizeof(payload.path), "%s", last);
+    wsap_dnd_target drop = {0};
+    assert(ide.dnd->cb.hit_test(&ide, point, &payload, &drop));
+    assert(drop.kind == WSAP_DND_TARGET_TREE_DIR && !strcmp(drop.target_path, dest));
+    assert(wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){INT32_MAX, INT32_MAX}) == WUI_TK_OK);
+    assert(wui_tk_widget_scroll_offset(tree).x > 0);
+    assert(wui_tk_rect2i_end(row->bounds).x == wui_tk_rect2i_end(tree->bounds).x);
+
+    test_path_join(path, sizeof(path), src, "unit000.c");
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_scroll_offset(tree).x == 0);
+    assert(find_widget_containing(selected_project_row(&ide, tree), "unit000.c"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PANE_GO_BACK, NULL));
+    wui_tk_surface_prepare(&surface);
+    assert(find_widget_containing(selected_project_row(&ide, tree), "very_long_name"));
+    check_project_scroll(&ide, &surface, tree, fonts, 2.0f);
+    check_project_scroll(&ide, &surface, tree, fonts, 1.25f);
+    check_project_scroll(&ide, &surface, tree, fonts, 1.0f);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
 static void test_settings_in_splits(void)
 {
     wsap_ide ide;
@@ -2426,6 +2542,7 @@ int main(void)
 
     test_diagnostic_copy(root);
     test_search_list_direct_scroll();
+    test_large_project_tree(root);
     test_dock_tabs_svg_icons_tooltips_and_dnd();
     test_floating_tools();
     test_group_drag_and_guides();

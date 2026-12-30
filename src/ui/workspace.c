@@ -43,7 +43,6 @@
 #include "ui/git_history.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
-#include "ui/scrollbar.h"
 #include "ui/terminal_links.h"
 #include "ui/theme_import.h"
 
@@ -7158,41 +7157,13 @@ bool wsap_ide_reveal_path_in_tree(wsap_ide *ide, const char *path, bool ensure_p
     }
 
     if (active) tab->project_row = (size_t)fidx;
-    wui_tk_widget *selected = wsap_panels_select_project_row(ide, (size_t)fidx);
-
-    wui_tk_widget *tree = wsap_panels_project_tree(ide);
-    wui_tk_vec2i offset = tree
-        ? wui_tk_widget_scroll_offset(tree) : ide->dock_scroll[WSAP_PANEL_FILES];
-    int cur_y = offset.y;
-    int view_h = tree && tree->bounds.height > 0 ? tree->bounds.height : 400;
-    int row_h = tree && tree->first_child && tree->first_child->bounds.height > 0
-        ? tree->first_child->bounds.height : 24;
-    /* The horizontal scrollbar can cover the end of the view. */
-    view_h -= wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE);
-    int row_top = (int)fidx * row_h + wui_tk_widget_px(tree, 2); /* The top padding of the list. */
-    int row_bot = row_top + row_h;
-    int next_y = cur_y;
-    if (row_top < cur_y) {
-        next_y = row_top;
-    } else if (row_bot > cur_y + view_h) {
-        next_y = row_bot - view_h;
-    }
-
-    if (ensure_panel_visible) {
-        wsap_ide_activate_dock_panel(ide, WSAP_PANEL_FILES);
-    }
-
-    int files_dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);
-    if (files_dock >= 0 && ide->dock_active_panel[files_dock] == WSAP_PANEL_FILES) {
-        if (!ensure_panel_visible && (expanded_any || !tree))
-            wsap_panels_rebuild_slot(ide, files_dock);
-        else if (!ensure_panel_visible && selected && offset.x >= selected->impl.max_content_width)
-            offset.x = 0;
-        offset.y = next_y;
-        ide->dock_scroll[WSAP_PANEL_FILES] = offset;
-        tree = wsap_panels_project_tree(ide);
-        if (tree && !wui_tk_vec2i_eq(wui_tk_widget_scroll_offset(tree), offset))
-            (void)wui_tk_widget_set_scroll_offset(tree, offset);
+    wsap_panels_select_project_row(ide, (size_t)fidx);
+    if (ensure_panel_visible) wsap_ide_activate_dock_panel(ide, WSAP_PANEL_FILES);
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_FILES);
+    if (dock >= 0 && ide->dock_active_panel[dock] == WSAP_PANEL_FILES) {
+        if (!ensure_panel_visible && (expanded_any || !wsap_panels_project_tree(ide)))
+            wsap_panels_rebuild_slot(ide, dock);
+        wsap_panels_reveal_project_selection(ide);
     }
     return true;
 }
@@ -8904,15 +8875,13 @@ static bool ide_dnd_hit_test(void *ud, wui_tk_vec2i pos,
             }
         }
         const char *src_cmp = ide->dnd_src_real_cache;
-        size_t row_i = 0u;
-        for (wui_tk_widget *ch = ide->dock_left_list->first_child;
-             ch; ch = ch->next_sibling, row_i++) {
-            const wsap_project_entry *e = wsap_project_entry_get(ide->project, row_i);
-            if (!e) break;
+        for (wui_tk_widget *ch = ide->dock_left_list->first_child; ch; ch = ch->next_sibling) {
             wui_tk_rect2i rb = wui_tk_rect2i_intersect(
                 wui_tk_widget_bounds(ch), wui_tk_widget_bounds(ide->dock_left_list));
             if (!rect_contains_pt(rb, file_pos)) continue;
-            if (!e->is_dir || !e->path || !e->path[0]) return false;
+            size_t index = wsap_panels_project_row_index(ch);
+            const wsap_project_entry *e = wsap_project_entry_get(ide->project, index);
+            if (!e || !e->is_dir || !e->path || !e->path[0]) return false;
             if (strcmp(ide->dnd_dst_path_cache, e->path) != 0) {
                 snprintf(ide->dnd_dst_path_cache, sizeof(ide->dnd_dst_path_cache), "%s", e->path);
                 if (!realpath(e->path, ide->dnd_dst_real_cache)) {

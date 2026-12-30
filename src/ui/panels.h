@@ -55,8 +55,12 @@ void wsap_panels_replace_project_matches(wsap_ide *ide);
 void wsap_panels_reset_project_scroll(wsap_ide *ide);
 /* Returns the borrowed Files list, or NULL when no tree is mounted. */
 wui_tk_widget *wsap_panels_project_tree(wsap_ide *ide);
-/* Selects an entry and returns its borrowed row if the visible selection changed. */
-wui_tk_widget *wsap_panels_select_project_row(wsap_ide *ide, size_t index);
+/* Returns a rendered file row's project index, or SIZE_MAX for NULL. */
+size_t wsap_panels_project_row_index(const wui_tk_widget *row);
+/* Moves the Files highlight to the project entry at index. */
+void wsap_panels_select_project_row(wsap_ide *ide, size_t index);
+/* Scrolls the Files list to the selected entry, deferring until layout if needed. */
+void wsap_panels_reveal_project_selection(wsap_ide *ide);
 /* Rebuilds the contents of a dock and restores its panel's scroll position. */
 void wsap_panels_rebuild_slot(wsap_ide *ide, int dock);
 
