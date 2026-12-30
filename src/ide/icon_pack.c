@@ -2185,42 +2185,28 @@ static bool validate_archive_listing(char *const argv[], char *err, size_t err_c
     return true;
 }
 
-static bool extract_zip_safe(const char *archive,
-                             const char *extract_dir,
-                             char *err,
-                             size_t err_cap)
+static bool extract_archive_safe(const char *archive, const char *dir, bool zip,
+                                 char *err, size_t err_cap)
 {
-    char *list_argv[] = { "unzip", "-Z1", (char *)archive, NULL };
-    if (!validate_archive_listing(list_argv, err, err_cap)) {
+    /* Windows ships bsdtar, which handles ZIP and gzip streams directly. */
+    char *tar_list[] = {"tar", "-tf", (char *)archive, NULL};
+    char *tar_extract[] = {"tar", "-xf", (char *)archive, "-C", (char *)dir, "--no-same-owner", NULL};
+    char **list = tar_list, **extract = tar_extract;
+#ifndef _WIN32
+    char *zip_list[] = {"unzip", "-Z1", (char *)archive, NULL};
+    char *zip_extract[] = {"unzip", "-q", "-o", (char *)archive, "-d", (char *)dir, NULL};
+    if (zip) {
+        list = zip_list;
+        extract = zip_extract;
+    }
+#endif
+    if (!validate_archive_listing(list, err, err_cap)) return false;
+    int code = -1;
+    if (!wsap_run_cmd(extract, NULL, NULL, 0u, &code) || code != 0) {
+        snprintf(err, err_cap, "Failed to extract %s archive", zip ? "zip" : "tar.gz");
         return false;
     }
-    char *extract_argv[] = { "unzip", "-q", "-o", (char *)archive, "-d", (char *)extract_dir, NULL };
-    int exit_code = -1;
-    if (!wsap_run_cmd(extract_argv, NULL, NULL, 0u, &exit_code) || exit_code != 0) {
-        snprintf(err, err_cap, "Failed to extract zip archive");
-        return false;
-    }
-    return validate_extracted_tree(extract_dir, err, err_cap);
-}
-
-static bool extract_tar_gz_safe(const char *archive,
-                                const char *extract_dir,
-                                char *err,
-                                size_t err_cap)
-{
-    char *list_argv[] = { "tar", "-tzf", (char *)archive, NULL };
-    if (!validate_archive_listing(list_argv, err, err_cap)) {
-        return false;
-    }
-    char *extract_argv[] = {
-        "tar", "-xzf", (char *)archive, "-C", (char *)extract_dir, "--no-same-owner", NULL
-    };
-    int exit_code = -1;
-    if (!wsap_run_cmd(extract_argv, NULL, NULL, 0u, &exit_code) || exit_code != 0) {
-        snprintf(err, err_cap, "Failed to extract tar.gz archive");
-        return false;
-    }
-    return validate_extracted_tree(extract_dir, err, err_cap);
+    return validate_extracted_tree(dir, err, err_cap);
 }
 
 static char *unwrap_single_top_dir(const char *extract_dir)
@@ -2675,13 +2661,9 @@ static bool install_execute(wsap_icon_install_job *job,
             goto cleanup;
         }
         job_set_status(job, false, false, "Validating and extracting archive...", NULL);
-        if (kind == ARCHIVE_ZIP) {
-            if (!extract_zip_safe(archive, extract_dir, err, err_cap)) goto cleanup;
-            content_root = dup_str(extract_dir);
-        } else {
-            if (!extract_tar_gz_safe(archive, extract_dir, err, err_cap)) goto cleanup;
-            content_root = unwrap_single_top_dir(extract_dir);
-        }
+        bool zip = kind == ARCHIVE_ZIP;
+        if (!extract_archive_safe(archive, extract_dir, zip, err, err_cap)) goto cleanup;
+        content_root = zip ? dup_str(extract_dir) : unwrap_single_top_dir(extract_dir);
     }
     if (!content_root || !slug) {
         snprintf(err, err_cap, "Out of memory");

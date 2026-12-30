@@ -11,13 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
+#include "../test_tool.h"
 #include <time.h>
 #include <unistd.h>
 
 #include "ide/icon_pack.h"
 #include "ide/subprocess.h"
-#include "../test_support.h"
+#include "../test_curl.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -58,25 +58,11 @@ static void wait_install(wsap_icon_install_job *job,
 
 static void create_zip_from_dir(const char *cwd, const char *zip_path, const char *entry)
 {
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        assert(chdir(cwd) == 0);
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) {
-                close(devnull);
-            }
-        }
-        char *argv[] = { "zip", "-qr", (char *)zip_path, (char *)entry, NULL };
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#ifdef _WIN32
+    test_run_tool(cwd, (const char *const[]){"tar", "-caf", zip_path, entry, NULL});
+#else
+    test_run_tool(cwd, (const char *const[]){"zip", "-qr", zip_path, entry, NULL});
+#endif
 }
 
 static void create_zip_slip_archive(const char *zip_path)
@@ -136,26 +122,7 @@ static void create_zip_slip_archive(const char *zip_path)
 
 static void create_tar_gz_from_dir(const char *cwd, const char *tar_path, const char *entry)
 {
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) {
-                close(devnull);
-            }
-        }
-        char *argv[] = {
-            "tar", "-czf", (char *)tar_path, "-C", (char *)cwd, (char *)entry, NULL
-        };
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    int status = 0;
-    assert(waitpid(pid, &status, 0) == pid);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    test_run_tool(cwd, (const char *const[]){"tar", "-czf", tar_path, entry, NULL});
 }
 
 static bool ends_with(const char *s, const char *suffix)
@@ -166,8 +133,19 @@ static bool ends_with(const char *s, const char *suffix)
     return suflen <= slen && strcmp(s + (slen - suflen), suffix) == 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--emit")) {
+        fputs("subproc-ok", stdout);
+        return 0;
+    }
+    if (argc > 1 && getenv("WSAP_TEST_CURL_LOG")) {
+        FILE *log = fopen(getenv("WSAP_TEST_CURL_LOG"), "a");
+        assert(log);
+        fprintf(log, "%s\n", argv[argc - 1]);
+        fclose(log);
+        return 1;
+    }
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "icon-pack");
     test_env_isolate(root);
@@ -391,6 +369,7 @@ int main(void)
     create_zip_from_dir(zed_dir, zip_path, ".");
     wsap_icon_install_job *zip_job = wsap_icon_pack_install_async(zip_path, packs_dir);
     wait_install(zip_job, &ok, msg, sizeof(msg), installed_theme, sizeof(installed_theme));
+    if (!ok) fprintf(stderr, "Local icon archive failed: %s\n", msg);
     assert(ok);
     assert(ends_with(installed_theme, "/icon_themes/test.json"));
     wsap_icon_pack_install_destroy(zip_job);
@@ -429,14 +408,11 @@ int main(void)
     wsap_icon_pack_install_destroy(tgz_job);
 
     /* A missing archive is not a GitHub or Open VSX ID. Trap every curl call. */
-    char curl[PATH_MAX], calls[PATH_MAX];
-    test_path_join(curl, sizeof(curl), root, "curl");
+    char calls[PATH_MAX];
     test_path_join(calls, sizeof(calls), root, "curl.log");
-    test_write_string(curl, "#!/bin/sh\nfor arg do url=$arg; done\n"
-                            "echo \"$url\" >> \"$0.log\"\nexit 1\n");
-    assert(chmod(curl, 0700) == 0);
     char *original_path = strdup(getenv("PATH"));
-    assert(original_path && setenv("PATH", root, 1) == 0);
+    assert(original_path && !setenv("WSAP_TEST_CURL_LOG", calls, 1));
+    test_install_curl(root, argv[0]);
     const char *missing[] = { "missing.vsix", "icons/missing.VSIX", "missing.zip" };
     for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
         wsap_icon_install_job *job = wsap_icon_pack_install_async(missing[i], packs_dir);
@@ -456,6 +432,7 @@ int main(void)
     fclose(requests);
     assert(setenv("PATH", original_path, 1) == 0);
     free(original_path);
+    assert(!unsetenv("WSAP_TEST_CURL_LOG"));
 
     /* Specifier validation rejects insecure URLs and traversal IDs without network calls. */
     const char *bad_specs[] = {
@@ -563,8 +540,7 @@ int main(void)
         int exit_code = -1;
         assert(!wsap_run_cmd(NULL, &out, &out_len, 1024u, &exit_code));
 
-        char *const ok_argv[] = { (char *)"/bin/sh", (char *)"-c",
-                                  (char *)"printf 'subproc-ok'", NULL };
+        char *const ok_argv[] = { argv[0], "--emit", NULL };
         assert(wsap_run_cmd(ok_argv, &out, &out_len, SIZE_MAX, &exit_code));
         assert(exit_code == 0 && out != NULL && out_len == 10u && strcmp(out, "subproc-ok") == 0);
         free(out);
@@ -575,6 +551,7 @@ int main(void)
         assert(!wsap_run_cmd(ok_argv, &out, &out_len, 4u, &exit_code));
         assert(out == NULL && out_len == 0u);
 
+#ifndef _WIN32
         /* Close STDIN and STDOUT temporarily so the child pipe gets FD 0 and FD 1. */
         fflush(stdout);
         int saved_in = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
@@ -593,6 +570,7 @@ int main(void)
         assert(fd_ok && exit_code == 0 && out != NULL &&
                out_len == 10u && strcmp(out, "subproc-ok") == 0);
         free(out);
+#endif
     }
 
     free(packs_dir);

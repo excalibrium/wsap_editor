@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -8,7 +8,7 @@
 
 #include <assert.h>
 #include <time.h>
-#include "../test_support.h"
+#include "../test_curl.h"
 
 #ifdef __APPLE__
 #include <yasl/yasl.h>
@@ -111,33 +111,43 @@ static void make_packages(void)
 }
 
 /* Keep the real argv encoding, subprocess, archive reader, and UI polling. */
-static void mock_catalogs(void)
+static int send_mock_archive(const char *name)
 {
-    char path[PATH_MAX];
-    test_path_join(path, sizeof(path), getenv("HOME"), "curl");
-    test_write_string(path,
-        "#!/bin/sh\n"
-        "for url do :; done\n"
-        "case \"$url\" in\n"
-        "  https://api.zed.dev/extensions/*/0.1.6/download) /bin/cat \"$HOME/zed.tar.gz\";;\n"
-        "  https://open-vsx.org/api/test/pkg/file/test.vsix) /bin/cat \"$HOME/test.vsix\";;\n"
-        "  https://api.zed.dev/extensions\\?*provides=themes*filter=VSCode%20Dark)\n"
-        "    echo '{\"data\":[{\"name\":\"VSCode Dark Modern\",\"id\":\"vscode-dark-modern\","
-        "\"version\":\"0.1.6\"},{\"name\":\"Invalid\",\"id\":\"../bad\"}]}' ;;\n"
-        "  https://open-vsx.org/api/-/search\\?*category=Themes*query=VSCode%20Dark)\n"
-        "    echo '{\"extensions\":[{\"displayName\":\"Test Pack\",\"namespace\":\"test\",\"name\":\"pkg\","
-        "\"files\":{\"download\":\"https://open-vsx.org/api/test/pkg/file/test.vsix\"}},"
-        "{\"namespace\":\"test\",\"name\":\"bad\",\"files\":{\"download\":\"file:///bad\"}}]}' ;;\n"
-        "  https://api.zed.dev/*filter=A%26B%20%2B) echo '{\"data\":[]}' ;;\n"
-        "  https://api.zed.dev/*filter=broken) echo '{\"data\":[{\"id\":\"bad\",\"name\":\"Broken\"}]}' ;;\n"
-        "  https://open-vsx.org/api/-/search*query=metadata)\n"
-        "    echo '{\"extensions\":[{\"namespace\":\"test\",\"name\":\"pkg\",\"version\":\"1.2.0\"}]}' ;;\n"
-        "  https://open-vsx.org/api/test/pkg/1.2.0)\n"
-        "    echo '{\"files\":{\"download\":\"https://open-vsx.org/api/test/pkg/file/test.vsix\"}}' ;;\n"
-        "  *) exit 22;;\n"
-        "esac\n");
-    assert(chmod(path, 0700) == 0);
-    assert(setenv("PATH", getenv("HOME"), 1) == 0);
+    char path[PATH_MAX], buf[8192];
+    test_path_join(path, sizeof(path), getenv("HOME"), name);
+    FILE *file = fopen(path, "rb");
+    assert(file);
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    size_t count;
+    while ((count = fread(buf, 1, sizeof(buf), file)))
+        assert(fwrite(buf, 1, count, stdout) == count);
+    assert(!ferror(file));
+    return fclose(file);
+}
+
+static int mock_catalog(const char *url)
+{
+    if (strstr(url, "api.zed.dev/extensions/") && strstr(url, "/0.1.6/download"))
+        return send_mock_archive("zed.tar.gz");
+    if (!strcmp(url, "https://open-vsx.org/api/test/pkg/file/test.vsix"))
+        return send_mock_archive("test.vsix");
+    if (strstr(url, "provides=themes") && strstr(url, "filter=VSCode%20Dark"))
+        puts("{\"data\":[{\"name\":\"VSCode Dark Modern\",\"id\":\"vscode-dark-modern\","
+             "\"version\":\"0.1.6\"},{\"name\":\"Invalid\",\"id\":\"../bad\"}]}");
+    else if (strstr(url, "category=Themes") && strstr(url, "query=VSCode%20Dark"))
+        puts("{\"extensions\":[{\"displayName\":\"Test Pack\",\"namespace\":\"test\",\"name\":\"pkg\","
+             "\"files\":{\"download\":\"https://open-vsx.org/api/test/pkg/file/test.vsix\"}},"
+             "{\"namespace\":\"test\",\"name\":\"bad\",\"files\":{\"download\":\"file:///bad\"}}]}");
+    else if (strstr(url, "filter=A%26B%20%2B")) puts("{\"data\":[]}");
+    else if (strstr(url, "filter=broken")) puts("{\"data\":[{\"id\":\"bad\",\"name\":\"Broken\"}]}");
+    else if (strstr(url, "query=metadata"))
+        puts("{\"extensions\":[{\"namespace\":\"test\",\"name\":\"pkg\",\"version\":\"1.2.0\"}]}");
+    else if (!strcmp(url, "https://open-vsx.org/api/test/pkg/1.2.0"))
+        puts("{\"files\":{\"download\":\"https://open-vsx.org/api/test/pkg/file/test.vsix\"}}");
+    else return 22;
+    return 0;
 }
 
 static void wait_for_picker(wsap_ide *ide)
@@ -180,10 +190,10 @@ static void check_modern(const wsap_theme *t)
     assert(t->ansi[9] == 0xfff14c4c);
 }
 
-static void test_web_themes(void)
+static void test_web_themes(const char *self)
 {
     make_packages();
-    mock_catalogs();
+    test_install_curl(getenv("HOME"), self);
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     wsap_modals_build_overlays(&ide);
@@ -397,8 +407,14 @@ static void test_library(void)
     wsap_theme_entries_free(entry);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+#ifdef WSAP_HAS_LIBARCHIVE
+    if (argc > 1) return mock_catalog(argv[argc - 1]);
+#else
+    (void)argc;
+    (void)argv;
+#endif
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "web-themes");
     test_env_isolate(root);
@@ -410,7 +426,7 @@ int main(void)
     assert(!wsap_theme_import("invalid", 7, true, NULL));
 #ifdef WSAP_HAS_LIBARCHIVE
     test_import_streaming_and_limits();
-    test_web_themes();
+    test_web_themes(argv[0]);
 #else
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
