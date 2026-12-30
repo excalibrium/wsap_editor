@@ -5,6 +5,8 @@ win32_lib = static_library(
     'runtime.c',
     'utf.c',
     'fs.c',
+    'child.c',
+    'pipe.c',
     include_directories: [include_directories('../..'), win32_inc],
 )
 win32_dep = declare_dependency(
