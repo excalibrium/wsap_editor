@@ -344,6 +344,20 @@ typedef struct wsap_lsp_pool_slot {
     uint64_t last_used_seq;
 } wsap_lsp_pool_slot;
 
+/* Why a server does not run. */
+struct wsap_lsp_failure {
+    char *name;
+    char *message;
+};
+
+enum wsap_lsp_state {
+    WSAP_LSP_MISSING, /* Its program does not exist. */
+    WSAP_LSP_IDLE,
+    WSAP_LSP_STARTING,
+    WSAP_LSP_RUNNING,
+    WSAP_LSP_FAILED,
+};
+
 /* Stable callback context binding one LSP pool slot endpoint to its wsap_ide. */
 typedef struct wsap_lsp_slot_cb_ctx {
     struct wsap_ide *ide;
@@ -423,6 +437,9 @@ typedef struct wsap_ide {
     wsap_lsp_pool_slot lsp_pool[WSAP_LSP_POOL_MAX];
     wsap_lsp_slot_cb_ctx lsp_pool_cb_ctx[WSAP_LSP_POOL_MAX][2];
     size_t lsp_pool_active;
+    struct wsap_lsp_failure *lsp_failures; /* One for each name. */
+    size_t lsp_failure_count;
+    uint32_t lsp_config_revision; /* Changes with settings.lsp. */
     uint64_t lsp_use_seq;
     uint64_t lsp_features_due_ms; /* Earliest pending per-tab deadline. */
     uint64_t preview_due_ms;
@@ -685,6 +702,8 @@ typedef struct wsap_ide {
     wui_tk_label *status_enc_lbl;
     wui_tk_widget *status_eol_btn;
     wui_tk_label *status_eol_lbl;
+    wui_tk_widget *status_lsp_btn;
+    wui_tk_label *status_lsp_lbl;
     wui_tk_widget *status_lang_btn;
     wui_tk_label *status_lang_lbl;
     wui_tk_widget *status_wrap_btn;
@@ -993,10 +1012,22 @@ void wsap_ide_request_quit(struct wsap_ide *ide);
 /* Spawns or fetches the LSP client matching the active editor's language. */
 void wsap_ide_ensure_lsp_for_active(wsap_ide *ide);
 
-/* Stops the active pooled language server slot and starts a fresh server for
- * the active editor when LSP is enabled and a server is installed. Does nothing
- * when ide is NULL. */
-void wsap_ide_restart_lsp(wsap_ide *ide);
+/* Restarts the servers of the active file, or all of them if no file is
+ * active. Returns the number of servers that started. */
+size_t wsap_ide_restart_lsp(wsap_ide *ide);
+
+/* Restarts a server by its command, for every folder it runs in. Starts it
+ * for the open files if it does not run. */
+void wsap_ide_restart_lsp_server(wsap_ide *ide, const char *name);
+
+/* Takes the contents of config, saves it, and restarts the servers of its
+ * languages. Returns false if the settings file could not be saved. */
+bool wsap_ide_set_lsp_config(wsap_ide *ide, struct wsap_lsp_config *config);
+
+/* Returns the state of a server by its command, and writes details, such as
+ * its version and folders, or the reason of a failure. */
+enum wsap_lsp_state wsap_ide_lsp_state(const wsap_ide *ide, const char *name, char *detail, size_t size);
+const char *wsap_lsp_state_label(enum wsap_lsp_state state);
 
 /* Selects the Python virtualenv override (NULL or empty for auto-detect),
  * persists it in settings.json, and restarts Python LSP servers if active. */
@@ -1124,7 +1155,7 @@ bool wsap_ide_poll_io(wsap_ide *ide);
 #define WSAP_IDE_POLL_MS 20u
 
 /* Largest number of descriptors that wsap_ide_poll_fds() reports. */
-#define WSAP_IDE_POLL_FD_MAX (2u * WSAP_LSP_POOL_MAX + 2u)
+#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 2u)
 
 /* Writes the descriptors whose input wsap_ide_poll_io() reads to fds and returns
  * their number. The set can change with each event and each poll. */

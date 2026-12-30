@@ -128,6 +128,7 @@ The editor requests client-side decorations by default. To change the next launc
 | Find references | See [Find All References](docs/find-references-behavior.md) for result navigation. |
 | Choose fonts | In **Settings → Appearance → Fonts**, click a font name to search installed families and compare samples. The UI defaults to 16 px, the buffer to 15 px, and the terminal to 14 px. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
 | Edit settings | Each Settings tab keeps its own category and scroll position. Save with Command+S on macOS or Ctrl+S on Linux and Windows. When you edit `settings.json`, removing a setting restores its default on reload. |
+| Configure a language server | Open **Settings → Language & Tools → Language Servers**, or click the server in the status bar. See [language servers](#language-servers). |
 | Install a color theme | Open **Theme Selector → Search Themes on Web...** or run **Search Themes on Web...** in the Command Palette. See [theme downloads](#theme-downloads). |
 | Change file and folder icons | **Settings → Appearance → Icon Pack** lets you install a pack or switch back to **Codicons (built-in)**. The controls keep the bundled [Microsoft Codicons](assets/icons/NOTICE.md) and follow the active color theme. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
@@ -137,7 +138,7 @@ The editor loads the platform keymap from the source tree (when `dev_paths` is e
 
 The editor watches `settings.json` and `keymap.json`. If it cannot parse a change, it keeps the last working configuration. The Settings and Keymap tabs refuse to overwrite unsaved JSON edits or a file that changed on disk. Resolve the changes in the JSON tab before saving from the controls.
 
-The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps and adds 10 of its own for Vim keys. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
+The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps and adds 12 of its own, most of them for Vim keys. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
 
 ## Vim navigation and Zed shortcuts
 
@@ -176,7 +177,31 @@ Escape in Insert mode keeps all cursors. Escape in Normal mode leaves one. The C
 
 Marks, macros, named registers, block selection, Replace mode, and `:s` are not available.
 
-Code navigation and hover depend on the active language server. For Python, wsap_editor starts `ty server` when `ty` is on the search path. If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks references, definition jumps and returns across Python classes and methods.
+### Language servers
+
+Code navigation and hover depend on the active language server. The editor starts up to two installed servers for the language of a file. For Python, it prefers `ty server`, then `ruff server`, then `pyright-langserver`.
+
+**Settings → Language & Tools → Language Servers** lists every server that the editor knows, with its version and folders, or the reason why it does not run. **Configure** opens its binary path, arguments, and environment variables. Quotes and backslashes work as in a shell, but nothing is expanded. **Save and Restart** writes `settings.json` and starts the server again. You can also edit the file. It uses the names that Zed uses:
+
+```json
+{
+  "lsp": {
+    "ty": {
+      "binary": {
+        "path": "~/.local/bin/ty",
+        "arguments": ["server"],
+        "env": { "TY_LOG": "debug" }
+      }
+    }
+  }
+}
+```
+
+Every key is optional. `path` starts with `/` or `~/`, or names a command on the search path. `arguments` replaces the default arguments. `env` takes precedence over the variables of the editor and of the Python environment. The editor does not read other keys below `lsp`, and removes them when it saves the file.
+
+The status bar shows the servers of the active file and marks one that failed. In the command palette, **Editor: Restart Language Server** restarts the servers of the active file, and **Restart Language Server: ty** restarts one server. **Language Servers: Configure** opens the settings.
+
+If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks references, definition jumps and returns across Python classes and methods.
 
 **Settings → Editor → Zed Shortcuts** is a separate, optional preset. It adds Command+Shift+H/J/K/L for the pane to the left, below, above, or right and Shift+Enter in the terminal to send Escape followed by carriage return. With this preset, Ctrl+Tab and Ctrl+Shift+Tab cycle directly through the focused editor pane. With it off, regular editor tabs keep the tab switcher.
 

@@ -1,6 +1,8 @@
 #ifndef WSAP_IDE_SETTINGS_H
 #define WSAP_IDE_SETTINGS_H
 
+#include "ide/lsp_config.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -133,6 +135,7 @@ typedef struct wsap_settings {
     char *python_venv;
     char *icon_pack;
     bool lsp_enabled;
+    struct wsap_lsp_configs lsp; /* Settings of single servers. */
     bool vim_mode;
     bool zed_shortcuts;
     bool show_fps_overlay;

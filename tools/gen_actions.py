@@ -42,7 +42,9 @@ CLOUD_EXACT = {
 
 # Actions that the default keymaps do not bind. editor-shortcuts.json can.
 OWN_ACTIONS = (
+    "editor::RestartLanguageServer",
     "editor::ToggleFoldRecursive",
+    "language_servers::Configure",
     "vim::Decrement",
     "vim::Increment",
     "vim::LineDown",

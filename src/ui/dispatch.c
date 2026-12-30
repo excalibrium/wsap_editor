@@ -5677,6 +5677,17 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_ZED_OPEN_SETTINGS:
         open_preferences(ide, WSAP_ITEM_SETTINGS, "Settings");
         return true;
+    case WSAP_ACT_LANGUAGE_SERVERS_CONFIGURE:
+        open_preferences(ide, WSAP_ITEM_SETTINGS, "Settings");
+        wsap_panels_show_lsp_settings(ide);
+        return true;
+    case WSAP_ACT_EDITOR_RESTART_LANGUAGE_SERVER: {
+        size_t started = wsap_ide_restart_lsp(ide);
+        wsap_ide_show_toast(ide, !ide->settings.lsp_enabled ? "Language servers are off"
+                                 : started ? "Restarting the language server"
+                                           : "No language server for this file", NULL);
+        return true;
+    }
     case WSAP_ACT_ZED_OPEN_SETTINGS_FILE:
         open_config_file(ide, 0);
         return true;

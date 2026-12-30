@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 612,
-  "ide_count": 519,
+  "total_union": 614,
+  "ide_count": 521,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -2914,6 +2914,20 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_EDITOR_RESTART_LANGUAGE_SERVER",
+      "name": "editor::RestartLanguageServer",
+      "label": "Editor: Restart Language Server",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_EDITOR_REVEAL_IN_FILE_MANAGER",
       "name": "editor::RevealInFileManager",
       "label": "Editor: Reveal In File Manager",
@@ -5306,6 +5320,20 @@
       "contexts": [
         "Workspace"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_LANGUAGE_SERVERS_CONFIGURE",
+      "name": "language_servers::Configure",
+      "label": "Language Servers: Configure",
+      "namespace": "language_servers",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_LSP_COMMAND_SELECTOR_TOGGLE_ARGUMENTS_FOCUS",
