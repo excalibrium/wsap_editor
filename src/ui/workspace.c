@@ -873,6 +873,7 @@ static wsap_focus_part tab_focus_part(const wsap_tab *tab)
     case WSAP_ITEM_SETTINGS: return WSAP_FOCUS_SETTINGS;
     case WSAP_ITEM_KEYMAP: return WSAP_FOCUS_KEYMAP;
     case WSAP_ITEM_DIAGNOSTICS: return WSAP_FOCUS_DIAGNOSTICS;
+    case WSAP_ITEM_SEARCH_RESULTS: return WSAP_FOCUS_SEARCH_RESULTS;
     default: return WSAP_FOCUS_EDITOR;
     }
 }
@@ -885,6 +886,7 @@ void wsap_ide_focus_active_content(wsap_ide *ide)
     ide->focused_dock = -1;
     ide->focus_part = tab_focus_part(tab);
     wui_tk_widget *target = !tab ? ide->panes_host : tab->diff_view ? &tab->editor->widget : tab_widget(tab);
+    if (tab && tab->kind == WSAP_ITEM_SEARCH_RESULTS) target = target->last_child;
     wui_tk_widget_focus(target);
 }
 
@@ -2581,7 +2583,7 @@ static bool nav_matches(const wsap_nav_entry *entry, const wsap_tab *tab)
  * a buffer updates its departure point without adding a stop per keystroke. */
 static void nav_record(wsap_ide *ide, const wsap_tab *tab, uint64_t offset, bool departing)
 {
-    if (!tab || ((!tab->path || !*tab->path) &&
+    if (!tab || (tab->kind != WSAP_ITEM_SEARCH_RESULTS && (!tab->path || !*tab->path) &&
                  (!tab->editor || !editor_document_modified(tab->editor->doc)))) return;
     uint32_t line = 0;
     uint64_t col = 0;
@@ -3055,6 +3057,23 @@ static wsap_tab *file_tab_for_path(wsap_ide *ide, const char *path, bool detache
     return tab;
 }
 
+static void record_jump(wsap_ide *ide, const wsap_tab *source, uint64_t origin, const wsap_tab *target)
+{
+    uint64_t end = tab_caret(target);
+    if (!target || (source == target && origin == end)) return;
+    nav_record(ide, source, origin, true);
+    nav_record(ide, target, end, false);
+}
+
+static void reveal_editor_range(wsap_ide *ide, wsap_editor_view *ev, uint64_t start, uint64_t end)
+{
+    wsap_cursors_set(&ev->cursors, start, end);
+    wsap_editor_view_normalize_carets(ev);
+    wsap_editor_view_scroll_to_caret(ev);
+    wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wsap_ide_update_statusbar(ide);
+}
+
 static bool move_editor_caret(wsap_ide *ide, wsap_tab *tab, uint32_t line, uint32_t col,
                                const wsap_lsp_position *lsp_pos)
 {
@@ -3071,11 +3090,7 @@ static bool move_editor_caret(wsap_ide *ide, wsap_tab *tab, uint32_t line, uint3
         uint32_t byte = col ? col - 1 : 0;
         off = li.start + (byte < li.length ? byte : li.length);
     }
-    wsap_cursors_set(&ev->cursors, off, off);
-    wsap_editor_view_normalize_carets(ev);
-    wsap_editor_view_scroll_to_caret(ev);
-    wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    wsap_ide_update_statusbar(ide);
+    reveal_editor_range(ide, ev, off, off);
     return true;
 }
 
@@ -3084,10 +3099,7 @@ bool wsap_ide_jump_to(wsap_ide *ide, uint32_t line, uint32_t col)
     wsap_tab *tab = wsap_ide_active_tab(ide);
     uint64_t origin = tab_caret(tab);
     if (!move_editor_caret(ide, tab, line, col, NULL)) return false;
-    if (origin != tab_caret(tab)) {
-        nav_record(ide, tab, origin, true);
-        nav_record(ide, tab, tab_caret(tab), false);
-    }
+    record_jump(ide, tab, origin, tab);
     wsap_ide_focus_active_content(ide);
     return true;
 }
@@ -3100,16 +3112,61 @@ static wsap_tab *open_file_at(wsap_ide *ide, const char *path, uint32_t line, ui
     wsap_tab *target = file_tab_for_path(ide, path, false);
     if (!target) return NULL;
     move_editor_caret(ide, target, line, col, lsp_pos);
-    if (record && (source != target || origin != tab_caret(target))) {
-        nav_record(ide, source, origin, true);
-        nav_record(ide, target, tab_caret(target), false);
-    }
+    if (record) record_jump(ide, source, origin, target);
     return target;
 }
 
 wsap_tab *wsap_ide_open_file(wsap_ide *ide, const char *path, uint32_t line, uint32_t col)
 {
     return open_file_at(ide, path, line, col, NULL, true);
+}
+
+static bool search_hit_current(const struct editor_text *text, const wsap_project_search_hit *hit)
+{
+    uint64_t size = editor_text_length(text);
+    struct editor_line line;
+    if (hit->offset > size || hit->len > size - hit->offset || !hit->line || !hit->col ||
+        !editor_text_line(text, hit->line - 1, &line) ||
+        line.start + hit->col - 1 != hit->offset || hit->offset < hit->preview_offset) return false;
+    size_t length = hit->preview ? strlen(hit->preview) : 0;
+    /* A multiline or clipped match can extend beyond the saved line. */
+    bool in_preview = length && hit->preview_offset <= length && hit->len <= length - hit->preview_offset;
+    if (!in_preview && size > WSAP_SEARCH_MAX_FILE_BYTES) return false;
+    char local[WSAP_SEARCH_PREVIEW_MAX], *heap;
+    const char *bytes = editor_text_read(text, in_preview ? hit->offset - hit->preview_offset : 0,
+                                         in_preview ? length : size, local, sizeof(local), &heap);
+    bool current = bytes && (in_preview ? !memcmp(bytes, hit->preview, length)
+                                        : editor_file_hash(bytes, (size_t)size) == hit->content_hash);
+    free(heap);
+    return current;
+}
+
+void wsap_ide_open_search_hit(wsap_ide *ide, const wsap_project_search_hit *hit)
+{
+    if (!ide || !hit || !hit->path) return;
+    wsap_tab *source = wsap_ide_active_tab(ide);
+    uint64_t origin = tab_caret(source);
+    wsap_tab *tab = wsap_ide_find_editor_tab(ide, hit->path, NULL);
+    if (tab) {
+        wsap_pane *pane;
+        size_t index;
+        if (!wsap_ide_tab_by_id(ide, tab->id, &pane, &index)) return;
+        wsap_ide_activate_tab(ide, pane, index);
+    } else if (!is_dir_path(hit->path)) {
+        tab = file_tab_for_path(ide, hit->path, false);
+    }
+    if (!tab) {
+        wsap_ide_show_toast(ide, "Could not open the file for this match", NULL);
+        return;
+    }
+    wsap_editor_view *ev = tab->editor;
+    if (ev && search_hit_current(editor_document_text(ev->doc), hit)) {
+        reveal_editor_range(ide, ev, hit->offset, hit->offset + hit->len);
+    } else if (ev) {
+        move_editor_caret(ide, tab, hit->line, hit->col, NULL);
+        wsap_ide_show_toast(ide, "This match changed. Run the search again.", NULL);
+    }
+    record_jump(ide, source, origin, tab);
 }
 
 void wsap_ide_open_lsp_location(wsap_ide *ide, const char *path, wsap_lsp_position pos)
@@ -4010,6 +4067,9 @@ static wsap_tab *create_special_tab(wsap_ide *ide, wsap_item_kind kind, const ch
     case WSAP_ITEM_DIAGNOSTICS:
         tab->custom_root = wsap_panels_build_diagnostics_view(ide);
         break;
+    case WSAP_ITEM_SEARCH_RESULTS:
+        tab->custom_root = wsap_panels_build_search_results(ide);
+        break;
     default:
         tab_destroy(tab);
         return NULL;
@@ -4039,7 +4099,10 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind,
                                     const char *title, const char *path)
 {
     if (!ide || !ide->active_pane) return NULL;
-    return show_new_tab(ide, create_view_tab(ide, kind, title, path));
+    wsap_tab *source = wsap_ide_active_tab(ide);
+    wsap_tab *tab = show_new_tab(ide, create_view_tab(ide, kind, title, path));
+    if (kind == WSAP_ITEM_SEARCH_RESULTS) record_jump(ide, source, tab_caret(source), tab);
+    return tab;
 }
 
 static bool path_join_name(const char *dir, const char *name, char *out, size_t cap);
@@ -5579,10 +5642,8 @@ void wsap_ide_visit_tab(wsap_ide *ide, wsap_pane *pane, size_t index)
     if (!ide || !pane || index >= pane->tab_count) return;
     wsap_tab *source = wsap_ide_active_tab(ide);
     wsap_tab *target = pane->tabs[index];
-    if (source != target && target->editor) {
-        nav_record(ide, source, tab_caret(source), true);
-        nav_record(ide, target, tab_caret(target), false);
-    }
+    if (source != target && (target->editor || target->kind == WSAP_ITEM_SEARCH_RESULTS))
+        record_jump(ide, source, tab_caret(source), target);
     wsap_ide_activate_tab(ide, pane, index);
 }
 
@@ -5714,8 +5775,7 @@ wsap_tab *wsap_ide_open_file_beside(wsap_ide *ide, const char *path, const wsap_
     wsap_tab *target = show_beside(ide, file_tab_for_path(ide, path, true));
     if (!target) return NULL;
     if (pos) move_editor_caret(ide, target, 0, 0, pos);
-    nav_record(ide, source, origin, true);
-    nav_record(ide, target, tab_caret(target), false);
+    record_jump(ide, source, origin, target);
     return target;
 }
 
@@ -5947,6 +6007,10 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             break;
         case WSAP_FOCUS_SEARCH_PANEL:
             flags_buf[nf++] = "ProjectSearchBar";
+            if (wsap_panels_project_replace_focused(ide)) flags_buf[nf++] = "in_replace";
+            break;
+        case WSAP_FOCUS_SEARCH_RESULTS:
+            flags_buf[nf++] = "ProjectSearchResults";
             break;
         case WSAP_FOCUS_MARKDOWN:
             flags_buf[nf++] = "MarkdownPreview";
@@ -7881,7 +7945,7 @@ static yyjson_mut_val *serialize_pane_node(yyjson_mut_doc *mdoc, const wsap_ide 
     for (size_t i = 0u; i < p->tab_count; i++) {
         const wsap_tab *t = p->tabs[i];
         if (!t) continue;
-        if (t->kind == WSAP_ITEM_TERMINAL) continue;
+        if (t->kind == WSAP_ITEM_TERMINAL || t->kind == WSAP_ITEM_SEARCH_RESULTS) continue;
         if ((is_file_tab(t->kind) || is_preview(t->kind) || t->kind == WSAP_ITEM_DIFF) &&
             (!t->path || !t->path[0])) continue;
         /* If the active tab is transient, select its closest saved predecessor. */
@@ -9748,6 +9812,7 @@ wsap_icon_id wsap_special_tab_icon(const wsap_theme *theme, wsap_item_kind kind,
     case WSAP_ITEM_SETTINGS:    icon = WSAP_ICON_FILE_GEAR; break;
     case WSAP_ITEM_KEYMAP:      icon = WSAP_ICON_KEYMAP; break;
     case WSAP_ITEM_DIAGNOSTICS: icon = WSAP_ICON_DIAGNOSTICS; color = th->warning; break;
+    case WSAP_ITEM_SEARCH_RESULTS: icon = WSAP_ICON_SEARCH; break;
     case WSAP_ITEM_GIT_GRAPH:   icon = WSAP_ICON_FILE_GIT; color = th->tok[5]; break;
     case WSAP_ITEM_DIFF:        icon = WSAP_ICON_DIFF; color = th->accent; break;
     default:                    return WSAP_ICON_NONE;

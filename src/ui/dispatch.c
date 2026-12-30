@@ -4926,8 +4926,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_panels_find_markers(ide);
         return true;
     case WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW:
-        wsap_ide_open_new_file(ide);
-        deploy_buffer_search(ide, false, false);
+        wsap_panels_open_search_results(ide);
         return true;
     case WSAP_ACT_PROJECT_SEARCH_TOGGLE_ALL_SEARCH_RESULTS:
         wsap_panels_toggle_search_results(ide);

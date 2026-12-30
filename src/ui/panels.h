@@ -39,8 +39,19 @@ void wsap_panels_find_markers(wsap_ide *ide);
 /* Searches the selected directory or every project root with the current options. */
 void wsap_panels_run_project_search(wsap_ide *ide);
 
+/* Opens the current filtered results in a tab. If the query has not run,
+ * requests the tab when the worker finishes while Search still has focus. */
+void wsap_panels_open_search_results(wsap_ide *ide);
+
+/* Returns a new column containing a summary and focusable results list.
+ * The caller owns the tree. Returns NULL when there are no visible matches. */
+wui_tk_widget *wsap_panels_build_search_results(wsap_ide *ide);
+
 /* Collapses or expands every group, including groups hidden by filters. */
 void wsap_panels_toggle_search_results(wsap_ide *ide);
+
+/* Reports whether the project replacement field owns keyboard focus. */
+bool wsap_panels_project_replace_focused(const wsap_ide *ide);
 
 /* Switches focus between the project query and its replacement field. */
 void wsap_panels_toggle_project_replace(wsap_ide *ide);

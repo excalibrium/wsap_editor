@@ -20,13 +20,18 @@ static void type_field(wui_tk_surface *surface, wui_tk_input *input, const char 
     assert(!strcmp(wui_tk_input_text(input), text));
 }
 
+static void press_key(wui_tk_surface *surface, wui_tk_ui_key key, uint32_t mods)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = key, .mods = mods, .pressed = true, .action = WUI_TK_UI_KEY_PRESS
+    }, 2);
+    assert(wui_tk_surface_dispatch(surface, &event));
+}
+
 static void submit(wui_tk_surface *surface, wui_tk_input *input)
 {
     assert(wui_tk_widget_has_focus(wui_tk_input_widget(input)));
-    wui_tk_ui_event event = wui_tk_ui_event_key((wui_tk_key_event){
-        .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .action = WUI_TK_UI_KEY_PRESS
-    }, 2);
-    assert(wui_tk_surface_dispatch(surface, &event));
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
 }
 
 static void click_widget(wui_tk_surface *surface, wui_tk_widget *widget)
@@ -75,9 +80,11 @@ static void test_dock_focus(wsap_ide *ide, wui_tk_surface *surface)
     assert(wsap_dispatch_action(ide, WSAP_ACT_SEARCH_TOGGLE_REPLACE, NULL));
     wui_tk_widget *replace = wui_tk_surface_focused(surface);
     assert(wui_tk_input_of(replace) && replace != field);
+    assert(wsap_panels_project_replace_focused(ide));
     type_field(surface, wui_tk_input_of(replace), "replacement");
     click_widget(surface, field->parent->first_child);
     assert(!replace->parent && wui_tk_widget_has_focus(field));
+    assert(!wsap_panels_project_replace_focused(ide));
     click_widget(surface, field->parent->first_child);
     assert(wui_tk_widget_has_focus(replace));
     assert(!strcmp(wui_tk_input_text(wui_tk_input_of(replace)), "replacement"));
@@ -238,6 +245,134 @@ static void test_retained_query(wsap_ide *ide, wui_tk_surface *surface, const ch
     type_field(surface, query, "no roots");
     submit(surface, query);
     assert(ide->search_history.count == history && !ide->project_hit_count);
+}
+
+static void test_result_tabs(wsap_ide *ide, wui_tk_surface *surface, const char *root)
+{
+#ifdef __APPLE__
+    const uint32_t accel = WUI_TK_UI_MOD_SUPER;
+#else
+    const uint32_t accel = WUI_TK_UI_MOD_CTRL;
+#endif
+    char dir[PATH_MAX], path[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "results");
+    test_mkdir_p(dir);
+    test_path_join(path, sizeof(path), dir, "notes.txt");
+    test_write_string(path, "x token\r\n\xc3\xa9 token\r\n");
+    wsap_ide_open_folder(ide, dir);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    wui_tk_input *query = ide->dock_search_input;
+    type_field(surface, query, "token");
+    size_t initial = ide->active_pane->tab_count;
+    press_key(surface, WUI_TK_UI_KEY_ENTER, accel);
+    await_results(ide, surface, 2);
+    wsap_tab *first = wsap_ide_active_tab(ide);
+    assert(first && first->kind == WSAP_ITEM_SEARCH_RESULTS && !strcmp(first->title, "token"));
+    assert(!first->editor && !first->path && ide->active_pane->tab_count == initial + 1);
+    assert(wui_tk_widget_has_focus(first->custom_root->last_child));
+    assert(ide->focus_part == WSAP_FOCUS_SEARCH_RESULTS);
+
+    /* Two tabs can share hits while keeping independent row selections. */
+    press_key(surface, WUI_TK_UI_KEY_DOWN, 0);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    const wsap_project_search_hit *hits = ide->project_hits;
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW, NULL));
+    wsap_tab *second = wsap_ide_active_tab(ide);
+    assert(second != first && second->kind == WSAP_ITEM_SEARCH_RESULTS && hits == ide->project_hits);
+    wsap_ide_nav_step(ide, -1);
+    assert(wsap_ide_active_tab(ide) == first);
+    wsap_ide_nav_step(ide, 1);
+    assert(wsap_ide_active_tab(ide) == second);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+    wsap_tab *source = wsap_ide_active_tab(ide);
+    assert(source->editor && !strcmp(source->path, path));
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&source->editor->cursors);
+    assert(cursor->anchor == 2 && cursor->head == 7);
+    wsap_ide_nav_step(ide, -1);
+    assert(wsap_ide_active_tab(ide) == second);
+    press_key(surface, WUI_TK_UI_KEY_LEFT, 0);
+    press_key(surface, WUI_TK_UI_KEY_LEFT, 0);
+
+    /* Replace the live results and destroy one of the two snapshots. */
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    type_field(surface, query, "x");
+    submit(surface, query);
+    await_results(ide, surface, 1);
+    wsap_ide_close_tab(ide, ide->active_pane, initial + 1, true);
+    wsap_ide_activate_tab(ide, ide->active_pane, initial);
+    assert(wsap_ide_active_tab(ide) == first);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(wsap_ide_active_tab(ide) == source);
+    cursor = wsap_cursors_primary_const(&source->editor->cursors);
+    assert(cursor->anchor == 12 && cursor->head == 17);
+    assert(editor_document_replace(source->editor->doc, 12, 5, "other", 5));
+    wsap_ide_nav_step(ide, -1);
+    assert(wsap_ide_active_tab(ide) == first);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+    cursor = wsap_cursors_primary_const(&source->editor->cursors);
+    assert(wsap_ide_active_tab(ide) == source && cursor->anchor == cursor->head);
+    assert(strstr(ide->toast_text, "match changed"));
+    assert(editor_document_undo(source->editor->doc, NULL));
+    ide->headless = false;
+    assert(wsap_ide_save_session(ide));
+    ide->headless = true;
+    char *session_path = wsap_settings_session_path();
+    char *json = editor_file_read(session_path, NULL);
+    assert(json && strstr(json, "notes.txt") && !strstr(json, "token"));
+    free(session_path);
+    free(json);
+    wsap_ide_close_all_tabs(ide, ide->active_pane);
+    wsap_ide_close_folder(ide, 0);
+}
+
+static void test_large_results_tab(wsap_ide *ide, wui_tk_surface *surface, const char *root)
+{
+    char dir[PATH_MAX], path[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "many-hits");
+    test_mkdir_p(dir);
+    test_path_join(path, sizeof(path), dir, "large.txt");
+    char *rows = malloc(5001 * 5 + 1);
+    assert(rows);
+    for (size_t i = 0; i < 5001; ++i) memcpy(rows + i * 5, "word\n", 5);
+    rows[5001 * 5] = '\0';
+    test_write_string(path, rows);
+    free(rows);
+    wsap_ide_open_folder(ide, dir);
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_SEARCH);
+    wui_tk_input *query = ide->dock_search_input;
+    type_field(surface, query, "word");
+    submit(surface, query);
+    await_results(ide, surface, 5000);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW, NULL));
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    assert(tab && tab->kind == WSAP_ITEM_SEARCH_RESULTS);
+    wui_tk_surface_prepare(surface);
+    wui_tk_widget *list = tab->custom_root->last_child;
+    assert(list && !list->first_child);
+    wui_tk_str label = wui_tk_widget_text(tab->custom_root->first_child);
+    const char *summary = "5000 results in 1 file (truncated)";
+    assert(label.len == strlen(summary) && !memcmp(label.data, summary, label.len));
+    press_key(surface, WUI_TK_UI_KEY_PAGE_DOWN, 0);
+    press_key(surface, WUI_TK_UI_KEY_END, 0);
+    wui_tk_surface_prepare(surface);
+    int scroll = wui_tk_widget_scroll_offset(list).y;
+    assert(scroll > 5000 * 20);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+    wsap_editor_view *editor = wsap_ide_active_editor(ide);
+    assert(editor);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&editor->cursors);
+    assert(cursor->anchor == 4999 * 5 && cursor->head == 4999 * 5 + 4);
+    wsap_ide_nav_step(ide, -1);
+    wui_tk_surface_prepare(surface);
+    assert(wsap_ide_active_tab(ide) == tab && wui_tk_widget_scroll_offset(list).y == scroll);
+    press_key(surface, WUI_TK_UI_KEY_HOME, 0);
+    press_key(surface, WUI_TK_UI_KEY_RIGHT, 0);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(wsap_ide_active_editor(ide) == editor);
+    cursor = wsap_cursors_primary_const(&editor->cursors);
+    assert(cursor->anchor == 0 && cursor->head == 4);
+    wsap_ide_close_all_tabs(ide, ide->active_pane);
+    wsap_ide_close_folder(ide, 0);
 }
 
 static void test_project_search(wsap_ide *ide, wui_tk_surface *surface, const char *root)
@@ -555,6 +690,8 @@ int main(void)
     wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 800});
     wsap_ide_apply_theme(&ide, "One Dark");
     test_dock_focus(&ide, &surface);
+    test_result_tabs(&ide, &surface, root);
+    test_large_results_tab(&ide, &surface, root);
     test_project_search(&ide, &surface, root);
     test_directory_search(&ide, &surface, root);
     test_replace_files(&ide, &surface, root);

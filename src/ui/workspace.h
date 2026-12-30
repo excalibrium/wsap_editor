@@ -48,6 +48,7 @@ typedef enum wsap_item_kind {
     WSAP_ITEM_KEYMAP,
     WSAP_ITEM_GIT_GRAPH,
     WSAP_ITEM_DIAGNOSTICS,
+    WSAP_ITEM_SEARCH_RESULTS,
 } wsap_item_kind;
 
 /* Fixed edge slots precede the slots reserved for floating groups. */
@@ -147,6 +148,7 @@ typedef enum wsap_focus_part {
     WSAP_FOCUS_TERMINAL,
     WSAP_FOCUS_PROJECT_PANEL,
     WSAP_FOCUS_SEARCH_PANEL,
+    WSAP_FOCUS_SEARCH_RESULTS,
     WSAP_FOCUS_GIT_PANEL,
     WSAP_FOCUS_OUTLINE_PANEL,
     WSAP_FOCUS_DEBUG_PANEL,
@@ -872,6 +874,10 @@ bool wsap_ide_record_dock_focus(wsap_ide *ide, wui_tk_widget *widget);
 /* Opens a path relative to the process working directory or an absolute
  * path. Line and byte column are one-based. Zero preserves the location. */
 wsap_tab *wsap_ide_open_file(wsap_ide *ide, const char *path, uint32_t line, uint32_t col);
+
+/* Visits an open buffer or disk file and selects the recorded byte range
+ * when the match is current. A stale match opens at its original location. */
+void wsap_ide_open_search_hit(wsap_ide *ide, const wsap_project_search_hit *hit);
 /* Opens a path in a new adjacent pane, optionally at a UTF-16 location.
  * Leaves the split tree unchanged if the file cannot be opened. */
 wsap_tab *wsap_ide_open_file_beside(wsap_ide *ide, const char *path, const wsap_lsp_position *pos);

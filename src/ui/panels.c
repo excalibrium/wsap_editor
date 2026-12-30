@@ -530,6 +530,7 @@ typedef struct panel_extra_state {
     wsap_search_job *search_job;
     uint64_t search_gen;
     bool search_running;
+    bool open_results_on_finish;
     bool search_cancelling;
     bool search_cancelled;
     bool search_truncated;
@@ -854,6 +855,7 @@ static bool harvest_search_job(wsap_ide *ide, panel_extra_state *ps, bool rebuil
     }
     if (res.cancelled) {
         wsap_search_project_hits_free(res.hits, res.count);
+        ps->open_results_on_finish = false;
         ps->search_cancelled = true;
         if (rebuild) {
             wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
@@ -868,6 +870,7 @@ static bool harvest_search_job(wsap_ide *ide, panel_extra_state *ps, bool rebuil
     uint8_t def_collapsed = ide->project_search_expand_all ? 0u : 1u;
     memset(ps->search_group_collapsed, def_collapsed, sizeof(ps->search_group_collapsed));
     if (!res.ok && res.error[0]) {
+        ps->open_results_on_finish = false;
         wsap_ide_show_toast(ide, res.error, NULL);
     }
     if (rebuild) {
@@ -928,6 +931,11 @@ static uint64_t panel_ticker_tick(wui_tk_widget *widget, uint64_t now_ms)
     panel_extra_state *ps = t->ps;
     wsap_ide *ide = ps->ide;
     (void)harvest_search_job(ide, ps, true);
+    if (ps->open_results_on_finish && !ps->search_running) {
+        ps->open_results_on_finish = false;
+        if (ide->modal_kind == WSAP_MODAL_NONE && ide->focus_part == WSAP_FOCUS_SEARCH_PANEL)
+            wsap_panels_open_search_results(ide);
+    }
     if (ps->git_job && wsap_git_async_is_done(ps->git_job)) finish_git_job(ide, ps);
     if (ps->outline_due_ms == UINT64_MAX) ps->outline_due_ms = now_ms + 150u;
     if (ps->outline_due_ms && ps->outline_due_ms <= now_ms) {
@@ -2392,6 +2400,7 @@ static void clear_project_search(wsap_ide *ide, panel_extra_state *ps)
     /* Let the ticker collect a canceled worker without blocking input. */
     wsap_search_job_cancel(ps->search_job);
     ps->search_gen++;
+    ps->open_results_on_finish = false;
     ps->search_running = false;
     ps->search_cancelling = false;
     ps->search_cancelled = false;
@@ -2690,11 +2699,18 @@ static void set_project_replace(wsap_ide *ide, panel_extra_state *ps, bool open)
     wui_tk_widget_focus(wui_tk_input_widget(ps->inputs[open ? FIELD_REPLACE : FIELD_QUERY]));
 }
 
+bool wsap_panels_project_replace_focused(const wsap_ide *ide)
+{
+    const panel_extra_state *ps = panel_extra_for(ide);
+    return ps && ps->search_replace_open &&
+        wui_tk_widget_has_focus(wui_tk_input_widget(ps->inputs[FIELD_REPLACE]));
+}
+
 void wsap_panels_toggle_project_replace(wsap_ide *ide)
 {
     panel_extra_state *ps = panel_extra_for(ide);
     if (!ps || !ide->dock_search_input) return;
-    if (wui_tk_widget_has_focus(wui_tk_input_widget(ps->inputs[FIELD_REPLACE])))
+    if (wsap_panels_project_replace_focused(ide))
         wui_tk_widget_focus(wui_tk_input_widget(ide->dock_search_input));
     else
         set_project_replace(ide, ps, true);
@@ -2798,6 +2814,7 @@ static void search_cancel_cb(wui_tk_button *btn, void *ud)
         return;
     }
     wsap_search_job_cancel(ps->search_job);
+    ps->open_results_on_finish = false;
     ps->search_cancelling = true;
     wsap_panels_rebuild_for(ide, WSAP_PANEL_SEARCH);
 }
@@ -2874,6 +2891,8 @@ typedef struct search_results_view {
     search_vis_row *rows;
     size_t row_count;
     size_t row_cap;
+    size_t selected_row;
+    bool snapshot;
     size_t hovered_row;
     size_t pressed_row;
     bool pressed;
@@ -2883,7 +2902,7 @@ typedef struct search_results_view {
 
 static bool search_view_hits_valid(const search_results_view *v)
 {
-    return v && v->ide && v->ide->project_hits == v->batch->hits;
+    return v && v->ide && (v->snapshot || v->ide->project_hits == v->batch->hits);
 }
 
 static void search_view_rebuild_rows(search_results_view *v)
@@ -3038,9 +3057,11 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
         float y = pad.top + (float)i * rh - scroll.y;
         bool is_pressed = (v->pressed && i == v->pressed_row);
         bool is_hover = (i == v->hovered_row);
-        if (is_pressed && th) {
+        if ((is_pressed || i == v->selected_row) && th) {
             (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
                                      th->active);
+            if (i == v->selected_row)
+                (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, 2.0f, rh }, th->accent);
         } else if (is_hover && th) {
             (void)wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0.0f, y, bounds.width, rh },
                                      th->hover);
@@ -3146,6 +3167,66 @@ static void search_view_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     (void)wui_tk_canvas_pop_clip(canvas);
 }
 
+static void activate_search_row(search_results_view *view, size_t index)
+{
+    search_vis_row row = view->rows[index];
+    if (view->snapshot) view->selected_row = index;
+    if (row.hit_idx != UINT32_MAX) {
+        wsap_ide_open_search_hit(view->ide, &view->batch->hits[row.hit_idx]);
+        return;
+    }
+    view->collapsed[view->groups[row.group_idx].first_hit_idx] ^= 1;
+    search_view_rebuild_rows(view);
+    wui_tk_widget_invalidate_flags(&view->widget,
+        WUI_TK_WIDGET_INVALIDATE_LAYOUT | WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+static bool search_view_key(search_results_view *view, const wui_tk_key_event *key)
+{
+    if (!view->snapshot || !key->pressed || key->mods || view->selected_row >= view->row_count)
+        return false;
+    wui_tk_widget *widget = &view->widget;
+    float height = panel_row_height(view->ide);
+    float viewport = wui_tk_custom_bounds(widget).height;
+    size_t index = view->selected_row;
+    size_t page = (size_t)fmaxf(1.0f, floorf(viewport / height) - 1.0f);
+    switch (key->key) {
+    case WUI_TK_UI_KEY_HOME: index = 0; break;
+    case WUI_TK_UI_KEY_END: index = view->row_count - 1; break;
+    case WUI_TK_UI_KEY_UP: if (index) --index; break;
+    case WUI_TK_UI_KEY_DOWN: ++index; break;
+    case WUI_TK_UI_KEY_PAGE_UP: index = index > page ? index - page : 0; break;
+    case WUI_TK_UI_KEY_PAGE_DOWN: index += page; break;
+    case WUI_TK_UI_KEY_ENTER:
+        activate_search_row(view, index);
+        return true;
+    case WUI_TK_UI_KEY_LEFT:
+    case WUI_TK_UI_KEY_RIGHT: {
+        search_vis_row row = view->rows[index];
+        bool left = key->key == WUI_TK_UI_KEY_LEFT;
+        if (row.hit_idx != UINT32_MAX) {
+            if (!left) return false;
+            while (index && view->rows[index].hit_idx != UINT32_MAX) --index;
+        } else if (view->collapsed[view->groups[row.group_idx].first_hit_idx] != left) {
+            activate_search_row(view, index);
+            return true;
+        } else if (!left) ++index;
+        break;
+    }
+    default: return false;
+    }
+    if (index >= view->row_count) index = view->row_count - 1;
+    view->selected_row = index;
+    float y = wui_tk_custom_padding(widget).top + (float)index * height;
+    float scroll = wui_tk_custom_scroll_offset(widget).y;
+    if (y < scroll || y + height > scroll + viewport) {
+        float top = y < scroll ? y : y + height - viewport;
+        wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){0, wui_tk_widget_px(widget, top)});
+    }
+    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    return true;
+}
+
 static bool search_view_event(wui_tk_widget *widget, const wui_tk_custom_event *event)
 {
     search_results_view *v = WUI_TK_CONTAINER_OF(widget, search_results_view, widget);
@@ -3155,6 +3236,9 @@ static bool search_view_event(wui_tk_widget *widget, const wui_tk_custom_event *
     wsap_ide *ide = v->ide;
     const wui_tk_ui_event *ev = event->raw;
 
+    if (ev->kind == WUI_TK_EVENT_KEY) return search_view_key(v, &ev->data.key);
+    if (v->snapshot && ev->kind == WUI_TK_EVENT_FOCUS_IN)
+        wsap_ide_record_pane_focus(ide, widget);
     if (ev->kind == WUI_TK_EVENT_POINTER) {
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_SCROLL) {
@@ -3185,6 +3269,7 @@ static bool search_view_event(wui_tk_widget *widget, const wui_tk_custom_event *
             const char *path = (r.hit_idx == UINT32_MAX)
                 ? v->batch->hits[v->groups[r.group_idx].first_hit_idx].path
                 : v->batch->hits[r.hit_idx].path;
+            if (v->snapshot) wui_tk_widget_focus(widget);
             v->pressed = true;
             v->pressed_row = ridx;
             v->started_dnd = begin_file_dnd_candidate(
@@ -3209,18 +3294,7 @@ static bool search_view_event(wui_tk_widget *widget, const wui_tk_custom_event *
 
     if (clicked && ridx < v->row_count && search_view_hits_valid(v) &&
         search_view_row_at(widget, v, event->pos) == ridx) {
-        const search_vis_row r = v->rows[ridx];
-        if (r.hit_idx == UINT32_MAX) {
-            v->collapsed[v->groups[r.group_idx].first_hit_idx] ^= 1;
-            search_view_rebuild_rows(v);
-            wui_tk_widget_invalidate_flags(
-                widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT | WUI_TK_WIDGET_INVALIDATE_PAINT);
-        } else {
-            const wsap_project_search_hit *h = &v->batch->hits[r.hit_idx];
-            if (h->path) {
-                wsap_ide_open_file(ide, h->path, h->line, h->col);
-            }
-        }
+        activate_search_row(v, ridx);
     }
     return true;
 }
@@ -3288,7 +3362,7 @@ static const wui_tk_widget_ops WSAP_SEARCH_RESULTS_OPS = {
     .destroy = search_view_destroy,
 };
 
-static search_results_view *create_search_results_view(wsap_ide *ide, panel_extra_state *ps)
+static search_results_view *create_search_results_view(wsap_ide *ide, panel_extra_state *ps, bool snapshot)
 {
     if (!ide || !ide->project_hits || ide->project_hit_count == 0u) {
         return NULL;
@@ -3315,7 +3389,7 @@ static search_results_view *create_search_results_view(wsap_ide *ide, panel_extr
     /* Pass 2: O(N) counting-sort scatter of hit indices into contiguous per-group spans. */
     uint32_t *ordered = malloc(total_vis * sizeof(*ordered));
     uint32_t *cursors = malloc(gcount * sizeof(*cursors));
-    search_results_view *v = calloc(1u, sizeof(*v));
+    search_results_view *v = calloc(1u, sizeof(*v) + (snapshot ? hcount : 0));
     if (!ordered || !cursors || !v) {
         free(ordered);
         free(cursors);
@@ -3342,7 +3416,8 @@ static search_results_view *create_search_results_view(wsap_ide *ide, panel_extr
     v->ide = ide;
     v->batch = ps->batch;
     ++v->batch->refs;
-    v->collapsed = ps->search_group_collapsed;
+    v->snapshot = snapshot;
+    v->collapsed = snapshot ? (uint8_t *)(v + 1) : ps->search_group_collapsed;
     v->groups = groups;
     v->group_count = gcount;
     v->ordered_hits = ordered;
@@ -3353,7 +3428,68 @@ static search_results_view *create_search_results_view(wsap_ide *ide, panel_extr
     v->widget.impl.owns_storage = true;
     wui_tk_widget_set_class(&v->widget, "ide-scroll-list");
     search_view_rebuild_rows(v);
+    if (!v->row_count) {
+        wui_tk_widget_destroy(&v->widget);
+        return NULL;
+    }
+    v->selected_row = snapshot ? 1u : SIZE_MAX;
+    wui_tk_widget_set_focusable(&v->widget, snapshot);
     return v;
+}
+
+static bool mount_search_results(wui_tk_widget *parent, search_results_view *view, bool truncated)
+{
+    char summary[128];
+    snprintf(summary, sizeof(summary), "%zu result%s in %zu file%s%s",
+             view->total_hits, view->total_hits == 1u ? "" : "s",
+             view->group_count, view->group_count == 1u ? "" : "s",
+             truncated ? " (truncated)" : "");
+    wui_tk_label *count = wui_tk_label_new(parent, summary);
+    wui_tk_widget_set_class(wui_tk_label_widget(count), "ide-panel-summary");
+    if (wui_tk_widget_add_child(parent, &view->widget)) return true;
+    wui_tk_widget_destroy(&view->widget);
+    return false;
+}
+
+wui_tk_widget *wsap_panels_build_search_results(wsap_ide *ide)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps || !ps->submitted_query || !ide->project_hit_count) return NULL;
+    wui_tk_widget *root = wui_tk_column_new(NULL);
+    if (!root) return NULL;
+    wui_tk_widget_set_class(root, "ide-pane-content");
+    search_results_view *view = create_search_results_view(ide, ps, true);
+    if (!view || !mount_search_results(root, view, ps->search_truncated)) {
+        wui_tk_widget_destroy(root);
+        return NULL;
+    }
+    return root;
+}
+
+void wsap_panels_open_search_results(wsap_ide *ide)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    if (!ps->inputs[FIELD_QUERY] || !*wui_tk_input_text(ps->inputs[FIELD_QUERY])) {
+        wsap_panels_open_search(ide, ide->project_search_dir);
+        return;
+    }
+    if (!ps->submitted_query || ps->search_cancelled ||
+        strcmp(ps->submitted_query, wui_tk_input_text(ps->inputs[FIELD_QUERY]))) {
+        wsap_panels_run_project_search(ide);
+        if (!ps->submitted_query) return;
+    }
+    if (ps->search_running) {
+        if (!ps->search_cancelling) ps->open_results_on_finish = true;
+        return;
+    }
+    ps->open_results_on_finish = false;
+    if (!ide->project_hit_count) {
+        wsap_ide_show_toast(ide, "No matches to open", NULL);
+        return;
+    }
+    if (!wsap_ide_open_special_tab(ide, WSAP_ITEM_SEARCH_RESULTS, ps->submitted_query, NULL))
+        wsap_ide_show_toast(ide, "No results available for these filters", NULL);
 }
 
 static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
@@ -3467,7 +3603,7 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
 
-    search_results_view *view = create_search_results_view(ide, ps);
+    search_results_view *view = create_search_results_view(ide, ps, false);
     if (!view) {
         wui_tk_widget *list = wui_tk_column_new(parent);
         wui_tk_widget_set_class(list, "ide-scroll-list");
@@ -3476,19 +3612,8 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         return;
     }
 
-    char summary[128];
-    snprintf(summary, sizeof(summary), "%zu result%s in %zu file%s%s",
-             view->total_hits, view->total_hits == 1u ? "" : "s",
-             view->group_count, view->group_count == 1u ? "" : "s",
-             ps->search_truncated ? " (truncated)" : "");
-    wui_tk_label *count = wui_tk_label_new(parent, summary);
-    wui_tk_widget_set_class(wui_tk_label_widget(count), "ide-panel-summary");
-
-    if (!wui_tk_widget_add_child(parent, &view->widget)) {
-        wui_tk_widget_destroy(&view->widget);
-        return;
-    }
-    assign_left_list(ide, &view->widget, WSAP_PANEL_SEARCH);
+    if (mount_search_results(parent, view, ps->search_truncated))
+        assign_left_list(ide, &view->widget, WSAP_PANEL_SEARCH);
 }
 
 /* Git panel callbacks */
@@ -7488,6 +7613,10 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
         add_svg_btn(ide, hdr, "Open Terminal in Editor Tab", WSAP_ICON_OPEN_IN_TAB,
                     "ide-icon-btn", "Open Terminal in Editor Tab",
                     popout_dock_term_cb, ide, 0u);
+    } else if (active_panel == WSAP_PANEL_SEARCH) {
+        add_svg_btn(ide, hdr, "Open Search Results in Editor Tab", WSAP_ICON_OPEN_IN_TAB,
+                    "ide-icon-btn", "Open Search Results in Editor Tab",
+                    dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW);
     } else if (active_panel == WSAP_PANEL_PROBLEMS) {
         add_svg_btn(ide, hdr, "Open Problems in Editor Tab", WSAP_ICON_OPEN_IN_TAB,
                     "ide-icon-btn", "Open Problems in Editor Tab",
