@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <wui_tk/dpi.h>
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 
@@ -827,6 +828,20 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
         if (scene.ops[i].kind == WUI_TK_OP_PATH) paths++;
     }
     assert(paths >= 1u);
+
+    /* The marks of the change and the error end on one line, clear of the thin bar. */
+    assert(wsap_diff_hunks_add(&view.diff_hunks, 1, 2, WSAP_DIFF_ADDED));
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    int bar_right = view.vbar.track.x + view.vbar.track.width, marks = 0;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        wui_tk_rect2i b = scene.ops[i].bounds_px;
+        if (scene.ops[i].kind != WUI_TK_OP_RECT || b.x < view.vbar.track.x || b.x + b.width >= bar_right) continue;
+        assert(b.x + b.width == bar_right - wui_tk_widget_px(&view.widget, 3));
+        marks++;
+    }
+    assert(marks == 2);
+    wsap_diff_hunks_clear(&view.diff_hunks);
 
     /* Scroll shifts minimap bitmap and bumps minimap_tex_gen. */
     mm_gen0 = view.minimap_tex_gen;

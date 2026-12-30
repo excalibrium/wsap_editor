@@ -2171,7 +2171,8 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
               view->scrollbar_lane,
               bounds.height - (view->hbar.track.width ? view->scrollbar_lane : 0),
           };
-    int tx = lane.x;
+    /* All marks end here, one pixel before the thin bar at rest. */
+    int right = lane.x + lane.width - editor_px(view, 3);
     int ty = lane.y;
     int tick = editor_px(view, 2);
     int track_h = lane.height;
@@ -2179,7 +2180,6 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
         return;
     }
 
-    /* Git diff hunk bands along the inner edge of the vertical scrollbar lane. */
     if (nh > 512u) nh = 512u;
     for (size_t i = 0u; i < nh; i++) {
         const struct wsap_diff_hunk *h = &view->diff_hunks.items[i];
@@ -2191,11 +2191,10 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
         if (y0 + hh > ty + track_h) hh = ty + track_h - y0;
         if (hh <= 0) continue;
         wui_tk_color dc = diff_color(th, h->kind);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 1), y0, tick, hh },
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ right - tick, y0, tick, hh },
                           wui_tk_color_scale_alpha(dc, 0.78f));
     }
 
-    /* Search match ticks centered in the scrollbar lane. */
     if (nm > 512u) nm = 512u;
     for (size_t i = 0u; i < nm; i++) {
         uint32_t mline = 0u;
@@ -2207,7 +2206,7 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
         wui_tk_color mc = (i == view->search_active_index)
             ? th->find_active
             : wui_tk_color_scale_alpha(th->warning, 0.72f);
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 3), my, editor_px(view, 4), tick }, mc);
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ right - editor_px(view, 4), my, editor_px(view, 4), tick }, mc);
     }
 
     /* Diagnostic severity ticks drawn last so errors remain legible over hunk bands. */
@@ -2229,7 +2228,7 @@ static void draw_overview_ruler(wui_tk_paint_context *paint,
                         : th->hint;
         float alpha = (d.severity == EDITOR_SEVERITY_ERROR || d.severity == EDITOR_SEVERITY_WARNING)
             ? 0.92f : 0.65f;
-        wui_tk_paint_rect(paint, (wui_tk_rect2i){ tx + editor_px(view, 4), dy, editor_px(view, 5), tick },
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){ right - editor_px(view, 5), dy, editor_px(view, 5), tick },
                           wui_tk_color_scale_alpha(dc, alpha));
     }
 }
