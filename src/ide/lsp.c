@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #else
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
 #endif
 
 #include "ide/lsp.h"
@@ -314,15 +315,14 @@ static void flush_out(wsap_lsp_client *client)
     struct pollfd pfd = { .fd = client->stdin_fd, .events = POLLOUT };
     if (poll(&pfd, 1, 0) <= 0)
         return;
-    /* Stop before write if the pipe closed to avoid raising SIGPIPE. */
     if (pfd.revents & (POLLERR | POLLHUP)) {
         client->alive = false;
         return;
     }
     while (client->out_pos < client->out_buf.len) {
-        ssize_t nw = write(client->stdin_fd,
-                           client->out_buf.data + client->out_pos,
-                           client->out_buf.len - client->out_pos);
+        ssize_t nw = wsap_ide_write_pipe(client->stdin_fd,
+                                         client->out_buf.data + client->out_pos,
+                                         client->out_buf.len - client->out_pos);
         if (nw > 0) {
             client->out_pos += (size_t)nw;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {

@@ -3,6 +3,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,6 +45,32 @@ static inline bool wsap_ide_pipe_cloexec(int fds[2])
         return false;
     }
     return true;
+#endif
+}
+
+/* Writes to a pipe. If its reader is gone, fails with EPIPE and raises no
+ * SIGPIPE, which would end the editor. On macOS, define _DARWIN_C_SOURCE. */
+static inline ssize_t wsap_ide_write_pipe(int fd, const void *data, size_t size)
+{
+#ifdef F_SETNOSIGPIPE
+    (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+    return write(fd, data, size);
+#else
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    bool masked = pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0;
+    ssize_t written = write(fd, data, size);
+    int error = errno;
+    if (masked) {
+        int signal_number;
+        /* Take the signal of this write before it can arrive. */
+        if (written < 0 && error == EPIPE && !sigpending(&pending) && sigismember(&pending, SIGPIPE) == 1)
+            (void)sigwait(&blocked, &signal_number);
+        (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    }
+    errno = error;
+    return written;
 #endif
 }
 

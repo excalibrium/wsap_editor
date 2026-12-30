@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "ide/lsp.h"
+#include "ide/proc_internal.h"
 #include "../test_support.h"
 
 static bool read_frame(FILE *in, char **out_body, size_t *out_len)
@@ -527,6 +528,17 @@ static void test_watched_files(const char *self_exe, const char *root, const cha
     wsap_lsp_destroy(client);
 }
 
+/* A server can end between the check of its pipe and the write. */
+static void test_closed_pipe(void)
+{
+    int fds[2];
+    assert(wsap_ide_pipe_cloexec(fds));
+    assert(wsap_ide_write_pipe(fds[1], "a", 1) == 1);
+    close(fds[0]);
+    assert(wsap_ide_write_pipe(fds[1], "b", 1) < 0 && errno == EPIPE);
+    close(fds[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
@@ -541,6 +553,7 @@ int main(int argc, char **argv)
     char self_exe[PATH_MAX];
     assert(realpath(argv[0], self_exe) != NULL);
 
+    test_closed_pipe();
     test_uri_conversion();
     test_document_highlight_request(self_exe, root, change_log, true);
     test_document_highlight_request(self_exe, root, change_log, false);

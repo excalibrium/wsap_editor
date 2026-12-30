@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #else
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #endif
 
 #include "ide/git.h"
@@ -281,7 +282,7 @@ static bool run_git_cli_workdir(const char *workdir,
             break;
         }
         if (in_open && in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t nw = write(in_pipe[1], stdin_data + in_pos, stdin_len - in_pos);
+            ssize_t nw = wsap_ide_write_pipe(in_pipe[1], stdin_data + in_pos, stdin_len - in_pos);
             if (nw > 0) {
                 in_pos += (size_t)nw;
                 if (in_pos >= stdin_len) {
