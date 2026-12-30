@@ -665,6 +665,7 @@ static void load_marked(struct editor_document *doc, struct wsap_cursors *cursor
         if (*c != '|') plain[used++] = *c;
         else at[carets++] = used;
     }
+    assert(carets);
     assert(editor_document_replace(doc, 0, total, plain, used));
     editor_document_break_undo(doc);
     free(plain);
