@@ -222,6 +222,18 @@ static void test_retained_query(wsap_ide *ide, wui_tk_surface *surface, const ch
     submit(surface, query);
     await_results(ide, surface, 1);
     assert(ide->project_hits[0].len == strlen(long_query));
+    assert(strlen(ide->project_hits[0].preview) < strlen(long_query));
+    wsap_ide_open_search_hit(ide, &ide->project_hits[0]);
+    wsap_editor_view *view = wsap_ide_active_editor(ide);
+    assert(view);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&view->cursors);
+    assert(cursor->anchor == 0 && cursor->head == strlen(long_query));
+    assert(editor_document_replace(view->doc, strlen(long_query) - 1, 1, "y", 1));
+    wsap_ide_open_search_hit(ide, &ide->project_hits[0]);
+    cursor = wsap_cursors_primary_const(&view->cursors);
+    assert(cursor->anchor == cursor->head && strstr(ide->toast_text, "match changed"));
+    assert(editor_document_undo(view->doc, NULL));
+    wsap_ide_close_tab(ide, ide->active_pane, ide->active_pane->active_index, true);
     test_write_string(path, "xxxx xxxx\nxxxxZ");
     wsap_modals_open(ide, WSAP_MODAL_FILE_FINDER);
     wui_tk_ui_event text = wui_tk_ui_event_text("xxxx", 4, 1);
