@@ -94,6 +94,7 @@ typedef struct wsap_git_commit_info {
     int64_t timestamp;
     uint8_t parent_count;
     char parent_hashes[4][41];
+    char *body; /* Optional search text omitted from the graph. */
     wsap_git_shortstat shortstat;
 } wsap_git_commit_info;
 
@@ -327,7 +328,24 @@ wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
                                    wsap_git_commit_info **out_commits,
                                    size_t *out_count);
 
-/* Releases an array of commits returned by wsap_git_list_commits. */
+/* Optional history constraints. All inputs are borrowed for the walk. A NULL
+ * head selects HEAD. A non-NULL head is a full commit ID. A non-NULL path
+ * selects the first-parent history of that file, following detected renames. */
+typedef struct wsap_git_history_query {
+    const char *head;
+    const char *path;
+    bool (*cancelled)(void *data);
+    void *data;
+} wsap_git_history_query;
+
+/* Returns up to max_count commits and includes message bodies when query is
+ * supplied. Cancellation returns the completed prefix. A path missing from
+ * the starting tree yields no rows. Free the array with wsap_git_commits_free. */
+wsap_git_err wsap_git_read_history(wsap_git *repo, const wsap_git_history_query *query,
+                                   size_t max_count, wsap_git_commit_info **out_commits,
+                                   size_t *out_count);
+
+/* Releases an array from wsap_git_list_commits or wsap_git_read_history. */
 void wsap_git_commits_free(wsap_git_commit_info *commits, size_t count);
 
 /* Count changed lines against the first parent, or the empty tree for a root.

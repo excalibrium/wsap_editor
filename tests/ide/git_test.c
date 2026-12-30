@@ -82,6 +82,70 @@ static size_t count_patch_hunks(wsap_git *repo, const char *path, bool staged)
     return count;
 }
 
+static bool cancel_after_first(void *data)
+{
+    unsigned *calls = data;
+    return ++*calls > 1;
+}
+
+static void test_file_history(const char *root)
+{
+    char dir[PATH_MAX], file[PATH_MAX], other[PATH_MAX], old_head[41];
+    test_path_join(dir, sizeof(dir), root, "file-history");
+    test_path_join(file, sizeof(file), dir, "old.c");
+    test_path_join(other, sizeof(other), dir, "other.c");
+    test_mkdir_p(dir);
+    test_git_init(dir);
+    wsap_git *repo = NULL;
+    assert(wsap_git_open(dir, &repo) == WSAP_GIT_OK);
+    test_write_string(other, "original\n");
+    assert(wsap_git_stage_all(repo) == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Unrelated", false, NULL) == WSAP_GIT_OK);
+    test_write_string(file, "original\n");
+    assert(wsap_git_stage_all(repo) == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Create\n\nBody with café", false, old_head) == WSAP_GIT_OK);
+    test_run_tool(dir, (const char *const[]){ "git", "mv", "old.c", "new.c", NULL });
+    assert(wsap_git_commit(repo, "Rename", false, NULL) == WSAP_GIT_OK);
+    test_path_join(file, sizeof(file), dir, "new.c");
+    test_write_string(file, "updated\n");
+    assert(wsap_git_stage_all(repo) == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Edit", false, NULL) == WSAP_GIT_OK);
+    test_write_string(other, "unrelated\n");
+    assert(wsap_git_stage_all(repo) == WSAP_GIT_OK);
+    assert(wsap_git_commit(repo, "Other edit", false, NULL) == WSAP_GIT_OK);
+
+    wsap_git_history_query query = {.path = "new.c"};
+    wsap_git_commit_info *rows = NULL;
+    size_t count = 0;
+    assert(wsap_git_read_history(repo, &query, 10, &rows, &count) == WSAP_GIT_OK);
+    assert(count == 3 && !strcmp(rows[0].summary, "Edit"));
+    assert(!strcmp(rows[1].summary, "Rename") && !strcmp(rows[2].hash, old_head));
+    assert(!strcmp(rows[2].author, "Test User") && !strcmp(rows[2].body, "Body with café"));
+    wsap_git_commits_free(rows, count);
+
+    assert(wsap_git_read_history(repo, &query, 1, &rows, &count) == WSAP_GIT_OK);
+    assert(count == 1 && !strcmp(rows[0].summary, "Edit"));
+    wsap_git_commits_free(rows, count);
+    query.path = "old.c";
+    assert(wsap_git_read_history(repo, &query, 10, &rows, &count) == WSAP_GIT_OK);
+    assert(!count && !rows);
+    query.head = old_head;
+    assert(wsap_git_read_history(repo, &query, 10, &rows, &count) == WSAP_GIT_OK);
+    assert(count == 1 && !strcmp(rows[0].hash, old_head));
+    wsap_git_commits_free(rows, count);
+    query.path = "../outside";
+    assert(wsap_git_read_history(repo, &query, 10, &rows, &count) == WSAP_GIT_ERR_INVALID);
+    query.path = NULL;
+    query.head = "main";
+    assert(wsap_git_read_history(repo, &query, 10, &rows, &count) == WSAP_GIT_ERR_INVALID);
+    unsigned calls = 0;
+    query = (wsap_git_history_query){.cancelled = cancel_after_first, .data = &calls};
+    assert(wsap_git_read_history(repo, &query, 10, &rows, &count) == WSAP_GIT_OK);
+    assert(calls == 2 && count == 1 && !strcmp(rows[0].summary, "Other edit"));
+    wsap_git_commits_free(rows, count);
+    wsap_git_close(repo);
+}
+
 static void test_file_diff(const char *root)
 {
     char dir[PATH_MAX], file[PATH_MAX];
@@ -182,6 +246,7 @@ int main(void)
 {
 #ifndef WSAP_HAS_LIBGIT2
     assert(wsap_git_init() == WSAP_GIT_ERR_UNSUPPORTED);
+    assert(wsap_git_read_history(NULL, NULL, 1, NULL, NULL) == WSAP_GIT_ERR_UNSUPPORTED);
     printf("PASS: git stub test (libgit2 disabled)\n");
     return 0;
 #else
@@ -329,6 +394,7 @@ int main(void)
     assert(wsap_git_list_commits(repo, 10, &commits, &ccount) == WSAP_GIT_OK);
     assert(ccount == 2);
     assert(strcmp(commits[0].summary, "Second commit") == 0);
+    assert(!commits[0].body);
     assert(commits[0].parent_count == 1);
     assert(strcmp(commits[0].parent_hashes[0], h1) == 0);
     assert(strcmp(commits[1].summary, "Initial commit") == 0);
@@ -492,6 +558,7 @@ int main(void)
     assert(!change.files[0].sides[1].length && !change.omitted_files);
     wsap_diff_clear(&change);
 
+    test_file_history(root);
     test_file_diff(root);
 
     wsap_git_close(repo);

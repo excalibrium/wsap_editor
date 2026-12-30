@@ -3073,6 +3073,7 @@ void wsap_git_graph_view_set_commits(wsap_git_graph_view *v,
         }
         for (size_t i = 0; i < count; ++i) {
             copy[i] = commits[i];
+            copy[i].body = NULL;
             copy[i].author = dup_cstr(commits[i].author);
             copy[i].summary = dup_cstr(commits[i].summary);
             if ((commits[i].author && !copy[i].author) ||

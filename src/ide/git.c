@@ -479,6 +479,7 @@ void wsap_git_commits_free(wsap_git_commit_info *commits, size_t count)
     for (size_t i = 0; i < count; i++) {
         free(commits[i].author);
         free(commits[i].summary);
+        free(commits[i].body);
     }
     free(commits);
 }
@@ -2166,83 +2167,164 @@ wsap_git_err wsap_git_delete_branch(wsap_git *repo, const char *name,
     return WSAP_GIT_OK;
 }
 
-wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
-                                   wsap_git_commit_info **out_commits,
+static bool read_commit_info(wsap_git_commit_info *info, git_commit *commit, bool searchable)
+{
+    *info = (wsap_git_commit_info){0};
+    const git_oid *id = git_commit_id(commit);
+    git_oid_tostr(info->hash, sizeof(info->hash), id);
+    git_oid_tostr(info->short_hash, 8, id);
+    const git_signature *author = git_commit_author(commit);
+    info->author = dup_str(author && author->name ? author->name : "");
+    info->summary = commit_summary_dup(commit);
+    const char *body = searchable ? git_commit_body(commit) : NULL;
+    if (body && *body) info->body = dup_str(body);
+    info->timestamp = git_commit_time(commit);
+    unsigned parents = git_commit_parentcount(commit);
+    info->parent_count = (uint8_t)(parents < 4 ? parents : 4);
+    for (unsigned i = 0; i < info->parent_count; i++)
+        git_oid_tostr(info->parent_hashes[i], sizeof(info->parent_hashes[i]),
+                      git_commit_parent_id(commit, i));
+    return info->author && info->summary && (!body || !*body || info->body);
+}
+
+/* A missing entry in the parent can be an addition or a rename. Only that
+ * boundary needs a tree diff and similarity detection. */
+static int follow_rename(git_repository *repo, git_tree *base, git_tree *tree,
+                         char **path, bool *stop)
+{
+    git_diff *diff = NULL;
+    int rc = git_diff_tree_to_tree(&diff, repo, base, tree, NULL);
+    git_diff_find_options options;
+    if (!rc) rc = git_diff_find_options_init(&options, GIT_DIFF_FIND_OPTIONS_VERSION);
+    if (!rc) {
+        options.flags = GIT_DIFF_FIND_RENAMES;
+        rc = git_diff_find_similar(diff, &options);
+    }
+    *stop = true;
+    for (size_t i = 0; !rc && i < git_diff_num_deltas(diff); ++i) {
+        const git_diff_delta *d = git_diff_get_delta(diff, i);
+        if (d->status != GIT_DELTA_RENAMED || strcmp(d->new_file.path, *path)) continue;
+        char *old_path = dup_str(d->old_file.path);
+        if (!old_path) {
+            rc = GIT_ERROR;
+            break;
+        }
+        free(*path);
+        *path = old_path;
+        *stop = false;
+        break;
+    }
+    git_diff_free(diff);
+    return rc;
+}
+
+static int touches_file(git_repository *repo, git_commit *commit, char **path,
+                        bool *changed, bool *stop)
+{
+    git_tree *tree = NULL, *base = NULL;
+    git_tree_entry *now = NULL, *before = NULL;
+    git_commit *parent = NULL;
+    int rc = git_commit_tree(&tree, commit);
+    if (!rc) rc = git_tree_entry_bypath(&now, tree, *path);
+    if (rc == GIT_ENOTFOUND) {
+        *changed = false;
+        *stop = true;
+        rc = 0;
+    } else if (!rc && git_commit_parentcount(commit)) {
+        rc = git_commit_parent(&parent, commit, 0);
+        if (!rc) rc = git_commit_tree(&base, parent);
+        if (!rc) {
+            rc = git_tree_entry_bypath(&before, base, *path);
+            if (!rc) {
+                *changed = !git_oid_equal(git_tree_entry_id(now), git_tree_entry_id(before)) ||
+                           git_tree_entry_filemode(now) != git_tree_entry_filemode(before);
+            } else if (rc == GIT_ENOTFOUND) {
+                rc = follow_rename(repo, base, tree, path, stop);
+            }
+        }
+    }
+    git_tree_entry_free(before);
+    git_tree_entry_free(now);
+    git_commit_free(parent);
+    git_tree_free(base);
+    git_tree_free(tree);
+    return rc;
+}
+
+wsap_git_err wsap_git_read_history(wsap_git *repo, const wsap_git_history_query *query,
+                                   size_t max_count, wsap_git_commit_info **out_commits,
                                    size_t *out_count)
 {
-    if (!repo || !out_commits || !out_count)
-        return WSAP_GIT_ERR_INVALID;
+    if (!repo || !out_commits || !out_count) return WSAP_GIT_ERR_INVALID;
     *out_commits = NULL;
     *out_count = 0;
-    if (max_count == 0)
-        return WSAP_GIT_OK;
+    if (!max_count) return WSAP_GIT_OK;
+    if (max_count > SIZE_MAX / sizeof(wsap_git_commit_info)) return WSAP_GIT_ERR_INVALID;
+    const char *file = query ? query->path : NULL;
+    git_oid oid;
+    if ((file && !is_safe_relpath(file)) || (query && query->head &&
+        (strlen(query->head) != 40 || git_oid_fromstr(&oid, query->head)))) return WSAP_GIT_ERR_INVALID;
 
+    char *path = file ? dup_str(file) : NULL;
+    if (file && !path) return WSAP_GIT_ERR_NOMEM;
     git_revwalk *walk = NULL;
     int rc = git_revwalk_new(&walk, repo->repo);
-    if (rc != 0)
-        return git2_err(repo, rc);
-
-    git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);
-    rc = git_revwalk_push_head(walk);
-    if (rc != 0) {
-        git_revwalk_free(walk);
-        return git2_err(repo, rc);
-    }
-
+    if (!rc) rc = path ? git_revwalk_simplify_first_parent(walk)
+                       : git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);
+    if (!rc) rc = query && query->head ? git_revwalk_push(walk, &oid) : git_revwalk_push_head(walk);
     wsap_git_commit_info *arr = NULL;
-    size_t count = 0;
-    size_t cap = 0;
-    git_oid oid;
-
-    while (count < max_count && (rc = git_revwalk_next(&oid, walk)) == 0) {
-        git_commit *c = NULL;
-        if (git_commit_lookup(&c, repo->repo, &oid) != 0)
+    size_t count = 0, cap = 0;
+    wsap_git_err error = WSAP_GIT_OK;
+    bool stop = false;
+    while (!rc && !stop && count < max_count) {
+        if (query && query->cancelled && query->cancelled(query->data)) break;
+        rc = git_revwalk_next(&oid, walk);
+        if (rc) break;
+        git_commit *commit = NULL;
+        rc = git_commit_lookup(&commit, repo->repo, &oid);
+        bool changed = true;
+        if (!rc && path) rc = touches_file(repo->repo, commit, &path, &changed, &stop);
+        if (rc || !changed) {
+            git_commit_free(commit);
             continue;
+        }
         if (count == cap) {
-            size_t next_cap = cap ? cap * 2 : 16;
-            if (next_cap > max_count)
-                next_cap = max_count;
-            wsap_git_commit_info *next = realloc(arr, next_cap * sizeof(*next));
-            if (!next) {
-                git_commit_free(c);
-                git_revwalk_free(walk);
-                wsap_git_commits_free(arr, count);
-                return WSAP_GIT_ERR_NOMEM;
+            size_t next = cap ? cap * 2 : 16;
+            if (next > max_count) next = max_count;
+            wsap_git_commit_info *grown = realloc(arr, next * sizeof(*arr));
+            if (!grown) {
+                git_commit_free(commit);
+                error = WSAP_GIT_ERR_NOMEM;
+                break;
             }
-            arr = next;
-            cap = next_cap;
+            arr = grown;
+            cap = next;
         }
-        wsap_git_commit_info *info = &arr[count];
-        memset(info, 0, sizeof(*info));
-        git_oid_tostr(info->hash, sizeof(info->hash), &oid);
-        git_oid_tostr(info->short_hash, 8, &oid);
-        const git_signature *author = git_commit_author(c);
-        info->author = dup_str(author && author->name ? author->name : "");
-        info->summary = commit_summary_dup(c);
-        info->timestamp = git_commit_time(c);
-        unsigned int pc = git_commit_parentcount(c);
-        if (pc > 4)
-            pc = 4;
-        info->parent_count = (uint8_t)pc;
-        for (unsigned int pi = 0; pi < pc; pi++) {
-            const git_oid *poid = git_commit_parent_id(c, pi);
-            if (poid)
-                git_oid_tostr(info->parent_hashes[pi], 41, poid);
+        bool ok = read_commit_info(&arr[count++], commit, query != NULL);
+        git_commit_free(commit);
+        if (!ok) {
+            error = WSAP_GIT_ERR_NOMEM;
+            break;
         }
-        git_commit_free(c);
-        if (!info->author || !info->summary) {
-            git_revwalk_free(walk);
-            wsap_git_commits_free(arr, count + 1);
-            return WSAP_GIT_ERR_NOMEM;
-        }
-        count++;
     }
-
+    if (rc && rc != GIT_ITEROVER) error = git2_err(repo, rc);
     git_revwalk_free(walk);
+    free(path);
+    if (error != WSAP_GIT_OK) {
+        wsap_git_commits_free(arr, count);
+        return error;
+    }
     *out_commits = arr;
     *out_count = count;
     set_err(repo, NULL);
     return WSAP_GIT_OK;
+}
+
+wsap_git_err wsap_git_list_commits(wsap_git *repo, size_t max_count,
+                                   wsap_git_commit_info **out_commits,
+                                   size_t *out_count)
+{
+    return wsap_git_read_history(repo, NULL, max_count, out_commits, out_count);
 }
 
 wsap_git_err wsap_git_resolve_commit(wsap_git *repo, const char *hash, char full[41])
@@ -2687,6 +2769,9 @@ wsap_git_err wsap_git_delete_branch(wsap_git *r, const char *n, bool f)
 { (void)r; (void)n; (void)f; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_list_commits(wsap_git *r, size_t m, wsap_git_commit_info **o, size_t *c)
 { (void)r; (void)m; if (o) *o = NULL; if (c) *c = 0; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_read_history(wsap_git *r, const wsap_git_history_query *q, size_t m,
+                                   wsap_git_commit_info **o, size_t *c)
+{ (void)q; return wsap_git_list_commits(r, m, o, c); }
 wsap_git_err wsap_git_commit_shortstat(wsap_git *r, const char *h, wsap_git_shortstat *s)
 { (void)r; (void)h; if (s) *s = (wsap_git_shortstat){0}; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_resolve_commit(wsap_git *r, const char *h, char f[41])
