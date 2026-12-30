@@ -175,11 +175,19 @@ void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text);
  * changed. Returns false on allocation failure. */
 bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len);
 
-/* For a bound text, reports a half-open line range covering all text or
- * token changes since revision. Includes shifted lines. Returns false when
- * the caller must drop the whole cache, including after a language change. */
+/* Lines before first retain their tokens and positions. The unchanged
+ * suffix starts at old_after in the previous text and new_after now. */
+struct wsap_syntax_change {
+    uint32_t first;
+    uint32_t old_after;
+    uint32_t new_after;
+};
+
+/* Reports the text and token changes since revision for a bound text.
+ * Returns false when the caller must discard the whole cache, including
+ * after a language change. */
 bool wsap_syntax_changed_lines(struct wsap_syntax *syn, uint64_t revision,
-                                uint32_t *first, uint32_t *after);
+                               struct wsap_syntax_change *change);
 
 /* Emits sorted syntax tokens for one line into out_toks (up to max_toks).
  * line_start is the byte offset of the line inside the parsed buffer; line_len

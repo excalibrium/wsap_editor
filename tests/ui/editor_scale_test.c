@@ -1179,6 +1179,19 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     struct editor_line line;
     assert(editor_text_line(text, 4, &line));
     check_repaint(&view, &surface);
+    /* Move cached tokens across the end of the slot table in both
+     * directions. The inserted comment also changes token colors. */
+    view.scroll_y_lines = 251;
+    struct editor_line middle;
+    assert(editor_text_line(text, 254, &middle));
+    check_repaint(&view, &surface);
+    const char comment[] = "/*\r\nline\n*/\n";
+    assert(editor_document_insert(doc, middle.start, comment, sizeof(comment) - 1));
+    check_repaint(&view, &surface);
+    assert(editor_document_delete(doc, middle.start, sizeof(comment) - 1));
+    check_repaint(&view, &surface);
+    view.scroll_y_lines = 0;
+    check_repaint(&view, &surface);
     assert(editor_document_insert(doc, line.start, "/*", 2));
     check_repaint(&view, &surface);
     assert(editor_document_delete(doc, line.start, 2));

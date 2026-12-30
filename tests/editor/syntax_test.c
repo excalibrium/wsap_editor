@@ -1176,7 +1176,7 @@ static void test_adjacent_edits(void)
     check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
     for (unsigned batch = 0; batch < 6; ++batch) {
         uint64_t revision = editor_text_revision(text);
-        uint32_t first, after;
+        struct wsap_syntax_change change;
         for (unsigned i = 0; i < 32; ++i) {
             switch (batch) {
             case 0: assert(editor_text_insert(text, 4 + i, "q", 1)); break;
@@ -1187,8 +1187,8 @@ static void test_adjacent_edits(void)
             case 5: assert(editor_text_replace(text, 4 + i * 2, 1, "q_", 2)); break;
             }
         }
-        assert(wsap_syntax_changed_lines(syn, revision, &first, &after));
-        assert(first == 0 && after >= 1);
+        assert(wsap_syntax_changed_lines(syn, revision, &change));
+        assert(change.first == 0 && change.new_after >= 1);
         check_c_document(syn, text);
     }
     wsap_syntax_destroy(syn);
@@ -1203,21 +1203,29 @@ static void test_syntax_change_ranges(void)
     assert(syn && text && editor_text_set(text, src, strlen(src)));
     wsap_syntax_bind(syn, text);
     uint64_t rev = editor_text_revision(text);
-    uint32_t first, after;
-    assert(!wsap_syntax_changed_lines(syn, rev, &first, &after));
+    struct wsap_syntax_change change;
+    assert(!wsap_syntax_changed_lines(syn, rev, &change));
     assert(editor_text_insert(text, 7, "/*", 2));
-    assert(wsap_syntax_changed_lines(syn, rev, &first, &after));
-    assert(first == 1 && after == 4);
+    assert(wsap_syntax_changed_lines(syn, rev, &change));
+    assert(change.first == 1 && change.new_after == 4);
     rev = editor_text_revision(text);
     assert(editor_text_replace(text, 7, 2, "  ", 2));
-    assert(wsap_syntax_changed_lines(syn, rev, &first, &after));
-    assert(first == 1 && after == 4);
+    assert(wsap_syntax_changed_lines(syn, rev, &change));
+    assert(change.first == 1 && change.new_after == 4);
     rev = editor_text_revision(text);
     assert(editor_text_delete(text, 7, 2));
-    assert(wsap_syntax_changed_lines(syn, rev, &first, &after));
-    assert(first == 1 && after == 2);
+    assert(wsap_syntax_changed_lines(syn, rev, &change));
+    assert(change.first == 1 && change.new_after == 2 && change.old_after == 2);
+    rev = editor_text_revision(text);
+    assert(editor_text_insert(text, 7, "/*\n", 3));
+    assert(wsap_syntax_changed_lines(syn, rev, &change));
+    assert(change.first == 1 && change.old_after == 4 && change.new_after == 5);
+    rev = editor_text_revision(text);
+    assert(editor_text_delete(text, 7, 3));
+    assert(wsap_syntax_changed_lines(syn, rev, &change));
+    assert(change.first == 1 && change.old_after == 5 && change.new_after == 4);
     assert(editor_text_set(text, src, strlen(src)));
-    assert(!wsap_syntax_changed_lines(syn, rev, &first, &after));
+    assert(!wsap_syntax_changed_lines(syn, rev, &change));
     wsap_syntax_set_lang(syn, WSAP_LANG_PLAIN);
     assert(wsap_syntax_folds(syn, NULL, 0) == 0);
     assert(editor_text_insert(text, 7, "{\r\n}\n", 4));

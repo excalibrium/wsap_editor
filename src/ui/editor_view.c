@@ -670,9 +670,10 @@ static bool other_rows_unchanged(const wsap_editor_view *view, const struct edit
 {
     if (!row->valid || row->layout != layout) return false;
     if (row->revision == revision) return true;
-    uint32_t first, after;
-    return wsap_syntax_changed_lines(view->syntax, row->revision, &first, &after) &&
-           first == primary_line && after == primary_line + 1;
+    struct wsap_syntax_change change;
+    return wsap_syntax_changed_lines(view->syntax, row->revision, &change) &&
+           change.first == primary_line && change.new_after == primary_line + 1 &&
+           change.old_after == change.new_after;
 }
 
 static void pc_reset_batches(struct wsap_editor_paint_cache *pc)
@@ -882,20 +883,41 @@ static bool printable_line(struct wsap_editor_paint_cache *pc, const struct edit
     return true;
 }
 
+static void shift_token_slots(struct wsap_editor_paint_cache *pc, struct wsap_syntax_change change)
+{
+    /* A moved line can occupy another line's old slot, including across
+     * the end of the table. Transfer each pool allocation at most once. */
+    struct wsap_tok_cache_slot old[WSAP_TOK_CACHE_SLOTS];
+    memcpy(old, pc->tok_slots, sizeof(old));
+    memset(pc->tok_slots, 0, sizeof(old));
+    for (size_t i = 0; i < WSAP_TOK_CACHE_SLOTS; ++i) {
+        struct wsap_tok_cache_slot slot = old[i];
+        if (slot.gen != pc->tok_gen || slot.line_idx == UINT32_MAX) continue;
+        if (slot.line_idx >= change.first) {
+            if (slot.line_idx < change.old_after) continue;
+            slot.line_idx = slot.line_idx - change.old_after + change.new_after;
+        }
+        pc->tok_slots[slot.line_idx & WSAP_TOK_CACHE_MASK] = slot;
+    }
+}
+
 static void update_token_cache(wsap_editor_view *view, struct wsap_editor_paint_cache *pc,
                                enum wsap_lang lang, uint64_t doc_rev)
 {
-    uint32_t first, after;
-    if (!view->decor && pc->tok_rev != UINT64_MAX && pc->tok_lang == lang &&
-        wsap_syntax_changed_lines(view->syntax, pc->tok_text_rev, &first, &after) &&
-        after - first < WSAP_TOK_CACHE_SLOTS) {
-        for (uint32_t i = first; i < after; ++i) {
+    struct wsap_syntax_change change;
+    if (view->decor || pc->tok_rev == UINT64_MAX || pc->tok_lang != lang ||
+        !wsap_syntax_changed_lines(view->syntax, pc->tok_text_rev, &change)) {
+        reset_token_pool(pc);
+    } else if (change.old_after != change.new_after) {
+        shift_token_slots(pc, change);
+    } else if (change.new_after - change.first >= WSAP_TOK_CACHE_SLOTS) {
+        reset_token_pool(pc);
+    } else {
+        for (uint32_t i = change.first; i < change.new_after; ++i) {
             struct wsap_tok_cache_slot *slot = &pc->tok_slots[i & WSAP_TOK_CACHE_MASK];
             if (slot->line_idx == i)
                 slot->line_idx = UINT32_MAX;
         }
-    } else {
-        reset_token_pool(pc);
     }
     pc->tok_rev = doc_rev;
     pc->tok_lang = lang;
@@ -2588,12 +2610,14 @@ static void draw_minimap(wui_tk_paint_context *paint,
             }
 
             uint32_t begin = 0, end = draw_rows;
-            uint32_t first, after;
+            struct wsap_syntax_change change;
             if (layout_match && same_text && !delta) {
                 end = 0;
             } else if (layout_match && !same_text && !delta &&
                        view->minimap_cache_rev != UINT64_MAX &&
-                       wsap_syntax_changed_lines(view->syntax, pc->minimap_text_rev, &first, &after)) {
+                       wsap_syntax_changed_lines(view->syntax, pc->minimap_text_rev, &change)) {
+                uint32_t first = change.first;
+                uint32_t after = change.old_after == change.new_after ? change.new_after : UINT32_MAX;
                 begin = first > start_line ? first - start_line : 0;
                 if (after <= start_line) end = 0;
                 else if (after - start_line < end) end = after - start_line;

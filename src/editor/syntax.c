@@ -31,7 +31,7 @@ struct wsap_syntax {
     const struct editor_text *source;
     struct editor_text *owned;
     uint64_t revision, previous_revision;
-    uint32_t changed_first, changed_after;
+    struct wsap_syntax_change change;
     bool incremental;
     size_t len;
     size_t line_count;
@@ -1910,16 +1910,17 @@ static struct editor_text_change find_change(const struct wsap_syntax *syn,
     return (struct editor_text_change){start, old_end, new_end, old_end - tail};
 }
 
-/* The lines that a change touched. Lines from old_tail on moved to new_tail
- * with the same text. */
-struct line_change {
-    size_t first;
-    size_t old_tail;
-    size_t new_tail;
-};
+/* Extend both intervals equally to keep the suffix aligned. */
+static void extend_change(struct wsap_syntax *syn, uint32_t after)
+{
+    if (after > syn->change.new_after) {
+        syn->change.old_after += after - syn->change.new_after;
+        syn->change.new_after = after;
+    }
+}
 
 /* Continue until an unchanged line starts in its previous lexer state. */
-static bool update_line_states(struct wsap_syntax *syn, struct line_change ch)
+static bool update_line_states(struct wsap_syntax *syn, struct wsap_syntax_change ch)
 {
     if (!lang_has_multiline_state(syn->lang)) {
         syn->line_states_valid = false;
@@ -1930,21 +1931,20 @@ static bool update_line_states(struct wsap_syntax *syn, struct line_change ch)
         return false;
     }
     if (syn->line_states_valid) {
-        if (ch.new_tail != ch.old_tail && syn->line_count > ch.new_tail) {
-            memmove(syn->line_states + ch.new_tail, syn->line_states + ch.old_tail,
-                    syn->line_count - ch.new_tail);
+        if (ch.new_after != ch.old_after && syn->line_count > ch.new_after) {
+            memmove(syn->line_states + ch.new_after, syn->line_states + ch.old_after,
+                    syn->line_count - ch.new_after);
         }
     } else {
         ch.first = 0;
-        ch.new_tail = syn->line_count;
+        ch.new_after = syn->line_count;
     }
     uint8_t state = ch.first ? syn->line_states[ch.first] : LEX_NORMAL;
     for (size_t li = ch.first; li < syn->line_count; li++) {
-        if (li >= ch.new_tail && syn->line_states[li] == state) {
+        if (li >= ch.new_after && syn->line_states[li] == state) {
             break;
         }
-        if (li >= syn->changed_after)
-            syn->changed_after = (uint32_t)li + 1;
+        extend_change(syn, (uint32_t)li + 1);
         syn->line_states[li] = state;
         uint32_t length;
         const char *line = syntax_line(syn, li, &length);
@@ -4315,7 +4315,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
     syn->parsed = true;
     uint32_t first = 0, last = 0;
     uint64_t start_col = 0, end_col = 0;
-    struct line_change lines = {0, old_count, syn->line_count};
+    struct wsap_syntax_change lines = {0, (uint32_t)old_count, (uint32_t)syn->line_count};
     if (change) {
         editor_text_locate(syn->source, change->start, &first, &start_col);
         if (change->start == change->new_end) {
@@ -4325,15 +4325,14 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
             editor_text_locate(syn->source, change->new_end, &last, &end_col);
         }
         lines.first = first;
-        lines.new_tail = (size_t)last + 1;
-        lines.old_tail = old_count - (syn->line_count - lines.new_tail);
+        lines.new_after = last + 1;
+        lines.old_after = (uint32_t)(old_count - (syn->line_count - lines.new_after));
     } else {
         syn->line_states_valid = false;
     }
 
     syn->incremental = change && !syn->owned;
-    syn->changed_first = first;
-    syn->changed_after = old_count == syn->line_count ? (uint32_t)lines.new_tail : UINT32_MAX;
+    syn->change = lines;
     if (syn->lang == WSAP_LANG_PLAIN) {
         syn->no_braces = change && syn->no_braces &&
             !has_open_brace(syn->source, change->start, change->new_end);
@@ -4358,7 +4357,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
                 .old_end_byte = (uint32_t)change->old_end,
                 .new_end_byte = (uint32_t)change->new_end,
                 .start_point = {first, (uint32_t)start_col},
-                .old_end_point = {(uint32_t)(lines.old_tail - 1), (uint32_t)old_col},
+                .old_end_point = {(uint32_t)(lines.old_after - 1), (uint32_t)old_col},
                 .new_end_point = {last, (uint32_t)end_col},
             };
             enum ts_edit_kind kind = ts_classify_edit(syn, &edit);
@@ -4374,7 +4373,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
             .payload = &reader, .read = ts_read_span, .encoding = TSInputEncodingUTF8,
         };
         TSTree *next = ts_parser_parse(syn->parser, change ? syn->tree : NULL, input);
-        if (syn->incremental && syn->tree && next && old_count == syn->line_count) {
+        if (syn->incremental && syn->tree && next) {
             /* A changed parent can affect identifiers outside the edited
              * bytes. Keep the byte edit too, even for identical node types. */
             uint32_t count;
@@ -4382,16 +4381,12 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
             if (count) {
                 uint32_t start = ranges[0].start_point.row;
                 uint32_t end = ranges[count - 1].end_point.row + 1;
-                if (start < syn->changed_first) syn->changed_first = start;
-                if (end > syn->changed_after) syn->changed_after = end;
+                if (start < syn->change.first) syn->change.first = start;
+                extend_change(syn, end);
             }
             free(ranges);
-        } else if (!next || !syn->tree) {
-            syn->incremental = false;
         } else {
-            /* Shifted rows invalidate the suffix. Conservatively include
-             * the prefix because a new parent can affect earlier tokens. */
-            syn->changed_first = 0;
+            syn->incremental = false;
         }
         ts_tree_delete(syn->tree);
         syn->tree = next;
@@ -4443,13 +4438,12 @@ bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len)
 }
 
 bool wsap_syntax_changed_lines(struct wsap_syntax *syn, uint64_t revision,
-                                uint32_t *first, uint32_t *after)
+                               struct wsap_syntax_change *change)
 {
-    if (!syn || !first || !after || !ensure_parsed(syn) || !syn->incremental ||
+    if (!syn || !change || !ensure_parsed(syn) || !syn->incremental ||
         revision != syn->previous_revision)
         return false;
-    *first = syn->changed_first;
-    *after = syn->changed_after;
+    *change = syn->change;
     return true;
 }
 
