@@ -541,6 +541,7 @@ static wui_tk_yasl_window *open_window(wsap_ide *ide, wui_tk_yasl_open_spec *spe
     if (!render) return NULL;
     render->app = ctx;
     render->renderer = wui_tk_renderer_create(&(wui_tk_renderer_desc){
+        .gpu.flags = WUI_TK_GPU_FLAG_PREFER_FEWER_IMAGES,
         .fonts = ctx->fonts,
         .disable_gpu = ctx->cpu_mode,
     });

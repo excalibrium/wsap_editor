@@ -89,6 +89,8 @@ build/src/app/wsap_editor --dir . src/ui/chrome.c:24
 | `WSAP_DEBUG_GPU=1` | Prints the selected renderer on startup |
 | `WSAP_NO_SESSION=1` | Disables workspace session restoration and saving |
 
+On Vulkan surfaces that need an extra swapchain image for `MAILBOX`, the editor prefers `FIFO` when it can still switch to `IMMEDIATE` for unpaced frames. At 5120 × 2880 pixels, one fewer 32-bit image saves 56.25 MiB before driver alignment. With VSync on, input arriving within a refresh interval can share a frame.
+
 On Linux, Vulkan builds install a [Mesa profile](assets/70-wsap-editor.conf) in `<datadir>/drirc.d`. When Mesa reads that directory, its RADV driver uses system memory for the editor's command and upload buffers. This reduces CPU stalls between keystrokes on discrete Radeon GPUs. For a local build outside Mesa's search path, run `radv_cs_domain=gtt build/src/app/wsap_editor` to try the setting. Use `radv_cs_domain=auto` to compare the driver's default.
 
 The editor requests client-side decorations by default. To change the next launch, open **Settings → Appearance → Server-side decorations** and save the settings. The compositor decides which decoration mode applies. On Wayland, floating client-decorated windows use rounded corners. Maximized, tiled, and fullscreen windows have square corners. The title bar switches to a compact menu when space is limited.
