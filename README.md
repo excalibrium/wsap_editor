@@ -3,7 +3,11 @@
 **World's first 2420 Hz ready IDE**\
 A 2420 Hz frame gives us 413.22 µs. We used 413.40 µs of CPU time. We're rounding in our favor.
 
-`wsap_editor` is a local code editor with project search, Git, terminals, language servers, debugging, tasks, and Vim bindings. It uses `wui_tk` for the interface and rendering, YASL for desktop windows, and `wsap_vtcore` for terminal emulation. Editing does not require an account or a cloud service.
+`wsap_editor` is a local code editor with project search, Git, terminals, language servers, debugging, tasks, and Vim bindings. It uses `wui_tk` for the interface and rendering and YASL for desktop windows. The built-in terminal uses `wsap_vtcore`, the terminal emulation core from [`wsap_term`](https://github.com/wenekar/wsap_term). Editing does not require an account or a cloud service.
+
+| Editing C and running tests in the terminal | Previewing the editor icon beside its SVG source |
+|---|---|
+| [![C source, minimap, and passing text and undo tests in One Dark](docs/screenshots/editor.png)](docs/screenshots/editor.png) | [![SVG source and a live preview of the icon in One Light](docs/screenshots/svg.png)](docs/screenshots/svg.png) |
 
 <details>
 <summary>About those 413 microseconds</summary>
