@@ -1,11 +1,11 @@
 #include "editor/text.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* A piece that holds many line breaks makes a line lookup scan many bytes.
- * A piece splits after this many line breaks, and after this many bytes at
- * the latest. */
+/* Piece offsets fit in 16 bits. A short line index bounds the work to
+ * split a piece even when every byte is a line break. */
 #define EDITOR_PIECE_NEWLINES 64
 #define EDITOR_PIECE_BYTES 8192
 
@@ -13,38 +13,54 @@ struct editor_buffer {
     char *bytes;
     uint64_t length;
     uint64_t capacity;
+    uint64_t discarded;
+    uint64_t gap, gap_length;
 };
 
-/* A run of bytes in one of the two buffers. The measurements make the line
- * index cheap: a subtree counts them without a scan. */
+struct editor_original {
+    char *bytes;
+    uint64_t length;
+};
+
 struct editor_piece {
     uint64_t start;
-    uint64_t length;
-    uint64_t newlines;
-    uint64_t crlf;
+    uint16_t length;
+    uint8_t newlines;
+    uint8_t crlf;
     bool added;
     char first;
     char last;
 };
 
-/* A node of the weight-balanced tree. The byte counts balance the tree and
- * find a byte offset. */
+/* A height-balanced tree. Subtree totals locate the piece by byte or line.
+ * Each offset counts bytes through an LF, relative to the piece start. */
 struct editor_node {
     struct editor_piece piece;
-    int height;
     uint64_t bytes;
     uint64_t newlines;
     uint64_t crlf;
-    char first;
-    char last;
     struct editor_node *left;
     struct editor_node *right;
+    uint8_t height;
+    char first;
+    char last;
+    uint8_t capacity;
+    uint16_t ends[];
 };
 
 struct editor_text {
     struct editor_node *root;
+    /* These runs still occupy consecutive bytes of the original file even
+     * when edits have split the middle into many pieces. */
+    uint64_t prefix;
+    uint64_t suffix;
+    uint64_t id;
+    uint64_t revision;
+    struct editor_text_change change;
+    uint32_t consecutive;
+    bool backspacing;
     /* The file bytes. A piece never changes them. */
-    struct editor_buffer original;
+    struct editor_original original;
     /* The bytes that insertions added. A piece points into it. */
     struct editor_buffer added;
 };
@@ -123,99 +139,175 @@ static struct editor_node *node_fix(struct editor_node *node)
     return node;
 }
 
-/* Joins two trees. Every byte of `left` comes before every byte of `right`. */
-static struct editor_node *node_merge(struct editor_node *left,
-                                      struct editor_node *right)
+/* Splitting can remove an entire subtree. Descend the taller side until
+ * the two heights differ by at most one before attaching the pivot. */
+static struct editor_node *node_join(struct editor_node *left, struct editor_node *pivot,
+                                     struct editor_node *right)
 {
-    if (!left)
-        return right;
-    if (!right)
-        return left;
-    if (node_height(left) >= node_height(right)) {
-        left->right = node_merge(left->right, right);
+    int balance = node_height(left) - node_height(right);
+    if (balance > 1) {
+        left->right = node_join(left->right, pivot, right);
         return node_fix(left);
     }
-    right->left = node_merge(left, right->left);
-    return node_fix(right);
+    if (balance < -1) {
+        right->left = node_join(left, pivot, right->left);
+        return node_fix(right);
+    }
+    pivot->left = left;
+    pivot->right = right;
+    node_update(pivot);
+    return pivot;
 }
 
-static void node_free(struct editor_node *node)
+static struct editor_node *detach_last(struct editor_node *node, struct editor_node **last)
 {
-    if (!node)
+    if (!node->right) {
+        *last = node;
+        return node->left;
+    }
+    node->right = detach_last(node->right, last);
+    return node_fix(node);
+}
+
+static struct editor_node *node_merge(struct editor_node *left, struct editor_node *right)
+{
+    if (!left) return right;
+    if (!right) return left;
+    if (!right->left) return node_join(left, right, right->right);
+    struct editor_node *pivot;
+    left = detach_last(left, &pivot);
+    return node_join(left, pivot, right);
+}
+
+/* Multiple cursors can replace an earlier run while a later one is live.
+ * Remember one contiguous gap for reuse without indexing every deletion. */
+static void discard_added(struct editor_buffer *added, uint64_t start, uint64_t length)
+{
+    if (start + length == added->length) {
+        added->length = start;
+        if (added->gap + added->gap_length == start) {
+            added->length -= added->gap_length;
+            added->discarded -= added->gap_length;
+            added->gap_length = 0;
+        }
         return;
-    node_free(node->left);
-    node_free(node->right);
-    free(node);
+    }
+    added->discarded += length;
+    if (start + length == added->gap) {
+        added->gap = start;
+        added->gap_length += length;
+    } else if (start == added->gap + added->gap_length) {
+        added->gap_length += length;
+    } else {
+        added->gap = start;
+        added->gap_length = length;
+    }
+}
+
+/* Each appended byte belongs to at most one live piece. Visit removed
+ * pieces in reverse order so undoing a paste reclaims the entire run. */
+static void node_free(struct editor_node *node, struct editor_buffer *added)
+{
+    while (node) {
+        node_free(node->right, added);
+        if (added && node->piece.added)
+            discard_added(added, node->piece.start, node->piece.length);
+        struct editor_node *left = node->left;
+        free(node);
+        node = left;
+    }
 }
 
 static const char *source_data(const struct editor_text *text, bool added)
 {
-    const struct editor_buffer *buffer = added ? &text->added : &text->original;
-    return buffer->bytes;
+    return added ? text->added.bytes : text->original.bytes;
 }
 
-static void piece_measure(struct editor_piece *piece, const char *bytes,
-                          bool added, uint64_t start, uint64_t length)
+static struct editor_node *node_alloc(bool added, unsigned lines)
 {
-    uint64_t newlines = 0;
-    uint64_t crlf = 0;
-    const char *data = bytes + start;
-    for (uint64_t i = 0; i < length; i++) {
-        if (data[i] == '\n') {
-            newlines++;
-            if (i > 0 && data[i - 1] == '\r')
-                crlf++;
-        }
-    }
-    piece->start = start;
-    piece->length = length;
-    piece->newlines = newlines;
-    piece->crlf = crlf;
-    piece->added = added;
-    piece->first = data[0];
-    piece->last = data[length - 1];
-}
-
-static struct editor_node *node_create(const struct editor_text *text, bool added,
-                                       uint64_t start, uint64_t length)
-{
-    struct editor_node *node = calloc(1, sizeof(*node));
-    if (!node)
-        return NULL;
-    piece_measure(&node->piece, source_data(text, added), added, start, length);
-    node_update(node);
+    /* Reserve a few extra offsets for a run of typed characters. */
+    unsigned capacity = added && lines < 4 ? 4 : lines;
+    struct editor_node *node = malloc(sizeof(*node) + capacity * sizeof(*node->ends));
+    if (node) node->capacity = (uint8_t)capacity;
     return node;
 }
 
-static uint64_t chunk_length(const char *bytes, uint64_t length)
+static struct editor_node *node_create(const char *bytes, bool added,
+                                       uint64_t start, uint64_t remaining)
 {
-    uint64_t limit = length < EDITOR_PIECE_BYTES ? length : EDITOR_PIECE_BYTES;
-    uint64_t newlines = 0;
-    for (uint64_t i = 0; i < limit; i++) {
-        if (bytes[i] == '\n' && ++newlines == EDITOR_PIECE_NEWLINES)
-            return i + 1;
+    size_t length = remaining < EDITOR_PIECE_BYTES ? (size_t)remaining : EDITOR_PIECE_BYTES;
+    uint16_t ends[EDITOR_PIECE_NEWLINES];
+    size_t at = 0;
+    unsigned lines = 0, crlf = 0;
+    while (at < length) {
+        const char *nl = memchr(bytes + at, '\n', length - at);
+        if (!nl)
+            break;
+        crlf += nl > bytes && nl[-1] == '\r';
+        at = (size_t)(nl - bytes) + 1;
+        ends[lines++] = (uint16_t)at;
+        if (lines == EDITOR_PIECE_NEWLINES) {
+            length = at;
+            break;
+        }
     }
-    return limit;
+    struct editor_node *node = node_alloc(added, lines);
+    if (!node) return NULL;
+    node->left = node->right = NULL;
+    memcpy(node->ends, ends, lines * sizeof(*ends));
+    node->piece = (struct editor_piece){
+        .start = start, .length = (uint16_t)length, .newlines = (uint8_t)lines,
+        .crlf = (uint8_t)crlf, .added = added, .first = bytes[0], .last = bytes[length - 1],
+    };
+    return node;
 }
 
-/* Builds a tree for `length` bytes of one buffer. */
-static struct editor_node *tree_build(const struct editor_text *text, bool added,
+/* Build in order so construction visits each piece once and never rotates
+ * a subtree. The left links form a reverse list until a node enters the tree. */
+static struct editor_node *build_balanced(struct editor_node **last, size_t count)
+{
+    if (count == 0)
+        return NULL;
+    size_t right_count = count / 2;
+    struct editor_node *right = build_balanced(last, right_count);
+    struct editor_node *root = *last;
+    *last = root->left;
+    root->right = right;
+    root->left = build_balanced(last, count - right_count - 1);
+    node_update(root);
+    return root;
+}
+
+static struct editor_node *tree_build(const char *bytes, bool added,
                                       uint64_t start, uint64_t length)
 {
-    struct editor_node *root = NULL;
-    uint64_t done = 0;
-    while (done < length) {
-        uint64_t chunk = chunk_length(source_data(text, added) + start + done,
-                                      length - done);
-        struct editor_node *node = node_create(text, added, start + done, chunk);
+    struct editor_node *last = NULL;
+    size_t count = 0;
+    for (uint64_t done = 0; done < length;) {
+        struct editor_node *node = node_create(bytes + done, added, start + done, length - done);
         if (!node) {
-            node_free(root);
+            node_free(last, NULL);
             return NULL;
         }
-        root = node_merge(root, node);
-        done += chunk;
+        done += node->piece.length;
+        node->left = last;
+        last = node;
+        ++count;
     }
-    return root;
+    return build_balanced(&last, count);
+}
+
+static void truncate_piece(const struct editor_text *text, struct editor_node *node,
+                           uint64_t length)
+{
+    struct editor_piece *p = &node->piece;
+    const char *bytes = source_data(text, p->added) + p->start;
+    while (p->newlines && node->ends[p->newlines - 1] > length) {
+        uint16_t end = node->ends[--p->newlines];
+        p->crlf -= end > 1 && bytes[end - 2] == '\r';
+    }
+    p->length = (uint16_t)length;
+    p->last = bytes[length - 1];
 }
 
 /* Splits the tree into the bytes before `at` and the bytes from `at`.
@@ -224,8 +316,13 @@ static bool node_split(const struct editor_text *text, struct editor_node *node,
                        uint64_t at, struct editor_node **left,
                        struct editor_node **right)
 {
-    if (!node) {
+    if (!at) {
         *left = NULL;
+        *right = node;
+        return true;
+    }
+    if (at == node->bytes) {
+        *left = node;
         *right = NULL;
         return true;
     }
@@ -239,9 +336,8 @@ static bool node_split(const struct editor_text *text, struct editor_node *node,
             *right = NULL;
             return false;
         }
-        node->left = b;
         *left = a;
-        *right = node_fix(node);
+        *right = node_join(b, node, node->right);
         return true;
     }
     if (at > piece_end) {
@@ -252,141 +348,125 @@ static bool node_split(const struct editor_text *text, struct editor_node *node,
             *right = NULL;
             return false;
         }
-        node->right = a;
-        *left = node_fix(node);
+        *left = node_join(node->left, node, a);
         *right = b;
         return true;
     }
     if (at == left_bytes) {
-        struct editor_node *left_tree = node->left;
-        struct editor_node *right_tree = node->right;
-        node->left = NULL;
-        node->right = NULL;
-        node_update(node);
-        *left = left_tree;
-        *right = node_merge(node, right_tree);
+        *left = node->left;
+        *right = node_join(NULL, node, node->right);
         return true;
     }
     if (at == piece_end) {
-        struct editor_node *left_tree = node->left;
-        struct editor_node *right_tree = node->right;
-        node->left = NULL;
-        node->right = NULL;
-        node_update(node);
-        *left = node_merge(left_tree, node);
-        *right = right_tree;
+        *right = node->right;
+        *left = node_join(node->left, node, NULL);
         return true;
     }
-    /* The byte offset is inside the piece. */
-    uint64_t cut = at - left_bytes;
-    struct editor_node *tail = node_create(text, node->piece.added,
-                                           node->piece.start + cut,
-                                           node->piece.length - cut);
+
+    /* Partition the existing line index. A CRLF split by the cut belongs
+     * to the boundary and must disappear from the per-piece counts. */
+    uint16_t cut = (uint16_t)(at - left_bytes);
+    struct editor_piece old = node->piece;
+    unsigned keep = old.newlines;
+    while (keep && node->ends[keep - 1] > cut) --keep;
+    unsigned lines = old.newlines - keep;
+    struct editor_node *tail = node_alloc(old.added, lines);
     if (!tail) {
         *left = node;
         *right = NULL;
         return false;
     }
-    struct editor_node *head_left = node->left;
+    truncate_piece(text, node, cut);
+    tail->piece = old;
+    tail->piece.start += cut;
+    tail->piece.first = source_data(text, old.added)[old.start + cut];
+    tail->piece.length -= cut;
+    tail->piece.newlines = (uint8_t)lines;
+    tail->piece.crlf -= node->piece.crlf + (node->piece.last == '\r' && tail->piece.first == '\n');
+    for (unsigned i = 0; i < lines; ++i)
+        tail->ends[i] = node->ends[keep + i] - cut;
     struct editor_node *tail_right = node->right;
-    piece_measure(&node->piece, source_data(text, node->piece.added),
-                  node->piece.added, node->piece.start, cut);
-    node->left = NULL;
-    node->right = NULL;
-    node_update(node);
-    *left = node_merge(head_left, node);
-    *right = node_merge(tail, tail_right);
+    *left = node_join(node->left, node, NULL);
+    *right = node_join(NULL, tail, tail_right);
     return true;
 }
 
-static uint8_t text_byte(const struct editor_text *text, uint64_t offset)
+/* Locate the LF of a one-based line break and the piece that contains it. */
+static const struct editor_node *find_break(const struct editor_node *node, uint64_t index,
+                                             uint64_t *base, unsigned *slot)
 {
-    uint8_t byte = 0;
-    editor_text_copy(text, offset, 1, (char *)&byte);
-    return byte;
-}
-
-static bool find_newline(const struct editor_text *text,
-                         const struct editor_node *node, uint64_t base,
-                         uint64_t index, uint64_t *position)
-{
-    if (!node)
-        return false;
-    uint64_t left = node_bytes(node->left);
-    uint64_t before = node_newlines(node->left);
-    if (index <= before)
-        return find_newline(text, node->left, base, index, position);
-    if (index <= before + node->piece.newlines) {
-        uint64_t remaining = index - before;
-        const char *bytes = source_data(text, node->piece.added) + node->piece.start;
-        for (uint64_t i = 0; i < node->piece.length; i++) {
-            if (bytes[i] == '\n' && --remaining == 0) {
-                *position = base + left + i;
-                return true;
-            }
+    uint64_t pos = 0;
+    for (;;) {
+        uint64_t before = node_newlines(node->left);
+        if (index <= before) {
+            node = node->left;
+            continue;
         }
-        return false;
+        pos += node_bytes(node->left);
+        index -= before;
+        if (index <= node->piece.newlines) {
+            *base = pos;
+            *slot = (unsigned)index - 1;
+            return node;
+        }
+        pos += node->piece.length;
+        index -= node->piece.newlines;
+        node = node->right;
     }
-    return find_newline(text, node->right, base + left + node->piece.length,
-                        index - before - node->piece.newlines, position);
 }
 
-/* Counts the line breaks in the bytes before `limit`. */
-static uint64_t count_newlines(const struct editor_text *text,
-                               const struct editor_node *node, uint64_t base,
-                               uint64_t limit)
+static uint64_t line_start(const struct editor_node *root, uint64_t index)
 {
-    if (!node || limit <= base)
-        return 0;
-    uint64_t left = node_bytes(node->left);
-    uint64_t piece_start = base + left;
-    uint64_t piece_end = piece_start + node->piece.length;
-    if (limit <= piece_start)
-        return count_newlines(text, node->left, base, limit);
-    uint64_t count = node_newlines(node->left);
-    if (limit >= piece_end) {
-        /* The whole piece comes before the limit. Its count holds. */
-        count += node->piece.newlines;
-        if (limit == piece_end)
-            return count;
-        return count + count_newlines(text, node->right, piece_end, limit);
-    }
-    const char *bytes = source_data(text, node->piece.added) + node->piece.start;
-    for (uint64_t i = piece_start; i < limit; i++) {
-        if (bytes[i - piece_start] == '\n')
-            count++;
-    }
-    return count;
+    if (!index) return 0;
+    uint64_t base;
+    unsigned slot;
+    const struct editor_node *node = find_break(root, index, &base, &slot);
+    return base + node->ends[slot];
 }
 
+/* A copy that crosses a boundary visits only the intersecting subtrees. */
 static void copy_node(const struct editor_text *text, const struct editor_node *node,
-                      uint64_t base, uint64_t offset, uint64_t end, char *bytes,
-                      uint64_t *written)
+                      uint64_t offset, uint64_t length, char *bytes)
 {
-    if (!node)
-        return;
-    uint64_t piece_start = base + node_bytes(node->left);
-    uint64_t piece_end = piece_start + node->piece.length;
-    if (node->left && base < end && piece_start > offset)
-        copy_node(text, node->left, base, offset, end, bytes, written);
-    if (piece_end > offset && piece_start < end) {
-        uint64_t from = offset > piece_start ? offset : piece_start;
-        uint64_t to = end < piece_end ? end : piece_end;
-        const char *data = source_data(text, node->piece.added) + node->piece.start +
-                           (from - piece_start);
-        memcpy(bytes + *written, data, (size_t)(to - from));
-        *written += to - from;
+    for (;;) {
+        uint64_t left = node_bytes(node->left);
+        if (offset < left) {
+            uint64_t count = left - offset;
+            if (length <= count) {
+                node = node->left;
+                continue;
+            }
+            copy_node(text, node->left, offset, count, bytes);
+            bytes += count;
+            length -= count;
+            offset = 0;
+        } else {
+            offset -= left;
+        }
+        if (offset < node->piece.length) {
+            uint64_t count = node->piece.length - offset;
+            if (count > length)
+                count = length;
+            const char *data = source_data(text, node->piece.added) + node->piece.start + offset;
+            memcpy(bytes, data, (size_t)count);
+            if (count == length)
+                return;
+            bytes += count;
+            length -= count;
+            offset = 0;
+        } else {
+            offset -= node->piece.length;
+        }
+        node = node->right;
     }
-    if (node->right && piece_end < end)
-        copy_node(text, node->right, piece_end, offset, end, bytes, written);
 }
 
-static bool buffer_append(struct editor_buffer *buffer, const char *bytes,
+static bool reserve_insert(struct editor_buffer *buffer, const char **bytes,
                           uint64_t length)
 {
     if (length == 0)
         return true;
-    if (!bytes || length > UINT64_MAX - buffer->length)
+    if (!*bytes || length > UINT64_MAX - buffer->length)
         return false;
     uint64_t need = buffer->length + length;
     if (need > buffer->capacity) {
@@ -398,52 +478,73 @@ static bool buffer_append(struct editor_buffer *buffer, const char *bytes,
         }
         if (capacity > SIZE_MAX)
             return false;
+        /* An insertion can borrow a span of an earlier insertion. */
+        uintptr_t offset = (uintptr_t)*bytes - (uintptr_t)buffer->bytes;
         char *grown = realloc(buffer->bytes, (size_t)capacity);
         if (!grown)
             return false;
+        if (offset < buffer->length) *bytes = grown + offset;
         buffer->bytes = grown;
         buffer->capacity = capacity;
     }
-    memcpy(buffer->bytes + buffer->length, bytes, (size_t)length);
-    buffer->length = need;
     return true;
 }
 
 struct editor_text *editor_text_create(void)
 {
-    return calloc(1, sizeof(struct editor_text));
+    static _Atomic uint64_t next_id;
+    struct editor_text *text = calloc(1, sizeof(*text));
+    if (text)
+        text->id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed) + 1;
+    return text;
 }
 
 void editor_text_destroy(struct editor_text *text)
 {
     if (!text)
         return;
-    node_free(text->root);
+    node_free(text->root, NULL);
     free(text->original.bytes);
     free(text->added.bytes);
     free(text);
+}
+
+bool editor_text_take(struct editor_text *text, char *bytes, size_t length)
+{
+    if (!text || (!bytes && length))
+        return false;
+    struct editor_text next = {
+        .original = {bytes, length},
+        .prefix = length, .suffix = length,
+        .id = text->id,
+        .revision = text->revision + 1,
+    };
+    if (length) {
+        next.root = tree_build(bytes, false, 0, length);
+        if (!next.root)
+            return false;
+    }
+    node_free(text->root, NULL);
+    free(text->original.bytes);
+    free(text->added.bytes);
+    *text = next;
+    return true;
 }
 
 bool editor_text_set(struct editor_text *text, const char *bytes, size_t length)
 {
     if (!text || (!bytes && length))
         return false;
-    /* A failed load must leave the previous file's recovery base intact. */
-    struct editor_text next = {0};
+    char *copy = NULL;
     if (length) {
-        if (!buffer_append(&next.original, bytes, length))
-            return false;
-        next.root = tree_build(&next, false, 0, length);
-        if (!next.root) {
-            free(next.original.bytes);
-            return false;
-        }
+        copy = malloc(length);
+        if (!copy) return false;
+        memcpy(copy, bytes, length);
     }
-    node_free(text->root);
-    free(text->original.bytes);
-    free(text->added.bytes);
-    *text = next;
-    return true;
+    if (editor_text_take(text, copy, length))
+        return true;
+    free(copy);
+    return false;
 }
 
 const char *editor_text_original(const struct editor_text *text, size_t *length)
@@ -456,14 +557,14 @@ const char *editor_text_original(const struct editor_text *text, size_t *length)
     return text->original.bytes;
 }
 
-static void rebase_node(struct editor_node *node, uint64_t offset)
+static void rebase_node(struct editor_node *node, uint64_t offset, bool added)
 {
     if (!node)
         return;
-    rebase_node(node->left, offset);
+    rebase_node(node->left, offset, added);
     node->piece.start = offset + node_bytes(node->left);
-    node->piece.added = false;
-    rebase_node(node->right, node->piece.start + node->piece.length);
+    node->piece.added = added;
+    rebase_node(node->right, node->piece.start + node->piece.length, added);
 }
 
 void editor_text_rebase(struct editor_text *text, char *copy)
@@ -471,16 +572,98 @@ void editor_text_rebase(struct editor_text *text, char *copy)
     /* The saved copy contains the same pieces in order. Their line counts,
      * subtree sizes, and the undo history are still valid. */
     uint64_t length = node_bytes(text->root);
-    rebase_node(text->root, 0);
+    rebase_node(text->root, 0, false);
     free(text->original.bytes);
     free(text->added.bytes);
-    text->original = (struct editor_buffer){copy, length, length + 1};
+    text->original = (struct editor_original){copy, length};
     text->added = (struct editor_buffer){0};
+    text->prefix = text->suffix = length;
 }
 
 uint64_t editor_text_length(const struct editor_text *text)
 {
     return text ? node_bytes(text->root) : 0;
+}
+
+uint64_t editor_text_id(const struct editor_text *text)
+{
+    return text ? text->id : 0;
+}
+
+uint64_t editor_text_revision(const struct editor_text *text)
+{
+    return text ? text->revision : 0;
+}
+
+bool editor_text_change_since(const struct editor_text *text, uint64_t revision,
+                              struct editor_text_change *out)
+{
+    if (!text || !out || revision >= text->revision)
+        return false;
+    uint64_t count = text->revision - revision;
+    if (count > text->consecutive)
+        return false;
+    *out = text->change;
+    if (count > 1) {
+        uint64_t removed = count * (out->old_end - out->start);
+        out->start -= (count - 1) * (out->new_end - out->start);
+        out->old_end = out->start + removed;
+        out->removed_tail = removed;
+    }
+    return true;
+}
+
+/* Equal-width adjacent edits can be reconstructed from the last edit and
+ * the revision distance. A removed LF needs its own old end column. */
+static void record_change(struct editor_text *text, uint64_t offset, uint64_t remove,
+                          size_t length, uint64_t tail)
+{
+    const struct editor_text_change *prev = &text->change;
+    bool backspace = !length && offset + remove == prev->start;
+    if (text->consecutive && text->consecutive < UINT32_MAX &&
+        (offset == prev->new_end || backspace) &&
+        length == prev->new_end - prev->start && remove == prev->old_end - prev->start &&
+        tail == remove && prev->removed_tail == remove) {
+        if (text->backspacing != backspace) text->consecutive = 1;
+        ++text->consecutive;
+    } else {
+        text->consecutive = 1;
+    }
+    text->backspacing = backspace;
+    text->change = (struct editor_text_change){offset, offset + remove, offset + length, tail};
+    text->revision++;
+}
+
+const char *editor_text_span(const struct editor_text *text, uint64_t offset, size_t *length)
+{
+    if (text && offset < node_bytes(text->root)) {
+        if (offset < text->prefix) {
+            *length = (size_t)(text->prefix - offset);
+            return text->original.bytes + offset;
+        }
+        uint64_t remaining = node_bytes(text->root) - offset;
+        if (remaining <= text->suffix) {
+            *length = (size_t)remaining;
+            return text->original.bytes + (text->original.length - remaining);
+        }
+        const struct editor_node *node = text->root;
+        while (node) {
+            uint64_t left = node_bytes(node->left);
+            if (offset < left) {
+                node = node->left;
+                continue;
+            }
+            offset -= left;
+            if (offset < node->piece.length) {
+                *length = (size_t)(node->piece.length - offset);
+                return source_data(text, node->piece.added) + node->piece.start + offset;
+            }
+            offset -= node->piece.length;
+            node = node->right;
+        }
+    }
+    *length = 0;
+    return NULL;
 }
 
 uint64_t editor_text_newline_count(const struct editor_text *text)
@@ -504,58 +687,142 @@ uint32_t editor_text_line_count(const struct editor_text *text)
     return count > UINT32_MAX ? UINT32_MAX : (uint32_t)count;
 }
 
-bool editor_text_insert(struct editor_text *text, uint64_t offset, const char *bytes,
-                        size_t length)
+/* Consecutive typing and backspacing usually change the end of an existing
+ * piece. Its height stays fixed, so only the totals on its path change. */
+static bool resize_at_end(struct editor_text *text, struct editor_node *node,
+                          uint64_t end, uint64_t remove, uint64_t start, size_t append,
+                          uint64_t *removed_tail)
 {
-    if (!text)
+    if (!node || !end)
         return false;
-    if (offset > editor_text_length(text))
+    struct editor_piece *p = &node->piece;
+    uint64_t left = node_bytes(node->left);
+    if (end <= left) {
+        if (!resize_at_end(text, node->left, end, remove, start, append, removed_tail))
+            return false;
+    } else if (end > left + p->length) {
+        if (!resize_at_end(text, node->right, end - left - p->length, remove, start, append, removed_tail))
+            return false;
+    } else if (end != left + p->length) {
         return false;
-    if (length == 0)
-        return true;
-    if (!bytes)
-        return false;
-    uint64_t start = text->added.length;
-    if (!buffer_append(&text->added, bytes, length))
-        return false;
-    struct editor_node *tree = tree_build(text, true, start, length);
-    if (!tree) {
-        text->added.length = start;
-        return false;
+    } else if (remove) {
+        if (remove >= p->length)
+            return false;
+        if (p->newlines && node->ends[p->newlines - 1] > p->length - remove)
+            *removed_tail = p->length - node->ends[p->newlines - 1];
+        if (p->added)
+            discard_added(&text->added, p->start + p->length - remove, remove);
+        truncate_piece(text, node, p->length - remove);
+    } else {
+        if (!p->added || p->start + p->length != start ||
+            append > (size_t)EDITOR_PIECE_BYTES - p->length)
+            return false;
+        const char *data = text->added.bytes + start;
+        unsigned lines = p->newlines, crlf = p->crlf;
+        for (size_t i = 0; i < append; i++) {
+            if (data[i] == '\n') {
+                if (lines >= node->capacity)
+                    return false;
+                node->ends[lines++] = (uint16_t)(p->length + i + 1);
+                crlf += i ? data[i - 1] == '\r' : p->last == '\r';
+            }
+        }
+        p->newlines = (uint8_t)lines;
+        p->crlf = (uint8_t)crlf;
+        p->length += (uint16_t)append;
+        p->last = data[append - 1];
     }
-    struct editor_node *left;
-    struct editor_node *right;
-    if (!node_split(text, text->root, offset, &left, &right)) {
-        node_free(tree);
-        text->added.length = start;
-        return false;
-    }
-    text->root = node_merge(node_merge(left, tree), right);
+    node_update(node);
     return true;
 }
 
-bool editor_text_delete(struct editor_text *text, uint64_t offset, uint64_t length)
+static bool splice_pieces(struct editor_text *text, uint64_t offset, uint64_t remove,
+                           const char *bytes, size_t length, uint64_t *tail)
 {
-    if (!text)
-        return false;
-    uint64_t total = editor_text_length(text);
-    if (offset > total || length > total - offset)
-        return false;
-    if (length == 0)
+    struct editor_buffer *added = &text->added;
+    uint64_t start = added->length;
+    struct editor_node *insert = NULL;
+    if (length) {
+        if (!reserve_insert(added, &bytes, length)) return false;
+        if (!remove) {
+            memcpy(added->bytes + start, bytes, length);
+            if (start && length <= 256 &&
+                resize_at_end(text, text->root, offset, 0, start, length, NULL)) {
+                added->length += length;
+                return true;
+            }
+        }
+        insert = tree_build(bytes, true, start, length);
+        if (!insert) return false;
+    } else if (resize_at_end(text, text->root, offset + remove, remove, 0, 0, tail)) {
         return true;
-    struct editor_node *left;
-    struct editor_node *rest;
-    if (!node_split(text, text->root, offset, &left, &rest))
-        return false;
-    struct editor_node *middle;
-    struct editor_node *right;
-    if (!node_split(text, rest, length, &middle, &right)) {
-        text->root = node_merge(left, rest);
+    }
+
+    struct editor_node *left, *right;
+    if (!node_split(text, text->root, offset, &left, &right)) {
+        node_free(insert, NULL);
         return false;
     }
-    node_free(middle);
-    text->root = node_merge(left, right);
+    if (remove) {
+        struct editor_node *middle, *rest;
+        if (!node_split(text, right, remove, &middle, &rest)) {
+            text->root = node_merge(left, right);
+            node_free(insert, NULL);
+            return false;
+        }
+        *tail = remove - line_start(middle, node_newlines(middle));
+        node_free(middle, added);
+        right = rest;
+        /* Commit only after both splits succeed. The removed bytes can be
+         * the source of the replacement and can overlap the reclaimed tail. */
+        if (length) {
+            uint64_t pos = added->length;
+            if (added->gap_length >= length) {
+                pos = added->gap;
+                added->gap += length;
+                added->gap_length -= length;
+                added->discarded -= length;
+            } else {
+                added->length += length;
+            }
+            memmove(added->bytes + pos, bytes, length);
+            if (pos != start) rebase_node(insert, pos, true);
+        }
+    } else {
+        added->length += length;
+    }
+    text->root = insert && insert->height == 1 ? node_join(left, insert, right)
+                                                 : node_merge(node_merge(left, insert), right);
     return true;
+}
+
+static void pack_added(struct editor_node *node, const char *old, struct editor_buffer *next)
+{
+    if (!node) return;
+    pack_added(node->left, old, next);
+    if (node->piece.added) {
+        memcpy(next->bytes + next->length, old + node->piece.start, node->piece.length);
+        node->piece.start = next->length;
+        next->length += node->piece.length;
+    }
+    pack_added(node->right, old, next);
+}
+
+/* Rebuild only the insertion buffer when at least half of it is unreachable.
+ * The original file remains available to the save and change tracking code. */
+static void compact_added(struct editor_text *text)
+{
+    struct editor_buffer *added = &text->added;
+    uint64_t live = added->length - added->discarded;
+    if (added->discarded < live) return;
+    struct editor_buffer next = { .capacity = live * 2 };
+    if (live) {
+        next.bytes = malloc((size_t)next.capacity);
+        if (!next.bytes) return;
+        pack_added(text->root, added->bytes, &next);
+    }
+    free(added->bytes);
+    *added = next;
 }
 
 bool editor_text_replace(struct editor_text *text, uint64_t offset, uint64_t remove,
@@ -568,13 +835,30 @@ bool editor_text_replace(struct editor_text *text, uint64_t offset, uint64_t rem
         return false;
     if (remove == 0 && length == 0)
         return true;
-    if (!editor_text_insert(text, offset, bytes, length))
+    uint64_t tail = remove;
+    if (length > UINT64_MAX - (total - remove) ||
+        !splice_pieces(text, offset, remove, bytes, length, &tail))
         return false;
-    if (remove > 0 && !editor_text_delete(text, offset + length, remove)) {
-        (void)editor_text_delete(text, offset, length);
-        return false;
-    }
+    if (text->prefix > offset)
+        text->prefix = offset;
+    uint64_t suffix = total - offset - remove;
+    if (text->suffix > suffix)
+        text->suffix = suffix;
+    if (remove && text->added.discarded >= 1024 * 1024)
+        compact_added(text);
+    record_change(text, offset, remove, length, tail);
     return true;
+}
+
+bool editor_text_insert(struct editor_text *text, uint64_t offset, const char *bytes,
+                        size_t length)
+{
+    return editor_text_replace(text, offset, 0, bytes, length);
+}
+
+bool editor_text_delete(struct editor_text *text, uint64_t offset, uint64_t length)
+{
+    return editor_text_replace(text, offset, length, NULL, 0);
 }
 
 uint64_t editor_text_copy(const struct editor_text *text, uint64_t offset,
@@ -587,9 +871,33 @@ uint64_t editor_text_copy(const struct editor_text *text, uint64_t offset,
         return 0;
     if (length > total - offset)
         length = total - offset;
-    uint64_t written = 0;
-    copy_node(text, text->root, 0, offset, offset + length, bytes, &written);
-    return written;
+    if (offset + length <= text->prefix)
+        memcpy(bytes, text->original.bytes + offset, (size_t)length);
+    else if (total - offset <= text->suffix)
+        memcpy(bytes, text->original.bytes + (text->original.length - (total - offset)),
+               (size_t)length);
+    else
+        copy_node(text, text->root, offset, length, bytes);
+    return length;
+}
+
+const char *editor_text_read(const struct editor_text *text, uint64_t offset,
+                             uint64_t length, char *local, size_t capacity, char **heap)
+{
+    *heap = NULL;
+    uint64_t total = editor_text_length(text);
+    if (!text || offset > total || length > total - offset || length > SIZE_MAX)
+        return NULL;
+    if (!length) return "";
+    size_t n;
+    const char *p = editor_text_span(text, offset, &n);
+    if (n >= length) return p;
+    if (!local || capacity < length) {
+        *heap = local = malloc((size_t)length);
+        if (!local) return NULL;
+    }
+    editor_text_copy(text, offset, length, local);
+    return local;
 }
 
 char *editor_text_dup(const struct editor_text *text, size_t *length)
@@ -610,57 +918,72 @@ char *editor_text_dup(const struct editor_text *text, size_t *length)
 bool editor_text_line(const struct editor_text *text, uint32_t index,
                       struct editor_line *line)
 {
-    if (!text)
+    if (!text || index > node_newlines(text->root))
         return false;
-    uint64_t total = editor_text_length(text);
-    uint64_t count = editor_text_newline_count(text) + 1;
-    if (index >= count)
-        return false;
-    uint64_t start = 0;
-    if (index > 0) {
-        uint64_t newline;
-        if (!find_newline(text, text->root, 0, index, &newline))
-            return false;
-        start = newline + 1;
-    }
-    uint64_t end = total;
-    if ((uint64_t)index + 1 < count) {
-        uint64_t newline;
-        if (!find_newline(text, text->root, 0, (uint64_t)index + 1, &newline))
-            return false;
-        end = newline + 1;
-    }
     if (!line)
         return true;
-    line->start = start;
-    line->end = end;
-    uint64_t length = end - start;
-    if ((uint64_t)index + 1 < count) {
-        if (length >= 2 && text_byte(text, end - 2) == '\r')
-            length -= 2;
-        else if (length >= 1)
-            length -= 1;
+    if (index == node_newlines(text->root)) {
+        line->start = line_start(text->root, index);
+        line->end = node_bytes(text->root);
+        line->length = line->end - line->start;
+        return true;
     }
-    line->length = length;
+    uint64_t base;
+    unsigned slot;
+    const struct editor_node *node = find_break(text->root, (uint64_t)index + 1, &base, &slot);
+    line->start = slot ? base + node->ends[slot - 1] : line_start(text->root, index);
+    unsigned end = node->ends[slot];
+    line->end = base + end;
+    line->length = line->end - line->start - 1;
+    if (line->length && (node->piece.crlf || end == 1)) {
+        char prev;
+        if (end == 1)
+            editor_text_copy(text, base - 1, 1, &prev);
+        else
+            prev = source_data(text, node->piece.added)[node->piece.start + end - 2];
+        line->length -= prev == '\r';
+    }
     return true;
 }
 
 bool editor_text_locate(const struct editor_text *text, uint64_t offset,
                         uint32_t *line, uint64_t *column)
 {
-    if (!text || offset > editor_text_length(text))
+    if (!text || offset > node_bytes(text->root))
         return false;
-    uint64_t before = count_newlines(text, text->root, 0, offset);
-    uint64_t start = 0;
-    if (before > 0) {
-        uint64_t newline;
-        if (!find_newline(text, text->root, 0, before, &newline))
-            return false;
-        start = newline + 1;
+    const struct editor_node *node = text->root;
+    uint64_t base = 0, before = 0;
+    while (node) {
+        uint64_t start = base + node_bytes(node->left);
+        if (offset < start) {
+            node = node->left;
+            continue;
+        }
+        before += node_newlines(node->left);
+        base = start + node->piece.length;
+        if (offset > base) {
+            before += node->piece.newlines;
+            node = node->right;
+            continue;
+        }
+        unsigned lo = 0, hi = node->piece.newlines;
+        while (lo < hi) {
+            unsigned mid = (lo + hi) / 2;
+            if (node->ends[mid] <= offset - start)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (column) {
+            uint64_t begin = lo ? start + node->ends[lo - 1] : line_start(text->root, before);
+            *column = offset - begin;
+        }
+        before += lo;
+        break;
     }
+    if (!text->root && column)
+        *column = 0;
     if (line)
         *line = before > UINT32_MAX ? UINT32_MAX : (uint32_t)before;
-    if (column)
-        *column = offset - start;
     return true;
 }

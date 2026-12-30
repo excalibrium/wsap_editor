@@ -197,25 +197,23 @@ static bool open_document(struct editor_document *document, const char *path, bo
         return false;
     struct editor_encoding_info encoding =
         editor_encoding_detect(bytes ? bytes : "", bytes ? length : 0);
-    /* Detection already validated UTF-8. The text model copies the payload,
-     * so the common case needs no conversion buffer or second decoding pass. */
+    bool plain = encoding.encoding == EDITOR_ENCODING_UTF8 && !encoding.bom;
+    bool ignored = ignores_mark(bytes, length, encoding);
+    uint64_t hash = plain ? 0 : editor_file_hash(bytes, length);
     size_t text_length = length;
-    const char *text = bytes ? bytes : "";
-    char *decoded = NULL;
     bool lossy = false;
-    if (encoding.encoding == EDITOR_ENCODING_UTF8) {
-        if (encoding.bom) {
-            text += 3;
-            text_length -= 3;
-        }
-    } else {
-        decoded = editor_encoding_decode(text, length, encoding, &text_length, &lossy);
-        text = decoded;
+    if (encoding.encoding != EDITOR_ENCODING_UTF8) {
+        char *decoded = editor_encoding_decode(bytes, length, encoding, &text_length, &lossy);
+        free(bytes);
+        if (!decoded) return false;
+        bytes = decoded;
+    } else if (encoding.bom) {
+        text_length -= 3;
+        memmove(bytes, bytes + 3, text_length + 1);
     }
     char *new_path = strdup(path);
-    if (!new_path || !text || !editor_text_set(document->text, text, text_length)) {
+    if (!new_path || !editor_text_take(document->text, bytes, text_length)) {
         free(new_path);
-        free(decoded);
         free(bytes);
         return false;
     }
@@ -223,18 +221,15 @@ static bool open_document(struct editor_document *document, const char *path, bo
     document->revision++;
     document->encoding = document->saved_encoding = encoding;
     document->lossy = lossy;
-    document->mark_ignored = ignores_mark(bytes, length, encoding);
+    document->mark_ignored = ignored;
     free(document->path);
     document->path = new_path;
     document->base = base;
-    document->base_hash_pending = encoding.encoding == EDITOR_ENCODING_UTF8 && !encoding.bom;
-    if (!document->base_hash_pending)
-        document->base_hash = editor_file_hash(bytes ? bytes : "", length);
+    document->base_hash_pending = plain;
+    document->base_hash = hash;
     document->base_length = text_length;
     document->utf8_prefix = document->utf8_suffix = text_length;
     editor_undo_clear(document->undo);
-    free(decoded);
-    free(bytes);
     journal_restart(document);
     return true;
 }
@@ -661,10 +656,11 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
         editor_recovery_destroy(&recovery);
         return result;
     }
-    if (!editor_text_set(document->text, recovery.text, recovery.length)) {
+    if (!editor_text_take(document->text, recovery.text, recovery.length)) {
         editor_recovery_destroy(&recovery);
         return EDITOR_JOURNAL_ERROR;
     }
+    recovery.text = NULL;
     document->revision++;
     document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
@@ -685,7 +681,7 @@ enum editor_journal_result editor_document_restore(struct editor_document *docum
     /* Compare the recovered text with the base text. The base file hash
      * covers the file bytes, and a byte order mark or an encoding change
      * makes those bytes differ from the text. */
-    if (editor_file_hash(recovery.text, recovery.length) !=
+    if (editor_file_hash(editor_text_original(document->text, NULL), recovery.length) !=
         recovery.base_text_hash)
         editor_undo_mark_modified(document->undo);
     if (caret)

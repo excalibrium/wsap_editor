@@ -256,6 +256,20 @@ static void model_check(const struct editor_text *text, const struct model *mode
     assert(editor_text_copy(text, 0, model->length, copy) == model->length);
     assert(memcmp(copy, model->bytes, model->length) == 0);
     free(copy);
+    for (size_t at = 0; at < model->length;) {
+        size_t n;
+        const char *span = editor_text_span(text, at, &n);
+        assert(span && n && n <= model->length - at);
+        assert(!memcmp(span, model->bytes + at, n));
+        at += n;
+    }
+    char local[32], *heap;
+    size_t n;
+    assert(!editor_text_span(text, model->length, &n) && !n);
+    assert(!editor_text_read(text, model->length, 1, local, sizeof(local), &heap) && !heap);
+    const char *bytes = editor_text_read(text, 0, model->length, local, sizeof(local), &heap);
+    assert(bytes && !memcmp(bytes, model->bytes, model->length));
+    free(heap);
     assert(editor_text_newline_count(text) == model_newlines(model));
     assert(editor_text_crlf_count(text) == model_crlf(model));
     assert(editor_text_line_count(text) == model_newlines(model) + 1);
@@ -283,6 +297,121 @@ static void model_check(const struct editor_text *text, const struct model *mode
     }
 }
 
+static void test_piece_boundaries(void)
+{
+    struct editor_text *text = editor_text_create();
+    struct model model = {0};
+    const size_t boundary = 8192;
+    char *owned = malloc(boundary + 301);
+    assert(text && owned);
+    memset(owned, 'a', boundary - 1);
+    for (unsigned i = 0; i < 150; ++i)
+        memcpy(owned + boundary - 1 + i * 2, "\r\n", 2);
+    memcpy(owned + boundary + 299, "ab", 2);
+    model_insert(&model, 0, owned, boundary + 301);
+    assert(editor_text_take(text, owned, model.length));
+    assert(editor_text_original(text, NULL) == owned);
+    model_check(text, &model);
+
+    /* Split the first CRLF, cross several line-index boundaries in the
+     * insertion, then backspace through the added and original bytes. */
+    size_t at = boundary;
+    for (int i = 0; i < 400; ++i) {
+        const char *ch = "x\r\n\n" + i % 4;
+        assert(editor_text_insert(text, at, ch, 1));
+        model_insert(&model, at++, ch, 1);
+    }
+    model_check(text, &model);
+    for (int i = 0; i < 401; ++i) {
+        assert(editor_text_delete(text, --at, 1));
+        model_delete(&model, at, 1);
+        if (i == 150 || i == 399)
+            model_check(text, &model);
+    }
+    model_check(text, &model);
+    char *copy = editor_text_dup(text, NULL);
+    assert(copy);
+    editor_text_rebase(text, copy);
+    model_check(text, &model);
+    free(model.bytes);
+    editor_text_destroy(text);
+}
+
+static void test_fragmented_storage(void)
+{
+    enum { length = 1200000 };
+    struct editor_text *text = editor_text_create();
+    char *bytes = malloc(length);
+    assert(text && bytes && editor_text_set(text, "abc", 3));
+    memset(bytes, 'x', length);
+    assert(editor_text_insert(text, 1, bytes, length));
+    assert(editor_text_insert(text, length + 2, "later", 5));
+    assert(editor_text_insert(text, 0, "first", 5));
+    /* The oldest insertion becomes unreachable while both newer runs
+     * remain live on opposite sides of the original bytes. */
+    assert(editor_text_delete(text, 6, length));
+    expect_text(text, "firstablaterc");
+    assert(editor_text_insert(text, 5, "!", 1));
+    assert(editor_text_replace(text, 8, 5, "then", 4));
+    expect_text(text, "first!abthenc");
+    assert(!memcmp(editor_text_original(text, NULL), "abc", 3));
+    free(bytes);
+    editor_text_destroy(text);
+}
+
+static void test_splice_borrowed_span(void)
+{
+    struct editor_text *text = editor_text_create();
+    char bytes[256];
+    for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = (char)('a' + i % 26);
+    assert(editor_text_insert(text, 0, bytes, sizeof(bytes)));
+    size_t n;
+    const char *span = editor_text_span(text, 0, &n);
+    assert(n == sizeof(bytes));
+    assert(editor_text_insert(text, n, span, n));
+    span = editor_text_span(text, 296, &n);
+    assert(n >= 128);
+    assert(editor_text_replace(text, 256, 256, span, 128));
+    char copy[384];
+    assert(editor_text_copy(text, 0, sizeof(copy), copy) == sizeof(copy));
+    assert(!memcmp(copy, bytes, sizeof(bytes)));
+    assert(!memcmp(copy + sizeof(bytes), bytes + 40, 128));
+    assert(!editor_text_replace(text, 1, 1, NULL, 3));
+    assert(editor_text_length(text) == sizeof(copy));
+    editor_text_destroy(text);
+}
+
+static void test_reuse_after_delete(void)
+{
+    struct editor_text *text = editor_text_create();
+    assert(text && editor_text_set(text, "ab", 2));
+    char bytes[36000];
+    memset(bytes, 'q', sizeof(bytes));
+    for (size_t i = 0; i < sizeof(bytes); i += 71) bytes[i] = '\n';
+    assert(editor_text_insert(text, 1, "123", 3));
+    for (size_t i = 0; i < 12; ++i) {
+        assert(editor_text_insert(text, 2, bytes, sizeof(bytes)));
+        assert(editor_text_delete(text, sizeof(bytes) + 1, 1));
+        assert(editor_text_delete(text, 2, sizeof(bytes) - 1));
+        assert(editor_text_insert(text, 3, "xyz", 3));
+        expect_text(text, "a12xyz3b");
+        assert(editor_text_delete(text, 3, 3));
+        expect_text(text, "a123b");
+    }
+    char local[8], *heap;
+    const char *borrowed = editor_text_read(text, 0, 1, local, sizeof(local), &heap);
+    assert(borrowed == editor_text_original(text, NULL) && !heap);
+    assert(editor_text_read(text, 0, 5, local, sizeof(local), &heap) == local && !heap);
+    const char *copy = editor_text_read(text, 0, 5, NULL, 0, &heap);
+    assert(copy && heap == copy && !memcmp(heap, "a123b", 5));
+    free(heap);
+    uint64_t revision = editor_text_revision(text);
+    struct editor_text_change change;
+    assert(editor_text_set(text, "x", 1));
+    assert(!editor_text_change_since(text, revision, &change));
+    editor_text_destroy(text);
+}
+
 static void test_random_edits(void)
 {
     static const char alphabet[] = "ab\t\r\n";
@@ -293,6 +422,8 @@ static void test_random_edits(void)
     for (int step = 0; step < 800; step++) {
         state = state * 1664525u + 1013904223u;
         size_t offset = model.length ? (state >> 8) % (model.length + 1) : 0;
+        uint64_t revision = editor_text_revision(text);
+        struct editor_text_change change;
         if ((state & 7) < 5) {
             state = state * 1664525u + 1013904223u;
             size_t length = 1 + (state >> 8) % 6;
@@ -302,12 +433,25 @@ static void test_random_edits(void)
                 bytes[i] = alphabet[(state >> 8) % (sizeof(alphabet) - 1)];
             }
             assert(editor_text_insert(text, offset, bytes, length));
+            assert(editor_text_change_since(text, revision, &change));
+            assert(change.start == offset && change.old_end == offset);
+            assert(change.new_end == offset + length && change.removed_tail == 0);
             model_insert(&model, offset, bytes, length);
         } else {
             size_t length = model.length ? 1 + (state >> 12) % model.length : 0;
             if (length > model.length - offset)
                 length = model.length - offset;
             assert(editor_text_delete(text, offset, length));
+            if (length) {
+                assert(editor_text_change_since(text, revision, &change));
+                assert(change.start == offset && change.new_end == offset);
+                size_t tail = 0;
+                while (tail < length && model.bytes[offset + length - 1 - tail] != '\n')
+                    ++tail;
+                assert(change.old_end == offset + length && change.removed_tail == tail);
+            } else {
+                assert(editor_text_revision(text) == revision);
+            }
             model_delete(&model, offset, length);
         }
         if (step % 23 == 0) {
@@ -330,6 +474,10 @@ int main(void)
     test_line_index();
     test_crlf();
     test_many_pieces();
+    test_piece_boundaries();
+    test_fragmented_storage();
+    test_splice_borrowed_span();
+    test_reuse_after_delete();
     test_random_edits();
     printf("PASS: editor text tests\n");
     return 0;
