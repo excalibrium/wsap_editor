@@ -259,6 +259,9 @@ static void clear_stale_dock_refs(wsap_ide *ide, const wui_tk_widget *scope)
         is_descendant(scope, wui_tk_input_widget(ide->dock_history_input))) {
         ide->dock_history_input = NULL;
     }
+    if (ide->dock_git_change && is_descendant(scope, ide->dock_git_change)) {
+        ide->dock_git_change = NULL;
+    }
     if (ide->dock_git_commit && is_descendant(scope, ide->dock_git_commit)) {
         ide->dock_git_commit = NULL;
     }
@@ -532,7 +535,7 @@ typedef struct panel_extra_state {
     bool git_sec_collapsed[3];
     size_t git_sec_display_limit[3];
     char git_selected_rel[PATH_MAX];
-    size_t git_position;
+    size_t git_position, git_visible;
     int git_section;
     wsap_action_id git_move;
     char git_expanded_rel[PATH_MAX];
@@ -3439,6 +3442,7 @@ static void git_section_toggle(wui_tk_button *btn, void *ud)
 typedef struct git_change_ctx {
     wsap_ide *ide;
     const char *rel_path;
+    size_t position;
     uint64_t patch_hash;
     uint32_t hunk_idx;
     bool staged;
@@ -3873,13 +3877,23 @@ static void git_sec_show_more_cb(wui_tk_button *btn, void *ud)
     wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
 }
 
+static void mark_git_row(wui_tk_widget *row, bool selected)
+{
+    unsigned flags = wui_tk_widget_style_pseudo(row);
+    if (selected) flags |= WUI_TK_CSS_PSEUDO_CHECKED;
+    else flags &= ~WUI_TK_CSS_PSEUDO_CHECKED;
+    wui_tk_widget_set_style_pseudo(row, flags);
+    wui_tk_widget_set_focusable(row, selected);
+}
+
 static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
                                const wsap_git_status_entry *ent,
-                               int section, bool selected, bool reveal)
+                               int section, size_t position, bool reveal)
 {
     bool staged = section == 0, untracked = section == 2;
     const char *path = ent->path ? ent->path : "";
     panel_extra_state *ps = panel_extra_for(ide);
+    bool selected = ps && ps->git_position == position;
     bool expanded = ps && ps->git_expanded_valid &&
                     ps->git_expanded_staged == staged &&
                     path[0] && strcmp(ps->git_expanded_rel, path) == 0;
@@ -3887,11 +3901,16 @@ static void add_git_status_row(wsap_ide *ide, wui_tk_widget *list,
     if (!row) {
         return;
     }
-    wui_tk_widget_set_class(row, selected ? "ide-tree-row ide-git-file active" : "ide-tree-row ide-git-file");
+    wui_tk_widget_set_class(row, "ide-tree-row ide-git-file");
     wui_tk_widget_set_tooltip(row, path);
     git_change_ctx *ctx = git_row_context(row, ide, path, staged, untracked, WSAP_DIFF_NONE, 0u);
     if (ctx) {
+        ctx->position = position;
         ctx->deleted = (ent->status_flags & WSAP_GIT_STATUS_DELETED) != 0u;
+        if (selected) {
+            ide->dock_git_change = row;
+            mark_git_row(row, true);
+        }
         wui_tk_widget_set_event_handler(row, git_row_event_cb, ctx);
         add_svg_btn(ide, row, expanded ? "Hide Hunks" : "Show Hunks",
                     expanded ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT,
@@ -3966,15 +3985,11 @@ static const char *git_row_hash(const wui_tk_widget *row)
 static void select_git_commit(wsap_ide *ide, wui_tk_widget *row)
 {
     if (row == ide->dock_git_commit) return;
-    if (ide->dock_git_commit) {
-        wui_tk_widget_set_class(ide->dock_git_commit, "ide-git-commit");
-        wui_tk_widget_set_focusable(ide->dock_git_commit, false);
-    }
+    if (ide->dock_git_commit) mark_git_row(ide->dock_git_commit, false);
     ide->dock_git_commit = row;
     if (!row) return;
     copy_str(ide->git_history_selected, sizeof(ide->git_history_selected), git_row_hash(row));
-    wui_tk_widget_set_class(row, "ide-git-commit active");
-    wui_tk_widget_set_focusable(row, true);
+    mark_git_row(row, true);
 }
 
 void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash)
@@ -4289,6 +4304,19 @@ static void build_git_history(wsap_ide *ide, panel_extra_state *ps, wui_tk_widge
     filter_history(in, ide);
 }
 
+static size_t git_moved_position(size_t position, size_t count, wsap_action_id move)
+{
+    if (!count) return 0;
+    switch (move) {
+    case WSAP_ACT_GIT_PANEL_FIRST_ENTRY: return 0;
+    case WSAP_ACT_GIT_PANEL_LAST_ENTRY: return count - 1;
+    case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY: if (position) --position; break;
+    case WSAP_ACT_GIT_PANEL_NEXT_ENTRY: ++position; break;
+    default: break;
+    }
+    return position < count ? position : count - 1;
+}
+
 /* A partially staged path appears twice. Match its exact section first and
  * keep the same file selected when staging moves it to another section. */
 static void git_resolve_selection(panel_extra_state *ps, const wsap_git_status_entry *entries,
@@ -4309,19 +4337,11 @@ static void git_resolve_selection(panel_extra_state *ps, const wsap_git_status_e
     }
     size_t position = exact != SIZE_MAX ? exact : same_file;
     if (position == SIZE_MAX) position = ps->git_position;
-    switch (move) {
-    case WSAP_ACT_GIT_PANEL_FIRST_ENTRY: position = 0; break;
-    case WSAP_ACT_GIT_PANEL_LAST_ENTRY: position = visible; break;
-    case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY: if (position) position--; break;
-    case WSAP_ACT_GIT_PANEL_NEXT_ENTRY: position++; break;
-    case WSAP_ACT_GIT_STAGE_AND_NEXT:
-    case WSAP_ACT_GIT_UNSTAGE_AND_NEXT:
-    case WSAP_ACT_GIT_RESTORE_AND_NEXT:
+    if (move == WSAP_ACT_GIT_STAGE_AND_NEXT || move == WSAP_ACT_GIT_UNSTAGE_AND_NEXT ||
+        move == WSAP_ACT_GIT_RESTORE_AND_NEXT)
         position = ps->git_position + (same_file <= ps->git_position);
-        break;
-    default: break;
-    }
-    ps->git_position = !visible ? 0 : position < visible ? position : visible - 1;
+    ps->git_visible = visible;
+    ps->git_position = git_moved_position(position, visible, move);
     ps->git_selected_rel[0] = '\0';
 }
 
@@ -4465,14 +4485,15 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
             size_t hidden_in_sec = 0u;
             for (size_t i = 0u; i < count; i++) {
                 if (!git_in_section(entries[i].status_flags, sec)) continue;
-                bool selected = position++ == ps->git_position;
+                bool selected = position == ps->git_position;
                 if (selected) git_remember_status(ps, entries[i].path, sec);
                 if (shown_in_sec < sec_limit || selected) {
-                    add_git_status_row(ide, list, &entries[i], sec, selected, move != WSAP_ACT_NONE);
+                    add_git_status_row(ide, list, &entries[i], sec, position, move != WSAP_ACT_NONE);
                     shown_in_sec++;
                 } else {
                     hidden_in_sec++;
                 }
+                ++position;
             }
             if (hidden_in_sec > 0u) {
                 char mbuf[80];
@@ -4487,12 +4508,50 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
     }
 }
 
+/* The sections can omit rows beyond Show More. Rebuild only when the
+ * requested position has no widget. Skip hunk previews and group headers. */
+static bool move_git_selection(panel_extra_state *ps, wsap_action_id action)
+{
+    wsap_ide *ide = ps->ide;
+    wui_tk_widget *old = ide->dock_git_change;
+    if (!old || !old->parent) return false;
+    size_t target = git_moved_position(ps->git_position, ps->git_visible, action);
+    if (target == ps->git_position) return true;
+
+    bool reverse = target < ps->git_position;
+    wui_tk_widget *row;
+    if (target == 0) {
+        row = old->parent->first_child;
+        reverse = false;
+    } else if (target == ps->git_visible - 1) {
+        row = old->parent->last_child;
+        reverse = true;
+    } else {
+        row = reverse ? old->prev_sibling : old->next_sibling;
+    }
+    while (row && row->impl.event_fn != git_row_event_cb)
+        row = reverse ? row->prev_sibling : row->next_sibling;
+    git_change_ctx *ctx = row ? row->impl.event_userdata : NULL;
+    if (!ctx || ctx->position != target) return false;
+
+    git_remember_status(ps, ctx->rel_path, ctx->staged ? 0 : ctx->untracked ? 2 : 1);
+    ps->git_position = target;
+    ide->dock_git_change = row;
+    bool focused = wui_tk_widget_has_focus(old);
+    mark_git_row(old, false);
+    mark_git_row(row, true);
+    if (focused) wui_tk_widget_focus(row);
+    wui_tk_widget_scroll_into_view(row);
+    return true;
+}
+
 void wsap_panels_git_refresh(wsap_ide *ide, wsap_action_id action)
 {
     panel_extra_state *ps = panel_extra_for(ide);
     if (!ps) return;
     bool navigate = action == WSAP_ACT_GIT_PANEL_FIRST_ENTRY || action == WSAP_ACT_GIT_PANEL_LAST_ENTRY ||
                     action == WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY || action == WSAP_ACT_GIT_PANEL_NEXT_ENTRY;
+    if (navigate && move_git_selection(ps, action)) return;
     bool advance = action == WSAP_ACT_GIT_STAGE_AND_NEXT || action == WSAP_ACT_GIT_UNSTAGE_AND_NEXT ||
                    action == WSAP_ACT_GIT_RESTORE_AND_NEXT;
     if (action == WSAP_ACT_GIT_RESTORE || action == WSAP_ACT_GIT_RESTORE_FILE ||

@@ -740,6 +740,7 @@ typedef struct wsap_ide {
     wui_tk_input *dock_search_input;
     wui_tk_input *dock_commit_input;
     wui_tk_input *dock_history_input;
+    wui_tk_widget *dock_git_change; /* Selected Changes row, owned by its dock. */
     wui_tk_widget *dock_git_commit; /* Selected History row, owned by its dock. */
     wui_tk_input *dock_watch_input;
     wui_tk_input *dock_console_input;

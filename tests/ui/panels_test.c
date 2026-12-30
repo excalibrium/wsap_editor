@@ -787,6 +787,7 @@ static void test_git_history_and_close(const char *root)
     assert(strstr(wui_tk_widget_tooltip(selected_row), "-0 +1"));
     wui_tk_surface_prepare(&surface);
     wui_tk_widget *subject = find_widget_containing(ide.dock_git_commit, "Second revision");
+    assert(wui_tk_color_eq(wui_tk_widget_resolved_style(selected_row)->border_color, ide.theme->accent));
     wui_tk_widget *author = find_widget_containing(ide.dock_git_commit, "Test User");
     assert(subject && author && wui_tk_rect2i_end(subject->bounds).y <= author->bounds.y);
     wui_tk_widget *minus = find_widget_containing(subject->parent, "-0");
@@ -804,6 +805,10 @@ static void test_git_history_and_close(const char *root)
     assert(ide.dock_git_commit == selected_row && !wui_tk_widget_is_hidden(selected_row->next_sibling));
     type_history_filter(&ide, &surface, first);
     assert(ide.dock_git_commit == selected_row->next_sibling);
+    press_key(&surface, WUI_TK_UI_KEY_ESCAPE, 0);
+    assert(ide.dock_git_commit == selected_row->next_sibling && !wui_tk_widget_is_hidden(selected_row));
+    assert(!wui_tk_color_eq(wui_tk_widget_resolved_style(selected_row)->border_color, ide.theme->accent));
+    assert(wui_tk_color_eq(wui_tk_widget_resolved_style(ide.dock_git_commit)->border_color, ide.theme->accent));
     type_history_filter(&ide, &surface, "second");
     press_key(&surface, WUI_TK_UI_KEY_ESCAPE, 0);
     assert(!*wui_tk_input_text(filter) && ide.dock_git_commit == selected_row);
@@ -1471,13 +1476,18 @@ static void test_git_selection(const char *root)
     wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FIRST_ENTRY, NULL));
     assert_git_selection(&ide, "example.txt", true);
+    wui_tk_widget *staged = ide.dock_git_change;
+    assert(staged && (wui_tk_widget_style_pseudo(staged) & WUI_TK_CSS_PSEUDO_CHECKED));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
     assert_git_selection(&ide, "example.txt", false);
+    assert(ide.dock_git_change != staged && !(wui_tk_widget_style_pseudo(staged) & WUI_TK_CSS_PSEUDO_CHECKED));
+    assert(staged->parent == ide.dock_git_change->parent);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
     assert_git_selection(&ide, "a.txt", false);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_NEXT_ENTRY, NULL));
     assert_git_selection(&ide, "a.txt", false);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FIRST_ENTRY, NULL));
+    assert(ide.dock_git_change == staged && (wui_tk_widget_style_pseudo(staged) & WUI_TK_CSS_PSEUDO_CHECKED));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_TOGGLE_STAGED, NULL));
     assert(wsap_git_status(ide.git, &entries, &count) == WSAP_GIT_OK && count == 2);
     assert(!(entries[1].status_flags & WSAP_GIT_STATUS_STAGED));
@@ -1488,6 +1498,20 @@ static void test_git_selection(const char *root)
     assert(wsap_git_status(ide.git, &entries, &count) == WSAP_GIT_OK && count == 1);
     assert(entries[0].status_flags & WSAP_GIT_STATUS_UNTRACKED);
     wsap_git_status_free(entries, count);
+
+    for (int i = 0; i < 260; ++i) {
+        char name[24], path[PATH_MAX];
+        snprintf(name, sizeof(name), "extra%03d.txt", i);
+        test_path_join(path, sizeof(path), repo, name);
+        test_write_string(path, "new\n");
+    }
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_LAST_ENTRY, NULL));
+    assert_git_selection(&ide, "extra259.txt", false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY, NULL));
+    assert_git_selection(&ide, "extra258.txt", false);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FIRST_ENTRY, NULL));
+    assert_git_selection(&ide, "a.txt", false);
     wsap_ide_destroy(&ide);
 }
 

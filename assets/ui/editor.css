@@ -291,13 +291,14 @@
 .ide-git-group-name { width: grow; min-width: 0; color: var(--fg); font-size: 13px; }
 .ide-git-count { font-size: 12px; flex-shrink: 0; padding: 0 7px; margin-right: 4px; background: var(--control-active-bg); border-radius: 9px; color: var(--fg); }
 .ide-git-file { min-height: 28px; padding: 0 2px 0 3px; }
+.ide-git-file:checked, .ide-git-file:checked:hover { background: var(--control-active-bg); border-color: var(--accent); }
 .ide-git-chevron { width: 22px; margin-right: 3px; }
 .ide-git-filename { width: grow; min-width: 0; margin-right: 6px; color: var(--fg); font-size: 14px; }
 .ide-git-hunk { width: grow; min-height: 26px; padding: 0 10px 0 24px; align-items: center; flex-shrink: 0; }
 .ide-git-hunk-label { min-width: 0; width: grow; margin-right: 6px; color: var(--muted); font-family: var(--buffer-family); font-size: 12px; }
 .ide-git-commit { flex-direction: column; align-items: stretch; width: grow; flex-shrink: 0; gap: 3px; padding: 6px 10px; border-left-width: 2px; border-color: transparent; background: transparent; cursor: hand; }
 .ide-git-commit:hover { background: var(--control-hover-bg); }
-.ide-git-commit.active { background: var(--control-active-bg); border-color: var(--accent); }
+.ide-git-commit:checked { background: var(--control-active-bg); border-color: var(--accent); }
 .ide-git-title { flex-direction: row; width: grow; align-items: center; gap: 6px; }
 .ide-git-subject { width: grow; min-width: 0; color: var(--fg); }
 .ide-git-deletions, .ide-git-additions { font-family: var(--buffer-family); font-size: 12px; flex-shrink: 0; }
@@ -305,7 +306,6 @@
 .ide-git-additions { color: var(--git-added); }
 .ide-git-meta { flex-direction: row; width: grow; align-items: center; gap: 8px; }
 .ide-git-hash { color: var(--accent); font-family: var(--buffer-family); font-size: 12px; flex-shrink: 0; }
-.ide-git-commit.active .ide-git-hash { color: var(--fg); }
 .ide-git-author { color: var(--muted); font-size: 12px; width: grow; min-width: 0; }
 .ide-git-date { color: var(--muted); font-size: 12px; flex-shrink: 0; }
 .ide-btn-compact { padding: 2px 6px; border-radius: 4px; border-width: 1px; border-color: var(--border); background: var(--control-bg); color: var(--fg); transition-duration: 120ms; }
