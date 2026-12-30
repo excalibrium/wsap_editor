@@ -1180,7 +1180,10 @@ static void test_c_name_boundaries(void)
     const char *names[] = {"typed", "time", "true", "trueValue", "typedef", "typo",
                            "volatile", "value", "void", "var", "value", "VALUE",
                            "false", "float", "flag", "file", "NULL", "None",
-                           "int", "index", "int64_t", "index", "extra_name", "extra"};
+                           "int", "index", "int64_t", "index", "extra_name", "extra",
+                           "extravagantlyLongIdentifier", "enum", "example",
+                           "unsignedLongIdentifier", "unsigned", "user",
+                           "continuingToType", "constexpr", "context"};
     for (size_t i = 0; i < sizeof(sites) / sizeof(*sites); ++i) {
         struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
         struct editor_text *text = editor_text_create();

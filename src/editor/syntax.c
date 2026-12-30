@@ -57,6 +57,7 @@ struct wsap_syntax {
     uint32_t function_start;
     struct ts_role *roles;
     uint32_t role_count;
+    uint32_t max_c_word;
 #endif
 };
 
@@ -3887,6 +3888,15 @@ static struct ts_role ts_role_for(enum wsap_lang lang, const char *type)
     return role;
 }
 
+/* The identifier shortcut only accepts ASCII letters. Include the grammar's
+ * named and anonymous symbols as well as the grouped primitive types. */
+static void ts_note_c_word(struct wsap_syntax *syn, const char *word)
+{
+    size_t n = strspn(word, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    if (!word[n] && n > syn->max_c_word)
+        syn->max_c_word = (uint32_t)n;
+}
+
 /* Classify each grammar symbol once. Most nodes carry neither a fold nor
  * an outline entry, so a tree walk rarely needs positions or names. */
 static void ts_init_roles(struct wsap_syntax *syn)
@@ -3899,7 +3909,13 @@ static void ts_init_roles(struct wsap_syntax *syn)
     syn->role_count = count;
     for (uint32_t i = 0; i < count; ++i) {
         const char *type = ts_language_symbol_name(lang, (TSSymbol)i);
-        if (type) syn->roles[i] = ts_role_for(syn->lang, type);
+        if (!type) continue;
+        syn->roles[i] = ts_role_for(syn->lang, type);
+        if (syn->lang == WSAP_LANG_C) ts_note_c_word(syn, type);
+    }
+    if (syn->lang == WSAP_LANG_C) {
+        for (size_t i = 0; TY_C[i]; ++i)
+            ts_note_c_word(syn, TY_C[i]);
     }
 }
 
@@ -4097,6 +4113,7 @@ static bool ts_ordinary_c_name(struct wsap_syntax *syn, const TSInputEdit *edit,
         unsigned char c = (unsigned char)bytes[i];
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
     }
+    if (syn->max_c_word && len > syn->max_c_word) return true;
     const TSLanguage *lang = ts_parser_language(syn->parser);
     return !word_in_list(bytes, len, TY_C, false) &&
            !ts_language_symbol_for_name(lang, bytes, len, false) &&
