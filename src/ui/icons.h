@@ -105,6 +105,8 @@ typedef enum wsap_icon_id {
     WSAP_ICON_GIT_STASH,
     WSAP_ICON_OPEN_FILE,
     WSAP_ICON_DISCARD,
+    WSAP_ICON_COPY,
+    WSAP_ICON_HISTORY,
     WSAP_ICON_COUNT,
 } wsap_icon_id;
 

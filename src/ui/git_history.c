@@ -24,6 +24,105 @@ struct wsap_history_job {
     history_entry entries[];
 };
 
+/* The worker owns its repository. The UI reads results only after ready
+ * and may drop its reference on any scope change without joining the worker. */
+struct wsap_history_list {
+    char *root, *path;
+    char head[65];
+    wsap_git_commit_info *rows;
+    size_t count;
+    wsap_git_err error;
+    atomic_uint refs;
+    atomic_bool ready;
+    bool applied;
+};
+
+static void release_list(struct wsap_history_list *list)
+{
+    if (!list || atomic_fetch_sub(&list->refs, 1u) != 1u) return;
+    wsap_git_commits_free(list->rows, list->count);
+    free(list->root);
+    free(list->path);
+    free(list);
+}
+
+static bool list_cancelled(void *data)
+{
+    struct wsap_history_list *list = data;
+    return atomic_load(&list->refs) == 1u;
+}
+
+static void *list_worker(void *data)
+{
+    struct wsap_history_list *list = data;
+    wsap_git *repo = NULL;
+    list->error = wsap_git_open(list->root, &repo);
+    if (list->error == WSAP_GIT_OK) {
+        wsap_git_history_query query = {
+            .head = list->head, .path = list->path, .cancelled = list_cancelled, .data = list,
+        };
+        list->error = wsap_git_read_history(repo, &query, WSAP_GRAPH_COMMIT_LIMIT,
+                                            &list->rows, &list->count);
+        wsap_git_close(repo);
+    }
+    wsap_git_shutdown();
+    atomic_store(&list->ready, true);
+    release_list(list);
+    return NULL;
+}
+
+wsap_history_state wsap_history_list_request(wsap_ide *ide, const char *path,
+                                             const wsap_git_commit_info **rows, size_t *count)
+{
+    *rows = NULL;
+    *count = 0;
+    const char *root = wsap_git_workdir(ide->git);
+    if (!root) return WSAP_HISTORY_ERROR;
+    char head[65];
+    struct wsap_history_list *list = ide->history_list;
+    bool has_head = wsap_git_head_id(ide->git, head);
+    if (list && !strcmp(root, list->root) && !strcmp(head, list->head) &&
+        !strcmp(path ? path : "", list->path ? list->path : "")) {
+        if (!atomic_load(&list->ready)) return WSAP_HISTORY_LOADING;
+        list->applied = true;
+        if (list->error == WSAP_GIT_OK) {
+            wsap_history_request(ide, list->rows, list->count);
+            *rows = list->rows;
+            *count = list->count;
+            return WSAP_HISTORY_READY;
+        }
+        /* A later refresh can retry a transient read failure. */
+        release_list(list);
+        ide->history_list = NULL;
+        return WSAP_HISTORY_ERROR;
+    }
+    release_list(list);
+    ide->history_list = NULL;
+    if (!has_head) return WSAP_HISTORY_READY;
+    list = calloc(1, sizeof(*list));
+    if (!list) return WSAP_HISTORY_ERROR;
+    atomic_init(&list->refs, 1u);
+    atomic_init(&list->ready, false);
+    list->root = strdup(root);
+    if (path) list->path = strdup(path);
+    strcpy(list->head, head);
+    if (!list->root || (path && !list->path) || wsap_git_init() != WSAP_GIT_OK) {
+        release_list(list);
+        return WSAP_HISTORY_ERROR;
+    }
+    pthread_t thread;
+    atomic_store(&list->refs, 2u);
+    if (pthread_create(&thread, NULL, list_worker, list)) {
+        wsap_git_shutdown();
+        atomic_store(&list->refs, 1u);
+        release_list(list);
+        return WSAP_HISTORY_ERROR;
+    }
+    pthread_detach(thread);
+    ide->history_list = list;
+    return WSAP_HISTORY_LOADING;
+}
+
 static void history_release(struct wsap_history_job *job)
 {
     if (!job || atomic_fetch_sub(&job->refs, 1u) != 1u) return;
@@ -34,6 +133,8 @@ static void history_release(struct wsap_history_job *job)
 void wsap_history_clear(wsap_ide *ide)
 {
     if (!ide) return;
+    release_list(ide->history_list);
+    ide->history_list = NULL;
     history_release(ide->history_job);
     ide->history_job = NULL;
 }
@@ -119,21 +220,31 @@ void wsap_history_request(wsap_ide *ide, wsap_git_commit_info *commits, size_t c
 
 bool wsap_history_pending(const wsap_ide *ide)
 {
-    return ide && ide->history_job && ide->history_job->applied < ide->history_job->count;
+    return ide && ((ide->history_list && !ide->history_list->applied) ||
+                   (ide->history_job && ide->history_job->applied < ide->history_job->count));
 }
 
 bool wsap_history_poll(wsap_ide *ide)
 {
     if (!ide) return false;
+    bool changed = false;
+    struct wsap_history_list *list = ide->history_list;
+    if (list && !list->applied && atomic_load(&list->ready)) {
+        list->applied = true;
+        if (ide->git_tab == 1) {
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
+            changed = true;
+        }
+    }
     struct wsap_history_job *job = ide->history_job;
-    if (!job) return false;
+    if (!job) return changed;
     const char *root = wsap_git_workdir(ide->git);
     if (!root || strcmp(root, job->root)) {
         wsap_history_clear(ide);
-        return false;
+        return changed;
     }
     size_t ready = atomic_load(&job->ready);
-    if (ready == job->applied) return false;
+    if (ready == job->applied) return changed;
     for (size_t i = job->applied; i < ready; ++i) {
         const history_entry *e = &job->entries[i];
         if (e->totals.available) wsap_panels_git_set_shortstat(ide, e->hash, e->totals);

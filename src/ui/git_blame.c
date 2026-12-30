@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ui/git_blame.h"
-#include "platform/path.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -121,23 +120,9 @@ static bool start_worker(struct wsap_blame_job *job)
     return false;
 }
 
-static const char *blame_path(const wsap_tab *tab, const char *root)
-{
-    const wsap_editor_view *ev = tab ? tab->editor : NULL;
-    if (!root || !ev || !ev->doc) return NULL;
-    const char *path = editor_document_path(ev->doc);
-    if (!path || !*path) return NULL;
-    if (!wsap_path_absolute(path)) return path;
-    size_t n = strlen(root);
-    if (strncmp(path, root, n) || (n > 1 && path[n] != '/')) return NULL;
-    path += n;
-    while (*path == '/') path++;
-    return *path ? path : NULL;
-}
-
 static bool matches_tab(const struct wsap_blame_job *job, const wsap_tab *tab)
 {
-    const char *path = blame_path(tab, job->root);
+    const char *path = wsap_editor_git_path(tab ? tab->editor : NULL, job->root);
     return path && !strcmp(path, job->path);
 }
 
@@ -220,7 +205,7 @@ wsap_git_err wsap_ide_blame_current_line(wsap_ide *ide, wsap_git_blame *out)
     if (!ide || !out) return WSAP_GIT_ERR_INVALID;
     *out = (wsap_git_blame){0};
     wsap_tab *tab = wsap_ide_active_tab(ide);
-    const char *path = blame_path(tab, wsap_git_workdir(ide->git));
+    const char *path = wsap_editor_git_path(tab ? tab->editor : NULL, wsap_git_workdir(ide->git));
     if (!path) return WSAP_GIT_ERR_NOT_FOUND;
     wsap_editor_view *ev = tab->editor;
     const struct editor_text *doc = editor_document_text(ev->doc);
@@ -255,7 +240,7 @@ void wsap_ide_request_blame(wsap_ide *ide)
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (!tab || !tab->editor) return;
     const char *root = wsap_git_workdir(ide->git);
-    const char *path = blame_path(tab, root);
+    const char *path = wsap_editor_git_path(tab->editor, root);
     /* A save can change the line mapping without changing the history. */
     if (tab->blame_cache && path && !strcmp(tab->blame_cache->path, path) &&
         same_revision(tab->blame_cache, ide->git)) {

@@ -420,6 +420,7 @@ typedef struct wsap_ide {
     wsap_git *git;
     struct wsap_blame_job *blame_job;
     struct wsap_history_job *history_job;
+    struct wsap_history_list *history_list;
     struct wsap_call_preview *call_preview;
     struct dispatch_state *dispatch;
     wsap_lsp_client *lsp;
@@ -728,6 +729,7 @@ typedef struct wsap_ide {
     wui_tk_widget *modal_list;
     wui_tk_input *dock_search_input;
     wui_tk_input *dock_commit_input;
+    wui_tk_input *dock_history_input;
     wui_tk_widget *dock_git_commit; /* Selected History row, owned by its dock. */
     wui_tk_input *dock_watch_input;
     wui_tk_input *dock_console_input;
@@ -911,6 +913,8 @@ wsap_tab *wsap_ide_open_special_tab(wsap_ide *ide, wsap_item_kind kind, const ch
 void wsap_ide_open_preview(wsap_ide *ide, wsap_item_kind kind, bool beside);
 /* Closes an unpinned preview and returns to its source tab if still open. */
 void wsap_ide_close_preview(wsap_ide *ide);
+/* Returns the document's borrowed path within root, or NULL if it has none. */
+const char *wsap_editor_git_path(const wsap_editor_view *ev, const char *root);
 /* Opens or focuses the diff of a repository-relative path. The tab follows later
  * changes to the file and the index. */
 wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged);

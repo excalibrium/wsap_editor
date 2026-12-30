@@ -606,6 +606,26 @@ static wsap_tab *check_clean_diff(wsap_ide *ide, const char *expected)
     return tab;
 }
 
+static void type_history_filter(wsap_ide *ide, wui_tk_surface *surface, const char *text)
+{
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(ide->dock_history_input)));
+    wui_tk_input_select_all(ide->dock_history_input);
+    wui_tk_ui_event input = wui_tk_ui_event_text(text, strlen(text), 0);
+    assert(wui_tk_surface_dispatch(surface, &input));
+    wui_tk_surface_prepare(surface);
+    assert(!strcmp(wui_tk_input_text(ide->dock_history_input), text));
+}
+
+static void await_history(wsap_ide *ide, wui_tk_surface *surface)
+{
+    for (int i = 0; i < 2000 && wsap_history_pending(ide); ++i) {
+        wsap_history_poll(ide);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(!wsap_history_pending(ide));
+    wui_tk_surface_prepare(surface);
+}
+
 static void test_git_history_and_close(const char *root)
 {
     char repo[PATH_MAX], file[PATH_MAX];
@@ -666,9 +686,19 @@ static void test_git_history_and_close(const char *root)
     wsap_ide_close_tab(&ide, pane, pane->active_index, false);
     assert(!ide.dirty_prompt_active && wsap_ide_active_tab(&ide) == file_tab);
     assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "History")));
-    assert(ide.git_tab == 1 && wui_tk_widget_has_focus(ide.dock_git_commit));
-    assert(!strcmp(ide.git_history_selected, last));
+    assert(ide.git_tab == 1 && ide.dock_history_input);
+    wui_tk_input *filter = ide.dock_history_input;
+    type_history_filter(&ide, &surface, "BODY of");
+    for (int i = 0; i < 2000 && !ide.dock_git_commit; ++i) {
+        wsap_history_poll(&ide);
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(filter == ide.dock_history_input && wui_tk_widget_has_focus(wui_tk_input_widget(filter)));
+    assert(ide.dock_git_commit && !strcmp(ide.git_history_selected, last));
     wui_tk_widget *selected_row = ide.dock_git_commit;
+    assert(wui_tk_widget_is_hidden(selected_row->next_sibling));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(wui_tk_widget_has_focus(selected_row));
     for (int i = 0; i < 2000 && wsap_history_pending(&ide); ++i) {
         /* Isolate the status update. A separate file watcher poll can
          * legitimately rebuild every row after staging the file above. */
@@ -687,6 +717,28 @@ static void test_git_history_and_close(const char *root)
     assert(minus && plus && wui_tk_rect2i_end(subject->bounds).x <= minus->bounds.x);
     assert(wui_tk_rect2i_end(minus->bounds).x < plus->bounds.x);
     assert(wui_tk_rect2i_end(plus->bounds).x <= wui_tk_rect2i_end(selected_row->bounds).x);
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(ide.dock_git_commit == selected_row);
+    wui_tk_widget_focus(wui_tk_input_widget(filter));
+    type_history_filter(&ide, &surface, "no such commit");
+    assert(!ide.dock_git_commit && wui_tk_widget_is_hidden(selected_row));
+    assert(find_widget_containing(ide.dock_left_body, "0 of 2 commits"));
+    type_history_filter(&ide, &surface, "Test USER");
+    assert(ide.dock_git_commit == selected_row && !wui_tk_widget_is_hidden(selected_row->next_sibling));
+    type_history_filter(&ide, &surface, first);
+    assert(ide.dock_git_commit == selected_row->next_sibling);
+    type_history_filter(&ide, &surface, "second");
+    press_key(&surface, WUI_TK_UI_KEY_ESCAPE, 0);
+    assert(!*wui_tk_input_text(filter) && ide.dock_git_commit == selected_row);
+    assert(click_widget(&surface, find_widget_with_tooltip(ide.dock_left_body, "Show File History")));
+    await_history(&ide, &surface);
+    assert(ide.dock_history_input == filter && ide.dock_git_commit);
+    assert(find_widget_with_tooltip(ide.dock_left_body, "example.txt"));
+    assert(click_widget(&surface, find_widget_with_tooltip(ide.dock_left_body, "Show Repository History")));
+    await_history(&ide, &surface);
+    assert(wui_tk_widget_has_focus(wui_tk_input_widget(filter)));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    assert(!strcmp(ide.git_history_selected, last));
     press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
     assert(!strcmp(ide.git_history_selected, first));
     wsap_panels_rebuild_left(&ide);

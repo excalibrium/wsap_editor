@@ -106,10 +106,16 @@ bool wsap_panels_git_selected_path(wsap_ide *ide, char *out, size_t cap, bool *o
  * is inactive or the selected path no longer appears in that section. */
 void wsap_panels_git_set_selected_expanded(wsap_ide *ide, bool expanded);
 
+/* Shows repository history, or the history of one repository-relative file.
+ * A NULL filter keeps the current query. The input receives focus. */
+void wsap_panels_open_history(wsap_ide *ide, const char *path, const char *filter);
+/* Shows the active file's history and reports documents outside the repository. */
+void wsap_panels_open_file_history(wsap_ide *ide);
 /* Navigate or open the current Git History row. */
 bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action);
 /* Highlight the corresponding History row without taking editor focus. */
 void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash);
+/* Updates the visible change totals for one commit without rebuilding rows. */
 void wsap_panels_git_set_shortstat(wsap_ide *ide, const char *hash, wsap_git_shortstat totals);
 
 /* Schedules a refresh of the visible Outline after edits or a server change. */

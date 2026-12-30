@@ -2540,7 +2540,6 @@ static void editor_on_code_action_click_cb(void *ud)
 }
 
 static void write_and_close(wsap_ide *ide, wsap_tab *tab);
-static const char *editor_git_path(const wsap_ide *ide, const wsap_editor_view *ev);
 static bool prepare_inline_changes(wsap_ide *ide, wsap_editor_view *ev);
 
 static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t line, uint32_t col)
@@ -2650,7 +2649,7 @@ static void change_hunk_at_caret(wsap_ide *ide, wsap_editor_view *ev, uint32_t k
             wsap_ide_show_toast(ide, "No change to restore on this line", NULL);
         return;
     }
-    const char *path = editor_git_path(ide, ev);
+    const char *path = wsap_editor_git_path(ev, wsap_git_workdir(ide->git));
     if (!path || editor_document_modified(ev->doc)) {
         wsap_ide_show_toast(ide, path ? "Save the file before you stage a change" : "No Git file to stage", NULL);
         return;
@@ -3544,7 +3543,7 @@ void wsap_ide_refocus_dock(wsap_ide *ide, int dock)
         break;
     case WSAP_PANEL_GIT:
         if (ide->dock_commit_input) target = wui_tk_input_widget(ide->dock_commit_input);
-        else if (ide->dock_git_commit) target = ide->dock_git_commit;
+        else if (ide->dock_history_input) target = wui_tk_input_widget(ide->dock_history_input);
         break;
     default: break;
     }
@@ -5763,7 +5762,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             break;
         case WSAP_FOCUS_GIT_PANEL:
             flags_buf[nf++] = "GitPanel";
-            if (ide->dock_git_commit) flags_buf[nf++] = "HistoryList";
+            if (wui_tk_widget_has_focus(ide->dock_git_commit)) flags_buf[nf++] = "HistoryList";
             break;
         case WSAP_FOCUS_OUTLINE_PANEL:
             flags_buf[nf++] = "OutlinePanel";
@@ -6013,24 +6012,25 @@ bool wsap_ide_handle_key(wsap_ide *ide, const wui_tk_key_event *ev)
 
 static void refresh_editor_diff(wsap_ide *ide, wsap_editor_view *ev);
 
-/* Returns the path of an editor within the open repository, or NULL. */
-static const char *editor_git_path(const wsap_ide *ide, const wsap_editor_view *ev)
+const char *wsap_editor_git_path(const wsap_editor_view *ev, const char *root)
 {
+    if (!root || !*root || !ev || !ev->doc) return NULL;
     const char *path = editor_document_path(ev->doc);
-    const char *wd = wsap_git_workdir(ide->git);
-    if (!path || !wd || (wsap_path_absolute(path) && !path_is_same_or_descendant(wd, path))) return NULL;
-    if (wsap_path_absolute(path)) {
-        path += strlen(wd);
-        while (*path == '/') path++;
-    }
-    return path;
+    if (!path || !*path) return NULL;
+    if (!wsap_path_absolute(path)) return path;
+    if (!path_is_same_or_descendant(root, path)) return NULL;
+    size_t n = strlen(root);
+    while (n > 1 && root[n - 1] == '/') --n;
+    path += n;
+    while (*path == '/') ++path;
+    return *path ? path : NULL;
 }
 
 /* Gives the editor the Git version of its file, for the changes that it shows
  * between its lines. Stores why it cannot in reason. */
 static bool load_inline_changes(wsap_ide *ide, wsap_editor_view *ev, const char **reason)
 {
-    const char *path = editor_git_path(ide, ev);
+    const char *path = wsap_editor_git_path(ev, wsap_git_workdir(ide->git));
     struct wsap_diff diff = {0};
     *reason = "No changes in this file";
     if (!path) return false;
@@ -6071,7 +6071,7 @@ void wsap_ide_toggle_all_inline_changes(wsap_ide *ide, wsap_editor_view *ev)
 static void refresh_editor_diff(wsap_ide *ide, wsap_editor_view *ev)
 {
     if (!ev || !ev->doc) return;
-    const char *rel = editor_git_path(ide, ev);
+    const char *rel = wsap_editor_git_path(ev, wsap_git_workdir(ide->git));
     const char *reason;
     if (ev->changes && load_inline_changes(ide, ev, &reason)) return;
     if (ev->changes) wsap_editor_view_set_change_base(ev, NULL);

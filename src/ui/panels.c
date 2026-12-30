@@ -40,7 +40,6 @@
 #define WSAP_MAX_SEARCH_HITS        5000u
 #define WSAP_OUTLINE_MAX            256u
 #define WSAP_KEYMAP_BATCH           256u
-#define WSAP_MAX_COMMITS            64u
 #define WSAP_MAX_DIAG_CARDS         256u
 #define WSAP_MAX_DIAG_TAB_CARDS     512u
 #define WSAP_MAX_GIT_SECTION_ROWS   256u
@@ -255,6 +254,10 @@ static void clear_stale_dock_refs(wsap_ide *ide, const wui_tk_widget *scope)
     if (ide->dock_commit_input &&
         is_descendant(scope, wui_tk_input_widget(ide->dock_commit_input))) {
         ide->dock_commit_input = NULL;
+    }
+    if (ide->dock_history_input &&
+        is_descendant(scope, wui_tk_input_widget(ide->dock_history_input))) {
+        ide->dock_history_input = NULL;
     }
     if (ide->dock_git_commit && is_descendant(scope, ide->dock_git_commit)) {
         ide->dock_git_commit = NULL;
@@ -474,7 +477,7 @@ typedef struct keymap_view {
 
 enum dock_field {
     FIELD_QUERY, FIELD_REPLACE, FIELD_INCLUDE, FIELD_EXCLUDE, FIELD_COMMIT,
-    FIELD_WATCH, FIELD_EVALUATE, FIELD_COUNT,
+    FIELD_HISTORY, FIELD_WATCH, FIELD_EVALUATE, FIELD_COUNT,
 };
 
 typedef struct git_draft {
@@ -528,6 +531,9 @@ typedef struct panel_extra_state {
     git_discard_target discard;
     git_draft *drafts, *active_draft;
     char git_prompt_head[65];
+    char *history_path;
+    wui_tk_widget *history_rows, *history_copy;
+    wui_tk_label *history_count;
 
     /* Diagnostics panel progressive display limit. */
     size_t diag_display_limit;
@@ -748,6 +754,7 @@ static void panel_extra_release(panel_extra_state *ps)
         wui_tk_widget_destroy(tw);
     }
     panel_extra_destroy_jobs(ps);
+    free(ps->history_path);
     free(ps->project_menu_path);
     clear_outline(&ps->outline);
     free(ps->submitted_query);
@@ -3214,7 +3221,7 @@ static void git_tab_cb(wui_tk_button *btn, void *ud)
     wsap_ide *ide = ud;
     ide->git_tab = (int)(uintptr_t)wui_tk_button_widget(btn)->userdata;
     wsap_panels_rebuild_for(ide, WSAP_PANEL_GIT);
-    if (ide->dock_git_commit) wui_tk_widget_focus(ide->dock_git_commit);
+    if (ide->dock_history_input) wui_tk_widget_focus(wui_tk_input_widget(ide->dock_history_input));
 }
 
 static git_draft *draft_for_workdir(panel_extra_state *ps, const char *workdir)
@@ -3259,6 +3266,9 @@ void wsap_panels_git_repository_changed(wsap_ide *ide, bool moved)
         ide->modal_kind == WSAP_MODAL_BRANCHES)
         wsap_modals_close(ide);
     wsap_history_clear(ide);
+    free(ps->history_path);
+    ps->history_path = NULL;
+    wui_tk_input_set_text(ps->inputs[FIELD_HISTORY], "");
     ide->git_history_selected[0] = '\0';
     ps->git_expanded_valid = false;
     ps->git_selected_rel[0] = '\0';
@@ -3841,6 +3851,7 @@ typedef struct {
     char hash[41];
     wui_tk_label *deleted, *added;
     bool has_totals;
+    char search[];
 } git_commit_ctx;
 
 static void set_commit_totals(wui_tk_widget *row, git_commit_ctx *ctx, wsap_git_shortstat totals)
@@ -3863,8 +3874,9 @@ static void set_commit_totals(wui_tk_widget *row, git_commit_ctx *ctx, wsap_git_
 
 void wsap_panels_git_set_shortstat(wsap_ide *ide, const char *hash, wsap_git_shortstat totals)
 {
-    if (!ide->dock_git_commit || !ide->dock_git_commit->parent) return;
-    wui_tk_widget *list = ide->dock_git_commit->parent;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps || !ide->dock_history_input || !ps->history_rows) return;
+    wui_tk_widget *list = ps->history_rows;
     for (wui_tk_widget *row = list->first_child; row; row = row->next_sibling) {
         git_commit_ctx *ctx = row->impl.event_userdata;
         if (ctx && !strcmp(hash, ctx->hash)) {
@@ -3883,12 +3895,13 @@ static const char *git_row_hash(const wui_tk_widget *row)
 
 static void select_git_commit(wsap_ide *ide, wui_tk_widget *row)
 {
-    if (!row || row == ide->dock_git_commit) return;
+    if (row == ide->dock_git_commit) return;
     if (ide->dock_git_commit) {
         wui_tk_widget_set_class(ide->dock_git_commit, "ide-git-commit");
         wui_tk_widget_set_focusable(ide->dock_git_commit, false);
     }
     ide->dock_git_commit = row;
+    if (!row) return;
     copy_str(ide->git_history_selected, sizeof(ide->git_history_selected), git_row_hash(row));
     wui_tk_widget_set_class(row, "ide-git-commit active");
     wui_tk_widget_set_focusable(row, true);
@@ -3903,7 +3916,7 @@ void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash)
     }
     wui_tk_widget *list = ide->dock_git_commit->parent;
     for (wui_tk_widget *row = list->first_child; row; row = row->next_sibling) {
-        if (!strcmp(hash, git_row_hash(row))) {
+        if (!wui_tk_widget_is_hidden(row) && !strcmp(hash, git_row_hash(row))) {
             select_git_commit(ide, row);
             wui_tk_widget_scroll_into_view(row);
             return;
@@ -3915,20 +3928,29 @@ bool wsap_panels_git_history_action(wsap_ide *ide, wsap_action_id action)
 {
     wui_tk_widget *row = ide ? ide->dock_git_commit : NULL;
     if (!row || !wui_tk_widget_has_focus(row)) return false;
+    bool reverse = false;
     switch (action) {
     case WSAP_ACT_MENU_SELECT_FIRST:
     case WSAP_ACT_GIT_PANEL_FIRST_ENTRY: row = row->parent->first_child; break;
     case WSAP_ACT_MENU_SELECT_LAST:
-    case WSAP_ACT_GIT_PANEL_LAST_ENTRY: row = row->parent->last_child; break;
+    case WSAP_ACT_GIT_PANEL_LAST_ENTRY:
+        row = row->parent->last_child;
+        reverse = true;
+        break;
     case WSAP_ACT_MENU_SELECT_NEXT:
     case WSAP_ACT_GIT_PANEL_NEXT_ENTRY: row = row->next_sibling; break;
     case WSAP_ACT_MENU_SELECT_PREVIOUS:
-    case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY: row = row->prev_sibling; break;
+    case WSAP_ACT_GIT_PANEL_PREVIOUS_ENTRY:
+        row = row->prev_sibling;
+        reverse = true;
+        break;
     case WSAP_ACT_MENU_CONFIRM:
         wsap_ide_open_commit(ide, ide->git_history_selected);
         return true;
     default: return false;
     }
+    while (row && wui_tk_widget_is_hidden(row))
+        row = reverse ? row->prev_sibling : row->next_sibling;
     if (row) {
         select_git_commit(ide, row);
         wui_tk_widget_focus(row);
@@ -3983,11 +4005,23 @@ static wui_tk_label *git_commit_label(wui_tk_widget *parent, const char *text, c
     return label;
 }
 
+static void fold_history_text(char *text)
+{
+    for (; *text; ++text)
+        if (*text >= 'A' && *text <= 'Z') *text += 'a' - 'A';
+}
+
 static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
                                          const wsap_git_commit_info *commit)
 {
-    git_commit_ctx *ctx = calloc(1, sizeof(*ctx));
+    const char *author = commit->author ? commit->author : "";
+    const char *subject = commit->summary && *commit->summary ? commit->summary : "(no message)";
+    const char *body = commit->body ? commit->body : "";
+    size_t bytes = strlen(commit->hash) + strlen(author) + strlen(subject) + strlen(body) + 4;
+    git_commit_ctx *ctx = calloc(1, sizeof(*ctx) + bytes);
     if (!ctx) return NULL;
+    snprintf(ctx->search, bytes, "%s\n%s\n%s\n%s", commit->hash, author, subject, body);
+    fold_history_text(ctx->search);
     ctx->ide = ide;
     copy_str(ctx->hash, sizeof(ctx->hash), commit->hash);
     wui_tk_widget *row = wui_tk_column_new(list);
@@ -3998,8 +4032,6 @@ static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
     wui_tk_widget_set_destroy_observer(row, free_ud_cb, ctx);
     wui_tk_widget_set_event_handler(row, git_commit_event, ctx);
     wui_tk_widget_set_class(row, "ide-git-commit");
-    const char *subject = commit->summary && *commit->summary ? commit->summary : "(no message)";
-    const char *author = commit->author ? commit->author : "";
     char date[24] = "";
     struct tm tm;
     time_t when = (time_t)commit->timestamp;
@@ -4031,6 +4063,160 @@ static wui_tk_widget *add_git_commit_row(wsap_ide *ide, wui_tk_widget *list,
         git_commit_label(meta, date, "ide-git-date");
     }
     return row;
+}
+
+static void filter_history(wui_tk_input *in, void *ud)
+{
+    wsap_ide *ide = ud;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps || !in || ide->dock_history_input != in || !ps->history_rows) return;
+    const char *query = wui_tk_input_text(in);
+    char local[128];
+    size_t bytes = strlen(query) + 1;
+    char *folded = bytes <= sizeof(local) ? local : malloc(bytes);
+    if (!folded) return;
+    memcpy(folded, query, bytes);
+    fold_history_text(folded);
+    wui_tk_widget *first = NULL, *selected = NULL;
+    size_t total = 0, matches = 0;
+    for (wui_tk_widget *row = ps->history_rows->first_child; row; row = row->next_sibling) {
+        const git_commit_ctx *ctx = row->impl.event_userdata;
+        bool match = !*folded || strstr(ctx->search, folded);
+        if (wui_tk_widget_is_hidden(row) == match) wui_tk_widget_set_hidden(row, !match);
+        ++total;
+        if (!match) continue;
+        ++matches;
+        if (!first) first = row;
+        if (!strcmp(ide->git_history_selected, ctx->hash)) selected = row;
+    }
+    if (folded != local) free(folded);
+    select_git_commit(ide, selected ? selected : first);
+    wui_tk_widget_set_disabled(ps->history_copy, !matches);
+    char count[80];
+    if (*query)
+        snprintf(count, sizeof(count), "%zu of %zu commits", matches, total);
+    else if (total == WSAP_GRAPH_COMMIT_LIMIT)
+        snprintf(count, sizeof(count), "Latest %zu commits", total);
+    else
+        snprintf(count, sizeof(count), "%zu commit%s", total, total == 1 ? "" : "s");
+    wui_tk_label_set_text(ps->history_count, count);
+}
+
+static void history_submit(wui_tk_input *in, void *ud)
+{
+    wsap_ide *ide = ud;
+    if (in == ide->dock_history_input && ide->dock_git_commit)
+        wsap_ide_open_commit(ide, ide->git_history_selected);
+}
+
+static bool history_input_key(wui_tk_widget *w, const wui_tk_ui_event *ev, void *ud)
+{
+    wsap_ide *ide = ud;
+    if (ev->kind != WUI_TK_EVENT_KEY || !ev->data.key.pressed ||
+        w != wui_tk_input_widget(ide->dock_history_input)) return false;
+    if (ev->data.key.key == WUI_TK_UI_KEY_DOWN && ide->dock_git_commit) {
+        wui_tk_widget_focus(ide->dock_git_commit);
+        return true;
+    }
+    if (ev->data.key.key == WUI_TK_UI_KEY_ESCAPE && *wui_tk_input_text(ide->dock_history_input)) {
+        wui_tk_input_set_text(ide->dock_history_input, "");
+        filter_history(ide->dock_history_input, ide);
+        return true;
+    }
+    return false;
+}
+
+void wsap_panels_open_history(wsap_ide *ide, const char *path, const char *filter)
+{
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    if (!ide->git) {
+        wsap_ide_show_toast(ide, "No Git repository open", NULL);
+        return;
+    }
+    char *copy = path ? strdup(path) : NULL;
+    if (path && !copy) return;
+    free(ps->history_path);
+    ps->history_path = copy;
+    ide->git_tab = 1;
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_GIT);
+    if (filter) {
+        wui_tk_input_set_text(ide->dock_history_input, filter);
+        filter_history(ide->dock_history_input, ide);
+    }
+    wui_tk_input_select_all(ide->dock_history_input);
+}
+
+void wsap_panels_open_file_history(wsap_ide *ide)
+{
+    if (!ide) return;
+    const wsap_tab *diff = wsap_ide_active_diff(ide);
+    const char *path = diff ? diff->diff.path :
+        wsap_editor_git_path(wsap_ide_active_editor(ide), wsap_git_workdir(ide->git));
+    if (!path) {
+        wsap_ide_show_toast(ide, "Open a file in the current Git repository", NULL);
+        return;
+    }
+    wsap_panels_open_history(ide, path, "");
+}
+
+static void all_history(wui_tk_button *button, void *ud)
+{
+    (void)button;
+    wsap_panels_open_history(ud, NULL, NULL);
+}
+
+static void copy_commit_id(wui_tk_button *button, void *ud)
+{
+    (void)button;
+    wsap_ide *ide = ud;
+    if (ide->dock_git_commit) wsap_dispatch_copy_text(ide, ide->git_history_selected);
+}
+
+static void build_git_history(wsap_ide *ide, panel_extra_state *ps, wui_tk_widget *parent)
+{
+    wui_tk_widget *bar = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(bar, "ide-git-message ide-history-query");
+    wui_tk_input *in = mount_dock_input(ide, bar, FIELD_HISTORY, "Filter commits");
+    ide->dock_history_input = in;
+    wui_tk_widget_set_tooltip(wui_tk_input_widget(in), "Filter by message, author, or commit ID");
+    wui_tk_input_on_change(in, filter_history, ide);
+    wui_tk_input_on_submit(in, history_submit, ide);
+    wui_tk_widget_set_key_capture(wui_tk_input_widget(in), history_input_key, ide);
+    add_panel_action_btn(bar, "Show File History", WSAP_ICON_HISTORY, "ide-icon-btn",
+                         "Show File History", wsap_panels_open_file_history, ide);
+    ps->history_copy = wui_tk_button_widget(add_svg_btn(ide, bar, "Copy Commit ID", WSAP_ICON_COPY,
+                                                       NULL, NULL, copy_commit_id, ide, 0));
+    wui_tk_widget_set_disabled(ps->history_copy, true);
+    if (ps->history_path) {
+        wui_tk_widget *scope = wui_tk_row_new(parent);
+        wui_tk_widget_set_class(scope, "ide-search-scope");
+        wui_tk_widget_set_tooltip(scope, ps->history_path);
+        wsap_icon_add_widget(ide->icon_cache, scope, WSAP_ICON_FILE_TEXT, ide->theme->fg_muted,
+                             16, "ide-row-icon");
+        git_commit_label(scope, ps->history_path, "ide-panel-heading");
+        add_svg_btn(ide, scope, "Show Repository History", WSAP_ICON_CLOSE, NULL, NULL,
+                    all_history, ide, 0u);
+    }
+    const wsap_git_commit_info *commits = NULL;
+    size_t count = 0;
+    wsap_history_state state = wsap_history_list_request(ide, ps->history_path, &commits, &count);
+    ps->history_rows = NULL;
+    if (state != WSAP_HISTORY_READY || !count) {
+        const char *msg = state == WSAP_HISTORY_LOADING ? "Loading history…"
+                        : state == WSAP_HISTORY_ERROR ? "Could not read Git history"
+                        : ps->history_path ? "No history for this file at HEAD" : "No commit history";
+        add_empty_state(parent, msg);
+        return;
+    }
+    ps->history_count = wui_tk_label_new(parent, "");
+    wui_tk_widget_set_class(wui_tk_label_widget(ps->history_count), "ide-panel-summary");
+    wui_tk_widget *list = wui_tk_column_new(parent);
+    wui_tk_widget_set_class(list, "ide-scroll-list");
+    assign_left_list(ide, list, WSAP_PANEL_GIT);
+    ps->history_rows = list;
+    for (size_t i = 0; i < count; ++i) add_git_commit_row(ide, list, &commits[i]);
+    filter_history(in, ide);
 }
 
 /* A partially staged path appears twice. Match its exact section first and
@@ -4227,26 +4413,7 @@ static void build_left_git(wsap_ide *ide, wui_tk_widget *parent)
         }
         wsap_git_status_free(entries, count);
     } else {
-        wui_tk_widget *list = wui_tk_column_new(parent);
-        wui_tk_widget_set_class(list, "ide-scroll-list");
-        assign_left_list(ide, list, WSAP_PANEL_GIT);
-
-        wsap_git_commit_info *commits = NULL;
-        size_t count = 0u;
-        if (wsap_git_list_commits(ide->git, WSAP_MAX_COMMITS, &commits, &count) != WSAP_GIT_OK ||
-            count == 0u) {
-            wsap_git_commits_free(commits, count);
-            add_empty_state(list, "No commit history");
-            return;
-        }
-        wui_tk_widget *selected = NULL;
-        wsap_history_request(ide, commits, count);
-        for (size_t i = 0u; i < count; i++) {
-            wui_tk_widget *row = add_git_commit_row(ide, list, &commits[i]);
-            if (row && !strcmp(commits[i].hash, ide->git_history_selected)) selected = row;
-        }
-        select_git_commit(ide, selected ? selected : list->first_child);
-        wsap_git_commits_free(commits, count);
+        build_git_history(ide, ps, parent);
     }
 }
 

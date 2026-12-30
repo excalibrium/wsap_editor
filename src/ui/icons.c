@@ -151,6 +151,8 @@ static const struct {
     [WSAP_ICON_GIT_STASH] = { svg_git_stash, WUI_TK_SVG_FOLDER },
     [WSAP_ICON_OPEN_FILE] = { svg_go_to_file, WUI_TK_SVG_FILE },
     [WSAP_ICON_DISCARD] = { svg_discard, WUI_TK_SVG_TRASH },
+    [WSAP_ICON_COPY] = { svg_copy, WUI_TK_SVG_FILE },
+    [WSAP_ICON_HISTORY] = { svg_history, WUI_TK_SVG_GIT },
     [WSAP_ICON_LIGHTBULB] = { svg_lightbulb_compact, WUI_TK_SVG_NONE },
     [WSAP_ICON_CHEVRON_RIGHT_SMALL] = { svg_chevron_right_compact, WUI_TK_SVG_CHEVRON_RIGHT },
     [WSAP_ICON_CHEVRON_DOWN_SMALL] = { svg_chevron_down_compact, WUI_TK_SVG_CHEVRON_DOWN },
