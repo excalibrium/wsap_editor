@@ -12,7 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <time.h>
+#include "platform/clock.h"
 #include <unistd.h>
 #include <wsap_vtcore/unicode/grapheme.h>
 #include <wsap_vtcore/unicode/width.h>
@@ -41,14 +41,6 @@ static void term_search_cache_free(struct wsap_term_search_cache *cache);
 #define WSAP_TERM_LEGACY_MAX_CHUNKS 64
 
 static _Thread_local bool tls_in_worker_feed;
-
-static uint64_t monotonic_ns(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
-        return 0u;
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
 
 static int create_wakeup_fd(int *wr_fd)
 {
@@ -694,7 +686,7 @@ static void coalesce_wake_now(struct wsap_term *t, struct worker_coalesce *c,
         c->unsignaled = 0u;
     }
     /* Scale the clock-check stride from observed bytes/window so fast floods
-     * avoid calling monotonic_ns() on every 32 KiB batch; poll() timeout still
+     * avoid calling wsap_clock_ns() on every 32 KiB batch; poll() timeout still
      * caps wake latency at WSAP_TERM_FLOOD_COALESCE_NS. */
     c->check_stride = keep_flood ? clamp_check_stride(sent / 2u) : WSAP_TERM_WAKE_BYTES;
     c->next_check_bytes = c->check_stride;
@@ -711,7 +703,7 @@ static void coalesce_after_read(struct wsap_term *t, struct worker_coalesce *c,
     c->window_bytes += n;
     if (!c->flood_active) {
         if (c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES) {
-            uint64_t now = monotonic_ns();
+            uint64_t now = wsap_clock_ns();
             coalesce_set_flood(t, c, true);
             if (c->last_wake_ns == 0u ||
                 (now >= c->last_wake_ns &&
@@ -725,7 +717,7 @@ static void coalesce_after_read(struct wsap_term *t, struct worker_coalesce *c,
         return;
     }
     if (c->unsignaled >= c->next_check_bytes) {
-        uint64_t now = monotonic_ns();
+        uint64_t now = wsap_clock_ns();
         if (now >= c->last_wake_ns &&
             now - c->last_wake_ns >= WSAP_TERM_FLOOD_COALESCE_NS) {
             coalesce_wake_now(t, c, now, true);
@@ -743,7 +735,7 @@ static void coalesce_on_drain(struct wsap_term *t, struct worker_coalesce *c)
         return;
     if (c->flood_active && c->unsignaled < c->next_check_bytes)
         return;
-    uint64_t now = monotonic_ns();
+    uint64_t now = wsap_clock_ns();
     if (!c->flood_active) {
         term_wake_main(t);
         c->unsignaled = 0u;
@@ -768,7 +760,7 @@ static void coalesce_on_drain(struct wsap_term *t, struct worker_coalesce *c)
 
 static void coalesce_on_timeout(struct wsap_term *t, struct worker_coalesce *c)
 {
-    uint64_t now = monotonic_ns();
+    uint64_t now = wsap_clock_ns();
     coalesce_wake_now(t, c, now, c->window_bytes >= WSAP_TERM_FLOOD_ENTER_BYTES);
 }
 
@@ -776,7 +768,7 @@ static int coalesce_timeout_ms(const struct worker_coalesce *c)
 {
     if (!c->flood_active && c->unsignaled == 0u)
         return -1;
-    uint64_t now = monotonic_ns();
+    uint64_t now = wsap_clock_ns();
     uint64_t elapsed = now >= c->last_wake_ns ? (now - c->last_wake_ns) : 0u;
     if (elapsed >= WSAP_TERM_FLOOD_COALESCE_NS)
         return 0;
@@ -1249,7 +1241,7 @@ static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
             uint64_t sync_frame =
                 atomic_load_explicit(&t->worker_sync_frame, memory_order_acquire);
             if (sync_frame != 0u) {
-                uint64_t now = monotonic_ns();
+                uint64_t now = wsap_clock_ns();
                 if (sync_frame == t->last_sync_frame) {
                     if (now - t->sync_since_ns >= WSAP_TERM_SYNC_MAX_NS) {
                         wsap_vtcore_lock(t->core);

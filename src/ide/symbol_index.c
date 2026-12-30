@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
+#include "platform/clock.h"
 
 #include "editor/syntax.h"
 #include "ide/glob_internal.h"
@@ -261,13 +261,6 @@ static inline void stat_get_mtime(const struct stat *st, int64_t *sec, int64_t *
     *sec = (int64_t)st->st_mtim.tv_sec;
     *nsec = (int64_t)st->st_mtim.tv_nsec;
 #endif
-}
-
-static uint64_t monotonic_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static char *dup_str_n(const char *s, size_t n)
@@ -1111,7 +1104,7 @@ static void job_publish_prebuilt(scan_job *job, wsap_symbol_hit *pub,
                                  bool scanning, bool mark_files_valid,
                                  uint64_t fgen, uint64_t rgen)
 {
-    uint64_t now = monotonic_ns();
+    uint64_t now = wsap_clock_ns();
 
     size_t parsed_files = 0u;
     if (!scanning) {
@@ -1255,7 +1248,7 @@ static void job_handle_walk_file(scan_job *job, const char *full,
 
     job_score_file(job, file_idx);
 
-    uint64_t now = monotonic_ns();
+    uint64_t now = wsap_clock_ns();
     if (now - job->last_publish_ns >= WSAP_SYM_PUBLISH_NS) {
         job_publish(job, true);
     }
@@ -1394,7 +1387,7 @@ static void job_run_narrowed(scan_job *job)
             (void)push_top_hit(job, file_idx, sym_idx, sym, score);
         }
         if ((i & 4095u) == 4095u) {
-            uint64_t now = monotonic_ns();
+            uint64_t now = wsap_clock_ns();
             if (now - job->last_publish_ns >= WSAP_SYM_PUBLISH_NS) {
                 job_publish(job, true);
             }
@@ -1428,7 +1421,7 @@ static void job_run_warm_full(scan_job *job)
             return;
         }
         if ((i & 63u) == 63u) {
-            uint64_t now = monotonic_ns();
+            uint64_t now = wsap_clock_ns();
             if (now - job->last_publish_ns >= WSAP_SYM_PUBLISH_NS) {
                 job_publish(job, true);
             }
@@ -1582,7 +1575,7 @@ static void *worker_main(void *arg)
         }
         pthread_mutex_unlock(&idx->mu);
 
-        uint64_t start_ns = monotonic_ns();
+        uint64_t start_ns = wsap_clock_ns();
         sym_cache *cache = &idx->cache;
         if (roots_changed) {
             sym_cache_reset_data(cache);

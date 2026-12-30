@@ -6,7 +6,7 @@ project(
     license_files: 'LICENSE',
     meson_version: '>=1.6.0',
     default_options: [
-        'c_std=c23',
+        'c_std=c23,c17',
         'buildtype=release',
         'b_lto=false',
         'b_ndebug=false',
@@ -16,6 +16,13 @@ project(
 
 cc = meson.get_compiler('c')
 system = host_machine.system()
+if cc.get_argument_syntax() == 'msvc'
+    add_project_arguments('/utf-8', '/wd4324', '-D_CRT_SECURE_NO_WARNINGS',
+                          '-D_CRT_NONSTDC_NO_WARNINGS', language: 'c')
+    if cc.get_id() == 'msvc'
+        add_project_arguments('/experimental:c11atomics', language: 'c')
+    endif
+endif
 
 add_project_arguments(
     cc.get_supported_arguments(
@@ -27,10 +34,9 @@ add_project_arguments(
     ),
     language: 'c',
 )
-add_project_link_arguments(
-    cc.get_supported_link_arguments('-Wl,--gc-sections'),
-    language: 'c',
-)
+if cc.get_argument_syntax() != 'msvc'
+    add_project_link_arguments(cc.get_supported_link_arguments('-Wl,--gc-sections'), language: 'c')
+endif
 
 asset_defines = [
     '-DWSAP_EDITOR_DATADIR="' + (get_option('prefix') / get_option('datadir') / 'wsap_editor') + '"',
@@ -76,7 +82,14 @@ ts_md_dep = dependency('tree-sitter-markdown', required: false)
 ts_query_dep = dependency('tree-sitter-query', required: false)
 ts_vimdoc_dep = dependency('tree-sitter-vimdoc', required: false)
 
-feature_deps = [m_dep, dl_dep, thread_dep, yyjson_dep, md4c_dep]
+core_deps = [m_dep, dl_dep, thread_dep]
+if system == 'windows'
+    add_project_arguments('-DWIN32_LEAN_AND_MEAN', '-DNOMINMAX', '-D_WIN32_WINNT=0x0A00',
+                          '-DUNICODE', '-D_UNICODE', '-DPATH_MAX=4096', language: 'c')
+    subdir('src/platform/win32')
+    core_deps += [win32_dep]
+endif
+feature_deps = core_deps + [yyjson_dep, md4c_dep]
 feature_defines = []
 if system == 'darwin'
     feature_deps += [dependency('appleframeworks', modules: ['CoreFoundation', 'CoreServices'])]
@@ -189,7 +202,6 @@ if has_vulkan
     vulkan_dep = dependency('vulkan', version: '>=1.3.0')
 endif
 
-core_deps = [m_dep, dl_dep, thread_dep]
 ui_deps = [
     wui_tk_base_dep,
     wui_tk_scene_dep,

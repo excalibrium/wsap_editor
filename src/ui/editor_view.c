@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,8 +28,8 @@ static int editor_px(const wsap_editor_view *view, float logical_px)
 
 static uint64_t next_image_gen(void)
 {
-    static uint64_t seq = 1u;
-    return __atomic_fetch_add(&seq, 1u, __ATOMIC_RELAXED);
+    static _Atomic uint64_t seq = 1u;
+    return atomic_fetch_add_explicit(&seq, 1u, memory_order_relaxed);
 }
 
 static inline uint32_t color_to_premul_argb32(wui_tk_color c)

@@ -54,7 +54,7 @@ struct editor_undo {
 static uint64_t now_epoch_ms(void)
 {
     struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) {
         return 0u;
     }
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);

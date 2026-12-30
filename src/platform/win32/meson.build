@@ -1,0 +1,12 @@
+# Keep the editor's POSIX compatibility headers private to its own targets.
+win32_inc = include_directories('include')
+win32_lib = static_library(
+    'wsap-editor-win32',
+    'runtime.c',
+    include_directories: [include_directories('../..'), win32_inc],
+)
+win32_dep = declare_dependency(
+    link_with: win32_lib,
+    include_directories: win32_inc,
+    dependencies: [cc.find_library('psapi'), cc.find_library('shell32')],
+)

@@ -11,7 +11,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <time.h>
+#include "platform/clock.h"
+#ifdef _WIN32
+#include "platform/win32/runtime.h"
+#endif
 #include <unistd.h>
 #include <yyjson.h>
 
@@ -1271,20 +1274,11 @@ static void dev_overlay_draw_card(const wsap_ide *ide, wui_tk_canvas *canvas, wu
     wui_tk_canvas_stroke(canvas, card, 6, 1, border);
 }
 
-static uint64_t wsap_mono_now_ns(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0u;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
 static void fps_note_input_event(wsap_ide *ide)
 {
     if (!ide || !ide->show_fps) return;
     if (ide->fps_input_await_present || ide->fps_input_await_screen) return;
-    uint64_t now_ns = wsap_mono_now_ns();
+    uint64_t now_ns = wsap_clock_ns();
     if (now_ns == 0u) return;
     ide->fps_input_pending_ns = now_ns;
     ide->fps_input_await_present = true;
@@ -1300,6 +1294,9 @@ static int cmp_float_asc(const void *a, const void *b)
 
 static float sample_proc_rss_mib(void)
 {
+#ifdef _WIN32
+    return wsap_working_set_mib();
+#else
     FILE *fp = fopen("/proc/self/statm", "r");
     if (!fp) return 0.0f;
     unsigned long size_pages = 0ul, rss_pages = 0ul;
@@ -1310,6 +1307,7 @@ static float sample_proc_rss_mib(void)
     long page_sz = sysconf(_SC_PAGESIZE);
     if (page_sz <= 0) page_sz = 4096;
     return (float)((double)rss_pages * (double)page_sz / (1024.0 * 1024.0));
+#endif
 }
 
 void wsap_ide_reset_frame_stats(wsap_ide *ide)
@@ -1320,7 +1318,7 @@ void wsap_ide_reset_frame_stats(wsap_ide *ide)
     ide->fps_sample_idx = 0u;
     ide->fps_last_frame_ms = 0u;
     ide->fps_last_frame_ns = 0u;
-    ide->fps_reset_ns = wsap_mono_now_ns();
+    ide->fps_reset_ns = wsap_clock_ns();
     ide->fps_total_frames = 0u;
     ide->fps_slow_frames = 0u;
     ide->fps_cur = 0.0f;
@@ -1357,7 +1355,7 @@ void wsap_ide_apply_fps_overlay_settings(wsap_ide *ide)
     ide->show_fps = ide->settings.show_fps_overlay;
     ide->dev_overlay_prev_visible = ide->show_fps || ide->show_inspector;
     if (ide->show_fps && ide->fps_reset_ns == 0u) {
-        ide->fps_reset_ns = wsap_mono_now_ns();
+        ide->fps_reset_ns = wsap_clock_ns();
     }
     if (ide->dev_overlay_host) {
         wui_tk_widget_invalidate_flags(ide->dev_overlay_host,
@@ -1532,7 +1530,7 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
             nlines++;
         }
         if ((flags & WSAP_FPS_METRIC_UPTIME) != 0u) {
-            uint64_t now_ns = wsap_mono_now_ns();
+            uint64_t now_ns = wsap_clock_ns();
             uint64_t el_ds = (ide->fps_reset_ns > 0u && now_ns >= ide->fps_reset_ns)
                 ? (now_ns - ide->fps_reset_ns) / 100000000ULL : 0u;
             unsigned tenths = (unsigned)(el_ds % 10u);
@@ -1681,7 +1679,7 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
         ide->fps_last_frame_ns = 0u;
         return;
     }
-    uint64_t now_ns = wsap_mono_now_ns();
+    uint64_t now_ns = wsap_clock_ns();
     if (ide->fps_reset_ns == 0u) {
         ide->fps_reset_ns = now_ns;
     }
@@ -4670,7 +4668,7 @@ static uint64_t workspace_now_ms(const wsap_ide *ide)
 {
     uint64_t now = (ide && ide->window)
         ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
-    if (now == 0u) now = wsap_mono_now_ns() / 1000000u;
+    if (now == 0u) now = wsap_clock_ns() / 1000000u;
     return now;
 }
 
@@ -7596,7 +7594,7 @@ static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
     /* Check each open file once per batch. This covers replacement by rename,
      * hard links, and coalesced events that carry only a directory path.
      * The idle check also covers standalone tabs and unavailable watches. */
-    uint64_t clock_ms = wsap_mono_now_ns() / 1000000u;
+    uint64_t clock_ms = wsap_clock_ns() / 1000000u;
     if (n || clock_ms >= ide->watch_check_due_ms) {
         ide->watch_check_due_ms = clock_ms + 750u;
         if (poll_config(ide, &ide->settings_file)) changed = true;
@@ -8304,7 +8302,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     bool changed = wsap_ide_poll_terminals(ide), server_ended = false;
     if (wsap_ide_poll_blame(ide)) changed = true;
     if (wsap_history_poll(ide)) changed = true;
-    if (ide->call_preview && wsap_call_preview_poll(ide, wsap_mono_now_ns() / 1000000u))
+    if (ide->call_preview && wsap_call_preview_poll(ide, wsap_clock_ns() / 1000000u))
         changed = true;
     for (size_t i = 0; i < 2 * WSAP_LSP_POOL_MAX; ++i) {
         wsap_lsp_pool_slot *slot = &ide->lsp_pool[i / 2];

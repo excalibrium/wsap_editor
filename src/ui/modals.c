@@ -12,7 +12,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <time.h>
+#include "platform/clock.h"
 #include <yyjson.h>
 
 #include <wui_tk/color.h>
@@ -1279,13 +1279,6 @@ static void picker_mark_items_changed(wsap_ide *ide)
         ex->item_masks[i].detail = ascii_mask_for_str(e->detail);
     }
     ex->item_masks_count = n;
-}
-
-static uint64_t modal_monotonic_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 static uint64_t fnv1a_u64(uint64_t h, uint64_t v)
@@ -2562,7 +2555,7 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
         if (ide->project && wsap_project_root_count(ide->project) > 0u) {
             wsap_modal_extra *ex = modal_extra_ensure(ide);
             uint64_t sig = file_cache_compute_sig(ide->project);
-            uint64_t now_ms = modal_monotonic_ms();
+            uint64_t now_ms = wsap_clock_ns() / 1000000u;
             bool inc_ign = ide->project_search_opts.include_ignored;
             bool cache_hit = ex && ex->cached_files_valid &&
                              ex->cached_include_ignored == inc_ign &&
