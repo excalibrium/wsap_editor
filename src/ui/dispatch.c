@@ -2877,6 +2877,16 @@ static void toggle_fold_at_caret(wsap_editor_view *ev)
     invalidate_widget(&ev->widget);
 }
 
+static void toggle_fold_recursive_at_caret(wsap_editor_view *ev)
+{
+    struct wsap_syntax_fold enclosing;
+    if (!ev || !ev->folds || !ev->syntax ||
+        !find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enclosing)) return;
+    if (editor_folds_hidden(ev->folds, enclosing.start_line + 1u)) unfold_recursive_at_caret(ev);
+    else fold_recursive_at_caret(ev);
+    invalidate_widget(&ev->widget);
+}
+
 bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json)
 {
     if (!ide) {
@@ -3590,6 +3600,30 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
+    case WSAP_ACT_VIM_SCROLL_DOWN:
+    case WSAP_ACT_VIM_SCROLL_UP:
+    case WSAP_ACT_VIM_PAGE_DOWN:
+    case WSAP_ACT_VIM_PAGE_UP:
+    case WSAP_ACT_VIM_LINE_DOWN:
+    case WSAP_ACT_VIM_LINE_UP:
+    case WSAP_ACT_VIM_INCREMENT:
+    case WSAP_ACT_VIM_DECREMENT:
+    case WSAP_ACT_VIM_REDO: {
+        static const char KEYS[] = {
+            [WSAP_ACT_VIM_SCROLL_DOWN - WSAP_ACT_VIM_DECREMENT] = 'd',
+            [WSAP_ACT_VIM_SCROLL_UP - WSAP_ACT_VIM_DECREMENT] = 'u',
+            [WSAP_ACT_VIM_PAGE_DOWN - WSAP_ACT_VIM_DECREMENT] = 'f',
+            [WSAP_ACT_VIM_PAGE_UP - WSAP_ACT_VIM_DECREMENT] = 'b',
+            [WSAP_ACT_VIM_LINE_DOWN - WSAP_ACT_VIM_DECREMENT] = 'e',
+            [WSAP_ACT_VIM_LINE_UP - WSAP_ACT_VIM_DECREMENT] = 'y',
+            [WSAP_ACT_VIM_INCREMENT - WSAP_ACT_VIM_DECREMENT] = 'a',
+            [WSAP_ACT_VIM_DECREMENT - WSAP_ACT_VIM_DECREMENT] = 'x',
+            [WSAP_ACT_VIM_REDO - WSAP_ACT_VIM_DECREMENT] = 'r',
+        };
+        wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        if (ev) wsap_editor_vim_control(ev, (uint32_t)KEYS[id - WSAP_ACT_VIM_DECREMENT]);
+        return true;
+    }
     case WSAP_ACT_EDITOR_UNDO: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc && !ev->read_only) {
@@ -3663,6 +3697,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_FOLD_RECURSIVE:
         fold_recursive_at_caret(wsap_ide_active_editor(ide));
+        return true;
+    case WSAP_ACT_EDITOR_TOGGLE_FOLD_RECURSIVE:
+        toggle_fold_recursive_at_caret(wsap_ide_active_editor(ide));
         return true;
     case WSAP_ACT_EDITOR_UNFOLD_RECURSIVE:
         unfold_recursive_at_caret(wsap_ide_active_editor(ide));

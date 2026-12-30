@@ -121,8 +121,10 @@ struct wsap_doc_highlight {
     uint8_t kind;
 };
 
+struct wsap_vim_result;
+
 /* Receives host commands and the caret offset before the command ran. */
-typedef void (*wsap_vim_cmd_cb)(void *ud, enum wsap_vim_action_kind action, uint64_t origin);
+typedef void (*wsap_vim_cmd_cb)(void *ud, const struct wsap_vim_result *result, uint64_t origin);
 
 struct wsap_editor_paint_cache;
 struct wsap_editor_view;
@@ -563,6 +565,10 @@ void wsap_editor_view_center_caret(wsap_editor_view *view);
  * Positive values move down. */
 void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta);
 
+/* Scrolls right by columns, or by half views if half is true. Negative values
+ * move left. Does nothing while lines wrap. */
+void wsap_editor_view_scroll_columns(wsap_editor_view *view, int count, bool half);
+
 /* Returns the visible row count fitting inside the current widget bounds. */
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view);
 
@@ -670,6 +676,11 @@ bool wsap_editor_view_set_change_base(struct wsap_editor_view *ev, struct wsap_d
  * base, which it releases with the last open change. Returns false if the line
  * has no change. */
 bool wsap_editor_view_toggle_change(struct wsap_editor_view *ev, uint32_t line);
+
+/* Puts the Git version of the change at a zero-based line back into the text,
+ * as one undo step. Keeps the line endings of the text. Needs a base. Returns
+ * false if the line has no change. */
+bool wsap_editor_view_restore_change(struct wsap_editor_view *ev, uint32_t line);
 
 /* Opens every change, or closes them if all are open. Returns the number of
  * changes. Needs a base, as wsap_editor_view_toggle_change does. */

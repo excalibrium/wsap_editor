@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <wui_tk/unicode.h>
 
+#include "editor/vim_text.h"
+
 void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled)
 {
     if (!ev) return;
@@ -76,6 +78,32 @@ void wsap_editor_vim_cancel_visual(wsap_editor_view *view)
     }
 }
 
+/* The host inserts at each line of the last Visual selection. */
+static bool insert_at_lines(wsap_editor_view *view, bool ends)
+{
+    const struct wsap_vim_state *vim = view->vim;
+    const struct editor_text *text = editor_document_text(view->doc);
+    if (!wsap_cursors_set_line_ends(&view->cursors, view->doc, vim->visual_anchor, vim->visual_head))
+        return false;
+    for (size_t i = 0u; !ends && i < view->cursors.count; ++i) {
+        struct wsap_cursor *cursor = &view->cursors.items[i];
+        cursor->anchor = cursor->head = vim_first_non_blank(text, vim_line_of(text, cursor->head));
+    }
+    return true;
+}
+
+static void put_caret_line(wsap_editor_view *view, uint32_t place)
+{
+    if (place == 1u) {
+        wsap_editor_view_center_caret(view);
+        return;
+    }
+    uint32_t page = wsap_editor_view_page_lines(view);
+    uint32_t line = vim_line_of(editor_document_text(view->doc), wsap_editor_view_caret_offset(view));
+    int bottom = page > 1u ? (int)(page - 1u) * view->line_h : 0;
+    wsap_editor_view_scroll_line_to(view, line, place ? bottom : view->sticky_height_px);
+}
+
 static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_special_key special,
                          bool ctrl, bool alt)
 {
@@ -83,7 +111,7 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
     enum wsap_vim_mode previous = vim->mode;
     uint64_t origin = wsap_editor_view_caret_offset(view);
     /* Normal mode can also have multiple selections made by the host.
-     * Handle those before reducing a Vim command to the primary cursor. */
+     * Handle those before Vim reads a delimiter as a motion. */
     if (view->cursors.count > 1 && wsap_vim_is_normal(vim) &&
         !ctrl && !alt && special == WSAP_VIM_KEY_NONE &&
         !vim->pending_argument && !vim->pending_op && !vim->pending_count &&
@@ -93,39 +121,59 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
         wsap_editor_view_refresh_caret(view);
         return true;
     }
-    struct wsap_cursor selection = *wsap_cursors_primary(&view->cursors);
-    struct wsap_vim_result result = wsap_vim_handle_key(vim, view->doc, &selection,
-                                                       cp, special, ctrl, alt);
+    /* Objects and motions between symbols read the syntax of the current text. */
+    if (vim->pending_argument) wsap_editor_view_reparse(view, false);
+    vim->syntax = view->syntax;
+    vim->view_first = view->scroll_y_lines > 0 ? (uint32_t)view->scroll_y_lines : 0u;
+    vim->view_last = wsap_editor_view_last_visible_line(view);
+    struct wsap_vim_result result = wsap_vim_handle_keys(
+        vim, view->doc, view->cursors.items, view->cursors.count, view->cursors.primary, cp, special,
+        ctrl, alt);
     if (!result.consumed) return false;
-    if (vim->yanked.length) wsap_editor_view_flash(view, &vim->yanked, 1u);
+    if (vim->yanked_count) wsap_editor_view_flash(view, vim->yanked, vim->yanked_count);
 
-    if (result.action == WSAP_VIM_ACT_INSERT_LINE_ENDS) {
-        if (!wsap_cursors_set_line_ends(&view->cursors, view->doc,
-                                       vim->visual_anchor, vim->visual_head)) {
+    if (result.collapse) wsap_cursors_collapse_to_primary(&view->cursors);
+    else if (view->cursors.count > 1u) wsap_cursors_normalize(&view->cursors, view->doc);
+    if (result.action == WSAP_VIM_ACT_INSERT_LINE_ENDS || result.action == WSAP_VIM_ACT_INSERT_LINE_STARTS) {
+        if (!insert_at_lines(view, result.action == WSAP_VIM_ACT_INSERT_LINE_ENDS)) {
             vim->mode = previous;
             return true;
         }
-    } else {
-        view->cursors.items[0] = selection;
-        view->cursors.count = 1;
-        view->cursors.primary = 0;
     }
     wsap_editor_view_notify_change(view);
+    bool reveal = true;
     switch (result.action) {
     case WSAP_VIM_ACT_NONE:
     case WSAP_VIM_ACT_INSERT_LINE_ENDS:
+    case WSAP_VIM_ACT_INSERT_LINE_STARTS:
     case WSAP_VIM_ACT_UNDO:
     case WSAP_VIM_ACT_REDO:
         break;
-    default:
-        if (view->on_vim_cmd) view->on_vim_cmd(view->vim_cmd_ud, result.action, origin);
-        if (wui_tk_widget_is_destroyed(&view->widget)) return true;
+    case WSAP_VIM_ACT_SCROLL: wsap_editor_view_scroll_rows(view, result.delta); break;
+    case WSAP_VIM_ACT_SCROLL_COLUMNS:
+        wsap_editor_view_scroll_columns(view, result.delta, result.arg);
+        reveal = false;
         break;
+    case WSAP_VIM_ACT_SCROLL_CARET:
+        put_caret_line(view, result.arg);
+        reveal = false;
+        break;
+    default: {
+        struct wsap_cursor before = *wsap_cursors_primary(&view->cursors);
+        if (view->on_vim_cmd) view->on_vim_cmd(view->vim_cmd_ud, &result, origin);
+        if (wui_tk_widget_is_destroyed(&view->widget)) return true;
+        /* A command such as gl selects text. Visual mode shows that. */
+        const struct wsap_cursor *after = wsap_cursors_primary(&view->cursors);
+        if (after->anchor != before.anchor || after->head != before.head)
+            wsap_vim_follow_selection(vim, editor_document_text(view->doc), after);
+        break;
+    }
     }
     if (previous != vim->mode || vim->mode == WSAP_VIM_COMMAND ||
         origin != wsap_editor_view_caret_offset(view))
         view->last_caret_line_valid = false;
-    wsap_editor_view_refresh_caret(view);
+    if (reveal) wsap_editor_view_refresh_caret(view);
+    else wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     return true;
 }
 
@@ -133,6 +181,12 @@ static bool accepts_input(const wsap_editor_view *view)
 {
     return view->vim && view->vim->enabled && view->doc && view->cursors.count &&
            (!view->read_only || editor_document_read_only(view->doc));
+}
+
+bool wsap_editor_vim_control(wsap_editor_view *view, uint32_t cp)
+{
+    return accepts_input(view) && view->vim->mode != WSAP_VIM_INSERT &&
+           dispatch_key(view, cp, WSAP_VIM_KEY_NONE, true, false);
 }
 
 bool wsap_editor_vim_key(wsap_editor_view *view, const wui_tk_key_event *key)
@@ -156,6 +210,11 @@ bool wsap_editor_vim_key(wsap_editor_view *view, const wui_tk_key_event *key)
         if (cp < 0x20u && key->keycode >= 0x20u && key->keycode <= 0x10ffffu)
             cp = key->keycode;
         if (ctrl && cp >= 1 && cp <= 26) cp += 'a' - 1;
+        if (ctrl && (cp == '[' || cp == 0x1bu || cp == 'c')) {
+            special = WSAP_VIM_KEY_ESC;
+            ctrl = false;
+            break;
+        }
         if (cp < 0x20u) return false;
         break;
     default:

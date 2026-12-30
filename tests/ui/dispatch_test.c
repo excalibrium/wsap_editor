@@ -482,6 +482,102 @@ static void test_vim_append_to_lines(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+/* Sends Ctrl and a letter through the keymap, as the window does. */
+static bool press_control(wsap_ide *ide, char letter)
+{
+    wui_tk_ui_event event = make_key_press(WUI_TK_UI_KEY_CHAR, (uint32_t)letter, WUI_TK_UI_MOD_CTRL);
+    return wsap_ide_handle_key(ide, &event.data.key);
+}
+
+static void test_vim_keymap(const char *root)
+{
+    for (size_t i = 0; wsap_vim_command_name(i); ++i) {
+        const char *name = wsap_vim_command_name(i);
+        while (*name) {
+            char one[96];
+            size_t length = strcspn(name, " ");
+            snprintf(one, sizeof(one), "%.*s", (int)length, name);
+            if (wsap_action_find(one) == WSAP_ACT_NONE) fprintf(stderr, "no action %s\n", one);
+            assert(wsap_action_find(one) != WSAP_ACT_NONE);
+            name += length + (name[length] == ' ');
+        }
+    }
+
+    char path[PATH_MAX], other[PATH_MAX], text[4096] = "see other.txt:3 here\n";
+    test_path_join(path, sizeof(path), root, "vim-keys.txt");
+    test_path_join(other, sizeof(other), root, "other.txt");
+    size_t used = strlen(text);
+    for (int i = 1; i < 200; ++i) used += (size_t)snprintf(text + used, sizeof(text) - used, "line %d\n", i);
+    test_write_string(path, text);
+    test_write_string(other, "a\nb\nc\nd\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    ide.session_disabled = true;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_scene scene = { 0 };
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1000, 700));
+    wsap_editor_view *ev = wsap_ide_open_file(&ide, path, 1, 1)->editor;
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    ide.focus_part = WSAP_FOCUS_EDITOR;
+
+    /* Ctrl keys go through the keymap, where the user can rebind them. */
+    assert(press_control(&ide, 'd'));
+    uint64_t half = wsap_editor_view_caret_offset(ev);
+    assert(half && ev->scroll_y_lines);
+    assert(press_control(&ide, 'u') && !wsap_editor_view_caret_offset(ev) && !ev->scroll_y_lines);
+    assert(press_control(&ide, 'f') && wsap_editor_view_caret_offset(ev) > half);
+    assert(press_control(&ide, 'b'));
+    type_keys(ev, "gg");
+    assert(press_control(&ide, 'e') && ev->scroll_y_lines == 1 && wsap_editor_view_caret_offset(ev) == 21);
+    assert(press_control(&ide, 'a'));
+    size_t length = 0;
+    char *now = editor_text_dup(editor_document_text(ev->doc), &length);
+    assert(now && !strncmp(now + 21, "line 2\nline 2\n", 14));
+    free(now);
+    type_keys(ev, "u");
+    assert(press_control(&ide, 'r') && editor_document_modified(ev->doc));
+    type_keys(ev, "u");
+    assert(!editor_document_modified(ev->doc));
+
+    /* The same keys edit in Insert mode. */
+    type_keys(ev, "Gione two");
+    assert(press_control(&ide, 'w'));
+    now = editor_text_dup(editor_document_text(ev->doc), &length);
+    assert(now && !strcmp(now + length - 4, "one "));
+    free(now);
+    press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+    type_keys(ev, "u");
+    assert(!editor_document_modified(ev->doc) && ev->vim->mode == WSAP_VIM_NORMAL);
+
+    /* gf opens the file that the text names, at its line. */
+    type_keys(ev, "gg");
+    type_keys(ev, "wgf");
+    wsap_tab *tab = wsap_ide_active_tab(&ide);
+    assert(tab && tab->path && !strcmp(tab->path, other) && wsap_editor_view_caret_offset(tab->editor) == 4);
+    /* gt and gT change tabs, and a count selects one. */
+    type_keys(tab->editor, "gT");
+    assert(wsap_ide_active_tab(&ide)->editor == ev);
+    type_keys(ev, "2gt");
+    assert(wsap_ide_active_tab(&ide) == tab);
+    type_keys(tab->editor, "1gt");
+    assert(wsap_ide_active_tab(&ide)->editor == ev);
+
+    /* Ctrl-w starts a chord for panes. */
+    assert(press_control(&ide, 'w') && ide.pending_count == 1);
+    wui_tk_ui_event split = make_key_press(WUI_TK_UI_KEY_CHAR, 'v', 0);
+    wsap_pane *pane = ide.active_pane;
+    assert(wsap_ide_handle_key(&ide, &split.data.key) && ide.active_pane != pane);
+
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+}
+
 static void test_search_shortcuts(const char *root)
 {
     char path[PATH_MAX];
@@ -1435,6 +1531,7 @@ int main(void)
     test_selection_wrapping(root);
     test_vim_yank_flash();
     test_vim_append_to_lines(root);
+    test_vim_keymap(root);
     test_tab_focus(root);
     test_empty_splits();
     test_move_split_terminal();

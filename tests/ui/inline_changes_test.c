@@ -254,6 +254,16 @@ static void test_commands(struct fixture *f)
     assert(!ev->changes);
 }
 
+static void check_text(wsap_editor_view *ev, const char *expected)
+{
+    size_t length = 0;
+    char *text = editor_text_dup(editor_document_text(ev->doc), &length);
+    assert(text);
+    if (strcmp(text, expected)) fprintf(stderr, "got\n%s\nexpected\n%s\n", text, expected);
+    assert(!strcmp(text, expected));
+    free(text);
+}
+
 static void test_line_endings(struct fixture *f)
 {
     /* Git stores LF for this file, so its CRLF endings are not a change. */
@@ -266,6 +276,8 @@ static void test_line_endings(struct fixture *f)
     assert(editor_document_insert(ev->doc, 0, "new\r\n", 5));
     render(f);
     assert(ev->changes->file.block_count == 2 && removed_rows(ev, 2) == 1);
+    assert(wsap_editor_view_restore_change(ev, 2) && !wsap_editor_view_restore_change(ev, 3));
+    check_text(ev, "new\r\na\r\nb\r\nc\r\n");
 }
 
 static void test_layout(struct fixture *f)
@@ -370,6 +382,59 @@ static void test_wrapping(struct fixture *f)
     click_bar(f, ev, 1, 1);
     assert(!ev->changes && removed_rows(ev, 1) + 1 == rows);
 }
+/* Counts the hunks between the index and the file, or between HEAD and the index. */
+static size_t hunks(struct fixture *f, const char *path, bool staged)
+{
+    struct wsap_diff diff = {0};
+    assert(wsap_git_load_file_diff(f->ide.git, path, staged, &diff) == WSAP_GIT_OK);
+    size_t count = diff.file_count ? diff.files[0].block_count : 0;
+    wsap_diff_clear(&diff);
+    return count;
+}
+
+static void vim_keys(wsap_editor_view *ev, const char *keys)
+{
+    for (; *keys; ++keys) {
+        wui_tk_ui_event event = wui_tk_ui_event_key(
+            (wui_tk_key_event){ .key = WUI_TK_UI_KEY_CHAR, .text = (uint32_t)*keys, .pressed = true }, 0);
+        assert(wui_tk_widget_event(&ev->widget, &event));
+    }
+}
+
+/* The d keys of Vim act on the change at the caret and keep the others. */
+static void test_vim_keys(struct fixture *f)
+{
+    f->ide.settings.vim_mode = true;
+    wsap_editor_view *ev = open_file(f, "vim.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n",
+                                     "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n11\nTWELVE\nmore\n");
+    assert(ev->vim && ev->vim->enabled);
+    assert(hunks(f, "vim.txt", false) == 2 && !hunks(f, "vim.txt", true));
+    wsap_editor_view_set_caret(ev, 1, 0);
+    vim_keys(ev, "du");
+    assert(hunks(f, "vim.txt", false) == 1 && hunks(f, "vim.txt", true) == 1);
+    wsap_editor_view_set_caret(ev, 1, 0);
+    vim_keys(ev, "dU");
+    assert(hunks(f, "vim.txt", false) == 2 && !hunks(f, "vim.txt", true));
+    wsap_editor_view_set_caret(ev, 11, 0);
+    vim_keys(ev, "dO");
+    assert(hunks(f, "vim.txt", false) == 1 && hunks(f, "vim.txt", true) == 1);
+    vim_keys(ev, "dO");
+    assert(hunks(f, "vim.txt", false) == 2 && !hunks(f, "vim.txt", true));
+
+    vim_keys(ev, "dp");
+    check_text(ev, "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n");
+    vim_keys(ev, "u");
+    check_text(ev, "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n11\nTWELVE\nmore\n");
+    /* A line without a change stays as it is. */
+    wsap_editor_view_set_caret(ev, 5, 0);
+    vim_keys(ev, "dp");
+    assert(!editor_document_modified(ev->doc) && f->ide.toast_text[0]);
+    wsap_editor_view_set_caret(ev, 1, 0);
+    vim_keys(ev, "do");
+    render(f);
+    assert(removed_rows(ev, 1) == 1);
+    f->ide.settings.vim_mode = false;
+}
 #endif
 
 int main(void)
@@ -389,6 +454,7 @@ int main(void)
     test_line_endings(&f);
     test_layout(&f);
     test_wrapping(&f);
+    test_vim_keys(&f);
     finish(&f);
     test_temp_dir_remove(root);
     wui_tk_font_done_session(fonts);

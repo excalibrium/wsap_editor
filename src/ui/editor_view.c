@@ -9093,6 +9093,46 @@ bool wsap_editor_view_toggle_change(wsap_editor_view *view, uint32_t line)
     return found;
 }
 
+/* Returns the first byte of a line, or the end of the text after its last line. */
+static uint64_t line_start_or_end(const struct editor_text *text, uint32_t index)
+{
+    struct editor_line line;
+    return editor_text_line(text, index, &line) ? line.start : editor_text_length(text);
+}
+
+bool wsap_editor_view_restore_change(wsap_editor_view *view, uint32_t line)
+{
+    if (!view || !view->doc || !view->changes) return false;
+    refresh_changes(view);
+    uint32_t index = wsap_inline_changes_find(view->changes, line);
+    if (index == WSAP_DIFF_NONE) return false;
+    const struct wsap_diff_block block = view->changes->file.blocks[index];
+    const struct wsap_diff_side *old = &view->changes->file.sides[0];
+    uint32_t from = old->starts[block.start[0]], to = old->starts[block.start[0] + block.count[0]];
+    const struct editor_text *text = editor_document_text(view->doc);
+    uint64_t start = line_start_or_end(text, block.start[1]);
+    uint64_t end = line_start_or_end(text, block.start[1] + block.count[1]);
+    /* The comparison can hold LF where the document has CRLF. */
+    bool crlf = view->changes->ignore_cr && editor_text_line_ending(text) == EDITOR_LINE_CRLF;
+    char *lines = malloc(2u * (size_t)(to - from) + 1u);
+    if (!lines) return false;
+    size_t length = 0u;
+    for (uint32_t i = from; i < to; i++) {
+        if (crlf && old->text[i] == '\n' && (i == from || old->text[i - 1u] != '\r')) lines[length++] = '\r';
+        lines[length++] = old->text[i];
+    }
+    editor_document_break_undo(view->doc);
+    bool ok = editor_document_replace(view->doc, start, end - start, lines, length);
+    editor_document_break_undo(view->doc);
+    free(lines);
+    if (!ok) return false;
+    wsap_cursors_set(&view->cursors, start, start);
+    wsap_editor_view_normalize_carets(view);
+    wsap_editor_view_notify_change(view);
+    wsap_editor_view_refresh_caret(view);
+    return true;
+}
+
 size_t wsap_editor_view_toggle_all_changes(wsap_editor_view *view)
 {
     if (!view || !view->doc || !view->changes) return 0u;
@@ -9349,6 +9389,16 @@ void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta)
     if (!view || !view->doc || !delta) return;
     view->scroll_remainder_px.y = 0.0f;
     scroll_by_y(view, (int64_t)delta * view->line_h - view->scroll_y_px);
+    mirror_scroll(view);
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_scroll_columns(wsap_editor_view *view, int count, bool half)
+{
+    if (!view || !view->doc || view->soft_wrap || !count) return;
+    float step = half ? (float)view->widget.bounds.width / 2.0f : space_advance_px(view);
+    view->scroll_remainder_px.x = 0.0f;
+    set_scroll_x(view, view->scroll_x_px + (int64_t)(step * (float)count));
     mirror_scroll(view);
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }

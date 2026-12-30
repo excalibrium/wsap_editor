@@ -37,6 +37,7 @@
 #include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/scrollbar.h"
+#include "ui/terminal_links.h"
 #include "ui/theme_import.h"
 
 static bool is_dir_path(const char *path)
@@ -2433,6 +2434,8 @@ static void editor_on_code_action_click_cb(void *ud)
 }
 
 static void write_and_close(wsap_ide *ide, wsap_tab *tab);
+static const char *editor_git_path(const wsap_ide *ide, const wsap_editor_view *ev);
+static bool prepare_inline_changes(wsap_ide *ide, wsap_editor_view *ev);
 
 static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t line, uint32_t col)
 {
@@ -2496,13 +2499,136 @@ static uint64_t tab_caret(const wsap_tab *tab)
 }
 
 
-static void editor_on_vim_cmd_cb(void *ud, enum wsap_vim_action_kind action, uint64_t origin)
+/* Finds the change that covers a line of side, or whose removed lines are next
+ * to it. Moves line to the other side if there is none. */
+static const struct wsap_diff_block *change_at(const struct wsap_diff *diff, int side, uint32_t *line)
+{
+    const struct wsap_diff_file *file = diff->file_count ? diff->files : NULL;
+    int64_t shift = 0;
+    for (size_t i = 0; file && i < file->block_count; ++i) {
+        const struct wsap_diff_block *block = &file->blocks[i];
+        uint32_t start = block->start[side], count = block->count[side];
+        if (count ? *line >= start && *line - start < count : *line == start || *line + 1u == start)
+            return block;
+        if (start < *line) shift += (int64_t)block->count[!side] - count;
+    }
+    *line = (uint32_t)(*line + shift);
+    return NULL;
+}
+
+/* Runs do, dO, dp, du, or dU. The actions of the Git menu would change the
+ * whole file outside a diff view, but these keys mean one change. */
+static void change_hunk_at_caret(wsap_ide *ide, wsap_editor_view *ev, uint32_t key)
+{
+    wsap_tab *shown = wsap_ide_active_tab(ide);
+    if (key == 'o' || (shown && shown->diff_view)) {
+        wsap_dispatch_action(ide, key == 'o' ? WSAP_ACT_EDITOR_TOGGLE_SELECTED_DIFF_HUNKS
+                                  : key == 'O' ? WSAP_ACT_GIT_TOGGLE_STAGED
+                                  : key == 'p' ? WSAP_ACT_GIT_RESTORE
+                                  : key == 'u' ? WSAP_ACT_GIT_STAGE_AND_NEXT
+                                               : WSAP_ACT_GIT_UNSTAGE_AND_NEXT, NULL);
+        return;
+    }
+    if (!ev || !ev->doc) return;
+    uint32_t line = 0;
+    editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, NULL);
+    if (key == 'p') {
+        if (!prepare_inline_changes(ide, ev)) return;
+        if (!wsap_editor_view_restore_change(ev, line))
+            wsap_ide_show_toast(ide, "No change to restore on this line", NULL);
+        return;
+    }
+    const char *path = editor_git_path(ide, ev);
+    if (!path || editor_document_modified(ev->doc)) {
+        wsap_ide_show_toast(ide, path ? "Save the file before you stage a change" : "No Git file to stage", NULL);
+        return;
+    }
+    struct wsap_diff unstaged = {0}, staged = {0};
+    wsap_git_err err = wsap_git_load_file_diff(ide->git, path, false, &unstaged);
+    if (err == WSAP_GIT_OK) err = wsap_git_load_file_diff(ide->git, path, true, &staged);
+    const char *message = NULL;
+    /* The lines of the index differ from the lines of the file by the changes
+     * that are not staged. */
+    const struct wsap_diff_block *change = err == WSAP_GIT_OK ? change_at(&unstaged, 1, &line) : NULL;
+    bool stage = key == 'u' || (key == 'O' && change);
+    if (err == WSAP_GIT_OK && !stage) change = change ? NULL : change_at(&staged, 1, &line);
+    if (err == WSAP_GIT_OK && !change) {
+        message = stage ? "No unstaged change on this line" : "No staged change on this line";
+    } else if (change) {
+        err = stage && unstaged.files[0].untracked ? wsap_git_stage_file(ide->git, path)
+            : stage ? wsap_git_stage_hunk(ide->git, path, change->hunk)
+                    : wsap_git_unstage_hunk(ide->git, path, change->hunk);
+    }
+    if (err != WSAP_GIT_OK) {
+        const char *detail = wsap_git_last_error(ide->git);
+        message = detail && *detail ? detail : "Git could not change the index";
+    }
+    if (message) wsap_ide_show_toast(ide, message, NULL);
+    wsap_diff_clear(&unstaged);
+    wsap_diff_clear(&staged);
+    if (message) return;
+    wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
+    uint32_t next;
+    editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, NULL);
+    if (key != 'O' && wsap_diff_hunks_next(&ev->diff_hunks, line, &next))
+        wsap_dispatch_action(ide, WSAP_ACT_EDITOR_GO_TO_HUNK, NULL);
+}
+
+/* Opens the link or file at the caret, or the next one on its line. */
+static void open_link_at_caret(wsap_ide *ide, wsap_editor_view *ev, bool url)
+{
+    const struct editor_text *text = editor_document_text(ev->doc);
+    uint32_t row = 0;
+    uint64_t column = 0;
+    struct editor_line line;
+    char bytes[8192];
+    editor_text_locate(text, wsap_editor_view_caret_offset(ev), &row, &column);
+    if (!editor_text_line(text, row, &line) || line.length >= sizeof(bytes)) return;
+    bytes[editor_text_copy(text, line.start, line.length, bytes)] = '\0';
+    char directory[PATH_MAX] = "";
+    const char *path = editor_document_path(ev->doc);
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    if (slash && (size_t)(slash - path) < sizeof(directory)) {
+        memcpy(directory, path, (size_t)(slash - path));
+        directory[slash - path] = '\0';
+    }
+    wsap_terminal_link link;
+    for (size_t at = column; at < line.length; ++at) {
+        if (!wsap_editor_link_parse(ide->project, *directory ? directory : NULL, bytes, at, &link)) continue;
+        if (link.is_url != url) {
+            at = link.end > at ? link.end - 1 : at;
+            continue;
+        }
+        if (url) editor_on_open_url_cb(ide, ev, link.target);
+        else if (!wsap_ide_open_file(ide, link.target, link.line, link.col))
+            wsap_ide_show_toast(ide, "Could not open the file", NULL);
+        return;
+    }
+    wsap_ide_show_toast(ide, url ? "No link at the caret" : "No file with this name", NULL);
+}
+
+/* Runs the actions that a key or a command names. */
+static void run_vim_command(wsap_ide *ide, const struct wsap_vim_result *result)
+{
+    char name[96];
+    const char *at = result->text;
+    while (at && *at) {
+        size_t length = strcspn(at, " ");
+        snprintf(name, sizeof(name), "%.*s", (int)length, at);
+        wsap_action_id action = wsap_action_find(name);
+        for (uint32_t i = 0; action != WSAP_ACT_NONE && i < result->arg && i < 1000u; ++i)
+            wsap_dispatch_action(ide, action, result->args);
+        at += length + (at[length] == ' ');
+    }
+}
+
+static void editor_on_vim_cmd_cb(void *ud, const struct wsap_vim_result *result, uint64_t origin)
 {
     wsap_ide *ide = ud;
+    enum wsap_vim_action_kind action = result->action;
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (!tab) return;
     size_t idx = ide->active_pane->active_index;
-    wsap_action_id command = WSAP_ACT_NONE;
     if (tab->diff_view) {
         /* There is nothing to save, and Save As would write the rows of the view. */
         if (action == WSAP_VIM_ACT_WRITE) return;
@@ -2539,15 +2665,26 @@ static void editor_on_vim_cmd_cb(void *ud, enum wsap_vim_action_kind action, uin
             nav_record(ide, tab, tab_caret(tab), false);
         }
         break;
-    case WSAP_VIM_ACT_DEFINITION: command = WSAP_ACT_EDITOR_GO_TO_DEFINITION; break;
-    case WSAP_VIM_ACT_DECLARATION: command = WSAP_ACT_EDITOR_GO_TO_DECLARATION; break;
-    case WSAP_VIM_ACT_IMPLEMENTATION: command = WSAP_ACT_EDITOR_GO_TO_IMPLEMENTATION; break;
-    case WSAP_VIM_ACT_TYPE_DEFINITION: command = WSAP_ACT_EDITOR_GO_TO_TYPE_DEFINITION; break;
-    case WSAP_VIM_ACT_REFERENCES: command = WSAP_ACT_EDITOR_FIND_ALL_REFERENCES; break;
-    case WSAP_VIM_ACT_HOVER: command = WSAP_ACT_EDITOR_HOVER; break;
+    case WSAP_VIM_ACT_COMMAND: run_vim_command(ide, result); break;
+    case WSAP_VIM_ACT_UNKNOWN: {
+        char message[192];
+        snprintf(message, sizeof(message), "Not an editor command: %s", result->text);
+        wsap_ide_show_toast(ide, message, NULL);
+        break;
+    }
+    case WSAP_VIM_ACT_TAB: {
+        char index[16];
+        snprintf(index, sizeof(index), "%u", result->arg - 1u);
+        wsap_dispatch_action(ide, WSAP_ACT_PANE_ACTIVATE_ITEM, index);
+        break;
+    }
+    case WSAP_VIM_ACT_HUNK: change_hunk_at_caret(ide, tab->editor, result->arg); break;
+    case WSAP_VIM_ACT_OPEN_URL:
+    case WSAP_VIM_ACT_OPEN_FILE:
+        if (tab->editor) open_link_at_caret(ide, tab->editor, action == WSAP_VIM_ACT_OPEN_URL);
+        break;
     default: break;
     }
-    if (command != WSAP_ACT_NONE) wsap_dispatch_action(ide, command, NULL);
 }
 
 static void sync_editor_settings(const wsap_ide *ide, wsap_editor_view *ev)
@@ -5539,6 +5676,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             static const char *const modes[] = { "normal", "insert", "visual", "visual_line", "command" };
             kv_buf[nk++] = (wsap_ctx_kv){ "vim_mode", modes[ev->vim->mode] };
         }
+        if (ev && wsap_editor_view_popup_is_interactive(ev)) flags_buf[nf++] = "showing_menu";
         if (ev && ev->snippets.active) {
             flags_buf[nf++] = "in_snippet";
             if (ev->snippets.current + 1u < ev->snippets.count) {
@@ -9514,19 +9652,6 @@ static bool root_key_capture_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev
         bool is_shift = (k->mods & WUI_TK_UI_MOD_SHIFT) != 0u;
         wsap_terminal_view *tv = wsap_ide_active_term_view(ide);
         if (tv && is_f && (is_shift || tv->search_open)) {
-            return false;
-        }
-    }
-    if (ide->settings.vim_mode && ide->focus_part == WSAP_FOCUS_EDITOR &&
-        ide->pending_count == 0u &&
-        (k->mods & WUI_TK_UI_MOD_CTRL) != 0u &&
-        (k->mods & (WUI_TK_UI_MOD_SHIFT | WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SUPER)) == 0u) {
-        uint32_t cp = k->text;
-        if (cp < 0x20u && k->keycode >= 0x20u && k->keycode <= 0x10FFFFu) {
-            cp = k->keycode;
-        }
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && (cp == 'r' || cp == 'R')) {
             return false;
         }
     }

@@ -29,8 +29,30 @@ static bool regular_file(const char *root, const char *path, wsap_terminal_link 
     return true;
 }
 
-static bool resolve_file(const struct wsap_term *term, const wsap_project *project,
-                         const char *path, wsap_terminal_link *out)
+/* Where a relative path can start. All members can be NULL. */
+struct origin {
+    const struct wsap_term *term;
+    const wsap_project *project;
+    const char *directory;
+};
+
+/* An include path starts in some directory above the file that names it. */
+static bool file_above(const struct origin *from, const char *path, wsap_terminal_link *out)
+{
+    char directory[PATH_MAX];
+    if (!from->directory || strlen(from->directory) >= sizeof(directory)) return false;
+    strcpy(directory, from->directory);
+    const char *root = from->project ? wsap_project_root_for_path(from->project, directory) : NULL;
+    size_t shortest = root ? strlen(root) : strlen(directory);
+    for (;;) {
+        if (regular_file(directory, path, out)) return true;
+        char *slash = strrchr(directory, '/');
+        if (!slash || (size_t)(slash - directory) < shortest) return false;
+        *slash = '\0';
+    }
+}
+
+static bool resolve_file(const struct origin *from, const char *path, wsap_terminal_link *out)
 {
     if (!*path) return false;
     if (*path == '/') return regular_file(NULL, path, out);
@@ -38,13 +60,14 @@ static bool resolve_file(const struct wsap_term *term, const wsap_project *proje
         const char *home = getenv("HOME");
         return home && regular_file(home, path + 2, out);
     }
-    char *cwd = wsap_term_cwd(term);
+    if (file_above(from, path, out)) return true;
+    char *cwd = wsap_term_cwd(from->term);
     bool found = cwd && regular_file(cwd, path, out);
     free(cwd);
     if (found) return true;
-    size_t roots = project ? wsap_project_root_count(project) : 0;
+    size_t roots = from->project ? wsap_project_root_count(from->project) : 0;
     for (size_t i = 0; i < roots; ++i) {
-        const char *root = wsap_project_root_path(project, i);
+        const char *root = wsap_project_root_path(from->project, i);
         if (root && regular_file(root, path, out)) return true;
     }
     return false;
@@ -119,8 +142,7 @@ static size_t scheme_length(const char *s)
     return 0;
 }
 
-static bool destination(const struct wsap_term *term, const wsap_project *project,
-                        const char *text, size_t start, size_t end, bool explicit_link,
+static bool destination(const struct origin *from, const char *text, size_t start, size_t end, bool explicit_link,
                         wsap_terminal_link *out)
 {
     if (end <= start || end - start >= sizeof(out->target)) return false;
@@ -148,7 +170,7 @@ static bool destination(const struct wsap_term *term, const wsap_project *projec
     if (!explicit_link && !out->line && !strpbrk(token, "./") &&
         strcmp(token, "Makefile") && strcmp(token, "Dockerfile") &&
         strcmp(token, "LICENSE") && strcmp(token, "README")) return false;
-    return resolve_file(term, project, token, out);
+    return resolve_file(from, token, out);
 }
 
 static bool delimiter(unsigned char c)
@@ -175,19 +197,19 @@ static size_t uri_end(const char *s, size_t i)
     return i;
 }
 
-bool wsap_terminal_link_parse(const struct wsap_term *term, const wsap_project *project,
-                              const char *text, size_t pos, bool osc, wsap_terminal_link *out)
+static bool parse(const struct origin *from, const char *text, size_t pos, bool osc,
+                  wsap_terminal_link *out)
 {
     if (!text || !out) return false;
     size_t len = strlen(text);
     if (pos >= len) return false;
-    if (osc) return destination(term, project, text, 0, len, true, out);
+    if (osc) return destination(from, text, 0, len, true, out);
     for (size_t i = 0; i <= pos; i++) {
         if (text[i] != 'h' && text[i] != 'H' && text[i] != 'f' && text[i] != 'F') continue;
         size_t scheme = scheme_length(text + i);
         if (!scheme) continue;
         size_t end = uri_end(text, i + scheme);
-        if (pos < end) return destination(term, project, text, i, end, true, out);
+        if (pos < end) return destination(from, text, i, end, true, out);
         i = end - 1;
     }
     /* Quoted references can contain spaces. */
@@ -196,7 +218,7 @@ bool wsap_terminal_link_parse(const struct wsap_term *term, const wsap_project *
         const char *close = strchr(text + i + 1, text[i]);
         if (!close) continue;
         size_t end = (size_t)(close - text);
-        if (pos > i && pos < end && destination(term, project, text, i + 1, end, false, out))
+        if (pos > i && pos < end && destination(from, text, i + 1, end, false, out))
             return true;
         i = end;
     }
@@ -205,5 +227,17 @@ bool wsap_terminal_link_parse(const struct wsap_term *term, const wsap_project *
     while (start && !delimiter((unsigned char)text[start - 1])) start--;
     while (end < len && !delimiter((unsigned char)text[end])) end++;
     while (end > start && strchr(".:", text[end - 1])) end--;
-    return pos < end && destination(term, project, text, start, end, false, out);
+    return pos < end && destination(from, text, start, end, false, out);
+}
+
+bool wsap_terminal_link_parse(const struct wsap_term *term, const wsap_project *project,
+                              const char *text, size_t pos, bool osc, wsap_terminal_link *out)
+{
+    return parse(&(struct origin){.term = term, .project = project}, text, pos, osc, out);
+}
+
+bool wsap_editor_link_parse(const wsap_project *project, const char *directory, const char *text,
+                            size_t pos, wsap_terminal_link *out)
+{
+    return parse(&(struct origin){.project = project, .directory = directory}, text, pos, false, out);
 }

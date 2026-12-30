@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "editor/syntax.h"
 #include "editor/vim.h"
 
 static void set_doc(struct editor_document *doc, struct wsap_cursor *sel, const char *text)
@@ -344,6 +345,14 @@ static void test_pending_arguments(void)
     editor_document_destroy(doc);
 }
 
+static void expect_command(struct wsap_vim_state *v, struct editor_document *doc,
+                           struct wsap_cursor *sel, const char *keys, const char *action)
+{
+    struct wsap_vim_result res = send_str(v, doc, sel, keys);
+    assert(res.action == WSAP_VIM_ACT_COMMAND && !strcmp(res.text, action));
+    assert(!v->pending_op && !v->pending_argument && !v->pending_count);
+}
+
 static void test_navigation_and_pairs(void)
 {
     struct wsap_vim_state v;
@@ -352,14 +361,17 @@ static void test_navigation_and_pairs(void)
     struct editor_document *doc = editor_document_create();
     struct wsap_cursor sel;
     set_doc(doc, &sel, "fn([abc])\nnext");
-    assert(send_str(&v, doc, &sel, "gd").action == WSAP_VIM_ACT_DEFINITION);
-    assert(send_str(&v, doc, &sel, "gD").action == WSAP_VIM_ACT_DECLARATION);
-    assert(send_str(&v, doc, &sel, "gi").action == WSAP_VIM_ACT_IMPLEMENTATION);
-    assert(send_str(&v, doc, &sel, "gy").action == WSAP_VIM_ACT_TYPE_DEFINITION);
-    assert(send_str(&v, doc, &sel, "gr").action == WSAP_VIM_ACT_REFERENCES);
-    assert(send_str(&v, doc, &sel, "gA").action == WSAP_VIM_ACT_REFERENCES);
-    assert(send_str(&v, doc, &sel, "ga").action == WSAP_VIM_ACT_NONE);
-    assert(send_str(&v, doc, &sel, "K").action == WSAP_VIM_ACT_HOVER);
+    expect_command(&v, doc, &sel, "gd", "editor::GoToDefinition");
+    expect_command(&v, doc, &sel, "gD", "editor::GoToDeclaration");
+    expect_command(&v, doc, &sel, "gI", "editor::GoToImplementation");
+    expect_command(&v, doc, &sel, "gy", "editor::GoToTypeDefinition");
+    expect_command(&v, doc, &sel, "grr", "editor::FindAllReferences");
+    expect_command(&v, doc, &sel, "gA", "editor::FindAllReferences");
+    expect_command(&v, doc, &sel, "g.", "editor::ToggleCodeActions");
+    expect_command(&v, doc, &sel, "gra", "editor::ToggleCodeActions");
+    expect_command(&v, doc, &sel, "cd", "editor::Rename");
+    expect_command(&v, doc, &sel, "K", "editor::Hover");
+    assert(send_str(&v, doc, &sel, "gQ").action == WSAP_VIM_ACT_NONE);
     assert(send_str(&v, doc, &sel, "G").action == WSAP_VIM_ACT_JUMP);
     assert(send_str(&v, doc, &sel, "gg").action == WSAP_VIM_ACT_JUMP && sel.head == 0);
     send_str(&v, doc, &sel, "g");
@@ -427,6 +439,7 @@ static void test_visual_wrap(void)
     expect_doc(doc, "([éλ]) next");
     assert(sel.anchor == 2 && sel.head == 6);
     assert(v.visual_anchor == 2 && v.visual_head == 4);
+    send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
     send_str(&v, doc, &sel, "u");
     expect_doc(doc, "(éλ) next");
     assert(v.mode == WSAP_VIM_NORMAL && sel.head == 1 && sel.anchor == 1);
@@ -530,11 +543,11 @@ static void test_yank_clipboard(void)
     set_doc(doc, &sel, "a café_name!\nsecond");
     send_str(&v, doc, &sel, "4lyiw");
     assert(copy && !strcmp(copy, "café_name") && !strcmp(copy, v.yank_buf));
-    assert(v.yanked.offset == 2 && v.yanked.length == strlen("café_name"));
+    assert(v.yanked_count == 1 && v.yanked[0].offset == 2 && v.yanked[0].length == strlen("café_name"));
     send_str(&v, doc, &sel, "h");
-    assert(!v.yanked.length);
+    assert(!v.yanked_count);
     send_str(&v, doc, &sel, "dd");
-    assert(!strcmp(copy, "café_name") && !v.yanked.length);
+    assert(!strcmp(copy, "café_name") && !v.yanked_count);
     send_str(&v, doc, &sel, "viwy");
     assert(!strcmp(copy, "second"));
     char large[9001];
@@ -641,6 +654,347 @@ static void test_read_only(void)
     editor_document_destroy(doc);
 }
 
+/* Places one cursor at each | of text, and removes these marks. */
+static void load_marked(struct editor_document *doc, struct wsap_cursors *cursors, const char *text)
+{
+    size_t total = (size_t)editor_text_length(editor_document_text(doc)), used = 0, carets = 0;
+    char *plain = malloc(strlen(text) + 1u);
+    uint64_t at[16];
+    assert(plain);
+    for (const char *c = text; *c; ++c) {
+        if (*c != '|') plain[used++] = *c;
+        else at[carets++] = used;
+    }
+    assert(editor_document_replace(doc, 0, total, plain, used));
+    editor_document_break_undo(doc);
+    free(plain);
+    wsap_cursors_set(cursors, at[0], at[0]);
+    for (size_t i = 1; i < carets; ++i)
+        assert(wsap_cursors_add(cursors, (struct wsap_cursor){.anchor = at[i], .head = at[i]}, doc));
+}
+
+/* Sends keys as a view does. Control characters stand for Ctrl and a letter. */
+static void type_keys(struct wsap_vim_state *v, struct editor_document *doc, struct wsap_cursors *cursors,
+                      const char *keys)
+{
+    for (; *keys; ++keys) {
+        unsigned char c = (unsigned char)*keys;
+        if (v->mode == WSAP_VIM_INSERT && c != 0x1b) {
+            assert(wsap_edit_insert(cursors, doc, keys, 1));
+            continue;
+        }
+        bool ctrl = c < 0x20 && c != '\n' && c != 0x1b;
+        struct wsap_vim_result res = wsap_vim_handle_keys(
+            v, doc, cursors->items, cursors->count, cursors->primary, ctrl ? c + 'a' - 1u : c < 0x20 ? 0 : c,
+            c == 0x1b ? WSAP_VIM_KEY_ESC : c == '\n' ? WSAP_VIM_KEY_ENTER : WSAP_VIM_KEY_NONE, ctrl, false);
+        assert(res.consumed);
+        if (res.collapse) wsap_cursors_collapse_to_primary(cursors);
+        else wsap_cursors_normalize(cursors, doc);
+    }
+}
+
+struct edit_case {
+    const char *before, *keys, *after;
+};
+
+static bool matches(const struct editor_document *doc, const struct wsap_cursors *cursors,
+                    const struct edit_case *c)
+{
+    char *text = dup_doc(doc), *marked = malloc(strlen(text) + cursors->count + 1u);
+    assert(marked);
+    size_t used = 0, next = 0;
+    for (size_t i = 0;; ++i) {
+        if (next < cursors->count && cursors->items[next].head == i) {
+            marked[used++] = '|';
+            next++;
+        }
+        if (!(marked[used++] = text[i])) break;
+    }
+    bool ok = !strcmp(marked, c->after);
+    if (!ok) fprintf(stderr, "%s\n--- keys %s gave\n%s\n--- instead of\n%s\n", c->before, c->keys, marked, c->after);
+    free(marked);
+    free(text);
+    return ok;
+}
+
+static bool failed;
+
+static void run_cases(const struct edit_case *cases, size_t count, struct wsap_syntax *syntax)
+{
+    bool ok = true;
+    for (size_t i = 0; i < count; ++i) {
+        struct wsap_vim_state v;
+        struct wsap_cursors cursors;
+        struct editor_document *doc = editor_document_create();
+        wsap_vim_init(&v);
+        wsap_vim_set_enabled(&v, true);
+        assert(doc && wsap_cursors_init(&cursors));
+        load_marked(doc, &cursors, cases[i].before);
+        if (syntax) {
+            char *text = dup_doc(doc);
+            assert(wsap_syntax_parse(syntax, text, strlen(text)));
+            v.syntax = syntax;
+            free(text);
+        }
+        type_keys(&v, doc, &cursors, cases[i].keys);
+        ok &= matches(doc, &cursors, &cases[i]);
+        wsap_vim_destroy(&v);
+        wsap_cursors_free(&cursors);
+        editor_document_destroy(doc);
+    }
+    failed |= !ok;
+}
+#define RUN_CASES(cases, syntax) run_cases(cases, sizeof(cases) / sizeof(*(cases)), syntax)
+
+static void test_motions(void)
+{
+    static const struct edit_case CASES[] = {
+        {"|foo.bar baz", "W", "foo.bar |baz"},
+        {"foo.bar |baz", "B", "|foo.bar baz"},
+        {"|foo.bar baz", "E", "foo.ba|r baz"},
+        {"foo bar b|az", "ge", "foo ba|r baz"},
+        {"foo b.r b|az", "2gE", "fo|o b.r baz"},
+        {"|a b  \nc d\n", "g_", "a |b  \nc d\n"},
+        {"one\n  t|wo\n  three\n", "+", "one\n  two\n  |three\n"},
+        {"one\n  t|wo\n  three\n", "-", "|one\n  two\n  three\n"},
+        {"one\n  tw|o\n  three\n", "_", "one\n  |two\n  three\n"},
+        {"one\n|two\n  three\n", "\n", "one\ntwo\n  |three\n"},
+        {"abc|def", "3|", "ab|cdef"},
+        {"on|e\ntwo", "2 ", "one\nt|wo"},
+        {"|abcdef", "gM", "abc|def"},
+        {"a\nb\n|c\nd", "50%", "a\n|b\nc\nd"},
+        {"|One two. Three four.\n\nFive.", ")", "One two. |Three four.\n\nFive."},
+        {"One two. Three four.\n\nF|ive.", "2(", "One two. Three four.\n|\nFive."},
+        {"f(a, {b, |c}, d)", "[(", "f|(a, {b, c}, d)"},
+        {"f(a, {b, |c}, d)", "]}", "f(a, {b, c|}, d)"},
+        {"a:\n  b:\n    |c\n  d\ne", "[-", "a:\n  |b:\n    c\n  d\ne"},
+        {"a:\n  |b:\n    c\n  d\ne", "]=", "a:\n  b:\n    c\n  |d\ne"},
+        {"a:\n  |b:\n    c\n  d\ne", "]+", "a:\n  b:\n    |c\n  d\ne"},
+        {"|foo food foo", "]r", "foo food |foo"},
+        {"|a,b,c,d", "t,;", "a,|b,c,d"},
+        {"|a1b2c3", "2fb", "|a1b2c3"},
+        {"|one\ntwo\nthree\nfour\nfive\n", "d2d", "|three\nfour\nfive\n"},
+        /* Counts before and after an operator multiply. */
+        {"|a b c d e f g h", "2d3w", "|g h"},
+    };
+    RUN_CASES(CASES, NULL);
+}
+
+static void test_operators(void)
+{
+    static const struct edit_case CASES[] = {
+        {"foo |bar\n  baz", "dw", "foo| \n  baz"},
+        {"foo |bar baz", "cwx\x1b", "foo |x baz"},
+        {"|a\nb\n\nc", "d}", "|\nc"},
+        {"one\ntw|o", "dd", "|one"},
+        {"  o|ne\ntwo", "ccx\x1b", "  |x\ntwo"},
+        {"|one two", "guiwgUiw", "|ONE two"},
+        {"o|ne two", "g~~", "|ONE TWO"},
+        {"|one two", "gUgU", "|ONE TWO"},
+        {"|çağ ŞIK", "gUe", "|ÇAĞ ŞIK"},
+        {"|abc", "3~", "AB|C"},
+        {"|abc def", "sx\x1b", "|xbc def"},
+        {"a|bc\ndef", "Sx\x1b", "|x\ndef"},
+        {"|a\n  b\n  c", "J", "a| b\n  c"},
+        {"|a\n  b\n  c", "3J", "a b| c"},
+        {"|a\n  b", "gJ", "a|  b"},
+        {"f(|a\n  )", "J", "f(a|)"},
+        {"|one two", "yiwwgRiw", "one |one"},
+        {"|one\ntwo", "yyjgRR", "one\n|one"},
+        {"|one two", "cxiwwcxiw", "two |one"},
+        {"|a\nb\nc\n", "yy2p", "a\n|a\na\nb\nc\n"},
+        {"|ab", "x3p", "baa|a"},
+        {"a|b", "3ix\x1b", "axx|xb"},
+        {"a\n|b", "] ", "a\n|b\n"},
+        {"a\n|b", "2[ ", "a\n\n\n|b"},
+        {"|one one one", "*cgnx\x1b..", "|x x x"},
+        {"a = |-7;", "10\x01", "a = |3;"},
+        {"x|0ff 0x0f", "\x01", "x|1ff 0x0f"},
+        {"|0x0f", "\x01", "0x1|0"},
+        {"id-|9", "\x01", "id-1|0"},
+        {"a-|9", "\x18", "a-|8"},
+        {"|one  two", "wea!\x1bgixx\x1b", "one  two!x|x"},
+        {"|ab", "rx.", "|xb"},
+        {"a|bc", "r\n", "a\n|c"},
+    };
+    RUN_CASES(CASES, NULL);
+}
+
+static void test_objects_and_surround(void)
+{
+    static const struct edit_case CASES[] = {
+        {"f(a, |b, c)", "daa", "f(a, |c)"},
+        {"f(a, b, |c)", "daa", "f(a, b|)"},
+        {"f(a, |[1, 2], c)", "cia0\x1b", "f(a, |0, c)"},
+        {"f|(a, b)", "dia", "f(|, b)"},
+        {"<p>a <b>b|c</b></p>", "dit", "<p>a <b>|</b></p>"},
+        {"<p>a <b>b|c</b></p>", "2dat", "|"},
+        {"a\n  b\n  |c\nd", "dii", "a\n|d"},
+        {"a:\n  b\n  |c\nd", "dai", "|d"},
+        {"a {\n  b\n  |c\n}\nd", "daI", "|d"},
+        {"One. T|wo. Three.", "das", "One. |Three."},
+        {"One. T|wo. Three.", "cisx\x1b", "One. |x Three."},
+        {"a\n\nb|b\nb\n\nc", "dap", "a\n\n|c"},
+        {"x |one", "daw", "|x"},
+        {"[a, |b]", "dir", "[|]"},
+        {"f(a, 'b|c')", "diq", "f(a, '|')"},
+        {"|all\nof it", "die", "|"},
+        {"|word next", "ysiw)", "|(word) next"},
+        {"|word next", "ysiw(", "|( word ) next"},
+        {"  w|ord\nnext", "yss\"", "  |\"word\"\nnext"},
+        {"(w|ord)", "ds)", "w|ord"},
+        {"( w|ord )", "ds(", "w|ord"},
+        {"(w|ord)", "cs)]", "[w|ord]"},
+        {"(w|ord)", "cs){", "{ w|ord }"},
+        {"<a>w|ord</a>", "dst", "w|ord"},
+        {"\"w|ord\"", "cs\"'", "'w|ord'"},
+        {"|a b", "ysiw)fb.", "(a) |(b)"},
+    };
+    RUN_CASES(CASES, NULL);
+}
+
+static void test_visual_keys(void)
+{
+    static const struct edit_case CASES[] = {
+        {"|one two", "vwU", "|ONE Two"},
+        {"|One", "viw~", "|oNE"},
+        {"|one\ntwo\nthree", "vjX", "|three"},
+        {"|one\ntwo\nthree", "vjSx\x1b", "|x\nthree"},
+        {"|one\ntwo\nthree", "VjJ", "one| two\nthree"},
+        {"|one two", "viwr-", "|--- two"},
+        {"o|ne two", "viwIx\x1b", "|xone two"},
+        {"o|ne two", "viwAx\x1b", "one|x two"},
+        {"|one two", "viw\x1bwgvd", "| two"},
+        {"|a b c d", "vawawd", "|c d"},
+        {"f(g(|xy))", "vibibd", "f(|)"},
+        {"f(g(|x))", "vibd", "f(g(|))"},
+        {"|x 1\nx 1\nx 1\n", "Vjjg\x01", "|x 2\nx 3\nx 4\n"},
+        {"|x 1\nx 1\nx 1\n", "Vj2\x01", "|x 3\nx 3\nx 1\n"},
+        {"|a\nb\nc\nd", "Vj>jj.", "    a\n    b\n    |c\n    d"},
+        {"|a\nb", "V2>", "        |a\nb"},
+        {"|one two six", "yiwwviwPwviwP", "one one on|e"},
+    };
+    RUN_CASES(CASES, NULL);
+}
+
+static void test_repeat_and_history(void)
+{
+    static const struct edit_case CASES[] = {
+        {"|a b c", "xx.", "| c"},
+        {"|a b c d", "dw2.", "|d"},
+        {"|a\nb\nc", "A;\x1bj.j.", "a;\nb;\nc|;"},
+        {"|a\nb", "ox\x1b.", "a\nx\n|x\nb"},
+        {"|(a) (b)", "ci(x\x1b" "f(.", "(x) (|x)"},
+        /* Each command is one undo step, with the text typed after it. */
+        {"|one two", "cwfoo\x1b" "u", "|one two"},
+        {"|a\nb\nc", "Vjj>u", "|a\nb\nc"},
+        {"|a\nb", "ox\x1bu", "|a\nb"},
+        {"|a b c", "dw..uu", "|b c"},
+        {"|one", "xu\x12", "|ne"},
+        {"|a\nb\nc\nd\ne", "xjjxggg;", "\nb\n|\nd\ne"},
+        {"|a\nb\nc\nd\ne", "xjjxggg;g;", "|\nb\n\nd\ne"},
+        {"|a\nb\nc\nd\ne", "xjjxggg;g;g,", "\nb\n|\nd\ne"},
+    };
+    RUN_CASES(CASES, NULL);
+}
+
+static void test_many_cursors(void)
+{
+    static const struct edit_case CASES[] = {
+        {"|one two\n|one two", "dw", "|two\n|two"},
+        {"|one two\n|one two", "cwx\x1b", "|x two\n|x two"},
+        {"|one two\n|six ten", "yiwwviwp", "one on|e\nsix si|x"},
+        {"|a|b\nc", "dd", "|c"},
+        {"|a b\n|c d", "ysiw)", "|(a) b\n|(c) d"},
+        {"|a b\n|c d", "xx.", "|\n|"},
+        {"|a b\n|c d", "A;\x1b", "a b|;\nc d|;"},
+        {"|a b\n|c d", "ved", "|\n|"},
+        {"|a b\n|c d", "\x1b", "a b\n|c d"},
+        {"|a\n|b\nc", "dwu", "|a\nb\nc"},
+        {"|a 1\n|a 1", "\x01", "a |2\na |2"},
+    };
+    RUN_CASES(CASES, NULL);
+}
+
+static void test_symbols(void)
+{
+#define C_TEXT "// one\n// two\nint a(void)\n{\n    return 1;\n}\n\nint b(void)\n{\n    return %s2;\n}\n"
+    static const struct edit_case CASES[] = {
+        {"|int a(void)\n{\n    return 1;\n}\n\nint b(void)\n{\n    return 2;\n}\n", "]m",
+         "int a(void)\n{\n    return 1;\n}\n\n|int b(void)\n{\n    return 2;\n}\n"},
+        {"int a(void)\n{\n    return 1;\n}\n\nint b(void)\n{\n    ret|urn 2;\n}\n", "dif",
+         "int a(void)\n{\n    return 1;\n}\n\nint b(void)\n{\n|}\n"},
+        {"int a(void)\n{\n    ret|urn 1;\n}\n\nint b(void)\n{\n    return 2;\n}\n", "daf",
+         "|\nint b(void)\n{\n    return 2;\n}\n"},
+        {"int a(void)\n{\n    ret|urn 1;\n}\n", "]M", "int a(void)\n{\n    return 1;\n|}\n"},
+        {"int |a;\n// one\n// two\nint b;\n", "]/", "int a;\n|// one\n// two\nint b;\n"},
+        {"int a;\n// one\n// |two\nint b;\n", "dgc", "int a;\n|int b;\n"},
+        {"int |a;\nint b;\n", "gcc", "// int |a;\nint b;\n"},
+        {"// int |a;\nint b;\n", "gcc", "int |a;\nint b;\n"},
+        {"|int a;\nint b;\n", "gcj", "// |int a;\n// int b;\n"},
+        {"|int a;\nint b;\n", "Vjgc", "|// int a;\n// int b;\n"},
+        {"int |a;\n", "gbiw", "int |/* a */;\n"},
+    };
+    struct wsap_syntax *syntax = wsap_syntax_create(WSAP_LANG_C);
+    assert(syntax);
+    RUN_CASES(CASES, syntax);
+    wsap_syntax_destroy(syntax);
+}
+
+static void test_host_requests(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor sel;
+    set_doc(doc, &sel, "one\ntwo\nthree\nfour\nfive\nsix");
+    struct wsap_vim_result res = send_str(&v, doc, &sel, "3]d");
+    assert(res.action == WSAP_VIM_ACT_COMMAND && res.arg == 3 && !strcmp(res.text, "editor::GoToDiagnostic"));
+    res = send_str(&v, doc, &sel, "3gt");
+    assert(res.action == WSAP_VIM_ACT_TAB && res.arg == 3);
+    expect_command(&v, doc, &sel, "gt", "pane::ActivateNextItem");
+    expect_command(&v, doc, &sel, "zc", "editor::Fold");
+    for (const char *key = "oOpuU"; *key; ++key) {
+        send_str(&v, doc, &sel, "d");
+        res = send_key(&v, doc, &sel, (uint32_t)*key, WSAP_VIM_KEY_NONE, false);
+        assert(res.action == WSAP_VIM_ACT_HUNK && res.arg == (uint32_t)*key && !v.pending_op);
+    }
+    assert(send_str(&v, doc, &sel, "gx").action == WSAP_VIM_ACT_OPEN_URL);
+    assert(send_str(&v, doc, &sel, "gf").action == WSAP_VIM_ACT_OPEN_FILE);
+    send_str(&v, doc, &sel, ":wqa");
+    res = send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ENTER, false);
+    assert(res.action == WSAP_VIM_ACT_COMMAND && !strcmp(res.text, "workspace::SaveAll zed::Quit"));
+    send_str(&v, doc, &sel, ":frob");
+    res = send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ENTER, false);
+    assert(res.action == WSAP_VIM_ACT_UNKNOWN && !strcmp(res.text, "frob"));
+
+    /* The view shows lines 1 to 4 of 6. */
+    v.view_first = 1;
+    v.view_last = 4;
+    send_str(&v, doc, &sel, "H");
+    assert(sel.head == offset_of(doc, "two"));
+    send_str(&v, doc, &sel, "L");
+    assert(sel.head == offset_of(doc, "five"));
+    send_str(&v, doc, &sel, "M");
+    assert(sel.head == offset_of(doc, "three"));
+    res = send_key(&v, doc, &sel, 'd', WSAP_VIM_KEY_NONE, true);
+    assert(res.action == WSAP_VIM_ACT_SCROLL && res.delta == 1 && sel.head == offset_of(doc, "five"));
+    res = send_key(&v, doc, &sel, 'y', WSAP_VIM_KEY_NONE, true);
+    assert(res.action == WSAP_VIM_ACT_SCROLL && res.delta == -1 && sel.head == offset_of(doc, "four"));
+    assert(send_str(&v, doc, &sel, "zz").action == WSAP_VIM_ACT_SCROLL_CARET);
+    assert(!send_key(&v, doc, &sel, 'q', WSAP_VIM_KEY_NONE, true).consumed);
+
+    /* A selection from the host turns on Visual mode. */
+    sel = (struct wsap_cursor){.anchor = 4, .head = 7};
+    wsap_vim_follow_selection(&v, editor_document_text(doc), &sel);
+    assert(v.mode == WSAP_VIM_VISUAL && v.visual_anchor == 4 && v.visual_head == 6);
+    send_str(&v, doc, &sel, "d");
+    expect_doc(doc, "one\n\nthree\nfour\nfive\nsix");
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
 int main(void)
 {
     test_yank_clipboard();
@@ -654,6 +1008,15 @@ int main(void)
     test_pending_arguments();
     test_insert_visual_and_ex_commands();
     test_read_only();
+    test_motions();
+    test_operators();
+    test_objects_and_surround();
+    test_visual_keys();
+    test_repeat_and_history();
+    test_many_cursors();
+    test_symbols();
+    test_host_requests();
+    assert(!failed);
     printf("PASS: vim tests\n");
     return 0;
 }

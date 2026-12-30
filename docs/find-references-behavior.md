@@ -40,7 +40,7 @@ Zed exposes a single `editor::FindAllReferences` action that renders LSP referen
 | Aspect | Default behavior |
 |---|---|
 | Action name | `editor::FindAllReferences` |
-| Keybinding | `alt-shift-f12` in default keymap, `shift-f12` in VS Code keymap, and `g r` in Vim mode |
+| Keybinding | `alt-shift-f12` in default keymap, `shift-f12` in VS Code keymap, and `g A` or `g r r` in Vim mode |
 | Fallback integration | `"go_to_definition_fallback": "find_all_references"` falls back to references when definition lookup returns no target |
 | Context lines setting | `excerpt_context_lines` (default `2`) |
 

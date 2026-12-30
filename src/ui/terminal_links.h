@@ -16,4 +16,9 @@ typedef struct wsap_terminal_link {
 bool wsap_terminal_link_parse(const struct wsap_term *term, const wsap_project *project,
                               const char *text, size_t pos, bool osc, wsap_terminal_link *out);
 
+/* Scans a line of a file in directory. Tries a relative path there, in the
+ * directories above it within the project, and in the project roots. */
+bool wsap_editor_link_parse(const wsap_project *project, const char *directory, const char *text,
+                            size_t pos, wsap_terminal_link *out);
+
 #endif
