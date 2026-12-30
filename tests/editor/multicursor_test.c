@@ -234,11 +234,22 @@ static void test_motion_across_pieces(void)
     wsap_cursors_set(&cs, 516, 516);
     wsap_cursors_move_line_start(&cs, doc, false);
     assert(cs.items[0].head == 513);
-    assert(wsap_edit_newline_above(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_ABOVE));
     assert(cs.items[0].head == 513);
     memmove(bytes + 515, bytes, 520);
     memcpy(bytes + 513, "\r\n", 2);
     assert_doc_eq(doc, bytes);
+    editor_document_destroy(doc);
+
+    /* The selection spans two lines, and both ends cross piece boundaries. */
+    doc = doc_with("  if (x) {  body\r\n  }\r\n");
+    assert(editor_document_replace(doc, 6, 1, "y", 1));
+    assert(editor_document_replace(doc, 18, 1, "\t", 1));
+    wsap_cursors_set(&cs, 12, 18);
+    struct editor_language language = { .indent = "  ", .comments.line = "//" };
+    assert(wsap_edit_newline(&cs, doc, &language, WSAP_NEWLINE_HERE));
+    assert_doc_eq(doc, "  if (y) {\r\n    \r\n  }\r\n");
+    assert(cs.items[0].head == 16);
     editor_document_destroy(doc);
     wsap_cursors_free(&cs);
 }
@@ -379,17 +390,17 @@ static void test_line_edits_comments_and_kill_ring(void)
 
     /* Auto-indented newline, newline_above, newline_below. */
     wsap_cursors_set(&cs, 11, 11);
-    assert(wsap_edit_newline(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_HERE));
     assert_doc_eq(doc, "    noe two\n    \nthree\n");
     assert(wsap_edit_delete_line(&cs, doc));
     assert_doc_eq(doc, "    noe two\nthree\n");
     wsap_cursors_set(&cs, 4, 4);
-    assert(wsap_edit_newline_below(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_BELOW));
     assert_doc_eq(doc, "    noe two\n    \nthree\n");
     assert(wsap_edit_delete_line(&cs, doc));
     assert_doc_eq(doc, "    noe two\nthree\n");
     wsap_cursors_set(&cs, 4, 4);
-    assert(wsap_edit_newline_above(&cs, doc));
+    assert(wsap_edit_newline(&cs, doc, NULL, WSAP_NEWLINE_ABOVE));
     assert_doc_eq(doc, "    \n    noe two\nthree\n");
     assert(wsap_edit_delete_line(&cs, doc));
     assert_doc_eq(doc, "    noe two\nthree\n");

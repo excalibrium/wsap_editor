@@ -183,6 +183,7 @@ void wsap_settings_clear(wsap_settings *s)
     free_string_array(s->recent_projects, s->recent_project_count);
     free_string_array(s->trusted_paths, s->trusted_path_count);
     free_profiles(s->profiles, s->profile_count);
+    wsap_lsp_configs_clear(&s->lsp);
     yyjson_doc_free(s->source);
     memset(s, 0, sizeof(*s));
 }
@@ -316,6 +317,72 @@ static void load_indent_guides(yyjson_val *root, wsap_indent_guides *guides)
     unsigned background = load_choice(obj, "background_coloring", GUIDE_COLORING_NAMES, 3u,
                                       guides->background_coloring);
     if (background != WSAP_GUIDE_COLORING_FIXED) guides->background_coloring = background;
+}
+
+/* Reads "lsp": { name: { "binary": { "path", "arguments", "env" } } }, the
+ * form that Zed uses. */
+static void load_lsp_servers(yyjson_val *root, struct wsap_lsp_configs *configs)
+{
+    yyjson_val *servers = yyjson_obj_get(root, "lsp"), *key, *server;
+    if (!yyjson_is_obj(servers)) return;
+    wsap_lsp_configs_clear(configs);
+    size_t i, count;
+    yyjson_obj_foreach(servers, i, count, key, server) {
+        yyjson_val *binary = yyjson_obj_get(server, "binary"), *args = yyjson_obj_get(binary, "arguments");
+        yyjson_val *env = yyjson_obj_get(binary, "env"), *name, *value;
+        const char *path = wsap_config_string(yyjson_obj_get(binary, "path"));
+        struct wsap_lsp_config config = { .name = dup_str(wsap_config_string(key)) };
+        if (!config.name) continue;
+        if (path && *path) config.path = dup_str(path);
+        if (yyjson_is_arr(args)) {
+            size_t j, total;
+            config.args = calloc(yyjson_arr_size(args) + 1, sizeof(*config.args));
+            config.has_args = config.args;
+            yyjson_arr_foreach(args, j, total, value) {
+                char *copy = config.args ? dup_str(wsap_config_string(value)) : NULL;
+                if (copy) config.args[config.arg_count++] = copy;
+            }
+        }
+        if (yyjson_is_obj(env)) {
+            size_t j, total;
+            config.env = calloc(yyjson_obj_size(env) + 1, sizeof(*config.env));
+            yyjson_obj_foreach(env, j, total, name, value) {
+                const char *text = wsap_config_string(value), *label = wsap_config_string(name);
+                if (!config.env || !text || !label) continue;
+                size_t size = strlen(label) + strlen(text) + 2;
+                char *entry = malloc(size);
+                if (entry) snprintf(entry, size, "%s=%s", label, text);
+                if (wsap_lsp_env_valid(entry)) config.env[config.env_count++] = entry;
+                else free(entry);
+            }
+        }
+        if (!wsap_lsp_configs_put(configs, &config)) wsap_lsp_config_clear(&config);
+    }
+}
+
+static void save_lsp_servers(yyjson_mut_doc *doc, yyjson_mut_val *root, const struct wsap_lsp_configs *configs)
+{
+    if (!configs->count) return;
+    yyjson_mut_val *servers = yyjson_mut_obj_add_obj(doc, root, "lsp");
+    for (size_t i = 0; i < configs->count; ++i) {
+        const struct wsap_lsp_config *config = &configs->items[i];
+        yyjson_mut_val *server = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add(servers, yyjson_mut_strcpy(doc, config->name), server);
+        yyjson_mut_val *binary = yyjson_mut_obj_add_obj(doc, server, "binary");
+        if (config->path) yyjson_mut_obj_add_strcpy(doc, binary, "path", config->path);
+        if (config->has_args) {
+            yyjson_mut_val *args = yyjson_mut_obj_add_arr(doc, binary, "arguments");
+            for (size_t j = 0; j < config->arg_count; ++j) yyjson_mut_arr_add_strcpy(doc, args, config->args[j]);
+        }
+        if (config->env_count) {
+            yyjson_mut_val *env = yyjson_mut_obj_add_obj(doc, binary, "env");
+            for (size_t j = 0; j < config->env_count; ++j) {
+                const char *entry = config->env[j], *equals = strchr(entry, '=');
+                yyjson_mut_obj_add(env, yyjson_mut_strncpy(doc, entry, (size_t)(equals - entry)),
+                                   yyjson_mut_strcpy(doc, equals + 1));
+            }
+        }
+    }
 }
 
 static int compare_names(const void *a, const void *b)
@@ -475,6 +542,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
         s->icon_pack = NULL;
     }
     load_bool_field(root, "lsp_enabled", &s->lsp_enabled);
+    load_lsp_servers(root, &s->lsp);
     load_bool_field(root, "zed_shortcuts", &s->zed_shortcuts);
     load_bool_field(root, "show_fps_overlay", &s->show_fps_overlay);
     load_u32_field(root, "fps_overlay_flags", &s->fps_overlay_flags, 0u, WSAP_FPS_METRIC_ALL);
@@ -579,6 +647,7 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
         yyjson_mut_obj_add_strcpy(mdoc, root, "icon_pack", s->icon_pack);
     }
     yyjson_mut_obj_add_bool(mdoc, root, "lsp_enabled", s->lsp_enabled);
+    save_lsp_servers(mdoc, root, &s->lsp);
     yyjson_mut_obj_add_bool(mdoc, root, "vim_mode", s->vim_mode);
     yyjson_mut_obj_add_bool(mdoc, root, "zed_shortcuts", s->zed_shortcuts);
     yyjson_mut_obj_add_bool(mdoc, root, "show_fps_overlay", s->show_fps_overlay);

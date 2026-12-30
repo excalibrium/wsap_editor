@@ -121,8 +121,10 @@ struct wsap_doc_highlight {
     uint8_t kind;
 };
 
+struct wsap_vim_result;
+
 /* Receives host commands and the caret offset before the command ran. */
-typedef void (*wsap_vim_cmd_cb)(void *ud, enum wsap_vim_action_kind action, uint64_t origin);
+typedef void (*wsap_vim_cmd_cb)(void *ud, const struct wsap_vim_result *result, uint64_t origin);
 
 struct wsap_editor_paint_cache;
 struct wsap_editor_view;
@@ -419,6 +421,13 @@ typedef struct wsap_editor_view {
     wsap_vim_cmd_cb on_vim_cmd;
     void *vim_cmd_ud;
 
+    /* Text that is highlighted for a moment. */
+    struct editor_edit_range *flashes;
+    size_t flash_count;
+    uint64_t flash_revision; /* Document revision of the ranges. */
+    uint64_t flash_end_ms;   /* Zero until the first tick starts the time. */
+    uint64_t flash_gen;
+
     /* Interactive debugger hover tree state inside the unified hover popup. */
     bool debug_hover_active;
     bool debug_hover_expandable;
@@ -510,6 +519,14 @@ void wsap_editor_view_clear_blame(wsap_editor_view *view);
  * once per changed revision. Returns true if the callback ran. */
 bool wsap_editor_view_notify_change(wsap_editor_view *view);
 
+/* Fills out with the view's editing rules. The indent field borrows the
+ * caller's 17-byte buffer. */
+void wsap_editor_view_language(const wsap_editor_view *view, struct editor_language *out, char indent[17]);
+
+/* Starts an indented line at each cursor. See wsap_edit_newline(). Returns
+ * false if the view is read-only or the edit fails. */
+bool wsap_editor_view_newline(wsap_editor_view *view, enum wsap_newline where);
+
 /* Binds the current text for on-demand syntax queries. Invalidates cached
  * paint data when the document revision changes or force is true. */
 void wsap_editor_view_reparse(wsap_editor_view *view, bool force);
@@ -538,6 +555,10 @@ void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
  * if view is NULL. */
 void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
 
+/* Highlights copies of ranges for a moment, in place of an earlier highlight.
+ * An edit ends the highlight. Count 0 only removes the earlier highlight. */
+void wsap_editor_view_flash(wsap_editor_view *view, const struct editor_edit_range *ranges,
+                            size_t count);
 /* Apply Vim's normal-mode bounds after restoring insertion positions. */
 void wsap_editor_view_normalize_carets(wsap_editor_view *view);
 
@@ -556,6 +577,10 @@ void wsap_editor_view_center_caret(wsap_editor_view *view);
 /* Scrolls by visible rows, including wrapped subrows and skipping folded lines.
  * Positive values move down. */
 void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta);
+
+/* Scrolls right by columns, or by half views if half is true. Negative values
+ * move left. Does nothing while lines wrap. */
+void wsap_editor_view_scroll_columns(wsap_editor_view *view, int count, bool half);
 
 /* Returns the visible row count fitting inside the current widget bounds. */
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view);
@@ -664,6 +689,11 @@ bool wsap_editor_view_set_change_base(struct wsap_editor_view *ev, struct wsap_d
  * base, which it releases with the last open change. Returns false if the line
  * has no change. */
 bool wsap_editor_view_toggle_change(struct wsap_editor_view *ev, uint32_t line);
+
+/* Puts the Git version of the change at a zero-based line back into the text,
+ * as one undo step. Keeps the line endings of the text. Needs a base. Returns
+ * false if the line has no change. */
+bool wsap_editor_view_restore_change(struct wsap_editor_view *ev, uint32_t line);
 
 /* Opens every change, or closes them if all are open. Returns the number of
  * changes. Needs a base, as wsap_editor_view_toggle_change does. */

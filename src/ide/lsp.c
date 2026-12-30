@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #else
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
 #endif
 
 #include "ide/lsp.h"
@@ -23,29 +24,14 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <yyjson.h>
 
 #define WSAP_LSP_MAX_MSG_BYTES (64u * 1024u * 1024u)
 #define WSAP_LSP_MAX_RECURSION 64
 
-static const char *const k_stdio_args[] = { "--stdio" };
-static const char *const k_server_args[] = { "server" };
 static _Atomic uint64_t g_client_session_counter;
-
-static const wsap_lsp_server_spec k_lsp_servers[] = {
-    { "c", "clangd", NULL, 0 },
-    { "cpp", "clangd", NULL, 0 },
-    { "rust", "rust-analyzer", NULL, 0 },
-    { "python", "ty", k_server_args, 1 },
-    { "python", "ruff", k_server_args, 1 },
-    { "python", "pyright-langserver", k_stdio_args, 1 },
-    { "go", "gopls", NULL, 0 },
-    { "lua", "lua-language-server", NULL, 0 },
-    { "typescript", "typescript-language-server", k_stdio_args, 1 },
-    { "javascript", "typescript-language-server", k_stdio_args, 1 },
-    { "zig", "zls", NULL, 0 },
-};
 
 typedef struct bytebuf {
     char *data;
@@ -87,6 +73,11 @@ struct wsap_lsp_client {
     pid_t pid;
     int stdin_fd;
     int stdout_fd;
+    int stderr_fd;
+    char errors[2048]; /* The end of the error output. */
+    size_t error_length;
+    int exit_status; /* Valid after the process ended, when pid is 0. */
+    char *version;
     bool alive;
     bool dispatching;
     bool destroy_pending;
@@ -162,82 +153,6 @@ static void bb_consume(bytebuf *bb, size_t n)
     memmove(bb->data, bb->data + n, bb->len - n);
     bb->len -= n;
     bb->data[bb->len] = '\0';
-}
-
-static bool executable_in_path(const char *cmd)
-{
-    if (!cmd || !cmd[0])
-        return false;
-    if (strchr(cmd, '/')) {
-        struct stat st;
-        return stat(cmd, &st) == 0 && !S_ISDIR(st.st_mode) && access(cmd, X_OK) == 0;
-    }
-    const char *path = getenv("PATH");
-    if (!path || !path[0])
-        return false;
-    size_t clen = strlen(cmd);
-    const char *p = path;
-    while (*p) {
-        const char *sep = strchr(p, ':');
-        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
-        if (dlen > 0) {
-            char *cand = malloc(dlen + 1 + clen + 1);
-            if (!cand)
-                return false;
-            memcpy(cand, p, dlen);
-            cand[dlen] = '/';
-            memcpy(cand + dlen + 1, cmd, clen + 1);
-            struct stat st;
-            bool found = (stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) &&
-                          access(cand, X_OK) == 0);
-            free(cand);
-            if (found)
-                return true;
-        }
-        if (!sep)
-            break;
-        p = sep + 1;
-    }
-    return false;
-}
-
-const wsap_lsp_server_spec *wsap_lsp_servers(size_t *out_count)
-{
-    if (out_count)
-        *out_count = sizeof(k_lsp_servers) / sizeof(k_lsp_servers[0]);
-    return k_lsp_servers;
-}
-
-const wsap_lsp_server_spec *wsap_lsp_find_server(const char *lang)
-{
-    if (!lang || !lang[0])
-        return NULL;
-    size_t count = sizeof(k_lsp_servers) / sizeof(k_lsp_servers[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (strcasecmp(k_lsp_servers[i].language, lang) == 0 &&
-            executable_in_path(k_lsp_servers[i].command)) {
-            return &k_lsp_servers[i];
-        }
-    }
-    return NULL;
-}
-
-const wsap_lsp_server_spec *wsap_lsp_find_secondary_server(
-    const char *lang, const char *primary_cmd)
-{
-    if (!lang || !lang[0])
-        return NULL;
-    size_t count = sizeof(k_lsp_servers) / sizeof(k_lsp_servers[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (strcasecmp(k_lsp_servers[i].language, lang) != 0)
-            continue;
-        if (primary_cmd && primary_cmd[0] &&
-            strcmp(k_lsp_servers[i].command, primary_cmd) == 0)
-            continue;
-        if (executable_in_path(k_lsp_servers[i].command))
-            return &k_lsp_servers[i];
-    }
-    return NULL;
 }
 
 char *wsap_lsp_path_to_uri(const char *path)
@@ -320,15 +235,14 @@ static void flush_out(wsap_lsp_client *client)
     struct pollfd pfd = { .fd = client->stdin_fd, .events = POLLOUT };
     if (poll(&pfd, 1, 0) <= 0)
         return;
-    /* Stop before write if the pipe closed to avoid raising SIGPIPE. */
     if (pfd.revents & (POLLERR | POLLHUP)) {
         client->alive = false;
         return;
     }
     while (client->out_pos < client->out_buf.len) {
-        ssize_t nw = write(client->stdin_fd,
-                           client->out_buf.data + client->out_pos,
-                           client->out_buf.len - client->out_pos);
+        ssize_t nw = wsap_ide_write_pipe(client->stdin_fd,
+                                         client->out_buf.data + client->out_pos,
+                                         client->out_buf.len - client->out_pos);
         if (nw > 0) {
             client->out_pos += (size_t)nw;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -1115,6 +1029,8 @@ static void parse_initialize_capabilities(wsap_lsp_client *client,
 {
     if (!client || !yyjson_is_obj(result))
         return;
+    free(client->version);
+    client->version = dup_json_str(yyjson_obj_get(yyjson_obj_get(result, "serverInfo"), "version"));
     yyjson_val *caps = yyjson_obj_get(result, "capabilities");
     if (!yyjson_is_obj(caps))
         return;
@@ -1717,115 +1633,70 @@ char *wsap_python_detect_venv(const char *project_root, const char *file_path,
     return best;
 }
 
-static bool lsp_start_impl(const char *command, const char *const *args,
-                           size_t arg_count, const char *root_path,
-                           const char *python_venv,
-                           const wsap_lsp_callbacks *callbacks,
-                           wsap_lsp_client **out_client)
+static void close_pair(int fds[2])
+{
+    if (fds[0] >= 0) close(fds[0]);
+    if (fds[1] >= 0) close(fds[1]);
+}
+
+/* Starts a server in root_path. Each NAME=value entry of env replaces a
+ * variable of the editor. */
+static bool start_process(const char *command, const char *const *args, size_t arg_count,
+                          const char *root_path, const char *const *env, size_t env_count,
+                          const wsap_lsp_callbacks *callbacks, wsap_lsp_client **out_client)
 {
     if (!command || !command[0] || !out_client)
         return false;
     *out_client = NULL;
 
-    int in_pipe[2] = { -1, -1 };
-    int out_pipe[2] = { -1, -1 };
-    if (!wsap_ide_pipe_cloexec(in_pipe) || !wsap_ide_pipe_cloexec(out_pipe)) {
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
-        return false;
-    }
-
+    int in_pipe[2] = { -1, -1 }, out_pipe[2] = { -1, -1 }, err_pipe[2] = { -1, -1 };
     char **argv = calloc(arg_count + 2, sizeof(*argv));
-    if (!argv) {
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return false;
-    }
+    char **child_env = env_count ? wsap_ide_build_child_env(env, env_count) : NULL;
+    wsap_lsp_client *client = calloc(1, sizeof(*client));
+    if (!argv || !client || (env_count && !child_env) || !wsap_ide_pipe_cloexec(in_pipe) ||
+        !wsap_ide_pipe_cloexec(out_pipe) || !wsap_ide_pipe_cloexec(err_pipe))
+        goto fail;
     argv[0] = (char *)command;
     for (size_t i = 0; i < arg_count; i++)
         argv[i + 1] = (char *)args[i];
-    argv[arg_count + 1] = NULL;
-
-    char *child_venv_entry = NULL;
-    char *child_path_entry = NULL;
-    char **child_env = NULL;
-    if (python_venv && python_venv[0]) {
-        size_t vneed = sizeof("VIRTUAL_ENV=") + strlen(python_venv);
-        child_venv_entry = malloc(vneed);
-        if (child_venv_entry)
-            snprintf(child_venv_entry, vneed, "VIRTUAL_ENV=%s", python_venv);
-        const char *orig_path = getenv("PATH");
-        size_t pneed = sizeof("PATH=") + strlen(python_venv) + sizeof("/bin:") +
-                       (orig_path ? strlen(orig_path) : 0u);
-        child_path_entry = malloc(pneed);
-        if (child_path_entry) {
-            if (orig_path && orig_path[0])
-                snprintf(child_path_entry, pneed, "PATH=%s/bin:%s", python_venv, orig_path);
-            else
-                snprintf(child_path_entry, pneed, "PATH=%s/bin", python_venv);
-        }
-        const char *overrides[2] = { child_venv_entry, child_path_entry };
-        child_env = wsap_ide_build_child_env(overrides, 2u);
-    }
 
     pid_t pid = fork();
-    if (pid < 0) {
-        free(child_env);
-        free(child_path_entry);
-        free(child_venv_entry);
-        free(argv);
-        close(in_pipe[0]); close(in_pipe[1]);
-        close(out_pipe[0]); close(out_pipe[1]);
-        return false;
-    }
+    if (pid < 0)
+        goto fail;
     if (pid == 0) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
+        static const char failure[] = "Could not run the program\n";
         if (!wsap_ide_move_fd_above_stdio(&in_pipe[0]) ||
             !wsap_ide_move_fd_above_stdio(&out_pipe[1]) ||
+            !wsap_ide_move_fd_above_stdio(&err_pipe[1]) ||
             !wsap_ide_dup2_retry(in_pipe[0], STDIN_FILENO) ||
-            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO)) {
+            !wsap_ide_dup2_retry(out_pipe[1], STDOUT_FILENO) ||
+            !wsap_ide_dup2_retry(err_pipe[1], STDERR_FILENO)) {
             _exit(127);
-        }
-        close(in_pipe[0]);
-        close(out_pipe[1]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            if (devnull != STDERR_FILENO)
-                (void)wsap_ide_dup2_retry(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO)
-                close(devnull);
         }
         if (child_env)
             environ = child_env;
         if (root_path && root_path[0])
             (void)chdir(root_path);
         execvp(command, argv);
+        (void)!write(STDERR_FILENO, failure, sizeof(failure) - 1);
         _exit(127);
     }
 
     free(child_env);
-    free(child_path_entry);
-    free(child_venv_entry);
     free(argv);
     close(in_pipe[0]);
     close(out_pipe[1]);
+    close(err_pipe[1]);
     (void)set_nonblock(in_pipe[1]);
     (void)set_nonblock(out_pipe[0]);
+    (void)set_nonblock(err_pipe[0]);
 
-    wsap_lsp_client *client = calloc(1, sizeof(*client));
-    if (!client) {
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        kill(pid, SIGTERM);
-        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-        return false;
-    }
     client->session_id = atomic_fetch_add_explicit(&g_client_session_counter, 1u,
                                                    memory_order_relaxed) + 1u;
     client->pid = pid;
     client->stdin_fd = in_pipe[1];
     client->stdout_fd = out_pipe[0];
+    client->stderr_fd = err_pipe[0];
     client->alive = true;
     client->text_sync_kind = 1;
     client->next_id = 1;
@@ -1837,6 +1708,14 @@ static bool lsp_start_impl(const char *command, const char *const *args,
         client->callbacks = *callbacks;
     *out_client = client;
     return true;
+fail:
+    close_pair(in_pipe);
+    close_pair(out_pipe);
+    close_pair(err_pipe);
+    free(client);
+    free(child_env);
+    free(argv);
+    return false;
 }
 
 bool wsap_lsp_start(const char *command, const char *const *args,
@@ -1844,40 +1723,134 @@ bool wsap_lsp_start(const char *command, const char *const *args,
                     const wsap_lsp_callbacks *callbacks,
                     wsap_lsp_client **out_client)
 {
-    return lsp_start_impl(command, args, arg_count, root_path, NULL,
-                          callbacks, out_client);
+    return start_process(command, args, arg_count, root_path, NULL, 0, callbacks, out_client);
 }
 
-bool wsap_lsp_start_spec_env(const wsap_lsp_server_spec *spec, const char *root_dir,
-                             const char *python_venv,
-                             const wsap_lsp_callbacks *cbs,
-                             wsap_lsp_client **out_client)
+static bool sets_variable(const struct wsap_lsp_config *config, const char *entry)
 {
-    if (!spec) {
-        if (out_client)
-            *out_client = NULL;
-        return false;
+    size_t length = strcspn(entry, "=") + 1;
+    for (size_t i = 0; config && i < config->env_count; ++i)
+        if (!strncmp(config->env[i], entry, length)) return true;
+    return false;
+}
+
+bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_lsp_config *config,
+                           const char *root_dir, const char *python_venv,
+                           const wsap_lsp_callbacks *cbs, wsap_lsp_client **out_client)
+{
+    if (out_client) *out_client = NULL;
+    if (!spec) return false;
+    char *command = wsap_lsp_program(spec, config);
+    size_t set = config ? config->env_count : 0, count = 0;
+    const char **env = calloc(set + 2, sizeof(*env));
+    char *venv = NULL, *path = NULL;
+    if (python_venv && *python_venv && !strcasecmp(spec->language, "python")) {
+        const char *old = getenv("PATH");
+        size_t size = strlen(python_venv) + (old ? strlen(old) : 0) + sizeof("VIRTUAL_ENV=PATH=/bin:");
+        venv = malloc(size);
+        path = malloc(size);
+        if (venv) snprintf(venv, size, "VIRTUAL_ENV=%s", python_venv);
+        if (path) snprintf(path, size, old && *old ? "PATH=%s/bin:%s" : "PATH=%s/bin", python_venv, old);
     }
-    const char *venv = (python_venv && python_venv[0] &&
-                        strcasecmp(spec->language, "python") == 0)
-        ? python_venv : NULL;
-    return lsp_start_impl(spec->command, spec->args, spec->arg_count,
-                          root_dir, venv, cbs, out_client);
+    bool ok = command && env;
+    if (ok) {
+        if (venv && !sets_variable(config, venv)) env[count++] = venv;
+        if (path && !sets_variable(config, path)) env[count++] = path;
+        for (size_t i = 0; i < set; ++i) env[count++] = config->env[i];
+        bool own_args = config && config->has_args;
+        ok = start_process(command, own_args ? (const char *const *)config->args : spec->args,
+                           own_args ? config->arg_count : spec->arg_count, root_dir, env, count,
+                           cbs, out_client);
+    }
+    free(path);
+    free(venv);
+    free(env);
+    free(command);
+    return ok;
 }
 
-bool wsap_lsp_start_spec(const wsap_lsp_server_spec *spec, const char *root_dir,
-                         const wsap_lsp_callbacks *cbs,
-                         wsap_lsp_client **out_client)
+/* Keeps the end of the error output, which says why a server stopped. */
+static void read_errors(wsap_lsp_client *client)
 {
-    return wsap_lsp_start_spec_env(spec, root_dir, NULL, cbs, out_client);
+    char bytes[2048];
+    while (client->stderr_fd >= 0) {
+        ssize_t got = read(client->stderr_fd, bytes, sizeof(bytes));
+        if (got > 0) {
+            size_t length = (size_t)got, room = sizeof(client->errors) - length;
+            if (client->error_length > room) {
+                memmove(client->errors, client->errors + client->error_length - room, room);
+                client->error_length = room;
+            }
+            memcpy(client->errors + client->error_length, bytes, length);
+            client->error_length += length;
+        } else if (got < 0 && errno == EINTR) {
+            continue;
+        } else if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return;
+        } else {
+            close(client->stderr_fd);
+            client->stderr_fd = -1;
+        }
+    }
 }
 
-bool wsap_lsp_start_lang(const char *lang, const char *root_path,
-                         const wsap_lsp_callbacks *callbacks,
-                         wsap_lsp_client **out_client)
+/* Waits up to limit_ms for the process. Returns true if it ended. */
+static bool wait_for_exit(wsap_lsp_client *client, int limit_ms)
 {
-    return wsap_lsp_start_spec(wsap_lsp_find_server(lang), root_path,
-                               callbacks, out_client);
+    for (int waited = 0; client->pid > 0; waited += 5) {
+        pid_t done = waitpid(client->pid, &client->exit_status, WNOHANG);
+        if (done == client->pid || (done < 0 && errno != EINTR)) {
+            client->pid = 0;
+        } else {
+            if (waited >= limit_ms) return false;
+            nanosleep(&(struct timespec){ .tv_nsec = 5000000 }, NULL);
+        }
+    }
+    return true;
+}
+
+/* Copies one line without its color codes and control characters. */
+static size_t copy_plain(const char *line, size_t length, char *out, size_t size)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < length && used + 1 < size; ++i) {
+        if (line[i] == '\x1b' && i + 1 < length && line[i + 1] == '[') {
+            i += 2;
+            while (i < length && !isalpha((unsigned char)line[i])) i++;
+        } else if ((unsigned char)line[i] >= ' ' && (used || line[i] != ' ')) {
+            out[used++] = line[i];
+        }
+    }
+    while (used && out[used - 1] == ' ') used--;
+    out[used] = '\0';
+    return used;
+}
+
+void wsap_lsp_describe_exit(wsap_lsp_client *client, char *text, size_t size)
+{
+    bool ended = wait_for_exit(client, 100);
+    read_errors(client);
+    int status = client->exit_status;
+    if (!ended) snprintf(text, size, "Closed its output");
+    else if (WIFSIGNALED(status)) snprintf(text, size, "Ended by signal %d", WTERMSIG(status));
+    else snprintf(text, size, "Exited with code %d", WEXITSTATUS(status));
+
+    /* Usage text often follows the line that names the problem. */
+    char best[256] = "", line[256];
+    bool named = false;
+    for (size_t at = 0; at < client->error_length;) {
+        const char *start = client->errors + at;
+        const char *newline = memchr(start, '\n', client->error_length - at);
+        size_t length = newline ? (size_t)(newline - start) : client->error_length - at;
+        at += length + 1;
+        if (!copy_plain(start, length, line, sizeof(line))) continue;
+        bool names = strcasestr(line, "error") || strcasestr(line, "panicked") || strcasestr(line, "could not");
+        if (named && !names) continue;
+        named = names;
+        memcpy(best, line, sizeof(best));
+    }
+    size_t used = strlen(text);
+    if (*best && used < size) snprintf(text + used, size - used, ": %s", best);
 }
 
 void wsap_lsp_destroy(wsap_lsp_client *client)
@@ -1897,11 +1870,17 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
         close(client->stdin_fd);
     if (client->stdout_fd >= 0)
         close(client->stdout_fd);
+    if (client->stderr_fd >= 0)
+        close(client->stderr_fd);
     if (client->pid > 0) {
         kill(client->pid, SIGTERM);
-        int status = 0;
-        while (waitpid(client->pid, &status, 0) < 0 && errno == EINTR) {}
+        /* The user can name any program, also one that ignores the signal. */
+        if (!wait_for_exit(client, 500)) {
+            kill(client->pid, SIGKILL);
+            while (waitpid(client->pid, NULL, 0) < 0 && errno == EINTR) {}
+        }
     }
+    free(client->version);
     free(client->root_path);
     free(client->root_uri);
     free(client->in_buf.data);
@@ -1924,6 +1903,17 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
 int wsap_lsp_poll_fd(const wsap_lsp_client *client)
 {
     return (client && client->alive) ? client->stdout_fd : -1;
+}
+
+int wsap_lsp_error_fd(const wsap_lsp_client *client)
+{
+    /* The end of the output also reports a server that closed its input. */
+    return client ? client->stderr_fd : -1;
+}
+
+const char *wsap_lsp_server_version(const wsap_lsp_client *client)
+{
+    return client ? client->version : NULL;
 }
 
 bool wsap_lsp_has_queued_output(const wsap_lsp_client *client)
@@ -1998,6 +1988,7 @@ int wsap_lsp_poll(wsap_lsp_client *client)
     if (client->dispatching)
         return 0;
     flush_out(client);
+    read_errors(client);
 
     char tmp[8192];
     bool hit_eof = false;

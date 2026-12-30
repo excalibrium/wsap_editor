@@ -37,6 +37,7 @@
 #include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/scrollbar.h"
+#include "ui/terminal_links.h"
 #include "ui/theme_import.h"
 
 static bool is_dir_path(const char *path)
@@ -433,6 +434,54 @@ static void disconnect_lsp_client(wsap_ide *ide, wsap_lsp_pool_slot *slot, bool 
     if (reports_changed && ide->settings.lsp_enabled) wsap_ide_refresh_diagnostics(ide);
 }
 
+static const char *lsp_failure(const wsap_ide *ide, const char *name)
+{
+    for (size_t i = 0; i < ide->lsp_failure_count; ++i)
+        if (!strcmp(ide->lsp_failures[i].name, name)) return ide->lsp_failures[i].message;
+    return NULL;
+}
+
+/* Remembers why a server does not run. NULL forgets it. */
+static void set_lsp_failure(wsap_ide *ide, const char *name, const char *message)
+{
+    for (size_t i = 0; i < ide->lsp_failure_count; ++i) {
+        struct wsap_lsp_failure *failure = &ide->lsp_failures[i];
+        if (strcmp(failure->name, name)) continue;
+        free(failure->name);
+        free(failure->message);
+        *failure = ide->lsp_failures[--ide->lsp_failure_count];
+        break;
+    }
+    if (!message) return;
+    struct wsap_lsp_failure *next = realloc(ide->lsp_failures, (ide->lsp_failure_count + 1) * sizeof(*next));
+    if (!next) return;
+    ide->lsp_failures = next;
+    struct wsap_lsp_failure added = { strdup(name), strdup(message) };
+    if (added.name && added.message) {
+        next[ide->lsp_failure_count++] = added;
+    } else {
+        free(added.name);
+        free(added.message);
+    }
+}
+
+static void clear_lsp_failures(wsap_ide *ide)
+{
+    for (size_t i = 0; i < ide->lsp_failure_count; ++i) {
+        free(ide->lsp_failures[i].name);
+        free(ide->lsp_failures[i].message);
+    }
+    free(ide->lsp_failures);
+    ide->lsp_failures = NULL;
+    ide->lsp_failure_count = 0;
+}
+
+static void lsp_status_changed(wsap_ide *ide)
+{
+    wsap_panels_refresh_settings(ide);
+    wsap_ide_update_statusbar(ide);
+}
+
 static void lsp_pool_stop_slot(wsap_ide *ide, size_t idx)
 {
     if (!ide || idx >= WSAP_LSP_POOL_MAX) return;
@@ -461,15 +510,6 @@ static void lsp_pool_stop_all(wsap_ide *ide)
     }
     ide->lsp_pool_active = WSAP_LSP_POOL_MAX;
     lsp_pool_sync_mirrors(ide);
-}
-
-void wsap_ide_restart_lsp(wsap_ide *ide)
-{
-    if (!ide) return;
-    if (ide->lsp_pool_active < WSAP_LSP_POOL_MAX) {
-        lsp_pool_stop_slot(ide, ide->lsp_pool_active);
-    }
-    wsap_ide_ensure_lsp_for_active(ide);
 }
 
 static const char *language_server_root(const wsap_ide *ide, const char *path)
@@ -697,6 +737,7 @@ void wsap_ide_destroy(wsap_ide *ide)
     fmt_save_clear_pending(ide);
     ide->save_all_active = false;
     wsap_ide_cancel_save_as(ide);
+    clear_lsp_failures(ide);
     free(ide->overwrite_path);
     free(ide->pending_close_root);
     ide->settings.lsp_enabled = false;
@@ -2052,6 +2093,38 @@ void wsap_ide_update_editor_status(wsap_ide *ide)
     if (ide->settings.vim_mode) wsap_ide_sync_vim_statusbar(ide);
 }
 
+static enum wsap_lsp_state live_lsp_state(const wsap_ide *ide, const char *name, char *detail, size_t size);
+
+/* Shows the servers of the active file. */
+static void update_status_lsp(wsap_ide *ide, const wsap_editor_view *ev)
+{
+    const char *lang = ide->settings.lsp_enabled && ev && ev->syntax ? lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
+    size_t count, used = 0, tip_used = 0;
+    const wsap_lsp_server_spec *servers = wsap_lsp_servers(&count);
+    char text[160] = "", tip[1024] = "";
+    bool failed = false;
+    for (size_t i = 0; lang && i < count; ++i) {
+        char detail[400];
+        const char *name = servers[i].command;
+        if (strcmp(servers[i].language, lang)) continue;
+        enum wsap_lsp_state state = live_lsp_state(ide, name, detail, sizeof(detail));
+        if (state < WSAP_LSP_STARTING) continue;
+        failed |= state == WSAP_LSP_FAILED;
+        int wrote = snprintf(text + used, sizeof(text) - used, "%s%s%s", used ? ", " : "", name,
+                             state == WSAP_LSP_FAILED ? " failed" : state == WSAP_LSP_STARTING ? "…" : "");
+        if (wrote > 0 && used + (size_t)wrote < sizeof(text)) used += (size_t)wrote;
+        wrote = snprintf(tip + tip_used, sizeof(tip) - tip_used, "%s: %s · %s\n", name,
+                         wsap_lsp_state_label(state), detail);
+        if (wrote > 0 && tip_used + (size_t)wrote < sizeof(tip)) tip_used += (size_t)wrote;
+    }
+    wui_tk_widget_set_hidden(ide->status_lsp_btn, !used);
+    if (!used) return;
+    snprintf(tip + tip_used, sizeof(tip) - tip_used, "Configure Language Servers");
+    wui_tk_label_set_text(ide->status_lsp_lbl, text);
+    wui_tk_widget_set_tooltip(ide->status_lsp_btn, tip);
+    wui_tk_widget_set_class(ide->status_lsp_btn, failed ? "ide-status-item failed" : "ide-status-item");
+}
+
 void wsap_ide_update_statusbar(wsap_ide *ide)
 {
     if (!ide) return;
@@ -2074,6 +2147,7 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         }
     }
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    update_status_lsp(ide, ev);
     wui_tk_label_set_text(ide->status_branch, branch);
     wui_tk_label_set_textf(ide->status_errors, "%zu", errs);
     wui_tk_label_set_textf(ide->status_warnings, "%zu", warns);
@@ -2451,6 +2525,8 @@ static void editor_on_code_action_click_cb(void *ud)
 }
 
 static void write_and_close(wsap_ide *ide, wsap_tab *tab);
+static const char *editor_git_path(const wsap_ide *ide, const wsap_editor_view *ev);
+static bool prepare_inline_changes(wsap_ide *ide, wsap_editor_view *ev);
 
 static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t line, uint32_t col)
 {
@@ -2514,13 +2590,136 @@ static uint64_t tab_caret(const wsap_tab *tab)
 }
 
 
-static void editor_on_vim_cmd_cb(void *ud, enum wsap_vim_action_kind action, uint64_t origin)
+/* Finds the change that covers a line of side, or whose removed lines are next
+ * to it. Moves line to the other side if there is none. */
+static const struct wsap_diff_block *change_at(const struct wsap_diff *diff, int side, uint32_t *line)
+{
+    const struct wsap_diff_file *file = diff->file_count ? diff->files : NULL;
+    int64_t shift = 0;
+    for (size_t i = 0; file && i < file->block_count; ++i) {
+        const struct wsap_diff_block *block = &file->blocks[i];
+        uint32_t start = block->start[side], count = block->count[side];
+        if (count ? *line >= start && *line - start < count : *line == start || *line + 1u == start)
+            return block;
+        if (start < *line) shift += (int64_t)block->count[!side] - count;
+    }
+    *line = (uint32_t)(*line + shift);
+    return NULL;
+}
+
+/* Runs do, dO, dp, du, or dU. The actions of the Git menu would change the
+ * whole file outside a diff view, but these keys mean one change. */
+static void change_hunk_at_caret(wsap_ide *ide, wsap_editor_view *ev, uint32_t key)
+{
+    wsap_tab *shown = wsap_ide_active_tab(ide);
+    if (key == 'o' || (shown && shown->diff_view)) {
+        wsap_dispatch_action(ide, key == 'o' ? WSAP_ACT_EDITOR_TOGGLE_SELECTED_DIFF_HUNKS
+                                  : key == 'O' ? WSAP_ACT_GIT_TOGGLE_STAGED
+                                  : key == 'p' ? WSAP_ACT_GIT_RESTORE
+                                  : key == 'u' ? WSAP_ACT_GIT_STAGE_AND_NEXT
+                                               : WSAP_ACT_GIT_UNSTAGE_AND_NEXT, NULL);
+        return;
+    }
+    if (!ev || !ev->doc) return;
+    uint32_t line = 0;
+    editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, NULL);
+    if (key == 'p') {
+        if (!prepare_inline_changes(ide, ev)) return;
+        if (!wsap_editor_view_restore_change(ev, line))
+            wsap_ide_show_toast(ide, "No change to restore on this line", NULL);
+        return;
+    }
+    const char *path = editor_git_path(ide, ev);
+    if (!path || editor_document_modified(ev->doc)) {
+        wsap_ide_show_toast(ide, path ? "Save the file before you stage a change" : "No Git file to stage", NULL);
+        return;
+    }
+    struct wsap_diff unstaged = {0}, staged = {0};
+    wsap_git_err err = wsap_git_load_file_diff(ide->git, path, false, &unstaged);
+    if (err == WSAP_GIT_OK) err = wsap_git_load_file_diff(ide->git, path, true, &staged);
+    const char *message = NULL;
+    /* The lines of the index differ from the lines of the file by the changes
+     * that are not staged. */
+    const struct wsap_diff_block *change = err == WSAP_GIT_OK ? change_at(&unstaged, 1, &line) : NULL;
+    bool stage = key == 'u' || (key == 'O' && change);
+    if (err == WSAP_GIT_OK && !stage) change = change ? NULL : change_at(&staged, 1, &line);
+    if (err == WSAP_GIT_OK && !change) {
+        message = stage ? "No unstaged change on this line" : "No staged change on this line";
+    } else if (change) {
+        err = stage && unstaged.files[0].untracked ? wsap_git_stage_file(ide->git, path)
+            : stage ? wsap_git_stage_hunk(ide->git, path, change->hunk)
+                    : wsap_git_unstage_hunk(ide->git, path, change->hunk);
+    }
+    if (err != WSAP_GIT_OK) {
+        const char *detail = wsap_git_last_error(ide->git);
+        message = detail && *detail ? detail : "Git could not change the index";
+    }
+    if (message) wsap_ide_show_toast(ide, message, NULL);
+    wsap_diff_clear(&unstaged);
+    wsap_diff_clear(&staged);
+    if (message) return;
+    wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
+    uint32_t next;
+    editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, NULL);
+    if (key != 'O' && wsap_diff_hunks_next(&ev->diff_hunks, line, &next))
+        wsap_dispatch_action(ide, WSAP_ACT_EDITOR_GO_TO_HUNK, NULL);
+}
+
+/* Opens the link or file at the caret, or the next one on its line. */
+static void open_link_at_caret(wsap_ide *ide, wsap_editor_view *ev, bool url)
+{
+    const struct editor_text *text = editor_document_text(ev->doc);
+    uint32_t row = 0;
+    uint64_t column = 0;
+    struct editor_line line;
+    char bytes[8192];
+    editor_text_locate(text, wsap_editor_view_caret_offset(ev), &row, &column);
+    if (!editor_text_line(text, row, &line) || line.length >= sizeof(bytes)) return;
+    bytes[editor_text_copy(text, line.start, line.length, bytes)] = '\0';
+    char directory[PATH_MAX] = "";
+    const char *path = editor_document_path(ev->doc);
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    if (slash && (size_t)(slash - path) < sizeof(directory)) {
+        memcpy(directory, path, (size_t)(slash - path));
+        directory[slash - path] = '\0';
+    }
+    wsap_terminal_link link;
+    for (size_t at = column; at < line.length; ++at) {
+        if (!wsap_editor_link_parse(ide->project, *directory ? directory : NULL, bytes, at, &link)) continue;
+        if (link.is_url != url) {
+            at = link.end > at ? link.end - 1 : at;
+            continue;
+        }
+        if (url) editor_on_open_url_cb(ide, ev, link.target);
+        else if (!wsap_ide_open_file(ide, link.target, link.line, link.col))
+            wsap_ide_show_toast(ide, "Could not open the file", NULL);
+        return;
+    }
+    wsap_ide_show_toast(ide, url ? "No link at the caret" : "No file with this name", NULL);
+}
+
+/* Runs the actions that a key or a command names. */
+static void run_vim_command(wsap_ide *ide, const struct wsap_vim_result *result)
+{
+    char name[96];
+    const char *at = result->text;
+    while (at && *at) {
+        size_t length = strcspn(at, " ");
+        snprintf(name, sizeof(name), "%.*s", (int)length, at);
+        wsap_action_id action = wsap_action_find(name);
+        for (uint32_t i = 0; action != WSAP_ACT_NONE && i < result->arg && i < 1000u; ++i)
+            wsap_dispatch_action(ide, action, result->args);
+        at += length + (at[length] == ' ');
+    }
+}
+
+static void editor_on_vim_cmd_cb(void *ud, const struct wsap_vim_result *result, uint64_t origin)
 {
     wsap_ide *ide = ud;
+    enum wsap_vim_action_kind action = result->action;
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (!tab) return;
     size_t idx = ide->active_pane->active_index;
-    wsap_action_id command = WSAP_ACT_NONE;
     if (tab->diff_view) {
         /* There is nothing to save, and Save As would write the rows of the view. */
         if (action == WSAP_VIM_ACT_WRITE) return;
@@ -2557,15 +2756,26 @@ static void editor_on_vim_cmd_cb(void *ud, enum wsap_vim_action_kind action, uin
             nav_record(ide, tab, tab_caret(tab), false);
         }
         break;
-    case WSAP_VIM_ACT_DEFINITION: command = WSAP_ACT_EDITOR_GO_TO_DEFINITION; break;
-    case WSAP_VIM_ACT_DECLARATION: command = WSAP_ACT_EDITOR_GO_TO_DECLARATION; break;
-    case WSAP_VIM_ACT_IMPLEMENTATION: command = WSAP_ACT_EDITOR_GO_TO_IMPLEMENTATION; break;
-    case WSAP_VIM_ACT_TYPE_DEFINITION: command = WSAP_ACT_EDITOR_GO_TO_TYPE_DEFINITION; break;
-    case WSAP_VIM_ACT_REFERENCES: command = WSAP_ACT_EDITOR_FIND_ALL_REFERENCES; break;
-    case WSAP_VIM_ACT_HOVER: command = WSAP_ACT_EDITOR_HOVER; break;
+    case WSAP_VIM_ACT_COMMAND: run_vim_command(ide, result); break;
+    case WSAP_VIM_ACT_UNKNOWN: {
+        char message[192];
+        snprintf(message, sizeof(message), "Not an editor command: %s", result->text);
+        wsap_ide_show_toast(ide, message, NULL);
+        break;
+    }
+    case WSAP_VIM_ACT_TAB: {
+        char index[16];
+        snprintf(index, sizeof(index), "%u", result->arg - 1u);
+        wsap_dispatch_action(ide, WSAP_ACT_PANE_ACTIVATE_ITEM, index);
+        break;
+    }
+    case WSAP_VIM_ACT_HUNK: change_hunk_at_caret(ide, tab->editor, result->arg); break;
+    case WSAP_VIM_ACT_OPEN_URL:
+    case WSAP_VIM_ACT_OPEN_FILE:
+        if (tab->editor) open_link_at_caret(ide, tab->editor, action == WSAP_VIM_ACT_OPEN_URL);
+        break;
     default: break;
     }
-    if (command != WSAP_ACT_NONE) wsap_dispatch_action(ide, command, NULL);
 }
 
 static void sync_editor_settings(const wsap_ide *ide, wsap_editor_view *ev)
@@ -4237,6 +4447,8 @@ bool wsap_ide_save_keymap(wsap_ide *ide)
     return ide && ide->keymap && save_config(ide, &ide->keymap_file);
 }
 
+static void reload_lsp_languages(wsap_ide *ide, const char *name);
+
 static void reset_python_servers(wsap_ide *ide)
 {
     for (size_t i = 0; i < WSAP_LSP_POOL_MAX; i++) {
@@ -4268,14 +4480,26 @@ static bool apply_settings_file(wsap_ide *ide, const char *path)
             break;
         }
     }
+    size_t server_count;
+    const wsap_lsp_server_spec *servers = wsap_lsp_servers(&server_count);
+    uint64_t changed_servers = 0;
+    for (size_t i = 0; i < server_count; ++i) {
+        const char *name = servers[i].command;
+        if (!wsap_lsp_config_equal(wsap_lsp_config_find(&s->lsp, name), wsap_lsp_config_find(&next.lsp, name)))
+            changed_servers |= UINT64_C(1) << i;
+    }
+    if (changed_servers) ide->lsp_config_revision++;
     wsap_settings_clear(s);
     *s = next;
     if (trust_changed) wsap_ide_reload_project_configs(ide);
     if (had_lsp != s->lsp_enabled) {
         s->lsp_enabled = had_lsp;
         wsap_ide_set_lsp_enabled(ide, !had_lsp);
-    } else if (reset_venv && s->lsp_enabled) {
-        reset_python_servers(ide);
+    } else if (s->lsp_enabled) {
+        for (size_t i = 0; i < server_count; ++i)
+            if (changed_servers >> i & 1) reload_lsp_languages(ide, servers[i].command);
+        if (reset_venv) reset_python_servers(ide);
+        else if (changed_servers) wsap_ide_ensure_lsp_for_active(ide);
     }
     wsap_ide_apply_fps_overlay_settings(ide);
     wsap_ide_sync_dock_settings(ide, select_panel);
@@ -5553,6 +5777,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             static const char *const modes[] = { "normal", "insert", "visual", "visual_line", "command" };
             kv_buf[nk++] = (wsap_ctx_kv){ "vim_mode", modes[ev->vim->mode] };
         }
+        if (ev && wsap_editor_view_popup_is_interactive(ev)) flags_buf[nf++] = "showing_menu";
         if (ev && ev->snippets.active) {
             flags_buf[nf++] = "in_snippet";
             if (ev->snippets.current + 1u < ev->snippets.count) {
@@ -5909,11 +6134,15 @@ static void lsp_slot_init_cb(const wsap_lsp_response *resp, void *ud)
     wsap_lsp_pool_slot *s = &ide->lsp_pool[ctx->slot_idx];
     wsap_lsp_client *client = ctx->is_aux ? s->aux : s->primary;
     bool *flag = ctx->is_aux ? &s->aux_initialized : &s->initialized;
+    const char *name = ctx->is_aux ? s->aux_name : s->name;
+    if (client && name && resp->has_error && resp->session_id == wsap_lsp_client_session_id(client))
+        set_lsp_failure(ide, name, resp->error_message ? resp->error_message : "Did not initialize");
     lsp_handle_init(ide, client, s->lang, flag, resp);
     if (ctx->slot_idx == ide->lsp_pool_active) {
         lsp_pool_sync_mirrors(ide);
         wsap_panels_outline_changed(ide);
     }
+    lsp_status_changed(ide);
 }
 
 static struct editor_diagnostics *diagnostic_report(const struct editor_text *text,
@@ -6065,12 +6294,9 @@ const char *wsap_ide_active_python_venv(const wsap_ide *ide)
     return NULL;
 }
 
-static char *resolve_active_python_venv(const wsap_ide *ide)
+static char *resolve_python_venv(const wsap_ide *ide, const char *path)
 {
-    const wsap_tab *tab = wsap_ide_active_tab(ide);
-    const char *fpath = tab ? tab->path : NULL;
-    const char *root = language_server_root(ide, fpath);
-    return wsap_python_detect_venv(root, fpath, ide->settings.python_venv);
+    return wsap_python_detect_venv(language_server_root(ide, path), path, ide->settings.python_venv);
 }
 
 void wsap_ide_set_python_venv(wsap_ide *ide, const char *venv_path)
@@ -6082,7 +6308,8 @@ void wsap_ide_set_python_venv(wsap_ide *ide, const char *venv_path)
     ide->settings.python_venv = copy;
     bool saved = wsap_ide_save_settings(ide);
 
-    char *resolved = resolve_active_python_venv(ide);
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    char *resolved = resolve_python_venv(ide, tab ? tab->path : NULL);
     reset_python_servers(ide);
     wsap_panels_refresh_settings(ide);
     if (!saved) {
@@ -6101,6 +6328,7 @@ void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled)
 {
     if (!ide || ide->settings.lsp_enabled == enabled) return;
     ide->settings.lsp_enabled = enabled;
+    clear_lsp_failures(ide);
     if (enabled) {
         wsap_ide_ensure_lsp_for_active(ide);
     } else {
@@ -6126,6 +6354,80 @@ void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled)
     wsap_ide_update_statusbar(ide);
 }
 
+/* Starts a server in a slot that has none in its place. */
+static bool lsp_slot_start(wsap_ide *ide, size_t idx, bool aux, const wsap_lsp_server_spec *spec)
+{
+    wsap_lsp_pool_slot *slot = &ide->lsp_pool[idx];
+    char **name = aux ? &slot->aux_name : &slot->name;
+    if (!*name || strcmp(*name, spec->command)) {
+        free(*name);
+        *name = strdup(spec->command);
+    }
+    set_lsp_failure(ide, spec->command, NULL);
+    wsap_lsp_slot_cb_ctx *ctx = &ide->lsp_pool_cb_ctx[idx][aux];
+    wsap_lsp_callbacks callbacks = {
+        .on_diagnostics = wsap_ide_lsp_diagnostics_cb, .on_message = lsp_on_message_cb, .user_data = ctx,
+    };
+    wsap_lsp_client **client = aux ? &slot->aux : &slot->primary;
+    if (!wsap_lsp_start_server(spec, wsap_lsp_config_find(&ide->settings.lsp, spec->command), slot->root,
+                               slot->python_venv, &callbacks, client)) {
+        set_lsp_failure(ide, spec->command, "Could not start a process");
+        return false;
+    }
+    if (aux) slot->aux_initialized = slot->aux_no_inlay = slot->aux_no_folding = false;
+    else slot->initialized = slot->no_inlay = slot->no_folding = false;
+    wsap_lsp_initialize(*client, lsp_slot_init_cb, ctx);
+    return true;
+}
+
+/* Returns the slot with the servers for a file, and starts them if needed. If
+ * the pool is full, evict drops the slot that was unused for the longest time.
+ * Returns WSAP_LSP_POOL_MAX if there is no server. */
+static size_t lsp_pool_acquire(wsap_ide *ide, const char *lang, const char *path, bool evict)
+{
+    const char *root = language_server_root(ide, path);
+    if (!root) root = ".";
+    char *venv = strcmp(lang, "python") ? NULL : resolve_python_venv(ide, path);
+    const wsap_lsp_server_spec *spec = NULL;
+    size_t chosen = WSAP_LSP_POOL_MAX;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i) {
+        wsap_lsp_pool_slot *slot = &ide->lsp_pool[i];
+        if (slot->lang && !strcmp(slot->lang, lang) && slot->root && !strcmp(slot->root, root) &&
+            !strcmp(slot->python_venv ? slot->python_venv : "", venv ? venv : "")) {
+            free(venv);
+            /* The second server can outlive the first one. */
+            spec = slot->primary ? NULL : wsap_lsp_server_named(slot->name, lang);
+            if (spec) lsp_slot_start(ide, i, false, spec);
+            return i;
+        }
+        /* An empty slot has never been used. */
+        uint64_t used = slot->primary || slot->aux ? slot->last_used_seq + 1 : 0;
+        if (used < oldest && (!used || evict)) {
+            oldest = used;
+            chosen = i;
+        }
+    }
+    if (chosen < WSAP_LSP_POOL_MAX) spec = wsap_lsp_find_server(lang, &ide->settings.lsp);
+    if (!spec) {
+        free(venv);
+        return WSAP_LSP_POOL_MAX;
+    }
+    lsp_pool_stop_slot(ide, chosen);
+    wsap_lsp_pool_slot *slot = &ide->lsp_pool[chosen];
+    slot->last_used_seq = ++ide->lsp_use_seq;
+    slot->lang = strdup(lang);
+    slot->root = strdup(root);
+    slot->python_venv = venv;
+    if (!slot->lang || !slot->root || !lsp_slot_start(ide, chosen, false, spec)) {
+        lsp_pool_stop_slot(ide, chosen);
+        return WSAP_LSP_POOL_MAX;
+    }
+    spec = wsap_lsp_find_secondary_server(lang, spec->command, &ide->settings.lsp);
+    if (spec) lsp_slot_start(ide, chosen, true, spec);
+    return chosen;
+}
+
 void wsap_ide_ensure_lsp_for_active(wsap_ide *ide)
 {
     if (!ide || !ide->settings.lsp_enabled) return;
@@ -6133,109 +6435,160 @@ void wsap_ide_ensure_lsp_for_active(wsap_ide *ide)
     ide->lsp_pool_active = WSAP_LSP_POOL_MAX;
     lsp_pool_sync_mirrors(ide);
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    if (!ev || !ev->syntax) return;
-    const char *lang = lsp_lang_id(wsap_syntax_lang(ev->syntax));
+    const char *lang = ev && ev->syntax ? lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
     if (!lang) return;
-    const char *root = language_server_root(ide, editor_document_path(ev->doc));
-    if (!root) root = ".";
-    bool is_python = (strcmp(lang, "python") == 0);
-    char *desired_venv = is_python ? resolve_active_python_venv(ide) : NULL;
-    const char *want_venv = (is_python && desired_venv) ? desired_venv : "";
-
-    /* Reuse any warm pooled server matching (lang, root, venv). */
-    for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
-        wsap_lsp_pool_slot *s = &ide->lsp_pool[i];
-        if (!s->primary || !s->lang || strcmp(s->lang, lang) != 0) continue;
-        if (!s->root || strcmp(s->root, root) != 0) continue;
-        const char *cur_venv = s->python_venv ? s->python_venv : "";
-        if (is_python && strcmp(cur_venv, want_venv) != 0) continue;
-        free(desired_venv);
-        s->last_used_seq = ++ide->lsp_use_seq;
-        ide->lsp_pool_active = i;
-        lsp_pool_sync_mirrors(ide);
+    size_t idx = lsp_pool_acquire(ide, lang, editor_document_path(ev->doc), true);
+    if (idx < WSAP_LSP_POOL_MAX) {
+        wsap_lsp_pool_slot *slot = &ide->lsp_pool[idx];
         wsap_tab *tab = wsap_ide_active_tab(ide);
-        if (s->initialized) {
-            lsp_send_did_open_for_client(s->primary, s->lang, tab);
-        }
-        if (s->aux && s->aux_initialized) {
-            lsp_send_did_open_for_client(s->aux, s->lang, tab);
-        }
-        if (tab && tab->editor) {
-            schedule_lsp_doc_features(ide, tab, 150u);
-        }
-        if (is_python) wsap_ide_update_statusbar(ide);
-        return;
+        slot->last_used_seq = ++ide->lsp_use_seq;
+        ide->lsp_pool_active = idx;
+        lsp_pool_sync_mirrors(ide);
+        if (slot->initialized) lsp_send_did_open_for_client(slot->primary, slot->lang, tab);
+        if (slot->aux_initialized) lsp_send_did_open_for_client(slot->aux, slot->lang, tab);
+        if (slot->initialized || slot->aux_initialized) schedule_lsp_doc_features(ide, tab, 150u);
     }
+    wsap_ide_update_statusbar(ide);
+}
 
-    const wsap_lsp_server_spec *primary = wsap_lsp_find_server(lang);
-    if (!primary) {
-        free(desired_venv);
-        return;
-    }
-
-    /* Pick an empty slot or evict the least-recently-used slot. */
-    size_t chosen = 0u;
-    uint64_t best_seq = UINT64_MAX;
-    for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
-        if (!ide->lsp_pool[i].primary && !ide->lsp_pool[i].aux) {
-            chosen = i;
-            break;
-        }
-        if (ide->lsp_pool[i].last_used_seq < best_seq) {
-            best_seq = ide->lsp_pool[i].last_used_seq;
-            chosen = i;
+/* Starts the servers of name's languages again, for all open files. */
+static void reload_lsp_languages(wsap_ide *ide, const char *name)
+{
+    set_lsp_failure(ide, name, NULL);
+    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i)
+        if (ide->lsp_pool[i].lang && wsap_lsp_server_named(name, ide->lsp_pool[i].lang)) lsp_pool_stop_slot(ide, i);
+    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
+        for (size_t i = 0; i < n->pane->tab_count; ++i) {
+            const wsap_editor_view *ev = n->pane->tabs[i]->editor;
+            const char *lang = ev && ev->syntax ? lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
+            if (lang && wsap_lsp_server_named(name, lang))
+                lsp_pool_acquire(ide, lang, editor_document_path(ev->doc), false);
         }
     }
-    if (ide->lsp_pool[chosen].primary || ide->lsp_pool[chosen].aux ||
-        ide->lsp_pool[chosen].lang || ide->lsp_pool[chosen].name ||
-        ide->lsp_pool[chosen].root || ide->lsp_pool[chosen].python_venv ||
-        ide->lsp_pool[chosen].aux_name) {
-        lsp_pool_stop_slot(ide, chosen);
+}
+
+static bool restart_slot_server(wsap_ide *ide, size_t idx, bool aux)
+{
+    wsap_lsp_pool_slot *slot = &ide->lsp_pool[idx];
+    const char *name = aux ? slot->aux_name : slot->name;
+    const wsap_lsp_server_spec *spec = name ? wsap_lsp_server_named(name, slot->lang) : NULL;
+    disconnect_lsp_client(ide, slot, aux);
+    bool ok = false;
+    if (spec && !wsap_lsp_installed(spec, wsap_lsp_config_find(&ide->settings.lsp, spec->command)))
+        set_lsp_failure(ide, spec->command, "The program does not exist");
+    else if (spec) ok = lsp_slot_start(ide, idx, aux, spec);
+    if (!slot->primary && !slot->aux) lsp_pool_stop_slot(ide, idx);
+    if (idx == ide->lsp_pool_active) lsp_pool_sync_mirrors(ide);
+    return ok;
+}
+
+size_t wsap_ide_restart_lsp(wsap_ide *ide)
+{
+    if (!ide) return 0;
+    size_t started = 0, active = ide->lsp_pool_active;
+    for (size_t i = 0; ide->settings.lsp_enabled && i < WSAP_LSP_POOL_MAX; ++i) {
+        if (active < WSAP_LSP_POOL_MAX ? i != active : wsap_ide_active_editor(ide) != NULL) continue;
+        if (ide->lsp_pool[i].name) started += restart_slot_server(ide, i, false);
+        if (ide->lsp_pool[i].aux_name) started += restart_slot_server(ide, i, true);
     }
+    if (!started) {
+        if (active < WSAP_LSP_POOL_MAX) lsp_pool_stop_slot(ide, active);
+        wsap_ide_ensure_lsp_for_active(ide);
+        started = (ide->lsp != NULL) + (ide->lsp_aux != NULL);
+    }
+    lsp_status_changed(ide);
+    return started;
+}
 
-    wsap_lsp_pool_slot *slot = &ide->lsp_pool[chosen];
-    slot->last_used_seq = ++ide->lsp_use_seq;
-    slot->lang = strdup(lang);
-    slot->name = strdup(primary->command);
-    slot->root = strdup(root);
-    slot->python_venv = is_python ? desired_venv : NULL;
-    if (!is_python) free(desired_venv);
+void wsap_ide_restart_lsp_server(wsap_ide *ide, const char *name)
+{
+    if (!ide || !name || !ide->settings.lsp_enabled) return;
+    bool found = false;
+    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i) {
+        const wsap_lsp_pool_slot *slot = &ide->lsp_pool[i];
+        bool aux = slot->aux_name && !strcmp(slot->aux_name, name);
+        if (!aux && (!slot->name || strcmp(slot->name, name))) continue;
+        restart_slot_server(ide, i, aux);
+        found = true;
+    }
+    if (!found) reload_lsp_languages(ide, name);
+    wsap_ide_ensure_lsp_for_active(ide);
+    lsp_status_changed(ide);
+}
 
-    wsap_lsp_callbacks primary_cbs = {
-        .on_diagnostics = wsap_ide_lsp_diagnostics_cb,
-        .on_message = lsp_on_message_cb,
-        .user_data = &ide->lsp_pool_cb_ctx[chosen][0],
+bool wsap_ide_set_lsp_config(wsap_ide *ide, struct wsap_lsp_config *config)
+{
+    char *name = strdup(config->name);
+    if (!name || !wsap_lsp_configs_put(&ide->settings.lsp, config)) {
+        free(name);
+        wsap_lsp_config_clear(config);
+        return false;
+    }
+    ide->lsp_config_revision++;
+    bool saved = wsap_ide_save_settings(ide);
+    if (ide->settings.lsp_enabled) {
+        reload_lsp_languages(ide, name);
+        wsap_ide_ensure_lsp_for_active(ide);
+    }
+    free(name);
+    lsp_status_changed(ide);
+    return saved;
+}
+
+const char *wsap_lsp_state_label(enum wsap_lsp_state state)
+{
+    static const char *const labels[] = {
+        [WSAP_LSP_MISSING] = "Not installed", [WSAP_LSP_IDLE] = "Not running",
+        [WSAP_LSP_STARTING] = "Starting", [WSAP_LSP_RUNNING] = "Running", [WSAP_LSP_FAILED] = "Failed",
     };
-    if (wsap_lsp_start_spec_env(primary, root, slot->python_venv,
-                                &primary_cbs, &slot->primary) && slot->primary) {
-        slot->initialized = false;
-        wsap_lsp_initialize(slot->primary, lsp_slot_init_cb,
-                            &ide->lsp_pool_cb_ctx[chosen][0]);
-    } else {
-        lsp_pool_stop_slot(ide, chosen);
-        return;
-    }
+    return labels[state];
+}
 
-    const wsap_lsp_server_spec *aux = wsap_lsp_find_secondary_server(lang, primary->command);
-    if (aux) {
-        wsap_lsp_callbacks aux_cbs = {
-            .on_diagnostics = wsap_ide_lsp_diagnostics_cb,
-            .on_message = lsp_on_message_cb,
-            .user_data = &ide->lsp_pool_cb_ctx[chosen][1],
-        };
-        if (wsap_lsp_start_spec_env(aux, root, slot->python_venv,
-                                    &aux_cbs, &slot->aux) && slot->aux) {
-            slot->aux_name = strdup(aux->command);
-            slot->aux_initialized = false;
-            wsap_lsp_initialize(slot->aux, lsp_slot_init_cb,
-                                &ide->lsp_pool_cb_ctx[chosen][1]);
-        }
+/* Like wsap_ide_lsp_state(), but does not look for the program on disk. */
+static enum wsap_lsp_state live_lsp_state(const wsap_ide *ide, const char *name, char *detail, size_t size)
+{
+    enum wsap_lsp_state state = WSAP_LSP_IDLE;
+    size_t used = 0;
+    *detail = '\0';
+    for (size_t i = 0; i < 2 * WSAP_LSP_POOL_MAX; ++i) {
+        const wsap_lsp_pool_slot *slot = &ide->lsp_pool[i / 2];
+        bool aux = i % 2, ready = aux ? slot->aux_initialized : slot->initialized;
+        const wsap_lsp_client *client = aux ? slot->aux : slot->primary;
+        const char *own = aux ? slot->aux_name : slot->name;
+        if (!client || !own || strcmp(own, name)) continue;
+        if (state != WSAP_LSP_RUNNING) state = ready ? WSAP_LSP_RUNNING : WSAP_LSP_STARTING;
+        const char *version = used ? NULL : wsap_lsp_server_version(client);
+        const char *slash = slot->root ? strrchr(slot->root, '/') : NULL;
+        const char *folder = slash && slash[1] ? slash + 1 : slot->root ? slot->root : "";
+        int wrote = snprintf(detail + used, size - used, "%s%s%s%s", used ? ", " : "", version ? version : "",
+                             version ? " · " : "", folder);
+        used = wrote < 0 || used + (size_t)wrote >= size ? size - 1 : used + (size_t)wrote;
     }
-    ide->lsp_pool_active = chosen;
-    lsp_pool_sync_mirrors(ide);
-    if (is_python) {
-        wsap_ide_update_statusbar(ide);
+    const char *failure = state == WSAP_LSP_RUNNING ? NULL : lsp_failure(ide, name);
+    if (!failure) return state;
+    snprintf(detail, size, "%s", failure);
+    return WSAP_LSP_FAILED;
+}
+
+enum wsap_lsp_state wsap_ide_lsp_state(const wsap_ide *ide, const char *name, char *detail, size_t size)
+{
+    enum wsap_lsp_state state = live_lsp_state(ide, name, detail, size);
+    if (state != WSAP_LSP_IDLE) return state;
+    const wsap_lsp_server_spec *spec = wsap_lsp_server_named(name, NULL);
+    const struct wsap_lsp_configs *configs = &ide->settings.lsp;
+    const struct wsap_lsp_config *config = wsap_lsp_config_find(configs, name);
+    if (!spec || !wsap_lsp_installed(spec, config)) {
+        if (config && config->path) snprintf(detail, size, "%s is not a program", config->path);
+        else snprintf(detail, size, "%s is not in PATH", name);
+        return WSAP_LSP_MISSING;
     }
+    const wsap_lsp_server_spec *first = wsap_lsp_find_server(spec->language, configs);
+    const wsap_lsp_server_spec *second = first ? wsap_lsp_find_secondary_server(spec->language, first->command, configs)
+                                               : NULL;
+    if (!ide->settings.lsp_enabled) snprintf(detail, size, "Language servers are off");
+    else if (spec == first || spec == second) snprintf(detail, size, "Starts when you open a file");
+    else if (second) snprintf(detail, size, "%s and %s run in its place", first->command, second->command);
+    return state;
 }
 
 typedef struct open_dialog_post {
@@ -7917,6 +8270,16 @@ bool wsap_ide_poll_terminals(wsap_ide *ide)
     return visible_changed;
 }
 
+/* Drops a server that ended by itself and keeps the reason. */
+static void lsp_client_ended(wsap_ide *ide, wsap_lsp_pool_slot *slot, bool aux)
+{
+    const char *name = aux ? slot->aux_name : slot->name;
+    char reason[512];
+    wsap_lsp_describe_exit(aux ? slot->aux : slot->primary, reason, sizeof(reason));
+    if (name) set_lsp_failure(ide, name, reason);
+    disconnect_lsp_client(ide, slot, aux);
+}
+
 static bool session_save_pending(const wsap_ide *ide)
 {
     return !ide->headless && !ide->session_disabled && !ide->session_save_disabled &&
@@ -7933,40 +8296,24 @@ static bool autosave_enabled(const wsap_ide *ide)
 bool wsap_ide_poll_io(wsap_ide *ide)
 {
     if (!ide) return false;
-    bool changed = wsap_ide_poll_terminals(ide);
+    bool changed = wsap_ide_poll_terminals(ide), server_ended = false;
     if (wsap_ide_poll_blame(ide)) changed = true;
     if (wsap_history_poll(ide)) changed = true;
     if (ide->call_preview && wsap_call_preview_poll(ide, wsap_mono_now_ns() / 1000000u))
         changed = true;
-    for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
-        wsap_lsp_pool_slot *s = &ide->lsp_pool[i];
-        if (s->primary) {
-            int n = wsap_lsp_poll(s->primary);
-            if (n > 0) changed = true;
-            else if (n < 0) {
-                disconnect_lsp_client(ide, s, false);
-                changed = true;
-                if (!s->aux) {
-                    lsp_pool_stop_slot(ide, i);
-                    continue;
-                }
-                if (i == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
-            }
-        }
-        if (s->aux) {
-            int n = wsap_lsp_poll(s->aux);
-            if (n > 0) changed = true;
-            else if (n < 0) {
-                disconnect_lsp_client(ide, s, true);
-                changed = true;
-                if (!s->primary) {
-                    lsp_pool_stop_slot(ide, i);
-                    continue;
-                }
-                if (i == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
-            }
-        }
+    for (size_t i = 0; i < 2 * WSAP_LSP_POOL_MAX; ++i) {
+        wsap_lsp_pool_slot *slot = &ide->lsp_pool[i / 2];
+        bool aux = i % 2;
+        wsap_lsp_client *client = aux ? slot->aux : slot->primary;
+        int count = client ? wsap_lsp_poll(client) : 0;
+        if (count) changed = true;
+        if (count >= 0) continue;
+        lsp_client_ended(ide, slot, aux);
+        server_ended = true;
+        if (!slot->primary && !slot->aux) lsp_pool_stop_slot(ide, i / 2);
+        else if (i / 2 == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
     }
+    if (server_ended) lsp_status_changed(ide);
     if (ide->dap && wsap_dap_poll(ide->dap) > 0) changed = true;
     uint64_t now_ms = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
     if (poll_watcher(ide, now_ms)) changed = true;
@@ -8041,6 +8388,8 @@ size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX])
     for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
         all[n++] = wsap_lsp_poll_fd(ide->lsp_pool[i].primary);
         all[n++] = wsap_lsp_poll_fd(ide->lsp_pool[i].aux);
+        all[n++] = wsap_lsp_error_fd(ide->lsp_pool[i].primary);
+        all[n++] = wsap_lsp_error_fd(ide->lsp_pool[i].aux);
     }
     all[n++] = wsap_dap_poll_fd(ide->dap);
     all[n++] = wsap_watcher_fd(ide->watcher);
@@ -9577,19 +9926,6 @@ static bool root_key_capture_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev
             return false;
         }
     }
-    if (ide->settings.vim_mode && ide->focus_part == WSAP_FOCUS_EDITOR &&
-        ide->pending_count == 0u &&
-        (k->mods & WUI_TK_UI_MOD_CTRL) != 0u &&
-        (k->mods & (WUI_TK_UI_MOD_SHIFT | WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SUPER)) == 0u) {
-        uint32_t cp = k->text;
-        if (cp < 0x20u && k->keycode >= 0x20u && k->keycode <= 0x10FFFFu) {
-            cp = k->keycode;
-        }
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && (cp == 'r' || cp == 'R')) {
-            return false;
-        }
-    }
     bool is_fn = (k->key >= WUI_TK_UI_KEY_F1 && k->key <= WUI_TK_UI_KEY_F12);
     /* Route modified shortcuts, function keys, or pending chord continuations through the keymap engine. */
     if (ide->pending_count > 0u || is_fn ||
@@ -9991,6 +10327,15 @@ static bool status_lang_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *e
     return false;
 }
 
+static bool status_lsp_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
+{
+    (void)widget;
+    if (ev->kind != WUI_TK_EVENT_POINTER || ev->data.pointer.kind != WUI_TK_POINTER_PRESS ||
+        ev->data.pointer.button != WUI_TK_POINTER_BUTTON_PRIMARY) return false;
+    wsap_dispatch_action(ud, WSAP_ACT_LANGUAGE_SERVERS_CONFIGURE, NULL);
+    return true;
+}
+
 static bool status_wrap_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
     (void)widget;
@@ -10137,6 +10482,7 @@ void wsap_ide_build_ui(wsap_ide *ide)
     ide->status_eol_btn = add_status_item(ide->statusbar, "LF",
                                           "Toggle Line Ending (LF/CRLF)", status_eol_event_cb,
                                           ide, &ide->status_eol_lbl);
+    ide->status_lsp_btn = add_status_item(ide->statusbar, "", "", status_lsp_event_cb, ide, &ide->status_lsp_lbl);
     ide->status_lang_btn = add_status_item(ide->statusbar, "Plain Text",
                                            "Select Language / Python Environment",
                                            status_lang_event_cb, ide, &ide->status_lang_lbl);

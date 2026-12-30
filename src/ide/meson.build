@@ -7,6 +7,7 @@ ide_src = files(
     'icon_pack.c',
     'keymap.c',
     'lsp.c',
+    'lsp_config.c',
     'project.c',
     'rich_text.c',
     'search.c',

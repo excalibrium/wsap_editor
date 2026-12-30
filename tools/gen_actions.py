@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate IDE action enum, table, and manifest from Zed default keymaps."""
+"""Generate IDE action enum, table, and manifest from Zed default keymaps and our own actions."""
 
 import json
 import os
@@ -39,6 +39,22 @@ CLOUD_EXACT = {
     "git::GenerateCommitMessage",
     "projects::OpenRemote",
 }
+
+# Actions that the default keymaps do not bind. editor-shortcuts.json can.
+OWN_ACTIONS = (
+    "editor::RestartLanguageServer",
+    "editor::ToggleFoldRecursive",
+    "language_servers::Configure",
+    "vim::Decrement",
+    "vim::Increment",
+    "vim::LineDown",
+    "vim::LineUp",
+    "vim::PageDown",
+    "vim::PageUp",
+    "vim::Redo",
+    "vim::ScrollDown",
+    "vim::ScrollUp",
+)
 
 PLAT_BIT = {"linux": 1, "macos": 2, "windows": 4}
 
@@ -132,6 +148,16 @@ def main() -> int:
                 entry["sample_bindings"].setdefault(plat, key)
                 if arg is not None:
                     entry["has_arg"] = True
+
+    for name in OWN_ACTIONS:
+        actions.setdefault(name, {
+            "name": name,
+            "namespace": name.split("::", 1)[0],
+            "platforms": sum(PLAT_BIT.values()),
+            "contexts": set(),
+            "sample_bindings": {},
+            "has_arg": False,
+        })
 
     ide_names = sorted(
         a for a in actions

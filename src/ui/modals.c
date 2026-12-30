@@ -1012,27 +1012,6 @@ static const wsap_char_entry WSAP_CHAR_PALETTE_ITEMS[] = {
     { "⚡", "High voltage lightning fast", "Emoji", "U+26A1" },
 };
 
-static const char *lsp_status_for_spec(const wsap_ide *ide, const wsap_lsp_server_spec *spec)
-{
-    if (!ide || !spec || !spec->command) return "Not installed";
-    for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
-        const wsap_lsp_pool_slot *s = &ide->lsp_pool[i];
-        if (s->primary && wsap_lsp_is_alive(s->primary) && s->name &&
-            strcmp(s->name, spec->command) == 0) {
-            return s->initialized ? "Running" : "Starting";
-        }
-        if (s->aux && wsap_lsp_is_alive(s->aux) && s->aux_name &&
-            strcmp(s->aux_name, spec->command) == 0) {
-            return s->aux_initialized ? "Running" : "Starting";
-        }
-    }
-    const wsap_lsp_server_spec *found = wsap_lsp_find_server(spec->language);
-    if (found && found->command && strcmp(found->command, spec->command) == 0) {
-        return "Installed";
-    }
-    return "Not installed";
-}
-
 static void open_confirm_dialog(wsap_ide *ide, bool is_dirty,
                                 const char *title, const char *message,
                                 const char *confirm_label,
@@ -1109,7 +1088,8 @@ static const wsap_lsp_cmd_item WSAP_LSP_CMD_ITEMS[] = {
     { "Hover", "editor::Hover", "editor::Hover", false, NULL },
     { "Signature Help", "editor::ShowSignatureHelp", "editor::ShowSignatureHelp", false, NULL },
     { "Inlay Hints", "editor::ToggleInlayHints", "editor::ToggleInlayHints", false, NULL },
-    { "Restart LSP", "lsp::RestartServer", "restart_lsp", false, NULL },
+    { "Restart Language Server", "editor::RestartLanguageServer", "editor::RestartLanguageServer", false, NULL },
+    { "Configure Language Servers", "language_servers::Configure", "language_servers::Configure", false, NULL },
 };
 
 static const char *basename_of(const char *path)
@@ -1454,6 +1434,36 @@ static bool picker_push(wsap_picker_entry **items, size_t *count, size_t *cap,
         .label = lcopy, .detail = dcopy, .payload = pcopy, .index = index,
     };
     return true;
+}
+
+#define RESTART_SERVER_COMMAND "restart_server:"
+
+/* Offers a restart of every server that runs or failed, with its state. */
+static void add_server_commands(const wsap_ide *ide, wsap_picker_entry **items, size_t *count, size_t *cap)
+{
+    size_t total;
+    const wsap_lsp_server_spec *servers = wsap_lsp_servers(&total);
+    for (size_t i = 0; i < total; ++i) {
+        const char *name = servers[i].command;
+        char title[96], detail[400], text[480], payload[96];
+        /* A server for several languages has one entry for each of them. */
+        if (wsap_lsp_server_named(name, NULL) != &servers[i]) continue;
+        enum wsap_lsp_state state = wsap_ide_lsp_state(ide, name, detail, sizeof(detail));
+        if (state < WSAP_LSP_STARTING) continue;
+        snprintf(title, sizeof(title), "Restart Language Server: %s", name);
+        snprintf(text, sizeof(text), "%s · %s", wsap_lsp_state_label(state), detail);
+        snprintf(payload, sizeof(payload), RESTART_SERVER_COMMAND "%s", name);
+        picker_push(items, count, cap, title, text, payload, (int)*count);
+    }
+}
+
+static void restart_server_from_picker(wsap_ide *ide, const char *payload)
+{
+    char message[128];
+    const char *name = payload + strlen(RESTART_SERVER_COMMAND);
+    snprintf(message, sizeof(message), "Restarting %s", name);
+    wsap_ide_restart_lsp_server(ide, name);
+    wsap_ide_show_toast(ide, message, NULL);
 }
 
 static void add_dock_commands(wsap_ide *ide, wsap_picker_entry **items, size_t *count, size_t *cap)
@@ -2543,6 +2553,7 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
         picker_push(&items, &count, &cap, THEME_SEARCH_LABEL, "Zed and Open VSX (VS Code)",
                     THEME_SEARCH_COMMAND, (int)total + 1);
         add_dock_commands(ide, &items, &count, &cap);
+        add_server_commands(ide, &items, &count, &cap);
         break;
     }
 
@@ -2921,6 +2932,7 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
                         WSAP_LSP_CMD_ITEMS[i].detail,
                         WSAP_LSP_CMD_ITEMS[i].payload, (int)i);
         }
+        add_server_commands(ide, &items, &count, &cap);
         break;
     }
 
@@ -5180,6 +5192,11 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
             ok = true;
             break;
         }
+        if (!strncmp(payload, RESTART_SERVER_COMMAND, strlen(RESTART_SERVER_COMMAND))) {
+            restart_server_from_picker(ide, payload);
+            ok = true;
+            break;
+        }
         bool group = !strncmp(payload, GROUP_COMMAND, strlen(GROUP_COMMAND));
         if (group || !strncmp(payload, TOOL_COMMAND, strlen(TOOL_COMMAND))) {
             size_t panel;
@@ -5373,9 +5390,8 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     }
 
     case WSAP_MODAL_LSP_COMMANDS: {
-        if (strcmp(payload, "restart_lsp") == 0) {
-            wsap_ide_restart_lsp(ide);
-            wsap_ide_show_toast(ide, ide->lsp ? "LSP restarted" : "No LSP server found", NULL);
+        if (!strncmp(payload, RESTART_SERVER_COMMAND, strlen(RESTART_SERVER_COMMAND))) {
+            restart_server_from_picker(ide, payload);
             ok = true;
         } else if (strcmp(payload, "project_symbols::Toggle") == 0 && lsp_args[0]) {
             wsap_modals_open(ide, WSAP_MODAL_PROJECT_SYMBOLS);
@@ -6284,7 +6300,8 @@ void wsap_modals_refresh(wsap_ide *ide)
                      sp->command ? sp->command : "?");
             wui_tk_label *ll = wui_tk_label_new(row, left);
             if (ll) wui_tk_widget_set_class(wui_tk_label_widget(ll), "ide-picker-label");
-            const char *st = lsp_status_for_spec(ide, sp);
+            char detail[256];
+            const char *st = wsap_lsp_state_label(wsap_ide_lsp_state(ide, sp->command, detail, sizeof(detail)));
             wui_tk_label *sl = wui_tk_label_new(row, st);
             if (sl) wui_tk_widget_set_class(wui_tk_label_widget(sl), "ide-picker-detail");
         }

@@ -2877,6 +2877,16 @@ static void toggle_fold_at_caret(wsap_editor_view *ev)
     invalidate_widget(&ev->widget);
 }
 
+static void toggle_fold_recursive_at_caret(wsap_editor_view *ev)
+{
+    struct wsap_syntax_fold enclosing;
+    if (!ev || !ev->folds || !ev->syntax ||
+        !find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enclosing)) return;
+    if (editor_folds_hidden(ev->folds, enclosing.start_line + 1u)) unfold_recursive_at_caret(ev);
+    else fold_recursive_at_caret(ev);
+    invalidate_widget(&ev->widget);
+}
+
 bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json)
 {
     if (!ide) {
@@ -3363,31 +3373,14 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
-    case WSAP_ACT_EDITOR_NEWLINE: {
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
-            wsap_edit_newline(&ev->cursors, ev->doc);
-            reparse_and_refresh_editor(ide, ev);
-        }
-        return true;
-    }
-    case WSAP_ACT_EDITOR_NEWLINE_ABOVE: {
-        wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
-            wsap_edit_newline_above(&ev->cursors, ev->doc);
-            reparse_and_refresh_editor(ide, ev);
-        }
-        return true;
-    }
+    case WSAP_ACT_EDITOR_NEWLINE:
+    case WSAP_ACT_EDITOR_NEWLINE_ABOVE:
     case WSAP_ACT_EDITOR_NEWLINE_BELOW: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
-            wsap_edit_newline_below(&ev->cursors, ev->doc);
-            reparse_and_refresh_editor(ide, ev);
-        }
+        enum wsap_newline where = id == WSAP_ACT_EDITOR_NEWLINE         ? WSAP_NEWLINE_HERE
+                                  : id == WSAP_ACT_EDITOR_NEWLINE_ABOVE ? WSAP_NEWLINE_ABOVE
+                                                                        : WSAP_NEWLINE_BELOW;
+        if (wsap_editor_view_newline(ev, where)) reparse_and_refresh_editor(ide, ev);
         return true;
     }
     case WSAP_ACT_EDITOR_TAB: {
@@ -3590,6 +3583,30 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
+    case WSAP_ACT_VIM_SCROLL_DOWN:
+    case WSAP_ACT_VIM_SCROLL_UP:
+    case WSAP_ACT_VIM_PAGE_DOWN:
+    case WSAP_ACT_VIM_PAGE_UP:
+    case WSAP_ACT_VIM_LINE_DOWN:
+    case WSAP_ACT_VIM_LINE_UP:
+    case WSAP_ACT_VIM_INCREMENT:
+    case WSAP_ACT_VIM_DECREMENT:
+    case WSAP_ACT_VIM_REDO: {
+        static const char KEYS[] = {
+            [WSAP_ACT_VIM_SCROLL_DOWN - WSAP_ACT_VIM_DECREMENT] = 'd',
+            [WSAP_ACT_VIM_SCROLL_UP - WSAP_ACT_VIM_DECREMENT] = 'u',
+            [WSAP_ACT_VIM_PAGE_DOWN - WSAP_ACT_VIM_DECREMENT] = 'f',
+            [WSAP_ACT_VIM_PAGE_UP - WSAP_ACT_VIM_DECREMENT] = 'b',
+            [WSAP_ACT_VIM_LINE_DOWN - WSAP_ACT_VIM_DECREMENT] = 'e',
+            [WSAP_ACT_VIM_LINE_UP - WSAP_ACT_VIM_DECREMENT] = 'y',
+            [WSAP_ACT_VIM_INCREMENT - WSAP_ACT_VIM_DECREMENT] = 'a',
+            [WSAP_ACT_VIM_DECREMENT - WSAP_ACT_VIM_DECREMENT] = 'x',
+            [WSAP_ACT_VIM_REDO - WSAP_ACT_VIM_DECREMENT] = 'r',
+        };
+        wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        if (ev) wsap_editor_vim_control(ev, (uint32_t)KEYS[id - WSAP_ACT_VIM_DECREMENT]);
+        return true;
+    }
     case WSAP_ACT_EDITOR_UNDO: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc && !ev->read_only) {
@@ -3663,6 +3680,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_FOLD_RECURSIVE:
         fold_recursive_at_caret(wsap_ide_active_editor(ide));
+        return true;
+    case WSAP_ACT_EDITOR_TOGGLE_FOLD_RECURSIVE:
+        toggle_fold_recursive_at_caret(wsap_ide_active_editor(ide));
         return true;
     case WSAP_ACT_EDITOR_UNFOLD_RECURSIVE:
         unfold_recursive_at_caret(wsap_ide_active_editor(ide));
@@ -5640,6 +5660,17 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_ZED_OPEN_SETTINGS:
         open_preferences(ide, WSAP_ITEM_SETTINGS, "Settings");
         return true;
+    case WSAP_ACT_LANGUAGE_SERVERS_CONFIGURE:
+        open_preferences(ide, WSAP_ITEM_SETTINGS, "Settings");
+        wsap_panels_show_lsp_settings(ide);
+        return true;
+    case WSAP_ACT_EDITOR_RESTART_LANGUAGE_SERVER: {
+        size_t started = wsap_ide_restart_lsp(ide);
+        wsap_ide_show_toast(ide, !ide->settings.lsp_enabled ? "Language servers are off"
+                                 : started ? "Restarting the language server"
+                                           : "No language server for this file", NULL);
+        return true;
+    }
     case WSAP_ACT_ZED_OPEN_SETTINGS_FILE:
         open_config_file(ide, 0);
         return true;

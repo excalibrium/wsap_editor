@@ -392,7 +392,32 @@ typedef enum setting_step {
     STEP_COUNT
 } setting_step;
 
+/* One language server in the Settings tab. */
+struct server_row {
+    struct settings_view *view;
+    const char *name;
+    wui_tk_widget *entry; /* Holds the row, and the form below it. */
+    wui_tk_label *status;
+    wui_tk_button *restart, *configure;
+};
+
+/* The settings of one server. Closing hides the form, and opening it for
+ * another server replaces it. */
+struct server_form {
+    wui_tk_widget *root;
+    struct server_row *row;
+    wui_tk_input *path, *args, *env;
+    wui_tk_label *error;
+    uint32_t revision;
+    bool open;
+};
+
+enum { SERVER_ROW_MAX = 16 };
+
 typedef struct settings_controls {
+    struct server_row servers[SERVER_ROW_MAX];
+    size_t server_count;
+    struct server_form server_form;
     struct {
         wui_tk_toggle *toggle;
         bool *value;
@@ -7711,6 +7736,212 @@ static void add_settings_fps_options(settings_view *view)
     connect_control_focus(inner, settings_root_event, view);
 }
 
+static void fill_server_form(settings_view *view)
+{
+    struct server_form *form = &view->controls.server_form;
+    const wsap_lsp_server_spec *spec = wsap_lsp_server_named(form->row->name, NULL);
+    const struct wsap_lsp_config *config = wsap_lsp_config_find(&view->ide->settings.lsp, spec->command);
+    bool own_args = config && config->has_args;
+    char *args = own_args ? wsap_words_join(config->args, config->arg_count)
+                          : wsap_words_join((char *const *)spec->args, spec->arg_count);
+    char *env = config ? wsap_words_join(config->env, config->env_count) : NULL;
+    wui_tk_input_set_text(form->path, config && config->path ? config->path : "");
+    wui_tk_input_set_text(form->args, args ? args : "");
+    wui_tk_input_set_text(form->env, env ? env : "");
+    wui_tk_widget_set_hidden(wui_tk_label_widget(form->error), true);
+    form->revision = view->ide->lsp_config_revision;
+    free(args);
+    free(env);
+}
+
+static void open_server_form(settings_view *view, bool open)
+{
+    struct server_form *form = &view->controls.server_form;
+    form->open = open;
+    wui_tk_widget_set_hidden(form->root, !open);
+    for (size_t i = 0; i < view->controls.server_count; ++i) {
+        struct server_row *row = &view->controls.servers[i];
+        wui_tk_button_set_text(row->configure, open && row == form->row ? "Close" : "Configure");
+    }
+}
+
+static void save_server_config(settings_view *view, struct wsap_lsp_config *config)
+{
+    struct server_form *form = &view->controls.server_form;
+    wsap_ide *ide = view->ide;
+    bool saved = wsap_ide_set_lsp_config(ide, config);
+    char message[128];
+    snprintf(message, sizeof(message), saved ? "Saved the settings of %s"
+                                             : "%s changed, but the settings could not be saved", form->row->name);
+    wsap_ide_show_toast(ide, message, NULL);
+    fill_server_form(view);
+}
+
+static void apply_server_form(settings_view *view)
+{
+    struct server_form *form = &view->controls.server_form;
+    struct wsap_lsp_config config;
+    char error[320];
+    if (wsap_lsp_config_parse(wsap_lsp_server_named(form->row->name, NULL), wui_tk_input_text(form->path),
+                              wui_tk_input_text(form->args), wui_tk_input_text(form->env), &config,
+                              error, sizeof(error))) {
+        save_server_config(view, &config);
+        return;
+    }
+    wui_tk_label_set_text(form->error, error);
+    wui_tk_widget_set_hidden(wui_tk_label_widget(form->error), false);
+}
+
+static void server_apply_cb(wui_tk_button *btn, void *ud)
+{
+    settings_activate(ud, wui_tk_button_widget(btn));
+    apply_server_form(ud);
+}
+
+static void server_submit_cb(wui_tk_input *input, void *ud)
+{
+    settings_activate(ud, wui_tk_input_widget(input));
+    apply_server_form(ud);
+}
+
+static void server_reset_cb(wui_tk_button *btn, void *ud)
+{
+    settings_view *view = ud;
+    settings_activate(view, wui_tk_button_widget(btn));
+    struct wsap_lsp_config config = { .name = strdup(view->controls.server_form.row->name) };
+    if (config.name) save_server_config(view, &config);
+}
+
+static void server_restart_cb(wui_tk_button *btn, void *ud)
+{
+    struct server_row *row = ud;
+    wsap_ide_restart_lsp_server(settings_activate(row->view, wui_tk_button_widget(btn)), row->name);
+}
+
+/* Keeps keys that a field does not use away from the Settings tab, where they
+ * move to the navigation or close the tab. */
+static bool server_form_event(wui_tk_widget *widget, const wui_tk_ui_event *event, void *ud)
+{
+    (void)widget;
+    settings_view *view = ud;
+    if (event->kind != WUI_TK_EVENT_KEY || !event->data.key.pressed) return false;
+    if (event->data.key.key == WUI_TK_UI_KEY_ESCAPE) {
+        struct server_row *row = view->controls.server_form.row;
+        open_server_form(view, false);
+        wui_tk_widget_focus(wui_tk_button_widget(row->configure));
+        return true;
+    }
+    return event->data.key.key == WUI_TK_UI_KEY_LEFT;
+}
+
+static wui_tk_input *add_server_field(settings_view *view, const char *label, const char *placeholder)
+{
+    wui_tk_widget *form = view->controls.server_form.root;
+    wui_tk_label *title = wui_tk_label_new(form, label);
+    if (title) wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-settings-desc");
+    wui_tk_input *input = wui_tk_input_new(form, "");
+    if (!input) return NULL;
+    wui_tk_input_set_placeholder(input, placeholder);
+    wui_tk_widget_set_accessible_name(wui_tk_input_widget(input), label);
+    wui_tk_input_on_submit(input, server_submit_cb, view);
+    return input;
+}
+
+static void server_configure_cb(wui_tk_button *btn, void *ud)
+{
+    struct server_row *row = ud;
+    settings_view *view = row->view;
+    struct server_form *form = &view->controls.server_form;
+    settings_activate(view, wui_tk_button_widget(btn));
+    if (form->row == row) {
+        open_server_form(view, !form->open);
+        if (form->open) fill_server_form(view);
+    } else {
+        wui_tk_widget_destroy(form->root);
+        *form = (struct server_form){ .row = row, .root = wui_tk_column_new(row->entry) };
+        if (!form->root) {
+            form->row = NULL;
+            return;
+        }
+        wui_tk_widget_set_class(form->root, "ide-settings-form");
+        wui_tk_widget_set_event_handler(form->root, server_form_event, view);
+        char placeholder[128];
+        snprintf(placeholder, sizeof(placeholder), "%s, from PATH", row->name);
+        form->path = add_server_field(view, "Binary path", placeholder);
+        form->args = add_server_field(view, "Arguments", "None");
+        form->env = add_server_field(view, "Environment variables", "NAME=value OTHER='two words'");
+        form->error = wui_tk_label_new(form->root, "");
+        wui_tk_widget *actions = wui_tk_row_new(form->root);
+        if (!form->path || !form->args || !form->env || !form->error || !actions) {
+            wui_tk_widget_destroy(form->root);
+            *form = (struct server_form){0};
+            return;
+        }
+        wui_tk_widget_set_class(wui_tk_label_widget(form->error), "ide-settings-failed");
+        wui_tk_widget_set_class(actions, "ide-settings-form-actions");
+        add_btn(actions, "Save and Restart", "ide-btn-accent", server_apply_cb, view, 0u);
+        add_btn(actions, "Use Defaults", "ide-btn-compact", server_reset_cb, view, 0u);
+        connect_control_focus(form->root, settings_root_event, view);
+        fill_server_form(view);
+        open_server_form(view, true);
+    }
+    if (form->open) wui_tk_widget_focus(wui_tk_input_widget(form->path));
+}
+
+static void sync_server_rows(settings_view *view)
+{
+    for (size_t i = 0; i < view->controls.server_count; ++i) {
+        struct server_row *row = &view->controls.servers[i];
+        char detail[400];
+        enum wsap_lsp_state state = wsap_ide_lsp_state(view->ide, row->name, detail, sizeof(detail));
+        wui_tk_label_set_textf(row->status, "%s%s%s", wsap_lsp_state_label(state), *detail ? " · " : "", detail);
+        wui_tk_widget_set_class(wui_tk_label_widget(row->status),
+                                state == WSAP_LSP_FAILED ? "ide-settings-failed" : "ide-settings-desc");
+        wui_tk_widget_set_hidden(wui_tk_button_widget(row->restart), state < WSAP_LSP_STARTING);
+    }
+    const struct server_form *form = &view->controls.server_form;
+    if (form->row && form->revision != view->ide->lsp_config_revision) fill_server_form(view);
+}
+
+static const char *server_language_label(const char *language)
+{
+    static const struct { const char *id, *label; } labels[] = {
+        { "c", "C" }, { "cpp", "C++" }, { "rust", "Rust" }, { "python", "Python" }, { "go", "Go" },
+        { "lua", "Lua" }, { "typescript", "TypeScript" }, { "javascript", "JavaScript" }, { "zig", "Zig" },
+    };
+    for (size_t i = 0; i < sizeof(labels) / sizeof(*labels); ++i)
+        if (!strcmp(labels[i].id, language)) return labels[i].label;
+    return language;
+}
+
+static void add_server_rows(settings_view *view)
+{
+    settings_controls *c = &view->controls;
+    size_t count;
+    const wsap_lsp_server_spec *servers = wsap_lsp_servers(&count);
+    add_settings_section(view->body, "Language Servers");
+    for (size_t i = 0; i < count && c->server_count < SERVER_ROW_MAX; ++i) {
+        const char *name = servers[i].command;
+        if (wsap_lsp_server_named(name, NULL) != &servers[i]) continue;
+        char title[128];
+        int used = snprintf(title, sizeof(title), "%s  ·  %s", name, server_language_label(servers[i].language));
+        for (size_t j = i + 1; j < count; ++j)
+            if (!strcmp(servers[j].command, name) && used > 0 && (size_t)used < sizeof(title))
+                used += snprintf(title + used, sizeof(title) - (size_t)used, ", %s",
+                                 server_language_label(servers[j].language));
+        struct server_row *row = &c->servers[c->server_count];
+        *row = (struct server_row){ .view = view, .name = name, .entry = wui_tk_column_new(view->body) };
+        if (!row->entry) return;
+        wui_tk_widget_set_class(row->entry, "ide-settings-info");
+        /* A label that starts empty still gets its place below the title. */
+        wui_tk_widget *controls = make_settings_row(row->entry, title, "", &row->status);
+        row->restart = add_btn(controls, "Restart", "ide-btn-compact", server_restart_cb, row, 0u);
+        row->configure = add_btn(controls, "Configure", "ide-btn-compact", server_configure_cb, row, 0u);
+        if (!row->status || !row->restart || !row->configure) return;
+        c->server_count++;
+    }
+}
+
 static void build_settings_body(settings_view *view)
 {
     wsap_ide *ide = view->ide;
@@ -7809,6 +8040,8 @@ static void build_settings_body(settings_view *view)
         add_settings_toggle(view, "LSP Enabled",
                             "Start language servers for diagnostics, completion, and hover",
                             &s->lsp_enabled, SET_LSP);
+        add_server_rows(view);
+        add_settings_section(body, "Python");
         wui_tk_widget *vctrl = make_settings_row(body, "Python Environment", "", &c->venv);
         if (vctrl) add_btn(vctrl, "Select...", "ide-btn-compact", settings_open_modal, view, WSAP_MODAL_PYTHON_VENVS);
         add_settings_section(body, "Toolchains");
@@ -7961,6 +8194,9 @@ static void sync_settings_controls(settings_view *view)
         wui_tk_label_set_textf(c->steps[STEP_BOTTOM_DOCK], "%.0f px", s->bottom_dock_height);
         break;
     case SETTINGS_LANGUAGE:
+        sync_server_rows(view);
+        refresh_settings_list(view);
+        break;
     case SETTINGS_SECURITY:
         refresh_settings_list(view);
         break;
@@ -8082,6 +8318,12 @@ wui_tk_widget *wsap_panels_build_settings_view(wsap_ide *ide)
     wui_tk_widget_set_class(view->root, "ide-settings-root");
     select_settings_category(view, SETTINGS_APPEARANCE, false);
     return view->root;
+}
+
+void wsap_panels_show_lsp_settings(wsap_ide *ide)
+{
+    settings_view *view = active_settings_view(ide);
+    if (view) select_settings_category(view, SETTINGS_LANGUAGE, false);
 }
 
 void wsap_panels_settings_action(wsap_ide *ide, wsap_action_id action)

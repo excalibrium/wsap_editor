@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #else
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE
 #endif
 
 #include "ide/dap.h"
@@ -283,8 +284,8 @@ static void flush_out(wsap_dap_client *c)
     if (poll(&pfd, 1, 0) <= 0 || (pfd.revents & (POLLERR | POLLHUP)))
         return;
     while (c->out_pos < c->out_buf.len) {
-        ssize_t nw = write(c->stdin_fd, c->out_buf.data + c->out_pos,
-                           c->out_buf.len - c->out_pos);
+        ssize_t nw = wsap_ide_write_pipe(c->stdin_fd, c->out_buf.data + c->out_pos,
+                                         c->out_buf.len - c->out_pos);
         if (nw > 0) {
             c->out_pos += (size_t)nw;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {

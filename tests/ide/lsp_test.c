@@ -1,5 +1,8 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
-#define _DEFAULT_SOURCE
+#endif
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -19,6 +22,8 @@
 
 #include "editor/position.h"
 #include "ide/lsp.h"
+#include "ide/proc_internal.h"
+#include "ide/settings.h"
 #include "../test_support.h"
 
 static bool read_frame(FILE *in, char **out_body, size_t *out_len)
@@ -669,11 +674,144 @@ static void test_watched_files(const char *self_exe, const char *root, const cha
     wsap_lsp_destroy(client);
 }
 
+/* Reports how it was started, and ends like a server that rejects its options. */
+static int broken_server(int argc, char **argv)
+{
+    const char *token = getenv("TOKEN"), *venv = getenv("VIRTUAL_ENV"), *path = getenv("PATH");
+    fprintf(stderr, "starting\n\x1b[1;31merror\x1b[0m: %d %s [%s] [%s] [%.12s]\n\nUsage: server [OPTIONS]\n", argc,
+            argv[argc - 1], token ? token : "", venv ? venv : "", path ? path : "");
+    return 2;
+}
+
+static void test_words(void)
+{
+    static const struct {
+        const char *text;
+        size_t count;
+        const char *words[3];
+        const char *joined;
+    } cases[] = {
+        { "", 0, { 0 }, "" },
+        { "  server\t--log  x ", 3, { "server", "--log", "x" }, "server --log x" },
+        { "A='two words' \"b\\\"c\" d\\ e", 3, { "A=two words", "b\"c", "d e" }, "'A=two words' 'b\"c' 'd e'" },
+        { "'' \"\"", 2, { "", "" }, "'' ''" },
+        { "it\\'s '\\n' $HOME", 3, { "it's", "\\n", "$HOME" }, "'it'\\''s' '\\n' $HOME" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const char *text = cases[i].text;
+        /* The second round reads the joined words. */
+        for (int round = 0; round < 2; ++round) {
+            char **words;
+            size_t count;
+            assert(wsap_words_split(text, &words, &count) && count == cases[i].count);
+            for (size_t j = 0; j < count; ++j) assert(!strcmp(words[j], cases[i].words[j]));
+            char *joined = wsap_words_join(words, count);
+            assert(joined && !strcmp(joined, cases[i].joined));
+            free(joined);
+            wsap_words_free(words, count);
+            text = cases[i].joined;
+        }
+    }
+    char **words;
+    size_t count;
+    assert(!wsap_words_split("a 'b", &words, &count) && !words && !count);
+    assert(!wsap_words_split("\"", &words, &count));
+}
+
+static void test_server_config(const char *self_exe, const char *root)
+{
+    const wsap_lsp_server_spec *ty = wsap_lsp_server_named("ty", "python");
+    assert(ty && !wsap_lsp_server_named("ty", "c") && !wsap_lsp_server_named("none", NULL));
+    struct wsap_lsp_config config;
+    char error[256];
+    static const char *const invalid[][3] = {
+        { "bin/ty", "server", "" }, { "/no/such/program", "server", "" }, { "", "'server", "" },
+        { "", "server", "A=\"" }, { "", "server", "TOKEN" }, { "", "server", "1A=b" }, { "", "server", "A B=c" },
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        *error = '\0';
+        assert(!wsap_lsp_config_parse(ty, invalid[i][0], invalid[i][1], invalid[i][2], &config, error, sizeof(error)));
+        assert(*error && !config.name);
+    }
+    /* A folder is not a program. */
+    assert(!wsap_lsp_config_parse(ty, root, "server", "", &config, error, sizeof(error)));
+
+    wsap_settings settings;
+    wsap_settings_init_defaults(&settings);
+    assert(wsap_lsp_config_parse(ty, "", " server ", "", &config, error, sizeof(error)));
+    assert(!config.path && !config.has_args && !config.env_count);
+    assert(wsap_lsp_configs_put(&settings.lsp, &config) && !settings.lsp.count);
+
+    char env[PATH_MAX];
+    assert(wsap_lsp_config_parse(ty, self_exe, "--broken 'two words'", "TOKEN=old PATH=/opt/tools TOKEN='a = b'",
+                                 &config, error, sizeof(error)));
+    assert(config.has_args && config.arg_count == 2 && config.env_count == 2);
+    assert(wsap_lsp_configs_put(&settings.lsp, &config) && settings.lsp.count == 1);
+    const wsap_lsp_server_spec *ruff = wsap_lsp_server_named("ruff", NULL);
+    assert(wsap_lsp_config_parse(ruff, "", "", "", &config, error, sizeof(error)) && config.has_args);
+    assert(wsap_lsp_configs_put(&settings.lsp, &config) && settings.lsp.count == 2);
+
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "servers.json");
+    assert(wsap_settings_save_file(&settings, path));
+    wsap_settings loaded;
+    wsap_settings_init_defaults(&loaded);
+    assert(wsap_settings_load_file(&loaded, path) && loaded.lsp.count == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        const char *name = settings.lsp.items[i].name;
+        assert(wsap_lsp_config_equal(&settings.lsp.items[i], wsap_lsp_config_find(&loaded.lsp, name)));
+    }
+    const struct wsap_lsp_config *own = wsap_lsp_config_find(&loaded.lsp, "ty");
+    assert(own && !wsap_lsp_config_equal(own, NULL) && wsap_lsp_config_equal(NULL, NULL));
+    assert(!strcmp(own->env[1], "TOKEN=a = b"));
+
+    /* Only the configured program exists in this PATH. */
+    char *old_path = strdup(getenv("PATH"));
+    assert(old_path && !setenv("PATH", root, 1));
+    assert(!wsap_lsp_find_server("python", NULL));
+    assert(wsap_lsp_find_server("python", &loaded.lsp) == ty);
+    assert(!wsap_lsp_find_secondary_server("python", "ty", &loaded.lsp));
+    /* The PATH of a server finds a program by its name. */
+    char *folder = strdup(self_exe), *slash = strrchr(folder, '/');
+    *slash = '\0';
+    snprintf(env, sizeof(env), "PATH='%s'", folder);
+    assert(wsap_lsp_config_parse(ruff, slash + 1, "server", env, &config, error, sizeof(error)));
+    assert(wsap_lsp_configs_put(&loaded.lsp, &config) && loaded.lsp.count == 2);
+    assert(wsap_lsp_find_secondary_server("python", "ty", &loaded.lsp) == ruff);
+    free(folder);
+    assert(!setenv("PATH", old_path, 1));
+    free(old_path);
+
+    /* The variables of the user replace those of the virtual environment. */
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start_server(ty, wsap_lsp_config_find(&loaded.lsp, "ty"), root, "/venv", NULL, &client));
+    struct timespec pause = { .tv_nsec = 5000000 };
+    for (int i = 0; i < 400 && wsap_lsp_poll(client) >= 0; ++i) nanosleep(&pause, NULL);
+    assert(!wsap_lsp_is_alive(client));
+    wsap_lsp_describe_exit(client, error, sizeof(error));
+    assert(!strcmp(error, "Exited with code 2: error: 3 two words [a = b] [/venv] [/opt/tools]"));
+    wsap_lsp_destroy(client);
+    wsap_settings_clear(&settings);
+    wsap_settings_clear(&loaded);
+}
+
+/* A server can end between the check of its pipe and the write. */
+static void test_closed_pipe(void)
+{
+    int fds[2];
+    assert(wsap_ide_pipe_cloexec(fds));
+    assert(wsap_ide_write_pipe(fds[1], "a", 1) == 1);
+    close(fds[0]);
+    assert(wsap_ide_write_pipe(fds[1], "b", 1) < 0 && errno == EPIPE);
+    close(fds[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
         return fake_lsp_server(argc, argv);
     }
+    if (argc >= 2 && strcmp(argv[1], "--broken") == 0) return broken_server(argc, argv);
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "lsp");
     test_env_isolate(root);
@@ -683,6 +821,9 @@ int main(int argc, char **argv)
     char self_exe[PATH_MAX];
     assert(realpath(argv[0], self_exe) != NULL);
 
+    test_words();
+    test_server_config(self_exe, root);
+    test_closed_pipe();
     test_uri_conversion();
     test_editor_text_sync(self_exe, root);
     test_document_highlight_request(self_exe, root, change_log, true);

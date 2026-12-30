@@ -109,25 +109,40 @@ static void test_auto_close_pair(void)
 
 static void test_smart_indent(void)
 {
-    char indent[16] = {0};
-    size_t length = editor_smart_indent("if (x) {\n", 9, &c_language, 9, indent,
-                                        sizeof(indent));
-    assert(length == 4);
-    assert(memcmp(indent, "    ", 4) == 0);
-
-    /* A closing bracket removes one level from the line that it starts. */
-    const char closing[] = "{\n        y;\n    }\n";
-    length = editor_smart_indent(closing, sizeof(closing) - 1, &c_language,
-                                 sizeof(closing) - 1, indent, sizeof(indent));
-    assert(length == 0);
-
-    /* A line of code keeps its indentation. */
-    length = editor_smart_indent("  a;\n", 5, &c_language, 5, indent, sizeof(indent));
-    assert(length == 2);
-    assert(memcmp(indent, "  ", 2) == 0);
-
-    /* The count comes back without a buffer. */
-    assert(editor_smart_indent("if (x) {\n", 9, &c_language, 9, NULL, 0) == 4);
+    static const struct editor_language python = {
+        .name = "python", .comments.line = "#", .quotes = "\"'", .indent = "  ", .block = ':',
+    };
+    static const struct {
+        const struct editor_language *language;
+        const char *line;
+        size_t indent;
+        bool deeper;
+    } cases[] = {
+        { &c_language, "if (x) {\n", 4, true },
+        { &c_language, "  a;\n", 2, false },
+        { &c_language, "    }", 4, false },
+        { &c_language, "  f(a, // (", 2, false },
+        { &c_language, "  f( // a", 6, true },
+        { &c_language, "a <", 0, false },
+        { &c_language, "x:", 0, false },
+        { &python, "\tif x: # y", 3, true },
+        { &python, "x = '#':", 2, true },
+        { &python, "  # x:", 2, false },
+        { &python, "    ", 4, false },
+        { NULL, "  f(", 2, true },
+        { NULL, "", 0, false },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        char indent[16];
+        bool deeper;
+        size_t length = strlen(cases[i].line);
+        size_t count = editor_smart_indent(cases[i].line, length, cases[i].language, length, indent,
+                                           sizeof(indent), &deeper);
+        assert(count == cases[i].indent && deeper == cases[i].deeper);
+        /* The count comes back without a buffer, and a small one stops early. */
+        assert(editor_smart_indent(cases[i].line, length, cases[i].language, length, NULL, 0, NULL) == count);
+        assert(editor_smart_indent(cases[i].line, length, cases[i].language, length, indent, 1, NULL) == (count > 0));
+    }
 }
 
 static void test_comment_start(void)

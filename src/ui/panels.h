@@ -122,6 +122,9 @@ void wsap_panels_remember_focus(wsap_ide *ide, wui_tk_widget *focused);
  * commands and does nothing when the active tab has no Settings view. */
 void wsap_panels_settings_action(wsap_ide *ide, wsap_action_id action);
 
+/* Shows the language servers in the active Settings tab. */
+void wsap_panels_show_lsp_settings(wsap_ide *ide);
+
 /* Reports whether the active Settings tab has keyboard focus in its sidebar. */
 bool wsap_panels_settings_nav_focused(const wsap_ide *ide);
 

@@ -40,6 +40,7 @@ struct editor_document {
     bool read_only;
     /* The active snippet state that follows text changes. */
     struct wsap_snippets *snippets;
+    struct editor_marks *marks;
     /* The count of text changes. */
     uint64_t revision;
 };
@@ -159,6 +160,7 @@ void editor_document_destroy(struct editor_document *document)
     if (!document)
         return;
     journal_close(document, false);
+    while (document->marks) editor_document_track(NULL, document->marks);
     free(document->journal_path);
     editor_text_destroy(document->text);
     editor_undo_destroy(document->undo);
@@ -270,6 +272,40 @@ const struct editor_text *editor_document_text(const struct editor_document *doc
     return document ? document->text : NULL;
 }
 
+void editor_document_track(struct editor_document *document, struct editor_marks *marks)
+{
+    if (!marks || marks->document == document) return;
+    if (marks->document) {
+        struct editor_marks **link = &marks->document->marks;
+        while (*link != marks) link = &(*link)->next;
+        *link = marks->next;
+    }
+    marks->document = document;
+    marks->next = document ? document->marks : NULL;
+    if (document) document->marks = marks;
+}
+
+static void move_marks(struct editor_document *document, uint64_t offset, uint64_t remove,
+                       uint64_t insert)
+{
+    for (struct editor_marks *marks = document->marks; marks; marks = marks->next) {
+        for (size_t i = 0; i < marks->count; ++i) {
+            uint64_t *mark = &marks->offsets[i];
+            if (!remove && *mark == offset && i < marks->stay) continue;
+            if (*mark >= offset + remove) *mark = *mark - remove + insert;
+            else if (*mark > offset) *mark = offset;
+        }
+    }
+}
+
+/* An undo reports its range in the new text. */
+static void move_marks_after(struct editor_document *document, uint64_t old_total,
+                             struct editor_edit_range range)
+{
+    uint64_t remove = old_total + range.length - editor_text_length(document->text);
+    move_marks(document, range.offset, remove, range.length);
+}
+
 void editor_document_set_snippets(struct editor_document *document,
                                   struct wsap_snippets *snippets)
 {
@@ -315,6 +351,7 @@ static void note_edit(struct editor_document *document, uint64_t total, uint64_t
         document->utf8_suffix = (size_t)after;
     if (document->snippets)
         wsap_snippets_adjust_edit(document->snippets, offset, remove, insert_length);
+    move_marks(document, offset, remove, insert_length);
     if (document->journal && document->journal_ok &&
         !editor_journal_edit(document->journal, offset, remove, insert, insert_length))
         document->journal_ok = false;
@@ -407,14 +444,27 @@ void editor_document_break_undo(struct editor_document *document)
         editor_undo_break(document->undo);
 }
 
+size_t editor_document_mark_undo(struct editor_document *document)
+{
+    return document ? editor_undo_mark(document->undo) : 0u;
+}
+
+void editor_document_join_undo(struct editor_document *document, size_t mark)
+{
+    if (document) editor_undo_join(document->undo, mark);
+}
+
 bool editor_document_undo(struct editor_document *document,
                           struct editor_edit_range *range)
 {
     if (!document || document->read_only)
         return false;
     uint64_t old_length = editor_text_length(document->text);
-    if (!editor_undo_undo(document->undo, document->text, range))
+    struct editor_edit_range changed;
+    if (!editor_undo_undo(document->undo, document->text, &changed))
         return false;
+    if (range) *range = changed;
+    move_marks_after(document, old_length, changed);
     document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
     document->revision++;
@@ -428,8 +478,11 @@ bool editor_document_redo(struct editor_document *document,
     if (!document || document->read_only)
         return false;
     uint64_t old_length = editor_text_length(document->text);
-    if (!editor_undo_redo(document->undo, document->text, range))
+    struct editor_edit_range changed;
+    if (!editor_undo_redo(document->undo, document->text, &changed))
         return false;
+    if (range) *range = changed;
+    move_marks_after(document, old_length, changed);
     document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
     document->revision++;

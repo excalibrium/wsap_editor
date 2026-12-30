@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "editor/document.h"
+#include "editor/edit.h"
 
 /* Maximum number of cursor snapshots retained in the selection history ring. */
 #define WSAP_CURSOR_HISTORY_CAP 64
@@ -466,23 +467,19 @@ bool wsap_edit_delete_to_line_end(struct wsap_cursors *cursors,
 bool wsap_edit_delete_line(struct wsap_cursors *cursors,
                            struct editor_document *doc);
 
-/* Inserts the document line ending at each cursor followed by the leading
- * whitespace of that cursor's current line (truncated at the cursor offset).
- * Returns false on document edit failure. */
-bool wsap_edit_newline(struct wsap_cursors *cursors,
-                       struct editor_document *doc);
+enum wsap_newline {
+    WSAP_NEWLINE_HERE,  /* Breaks the line at the cursor, and replaces a selection. */
+    WSAP_NEWLINE_BELOW, /* Adds a line, whatever the column of the cursor is. */
+    WSAP_NEWLINE_ABOVE,
+};
 
-/* Inserts an auto-indented blank line above each cursor's line and places the
- * cursor at the end of its new indentation. Returns false on document edit
- * failure. */
-bool wsap_edit_newline_above(struct wsap_cursors *cursors,
-                             struct editor_document *doc);
-
-/* Inserts an auto-indented blank line below each cursor's line and places the
- * cursor at the end of its new indentation. Returns false on document edit
- * failure. */
-bool wsap_edit_newline_below(struct wsap_cursors *cursors,
-                             struct editor_document *doc);
+/* Starts a new line at each cursor with the indentation that language asks for,
+ * and puts the cursor after it. A break between two brackets of a pair moves the
+ * closing one to a line of its own. Every command that starts a line uses this.
+ * language can be NULL, which keeps the indentation of the line. Returns false
+ * on document edit failure. */
+bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc,
+                       const struct editor_language *language, enum wsap_newline where);
 
 /* Indents every unique line touched by any cursor by one tab stop (tab_size
  * spaces when soft_tabs is true, or one '\t' otherwise). Treats tab_size == 0

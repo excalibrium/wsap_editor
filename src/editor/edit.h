@@ -32,6 +32,9 @@ struct editor_language {
     const char *quotes;
     /* One level of indentation, as a byte string. */
     const char *indent;
+    /* The character that starts a block at the end of a line, such as the colon
+     * of Python. NUL turns the rule off. Brackets always start one. */
+    char block;
 };
 
 /* A direction of a bracket match. */
@@ -83,13 +86,14 @@ struct editor_auto_close_result editor_auto_close(const char *text, size_t lengt
                                                   const struct editor_language *language,
                                                   size_t offset, char typed);
 
-/* The indentation in bytes that the editor writes at the start of the next line
- * after a line that ends at `offset`. It holds the indentation of the current
- * line, plus one level after an opening bracket, and minus one level after a
- * closing bracket. `indent` and `length` are optional. */
+/* The indentation in bytes of a new line after a line that ends at `offset`. It
+ * holds the indentation of that line, plus one level if the line starts a
+ * block. A comment at the end of the line does not matter. A closing bracket
+ * already has the level of its block, so it changes nothing. `indent` and
+ * `deeper`, which tells if the line starts a block, are optional. */
 size_t editor_smart_indent(const char *text, size_t length,
                            const struct editor_language *language, size_t offset,
-                           char *indent, size_t capacity);
+                           char *indent, size_t capacity, bool *deeper);
 
 /* The byte column of the first comment token of the line that holds `offset`,
  * or the line length when the line has none. A token inside a quoted string

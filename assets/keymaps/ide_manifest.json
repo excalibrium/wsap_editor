@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 602,
-  "ide_count": 509,
+  "total_union": 614,
+  "ide_count": 521,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -2914,6 +2914,20 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_EDITOR_RESTART_LANGUAGE_SERVER",
+      "name": "editor::RestartLanguageServer",
+      "label": "Editor: Restart Language Server",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_EDITOR_REVEAL_IN_FILE_MANAGER",
       "name": "editor::RevealInFileManager",
       "label": "Editor: Reveal In File Manager",
@@ -3766,6 +3780,20 @@
       "contexts": [
         "BufferSearchBar"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_EDITOR_TOGGLE_FOLD_RECURSIVE",
+      "name": "editor::ToggleFoldRecursive",
+      "label": "Editor: Toggle Fold Recursive",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_EDITOR_TOGGLE_INLAY_HINTS",
@@ -5294,6 +5322,20 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_LANGUAGE_SERVERS_CONFIGURE",
+      "name": "language_servers::Configure",
+      "label": "Language Servers: Configure",
+      "namespace": "language_servers",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_LSP_COMMAND_SELECTOR_TOGGLE_ARGUMENTS_FOCUS",
       "name": "lsp_command_selector::ToggleArgumentsFocus",
       "label": "Lsp Command Selector: Toggle Arguments Focus",
@@ -6423,6 +6465,7 @@
       },
       "contexts": [
         "Pane",
+        "SettingsWindow",
         "Terminal",
         "Workspace"
       ]
@@ -8062,9 +8105,9 @@
       ],
       "has_arg": false,
       "sample_bindings": {
-        "linux": "ctrl-m",
-        "macos": "cmd-m",
-        "windows": "ctrl-m"
+        "linux": "escape",
+        "macos": "escape",
+        "windows": "escape"
       },
       "contexts": [
         "SettingsWindow"
@@ -8954,6 +8997,132 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_VIM_DECREMENT",
+      "name": "vim::Decrement",
+      "label": "Vim: Decrement",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_INCREMENT",
+      "name": "vim::Increment",
+      "label": "Vim: Increment",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_LINE_DOWN",
+      "name": "vim::LineDown",
+      "label": "Vim: Line Down",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_LINE_UP",
+      "name": "vim::LineUp",
+      "label": "Vim: Line Up",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_PAGE_DOWN",
+      "name": "vim::PageDown",
+      "label": "Vim: Page Down",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_PAGE_UP",
+      "name": "vim::PageUp",
+      "label": "Vim: Page Up",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_REDO",
+      "name": "vim::Redo",
+      "label": "Vim: Redo",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_SCROLL_DOWN",
+      "name": "vim::ScrollDown",
+      "label": "Vim: Scroll Down",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_VIM_SCROLL_UP",
+      "name": "vim::ScrollUp",
+      "label": "Vim: Scroll Up",
+      "namespace": "vim",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_WELCOME_OPEN_RECENT_PROJECT",
       "name": "welcome::OpenRecentProject",
       "label": "Welcome: Open Recent Project",
@@ -9190,7 +9359,6 @@
         "windows": "ctrl-shift-w"
       },
       "contexts": [
-        "SettingsWindow",
         "SkillCreator",
         "SkillCreator > Editor",
         "Terminal"

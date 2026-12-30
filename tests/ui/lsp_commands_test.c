@@ -424,7 +424,7 @@ static void test_restart_clears_pool(const char *root, const char *self_exe)
     install_pool_client(&ide, client, root);
 
     wsap_modals_open(&ide, WSAP_MODAL_LSP_COMMANDS);
-    select_payload(&ide, "restart_lsp");
+    select_payload(&ide, "editor::RestartLanguageServer");
     assert(wsap_modals_confirm(&ide, false));
     assert(ide.modal_kind == WSAP_MODAL_NONE);
     assert(ide.lsp == NULL);
@@ -434,7 +434,7 @@ static void test_restart_clears_pool(const char *root, const char *self_exe)
     assert(ide.lsp_pool[0].lang == NULL);
     assert(ide.lsp_pool[0].name == NULL);
     assert(ide.lsp_pool[0].root == NULL);
-    assert(strstr(ide.toast_text, "No LSP server found") != NULL);
+    assert(strstr(ide.toast_text, "Language servers are off") != NULL);
     wsap_ide_destroy(&ide);
 }
 

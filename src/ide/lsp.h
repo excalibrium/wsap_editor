@@ -1,17 +1,11 @@
 #ifndef WSAP_IDE_LSP_H
 #define WSAP_IDE_LSP_H
 
+#include "ide/lsp_config.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-
-/* Default language server executable specification for one language ID. */
-typedef struct wsap_lsp_server_spec {
-    const char *language;
-    const char *command;
-    const char *const *args;
-    size_t arg_count;
-} wsap_lsp_server_spec;
 
 /* Request discriminator identifying the parsed payload of an LSP response. */
 typedef enum wsap_lsp_request_kind {
@@ -261,21 +255,6 @@ typedef struct wsap_lsp_callbacks {
 /* Opaque handle for one running LSP server subprocess and JSON-RPC session. */
 typedef struct wsap_lsp_client wsap_lsp_client;
 
-/* Returns the built-in table of language server specifications and writes its
- * length to *out_count when non-NULL. */
-const wsap_lsp_server_spec *wsap_lsp_servers(size_t *out_count);
-
-/* Looks up the default server specification for lang and verifies that its
- * executable exists on PATH. Returns NULL when lang is unsupported or its
- * server binary is not installed. */
-const wsap_lsp_server_spec *wsap_lsp_find_server(const char *lang);
-
-/* Looks up the next installed server specification for lang whose command
- * differs from primary_cmd. Returns NULL when no secondary server is found on
- * PATH. */
-const wsap_lsp_server_spec *wsap_lsp_find_secondary_server(
-    const char *lang, const char *primary_cmd);
-
 /* Converts an absolute filesystem path to a file:// URI. Returns a
  * heap-allocated string owned by the caller, or NULL on invalid input. */
 char *wsap_lsp_path_to_uri(const char *path);
@@ -293,18 +272,12 @@ bool wsap_lsp_start(const char *command, const char *const *args,
                     const wsap_lsp_callbacks *callbacks,
                     wsap_lsp_client **out_client);
 
-/* Spawns the server described by spec via wsap_lsp_start. Returns false when
- * spec is NULL or spawn fails. */
-bool wsap_lsp_start_spec(const wsap_lsp_server_spec *spec, const char *root_dir,
-                         const wsap_lsp_callbacks *cbs,
-                         wsap_lsp_client **out_client);
-
-/* Spawns spec, setting VIRTUAL_ENV and prepending <python_venv>/bin to PATH
- * in the child process when python_venv is non-empty and spec targets Python. */
-bool wsap_lsp_start_spec_env(const wsap_lsp_server_spec *spec, const char *root_dir,
-                             const char *python_venv,
-                             const wsap_lsp_callbacks *cbs,
-                             wsap_lsp_client **out_client);
+/* Starts the server of spec with the settings in config, which can be NULL. For
+ * Python, a non-empty python_venv sets VIRTUAL_ENV and comes first in PATH.
+ * Variables in config replace those. */
+bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_lsp_config *config,
+                           const char *root_dir, const char *python_venv,
+                           const wsap_lsp_callbacks *cbs, wsap_lsp_client **out_client);
 
 /* Returns true when path looks like a valid Python virtualenv or conda prefix. */
 bool wsap_python_venv_is_valid(const char *path);
@@ -328,13 +301,6 @@ size_t wsap_python_list_venvs(const char *project_root, const char *file_path,
 /* Frees the array returned by wsap_python_list_venvs(). Safe with NULL. */
 void wsap_python_free_venvs(char **paths, size_t count);
 
-/* Resolves the installed default server for lang via wsap_lsp_find_server and
- * spawns it with wsap_lsp_start_spec. Returns false when no server is found or
- * spawn fails. */
-bool wsap_lsp_start_lang(const char *lang, const char *root_path,
-                         const wsap_lsp_callbacks *callbacks,
-                         wsap_lsp_client **out_client);
-
 /* Stops the server and releases client. Accepts NULL. Calling from a client's
  * callback cancels subsequent callbacks and defers release until the callback
  * returns. Do not use client again after requesting destruction. */
@@ -343,6 +309,17 @@ void wsap_lsp_destroy(wsap_lsp_client *client);
 /* Returns the non-blocking stdout file descriptor suitable for polling in an
  * event loop, or -1 when client is NULL or closed. */
 int wsap_lsp_poll_fd(const wsap_lsp_client *client);
+
+/* Returns the descriptor of the error output, to poll like wsap_lsp_poll_fd().
+ * Returns -1 if it is closed. */
+int wsap_lsp_error_fd(const wsap_lsp_client *client);
+
+/* Returns the version that the server reported, or NULL. */
+const char *wsap_lsp_server_version(const wsap_lsp_client *client);
+
+/* Describes on one line why a server ended by itself, from its exit code and
+ * its last error output. Waits a moment for the process to end. */
+void wsap_lsp_describe_exit(wsap_lsp_client *client, char *text, size_t size);
 
 /* Returns true while client holds output that the server pipe did not take yet.
  * wsap_lsp_poll() writes it. */

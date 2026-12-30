@@ -119,6 +119,7 @@ The editor requests client-side decorations by default. To change the next launc
 | Restore tool positions | Session restore remembers dock groups, active tabs, window sizes, and available desktop positions. Run **Reset Dock Layout** in the command palette to restore the default groups and sizes without closing your documents. |
 | Restore documents | The session records the split layout, pinned tabs, selections, and scroll positions. Restoration skips missing files, untitled buffers, and running shells. Save new documents before quitting. |
 | Navigate an image | Pan with a touchpad or drag. Zoom with the wheel or hold Ctrl or Command while scrolling vertically on a touchpad. |
+| Start a line | Enter keeps the indentation. It adds a level after an opening bracket, and after `:` in Python and YAML. Between a pair of brackets, it also moves the closing one to its own line. **Editor: Newline Below** and **Newline Above**, and `o` and `O` in Vim mode, indent in the same way. |
 | Save a new file | In an editor, Command+N creates an untitled tab. Command+S saves a relative filename under the project root shown in **Save As**. The tab remembers the project selected when you created it. Absolute paths work anywhere. With no project open, relative paths use the launch directory. |
 | Save All | Saves dirty tabs, including background tabs. Prompts for untitled files and respects format-on-save when a language server is available. Canceling stops the remaining saves. |
 | Work alongside an external editor or agent | Open files without unsaved edits reload automatically. Project folders use FSEvents on macOS and inotify on Linux. Periodic checks also cover standalone files. If you have unsaved edits, the editor keeps them and pauses autosave for that file. Use **Save As** to keep both versions or **Save** to review the overwrite prompt. |
@@ -128,6 +129,7 @@ The editor requests client-side decorations by default. To change the next launc
 | Find references | See [Find All References](docs/find-references-behavior.md) for result navigation. |
 | Choose fonts | In **Settings → Appearance → Fonts**, click a font name to search installed families and compare samples. The UI defaults to 16 px, the buffer to 15 px, and the terminal to 14 px. Changes take effect immediately. Click **Save Settings** to keep them after restart. |
 | Edit settings | Each Settings tab keeps its own category and scroll position. Save with Command+S on macOS or Ctrl+S on Linux and Windows. When you edit `settings.json`, removing a setting restores its default on reload. |
+| Configure a language server | Open **Settings → Language & Tools → Language Servers**, or click the server in the status bar. See [language servers](#language-servers). |
 | Install a color theme | Open **Theme Selector → Search Themes on Web...** or run **Search Themes on Web...** in the Command Palette. See [theme downloads](#theme-downloads). |
 | Change file and folder icons | **Settings → Appearance → Icon Pack** lets you install a pack or switch back to **Codicons (built-in)**. The controls keep the bundled [Microsoft Codicons](assets/icons/NOTICE.md) and follow the active color theme. |
 | Install snippets | Open **Extensions & Tooling → Install VSIX...** and enter a local path. Use **Snippets: Insert Snippet...** in the command palette. See [supported VSIX data and limits](docs/vsix.md). |
@@ -137,27 +139,70 @@ The editor loads the platform keymap from the source tree (when `dev_paths` is e
 
 The editor watches `settings.json` and `keymap.json`. If it cannot parse a change, it keeps the last working configuration. The Settings and Keymap tabs refuse to overwrite unsaved JSON edits or a file that changed on disk. Resolve the changes in the JSON tab before saving from the controls.
 
-The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
+The editor maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps and adds 12 of its own, most of them for Vim keys. This count measures registration, not equivalence with Zed or VS Code. The [feature audit](docs/feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
 
 ## Vim navigation and Zed shortcuts
 
 Turn on **Settings → Editor → Vim Mode** and click **Save Settings**. Press Escape for normal mode. Type sequences such as `gd` one key at a time. In insert mode, these characters enter text.
 
+The keys follow the Vim mode of Zed. A count before a key repeats it, and `.` repeats the last edit. Most keys work at every cursor.
+
 | Keys | Action |
 |---|---|
-| `gd`, `gD` | Go to definition or declaration. |
-| `gi`, `gy`, `K` | Go to implementation or type definition, or show hover information. |
-| Normal `gA`, `gr` | Find all references to the symbol under the cursor. For `gA`, press `g` then Shift+A. |
+| `g.`, `gra` | Open code actions. |
+| `gd`, `gD`, `gy`, `gI`, `K` | Go to definition, declaration, type definition, or implementation, or show hover information. |
+| `gA`, `grr`, `grn`, `cd` | `gA` and `grr` find all references. `grn` and `cd` rename. |
+| `gs`, `gS`, `gO` | Find a symbol in the file or in the project. |
+| `gf`, `gx` | Open the file or the link under or after the cursor. |
+| `]d`, `[d`, `]c`, `[c`, `]m`, `[m` | Go to the next or previous diagnostic, Git change, or function. |
+| `do`, `dO`, `dp`, `du`, `dU` | Show the Git change, change whether it is staged, restore it, stage it, or unstage it. |
 | Ctrl+O, Ctrl+I | Go back or forward through jumps, including jumps within a file. The editor can reopen a closed file. |
-| `*`, `#` | Show the word under the cursor in Find and jump forward or backward. Matching is case-sensitive. Use `g*` or `g#` to include partial matches. Press Escape to close Find and clear highlights. |
-| `n`, `N` | Repeat the search in the same or opposite direction. Counts work with search motions, including `2*`. |
-| `v`, `V` | Select characters or whole lines. The selection includes the character under the block cursor. Arrow keys move the active end. |
-| `viw)`, `V]` | Wrap a word in parentheses or a line in square brackets. Linewise wrapping keeps the final line break outside the pair. In Visual mode, `<` and `>` still adjust indentation. |
-| Visual `gA` | Enter Insert mode with a cursor at the end of each selected line. For example, `VjgA` lets you append to two lines at once. |
-| `yiw`, `yy`, visual `y` | Copy the inner word, line, or selection to the system clipboard and Vim register. Use `p` or `P` to paste the register. Deletes and changes leave the system clipboard alone. |
-| Visual `p`, `P` | Replace the selection. Lowercase `p` keeps the displaced text in the register. Uppercase `P` preserves the original register for repeated pastes. |
+| `g;`, `g,`, `gi`, `gv` | Go through the places of past edits, insert at the last one, or select the last selection again. |
+| `*`, `#`, `n`, `N` | Search for the word under the cursor, and repeat the search. Matching is case-sensitive. `g*` and `g#` include partial matches. Press Escape to close Find and clear highlights. |
+| `ys`, `cs`, `ds` | Add, change, or delete surrounding pairs, such as `ysiw)`, `cs)]`, and `dst`. |
+| `gc`, `gcc`, `gb` | Comment a motion, a line, or a block. |
+| `gu`, `gU`, `g~`, `gR`, `cx`, `gq` | Change case, replace with the register, exchange two places, or rewrap. |
+| `iw`, `ip`, `is`, `ii`, `if`, `ic`, `ia`, `it`, `ie`, … | Text objects for a word, paragraph, sentence, indentation, function, class, argument, tag, and the whole file. `a` in place of `i` includes the surroundings. |
+| `gl`, `gL`, `ga` | Add a cursor at the next, previous, or every match. |
+| `v`, `V` | Select characters or whole lines. Brackets and quotes wrap the selection. |
+| Visual `gA`, `I`, `A` | Insert at the end of each selected line, or at the start or end of the selection. |
+| Visual `u`, `U`, `~`, `o`, `J`, `p`, `P` | Change case, move to the other end, join lines, or replace the selection. `P` keeps the register. |
+| `y`, `yy`, `yiw` | Copy to the system clipboard and the register. The copied text lights up briefly. Deletes and changes leave the clipboard alone. |
+| Ctrl+D, U, F, B, E, Y | Scroll by half a page, a page, or a line. `zz`, `zt`, and `zb` move the line of the cursor. |
+| Ctrl+A, Ctrl+X | Add to or subtract from the next number. `g` before it in Visual mode counts up line by line. |
+| Ctrl+W, then `h`, `j`, `k`, `l`, `s`, `v`, `c`, `o` | Go to a pane, split it, close its tab, or close all others. |
+| `gt`, `gT`, `za`, `zc`, `zo`, `zM`, `zR` | Change tabs, or fold and unfold. |
+| `:w`, `:q`, `:wq`, `:wqa`, `:sp`, `:vs`, `:tabnew`, `:42` | Save, close, split, open a tab, or go to a line. |
 
-Code navigation and hover depend on the active language server. For Python, wsap_editor starts `ty server` when `ty` is on the search path. If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks references, definition jumps and returns across Python classes and methods.
+Escape in Insert mode keeps all cursors. Escape in Normal mode leaves one. The Ctrl keys are bindings in `assets/keymaps/editor-shortcuts.json`, so you can rebind them in the Keymap tab. On Linux and Windows they replace shortcuts such as Ctrl+F and Ctrl+A while the cursor is in an editor with Vim mode on.
+
+Marks, macros, named registers, block selection, Replace mode, and `:s` are not available.
+
+### Language servers
+
+Code navigation and hover depend on the active language server. The editor starts up to two installed servers for the language of a file. For Python, it prefers `ty server`, then `ruff server`, then `pyright-langserver`.
+
+**Settings → Language & Tools → Language Servers** lists every server that the editor knows, with its version and folders, or the reason why it does not run. **Configure** opens its binary path, arguments, and environment variables. Quotes and backslashes work as in a shell, but nothing is expanded. **Save and Restart** writes `settings.json` and starts the server again. You can also edit the file. It uses the names that Zed uses:
+
+```json
+{
+  "lsp": {
+    "ty": {
+      "binary": {
+        "path": "~/.local/bin/ty",
+        "arguments": ["server"],
+        "env": { "TY_LOG": "debug" }
+      }
+    }
+  }
+}
+```
+
+Every key is optional. `path` starts with `/` or `~/`, or names a command on the search path. `arguments` replaces the default arguments. `env` takes precedence over the variables of the editor and of the Python environment. The editor does not read other keys below `lsp`, and removes them when it saves the file.
+
+The status bar shows the servers of the active file and marks one that failed. In the command palette, **Editor: Restart Language Server** restarts the servers of the active file, and **Restart Language Server: ty** restarts one server. **Language Servers: Configure** opens the settings.
+
+If Meson finds `ty` during setup, `meson test -C build ui_ty_navigation_test` checks references, definition jumps and returns across Python classes and methods.
 
 **Settings → Editor → Zed Shortcuts** is a separate, optional preset. It adds Command+Shift+H/J/K/L for the pane to the left, below, above, or right and Shift+Enter in the terminal to send Escape followed by carriage return. With this preset, Ctrl+Tab and Ctrl+Shift+Tab cycle directly through the focused editor pane. With it off, regular editor tabs keep the tab switcher.
 

@@ -2139,65 +2139,86 @@ bool wsap_edit_delete_line(struct wsap_cursors *cursors,
     return ok;
 }
 
-enum newline_location { AT_CURSOR, ABOVE_LINE, BELOW_LINE };
-
-static bool insert_newline(struct wsap_cursors *cursors, struct editor_document *doc,
-                           enum newline_location where)
+static bool insert_newline(struct wsap_cursors *cursors, struct editor_document *doc, size_t idx,
+                           const struct editor_language *language, enum wsap_newline where)
 {
-    if (!cursors || !doc) return false;
     const struct editor_text *text = editor_document_text(doc);
+    uint64_t start = wsap_cursor_start(cursors->items[idx]);
+    uint64_t end = wsap_cursor_end(cursors->items[idx]);
+    struct editor_line line;
+    uint32_t row;
+    if (!editor_text_locate(text, where == WSAP_NEWLINE_BELOW ? end : start, &row, NULL) ||
+        !editor_text_line(text, row, &line) || line.length > SIZE_MAX) return false;
+    bool above = where == WSAP_NEWLINE_ABOVE;
+    if (where != WSAP_NEWLINE_HERE) start = end = line.start + (above ? 0 : line.length);
+    size_t column = above ? line.length : u64_min(start - line.start, line.length);
+    size_t base = leading_space(text, line.start, column, false);
+    bool deeper = false, split = false;
+    if (above) {
+        /* A line above a closing bracket belongs to the bracket's block. */
+        char ch;
+        deeper = base < line.length && editor_text_copy(text, line.start + base, 1, &ch) &&
+                 (ch == ')' || ch == ']' || ch == '}');
+    } else if (column > base) {
+        /* A comment token can straddle the cursor. The rest of the line
+         * cannot affect the indentation of the new line. */
+        const char *comment = language ? language->comments.line : NULL;
+        size_t extra = comment ? u64_min(strlen(comment), line.length - column) : 0;
+        char local[512], *heap;
+        const char *before = editor_text_read(text, line.start, column + extra, local, sizeof(local), &heap);
+        if (!before) return false;
+        editor_smart_indent(before, column + extra, language, column, NULL, 0, &deeper);
+        if (where == WSAP_NEWLINE_HERE) {
+            /* Blanks at the break would add to the next line's indentation. */
+            end += leading_space(text, end, editor_text_length(text) - end, false);
+            if (deeper) {
+                size_t opening = column;
+                while (opening > base && (before[opening - 1] == ' ' || before[opening - 1] == '\t'))
+                    --opening;
+                char next;
+                split = opening && editor_text_copy(text, end, 1, &next) &&
+                        editor_bracket_closes(editor_bracket_kind(before[opening - 1]), next);
+                if (split) start = line.start + opening;
+            }
+        }
+        free(heap);
+    }
+    const char *unit = deeper && language ? language->indent : NULL;
+    size_t step = unit ? strlen(unit) : 0;
     size_t eol_len;
     const char *eol = doc_eol(doc, &eol_len);
-    editor_document_break_undo(doc);
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; --i) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        uint32_t index;
-        struct editor_line line;
-        if (!editor_text_locate(text, where == BELOW_LINE ? e : s, &index, NULL) ||
-            !editor_text_line(text, index, &line)) continue;
-        if (where == ABOVE_LINE) s = e = line.start;
-        if (where == BELOW_LINE) s = e = line.start + line.length;
-        uint64_t limit = where == AT_CURSOR ? u64_min(s - line.start, line.length) : line.length;
-        uint64_t indent = leading_space(text, line.start, limit, false);
-        if (indent > SIZE_MAX - eol_len) {
-            ok = false;
-            break;
-        }
-        size_t size = (size_t)indent + eol_len;
-        char local[128];
-        char *ins = size <= sizeof(local) ? local : malloc(size);
-        if (!ins) {
-            ok = false;
-            break;
-        }
-        bool above = where == ABOVE_LINE;
-        memcpy(ins + (above ? indent : 0), eol, eol_len);
-        if (indent) editor_text_copy(text, line.start, indent, ins + (above ? 0 : eol_len));
-        uint64_t caret = s + (above ? indent : size);
-        ok = apply_cursor_replace(cursors, doc, idx, s, e, ins, size, caret, caret);
-        if (ins != local) free(ins);
-        if (!ok) break;
+    if (base > SIZE_MAX - eol_len || step > SIZE_MAX - base - eol_len) return false;
+    size_t size = eol_len + base + step;
+    if (split) {
+        if (size > SIZE_MAX - base - eol_len) return false;
+        size += base + eol_len;
     }
-    wsap_cursors_normalize(cursors, doc);
+    char local[128];
+    char *ins = size <= sizeof(local) ? local : malloc(size);
+    if (!ins) return false;
+    size_t pos = above ? 0 : eol_len;
+    if (!above) memcpy(ins, eol, eol_len);
+    if (base) editor_text_copy(text, line.start, base, ins + pos);
+    if (step) memcpy(ins + pos + base, unit, step);
+    pos += base + step;
+    if (above || split) memcpy(ins + pos, eol, eol_len);
+    if (split) memcpy(ins + pos + eol_len, ins + eol_len, base);
+    uint64_t caret = start + pos;
+    bool ok = apply_cursor_replace(cursors, doc, idx, start, end, ins, size, caret, caret);
+    if (ins != local) free(ins);
     return ok;
 }
 
-bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc)
+bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc,
+                       const struct editor_language *language, enum wsap_newline where)
 {
-    return insert_newline(cursors, doc, AT_CURSOR);
-}
-
-bool wsap_edit_newline_above(struct wsap_cursors *cursors, struct editor_document *doc)
-{
-    return insert_newline(cursors, doc, ABOVE_LINE);
-}
-
-bool wsap_edit_newline_below(struct wsap_cursors *cursors, struct editor_document *doc)
-{
-    return insert_newline(cursors, doc, BELOW_LINE);
+    if (!cursors || !doc) return false;
+    editor_document_break_undo(doc);
+    bool ok = true;
+    for (size_t i = cursors->count; ok && i > 0; i--)
+        ok = insert_newline(cursors, doc, i - 1, language, where);
+    wsap_cursors_normalize(cursors, doc);
+    return ok;
 }
 
 bool wsap_edit_indent(struct wsap_cursors *cursors,

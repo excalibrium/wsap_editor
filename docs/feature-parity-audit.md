@@ -4,7 +4,7 @@
 
 ## What the action count measures
 
-`tools/gen_actions.py` combines the bundled Linux, macOS, and Windows keymaps. The registry contains 509 local actions and excludes 93 other names. `tests/ide/action_coverage_test.c` checks the registry and parses all three keymaps. `tests/ui/dispatch_test.c` exercises dispatch. Neither check proves that an action reproduces another editor's behavior or that the editor runs on every platform represented by a keymap.
+`tools/gen_actions.py` combines the bundled Linux, macOS, and Windows keymaps. The registry contains 509 local actions from them and 12 of its own, and excludes 93 other names. `tests/ide/action_coverage_test.c` checks the registry and parses all three keymaps. `tests/ui/dispatch_test.c` exercises dispatch. Neither check proves that an action reproduces another editor's behavior or that the editor runs on every platform represented by a keymap.
 
 The earlier audit classified seven actions as no-ops and ten as partial. The seven now change state, and Save All now handles background and untitled tabs. The table describes the new behavior instead of extrapolating an implementation percentage from the dispatcher.
 

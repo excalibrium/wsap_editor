@@ -144,6 +144,88 @@ static void test_disjoint_runs(void)
     editor_text_destroy(text);
 }
 
+static void test_join_coalesced_runs(void)
+{
+    struct editor_text *text = editor_text_create();
+    struct editor_undo *undo = editor_undo_create();
+    assert(text && undo && editor_text_set(text, "abcdef", 6));
+    size_t mark = editor_undo_mark(undo);
+
+    /* Deleting in both directions leaves unused space around the removed bytes. */
+    replace(undo, text, EDITOR_EDIT_DELETE, 3, 1, "");
+    replace(undo, text, EDITOR_EDIT_DELETE, 2, 1, "");
+    replace(undo, text, EDITOR_EDIT_DELETE, 2, 1, "");
+    replace(undo, text, EDITOR_EDIT_TYPING, 2, 0, "X");
+    replace(undo, text, EDITOR_EDIT_TYPING, 3, 0, "Y");
+    assert(editor_undo_node_count(undo) == 3);
+    editor_undo_mark_saved(undo);
+    editor_undo_join(undo, mark);
+    assert(editor_undo_node_count(undo) == 2);
+    assert(!editor_undo_modified(undo));
+    struct editor_edit_range range;
+    assert(editor_undo_undo(undo, text, &range));
+    assert(editor_undo_modified(undo));
+    assert(range.offset == 2 && range.length == 3);
+    expect_text(text, "abcdef");
+    assert(editor_undo_redo(undo, text, &range));
+    assert(!editor_undo_modified(undo));
+    assert(range.offset == 2 && range.length == 2);
+    expect_text(text, "abXYf");
+    editor_undo_destroy(undo);
+    editor_text_destroy(text);
+}
+
+static void test_join(void)
+{
+    struct editor_undo *undo = editor_undo_create();
+    struct editor_text *text = editor_text_create();
+    assert(undo && text);
+    replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "one two three");
+
+    /* Kinds and the order of the offsets do not matter. */
+    size_t mark = editor_undo_mark(undo);
+    replace(undo, text, EDITOR_EDIT_DELETE, 4, 4, "");
+    replace(undo, text, EDITOR_EDIT_TYPING, 9, 0, "!");
+    const struct editor_replacement items[] = {{0, 3, "1", 1}, {4, 5, "3", 1}};
+    assert(editor_undo_replace_many(undo, text, items, 2));
+    expect_text(text, "1 3!");
+    assert(editor_undo_node_count(undo) == 5);
+    editor_undo_join(undo, mark);
+    assert(editor_undo_node_count(undo) == 3);
+
+    /* Typing after the step starts a new one. */
+    replace(undo, text, EDITOR_EDIT_TYPING, 4, 0, "?");
+    expect_text(text, "1 3!?");
+    assert(editor_undo_undo(undo, text, NULL));
+    struct editor_edit_range range;
+    assert(editor_undo_undo(undo, text, &range));
+    expect_text(text, "one two three");
+    assert(range.offset == 0 && range.length == 13);
+    assert(editor_undo_redo(undo, text, &range));
+    expect_text(text, "1 3!");
+    assert(range.offset == 0 && range.length == 4);
+
+    /* An undo between the edits keeps them apart, and so does a save. */
+    mark = editor_undo_mark(undo);
+    replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "a");
+    assert(editor_undo_undo(undo, text, NULL));
+    size_t nodes = editor_undo_node_count(undo);
+    editor_undo_join(undo, mark);
+    assert(editor_undo_node_count(undo) == nodes);
+    mark = editor_undo_mark(undo);
+    replace(undo, text, EDITOR_EDIT_COMMAND, 0, 0, "b");
+    editor_undo_mark_saved(undo);
+    replace(undo, text, EDITOR_EDIT_COMMAND, 0, 0, "c");
+    replace(undo, text, EDITOR_EDIT_COMMAND, 0, 0, "d");
+    editor_undo_join(undo, mark);
+    expect_text(text, "dcb1 3!");
+    assert(editor_undo_undo(undo, text, NULL));
+    expect_text(text, "b1 3!");
+    assert(!editor_undo_modified(undo));
+    editor_undo_destroy(undo);
+    editor_text_destroy(text);
+}
+
 static void test_break(void)
 {
     struct editor_text *text = editor_text_create();
@@ -452,6 +534,8 @@ int main(void)
     test_grouped_insertions();
     test_grouped_replacements();
     test_disjoint_runs();
+    test_join();
+    test_join_coalesced_runs();
     test_break();
     test_delete_runs();
     test_long_runs();

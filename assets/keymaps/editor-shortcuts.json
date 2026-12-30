@@ -6,10 +6,97 @@
     }
   },
   {
-    "context": "Editor && vim_mode == normal",
+    "context": "Editor && (vim_mode == normal || vim_mode == visual || vim_mode == visual_line)",
     "bindings": {
       "ctrl-o": "pane::GoBack",
-      "ctrl-i": "pane::GoForward"
+      "ctrl-i": "pane::GoForward",
+      "ctrl-t": "pane::GoBack",
+      "ctrl-]": "editor::GoToDefinition",
+      "ctrl-d": "vim::ScrollDown",
+      "ctrl-u": "vim::ScrollUp",
+      "ctrl-f": "vim::PageDown",
+      "ctrl-b": "vim::PageUp",
+      "ctrl-e": "vim::LineDown",
+      "ctrl-y": "vim::LineUp",
+      "ctrl-a": "vim::Increment",
+      "ctrl-x": "vim::Decrement"
+    }
+  },
+  {
+    "context": "Editor && vim_mode == normal",
+    "bindings": {
+      "ctrl-r": "vim::Redo"
+    }
+  },
+  {
+    "context": "Editor && (vim_mode == normal || vim_mode == visual || vim_mode == visual_line)",
+    "bindings": {
+      "ctrl-w h": "workspace::ActivatePaneLeft",
+      "ctrl-w ctrl-h": "workspace::ActivatePaneLeft",
+      "ctrl-w left": "workspace::ActivatePaneLeft",
+      "ctrl-w shift-left": "workspace::SwapPaneLeft",
+      "ctrl-w j": "workspace::ActivatePaneDown",
+      "ctrl-w ctrl-j": "workspace::ActivatePaneDown",
+      "ctrl-w down": "workspace::ActivatePaneDown",
+      "ctrl-w shift-down": "workspace::SwapPaneDown",
+      "ctrl-w k": "workspace::ActivatePaneUp",
+      "ctrl-w ctrl-k": "workspace::ActivatePaneUp",
+      "ctrl-w up": "workspace::ActivatePaneUp",
+      "ctrl-w shift-up": "workspace::SwapPaneUp",
+      "ctrl-w l": "workspace::ActivatePaneRight",
+      "ctrl-w ctrl-l": "workspace::ActivatePaneRight",
+      "ctrl-w right": "workspace::ActivatePaneRight",
+      "ctrl-w shift-right": "workspace::SwapPaneRight",
+      "ctrl-w s": "pane::SplitDown",
+      "ctrl-w ctrl-s": "pane::SplitDown",
+      "ctrl-w shift-s": "pane::SplitDown",
+      "ctrl-w v": "pane::SplitRight",
+      "ctrl-w ctrl-v": "pane::SplitRight",
+      "ctrl-w c": "pane::CloseActiveItem",
+      "ctrl-w ctrl-c": "pane::CloseActiveItem",
+      "ctrl-w q": "pane::CloseActiveItem",
+      "ctrl-w ctrl-q": "pane::CloseActiveItem",
+      "ctrl-w a": "pane::CloseAllItems",
+      "ctrl-w ctrl-a": "pane::CloseAllItems",
+      "ctrl-w o": "workspace::CloseInactiveTabsAndPanes",
+      "ctrl-w ctrl-o": "workspace::CloseInactiveTabsAndPanes",
+      "ctrl-w g t": "pane::ActivateNextItem",
+      "ctrl-w g shift-t": "pane::ActivatePreviousItem",
+      "ctrl-w d": "editor::GoToDefinitionSplit",
+      "ctrl-w g d": "editor::GoToDefinitionSplit",
+      "ctrl-w ]": "editor::GoToDefinitionSplit",
+      "ctrl-w ctrl-]": "editor::GoToDefinitionSplit",
+      "ctrl-w shift-d": "editor::GoToTypeDefinitionSplit",
+      "ctrl-w g shift-d": "editor::GoToTypeDefinitionSplit",
+      "ctrl-w space": "editor::OpenExcerptsSplit",
+      "ctrl-w g space": "editor::OpenExcerptsSplit"
+    }
+  },
+  {
+    "context": "Editor && vim_mode == insert",
+    "bindings": {
+      "ctrl-w": "editor::DeleteToPreviousWordStart",
+      "ctrl-u": "editor::DeleteToBeginningOfLine",
+      "ctrl-t": "editor::Indent",
+      "ctrl-d": "editor::Outdent",
+      "ctrl-s": "editor::ShowSignatureHelp",
+      "ctrl-x ctrl-o": "editor::ShowCompletions",
+      "ctrl-x ctrl-l": "editor::ToggleCodeActions",
+      "ctrl-x ctrl-z": "editor::Cancel"
+    }
+  },
+  {
+    "context": "Editor && vim_mode == insert && !showing_menu",
+    "bindings": {
+      "ctrl-n": "editor::ShowWordCompletions",
+      "ctrl-p": "editor::ShowWordCompletions"
+    }
+  },
+  {
+    "context": "Editor && vim_mode == insert && showing_menu",
+    "bindings": {
+      "ctrl-n": "editor::ContextMenuNext",
+      "ctrl-p": "editor::ContextMenuPrevious"
     }
   },
   {

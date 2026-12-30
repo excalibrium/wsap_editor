@@ -17,7 +17,8 @@ enum wsap_vim_mode {
     WSAP_VIM_COMMAND = 4,
 };
 
-/* Host-level action emitted by wsap_vim_handle_key() for the editor view or workspace. */
+/* What the host has to do after a key. The engine changes text and cursors
+ * itself. */
 enum wsap_vim_action_kind {
     WSAP_VIM_ACT_NONE = 0,
     WSAP_VIM_ACT_WRITE,       /* :w */
@@ -32,13 +33,17 @@ enum wsap_vim_action_kind {
     WSAP_VIM_ACT_UNDO,        /* u */
     WSAP_VIM_ACT_REDO,        /* Ctrl+R */
     WSAP_VIM_ACT_JUMP,        /* Completed jump within the buffer. */
-    WSAP_VIM_ACT_DEFINITION,
-    WSAP_VIM_ACT_DECLARATION,
-    WSAP_VIM_ACT_IMPLEMENTATION,
-    WSAP_VIM_ACT_TYPE_DEFINITION,
-    WSAP_VIM_ACT_REFERENCES,
-    WSAP_VIM_ACT_INSERT_LINE_ENDS, /* Place carets across the visual range for insertion. */
-    WSAP_VIM_ACT_HOVER,
+    WSAP_VIM_ACT_COMMAND,     /* Run the action named text, arg times, with the JSON in args. */
+    WSAP_VIM_ACT_UNKNOWN,     /* The command line does not know the command in text. */
+    WSAP_VIM_ACT_TAB,         /* 3gt (arg = 1-based tab) */
+    WSAP_VIM_ACT_HUNK,        /* do dO dp du dU (arg = the second key) */
+    WSAP_VIM_ACT_OPEN_URL,    /* gx */
+    WSAP_VIM_ACT_OPEN_FILE,   /* gf */
+    WSAP_VIM_ACT_INSERT_LINE_ENDS,   /* Place carets across the visual range for insertion. */
+    WSAP_VIM_ACT_INSERT_LINE_STARTS,
+    WSAP_VIM_ACT_SCROLL,         /* Scroll by delta lines. */
+    WSAP_VIM_ACT_SCROLL_COLUMNS, /* Scroll by delta columns, or half views if arg is 1. */
+    WSAP_VIM_ACT_SCROLL_CARET,   /* Put the caret line at the top (0), center (1), or bottom (2). */
 };
 
 /* Non-printable control key passed to wsap_vim_handle_key(). */
@@ -52,19 +57,66 @@ enum wsap_vim_special_key {
 /* Outcome returned by wsap_vim_handle_key(). */
 struct wsap_vim_result {
     bool consumed;
+    bool collapse; /* The key acted on the primary cursor only. The others must go. */
     enum wsap_vim_action_kind action;
     uint32_t arg;
-    const char *text; /* Borrowed until the next search or wsap_vim_destroy. */
+    int32_t delta;
+    const char *text; /* Borrowed until the next key or wsap_vim_destroy. */
+    const char *args; /* Static, or NULL. */
+};
+
+/* Positions that follow the text. The first ones stay before text that is
+ * inserted at them. */
+enum wsap_vim_mark {
+    WSAP_VIM_MARK_INSERT_START,
+    WSAP_VIM_MARK_EXCHANGE_START,
+    WSAP_VIM_MARK_STAY,
+    WSAP_VIM_MARK_INSERT_END = WSAP_VIM_MARK_STAY,
+    WSAP_VIM_MARK_EXCHANGE_END,
+    WSAP_VIM_MARK_LAST_INSERT,
+    WSAP_VIM_MARK_VISUAL_ANCHOR,
+    WSAP_VIM_MARK_VISUAL_HEAD,
+    WSAP_VIM_MARK_CHANGES,
+    WSAP_VIM_MARK_COUNT = WSAP_VIM_MARK_CHANGES + 32,
+};
+
+#define WSAP_VIM_REPEAT_KEYS 16u
+
+struct wsap_vim_key {
+    uint32_t cp;
+    enum wsap_vim_special_key special;
+    bool ctrl;
+};
+
+/* The size of a Visual selection, for a repeat at another place. */
+struct wsap_vim_shape {
+    enum wsap_vim_mode mode; /* Normal if there was no selection. */
+    uint32_t lines;          /* Line breaks inside the selection. */
+    uint64_t length;         /* Characters, or bytes on the last of several lines. */
+};
+
+/* A change that . repeats: its keys, and the text typed in Insert mode. */
+struct wsap_vim_change {
+    struct wsap_vim_key keys[WSAP_VIM_REPEAT_KEYS];
+    size_t key_count;
+    uint32_t count;
+    struct wsap_vim_shape shape;
+};
+
+struct wsap_vim_piece {
+    size_t start, length;
 };
 
 /* Modal editing state owns the last search and the current register. */
 struct wsap_vim_state {
     bool enabled;
-    bool any_delimiters; /* b and q select the nearest bracket or quote pair. */
+    bool any_delimiters; /* b selects the nearest bracket pair, not parentheses. */
     enum wsap_vim_mode mode;
     uint32_t pending_count;
-    char pending_op;         /* Operator waiting for a range: d/c/y/>/<. */
+    uint32_t op_count;       /* Count before the operator. It multiplies pending_count. */
+    char pending_op;         /* Operator waiting for a range. See enum operator in vim.c. */
     char pending_argument;   /* Key waiting for another character, e.g. g, f, i in yiw. */
+    char surround;           /* Delimiter that cs replaces. */
     char last_find_char;
     bool last_find_fwd;
     bool last_find_till;
@@ -79,8 +131,39 @@ struct wsap_vim_state {
     void *yank_ud;
     size_t yank_len;
     bool yank_linewise;
+    /* The part of each cursor in yank_buf. Empty after a yank with one cursor. */
+    struct wsap_vim_piece *yank_pieces;
+    size_t yank_piece_count;
+    /* What the last key yanked or marked. Empty if it did neither. */
+    struct editor_edit_range *yanked;
+    size_t yanked_count;
+    size_t yanked_capacity;
     uint64_t visual_anchor;
     uint64_t visual_head; /* Character under the block, independent of selection direction. */
+
+    /* Borrowed, and set by the host before a key. syntax can be NULL. It must
+     * describe the current text whenever pending_argument is set. */
+    struct wsap_syntax *syntax;
+    const struct editor_language *language; /* For new lines and > and <. Can be NULL. */
+    uint32_t view_first; /* First and last visible line. */
+    uint32_t view_last;
+
+    uint64_t mark_offsets[WSAP_VIM_MARK_COUNT];
+    struct editor_marks marks;
+    size_t change_count; /* Used change marks, and the one that g; reached. */
+    size_t change_at;
+    bool has_last_insert;
+    enum wsap_vim_mode last_visual; /* Normal if there is no selection for gv. */
+    bool exchange;
+    bool exchange_linewise;
+
+    struct wsap_vim_change change;    /* The command that is being typed. */
+    struct wsap_vim_change repeat;
+    char *repeat_text;
+    size_t repeat_length;
+    uint32_t insert_count; /* 3i inserts its text three times. */
+    size_t insert_undo;    /* Undo mark of the command that entered Insert mode. */
+    uint64_t insert_revision;
 };
 
 static inline bool wsap_vim_is_visual(const struct wsap_vim_state *v)
@@ -112,15 +195,32 @@ uint64_t wsap_vim_caret_offset(const struct wsap_vim_state *v, const struct edit
  * or the live command-line buffer while in WSAP_VIM_COMMAND). Returns "" when disabled or NULL. */
 const char *wsap_vim_status_label(const struct wsap_vim_state *v);
 
-/* Processes one key or character event against doc and sel (struct wsap_cursor from
- * editor/multicursor.h). Returns consumed=false when disabled, when NULL pointers are passed,
- * or when Insert mode lets ordinary input pass through to the editor view. A read-only
- * document allows motions, searches, and yanks, and never enters Insert mode. */
+/* Processes one key at every cursor. The items must be sorted and must not
+ * overlap. The caller merges those that meet afterward. Returns consumed=false
+ * when disabled, when NULL pointers are passed, or when Insert mode lets
+ * ordinary input pass through to the editor view. A read-only document allows
+ * motions, searches, and yanks, and never enters Insert mode. */
+struct wsap_vim_result wsap_vim_handle_keys(struct wsap_vim_state *v,
+                                            struct editor_document *doc,
+                                            struct wsap_cursor *items, size_t count, size_t primary,
+                                            uint32_t cp, enum wsap_vim_special_key special,
+                                            bool ctrl, bool alt);
+
+/* Processes one key at a single cursor. */
 struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                                            struct editor_document *doc,
                                            struct wsap_cursor *sel,
                                            uint32_t cp,
                                            enum wsap_vim_special_key special,
                                            bool ctrl, bool alt);
+
+/* Follows a selection that the host made: Visual mode for a range, and Normal
+ * mode without one. Does nothing in Insert mode. */
+void wsap_vim_follow_selection(struct wsap_vim_state *v, const struct editor_text *text,
+                               const struct wsap_cursor *sel);
+
+/* Returns the name of the index-th action that a key or a command can request
+ * with WSAP_VIM_ACT_COMMAND, or NULL after the last one. */
+const char *wsap_vim_command_name(size_t index);
 
 #endif /* WSAP_EDITOR_VIM_H */

@@ -62,6 +62,11 @@ bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text,
                       struct editor_edit_range *range);
 /* Ends the current undo group. The next edit starts a new group. */
 void editor_undo_break(struct editor_undo *undo);
+/* Ends the current undo group and returns a mark for editor_undo_join. */
+size_t editor_undo_mark(struct editor_undo *undo);
+/* Joins the edits since mark into one undo step, whatever their kind. Leaves
+ * them alone if an undo is between them, and keeps a saved state apart. */
+void editor_undo_join(struct editor_undo *undo, size_t mark);
 bool editor_undo_can_undo(const struct editor_undo *undo);
 bool editor_undo_can_redo(const struct editor_undo *undo);
 
