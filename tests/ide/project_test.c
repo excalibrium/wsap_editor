@@ -26,6 +26,8 @@ static void test_settings_roundtrip(const char *root)
     s.vsync = false;
     assert(!s.zed_shortcuts && !s.vim_mode);
     s.zed_shortcuts = true;
+    assert(s.vim_style == WSAP_VIM_STYLE_MODERN);
+    s.vim_style = WSAP_VIM_STYLE_TRADITIONAL;
     assert(s.tab_size == 4u);
     assert(s.ui_font_size == 16 && s.buffer_font_size == 15 && s.terminal_font_size == 14);
     wsap_settings_zoom_ui(&s, -2);
@@ -106,7 +108,7 @@ static void test_settings_roundtrip(const char *root)
     assert(s2.tab_size == 7);
     assert(!s2.dark_mode && !strcmp(s2.theme_name, "One Light"));
     assert(!s2.vsync);
-    assert(s2.zed_shortcuts && !s2.vim_mode);
+    assert(s2.zed_shortcuts && !s2.vim_mode && s2.vim_style == WSAP_VIM_STYLE_TRADITIONAL);
     assert(!strcmp(s2.ui_font_family, "My Sans"));
     assert(!strcmp(s2.buffer_font_family, "Buffer Mono"));
     assert(!strcmp(s2.terminal_font_family, "Terminal Mono"));

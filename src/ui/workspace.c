@@ -651,6 +651,7 @@ bool wsap_ide_init(wsap_ide *ide, bool headless)
         ide->keymap_file.invalid = !ide->keymap;
     }
     if (!ide->keymap) ide->keymap = load_keymap(NULL);
+    ide->vim_register = calloc(1u, sizeof(*ide->vim_register));
     ide->project = wsap_project_create();
     wsap_project_set_move_callback(ide->project, project_path_moved, ide);
     wsap_project_track_selection(ide->project, &ide->project_selected);
@@ -818,6 +819,8 @@ void wsap_ide_destroy(wsap_ide *ide)
     wsap_watcher_destroy(ide->watcher);
     ide->watcher = NULL;
     wsap_project_destroy(ide->project);
+    wsap_vim_register_clear(ide->vim_register);
+    free(ide->vim_register);
     wsap_keymap_destroy(ide->keymap);
     wsap_settings_clear(&ide->settings);
     free(ide->settings_file.path);
@@ -1993,6 +1996,8 @@ void wsap_ide_sync_editor_vim(const wsap_ide *ide, wsap_editor_view *ev)
     wsap_editor_view_set_vim_enabled(ev, ide->settings.vim_mode);
     if (ev->vim) {
         ev->vim->any_delimiters = ide->settings.zed_shortcuts;
+        ev->vim->shared = ide->vim_register;
+        ev->vim->system_clipboard = ide->settings.vim_style == WSAP_VIM_STYLE_MODERN;
         ev->vim->on_yank = wsap_dispatch_copy_text;
         ev->vim->yank_ud = ev->cb_ud;
     }

@@ -8502,6 +8502,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     }
     case WUI_TK_EVENT_KEY: {
         const wui_tk_key_event *k = &ev->data.key;
+        if (wsap_editor_vim_hold(view, ev)) return true;
         if (!k->pressed) {
             if (view->ctrl_link_active &&
                 (k->key == WUI_TK_UI_KEY_LCTRL || k->key == WUI_TK_UI_KEY_RCTRL ||
@@ -8624,6 +8625,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         return false;
     }
     case WUI_TK_EVENT_TEXT:
+        if (wsap_editor_vim_hold(view, ev)) return true;
         wsap_caret_reset(&view->caret);
         if (wsap_editor_vim_text(view, ev->data.text.data, ev->data.text.len)) return true;
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
@@ -8668,6 +8670,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
     case WUI_TK_EVENT_CAPTURE_LOST:
         return end_editor_drag(view);
     case WUI_TK_EVENT_PASTE:
+        if (wsap_editor_vim_paste(view, ev->data.text.data, ev->data.text.len)) return true;
         if (!view->read_only && ev->data.text.data && ev->data.text.len > 0u) {
             wsap_editor_view_insert_text(view, ev->data.text.data, ev->data.text.len);
             return true;
@@ -8787,6 +8790,9 @@ static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
         (next == 0u || view->drag_autoscroll_due_ms < next)) {
         next = view->drag_autoscroll_due_ms;
     }
+    uint64_t poll = wsap_editor_vim_tick(view, now_ms);
+    if (wui_tk_widget_is_destroyed(widget)) return 0u;
+    if (poll && (next == 0u || poll < next)) next = poll;
     return next;
 }
 
@@ -8954,6 +8960,7 @@ void wsap_editor_view_destroy(wsap_editor_view *view)
     destroy_paint_cache(view->paint_cache);
     wsap_vim_destroy(view->vim);
     free(view->vim);
+    wsap_editor_vim_wait_clear(&view->vim_wait);
     free(view->search_matches);
     if (view->owns_doc) {
         editor_document_destroy(view->doc);
@@ -8966,6 +8973,8 @@ void wsap_editor_view_set_document(wsap_editor_view *view, struct editor_documen
 {
     if (!view || !doc || doc == view->doc) return;
     end_editor_drag(view);
+    wui_tk_widget_cancel_paste(&view->widget);
+    wsap_editor_vim_wait_clear(&view->vim_wait);
     wsap_editor_vim_cancel_visual(view);
     wsap_editor_view_popup_dismiss(view);
     wsap_editor_view_set_popup(view, NULL, NULL, NULL, false);

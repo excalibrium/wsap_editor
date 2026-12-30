@@ -166,13 +166,18 @@ The keys follow the Vim mode of Zed. A count before a key repeats it, and `.` re
 | `gl`, `gL`, `ga` | Add a cursor at the next, previous, or every match. |
 | `v`, `V` | Select characters or whole lines. Brackets and quotes wrap the selection. |
 | Visual `gA`, `I`, `A` | Insert at the end of each selected line, or at the start or end of the selection. |
-| Visual `u`, `U`, `~`, `o`, `J`, `p`, `P` | Change case, move to the other end, join lines, or replace the selection. `P` keeps the register. |
-| `y`, `yy`, `yiw` | Copy to the system clipboard and the register. The copied text lights up briefly. Deletes and changes leave the clipboard alone. |
+| Visual `u`, `U`, `~`, `o`, `J`, `p`, `P` | Change case, move to the other end, join lines, or replace the selection. |
+| `y`, `d`, `c`, `x`, `p`, `P` | Copy, cut, and paste. The copied text lights up briefly. The Vim style below selects where the text goes. |
 | Ctrl+D, U, F, B, E, Y | Scroll by half a page, a page, or a line. `zz`, `zt`, and `zb` move the line of the cursor. |
 | Ctrl+A, Ctrl+X | Add to or subtract from the next number. `g` before it in Visual mode counts up line by line. |
 | Ctrl+W, then `h`, `j`, `k`, `l`, `s`, `v`, `c`, `o` | Go to a pane, split it, close its tab, or close all others. |
 | `gt`, `gT`, `za`, `zc`, `zo`, `zM`, `zR` | Change tabs, or fold and unfold. |
 | `:w`, `:q`, `:wq`, `:wqa`, `:sp`, `:vs`, `:tabnew`, `:42` | Save, close, split, open a tab, or go to a line. |
+
+**Settings → Editor → Vim Style** selects what these commands use:
+
+- **Modern**, the default, uses the system clipboard. `y`, `d`, `c`, and `x` write it, and `p` pastes whatever it holds, also from other applications. `p` over a selection keeps the clipboard, so you can paste the same text again.
+- **Traditional** uses the unnamed register of Vim, which all tabs share. These commands never read or write the system clipboard. `p` over a selection puts the replaced text into the register, and `P` keeps the register.
 
 Escape in Insert mode keeps all cursors. Escape in Normal mode leaves one. The Ctrl keys are bindings in `assets/keymaps/editor-shortcuts.json`, so you can rebind them in the Keymap tab. On Linux and Windows they replace shortcuts such as Ctrl+F and Ctrl+A while the cursor is in an editor with Vim mode on.
 

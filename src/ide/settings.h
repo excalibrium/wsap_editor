@@ -62,6 +62,14 @@ enum wsap_show_whitespaces {
     WSAP_SHOW_WHITESPACES_TRAILING,
 };
 
+/* What the Vim commands use for the text that they copy and put. */
+enum wsap_vim_style {
+    /* The system clipboard. y, d, c, and x write it, and p reads it. */
+    WSAP_VIM_STYLE_MODERN = 0,
+    /* A register of its own, as in Vim. The clipboard keeps its text. */
+    WSAP_VIM_STYLE_TRADITIONAL,
+};
+
 /* How indent guides or their backgrounds pick a color. */
 enum wsap_guide_coloring {
     WSAP_GUIDE_COLORING_DISABLED = 0,
@@ -137,6 +145,7 @@ typedef struct wsap_settings {
     bool lsp_enabled;
     struct wsap_lsp_configs lsp; /* Settings of single servers. */
     bool vim_mode;
+    enum wsap_vim_style vim_style;
     bool zed_shortcuts;
     bool show_fps_overlay;
     uint32_t fps_overlay_flags;

@@ -461,6 +461,7 @@ typedef struct wsap_ide {
     bool session_dirty;
     uint64_t session_save_due_ms;
     char *python_venv_active;
+    struct wsap_vim_register *vim_register; /* Shared by all editors. */
     wsap_dap_client *dap;
     wsap_task_list tasks;
     wsap_toolchain_registry toolchains;

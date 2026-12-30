@@ -1,6 +1,8 @@
 #include "ui/editor_vim.h"
 
 #include <stdlib.h>
+#include <string.h>
+#include <wui_tk/platform.h>
 #include <wui_tk/unicode.h>
 
 #include "editor/vim_text.h"
@@ -104,8 +106,8 @@ static void put_caret_line(wsap_editor_view *view, uint32_t place)
     wsap_editor_view_scroll_line_to(view, line, place ? bottom : view->sticky_height_px);
 }
 
-static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_special_key special,
-                         bool ctrl, bool alt)
+static bool run_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_special_key special,
+                    bool ctrl, bool alt)
 {
     struct wsap_vim_state *vim = view->vim;
     enum wsap_vim_mode previous = vim->mode;
@@ -182,6 +184,128 @@ static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_spec
     return true;
 }
 
+/* Another application can hold the clipboard and never answer. */
+#define CLIPBOARD_WAIT_MS 1000u
+#define CLIPBOARD_POLL_MS 50u
+
+/* Asks for the clipboard if the key needs it. The answer runs the key. */
+static bool wait_for_clipboard(wsap_editor_view *view, uint32_t cp)
+{
+    const struct wsap_vim_state *vim = view->vim;
+    if (!vim->system_clipboard || editor_document_read_only(view->doc) || !wsap_vim_reads_register(vim, cp) ||
+        !wui_tk_widget_has_focus(&view->widget)) return false;
+    /* The host refuses longer text, so only the register has all of it. */
+    const struct wsap_vim_register *reg = vim->shared ? vim->shared : &vim->own;
+    if (reg->length > WUI_TK_TEXT_LIMIT_INPUT) return false;
+    if (!wui_tk_surface_paste_text(wui_tk_widget_surface(&view->widget)) ||
+        !wui_tk_widget_paste_pending(&view->widget)) return false;
+    view->vim_wait.cp = cp;
+    view->vim_wait.since_ms = 0u;
+    return true;
+}
+
+static bool dispatch_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_special_key special,
+                         bool ctrl, bool alt)
+{
+    if (!special && !ctrl && !alt && wait_for_clipboard(view, cp)) return true;
+    return run_key(view, cp, special, ctrl, alt);
+}
+
+static bool keep_input(struct wsap_vim_wait *wait, size_t at, const wui_tk_key_event *key,
+                       const char *text, size_t len)
+{
+    if (wait->count == wait->capacity) {
+        size_t capacity = wait->capacity ? 2u * wait->capacity : 8u;
+        struct wsap_vim_input *grown = realloc(wait->inputs, capacity * sizeof(*grown));
+        if (!grown) return false;
+        wait->inputs = grown;
+        wait->capacity = capacity;
+    }
+    struct wsap_vim_input input = {.length = len};
+    if (key) input.key = *key;
+    input.key.native = NULL; /* Only valid during its event. */
+    if (len) {
+        input.text = malloc(len);
+        if (!input.text) return false;
+        memcpy(input.text, text, len);
+    }
+    memmove(wait->inputs + at + 1, wait->inputs + at, (wait->count++ - at) * sizeof(input));
+    wait->inputs[at] = input;
+    return true;
+}
+
+/* Sends the kept input through the view again, up to the next command that
+ * waits. */
+static void replay_input(wsap_editor_view *view)
+{
+    struct wsap_vim_wait *wait = &view->vim_wait;
+    while (wait->count && !wait->cp) {
+        struct wsap_vim_input input = wait->inputs[0];
+        memmove(wait->inputs, wait->inputs + 1, --wait->count * sizeof(*wait->inputs));
+        wui_tk_ui_event event = input.length ? wui_tk_ui_event_text(input.text, input.length, 0u)
+                                             : wui_tk_ui_event_key(input.key, 0u);
+        wui_tk_widget_event(&view->widget, &event);
+        free(input.text);
+        if (wui_tk_widget_is_destroyed(&view->widget)) return;
+    }
+}
+
+bool wsap_editor_vim_hold(wsap_editor_view *view, const wui_tk_ui_event *event)
+{
+    struct wsap_vim_wait *wait = &view->vim_wait;
+    if (wait->cp && !wui_tk_widget_paste_pending(&view->widget)) {
+        wsap_editor_vim_paste(view, NULL, 0u);
+        if (wui_tk_widget_is_destroyed(&view->widget)) return true;
+    }
+    if (!wait->cp) return false;
+    if (event->kind == WUI_TK_EVENT_TEXT) {
+        if (event->data.text.len)
+            keep_input(wait, wait->count, NULL, event->data.text.data, event->data.text.len);
+        return true;
+    }
+    const wui_tk_key_event *key = &event->data.key;
+    if (!key->pressed) return false;
+    /* The text of this key comes in its own event. */
+    if (key->text_deferred && key->key == WUI_TK_UI_KEY_CHAR &&
+        !(key->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SUPER))) return false;
+    keep_input(wait, wait->count, key, NULL, 0u);
+    return true;
+}
+
+bool wsap_editor_vim_paste(wsap_editor_view *view, const char *text, size_t len)
+{
+    uint32_t cp = view->vim_wait.cp;
+    if (!cp) return false;
+    view->vim_wait.cp = 0u;
+    if (len && view->vim && view->vim->enabled) {
+        wsap_vim_set_register(view->vim, text, len);
+        run_key(view, cp, WSAP_VIM_KEY_NONE, false, false);
+        if (wui_tk_widget_is_destroyed(&view->widget)) return true;
+    }
+    replay_input(view);
+    return true;
+}
+
+uint64_t wsap_editor_vim_tick(wsap_editor_view *view, uint64_t now_ms)
+{
+    struct wsap_vim_wait *wait = &view->vim_wait;
+    if (!wait->cp) return 0u;
+    if (!wait->since_ms) wait->since_ms = now_ms;
+    if (wui_tk_widget_paste_pending(&view->widget) && now_ms - wait->since_ms < CLIPBOARD_WAIT_MS)
+        return now_ms + CLIPBOARD_POLL_MS;
+    /* A late answer must not arrive as an ordinary paste. */
+    wui_tk_widget_cancel_paste(&view->widget);
+    wsap_editor_vim_paste(view, NULL, 0u);
+    return 0u;
+}
+
+void wsap_editor_vim_wait_clear(struct wsap_vim_wait *wait)
+{
+    for (size_t i = 0u; i < wait->count; ++i) free(wait->inputs[i].text);
+    free(wait->inputs);
+    *wait = (struct wsap_vim_wait){0};
+}
+
 static bool accepts_input(const wsap_editor_view *view)
 {
     return view->vim && view->vim->enabled && view->doc && view->cursors.count &&
@@ -190,6 +314,10 @@ static bool accepts_input(const wsap_editor_view *view)
 
 bool wsap_editor_vim_control(wsap_editor_view *view, uint32_t cp)
 {
+    if (view->vim_wait.cp)
+        return keep_input(&view->vim_wait, view->vim_wait.count, &(wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_CHAR, .text = cp, .mods = WUI_TK_UI_MOD_CTRL, .pressed = true,
+        }, NULL, 0u);
     return accepts_input(view) && view->vim->mode != WSAP_VIM_INSERT &&
            dispatch_key(view, cp, WSAP_VIM_KEY_NONE, true, false);
 }
@@ -249,6 +377,8 @@ bool wsap_editor_vim_text(wsap_editor_view *view, const char *text, size_t len)
         if (wui_tk_widget_is_destroyed(&view->widget)) return true;
         text += n;
         len -= (size_t)n;
+        /* Input that already waits came after this text. */
+        if (view->vim_wait.cp) return !len || keep_input(&view->vim_wait, 0u, NULL, text, len);
     }
     if (len) wsap_editor_view_insert_text(view, text, len);
     return true;

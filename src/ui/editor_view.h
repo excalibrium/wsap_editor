@@ -123,6 +123,22 @@ struct wsap_doc_highlight {
 
 struct wsap_vim_result;
 
+/* A key press, or owned text if length is not 0. */
+struct wsap_vim_input {
+    wui_tk_key_event key;
+    char *text;
+    size_t length;
+};
+
+/* A Vim command that waits for the system clipboard, and the input after it. */
+struct wsap_vim_wait {
+    uint32_t cp; /* The key of the command, or 0. */
+    uint64_t since_ms; /* 0 until the first tick. */
+    struct wsap_vim_input *inputs;
+    size_t count;
+    size_t capacity;
+};
+
 /* Receives host commands and the caret offset before the command ran. */
 typedef void (*wsap_vim_cmd_cb)(void *ud, const struct wsap_vim_result *result, uint64_t origin);
 
@@ -420,6 +436,7 @@ typedef struct wsap_editor_view {
     struct wsap_vim_state *vim;
     wsap_vim_cmd_cb on_vim_cmd;
     void *vim_cmd_ud;
+    struct wsap_vim_wait vim_wait;
 
     /* Text that is highlighted for a moment. */
     struct editor_edit_range *flashes;
