@@ -1,21 +1,42 @@
-# wsap_editor
+# <img src="assets/wsap_editor.svg" width="44" height="44" alt=""> wsap_editor
+
+**World's first 2420 Hz ready IDE**\
+A 2420 Hz frame gives us 413.22 µs. We used 413.40 µs of CPU time. We're rounding in our favor.
 
 `wsap_editor` is a local code editor with project search, Git, terminals, language servers, debugging, tasks, and Vim bindings. It uses `wui_tk` for the interface and rendering, YASL for desktop windows, and `wsap_vtcore` for terminal emulation. Editing does not require an account or a cloud service.
 
-## Install the Linux build
+<details>
+<summary>About those 413 microseconds</summary>
 
-Download `wsap_editor-0.1.0-beta-linux-x86_64.zip` from [Releases](https://github.com/wenekar/wsap_editor/releases), then run the following commands from the download directory.
+The punchline comes from a [21-keystroke trace](docs/typing-0.2.0.tsv) during development of 0.2.0. We measured process CPU time from the key callback after XKB processing through Vulkan frame submission. The displays ran at 60 Hz. GPU completion, compositor scheduling, and display latency fall outside that measurement.
 
-```sh
-unzip wsap_editor-0.1.0-beta-linux-x86_64.zip
-wsap_editor-0.1.0-beta-linux-x86_64/bin/wsap_editor
-```
+| CPU time per keystroke | Median | 95th percentile |
+|---|---:|---:|
+| Key callback through frame submission | 413.40 µs | 520.51 µs |
+| Drawing, included above | 172.06 µs | 231.29 µs |
 
-| Requirement | Detail |
+We typed at 20 keys per second in a 9,938-line C file with the terminal visible. A second editor sat idle on the other display. Neither widget measurement nor placement ran for any of the 21 keystrokes.
+
+| Test setup | Configuration |
 |---|---|
-| System | x86-64 Linux with glibc 2.38 or newer, such as Ubuntu 24.04, Debian 13, or Fedora 39, and a Wayland or X11 session |
-| Libraries | FreeType, HarfBuzz, Fontconfig, libxkbcommon, Wayland client, PCRE2, libpng, zlib, GLib, Cairo, and librsvg |
-| GPU | Optional Vulkan 1.3 driver. The editor uses the CPU renderer without one. |
+| Displays | Two virtual 5120 × 2880 outputs at 200% scale under headless Sway |
+| Hardware | Ryzen 7 9700X and Radeon RX 9060 XT with RADV and the [editor's Mesa profile](assets/70-wsap-editor.conf) |
+| Power profile | Power saver |
+
+</details>
+
+## Install on Linux
+
+Choose one [0.2.0 release](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) download for x86-64. Run the commands from the download directory.
+
+| Download | Install or run |
+|---|---|
+| [AppImage](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/wsap_editor-0.2.0-x86_64.AppImage) | `chmod +x wsap_editor-0.2.0-x86_64.AppImage` then `./wsap_editor-0.2.0-x86_64.AppImage` |
+| [Arch Linux package](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/wsap_editor-0.2.0-1-x86_64.pkg.tar.zst) | `sudo pacman -U ./wsap_editor-0.2.0-1-x86_64.pkg.tar.zst` then `wsap_editor` |
+
+The AppImage needs glibc 2.38 or newer, Fontconfig, Expat, libxkbcommon, and the Wayland client library. Without FUSE, run `./wsap_editor-0.2.0-x86_64.AppImage --appimage-extract-and-run`. Both builds support Wayland and X11 and use the CPU renderer when Vulkan 1.3 is unavailable.
+
+The release also includes the [SVG icon](assets/wsap_editor.svg) and [SHA-256 checksums](https://github.com/wenekar/wsap_editor/releases/download/v0.2.0/SHA256SUMS).
 
 Git network commands, theme downloads, and language features run the `git`, `curl`, and language server executables from your search path.
 
@@ -80,6 +101,7 @@ build/src/app/wsap_editor --dir . src/ui/chrome.c:24
 
 | Option | Behavior |
 |---|---|
+| `--version` | Prints the version and exits without opening a window |
 | `--dir PATH` | Opens a workspace folder for project search, Git, tasks, and debugger configuration |
 | `FILE[:LINE[:COL]]` | Opens a file at an optional 1-based line and column |
 | `--width N`, `--height N` | Sets the initial size. Values below 320 or 240 revert to the corresponding default of 1280 or 800. |
