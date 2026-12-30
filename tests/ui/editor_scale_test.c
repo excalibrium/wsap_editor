@@ -184,6 +184,55 @@ static void click(wui_tk_surface *surface, int x, int y)
     pointer(surface, p);
 }
 
+static void check_wide_line(wui_tk_font_session *fonts, float scale, bool mixed)
+{
+    enum { width = 100000, mark = width - 7 };
+    wui_tk_font_begin_frame(fonts, scale);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, NULL, fonts, 13));
+    char *line = malloc(width);
+    assert(line);
+    memset(line, 'a', width);
+    if (mixed) memcpy(line + width / 2, "é", 2);
+    line[mark] = 'Z';
+    assert(editor_document_insert(view.doc, 0, line, width));
+    free(line);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(wui_tk_px(scale, 1000), wui_tk_px(scale, 400)));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wsap_editor_view_set_caret(&view, 0, mark);
+    wsap_editor_view_scroll_to_caret(&view);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.scroll_x_px > 0);
+    bool found = false;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+        wui_tk_str text = wui_tk_scene_op_text(&scene, op);
+        const char *z = memchr(text.data, 'Z', text.len);
+        if (!z) continue;
+        found = true;
+        if (view.mono_all_styles_uniform) {
+            /* The scene contains only a small window into this line. The
+             * glyph and hit test must use the same fractional advance. */
+            assert(text.len < 1024);
+            int x = op->bounds_px.x + (int)roundf((float)(z - text.data) * view.mono_ascii_adv_px[0]);
+            assert(x > view.gutter_w && x < view.minimap_rect.x);
+            click(&surface, x, view.pad_y + view.line_h / 2);
+            assert(wsap_editor_view_caret_offset(&view) == mark);
+        }
+    }
+    assert(found);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static wui_tk_rect2i check_vim_scene(wui_tk_surface *surface, wsap_editor_view *view, bool visible)
 {
     wui_tk_scene scene = {0};
@@ -910,6 +959,12 @@ int main(void)
     check_scrolled_run(&view, &surface);
     wui_tk_surface_destroy(&surface);
     wsap_editor_view_destroy(&view);
+    check_wide_line(fonts, 1.0f, false);
+    check_wide_line(fonts, 1.0f, true);
+    check_wide_line(fonts, 1.25f, false);
+    check_wide_line(fonts, 1.25f, true);
+    check_wide_line(fonts, 2.0f, false);
+    check_wide_line(fonts, 2.0f, true);
     check_caret_focus(fonts);
     check_vim_caret(fonts, 1.0f);
     check_vim_caret(fonts, 2.0f);

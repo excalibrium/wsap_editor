@@ -78,15 +78,52 @@ static size_t format_u32_ascii(uint32_t val, char out[16])
     return n;
 }
 
+static inline size_t printable_prefix(const char *utf8, size_t len)
+{
+    /* Subtraction marks controls, addition marks DEL, and the original
+     * high bits exclude non-ASCII. memcpy permits unaligned input. */
+    size_t i = 0;
+    while (len - i >= 8) {
+        uint64_t word;
+        memcpy(&word, utf8 + i, sizeof(word));
+        if ((word | (word - UINT64_C(0x2020202020202020)) |
+             (word + UINT64_C(0x0101010101010101))) & UINT64_C(0x8080808080808080))
+            break;
+        i += 8;
+    }
+    while (i < len && (unsigned char)utf8[i] - 0x20u <= 0x5eu) ++i;
+    return i;
+}
+
 static inline bool is_printable_ascii_run(const char *utf8, size_t len)
 {
-    for (size_t i = 0u; i < len; i++) {
-        unsigned char c = (unsigned char)utf8[i];
-        if (c < 0x20u || c > 0x7Eu) {
-            return false;
-        }
+    return printable_prefix(utf8, len) == len;
+}
+
+/* The font backend shapes words between spaces. Keep mixed-script words
+ * intact and retain ASCII context at both ends of long fixed-width runs.
+ * Hit testing and painting must agree on the advances at these cuts. */
+static size_t segment_length(const char *bytes, size_t length, bool uniform)
+{
+    if (!uniform || length <= 1024) {
+        const char *tab = memchr(bytes, '\t', length);
+        return tab ? (size_t)(tab - bytes) : length;
     }
-    return true;
+    size_t i = 0;
+    while (i < length) {
+        size_t n = printable_prefix(bytes + i, length - i);
+        if (!i && (n == length || bytes[n] == '\t')) return n;
+        if (n > 1024 + 32) return i ? i + 32 : n - 32;
+        size_t start = i > 512 ? i : 512;
+        if (i + n > start) {
+            const char *space = memchr(bytes + start, ' ', i + n - start);
+            if (space) return (size_t)(space - bytes);
+        }
+        i += n;
+        if (i == length || bytes[i] == '\t') return i;
+        ++i;
+    }
+    return length;
 }
 
 static void refresh_mono_ascii_cache(wsap_editor_view *view)
@@ -297,6 +334,9 @@ struct wsap_editor_paint_cache {
     struct painted_viewport viewport;
     wui_tk_rect2i primary_rect;
     uint64_t first_byte;
+    uint64_t ascii_revision;
+    uint32_t ascii_lines[32];
+    uint32_t unbroken;
 
     struct active_guide active_guide;
     uint64_t active_guide_rev;
@@ -740,6 +780,61 @@ static struct wsap_row_info row_info(const wsap_editor_view *view, uint32_t line
     return info;
 }
 
+static bool is_wrap_break_byte(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '-' || c == '/' || c == ',' || c == ';' ||
+           c == ')' || c == ']' || c == '}';
+}
+
+/* A printable edit within a line preserves every known printable row.
+ * Inserting between CR and LF exposes a previously hidden CR. */
+static bool preserves_ascii_lines(const struct editor_text *text, struct wsap_editor_paint_cache *pc)
+{
+    struct editor_text_change change;
+    if (!editor_text_change_since(text, pc->ascii_revision, &change) ||
+        change.removed_tail != change.old_end - change.start)
+        return false;
+    uint64_t inserted = change.new_end - change.start;
+    if (!inserted)
+        return true;
+    size_t length;
+    const char *bytes = editor_text_span(text, change.start, &length);
+    char prev;
+    if (length < inserted || !is_printable_ascii_run(bytes, (size_t)inserted) ||
+        (change.start && (!editor_text_copy(text, change.start - 1, 1, &prev) || prev == '\r')))
+        return false;
+    if (pc->unbroken) {
+        for (size_t i = 0; i < inserted; ++i) {
+            if (is_wrap_break_byte((unsigned char)bytes[i])) {
+                pc->unbroken = 0;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+static bool printable_line(struct wsap_editor_paint_cache *pc, const struct editor_text *text,
+                           uint32_t line, const char *bytes, size_t length)
+{
+    uint64_t revision = editor_text_revision(text);
+    if (pc->ascii_revision != revision) {
+        if (!preserves_ascii_lines(text, pc)) {
+            memset(pc->ascii_lines, 0, sizeof(pc->ascii_lines));
+            pc->unbroken = 0;
+        }
+        pc->ascii_revision = revision;
+    }
+    size_t slot = line % (sizeof(pc->ascii_lines) / sizeof(pc->ascii_lines[0]));
+    if (pc->ascii_lines[slot] == line + 1)
+        return true;
+    if (!is_printable_ascii_run(bytes, length))
+        return false;
+    pc->ascii_lines[slot] = line + 1;
+    pc->unbroken &= ~(UINT32_C(1) << slot);
+    return true;
+}
+
 static const struct wsap_tok *get_line_tokens_cached(wsap_editor_view *view,
                                                      uint64_t doc_rev,
                                                      uint32_t line_idx,
@@ -1019,46 +1114,20 @@ static uint32_t byte_col_to_visual_col(const char *line, uint64_t len,
     return vcol;
 }
 
-static char *read_line_into(const struct editor_text *txt, uint32_t line_idx,
-                            struct editor_line *out_info,
-                            char *stack_buf, size_t stack_cap, bool *out_heap)
-{
-    *out_heap = false;
-    if (!editor_text_line(txt, line_idx, out_info)) {
-        return NULL;
-    }
-    size_t n = (size_t)out_info->length;
-    char *buf = stack_buf;
-    if (n + 1u > stack_cap) {
-        buf = malloc(n + 1u);
-        if (!buf) {
-            return NULL;
-        }
-        *out_heap = true;
-    }
-    if (n > 0u) {
-        editor_text_copy(txt, out_info->start, out_info->length, buf);
-    }
-    buf[n] = '\0';
-    return buf;
-}
+struct line_buffer {
+    char *heap;
+    char local[512];
+};
 
-static char *read_line_copy(const struct editor_text *txt, uint32_t line_idx,
-                            struct editor_line *out_info)
+static const char *read_line(const struct editor_text *text, uint32_t index,
+                             struct editor_line *line, struct line_buffer *buffer)
 {
-    if (!editor_text_line(txt, line_idx, out_info)) {
+    if (!editor_text_line(text, index, line)) {
+        buffer->heap = NULL;
         return NULL;
     }
-    size_t n = (size_t)out_info->length;
-    char *buf = malloc(n + 1u);
-    if (!buf) {
-        return NULL;
-    }
-    if (n > 0u) {
-        editor_text_copy(txt, out_info->start, out_info->length, buf);
-    }
-    buf[n] = '\0';
-    return buf;
+    return editor_text_read(text, line->start, line->length, buffer->local,
+                            sizeof(buffer->local), &buffer->heap);
 }
 
 static bool has_fold_starting(const wsap_editor_view *view, uint32_t line,
@@ -1108,7 +1177,7 @@ static float measure_segment_px(const wsap_editor_view *view,
 {
     if (!utf8 || len == 0u) return 0.0f;
     int style_idx = (bold ? 1 : 0) | (italic ? 2 : 0);
-    if (view->mono_ascii_uniform[style_idx] && len <= 256u &&
+    if (view->mono_ascii_uniform[style_idx] &&
         is_printable_ascii_run(utf8, len)) {
         return (float)len * view->mono_ascii_adv_px[style_idx];
     }
@@ -1219,7 +1288,7 @@ static int line_byte_to_x_px_h(const wsap_editor_view *view,
 {
     if (target_byte > len) target_byte = len;
     if ((!bytes || len == 0u) && nsh == 0u) return 0;
-    if (nsh == 0u && view->mono_all_styles_uniform && target_byte <= 256u &&
+    if (nsh == 0u && view->mono_all_styles_uniform &&
         is_printable_ascii_run(bytes, (size_t)target_byte)) {
         return (int)((float)target_byte * view->mono_ascii_adv_px[0] + 0.5f);
     }
@@ -1265,10 +1334,8 @@ static int line_byte_to_x_px_h(const wsap_editor_view *view,
                 seg_start++;
                 continue;
             }
-            size_t seg_end = seg_start;
-            while (seg_end < run_end && bytes[seg_end] != '\t') {
-                seg_end++;
-            }
+            size_t seg_end = seg_start + segment_length(bytes + seg_start, run_end - seg_start,
+                                                         view->mono_all_styles_uniform);
             if ((size_t)target_byte < seg_end) {
                 cur_x += measure_segment_px(view, bytes + seg_start,
                                             (size_t)target_byte - seg_start, bold, italic);
@@ -1299,21 +1366,7 @@ static uint64_t byte_col_from_x_px_h(const wsap_editor_view *view,
     if (!bytes || len == 0u || rel_x <= 0.0f) return 0u;
     /* Block carets target the cell under the pointer. Insertion points
      * and selection endpoints use the closest boundary instead. */
-    if (nsh == 0u && view->mono_ascii_uniform[0] && len <= 256u &&
-        is_printable_ascii_run(bytes, (size_t)len)) {
-        float adv = view->mono_ascii_adv_px[0];
-        if (adv >= 1.0f) {
-            if (on_cell) {
-                /* Compare with the same rounded edge used by the block caret.
-                 * An edge at x + 0.5 belongs to the next cell starting at x + 1. */
-                uint64_t col = (uint64_t)(rel_x / adv);
-                if (col >= len - 1u) return len - 1u;
-                return col + (rel_x >= roundf((float)(col + 1u) * adv));
-            }
-            uint64_t col = (uint64_t)(rel_x / adv + 0.5f);
-            return col < len ? col : len;
-        }
-    }
+    const bool uniform = !nsh && view->mono_ascii_uniform[0];
     if (tab_size == 0u) tab_size = 4u;
     float space_w = space_advance_px(view);
     float cur_x = 0.0f;
@@ -1328,6 +1381,24 @@ static uint64_t byte_col_from_x_px_h(const wsap_editor_view *view,
             }
             cur_x += sh[shi].total_adv;
             shi++;
+        }
+        if (uniform && (unsigned char)bytes[i] - 0x20u <= 0x5eu) {
+            size_t count = printable_prefix(bytes + i, (size_t)(len - i));
+            float adv = view->mono_ascii_adv_px[0];
+            float end = cur_x + (float)count * adv;
+            if (rel_x < (on_cell ? roundf(end) : end)) {
+                float at = fmaxf(rel_x - cur_x, 0.0f) / adv;
+                uint64_t col = (uint64_t)(at + (on_cell ? 0.0f : 0.5f));
+                if (on_cell) {
+                    if (col >= count) return i + count - 1;
+                    if (rel_x >= roundf(cur_x + (float)(col + 1) * adv)) ++col;
+                }
+                return i + (col > count ? count : col);
+            }
+            i += count;
+            cur_x = end;
+            vcol += (uint32_t)count;
+            continue;
         }
         if (bytes[i] == '\t') {
             uint32_t adv = tab_size - (vcol % tab_size);
@@ -1388,12 +1459,6 @@ static int editor_wrap_width_px(const wsap_editor_view *view, int bounds_w)
      * when total visual rows cross page_lines. */
     int w = bounds_w - mm_w - gl.text_x0 - view->scrollbar_lane - editor_px(view, 6);
     return w > 24 ? w : 24;
-}
-
-static bool is_wrap_break_byte(unsigned char c)
-{
-    return c == ' ' || c == '\t' || c == '-' || c == '/' || c == ',' || c == ';' ||
-           c == ')' || c == ']' || c == '}';
 }
 
 static size_t compute_line_wrap_spans_alloc(const wsap_editor_view *view,
@@ -1963,11 +2028,12 @@ static uint64_t offset_from_pos(wsap_editor_view *view, wui_tk_vec2i pos, bool o
     uint32_t subrow;
     uint32_t line = line_at_y(view, pos.y - view->widget.bounds.y, &subrow);
     struct editor_line li;
-    char *bytes = read_line_copy(editor_document_text(view->doc), line, &li);
+    struct line_buffer buffer;
+    const char *bytes = read_line(editor_document_text(view->doc), line, &li, &buffer);
     if (!bytes) return 0u;
     uint32_t above = rows_above(view, line);
     if (subrow < above) {
-        free(bytes);
+        free(buffer.heap);
         return li.start;
     }
     subrow -= above;
@@ -1993,7 +2059,7 @@ static uint64_t offset_from_pos(wsap_editor_view *view, wui_tk_vec2i pos, bool o
     size_t nsh = collect_span_inlay_hints(view, line, ss, se, is_last, raw_hints, sh);
     uint64_t byte_col = byte_col_from_x_px_h(view, bytes + ss, se - ss,
                                              (float)rel_x, view->tab_size, on_cell, sh, nsh);
-    free(bytes);
+    free(buffer.heap);
     return li.start + ss + byte_col;
 }
 
@@ -3112,14 +3178,13 @@ static bool word_bounds_at(const wsap_editor_view *view, uint64_t off,
         return false;
     }
     struct editor_line li;
-    char stack_line[512];
-    bool bytes_heap = false;
-    char *bytes = read_line_into(txt, line, &li, stack_line, sizeof(stack_line), &bytes_heap);
+    struct line_buffer buffer;
+    const char *bytes = read_line(txt, line, &li, &buffer);
     if (!bytes) {
         return false;
     }
     if (col >= li.length || !is_ident_byte((unsigned char)bytes[col])) {
-        if (bytes_heap) free(bytes);
+        if (buffer.heap) free(buffer.heap);
         return false;
     }
     uint64_t s = col;
@@ -3130,7 +3195,7 @@ static bool word_bounds_at(const wsap_editor_view *view, uint64_t off,
     while (e < li.length && is_ident_byte((unsigned char)bytes[e])) {
         e++;
     }
-    if (bytes_heap) free(bytes);
+    if (buffer.heap) free(buffer.heap);
     if (out_start) *out_start = li.start + s;
     if (out_end) *out_end = li.start + e;
     return true;
@@ -4530,7 +4595,8 @@ static bool apply_smart_enter(wsap_editor_view *view)
 
         if (editor_text_locate(txt, s, &line_idx, &col) &&
             editor_text_line(txt, line_idx, &li)) {
-            char *lbytes = read_line_copy(txt, line_idx, &li);
+            struct line_buffer buffer;
+            const char *lbytes = read_line(txt, line_idx, &li, &buffer);
             if (lbytes) {
                 size_t prefix = (size_t)(col <= li.length ? col : li.length);
                 while (base_len < prefix && base_len < sizeof(base_buf) &&
@@ -4559,7 +4625,7 @@ static bool apply_smart_enter(wsap_editor_view *view)
                         split_pair = true;
                     }
                 }
-                free(lbytes);
+                free(buffer.heap);
             }
         }
 
@@ -4606,23 +4672,33 @@ static bool apply_smart_enter(wsap_editor_view *view)
     return true;
 }
 
-static bool is_offset_in_comment_or_string(const wsap_editor_view *view,
+static bool is_offset_in_comment_or_string(wsap_editor_view *view,
                                            uint64_t off,
                                            bool skip_strings)
 {
-    if (!view || !view->doc || !view->syntax) return false;
+    if (!view || !view->doc || !view->syntax ||
+        wsap_syntax_lang(view->syntax) == WSAP_LANG_PLAIN) return false;
     const struct editor_text *txt = editor_document_text(view->doc);
     uint32_t line = 0u;
     uint64_t col = 0u;
     if (!editor_text_locate(txt, off, &line, &col)) return false;
     struct editor_line li;
-    char *bytes = read_line_copy(txt, line, &li);
+    struct line_buffer buffer;
+    const char *bytes = read_line(txt, line, &li, &buffer);
     if (!bytes) return false;
-    struct wsap_tok toks[256];
-    size_t ntoks = wsap_syntax_tokens_for_line(view->syntax, line, (uint32_t)li.start,
-                                               (uint32_t)li.length, bytes, toks,
-                                               sizeof(toks) / sizeof(toks[0]));
-    free(bytes);
+    struct wsap_tok fallback[256];
+    size_t ntoks;
+    const struct wsap_tok *toks;
+    if (view->paint_cache && !view->decor) {
+        toks = get_line_tokens_cached(view, editor_document_revision(view->doc), line,
+                                      (uint32_t)li.start, (uint32_t)li.length, bytes,
+                                      fallback, &ntoks);
+    } else {
+        ntoks = wsap_syntax_tokens_for_line(view->syntax, line, (uint32_t)li.start,
+                                             (uint32_t)li.length, bytes, fallback, 256);
+        toks = fallback;
+    }
+    free(buffer.heap);
     uint64_t check = col > 0u ? col - 1u : 0u;
     for (size_t i = 0u; i < ntoks; i++) {
         uint64_t s = toks[i].start;
@@ -5374,18 +5450,26 @@ static bool find_caret_highlight_word(const wsap_editor_view *view,
     if (!view || !view->doc || !pc || pc->anchor != pc->head) {
         return false;
     }
-    uint64_t ws = 0u, we = 0u;
-    if (!word_bounds_at(view, pc->head, &ws, &we)) {
-        if (editor_block_caret(view) || pc->head == 0u ||
-            !word_bounds_at(view, pc->head - 1u, &ws, &we)) {
+    /* A word of 128 bytes or more cannot be highlighted. Inspect just
+     * enough of each side to distinguish a complete word from a prefix. */
+    const struct editor_text *text = editor_document_text(view->doc);
+    uint64_t begin = pc->head > 128 ? pc->head - 128 : 0;
+    char local[256];
+    size_t n = (size_t)editor_text_copy(text, begin, sizeof(local), local);
+    size_t at = (size_t)(pc->head - begin);
+    if (at >= n || !is_ident_byte((unsigned char)local[at])) {
+        if (editor_block_caret(view) || !at || at > n ||
+            !is_ident_byte((unsigned char)local[at - 1]))
             return false;
-        }
+        --at;
     }
-    uint64_t len = we - ws;
-    if (len == 0u || len >= 128u) {
-        return false;
-    }
-    editor_text_copy(editor_document_text(view->doc), ws, len, out_word);
+    size_t first = at, after = at + 1;
+    while (first && is_ident_byte((unsigned char)local[first - 1])) --first;
+    while (after < n && is_ident_byte((unsigned char)local[after])) ++after;
+    size_t len = after - first;
+    if (len >= 128) return false;
+    uint64_t ws = begin + first, we = begin + after;
+    memcpy(out_word, local + first, len);
     out_word[len] = '\0';
     if (out_len) *out_len = (size_t)len;
     if (out_self_s) *out_self_s = ws;
@@ -5429,10 +5513,22 @@ static void batch_inlay_hint_pill(struct wsap_editor_paint_cache *pc,
                      true, false);
 }
 
+/* For long fixed-pitch ASCII runs, shape only the visible columns. Keep
+ * context on both sides for ink overhang and ligatures. Geometry still
+ * uses the full advance, including the skipped columns. */
+static void visible_columns(float x, float advance, int left, int right,
+                            size_t length, size_t *first, size_t *after)
+{
+    double a = (left - (double)x) / advance - 4;
+    double b = (right - (double)x) / advance + 5;
+    *first = a <= 0 ? 0 : a >= length ? length : (size_t)a;
+    *after = b <= 0 ? 0 : b >= length ? length : (size_t)b;
+}
+
 static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
                                           const wsap_editor_view *view,
                                           const wsap_theme *th,
-                                          const char *rbytes, uint64_t rlen,
+                                          const char *rbytes, uint64_t rlen, bool printable,
                                           const struct wsap_tok *rtoks, size_t nrtoks,
                                           uint64_t r_start,
                                           const char *word, size_t wlen,
@@ -5445,6 +5541,18 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
     }
     size_t i = 0u;
     size_t limit = (size_t)rlen - wlen;
+    bool fixed = false;
+    if (rlen > 1024 && !nsh && view->mono_all_styles_uniform) {
+        size_t first, after;
+        visible_columns((float)(text_x0 - view->scroll_x_px), view->mono_ascii_adv_px[0],
+                        0, view->widget.bounds.width, (size_t)rlen, &first, &after);
+        size_t prefix = after <= limit ? after + wlen : (size_t)rlen;
+        fixed = printable || is_printable_ascii_run(rbytes, prefix);
+        if (fixed) {
+            i = first > wlen ? first - wlen : 0;
+            if (limit > after) limit = after;
+        }
+    }
     while (i <= limit) {
         const char *hit = memchr(rbytes + i, word[0], limit - i + 1u);
         if (!hit) {
@@ -5461,12 +5569,13 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
             uint64_t abs_s = r_start + (uint64_t)i;
             uint64_t abs_e = abs_s + (uint64_t)wlen;
             bool is_self = (abs_s == self_s && abs_e == self_e);
-            int hx = text_x0 - view->scroll_x_px +
-                     line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks,
-                                         (uint64_t)i, tab_sz, sh, nsh, true);
-            int ex = text_x0 - view->scroll_x_px +
-                     line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks,
-                                         (uint64_t)(i + wlen), tab_sz, sh, nsh, false);
+            int origin = text_x0 - view->scroll_x_px;
+            int hx = origin + (fixed ? (int)roundf((float)i * view->mono_ascii_adv_px[0]) :
+                line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks, i,
+                                    tab_sz, sh, nsh, true));
+            int ex = origin + (fixed ? (int)roundf((float)(i + wlen) * view->mono_ascii_adv_px[0]) :
+                line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks, i + wlen,
+                                    tab_sz, sh, nsh, false));
             pc_push_rrect(&pc->layer2_rrects, &pc->layer2_rrect_count, &pc->layer2_rrect_cap,
                           (wui_tk_rect2i){ hx - 1, py + 1, (ex - hx > 2 ? ex - hx : 2) + 2, lh - 2 },
                           2, wui_tk_color_scale_alpha(th->accent, is_self ? 0.19f : 0.11f));
@@ -5791,9 +5900,8 @@ static void paint_sticky_scroll(wui_tk_paint_context *paint,
         uint32_t sline = view->sticky_lines[si];
         int py = (int)si * lh;
         struct editor_line li;
-        char stack_line[512];
-        bool bytes_heap = false;
-        char *bytes = read_line_into(txt, sline, &li, stack_line, sizeof(stack_line), &bytes_heap);
+        struct line_buffer buffer;
+        const char *bytes = read_line(txt, sline, &li, &buffer);
         if (!bytes) {
             continue;
         }
@@ -5912,7 +6020,7 @@ static void paint_sticky_scroll(wui_tk_paint_context *paint,
                                         run_adv, run_col, run_italic, run_bold);
             }
         }
-        if (bytes_heap) free(bytes);
+        if (buffer.heap) free(buffer.heap);
     }
     wui_tk_paint_pop_clip(paint);
 }
@@ -6481,6 +6589,16 @@ static void batch_row_decor(struct wsap_editor_paint_cache *pc, const wsap_edito
     }
 }
 
+static void push_visible_run(struct wsap_editor_paint_cache *pc, int left, int right,
+                             float pad, float x, int y, float width, const char *bytes,
+                             size_t len, wui_tk_color color, bool italic, bool bold)
+{
+    int tx = (int)roundf(x);
+    if ((float)tx - pad < right && (float)tx + width + pad > left)
+        pc_push_text_run(pc, tx, y, wui_tk_max_i32(1, (int)ceilf(width)),
+                         bytes, len, color, italic, bold);
+}
+
 static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
 {
     wsap_editor_view *view = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget,
@@ -6568,13 +6686,14 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
         anchor_subrow = vp->subrow;
         if (reflow) {
             struct editor_line li;
-            char *bytes = read_line_copy(txt, top_line(view), &li);
+            struct line_buffer buffer;
+            const char *bytes = read_line(txt, top_line(view), &li, &buffer);
             if (bytes) {
                 anchor_subrow = (int)line_byte_to_wrap_subrow(
                     view, top_line(view), bytes, li.length, vp->anchor_byte, wrap_w, tab_sz) +
                     (int)rows_above(view, top_line(view));
                 view->scroll_y_subrow = anchor_subrow;
-                free(bytes);
+                free(buffer.heap);
             }
         }
     }
@@ -6823,12 +6942,13 @@ measure_viewport:
                 continue;
             }
             struct editor_line li;
-            char stack_line[512];
-            bool bytes_heap = false;
-            char *bytes = read_line_into(txt, line, &li, stack_line, sizeof(stack_line), &bytes_heap);
+            struct line_buffer buffer;
+            const char *bytes = read_line(txt, line, &li, &buffer);
             if (!bytes) {
                 break;
             }
+            bool printable = li.length > 1024 && view->mono_all_styles_uniform &&
+                             printable_line(pcache, txt, line, bytes, (size_t)li.length);
             size_t ntoks = 0u;
             const struct wsap_tok *toks = get_line_tokens_cached(
                 view, doc_rev, line, (uint32_t)li.start, (uint32_t)li.length,
@@ -7072,8 +7192,8 @@ measure_viewport:
                                                       use_ntoks, r_start, text_x0, py, lh, tab_sz,
                                                       span_hints, nsh);
                 } else if (has_hl_word && hl_word_len > 0u) {
-                    batch_doc_highlights_for_span(pcache, view, th, rbytes, rlen, use_toks, use_ntoks,
-                                                  r_start, hl_word, hl_word_len, hl_self_s, hl_self_e,
+                    batch_doc_highlights_for_span(pcache, view, th, rbytes, rlen, printable,
+                                                  use_toks, use_ntoks, r_start, hl_word, hl_word_len, hl_self_s, hl_self_e,
                                                   text_x0, py, lh, tab_sz, span_hints, nsh);
                 }
 
@@ -7229,13 +7349,9 @@ measure_viewport:
                 while (pos_b < rlen) {
                     while (shi < nsh && span_hints[shi].rel_byte <= pos_b) {
                         if (run_open) {
-                            int tx = (int)roundf(run_x);
-                            if ((float)tx - em_pad < (float)content_right &&
-                                (float)tx + run_adv + em_pad > (float)gw) {
-                                pc_push_text_run(pcache, tx, py, wui_tk_max_i32(1, (int)ceilf(run_adv)),
-                                                 rbytes + run_start_b, run_end_b - run_start_b,
-                                                 run_col, run_italic, run_bold);
-                            }
+                            push_visible_run(pcache, gw, content_right, em_pad, run_x, py, run_adv,
+                                             rbytes + run_start_b, run_end_b - run_start_b,
+                                             run_col, run_italic, run_bold);
                             run_open = false;
                         }
                         batch_inlay_hint_pill(pcache, view, th, cur_x, py, lh,
@@ -7264,13 +7380,9 @@ measure_viewport:
                     while (seg_start < run_end) {
                         if (rbytes[seg_start] == '\t') {
                             if (run_open) {
-                                int tx = (int)roundf(run_x);
-                                if ((float)tx - em_pad < (float)content_right &&
-                                    (float)tx + run_adv + em_pad > (float)gw) {
-                                    pc_push_text_run(pcache, tx, py, wui_tk_max_i32(1, (int)ceilf(run_adv)),
-                                                     rbytes + run_start_b, run_end_b - run_start_b,
-                                                     run_col, run_italic, run_bold);
-                                }
+                                push_visible_run(pcache, gw, content_right, em_pad, run_x, py, run_adv,
+                                                 rbytes + run_start_b, run_end_b - run_start_b,
+                                                 run_col, run_italic, run_bold);
                                 run_open = false;
                             }
                             uint32_t adv = tab_sz - (vcol % tab_sz);
@@ -7288,22 +7400,35 @@ measure_viewport:
                             seg_start++;
                             continue;
                         }
-                        const char *tab_p = memchr(rbytes + seg_start, '\t', run_end - seg_start);
-                        size_t seg_end = tab_p ? (size_t)(tab_p - rbytes) : run_end;
+                        size_t seg_end = printable ? run_end :
+                            seg_start + segment_length(rbytes + seg_start, run_end - seg_start,
+                                                       view->mono_all_styles_uniform);
                         wui_tk_color tc = token_color(th, row_lang, tkind);
                         if (row.kind == WSAP_ROW_GAP || row.kind == WSAP_ROW_NOTE) tc = th->gutter_fg;
                         bool italic = (tkind == WSAP_TOK_COMMENT || tkind == WSAP_TOK_EMPHASIS);
                         bool bold = (tkind == WSAP_TOK_HEADING);
 
-                        batch_segment_space_markers(pcache, view, &ws_row, dot_sz, seg_start, seg_end,
+                        size_t draw_s = seg_start, draw_e = seg_end;
+                        bool ascii = printable || is_printable_ascii_run(rbytes + seg_start, seg_end - seg_start);
+                        bool clip = seg_end - seg_start > 1024 && ascii && view->mono_all_styles_uniform;
+                        float draw_x = cur_x;
+                        if (clip) {
+                            size_t first, after;
+                            visible_columns(cur_x, space_w, gw, content_right,
+                                            seg_end - seg_start, &first, &after);
+                            draw_s = seg_start + first;
+                            draw_e = seg_start + after;
+                            draw_x += (float)first * space_w;
+                        }
+                        batch_segment_space_markers(pcache, view, &ws_row, dot_sz, draw_s, draw_e,
                                                     handled_lead_spaces,
                                                     line_sels, line_sel_count, line_sel_overflow,
-                                                    r_start, cur_x, space_w, py, lh, gw, content_right,
+                                                    r_start, draw_x, space_w, py, lh, gw, content_right,
                                                     bold, italic, ws_unsel_col, ws_sel_col);
 
-                        size_t vis_s = seg_start;
-                        while (vis_s < seg_end && rbytes[vis_s] == ' ') vis_s++;
-                        size_t vis_e = seg_end;
+                        size_t vis_s = draw_s;
+                        while (vis_s < draw_e && rbytes[vis_s] == ' ') vis_s++;
+                        size_t vis_e = draw_e;
                         while (vis_e > vis_s && rbytes[vis_e - 1u] == ' ') vis_e--;
 
                         if (vis_s == vis_e) {
@@ -7312,8 +7437,9 @@ measure_viewport:
                         } else {
                             int sidx = (bold ? 1 : 0) | (italic ? 2 : 0);
                             float lead_adv = (float)(vis_s - seg_start) * space_w;
-                            float vis_adv = measure_segment_px(view, rbytes + vis_s,
-                                                               vis_e - vis_s, bold, italic);
+                            float vis_adv = ascii && view->mono_ascii_uniform[sidx]
+                                ? (float)(vis_e - vis_s) * view->mono_ascii_adv_px[sidx]
+                                : measure_segment_px(view, rbytes + vis_s, vis_e - vis_s, bold, italic);
                             float trail_adv = (float)(seg_end - vis_e) * space_w;
                             bool can_merge = run_open &&
                                              wui_tk_color_eq(run_col, tc) &&
@@ -7328,14 +7454,9 @@ measure_viewport:
                                           view->mono_ascii_adv_px[sidx];
                             } else {
                                 if (run_open) {
-                                    int tx = (int)roundf(run_x);
-                                    if ((float)tx - em_pad < (float)content_right &&
-                                        (float)tx + run_adv + em_pad > (float)gw) {
-                                        pc_push_text_run(pcache, tx, py,
-                                                         wui_tk_max_i32(1, (int)ceilf(run_adv)),
-                                                         rbytes + run_start_b, run_end_b - run_start_b,
-                                                         run_col, run_italic, run_bold);
-                                    }
+                                    push_visible_run(pcache, gw, content_right, em_pad, run_x, py, run_adv,
+                                                     rbytes + run_start_b, run_end_b - run_start_b,
+                                                     run_col, run_italic, run_bold);
                                 }
                                 run_open = true;
                                 run_x = cur_x + lead_adv;
@@ -7346,8 +7467,9 @@ measure_viewport:
                                 run_italic = italic;
                                 run_bold = bold;
                             }
-                            cur_x += lead_adv + vis_adv + trail_adv;
-                            if (is_printable_ascii_run(rbytes + seg_start, seg_end - seg_start)) {
+                            cur_x += clip ? (float)(seg_end - seg_start) * space_w
+                                          : lead_adv + vis_adv + trail_adv;
+                            if (ascii) {
                                 vcol += (uint32_t)(seg_end - seg_start);
                             } else {
                                 vcol += byte_col_to_visual_col(rbytes + seg_start, seg_end - seg_start,
@@ -7359,13 +7481,9 @@ measure_viewport:
                     pos_b = run_end;
                 }
                 if (run_open) {
-                    int tx = (int)roundf(run_x);
-                    if ((float)tx - em_pad < (float)content_right &&
-                        (float)tx + run_adv + em_pad > (float)gw) {
-                        pc_push_text_run(pcache, tx, py, wui_tk_max_i32(1, (int)ceilf(run_adv)),
-                                         rbytes + run_start_b, run_end_b - run_start_b,
-                                         run_col, run_italic, run_bold);
-                    }
+                    push_visible_run(pcache, gw, content_right, em_pad, run_x, py, run_adv,
+                                     rbytes + run_start_b, run_end_b - run_start_b,
+                                     run_col, run_italic, run_bold);
                     run_open = false;
                 }
                 while (shi < nsh) {
@@ -7560,7 +7678,7 @@ measure_viewport:
             }
 
             if (spans != stack_spans) free(spans);
-            if (bytes_heap) free(bytes);
+            if (buffer.heap) free(buffer.heap);
             line++;
             sub_start = 0u;
         }
@@ -9314,7 +9432,13 @@ static void position_caret(wsap_editor_view *view, uint32_t line, uint64_t bcol,
 
     uint32_t caret_sub = 0u;
     struct editor_line li;
-    char *bytes = read_line_copy(txt, line, &li);
+    struct line_buffer buffer;
+    buffer.heap = NULL;
+    const char *bytes = NULL;
+    if (editor_text_line(txt, line, &li)) {
+        uint64_t need = view->soft_wrap || bcol >= li.length ? li.length : bcol;
+        bytes = editor_text_read(txt, li.start, need, buffer.local, sizeof(buffer.local), &buffer.heap);
+    }
     if (view->soft_wrap && bytes) {
         caret_sub = line_byte_to_wrap_subrow(view, line, bytes, li.length, bcol, wrap_w, tab_sz);
     }
@@ -9344,8 +9468,8 @@ static void position_caret(wsap_editor_view *view, uint32_t line, uint64_t bcol,
         struct wsap_inlay_hint raw_hints[WSAP_MAX_LINE_HINTS];
         struct span_inlay_hint sh[WSAP_MAX_LINE_HINTS];
         size_t nsh = collect_span_inlay_hints(view, line, 0u, li.length, true, raw_hints, sh);
-        int caret_x = line_byte_to_x_px_h(view, bytes, li.length, NULL, 0u,
-                                          bcol, tab_sz, sh, nsh, bcol < li.length);
+        int caret_x = line_byte_to_x_px_h(view, bytes, bcol < li.length ? bcol : li.length,
+                                          NULL, 0, bcol, tab_sz, sh, nsh, bcol < li.length);
         /* A jump can reveal a wider line than any measured by the last paint. */
         if (caret_x > view->cached_max_line_w) view->cached_max_line_w = caret_x;
         struct gutter_layout gl = compute_gutter_layout(view);
@@ -9361,7 +9485,7 @@ static void position_caret(wsap_editor_view *view, uint32_t line, uint64_t bcol,
         }
     }
     if (view->soft_wrap || old_x != view->scroll_x_px) view->scroll_remainder_px.x = 0.0f;
-    free(bytes);
+    free(buffer.heap);
     mirror_scroll(view);
 }
 
