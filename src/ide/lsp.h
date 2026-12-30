@@ -370,6 +370,20 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
  * response. Returns true when queued. */
 bool wsap_lsp_initialized(wsap_lsp_client *client);
 
+struct editor_text;
+
+/* Opens an editor buffer once per URI. Borrows text for this call and
+ * retains no snapshot of its contents. Returns false on failure. */
+bool wsap_lsp_did_open_text(wsap_lsp_client *client, const char *uri,
+                            const char *language_id, const struct editor_text *text);
+
+/* Queues the edited range or affected lines for an incremental server.
+ * Sends the complete buffer when an edit range is unavailable, the source
+ * changes, or the server requires full synchronization.
+ * Borrows text for this call. Returns false on failure. */
+bool wsap_lsp_did_change_text(wsap_lsp_client *client, const char *uri,
+                              const struct editor_text *text);
+
 /* Sends textDocument/didOpen once per open document. Revisiting an open URI
  * preserves the current version and incremental sync snapshot. */
 bool wsap_lsp_did_open(wsap_lsp_client *client, const char *uri,

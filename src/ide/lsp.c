@@ -5,6 +5,7 @@
 #endif
 
 #include "ide/lsp.h"
+#include "editor/position.h"
 #include "ide/glob_internal.h"
 #include "ide/proc_internal.h"
 
@@ -63,6 +64,11 @@ typedef struct open_doc {
     char *uri;
     int32_t version;
     char *text;
+    uint64_t text_id;
+    uint64_t revision;
+    uint64_t edit_offset;
+    uint32_t edit_column;
+    wsap_lsp_position eof;
     /* The last publishDiagnostics message, or NULL if the text changed after it. Code
      * action requests return its diagnostics as received, because servers find fixes by
      * private fields. Those can hold edits that would land in the wrong place later. */
@@ -337,6 +343,12 @@ static void flush_out(wsap_lsp_client *client)
     if (client->out_pos >= client->out_buf.len) {
         client->out_buf.len = 0;
         client->out_pos = 0;
+        /* An incremental server receives a large file on open, then small
+         * edits. Release the file-sized queue once the pipe drains. */
+        if (client->text_sync_kind == 2 && client->out_buf.cap > 256 * 1024) {
+            free(client->out_buf.data);
+            client->out_buf = (bytebuf){0};
+        }
     }
 }
 
@@ -2061,11 +2073,7 @@ static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,
     char *uri_copy = dup_str(uri);
     if (!uri_copy)
         return version;
-    client->docs[client->doc_count].uri = uri_copy;
-    client->docs[client->doc_count].version = version;
-    client->docs[client->doc_count].text = NULL;
-    client->docs[client->doc_count].diagnostics = NULL;
-    client->doc_count++;
+    client->docs[client->doc_count++] = (open_doc){.uri = uri_copy, .version = version};
     return version;
 }
 
@@ -2077,6 +2085,7 @@ static void doc_set_text(wsap_lsp_client *client, const char *uri, const char *t
     char *copy = text ? dup_str(text) : NULL;
     free(d->text);
     d->text = copy;
+    d->text_id = 0;
 }
 
 static bool is_utf8_cont_byte(unsigned char c)
@@ -2228,28 +2237,59 @@ bool wsap_lsp_initialized(wsap_lsp_client *client)
     return send_notification(client, "initialized", mdoc, yyjson_mut_obj(mdoc));
 }
 
+static bool send_open(wsap_lsp_client *client, const char *uri, const char *language_id,
+                      const char *text, size_t length)
+{
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc) return false;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *td = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_str(mdoc, td, "uri", uri);
+    yyjson_mut_obj_add_str(mdoc, td, "languageId", language_id);
+    yyjson_mut_obj_add_int(mdoc, td, "version", 1);
+    yyjson_mut_obj_add_strn(mdoc, td, "text", text, length);
+    yyjson_mut_obj_add_val(mdoc, params, "textDocument", td);
+    if (!send_notification(client, "textDocument/didOpen", mdoc, params))
+        return false;
+    doc_set_version(client, uri, 1);
+    return true;
+}
+
 bool wsap_lsp_did_open(wsap_lsp_client *client, const char *uri,
                        const char *language_id, const char *text)
 {
-    if (!client || !uri || !language_id || !text)
-        return false;
-    /* Selecting a tab can revisit the same document on a warm server. */
-    if (doc_find(client, uri))
-        return true;
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    int32_t ver = doc_set_version(client, uri, 1);
-    if (client->text_sync_kind != 1)
+    if (!client || !uri || !language_id || !text) return false;
+    if (doc_find(client, uri)) return true;
+    if (!send_open(client, uri, language_id, text, strlen(text))) return false;
+    if (client->text_sync_kind == 2)
         doc_set_text(client, uri, text);
+    return true;
+}
+
+static bool send_change(wsap_lsp_client *client, const char *uri, const char *text,
+                        size_t length, const wsap_lsp_range *range)
+{
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc) return false;
+    int32_t ver = doc_bump_version(client, uri);
     yyjson_mut_val *params = yyjson_mut_obj(mdoc);
     yyjson_mut_val *td = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_strcpy(mdoc, td, "uri", uri);
-    yyjson_mut_obj_add_strcpy(mdoc, td, "languageId", language_id);
+    yyjson_mut_obj_add_str(mdoc, td, "uri", uri);
     yyjson_mut_obj_add_int(mdoc, td, "version", ver);
-    yyjson_mut_obj_add_strcpy(mdoc, td, "text", text);
     yyjson_mut_obj_add_val(mdoc, params, "textDocument", td);
-    return send_notification(client, "textDocument/didOpen", mdoc, params);
+    yyjson_mut_val *cc = yyjson_mut_arr(mdoc);
+    yyjson_mut_val *ev = yyjson_mut_obj(mdoc);
+    if (range) {
+        yyjson_mut_val *rv = yyjson_mut_obj(mdoc);
+        add_pos(mdoc, rv, "start", range->start);
+        add_pos(mdoc, rv, "end", range->end);
+        yyjson_mut_obj_add_val(mdoc, ev, "range", rv);
+    }
+    /* send_notification serializes the borrowed bytes before returning. */
+    yyjson_mut_obj_add_strn(mdoc, ev, "text", text, length);
+    yyjson_mut_arr_add_val(cc, ev);
+    yyjson_mut_obj_add_val(mdoc, params, "contentChanges", cc);
+    return send_notification(client, "textDocument/didChange", mdoc, params);
 }
 
 bool wsap_lsp_did_change(wsap_lsp_client *client, const char *uri,
@@ -2307,33 +2347,152 @@ bool wsap_lsp_did_change(wsap_lsp_client *client, const char *uri,
         }
     }
 
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    int32_t ver = doc_bump_version(client, uri);
-    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
-    yyjson_mut_val *td = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_strcpy(mdoc, td, "uri", uri);
-    yyjson_mut_obj_add_int(mdoc, td, "version", ver);
-    yyjson_mut_obj_add_val(mdoc, params, "textDocument", td);
-    yyjson_mut_val *cc = yyjson_mut_arr(mdoc);
-    yyjson_mut_val *ev = yyjson_mut_obj(mdoc);
-    if (use_incremental) {
-        yyjson_mut_val *rv = yyjson_mut_obj(mdoc);
-        add_pos(mdoc, rv, "start", range.start);
-        add_pos(mdoc, rv, "end", range.end);
-        yyjson_mut_obj_add_val(mdoc, ev, "range", rv);
-        yyjson_mut_obj_add_strncpy(mdoc, ev, "text", text + pref,
-                                   nlen - pref - suff);
-    } else {
-        yyjson_mut_obj_add_strcpy(mdoc, ev, "text", text);
-    }
-    yyjson_mut_arr_add_val(cc, ev);
-    yyjson_mut_obj_add_val(mdoc, params, "contentChanges", cc);
-    bool sent = send_notification(client, "textDocument/didChange", mdoc, params);
-    if (client->text_sync_kind == 2)
+    bool sent = send_change(client, uri, text + pref, nlen - pref - suff,
+                            use_incremental ? &range : NULL);
+    if (sent && client->text_sync_kind == 2)
         doc_set_text(client, uri, text);
     return sent;
+}
+
+/* The text model counts LF, while LSP also treats a lone CR as a newline.
+ * A change containing one disables line-based sync until a full update
+ * confirms agreement again. */
+static bool lsp_line_breaks_match(const char *p, size_t length)
+{
+    const char *end = p + length;
+    while (p < end && (p = memchr(p, '\r', (size_t)(end - p)))) {
+        if (++p == end || *p != '\n')
+            return false;
+        ++p;
+    }
+    return true;
+}
+
+/* Avoid copying a long line for each key. With ASCII on both sides, a
+ * single removed byte is one UTF-16 unit unless it belongs to a CRLF.
+ * The previous edit end supplies the column for typing and backspace. */
+static const char *short_edit(const open_doc *doc, const struct editor_text *text,
+                              const struct editor_text_change *edit, uint32_t line,
+                              wsap_lsp_range *range)
+{
+    uint64_t removed = edit->old_end - edit->start;
+    uint64_t inserted = edit->new_end - edit->start;
+    if (removed > 1 || inserted > 256 || edit->removed_tail != removed) return NULL;
+    char c;
+    if (edit->start && (!editor_text_copy(text, edit->start - 1, 1, &c) ||
+                         (unsigned char)c >= 128 || c == '\r'))
+        return NULL;
+    if (editor_text_copy(text, edit->new_end, 1, &c) &&
+        ((unsigned char)c >= 128 || (removed && c == '\n')))
+        return NULL;
+    size_t length;
+    const char *bytes = inserted ? editor_text_span(text, edit->start, &length) : "";
+    if (inserted && length < inserted) return NULL;
+    for (size_t i = 0; i < inserted; ++i)
+        if ((unsigned char)bytes[i] >= 128 || bytes[i] == '\r' || bytes[i] == '\n') return NULL;
+
+    uint32_t column;
+    if (edit->start == doc->edit_offset) {
+        column = doc->edit_column;
+    } else if (edit->old_end == doc->edit_offset && doc->edit_column >= removed) {
+        column = doc->edit_column - (uint32_t)removed;
+    } else {
+        struct editor_position pos;
+        if (!editor_text_position(text, edit->start, EDITOR_COLUMN_UTF16, &pos)) return NULL;
+        column = pos.character;
+    }
+    if (removed > UINT32_MAX - column || inserted > UINT32_MAX - column ||
+        (line == doc->eof.line && (doc->eof.character < removed ||
+         inserted > UINT32_MAX - (doc->eof.character - removed)))) return NULL;
+    range->start = (wsap_lsp_position){line, column};
+    range->end = (wsap_lsp_position){line, column + (uint32_t)removed};
+    return bytes;
+}
+
+/* Use line boundaries so that the previous edit can split a UTF-8 character
+ * or a CRLF pair. An unchanged suffix starts at column zero in both texts.
+ * Only an edit through the last line needs the old UTF-16 column at EOF. */
+static bool sync_text(wsap_lsp_client *client, const char *uri, const char *language_id,
+                      const struct editor_text *text)
+{
+    open_doc *doc = doc_find(client, uri);
+    if (language_id && doc) return true;
+    if (!language_id && !client->text_sync_kind) return true;
+
+    bool incremental = client->text_sync_kind == 2;
+    uint32_t last = editor_text_line_count(text) - 1;
+    uint64_t begin = 0, end = editor_text_length(text);
+    wsap_lsp_range range;
+    struct editor_text_change change;
+    bool partial = incremental && doc && doc->text_id == editor_text_id(text) &&
+                   editor_text_change_since(text, doc->revision, &change);
+    char local[512], *heap;
+    bool through_eof = true;
+    if (partial) {
+        uint32_t first, final;
+        uint64_t column;
+        editor_text_locate(text, change.start, &first, &column);
+        begin = change.start - column;
+        editor_text_locate(text, change.new_end, &final, NULL);
+        range.start = (wsap_lsp_position){first, 0};
+        range.end = doc->eof;
+        if (final < last) {
+            struct editor_line line;
+            editor_text_line(text, final, &line);
+            end = line.end;
+            through_eof = false;
+            range.end = (wsap_lsp_position){doc->eof.line - (last - final) + 1, 0};
+        }
+        if (end - begin > sizeof(local) && final == first && doc->eof.line == last) {
+            const char *part = short_edit(doc, text, &change, first, &range);
+            if (part) {
+                uint32_t n = (uint32_t)(change.new_end - change.start);
+                if (!send_change(client, uri, part, n, &range)) return false;
+                doc->edit_offset = change.new_end;
+                doc->edit_column = range.start.character + n;
+                doc->revision = editor_text_revision(text);
+                if (through_eof)
+                    doc->eof.character = doc->eof.character - (range.end.character - range.start.character) + n;
+                return true;
+            }
+        }
+    }
+    if (end - begin > SIZE_MAX) return false;
+    size_t length = (size_t)(end - begin);
+    const char *bytes = editor_text_read(text, begin, length, local, sizeof(local), &heap);
+    if (!bytes) return false;
+    bool sent = language_id ? send_open(client, uri, language_id, bytes, length)
+                            : send_change(client, uri, bytes, length, partial ? &range : NULL);
+    if (sent && incremental && (doc = doc_find(client, uri))) {
+        free(doc->text);
+        doc->text = NULL;
+        doc->text_id = lsp_line_breaks_match(bytes, length) ? editor_text_id(text) : 0;
+        doc->revision = editor_text_revision(text);
+        doc->edit_offset = UINT64_MAX;
+        doc->eof.line = last;
+        if (through_eof) {
+            struct editor_line line;
+            editor_text_line(text, last, &line);
+            uint64_t units = editor_column_units(bytes + (line.start - begin), line.length,
+                                                 EDITOR_COLUMN_UTF16);
+            if (units > UINT32_MAX) doc->text_id = 0;
+            doc->eof.character = (uint32_t)units;
+        }
+    }
+    free(heap);
+    return sent;
+}
+
+bool wsap_lsp_did_open_text(wsap_lsp_client *client, const char *uri,
+                            const char *language_id, const struct editor_text *text)
+{
+    return client && uri && language_id && text && sync_text(client, uri, language_id, text);
+}
+
+bool wsap_lsp_did_change_text(wsap_lsp_client *client, const char *uri,
+                              const struct editor_text *text)
+{
+    return client && uri && text && sync_text(client, uri, NULL, text);
 }
 
 bool wsap_lsp_did_save(wsap_lsp_client *client, const char *uri,

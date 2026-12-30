@@ -6,6 +6,7 @@
 
 #include <assert.h>
 #include <ctype.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <yyjson.h>
+
+#include "editor/position.h"
 #include "ide/lsp.h"
 #include "../test_support.h"
 
@@ -113,7 +117,21 @@ static int fake_lsp_server(int argc, char **argv)
             }
             write_frame(stdout, reply);
         } else if (json_method_is(body, "textDocument/didChange")) {
-            if (log_path) {
+            if (log_path && !strcmp(log_path, "--echo-change")) {
+                yyjson_mut_doc *reply = yyjson_mut_doc_new(NULL);
+                yyjson_mut_val *root = yyjson_mut_obj(reply);
+                yyjson_mut_doc_set_root(reply, root);
+                yyjson_mut_obj_add_str(reply, root, "jsonrpc", "2.0");
+                yyjson_mut_obj_add_str(reply, root, "method", "window/logMessage");
+                yyjson_mut_val *params = yyjson_mut_obj_add_obj(reply, root, "params");
+                yyjson_mut_obj_add_int(reply, params, "type", 4);
+                yyjson_mut_obj_add_strn(reply, params, "message", body, len);
+                char *wire = yyjson_mut_write(reply, 0, NULL);
+                assert(wire);
+                write_frame(stdout, wire);
+                free(wire);
+                yyjson_mut_doc_free(reply);
+            } else if (log_path) {
                 FILE *fp = fopen(log_path, "wb");
                 if (fp) {
                     fwrite(body, 1u, len, fp);
@@ -208,10 +226,9 @@ static int fake_lsp_server(int argc, char **argv)
 static void pump_until(wsap_lsp_client *client, const int *flag)
 {
     for (int i = 0; i < 400 && !*flag; i++) {
-        int n = wsap_lsp_poll(client);
-        if (n < 0) break;
-        struct timespec ts = { 0, 5000000L };
-        nanosleep(&ts, NULL);
+        if (wsap_lsp_poll(client) < 0 || *flag) break;
+        struct pollfd server = { .fd = wsap_lsp_poll_fd(client), .events = POLLIN };
+        poll(&server, 1, 5);
     }
     assert(*flag);
 }
@@ -369,6 +386,131 @@ static void on_markup(const wsap_lsp_response *resp, void *ud)
     assert(text && strlen(text) < sizeof(res->text));
     strcpy(res->text, text);
     res->calls++;
+}
+
+static uint64_t range_offset(const struct editor_text *text, yyjson_val *point)
+{
+    struct editor_position pos = {
+        (uint32_t)yyjson_get_uint(yyjson_obj_get(point, "line")),
+        (uint32_t)yyjson_get_uint(yyjson_obj_get(point, "character")),
+    };
+    uint64_t offset;
+    assert(editor_text_offset_at(text, pos, EDITOR_COLUMN_UTF16, &offset));
+    return offset;
+}
+
+struct change_echo {
+    yyjson_doc *doc;
+    int received;
+};
+
+static void receive_change(int type, const char *message, void *ud)
+{
+    struct change_echo *echo = ud;
+    assert(type == 4 && !echo->received);
+    echo->doc = yyjson_read(message, strlen(message), 0);
+    echo->received = 1;
+}
+
+/* Replay the exact wire notification on the previous server text. The
+ * mock echoes the message over the pipe before accepting the next edit. */
+static size_t check_sync(wsap_lsp_client *client, struct change_echo *echo, const char *uri,
+                         struct editor_text *server, const struct editor_text *current,
+                         bool partial)
+{
+    assert(wsap_lsp_did_change_text(client, uri, current));
+    pump_until(client, &echo->received);
+    yyjson_doc *doc = echo->doc;
+    *echo = (struct change_echo){0};
+    assert(doc);
+    yyjson_val *params = yyjson_obj_get(yyjson_doc_get_root(doc), "params");
+    yyjson_val *edit = yyjson_arr_get_first(yyjson_obj_get(params, "contentChanges"));
+    yyjson_val *range = yyjson_obj_get(edit, "range");
+    yyjson_val *value = yyjson_obj_get(edit, "text");
+    assert(yyjson_is_str(value) && (range != NULL) == partial);
+    uint64_t start = 0, end = editor_text_length(server);
+    if (range) {
+        start = range_offset(server, yyjson_obj_get(range, "start"));
+        end = range_offset(server, yyjson_obj_get(range, "end"));
+    }
+    size_t sent = yyjson_get_len(value);
+    assert(editor_text_replace(server, start, end - start, yyjson_get_str(value), sent));
+    yyjson_doc_free(doc);
+    char *a = editor_text_dup(server, NULL), *b = editor_text_dup(current, NULL);
+    assert(a && b && editor_text_length(server) == editor_text_length(current));
+    assert(!memcmp(a, b, editor_text_length(current)));
+    free(a);
+    free(b);
+    return sent;
+}
+
+static void test_editor_text_sync(const char *self_exe, const char *root)
+{
+    struct change_echo echo = {0};
+    const wsap_lsp_callbacks callbacks = { .on_message = receive_change, .user_data = &echo };
+    const char *args[] = {"--fake-lsp", "--echo-change"};
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2, root, &callbacks, &client));
+    int initialized = 0;
+    assert(wsap_lsp_initialize(client, on_init, &initialized) > 0);
+    pump_until(client, &initialized);
+
+    struct editor_text *text = editor_text_create(), *server = editor_text_create();
+    const char *uri = "file:///project/example.c";
+    const char *seed = "head\r\nword\r\ntail\n\xf0\x9f\x98\x80";
+    assert(text && server && editor_text_set(text, seed, strlen(seed)));
+    assert(editor_text_set(server, seed, strlen(seed)));
+    assert(wsap_lsp_did_open_text(client, uri, "c", text));
+    assert(editor_text_insert(text, 8, "a\nb", 3));
+    assert(wsap_lsp_did_open_text(client, uri, "c", text));
+    check_sync(client, &echo, uri, server, text, true);
+    assert(editor_text_delete(text, 3, 10));
+    check_sync(client, &echo, uri, server, text, true);
+    assert(editor_text_insert(text, editor_text_length(text), "!", 1));
+    check_sync(client, &echo, uri, server, text, true);
+    assert(editor_text_replace(text, editor_text_length(text) - 5, 5, "last", 4));
+    check_sync(client, &echo, uri, server, text, true);
+
+    /* A different buffer can have the same URI and the expected revision. */
+    struct editor_text *other = editor_text_create();
+    assert(other);
+    while (editor_text_revision(other) <= editor_text_revision(text))
+        assert(editor_text_insert(other, 0, "x", 1));
+    check_sync(client, &echo, uri, server, other, false);
+    assert(editor_text_insert(other, 0, "a", 1));
+    assert(editor_text_insert(other, 0, "b", 1));
+    check_sync(client, &echo, uri, server, other, false);
+    assert(editor_text_insert(other, 1, "\r", 1));
+    check_sync(client, &echo, uri, server, other, true);
+    assert(editor_text_delete(other, 1, 1));
+    check_sync(client, &echo, uri, server, other, false);
+    assert(editor_text_delete(other, 0, editor_text_length(other)));
+    check_sync(client, &echo, uri, server, other, true);
+    char wide[8192];
+    memset(wide, 'q', sizeof(wide));
+    memcpy(wide + 8, "😀", 4);
+    assert(editor_text_set(other, wide, sizeof(wide)));
+    check_sync(client, &echo, uri, server, other, false);
+    assert(editor_text_insert(other, 7000, "x", 1));
+    assert(check_sync(client, &echo, uri, server, other, true) == 1);
+    assert(editor_text_insert(other, 7001, "ab", 2));
+    assert(check_sync(client, &echo, uri, server, other, true) == 2);
+    assert(editor_text_delete(other, 7002, 1));
+    assert(check_sync(client, &echo, uri, server, other, true) == 0);
+    assert(editor_text_replace(other, 7002, 1, "c", 1));
+    assert(check_sync(client, &echo, uri, server, other, true) == 1);
+    assert(editor_text_insert(other, 7003, "\r\n", 2));
+    check_sync(client, &echo, uri, server, other, true);
+    assert(editor_text_insert(other, 7000, "xyz", 3));
+    assert(check_sync(client, &echo, uri, server, other, true) == 3);
+    assert(editor_text_delete(other, 7006, 1));
+    check_sync(client, &echo, uri, server, other, true);
+    assert(editor_text_insert(other, 7100, "é", 2));
+    check_sync(client, &echo, uri, server, other, true);
+    editor_text_destroy(other);
+    editor_text_destroy(server);
+    editor_text_destroy(text);
+    wsap_lsp_destroy(client);
 }
 
 static void test_markup_contents(const char *self_exe, const char *root)
@@ -542,6 +684,7 @@ int main(int argc, char **argv)
     assert(realpath(argv[0], self_exe) != NULL);
 
     test_uri_conversion();
+    test_editor_text_sync(self_exe, root);
     test_document_highlight_request(self_exe, root, change_log, true);
     test_document_highlight_request(self_exe, root, change_log, false);
     test_markup_contents(self_exe, root);

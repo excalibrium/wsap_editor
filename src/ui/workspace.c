@@ -2164,12 +2164,9 @@ static void editor_on_change_cb(void *ud, wsap_editor_view *ev)
         if (send_primary || send_aux) {
             char *uri = wsap_lsp_path_to_uri(editor_document_path(ev->doc));
             if (uri) {
-                char *all = editor_text_dup(editor_document_text(ev->doc), NULL);
-                if (all) {
-                    if (send_primary) wsap_lsp_did_change(slot->primary, uri, all);
-                    if (send_aux) wsap_lsp_did_change(slot->aux, uri, all);
-                    free(all);
-                }
+                const struct editor_text *text = editor_document_text(ev->doc);
+                if (send_primary) wsap_lsp_did_change_text(slot->primary, uri, text);
+                if (send_aux) wsap_lsp_did_change_text(slot->aux, uri, text);
                 free(uri);
             }
         }
@@ -4057,11 +4054,7 @@ static void lsp_send_did_open_for_client(wsap_lsp_client *client,
     }
     char *uri = wsap_lsp_path_to_uri(path);
     if (!uri) return;
-    char *all = editor_text_dup(editor_document_text(tab->editor->doc), NULL);
-    if (all) {
-        wsap_lsp_did_open(client, uri, lid, all);
-        free(all);
-    }
+    wsap_lsp_did_open_text(client, uri, lid, editor_document_text(tab->editor->doc));
     free(uri);
 }
 
