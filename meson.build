@@ -96,6 +96,10 @@ if git2_dep.found()
 endif
 if ts_dep.found()
     feature_defines += ['-DWSAP_HAS_TREE_SITTER=1']
+    if cc.has_function('ts_parser_parse_with_options',
+            prefix: '#include <tree_sitter/api.h>', dependencies: ts_dep)
+        feature_defines += ['-DWSAP_HAS_TS_PROGRESS=1']
+    endif
     feature_deps += [ts_dep]
     if ts_c_dep.found()
         feature_defines += ['-DWSAP_HAS_TS_C=1']

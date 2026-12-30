@@ -170,8 +170,18 @@ enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn);
 void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text);
 
 /* Enables on-demand lexer state for a view that borrows text. This mode
- * persists across cache resets and language changes. */
+ * persists across cache resets and language changes. The view must poll
+ * wsap_syntax_resume() after input pauses if wsap_syntax_pending() is true. */
 void wsap_syntax_enable_interactive(struct wsap_syntax *syn);
+
+/* Reports whether a view needs parser recovery. Returns false for NULL
+ * and when the parser lacks progress callbacks. */
+bool wsap_syntax_pending(const struct wsap_syntax *syn);
+
+/* Starts or polls a worker on the view thread after an input pause. While
+ * recovery is pending, syntax queries use the lexer. Returns true when the
+ * tree replaces the lexer and the view must discard cached tokens and folds. */
+bool wsap_syntax_resume(struct wsap_syntax *syn);
 
 /* Parses len UTF-8 bytes from utf8, using tree-sitter when enabled for the
  * active language and falling back to the built-in lexer otherwise. The call
@@ -209,6 +219,12 @@ size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
  * reset, or destruction invalidates the borrowed entries. */
 struct wsap_syntax_outline wsap_syntax_outline_for_lines(struct wsap_syntax *syn,
                                                          uint32_t first, uint32_t after);
+
+/* Like wsap_syntax_outline_for_lines(), but while a reparse is pending
+ * the gutter may show the last outline shifted to current line positions.
+ * Use the regular query for commands that act on the structure. */
+struct wsap_syntax_outline wsap_syntax_view_outline(struct wsap_syntax *syn,
+                                                    uint32_t first, uint32_t after);
 
 /* Copies up to max_folds fold ranges into out_folds. The first call after a
  * parse of a changed text collects the ranges and symbols. Returns the total

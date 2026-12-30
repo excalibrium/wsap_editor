@@ -65,7 +65,7 @@ On macOS, if a build directory was configured before `wsap_vtcore` LTO was disab
 | `libarchive` | Optional theme downloads and local VSIX snippet import. On macOS, Meson also checks Homebrew’s `libarchive` prefix. |
 | `curl` executable | HTTPS requests for the theme catalogs and remote icon packs |
 | `libpcre2-8`, `libgit2` | Optional regular expression search and Git integration |
-| Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer |
+| Tree-sitter and language grammars | Optional syntax parsing alongside the built-in lexer. With progress callbacks, the editor can interrupt an expensive incremental parse and use the lexer while you type. After 150 ms without edits, a worker parses a snapshot. The editor refreshes highlighting and folds when the result matches the current text. |
 | `libpng`, `libjpeg`, `libwebp` | Optional image previews |
 | `librsvg-2.0`, Cairo | SVG previews and icons. Without these libraries, macOS uses AppKit for built-in icons, SVG icon packs and previews up to 4096 pixels per side. |
 

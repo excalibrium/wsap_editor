@@ -977,7 +977,7 @@ static void ensure_view_outline(wsap_editor_view *view, enum wsap_lang lang,
     /* Keep a margin for scrolling without scanning distant subtrees. */
     first = first > 32 ? first - 32 : 0;
     after = after <= UINT32_MAX - 32 ? after + 32 : UINT32_MAX;
-    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(view->syntax, first, after);
+    struct wsap_syntax_outline outline = wsap_syntax_view_outline(view->syntax, first, after);
     pc->sticky_valid = false;
     pc->fold_start_count = pc->sticky_scope_count = 0;
     pc->outline_after = 0;
@@ -7745,6 +7745,12 @@ row_overlays:
     };
     paint_sticky_scroll(paint, view, th, txt, bounds, gl, lh, tab_sz, doc_rev);
     draw_minimap(paint, view, th, bounds, txt, total_lines, doc_rev);
+    if (!view->structure_deferred && wsap_syntax_pending(view->syntax)) {
+        /* A line count change already refreshed the gutter. The syntax
+         * tree may still need work once the user pauses. */
+        view->structure_deferred = true;
+        view->structure_due_ms = 0u;
+    }
     draw_overlay_scrollbars(paint, view, th, bounds, txt, total_lines);
     draw_vim_command_bar(paint, view, th, bounds, content_right, lh);
 
@@ -8731,10 +8737,16 @@ static uint64_t editor_tick(wui_tk_widget *widget, uint64_t now_ms)
         if (view->structure_due_ms == 0u) {
             view->structure_due_ms = now_ms + 150u;
         } else if (now_ms >= view->structure_due_ms) {
-            view->structure_deferred = false;
-            view->paint_cache->structure_rev = UINT64_MAX;
-            view->paint_cache->batch_valid = false;
-            wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            if (wsap_syntax_resume(view->syntax))
+                wsap_editor_view_reparse(view, true);
+            if (wsap_syntax_pending(view->syntax)) {
+                view->structure_due_ms = now_ms + 16u;
+            } else {
+                view->structure_deferred = false;
+                view->paint_cache->structure_rev = UINT64_MAX;
+                view->paint_cache->batch_valid = false;
+                wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+            }
         }
     }
     notify_caret_line_if_changed(view);

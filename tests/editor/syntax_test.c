@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "editor/syntax.h"
 #include "editor/text.h"
@@ -1077,6 +1078,70 @@ static void test_lexer_prefix(void)
     editor_text_destroy(text);
 }
 
+static void test_interactive_recovery(void)
+{
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    struct editor_text *text = editor_text_create();
+    struct wsap_syntax_change ch;
+    assert(syn && text && !wsap_syntax_pending(NULL) && !wsap_syntax_resume(NULL));
+    wsap_syntax_enable_interactive(syn);
+    wsap_syntax_bind(syn, text);
+    const char line[] = "int f(int a) { return a; }\n";
+    for (int i = 0; i < 1000; ++i)
+        assert(editor_text_insert(text, editor_text_length(text), line, sizeof(line) - 1));
+    check_c_document(syn, text);
+    assert(!wsap_syntax_pending(syn) && !wsap_syntax_resume(syn));
+    uint64_t rev = editor_text_revision(text);
+    assert(editor_text_insert(text, 0, "\n", 1));
+    bool incremental = wsap_syntax_changed_lines(syn, rev, &ch);
+#if defined(WSAP_HAS_TS_PROGRESS) && defined(WSAP_HAS_TS_C)
+    assert(!incremental && wsap_syntax_pending(syn));
+    assert(!wsap_syntax_resume(syn));
+
+    /* Change text before the snapshot can be adopted. The fallback lexer
+     * has to find a comment that starts outside the requested rows. */
+    rev = editor_text_revision(text);
+    assert(editor_text_insert(text, 0, "/*", 2));
+    assert(!wsap_syntax_resume(syn));
+    assert(wsap_syntax_changed_lines(syn, rev, &ch));
+    check_comment_line(syn, text, 51, true);
+    rev = editor_text_revision(text);
+    struct editor_line info;
+    assert(editor_text_line(text, 51, &info));
+    assert(editor_text_insert(text, info.start, "*/\n", 3));
+    assert(wsap_syntax_changed_lines(syn, rev, &ch));
+    check_comment_line(syn, text, 52, false);
+    bool restored = false;
+    for (int i = 0; !restored && i < 5000; ++i) {
+        restored = wsap_syntax_resume(syn);
+        if (!restored) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(restored && !wsap_syntax_pending(syn) && !wsap_syntax_resume(syn));
+    assert(!wsap_syntax_changed_lines(syn, rev, &ch));
+#else
+    (void)incremental;
+    assert(!wsap_syntax_pending(syn));
+#endif
+    check_c_document(syn, text);
+
+    /* Dropping an inactive tab's cache can race a worker finishing. */
+    rev = editor_text_revision(text);
+    assert(editor_text_insert(text, 0, "{", 1));
+    wsap_syntax_changed_lines(syn, rev, &ch);
+    wsap_syntax_resume(syn);
+    wsap_syntax_clear_cache(syn);
+    assert(!wsap_syntax_pending(syn) && wsap_syntax_cache_size(syn) == 0);
+    check_c_document(syn, text);
+    rev = editor_text_revision(text);
+    assert(editor_text_insert(text, 0, "\n", 1));
+    wsap_syntax_changed_lines(syn, rev, &ch);
+    wsap_syntax_resume(syn);
+    wsap_syntax_set_lang(syn, WSAP_LANG_PLAIN);
+    assert(!wsap_syntax_pending(syn) && !wsap_syntax_resume(syn));
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
 static void test_cache_rebuild(void)
 {
     const char *src = "int f(void) {\n  return 42;\n}\n";
@@ -1364,6 +1429,7 @@ int main(void)
     test_edits_match_new_parse();
     test_cache_rebuild();
     test_lexer_prefix();
+    test_interactive_recovery();
     test_content_edits();
     test_local_function_edits();
     test_local_statement_edits();

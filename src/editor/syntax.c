@@ -9,6 +9,10 @@
 
 #ifdef WSAP_HAS_TREE_SITTER
 #include <tree_sitter/api.h>
+#ifdef WSAP_HAS_TS_PROGRESS
+#include <pthread.h>
+#include <stdatomic.h>
+#endif
 #ifdef WSAP_HAS_TS_C
 #include <tree_sitter/tree-sitter-c.h>
 #endif
@@ -55,6 +59,8 @@ struct wsap_syntax {
 #ifdef WSAP_HAS_TREE_SITTER
     TSParser *parser;
     TSTree *tree;
+    TSTree *pending;
+    struct ts_recovery *job;
     TSTree *function;
     uint32_t function_start;
     struct ts_role *roles;
@@ -3927,7 +3933,7 @@ static bool ts_add_symbol(struct wsap_syntax *syn, TSNode node, uint8_t kind, ui
     } else if (syn->lang == WSAP_LANG_LUA) {
         name = ts_node_child_by_field_name(node, "name", 4);
     }
-    if (ts_node_is_null(name)) return false;
+    if (ts_node_is_null(name) || (syn->pending && ts_node_has_changes(name))) return false;
     uint32_t start = ts_node_start_byte(name);
     uint32_t end = ts_node_end_byte(name);
     if (end > syn->len || end <= start) return false;
@@ -4231,7 +4237,8 @@ static bool ts_node_is_symbol_node(enum wsap_lang lang, TSNode node)
 
 static bool ensure_parsed(struct wsap_syntax *syn);
 
-static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t after)
+static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t after,
+                            bool preview)
 {
     syn->structure_valid = true;
     syn->fold_count = syn->sym_count = 0;
@@ -4242,15 +4249,16 @@ static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t af
         }
     }
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->tree) {
+    TSTree *tree = preview && syn->pending ? syn->pending : syn->tree;
+    if (tree) {
         ts_init_roles(syn);
-        TSNode root = ts_tree_root_node(syn->tree);
+        TSNode root = ts_tree_root_node(tree);
         TSTreeCursor cur = ts_tree_cursor_new(root);
         /* An end at column zero still covers that line. Seek to the
          * preceding newline to include its enclosing nodes. */
         uint32_t begin = first ? syntax_line_start(syn, first) - 1 : 0;
         uint32_t end = after < syn->line_count ? syntax_line_start(syn, after) : 0;
-        syn->structure_valid = !begin && !end;
+        syn->structure_valid = !begin && !end && !syn->pending;
         ts_collect_folds_and_symbols(syn, &cur, root, 0, 0, begin, end);
         ts_tree_cursor_delete(&cur);
         return;
@@ -4258,6 +4266,7 @@ static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t af
 #else
     (void)first;
     (void)after;
+    (void)preview;
 #endif
     if (!ensure_line_states(syn, (uint32_t)syn->line_count)) {
         syn->structure_valid = false;
@@ -4266,18 +4275,165 @@ static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t af
     extract_lexer_folds_and_symbols(syn);
 }
 
-struct wsap_syntax_outline wsap_syntax_outline_for_lines(struct wsap_syntax *syn,
-                                                         uint32_t first, uint32_t after)
+static struct wsap_syntax_outline query_outline(struct wsap_syntax *syn, uint32_t first,
+                                                uint32_t after, bool preview)
 {
     if (!syn || first >= after || !ensure_parsed(syn) || first >= syn->line_count)
         return (struct wsap_syntax_outline){0};
     if (!syn->structure_valid)
-        collect_outline(syn, first, after);
+        collect_outline(syn, first, after, preview);
     return (struct wsap_syntax_outline){
         .folds = syn->folds, .fold_count = syn->fold_count,
         .symbols = syn->symbols, .symbol_count = syn->sym_count,
     };
 }
+
+struct wsap_syntax_outline wsap_syntax_outline_for_lines(struct wsap_syntax *syn,
+                                                         uint32_t first, uint32_t after)
+{
+    return query_outline(syn, first, after, false);
+}
+
+struct wsap_syntax_outline wsap_syntax_view_outline(struct wsap_syntax *syn,
+                                                    uint32_t first, uint32_t after)
+{
+    return query_outline(syn, first, after, true);
+}
+
+#ifdef WSAP_HAS_TREE_SITTER
+#ifdef WSAP_HAS_TS_PROGRESS
+/* Count parser checkpoints so ordinary edits need no clock reads. */
+static bool ts_slice_done(TSParseState *state)
+{
+    unsigned *left = state->payload;
+    return --*left == 0;
+}
+#endif
+
+static TSTree *ts_parse_document(struct wsap_syntax *syn, TSTree *previous, bool limit)
+{
+    struct ts_reader reader;
+    reader.source = syn->source;
+    TSInput input = {.payload = &reader, .read = ts_read_span, .encoding = TSInputEncodingUTF8};
+#ifdef WSAP_HAS_TS_PROGRESS
+    if (limit && previous && syn->interactive) {
+        /* Four checkpoints leave short incremental edits synchronous. The
+         * callback frequency depends on the parser and the input. */
+        unsigned checkpoints = 4;
+        TSParseOptions opts = {.payload = &checkpoints, .progress_callback = ts_slice_done};
+        TSTree *tree = ts_parser_parse_with_options(syn->parser, previous, input, opts);
+        if (!tree) ts_parser_reset(syn->parser);
+        return tree;
+    }
+#else
+    (void)limit;
+#endif
+    return ts_parser_parse(syn->parser, previous, input);
+}
+#endif
+
+#ifdef WSAP_HAS_TS_PROGRESS
+/* Transfer the entire old tree to the worker. Even a shallow copy shares
+ * nodes with the original. Only the UI thread touches the edit list, which
+ * brings the returned tree up to date if input interrupts the worker. */
+struct ts_recovery {
+    pthread_t thread;
+    atomic_bool cancel;
+    atomic_bool done;
+    const TSLanguage *lang;
+    TSTree *tree;
+    char *text;
+    uint32_t len;
+    uint32_t nodes;
+    TSInputEdit *edits;
+    size_t count, cap;
+    bool restart;
+};
+
+static const char *ts_snapshot_read(void *payload, uint32_t offset, TSPoint pos, uint32_t *len)
+{
+    const struct ts_recovery *job = payload;
+    (void)pos;
+    *len = offset < job->len ? job->len - offset : 0;
+    return *len ? job->text + offset : NULL;
+}
+
+static bool ts_cancel_recovery(TSParseState *state)
+{
+    struct ts_recovery *job = state->payload;
+    return atomic_load_explicit(&job->cancel, memory_order_relaxed);
+}
+
+static void *ts_recover(void *arg)
+{
+    struct ts_recovery *job = arg;
+    TSParser *parser = ts_parser_new();
+    TSTree *result = NULL;
+    if (parser && ts_parser_set_language(parser, job->lang)) {
+        TSInput input = {.payload = job, .read = ts_snapshot_read, .encoding = TSInputEncodingUTF8};
+        TSParseOptions opts = {.payload = job, .progress_callback = ts_cancel_recovery};
+        result = ts_parser_parse_with_options(parser, job->tree, input, opts);
+    }
+    if (parser) ts_parser_delete(parser);
+    if (result || !atomic_load_explicit(&job->cancel, memory_order_relaxed)) {
+        ts_tree_delete(job->tree);
+        job->tree = result;
+    }
+    free(job->text);
+    atomic_store_explicit(&job->done, true, memory_order_release);
+    return NULL;
+}
+
+static bool ts_start_recovery(struct wsap_syntax *syn)
+{
+    struct ts_recovery *job = calloc(1, sizeof(*job));
+    if (!job) return false;
+    atomic_init(&job->cancel, false);
+    atomic_init(&job->done, false);
+    job->len = (uint32_t)syn->len;
+    job->lang = ts_parser_language(syn->parser);
+    job->text = editor_text_dup(syn->source, NULL);
+    job->tree = syn->pending;
+    if (job->tree) job->nodes = ts_node_descendant_count(ts_tree_root_node(job->tree));
+    if (!job->text || pthread_create(&job->thread, NULL, ts_recover, job) != 0) {
+        free(job->text);
+        free(job);
+        return false;
+    }
+    syn->pending = NULL;
+    syn->job = job;
+    return true;
+}
+
+static void ts_interrupt(struct ts_recovery *job, TSInputEdit edit)
+{
+    atomic_store_explicit(&job->cancel, true, memory_order_relaxed);
+    if (job->restart) return;
+    if (wsap_array_grow((void **)&job->edits, &job->cap, job->count + 1, sizeof(edit)))
+        job->edits[job->count++] = edit;
+    else
+        job->restart = true;
+}
+
+static bool ts_finish_recovery(struct wsap_syntax *syn, bool discard)
+{
+    struct ts_recovery *job = syn->job;
+    if (discard) atomic_store_explicit(&job->cancel, true, memory_order_relaxed);
+    pthread_join(job->thread, NULL);
+    if (discard || job->restart) {
+        ts_tree_delete(job->tree);
+    } else if (job->tree) {
+        for (size_t i = 0; i < job->count; ++i)
+            ts_tree_edit(job->tree, job->edits + i);
+        syn->pending = job->tree;
+    }
+    bool current = !atomic_load_explicit(&job->cancel, memory_order_relaxed);
+    free(job->edits);
+    free(job);
+    syn->job = NULL;
+    return current;
+}
+#endif
 
 /* --- Public lifecycle and parse API --- */
 
@@ -4300,11 +4456,19 @@ uint64_t wsap_syntax_cache_size(const struct wsap_syntax *syn)
 #ifdef WSAP_HAS_TREE_SITTER
     /* Tree-sitter exposes node counts and keeps allocator sizes private.
      * A representative C tree consumes about 96 bytes per node. */
-    if (syn->tree)
-        bytes += UINT64_C(96) * ts_node_descendant_count(ts_tree_root_node(syn->tree));
+    TSTree *tree = syn->tree ? syn->tree : syn->pending;
+    if (tree)
+        bytes += UINT64_C(96) * ts_node_descendant_count(ts_tree_root_node(tree));
     if (syn->function)
         bytes += UINT64_C(96) * ts_node_descendant_count(ts_tree_root_node(syn->function));
     bytes += syn->role_count * sizeof(*syn->roles);
+#ifdef WSAP_HAS_TS_PROGRESS
+    if (syn->job) {
+        const struct ts_recovery *job = syn->job;
+        bytes += sizeof(*job) + job->cap * sizeof(*job->edits) + UINT64_C(96) * job->nodes;
+        if (!atomic_load_explicit(&job->done, memory_order_acquire)) bytes += job->len;
+    }
+#endif
 #endif
     return bytes;
 }
@@ -4313,7 +4477,11 @@ void wsap_syntax_clear_cache(struct wsap_syntax *syn)
 {
     if (!syn) return;
 #ifdef WSAP_HAS_TREE_SITTER
+#ifdef WSAP_HAS_TS_PROGRESS
+    if (syn->job) ts_finish_recovery(syn, true);
+#endif
     ts_tree_delete(syn->tree);
+    ts_tree_delete(syn->pending);
     ts_tree_delete(syn->function);
     if (syn->parser) ts_parser_delete(syn->parser);
     free(syn->roles);
@@ -4361,6 +4529,45 @@ void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text)
 void wsap_syntax_enable_interactive(struct wsap_syntax *syn)
 {
     if (syn) syn->interactive = true;
+}
+
+bool wsap_syntax_pending(const struct wsap_syntax *syn)
+{
+#ifdef WSAP_HAS_TS_PROGRESS
+    return syn && (syn->pending || syn->job);
+#else
+    (void)syn;
+    return false;
+#endif
+}
+
+bool wsap_syntax_resume(struct wsap_syntax *syn)
+{
+#ifdef WSAP_HAS_TS_PROGRESS
+    if (!wsap_syntax_pending(syn) || syn->revision != editor_text_revision(syn->source))
+        return false;
+    bool current = false;
+    if (syn->job) {
+        if (!atomic_load_explicit(&syn->job->done, memory_order_acquire)) return false;
+        current = ts_finish_recovery(syn, false);
+    }
+    if (!current) {
+        if (ts_start_recovery(syn)) return false;
+        /* If a worker cannot start, finish on the caller's idle tick. */
+        syn->tree = ts_parse_document(syn, syn->pending, false);
+        ts_tree_delete(syn->pending);
+    } else {
+        syn->tree = syn->pending;
+    }
+    syn->pending = NULL;
+    if (!syn->tree) return false;
+    syn->structure_valid = syn->incremental = false;
+    syn->state_count = 0;
+    return true;
+#else
+    (void)syn;
+    return false;
+#endif
 }
 
 /* Rows in the unchanged suffix shift by exactly the line count delta.
@@ -4424,7 +4631,15 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
         TSTree *previous = syn->function;
         syn->function = NULL;
         bool shifted = false;
-        if (syn->tree && change) {
+#ifdef WSAP_HAS_TS_PROGRESS
+        if (syn->job && (!change || atomic_load_explicit(&syn->job->done, memory_order_acquire)))
+            ts_finish_recovery(syn, !change);
+#endif
+        if (!change) {
+            ts_tree_delete(syn->pending);
+            syn->pending = NULL;
+        }
+        if (change && (syn->tree || wsap_syntax_pending(syn))) {
             uint64_t old_col = change->removed_tail;
             if (change->old_end - change->start == change->removed_tail)
                 old_col += start_col;
@@ -4436,6 +4651,16 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
                 .old_end_point = {(uint32_t)(lines.old_after - 1), (uint32_t)old_col},
                 .new_end_point = {last, (uint32_t)end_col},
             };
+#ifdef WSAP_HAS_TS_PROGRESS
+            if (syn->job) {
+                ts_interrupt(syn->job, edit);
+                goto lexer;
+            }
+#endif
+            if (syn->pending) {
+                ts_tree_edit(syn->pending, &edit);
+                goto lexer;
+            }
             enum ts_edit_kind kind = ts_classify_edit(syn, &edit);
             ts_tree_edit(syn->tree, &edit);
             shifted = kind == TS_SHIFT_CONTENT ||
@@ -4443,12 +4668,13 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
         }
         ts_tree_delete(previous);
         if (shifted) return true;
-        struct ts_reader reader;
-        reader.source = syn->source;
-        TSInput input = {
-            .payload = &reader, .read = ts_read_span, .encoding = TSInputEncodingUTF8,
-        };
-        TSTree *next = ts_parser_parse(syn->parser, change ? syn->tree : NULL, input);
+        TSTree *next = ts_parse_document(syn, change ? syn->tree : NULL, syn->incremental);
+#ifdef WSAP_HAS_TS_PROGRESS
+        if (!next && syn->incremental && syn->tree && syn->interactive) {
+            syn->pending = syn->tree;
+            syn->tree = NULL;
+        }
+#endif
         if (syn->incremental && syn->tree && next) {
             /* A changed parent can affect identifiers outside the edited
              * bytes. Keep the byte edit too, even for identical node types. */
@@ -4471,6 +4697,7 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
             return true;
         }
     }
+lexer:
 #else
     (void)end_col;
 #endif

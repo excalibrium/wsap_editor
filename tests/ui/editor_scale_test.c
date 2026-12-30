@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <wui_tk/dpi.h>
 #include <wui_tk/font.h>
@@ -969,6 +970,41 @@ static void check_minimap_columns(wui_tk_font_session *fonts)
     wsap_editor_view_destroy(&view);
 }
 
+#if defined(WSAP_HAS_TS_PROGRESS) && defined(WSAP_HAS_TS_C)
+static void check_syntax_recovery(wui_tk_font_session *fonts)
+{
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, NULL, fonts, 14));
+    wsap_editor_view_set_lang(&view, WSAP_LANG_C);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1024, 640));
+    const char line[] = "int f(int x) { return x; }\n";
+    for (int i = 0; i < 1000; ++i)
+        assert(editor_document_insert(view.doc, (sizeof(line) - 1) * i, line, sizeof(line) - 1));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(editor_document_insert(view.doc, 0, "\n", 1));
+    wui_tk_widget_invalidate_flags(&view.widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.structure_deferred && wsap_syntax_pending(view.syntax));
+    wui_tk_surface_tick(&surface, 1000u);
+    wui_tk_surface_tick(&surface, 1149u);
+    assert(view.structure_deferred && wsap_syntax_pending(view.syntax));
+    for (int i = 0; view.structure_deferred && i < 5000; ++i) {
+        wui_tk_surface_tick(&surface, 1150u + 17u * i);
+        if (view.structure_deferred) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(!view.structure_deferred && !wsap_syntax_pending(view.syntax));
+    check_repaint(&view, &surface);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+#endif
+
 static void check_paint_optimizations(wui_tk_font_session *fonts)
 {
     /* Build a >20 KiB indented C source document so minimap, indent guides, space dots,
@@ -1299,6 +1335,9 @@ int main(void)
     check_single_row_edits(fonts);
     check_minimap_columns(fonts);
     check_paint_optimizations(fonts);
+#if defined(WSAP_HAS_TS_PROGRESS) && defined(WSAP_HAS_TS_C)
+    check_syntax_recovery(fonts);
+#endif
     wui_tk_font_done_session(fonts);
     return 0;
 }
