@@ -2,6 +2,7 @@ ide_src = files(
     'actions.c',
     'config_file.c',
     'dap.c',
+    'diff.c',
     'git.c',
     'icon_pack.c',
     'keymap.c',

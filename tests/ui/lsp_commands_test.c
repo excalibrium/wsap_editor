@@ -129,8 +129,14 @@ static int fake_action_server(const char *name)
             printf("Content-Length: %d\r\n\r\n%s", n, reply);
             fflush(stdout);
         } else if (id && strstr(body, "\"textDocument/codeAction\"")) {
-            char reply[256], action[128] = "";
-            if (strcmp(name, "none") != 0) {
+            char reply[2 * PATH_MAX + 512], action[2 * PATH_MAX + 384] = "";
+            if (!strncmp(name, "file://", 7u)) {
+                /* An action that inserts a line in two files of a folder. */
+                static const char edit[] = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                    "\"end\":{\"line\":0,\"character\":0}},\"newText\":\"// new\\n\"}]";
+                snprintf(action, sizeof(action), "{\"title\":\"both\",\"edit\":{\"changes\":{"
+                         "\"%s/actions.c\":%s,\"%s/closed.c\":%s}}}", name, edit, name, edit);
+            } else if (strcmp(name, "none") != 0) {
                 snprintf(action, sizeof(action), "{\"title\":\"%s\",\"kind\":\"quickfix\"}", name);
             }
             int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[%s]}",
@@ -1241,6 +1247,71 @@ static void test_code_actions_of_both_servers(const char *root, const char *self
     wsap_ide_destroy(&ide);
 }
 
+/* The preview shows what an action would do to open and closed files, without
+ * changing them. Accepting the action then makes the same change. */
+static void test_code_action_preview(const char *root, const char *self_exe)
+{
+    char open_path[PATH_MAX], closed_path[PATH_MAX];
+    test_path_join(open_path, sizeof(open_path), root, "actions.c");
+    test_path_join(closed_path, sizeof(closed_path), root, "closed.c");
+    test_write_string(open_path, "int a;\n");
+    test_write_string(closed_path, "int b;\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_project_add_root(ide.project, root));
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    assert(wsap_ide_open_file(&ide, open_path, 1u, 1u));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    /* Unsaved text counts, because the action applies to it. */
+    wsap_editor_view_insert_text(ev, "/* x */ ", 8u);
+
+    char *folder = wsap_lsp_path_to_uri(root);
+    const char *args[] = { "--fake-actions", folder };
+    wsap_lsp_client *client = NULL;
+    assert(folder && wsap_lsp_start(self_exe, args, 2u, root, NULL, &client));
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_TOGGLE_CODE_ACTIONS, NULL));
+    pump(client, 1);
+    assert(ev->popup_visible);
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+
+    static const struct { enum wsap_row_kind kind; const char *text; } expected[] = {
+        { WSAP_ROW_HEADER, "actions.c" }, { WSAP_ROW_ADDED, "// new" }, { WSAP_ROW_CONTEXT, "/* x */ int a;" },
+        { WSAP_ROW_HEADER, "closed.c" }, { WSAP_ROW_ADDED, "// new" }, { WSAP_ROW_CONTEXT, "int b;" },
+    };
+    const struct wsap_change_preview *changes = &ev->item_preview.changes;
+    assert(ev->item_preview.rect.width && changes->count == sizeof(expected) / sizeof(expected[0]));
+    for (size_t i = 0u; i < changes->count; i++)
+        assert(changes->rows[i].kind == expected[i].kind && !strcmp(changes->rows[i].text, expected[i].text));
+    char *text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    char *closed = read_file_text(closed_path);
+    assert(!strcmp(text, "/* x */ int a;\n") && !strcmp(closed, "int b;\n"));
+    free(text);
+    free(closed);
+
+    assert(wsap_editor_view_popup_accept(ev, false));
+    text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    closed = read_file_text(closed_path);
+    assert(!strcmp(text, "// new\n/* x */ int a;\n") && !strcmp(closed, "// new\nint b;\n"));
+    free(text);
+    free(closed);
+    free(folder);
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "--fake-actions") == 0) {
@@ -1256,6 +1327,7 @@ int main(int argc, char **argv)
     char self_exe[PATH_MAX];
     assert(realpath(argv[0], self_exe) != NULL);
 
+    test_code_action_preview(root, self_exe);
     test_call_preview(root, self_exe, true);
     test_call_preview(root, self_exe, false);
     test_highlighted_command_scale();

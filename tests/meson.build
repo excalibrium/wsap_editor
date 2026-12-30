@@ -31,6 +31,7 @@ endforeach
 
 ide_test_src = files(
     'ide/action_coverage_test.c',
+    'ide/diff_test.c',
     'ide/git_test.c',
     'ide/icon_pack_test.c',
     'ide/keymap_test.c',

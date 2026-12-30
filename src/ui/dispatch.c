@@ -1043,6 +1043,9 @@ bool wsap_dispatch_apply_lsp_edits(wsap_ide *ide, wsap_editor_view *ev,
     return true;
 }
 
+/* Files of one action that the preview shows. */
+#define WSAP_PREVIEW_FILE_LIMIT 20u
+
 typedef struct grouped_file_edits {
     char *path;
     wsap_lsp_text_edit *edits;
@@ -1059,26 +1062,15 @@ static void free_grouped_file_edits(grouped_file_edits *groups, size_t gcount)
     free(groups);
 }
 
-static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *we)
+/* Collects the edits of each file, so duplicate entries in changes and
+ * documentChanges resolve offsets against the same original text. Skips an entry
+ * without a usable path and counts it in failed. Returns NULL on allocation failure. */
+static grouped_file_edits *group_workspace_edit(const wsap_lsp_workspace_edit *we,
+                                                size_t *out_count, size_t *failed)
 {
-    if (!ide || !we || we->entry_count == 0u || !we->entries) {
-        if (ide) {
-            wsap_ide_show_toast(ide, "No edits to apply", NULL);
-        }
-        return;
-    }
-
-    /* Group entries by resolved file path so duplicate entries in changes and
-     * documentChanges resolve offsets against the same original snapshot. */
     grouped_file_edits *groups = calloc(we->entry_count, sizeof(*groups));
-    if (!groups) {
-        wsap_ide_show_toast(ide, "LSP edit failed (out of memory)", NULL);
-        return;
-    }
     size_t gcount = 0u;
-    size_t failed_files = 0u;
-
-    for (size_t i = 0u; i < we->entry_count; i++) {
+    for (size_t i = 0u; groups && i < we->entry_count; i++) {
         const wsap_lsp_workspace_edit_entry *ent = &we->entries[i];
         if (!ent->uri || ent->edit_count == 0u || !ent->edits) {
             continue;
@@ -1086,7 +1078,7 @@ static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *w
         char *path = wsap_lsp_uri_to_path(ent->uri);
         if (!path || !path[0]) {
             free(path);
-            failed_files++;
+            (*failed)++;
             continue;
         }
         grouped_file_edits *g = NULL;
@@ -1110,7 +1102,7 @@ static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *w
             }
             wsap_lsp_text_edit *grown = realloc(g->edits, ncap * sizeof(*grown));
             if (!grown) {
-                failed_files++;
+                (*failed)++;
                 continue;
             }
             g->edits = grown;
@@ -1118,6 +1110,86 @@ static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *w
         }
         memcpy(g->edits + g->count, ent->edits, ent->edit_count * sizeof(*g->edits));
         g->count += ent->edit_count;
+    }
+    *out_count = gcount;
+    return groups;
+}
+
+/* Previews one file by applying its edits to a copy. */
+static bool preview_file_edits(wsap_ide *ide, const wsap_editor_view *active, const grouped_file_edits *g,
+                               bool only_file, struct wsap_change_preview *out)
+{
+    bool conflict = false;
+    wsap_tab *tab = wsap_ide_find_editor_tab(ide, g->path, &conflict);
+    struct editor_document *file = tab ? NULL : editor_document_create();
+    if (!tab && (!file || !editor_document_open(file, g->path))) {
+        editor_document_destroy(file);
+        return false;
+    }
+    size_t before_len = 0u, after_len = 0u;
+    char *before = editor_text_dup(editor_document_text(tab ? tab->editor->doc : file), &before_len);
+    editor_document_destroy(file);
+    struct editor_document *copy = before ? editor_document_create_snapshot(before, before_len) : NULL;
+    char *after = copy && apply_edits_to_document(copy, NULL, g->edits, g->count)
+        ? editor_text_dup(editor_document_text(copy), &after_len) : NULL;
+    editor_document_destroy(copy);
+    if (!after) {
+        free(before);
+        return false;
+    }
+    bool here = tab && tab->editor == active;
+    enum wsap_lang lang = tab && tab->editor->syntax ? wsap_syntax_lang(tab->editor->syntax)
+                                                     : wsap_lang_detect(g->path, NULL);
+    const char *name = here && only_file ? NULL
+        : wsap_project_relative_path(ide->project, g->path, g->path);
+    return wsap_change_preview_add_file(out, name, before, before_len, after, after_len, lang,
+                                        active->tab_size);
+}
+
+static void preview_code_action_cb(void *ud, const struct wsap_popup_item *item,
+                                   struct wsap_change_preview *out)
+{
+    wsap_ide *ide = ud;
+    dispatch_state *slot = dispatch_cache_for(ide);
+    const wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    if (!slot || !ev || item->user_index < 0 || (size_t)item->user_index >= slot->ca_count) return;
+    const wsap_lsp_workspace_edit *edit = &slot->ca_edits[item->user_index];
+    size_t count = 0u, failed = 0u;
+    grouped_file_edits *groups = edit->entry_count ? group_workspace_edit(edit, &count, &failed) : NULL;
+    if (!count) {
+        wsap_change_preview_add_row(out, WSAP_ROW_NOTE, "The language server sent no changes to preview.");
+    }
+    for (size_t i = 0u; i < count; i++) {
+        if (i == WSAP_PREVIEW_FILE_LIMIT) {
+            char text[64];
+            snprintf(text, sizeof(text), "%zu more files", count - i);
+            wsap_change_preview_add_row(out, WSAP_ROW_NOTE, text);
+            break;
+        }
+        if (preview_file_edits(ide, ev, &groups[i], count == 1u, out)) continue;
+        char text[PATH_MAX + 32];
+        snprintf(text, sizeof(text), "Cannot preview %s",
+                 wsap_project_relative_path(ide->project, groups[i].path, groups[i].path));
+        wsap_change_preview_add_row(out, WSAP_ROW_NOTE, text);
+    }
+    free_grouped_file_edits(groups, count);
+}
+
+static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *we)
+{
+    if (!ide || !we || we->entry_count == 0u || !we->entries) {
+        if (ide) {
+            wsap_ide_show_toast(ide, "No edits to apply", NULL);
+        }
+        return;
+    }
+
+    size_t gcount = 0u;
+    size_t failed_files = 0u;
+    grouped_file_edits *groups = group_workspace_edit(we, &gcount, &failed_files);
+    if (!groups) {
+        wsap_ide_show_toast(ide, "LSP edit failed (out of memory)", NULL);
+        return;
     }
 
     size_t applied_edits = 0u;
@@ -1509,6 +1581,7 @@ static void append_code_actions(wsap_ide *ide, dispatch_state *slot, wsap_editor
     }
     slot->ca_count = count;
     wsap_editor_view_show_items(ev, WSAP_POPUP_CODE_ACTIONS, items, count, popup_accept_cb, ide);
+    wsap_editor_view_set_item_preview(ev, preview_code_action_cb, ide);
     ev->popup_selected = selected;
     ev->popup_scroll = scroll;
     free(items);

@@ -3911,7 +3911,8 @@ static bool popup_contains(const wsap_editor_view *view, wui_tk_vec2i local_pos)
 {
     if (!view->popup_visible || !view->popup_rect_valid) return false;
     if (view->debug_hover_active || view->popup_mode != WSAP_POPUP_TEXT) {
-        return wui_tk_rect2i_contains(view->popup_rect, local_pos);
+        return wui_tk_rect2i_contains(view->popup_rect, local_pos) ||
+               wui_tk_rect2i_contains(view->item_preview.rect, local_pos);
     }
     return popup_card_at(view, local_pos) != NULL;
 }
@@ -4053,6 +4054,8 @@ static bool point_in_popup_or_bridge(const wsap_editor_view *view, wui_tk_vec2i 
 #define WSAP_POPUP_LIST_MAX_VIS 10u
 #define WSAP_POPUP_LIST_MIN_W 240
 #define WSAP_POPUP_LIST_MAX_W 460
+#define WSAP_ITEM_PREVIEW_MIN_W 240
+#define WSAP_ITEM_PREVIEW_MAX_ROWS 24
 #define WSAP_DRAG_AUTOSCROLL_MS 45u
 #define WSAP_BRACKET_SCAN_WINDOW 65536u
 
@@ -4463,8 +4466,16 @@ static bool is_offset_in_comment_or_string(const wsap_editor_view *view,
     return false;
 }
 
+static void clear_item_preview(struct wsap_item_preview *preview)
+{
+    wsap_change_preview_clear(&preview->changes);
+    free(preview->lines);
+    *preview = (struct wsap_item_preview){ .item = SIZE_MAX };
+}
+
 static void popup_clear_interactive(wsap_editor_view *view)
 {
+    clear_item_preview(&view->item_preview);
     free(view->popup_items);
     free(view->popup_filtered);
     view->popup_items = NULL;
@@ -4604,19 +4615,22 @@ static size_t compute_interactive_popup_rect(wsap_editor_view *view,
         view->popup_scroll_remainder_px = 0;
     }
 
-    int max_pw = editor_px(view, WSAP_POPUP_LIST_MAX_W);
-    max_pw = wui_tk_min_i32(max_pw, bounds.width - 2 * pad);
+    /* An action is a sentence that decides what happens to the code, so the
+     * whole width is available. A completion only needs its name. */
+    bool actions = view->popup_mode == WSAP_POPUP_CODE_ACTIONS;
+    int max_pw = bounds.width - 2 * pad;
+    if (!actions) max_pw = wui_tk_min_i32(max_pw, editor_px(view, WSAP_POPUP_LIST_MAX_W));
 
     float max_row_w = (float)editor_px(view, WSAP_POPUP_LIST_MIN_W);
-    size_t end = view->popup_scroll + vis;
+    size_t end = actions ? count : view->popup_scroll + vis;
     if (end > count) end = count;
-    for (size_t i = view->popup_scroll; i < end; i++) {
+    for (size_t i = actions ? 0u : view->popup_scroll; i < end; i++) {
         const struct wsap_popup_item *it = &view->popup_items[view->popup_filtered[i]];
         float lw = measure_segment_px(view, it->label, strlen(it->label), true, false);
         float dw = it->detail[0]
             ? measure_segment_px(view, it->detail, strlen(it->detail), false, false) + editor_px(view, 20)
             : 0.0f;
-        float tw = lw + dw + editor_px(view, 44);
+        float tw = lw + dw + editor_px(view, 46);
         if (tw > max_row_w) max_row_w = tw;
     }
     int pw = (int)(max_row_w + 0.5f);
@@ -4708,6 +4722,244 @@ static void popup_kind_badge(enum wsap_popup_mode mode, int32_t kind,
     }
 }
 
+/* Returns the end of the characters that fit in max_w from pos, at least one. */
+static size_t fit_text(const wsap_editor_view *view, const char *text, size_t pos, size_t end,
+                       float max_w, bool bold)
+{
+    size_t fit = utf8_next_char(text, end, pos);
+    while (fit < end) {
+        size_t next = utf8_next_char(text, end, fit);
+        if (measure_segment_px(view, text + pos, next - pos, bold, false) > max_w) break;
+        fit = next;
+    }
+    return fit;
+}
+
+static const char *preview_text(const wsap_editor_view *view, uint32_t row, size_t *length)
+{
+    const struct wsap_item_preview *preview = &view->item_preview;
+    const char *text = row == UINT32_MAX ? view->popup_items[preview->item].label
+                                         : preview->changes.rows[row].text;
+    *length = strlen(text);
+    return text;
+}
+
+static bool preview_text_bold(const struct wsap_item_preview *preview, uint32_t row)
+{
+    return row == UINT32_MAX || preview->changes.rows[row].kind == WSAP_ROW_HEADER;
+}
+
+/* Width of the column for the plus and minus signs. */
+static int preview_sign_width(const wsap_editor_view *view)
+{
+    return (view->cell_w > 0 ? view->cell_w : 8) * 2;
+}
+
+static bool wrap_preview_row(wsap_editor_view *view, uint32_t row, float max_w)
+{
+    struct wsap_item_preview *preview = &view->item_preview;
+    size_t length = 0u;
+    const char *text = preview_text(view, row, &length);
+    bool bold = preview_text_bold(preview, row);
+    size_t pos = 0u;
+    do {
+        size_t end = length;
+        if (measure_segment_px(view, text + pos, length - pos, bold, false) > max_w) {
+            end = fit_text(view, text, pos, length, max_w, bold);
+            for (size_t at = end; at > pos + (end - pos) / 2u; at--) {
+                if (text[at - 1u] != ' ') continue;
+                end = at;
+                break;
+            }
+        }
+        if (!pc_grow((void **)&preview->lines, &preview->line_cap, preview->line_count + 1u,
+                     sizeof(*preview->lines))) return false;
+        preview->lines[preview->line_count++] =
+            (struct wsap_preview_line){ row, (uint32_t)pos, (uint32_t)end };
+        pos = end;
+    } while (pos < length);
+    return true;
+}
+
+/* Loads the changes of the selected item, and places them where the most text
+ * is visible with the least wrapping: beside the list, or above or below it. The
+ * line with the caret stays visible. label_w is the room for a title in the list. */
+static void layout_item_preview(wsap_editor_view *view, wui_tk_rect2i bounds, wui_tk_rect2i list,
+                                int anchor_y, int label_w)
+{
+    struct wsap_item_preview *preview = &view->item_preview;
+    if (!preview->load) return;
+    int lh = view->line_h > 0 ? view->line_h : 20;
+    size_t item = view->popup_filtered[view->popup_selected];
+    wui_tk_vec2i space = { bounds.width, bounds.height };
+    if (preview->item != item) {
+        wsap_change_preview_clear(&preview->changes);
+        preview->item = item;
+        preview->scroll_px = 0;
+        preview->scroll_remainder_px = 0.0f;
+        preview->load(preview->ud, &view->popup_items[item], &preview->changes);
+    } else if (preview->line_h == lh && preview->anchor_y == anchor_y && preview->space.x == space.x &&
+               preview->space.y == space.y && wui_tk_rect2i_eq(preview->list, list) &&
+               preview->rect.width) {
+        return;
+    }
+    preview->list = list;
+    preview->space = space;
+    preview->anchor_y = anchor_y;
+    preview->line_h = lh;
+    preview->rect = (wui_tk_rect2i){ 0 };
+    preview->line_count = 0u;
+    if (!preview->changes.count) return;
+
+    const char *title = view->popup_items[item].label;
+    bool clipped = measure_segment_px(view, title, strlen(title), true, false) > (float)label_w;
+    uint32_t first = clipped ? UINT32_MAX : 0u;
+    int gap = editor_px(view, 4), pad_x = editor_px(view, 8), pad_y = editor_px(view, 6);
+    int sign_w = preview_sign_width(view);
+    float widest = 0.0f;
+    for (uint32_t row = first; row != preview->changes.count; row++) {
+        size_t length = 0u;
+        const char *text = preview_text(view, row, &length);
+        float width = measure_segment_px(view, text, length, preview_text_bold(preview, row), false);
+        if (row != UINT32_MAX && preview->changes.rows[row].kind <= WSAP_ROW_REMOVED) width += (float)sign_w;
+        if (width > widest) widest = width;
+    }
+    int least = editor_px(view, WSAP_ITEM_PREVIEW_MIN_W);
+    int natural = wui_tk_max_i32((int)ceilf(widest) + 2 * pad_x, least);
+
+    bool below = list.y > anchor_y;
+    int right_edge = bounds.width - gap, bottom_edge = bounds.height - gap;
+    int side_y = below ? list.y : gap;
+    int side_h = (below ? bottom_edge : list.y + list.height) - side_y;
+    int under_y = below ? list.y + list.height + gap : anchor_y + lh + gap;
+    int over_h = (below ? anchor_y : list.y) - 2 * gap;
+    enum { RIGHT, UNDER, OVER, LEFT };
+    const wui_tk_rect2i areas[] = {
+        [RIGHT] = { list.x + list.width + gap, side_y, right_edge - list.x - list.width - gap, side_h },
+        [UNDER] = { gap, under_y, right_edge - gap, bottom_edge - under_y },
+        [OVER] = { gap, gap, right_edge - gap, over_h },
+        [LEFT] = { gap, side_y, list.x - 2 * gap, side_h },
+    };
+    const wui_tk_rect2i *best = NULL;
+    float best_score = 0.0f;
+    for (size_t i = 0u; i < sizeof(areas) / sizeof(areas[0]); i++) {
+        int width = wui_tk_min_i32(natural, areas[i].width);
+        float text_w = (float)(width - 2 * pad_x);
+        int rows = (areas[i].height - 2 * pad_y) / lh;
+        if (width < least || rows < 1) continue;
+        size_t lines = 0u;
+        for (uint32_t row = first; row != preview->changes.count; row++) {
+            size_t length = 0u;
+            const char *text = preview_text(view, row, &length);
+            float width_px = measure_segment_px(view, text, length, preview_text_bold(preview, row), false);
+            lines += 1u + (size_t)(width_px / (text_w - (float)sign_w));
+        }
+        float score = (float)width / (float)natural;
+        if ((size_t)rows < lines) score *= (float)rows / (float)lines;
+        if (score > best_score * 1.05f) {
+            best = &areas[i];
+            best_score = score;
+        }
+    }
+    if (!best) return;
+
+    int width = wui_tk_min_i32(natural, best->width);
+    for (uint32_t row = first; row != preview->changes.count; row++) {
+        bool code = row != UINT32_MAX && preview->changes.rows[row].kind <= WSAP_ROW_REMOVED;
+        if (!wrap_preview_row(view, row, (float)(width - 2 * pad_x - (code ? sign_w : 0)))) break;
+    }
+    int content = (int)preview->line_count * lh;
+    int rows = wui_tk_min_i32((best->height - 2 * pad_y) / lh, WSAP_ITEM_PREVIEW_MAX_ROWS);
+    int height = wui_tk_min_i32((int)preview->line_count, rows) * lh + 2 * pad_y;
+    /* Stay next to the list on every side. */
+    int x = best == &areas[RIGHT] ? best->x
+          : best == &areas[LEFT] ? best->x + best->width - width
+          : wui_tk_max_i32(gap, wui_tk_min_i32(list.x, right_edge - width));
+    bool upward = best == &areas[OVER] || (!below && best != &areas[UNDER]);
+    int y = upward ? best->y + best->height - height : best->y;
+    preview->rect = (wui_tk_rect2i){ x, y, width, height };
+    preview->scroll_max = wui_tk_max_i32(0, content - (height - 2 * pad_y));
+    preview->scroll_px = (int)wui_tk_scroll_clamp(preview->scroll_px, preview->scroll_max,
+                                                  &preview->scroll_remainder_px);
+}
+
+static void paint_preview_code(wui_tk_paint_context *paint, const wsap_editor_view *view,
+                               const wsap_theme *th, const struct wsap_preview_row *row,
+                               const struct wsap_preview_line *line, int x, int y, int lh)
+{
+    const char *text = row->text;
+    wui_tk_color mark = row->kind == WSAP_ROW_REMOVED ? th->git_deleted : th->git_added;
+    for (size_t i = 0u; i < row->span_count; i++) {
+        uint32_t start = row->spans[i].start > line->start ? row->spans[i].start : line->start;
+        uint32_t end = row->spans[i].end < line->end ? row->spans[i].end : line->end;
+        if (start >= end) continue;
+        float left = measure_segment_px(view, text + line->start, start - line->start, false, false);
+        float width = measure_segment_px(view, text + start, end - start, false, false);
+        wui_tk_paint_rounded_rect(paint, (wui_tk_rect2i){ x + (int)left, y, (int)ceilf(width), lh },
+                                  2, wui_tk_color_scale_alpha(mark, 0.30f));
+    }
+    size_t token = 0u;
+    float left = (float)x;
+    for (uint32_t pos = line->start; pos < line->end;) {
+        while (token < row->token_count && row->tokens[token].start + row->tokens[token].len <= pos) token++;
+        uint32_t end = line->end;
+        size_t kind = WSAP_TOK_DEFAULT;
+        if (token < row->token_count) {
+            const struct wsap_tok *tok = &row->tokens[token];
+            uint32_t edge = tok->start > pos ? tok->start : tok->start + tok->len;
+            if (tok->start <= pos && tok->kind < 20u) kind = tok->kind;
+            if (edge < end) end = edge;
+        }
+        bool italic = kind == WSAP_TOK_COMMENT || kind == WSAP_TOK_EMPHASIS;
+        draw_line_text(paint, view, (int)roundf(left), y, lh, text + pos, end - pos,
+                       th->tok[kind], italic, false);
+        left += measure_segment_px(view, text + pos, end - pos, false, italic);
+        pos = end;
+    }
+}
+
+static void paint_item_preview(wui_tk_paint_context *paint, const wsap_editor_view *view,
+                               const wsap_theme *th)
+{
+    const struct wsap_item_preview *preview = &view->item_preview;
+    wui_tk_rect2i rect = preview->rect;
+    if (rect.width <= 0) return;
+    wui_tk_paint_shadow(paint, rect, 6, 12, wui_tk_rgba(0, 0, 0, 120));
+    wui_tk_paint_rounded_rect(paint, rect, 6, th->elevated);
+    wui_tk_scene_add_rounded_rect_stroke_px(paint->scene, rect, 6, 1, th->border);
+    int lh = preview->line_h, pad_y = editor_px(view, 6);
+    int x = rect.x + editor_px(view, 8), sign_w = preview_sign_width(view);
+    wui_tk_rect2i body = { rect.x + 1, rect.y + pad_y, rect.width - 2, rect.height - 2 * pad_y };
+    wui_tk_paint_push_clip(paint, body);
+    for (size_t i = (size_t)(preview->scroll_px / lh); i < preview->line_count; i++) {
+        const struct wsap_preview_line *line = &preview->lines[i];
+        int y = body.y + (int)i * lh - preview->scroll_px;
+        if (y >= body.y + body.height) break;
+        size_t length = 0u;
+        const char *text = preview_text(view, line->row, &length);
+        const struct wsap_preview_row *row =
+            line->row == UINT32_MAX ? NULL : &preview->changes.rows[line->row];
+        if (!row || row->kind > WSAP_ROW_REMOVED) {
+            bool bold = preview_text_bold(preview, line->row);
+            draw_line_text(paint, view, x, y, lh, text + line->start, line->end - line->start,
+                           bold ? th->fg : th->fg_muted, false, bold);
+            continue;
+        }
+        if (row->kind != WSAP_ROW_CONTEXT) {
+            wui_tk_color color = row->kind == WSAP_ROW_ADDED ? th->git_added : th->git_deleted;
+            wui_tk_paint_rect(paint, (wui_tk_rect2i){ body.x, y, body.width, lh },
+                              wui_tk_color_scale_alpha(color, 0.13f));
+            if (!line->start)
+                draw_line_text(paint, view, x, y, lh, row->kind == WSAP_ROW_ADDED ? "+" : "-", 1u,
+                               color, false, false);
+        }
+        paint_preview_code(paint, view, th, row, line, x + sign_w, y, lh);
+    }
+    wui_tk_paint_pop_clip(paint);
+    wsap_scrollbar_paint(NULL, paint, th, body, false, body.height,
+                         (double)preview->line_count * lh, preview->scroll_px);
+}
+
 static void paint_interactive_popup(wui_tk_paint_context *paint,
                                     wsap_editor_view *view,
                                     const wsap_theme *th,
@@ -4719,7 +4971,10 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
     int row_h = 0;
     size_t vis = compute_interactive_popup_rect(view, bounds, anchor_x, anchor_y, &pr, &row_h);
     if (!wui_tk_rect2i_eq(view->popup_rect, pr)) view->popup_hover_valid = false;
-    if (!vis) return;
+    if (!vis) {
+        view->item_preview.rect = (wui_tk_rect2i){ 0 };
+        return;
+    }
     view->popup_rect = pr;
     view->popup_anchor_rect = (wui_tk_rect2i){ anchor_x, anchor_y, view->cell_w, view->line_h };
     view->popup_rect_valid = true;
@@ -4768,8 +5023,16 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
         int label_w = avail_w - (dw > 0 ? dw + editor_px(view, 12) : 0);
         if (label_w > 8) {
             wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ lx, ry, label_w, row_h });
-            draw_line_text(paint, view, lx, text_y, lh, it->label, strlen(it->label),
-                           th->fg, false, is_sel);
+            size_t length = strlen(it->label);
+            float width = measure_segment_px(view, it->label, length, is_sel, false);
+            if (width > (float)label_w) {
+                float dots = measure_segment_px(view, "\u2026", 3u, is_sel, false);
+                length = fit_text(view, it->label, 0u, length, (float)label_w - dots, is_sel);
+                width = measure_segment_px(view, it->label, length, is_sel, false);
+                draw_line_text(paint, view, lx + (int)ceilf(width), text_y, lh, "\u2026", 3u,
+                               th->fg, false, is_sel);
+            }
+            draw_line_text(paint, view, lx, text_y, lh, it->label, length, th->fg, false, is_sel);
             wui_tk_paint_pop_clip(paint);
         }
     }
@@ -4777,6 +5040,9 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
     wsap_scrollbar_paint(NULL, paint, th, pr, false, vis,
                          view->popup_filtered_count, view->popup_scroll);
     wui_tk_paint_pop_clip(paint);
+
+    layout_item_preview(view, bounds, pr, anchor_y, pr.width - editor_px(view, 36) - bar_pad);
+    paint_item_preview(paint, view, th);
 }
 
 static void maybe_trigger_completion(wsap_editor_view *view, char ch, uint64_t inserted_end_off)
@@ -7078,11 +7344,23 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         if (p->kind == WUI_TK_POINTER_SCROLL) {
             wui_tk_vec2i lpos = { p->pos.x - widget->bounds.x, p->pos.y - widget->bounds.y };
             bool in_popup = popup_contains(view, lpos);
-            bool in_list = in_popup && wsap_editor_view_popup_is_interactive(view);
+            struct wsap_item_preview *preview = &view->item_preview;
+            bool in_preview = in_popup && wui_tk_rect2i_contains(preview->rect, lpos);
+            bool in_list = in_popup && !in_preview && wsap_editor_view_popup_is_interactive(view);
             int row_h = view->line_h + (in_list ? editor_px(view, 4) : 0);
             float lines = p->notches ? 3.0f : 1.0f;
             wui_tk_vec2f delta = wui_tk_scroll_delta_px(p,
                 wui_tk_vec2f_make(lines * editor_px(view, 24), lines * row_h));
+            if (in_preview) {
+                int64_t next = (int64_t)preview->scroll_px +
+                    wui_tk_scroll_accumulate(&preview->scroll_remainder_px, delta.y);
+                next = wui_tk_scroll_clamp(next, preview->scroll_max, &preview->scroll_remainder_px);
+                if (next != preview->scroll_px) {
+                    preview->scroll_px = (int)next;
+                    wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+                }
+                return true;
+            }
             if (in_list && delta.y != 0.0f) {
                 size_t count = view->popup_filtered_count;
                 size_t max_sc = count > view->popup_list_rows ? count - view->popup_list_rows : 0u;
@@ -7222,8 +7500,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                 return true;
             }
             wui_tk_widget_focus(widget);
-            if (wsap_editor_view_popup_is_interactive(view) && view->popup_rect_valid &&
-                wui_tk_rect2i_contains(view->popup_rect, lpos)) {
+            if (wsap_editor_view_popup_is_interactive(view) && popup_contains(view, lpos)) {
                 size_t hit_idx = 0u;
                 if (interactive_popup_row_at(view, lpos, &hit_idx)) {
                     view->popup_selected = hit_idx;
@@ -8706,6 +8983,16 @@ void wsap_editor_view_show_items(struct wsap_editor_view *ev,
         ev->popup_anchor_off = anchor;
     }
     popup_refilter_items(ev, true);
+    wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+void wsap_editor_view_set_item_preview(struct wsap_editor_view *ev,
+                                       wsap_popup_preview_cb load, void *ud)
+{
+    if (!wsap_editor_view_popup_is_interactive(ev)) return;
+    clear_item_preview(&ev->item_preview);
+    ev->item_preview.load = load;
+    ev->item_preview.ud = ud;
     wui_tk_widget_invalidate_flags(&ev->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 

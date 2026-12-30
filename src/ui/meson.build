@@ -2,6 +2,7 @@ ui_src = files(
     'app.c',
     'buffer_search.c',
     'call_preview.c',
+    'change_preview.c',
     'chrome.c',
     'dispatch.c',
     'dnd.c',

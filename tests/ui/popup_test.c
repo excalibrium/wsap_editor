@@ -485,6 +485,176 @@ static void check_popup_cut_capture_and_folds(wsap_editor_view *view, wui_tk_sur
     wui_tk_scene_destroy(&scene);
 }
 
+static const char PREVIEW_BEFORE[] =
+    "import os\n\n\ndef run(items):\n\tfor item in items:\n\t\ttry:\n\t\t\titem.stop()\n"
+    "\t\texcept OSError:\n\t\t\tpass\n\treturn items\n";
+static const char PREVIEW_AFTER[] =
+    "import contextlib\nimport os\n\n\ndef run(items):\n\tfor item in items:\n"
+    "\t\twith contextlib.suppress(OSError):\n\t\t\titem.stop()\n\treturn items\n";
+
+static int preview_loads;
+
+static void load_preview(void *ud, const struct wsap_popup_item *item, struct wsap_change_preview *out)
+{
+    assert(ud == &preview_loads);
+    preview_loads++;
+    if (item->user_index == 1) return;
+    if (item->user_index == 2) {
+        for (int i = 0; i < 90; i++) assert(wsap_change_preview_add_row(out, WSAP_ROW_NOTE, "row"));
+        return;
+    }
+    size_t before = strlen(PREVIEW_BEFORE), after = strlen(PREVIEW_AFTER);
+    assert(wsap_change_preview_add_file(out, NULL, strdup(PREVIEW_BEFORE), before,
+                                        strdup(PREVIEW_AFTER), after, WSAP_LANG_PYTHON, 4u));
+}
+
+/* Collects the painted text inside rect, in paint order. */
+static void text_in(const wui_tk_scene *scene, wui_tk_rect2i rect, char *out, size_t cap)
+{
+    size_t n = 0u;
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind != WUI_TK_OP_TEXT_RUN ||
+            !wui_tk_rect2i_contains(rect, (wui_tk_vec2i){ op->bounds_px.x, op->bounds_px.y + 1 })) continue;
+        wui_tk_str run = wui_tk_scene_op_text(scene, op);
+        assert(n + run.len < cap);
+        memcpy(out + n, run.data, run.len);
+        n += run.len;
+    }
+    out[n] = '\0';
+}
+
+static bool overlap(wui_tk_rect2i a, wui_tk_rect2i b)
+{
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+
+/* The list shows a long action title in full if the pane has room. The preview
+ * shows the changes, and the title when the list had to shorten it. */
+static void check_item_preview(wsap_editor_view *view, wui_tk_surface *surface, float scale)
+{
+    static const char title[] =
+        "Ruff (SIM105): Replace `try`-`except`-`pass` with `contextlib.suppress(OSError)`";
+    struct wsap_popup_item items[3] = { { .user_index = 0 }, { .label = "Disable for this line", .user_index = 1 },
+                                        { .label = "Fix all problems", .user_index = 2 } };
+    snprintf(items[0].label, sizeof(items[0].label), "%s", title);
+    char *text = malloc(65536);
+    assert(text);
+    wsap_cursors_set(&view->cursors, 0u, editor_text_length(editor_document_text(view->doc)));
+    wsap_editor_view_insert_text(view, PREVIEW_BEFORE, strlen(PREVIEW_BEFORE));
+    size_t caret = (size_t)(strstr(PREVIEW_BEFORE, "except") - PREVIEW_BEFORE);
+    static const struct { int width, height; } sizes[] = {
+        { 1600, 700 }, { 1000, 700 }, { 560, 700 }, { 560, 300 }, { 420, 900 },
+    };
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        for (int bottom = 0; bottom < 2; bottom++) {
+            /* The popup opens upward when the caret is near the bottom. */
+            wsap_cursors_set(&view->cursors, caret, caret);
+            int width = wui_tk_px(scale, sizes[i].width);
+            wui_tk_surface_resize(surface, wui_tk_vec2i_make(width,
+                wui_tk_px(scale, bottom ? 190 : sizes[i].height)));
+            wui_tk_scene scene = { 0 };
+            build(surface, &scene);
+            preview_loads = 0;
+            wsap_editor_view_show_items(view, WSAP_POPUP_CODE_ACTIONS, items, 3u, NULL, NULL);
+            wsap_editor_view_set_item_preview(view, load_preview, &preview_loads);
+            build(surface, &scene);
+            build(surface, &scene);
+            assert(preview_loads == 1);
+            wui_tk_rect2i list = view->popup_rect, preview = view->item_preview.rect;
+            wui_tk_rect2i anchor = view->popup_anchor_rect;
+            text_in(&scene, list, text, 65536);
+            bool complete = strstr(text, title) != NULL;
+            assert(complete == (sizes[i].width >= 1000) && (complete || strstr(text, "\u2026")));
+            if (!preview.width) {
+                assert(bottom);
+                wui_tk_scene_destroy(&scene);
+                continue;
+            }
+            assert(preview.x >= 0 && preview.y >= 0 && preview.x + preview.width <= width);
+            assert(preview.y + preview.height <= view->widget.bounds.height);
+            assert(!overlap(preview, list) && !overlap(preview, anchor));
+            text_in(&scene, preview, text, 65536);
+            assert((strstr(text, "Ruff (SIM105)") != NULL) == !complete);
+            if (!bottom && sizes[i].height >= 700) {
+                assert(strstr(text, "+import contextlib") && strstr(text, "-        try:") && strstr(text, "+        with"));
+                assert(view->item_preview.scroll_max == 0 || !complete);
+            }
+
+            /* A press on the preview neither accepts an item nor closes the list. */
+            pointer(surface, WUI_TK_POINTER_PRESS, preview.x + 5, preview.y + 5);
+            pointer(surface, WUI_TK_POINTER_RELEASE, preview.x + 5, preview.y + 5);
+            assert(wsap_editor_view_popup_is_interactive(view) && view->popup_selected == 0u);
+
+            /* An item without changes shows no preview. */
+            wsap_editor_view_popup_move(view, 1);
+            build(surface, &scene);
+            assert(preview_loads == 2 && !view->item_preview.rect.width);
+
+            wsap_editor_view_popup_move(view, 1);
+            build(surface, &scene);
+            preview = view->item_preview.rect;
+            int editor_line = view->scroll_y_lines, max = view->item_preview.scroll_max;
+            assert(preview_loads == 3 && preview.width && max > 0 && !view->item_preview.scroll_px);
+            for (int step = 0; step < 2; step++) {
+                wui_tk_ui_event ev = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+                    .kind = WUI_TK_POINTER_SCROLL, .scroll_y = step ? -1e6f : -10.0f,
+                    .pos = { preview.x + 5, preview.y + 5 },
+                }, time_ms += 1000u);
+                assert(wui_tk_surface_dispatch(surface, &ev));
+                assert(view->item_preview.scroll_px == (step ? max : 10));
+            }
+            assert(view->scroll_y_lines == editor_line && wsap_editor_view_popup_is_interactive(view));
+            wsap_editor_view_popup_dismiss(view);
+            assert(!view->item_preview.changes.count && !view->item_preview.rect.width);
+            wui_tk_scene_destroy(&scene);
+        }
+    }
+    free(text);
+}
+
+static void check_change_preview(void)
+{
+    struct wsap_change_preview preview = { 0 };
+    assert(wsap_change_preview_add_file(&preview, "pkg/run.py", strdup(PREVIEW_BEFORE), strlen(PREVIEW_BEFORE),
+                                        strdup(PREVIEW_AFTER), strlen(PREVIEW_AFTER), WSAP_LANG_PYTHON, 4u));
+    static const struct { enum wsap_row_kind kind; const char *text; } expected[] = {
+        { WSAP_ROW_HEADER, "pkg/run.py" }, { WSAP_ROW_ADDED, "import contextlib" },
+        { WSAP_ROW_CONTEXT, "import os" }, { WSAP_ROW_CONTEXT, "" }, { WSAP_ROW_GAP, "\u22ef" },
+        { WSAP_ROW_CONTEXT, "def run(items):" }, { WSAP_ROW_CONTEXT, "    for item in items:" },
+        { WSAP_ROW_REMOVED, "        try:" }, { WSAP_ROW_ADDED, "        with contextlib.suppress(OSError):" },
+        { WSAP_ROW_CONTEXT, "            item.stop()" }, { WSAP_ROW_REMOVED, "        except OSError:" },
+        { WSAP_ROW_REMOVED, "            pass" }, { WSAP_ROW_CONTEXT, "    return items" },
+    };
+    assert(preview.count == sizeof(expected) / sizeof(expected[0]));
+    for (size_t i = 0u; i < preview.count; i++) {
+        const struct wsap_preview_row *row = &preview.rows[i];
+        assert(row->kind == expected[i].kind && !strcmp(row->text, expected[i].text));
+        assert(row->length == strlen(row->text));
+        for (size_t t = 0u; t < row->token_count; t++)
+            assert(row->tokens[t].start + row->tokens[t].len <= row->length);
+    }
+    assert(preview.rows[1].token_count && preview.rows[1].tokens[0].kind == WSAP_TOK_KEYWORD);
+    wsap_change_preview_clear(&preview);
+
+    /* Shared indentation goes, and changed words keep their place behind a tab. */
+    const char *a = "\t\tvalue = first;\n", *b = "\t\tvalue = second;\n";
+    assert(wsap_change_preview_add_file(&preview, NULL, strdup(a), strlen(a), strdup(b), strlen(b), WSAP_LANG_C, 8u));
+    assert(preview.count == 2u && !strcmp(preview.rows[1].text, "value = second;"));
+    assert(preview.rows[1].span_count == 1u && preview.rows[1].spans[0].start == 8u && preview.rows[1].spans[0].end == 14u);
+    assert(wsap_change_preview_add_file(&preview, NULL, strdup(a), strlen(a), strdup(a), strlen(a), WSAP_LANG_C, 8u));
+    assert(preview.count == 3u && !strcmp(preview.rows[2].text, "No changes"));
+    wsap_change_preview_clear(&preview);
+
+    char *large = malloc(200001);
+    assert(large);
+    for (int i = 0; i < 100000; i++) memcpy(large + i * 2, "x\n", 2u);
+    large[200000] = '\0';
+    assert(wsap_change_preview_add_file(&preview, NULL, strdup(""), 0u, large, 200000u, WSAP_LANG_C, 4u));
+    assert(preview.count == 401u && !strcmp(preview.rows[400].text, "99600 more changed lines"));
+    wsap_change_preview_clear(&preview);
+}
+
 int main(void)
 {
     wui_tk_font_session *fonts = NULL;
@@ -511,9 +681,11 @@ int main(void)
         check_popup_resize(&view, &surface, scale);
         check_diagnostics(&view, &surface, height);
         check_popup_cut_capture_and_folds(&view, &surface);
+        check_item_preview(&view, &surface, scale);
         wui_tk_surface_destroy(&surface);
         wsap_editor_view_destroy(&view);
     }
     wui_tk_font_done_session(fonts);
+    check_change_preview();
     return 0;
 }

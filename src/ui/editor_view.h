@@ -16,6 +16,7 @@
 #include "ide/search.h"
 #include "ide/settings.h"
 #include "ui/caret.h"
+#include "ui/change_preview.h"
 #include "ui/mono.h"
 #include "ui/scrollbar.h"
 #include "ui/theme.h"
@@ -50,7 +51,7 @@ struct wsap_popup_card {
 
 /* One selectable entry displayed in an interactive editor popup list. */
 struct wsap_popup_item {
-    char label[128];
+    char label[256];
     char detail[128];
     char insert_text[256];
     char filter_text[128];
@@ -65,6 +66,39 @@ struct wsap_popup_item {
 typedef void (*wsap_popup_accept_cb)(void *ud, enum wsap_popup_mode mode,
                                      const struct wsap_popup_item *item,
                                      bool replace_word);
+
+/* Fills out with the changes that item would make. Runs while the popup paints,
+ * so it must not change the view. An empty result shows no preview. */
+typedef void (*wsap_popup_preview_cb)(void *ud, const struct wsap_popup_item *item,
+                                      struct wsap_change_preview *out);
+
+/* One wrapped line of an item preview. */
+struct wsap_preview_line {
+    uint32_t row; /* Index in changes.rows, or UINT32_MAX for the item title. */
+    uint32_t start;
+    uint32_t end;
+};
+
+/* The popup next to an item list. It shows what the selected item would change,
+ * and the title of the item if the list has no room for all of it. */
+struct wsap_item_preview {
+    wsap_popup_preview_cb load; /* NULL turns the preview off. */
+    void *ud;
+    struct wsap_change_preview changes;
+    size_t item; /* Index in popup_items of the loaded changes, or SIZE_MAX. */
+    struct wsap_preview_line *lines;
+    size_t line_count;
+    size_t line_cap;
+    /* Geometry that the current layout was made for. */
+    wui_tk_rect2i list;
+    wui_tk_vec2i space;
+    int anchor_y;
+    int line_h;
+    wui_tk_rect2i rect; /* Widget-local. Empty while hidden. */
+    int scroll_px;
+    int scroll_max;
+    float scroll_remainder_px;
+};
 
 /* Invoked when typing warrants requesting completion candidates. */
 typedef void (*wsap_popup_trigger_cb)(void *ud, char trigger_char,
@@ -215,6 +249,7 @@ typedef struct wsap_editor_view {
     bool popup_filter_anchor_valid;
     wsap_popup_accept_cb popup_on_accept;
     void *popup_accept_ud;
+    struct wsap_item_preview item_preview;
     wsap_popup_trigger_cb on_completion_trigger;
     void *completion_trigger_ud;
 
@@ -499,6 +534,11 @@ void wsap_editor_view_show_items(struct wsap_editor_view *ev,
                                  const struct wsap_popup_item *items,
                                  size_t count,
                                  wsap_popup_accept_cb on_accept, void *ud);
+
+/* Shows a preview of the selected item next to the open item list. The list
+ * drops load and ud when it closes or is replaced. No-op without an open list. */
+void wsap_editor_view_set_item_preview(struct wsap_editor_view *ev,
+                                       wsap_popup_preview_cb load, void *ud);
 
 /* Returns true when an interactive completion or code-action popup is visible
  * with at least one matching entry. */
