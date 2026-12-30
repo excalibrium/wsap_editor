@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <assert.h>
+#include <wui_tk/input.h>
 #include "../terminal/capture.h"
 #include <fcntl.h>
 #include <stdio.h>
@@ -105,6 +106,32 @@ static wsap_action_id binding(wsap_ide *ide, const char *keys)
     wsap_key_match match = { 0 };
     wsap_keymap_resolve(ide->keymap, NULL, 0, &stroke, &env, &match, NULL, 0, NULL);
     return match.action_id;
+}
+
+static void test_shifted_shortcuts(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_keymap_destroy(ide.keymap);
+    ide.keymap = wsap_keymap_create();
+    assert(wsap_keymap_add_binding(ide.keymap, NULL, "ctrl-shift-`", "workspace::NewFile", NULL, true, NULL));
+    wui_tk_input_key_event native = { .codepoint = '"', .shifted = 0xE9, .base = '`' };
+    wui_tk_key_event ev = { .pressed = true, .key = WUI_TK_UI_KEY_CHAR, .text = native.shifted,
+                            .mods = WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SHIFT, .native = &native };
+    size_t count = ide.active_pane->tab_count;
+    assert(wsap_ide_handle_key(&ide, &ev) && ide.active_pane->tab_count == count + 1);
+    native.consumed_mods = WUI_TK_INPUT_MOD_ALT | WUI_TK_INPUT_MOD_CTRL;
+    assert(!wsap_ide_handle_key(&ide, &ev));
+    native.consumed_mods = 0;
+    native.codepoint = '`';
+    native.base = 'x';
+    ev.text = native.shifted = '~';
+    assert(wsap_ide_handle_key(&ide, &ev) && ide.active_pane->tab_count == count + 2);
+    assert(wsap_keymap_add_binding(ide.keymap, NULL, "ctrl-shift-~", NULL, NULL, true, NULL));
+    assert(!wsap_ide_handle_key(&ide, &ev) && ide.active_pane->tab_count == count + 2);
+    wsap_ide_destroy(&ide);
 }
 
 static void test_vim_shortcuts(const char *root)
@@ -1682,6 +1709,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "dispatch");
     test_env_isolate(root);
     test_default_shortcuts(root);
+    test_shifted_shortcuts();
     test_vim_shortcuts(root);
     test_search_shortcuts(root);
     test_caret_navigation(root);

@@ -29,6 +29,7 @@
 #include "ide/project.h"
 #include "ide/watcher.h"
 #include <wui_tk/custom.h>
+#include <wui_tk/input.h>
 #include <wui_tk/file_dialog.h>
 #include <wui_tk/platform.h>
 #include <poll.h>
@@ -5910,6 +5911,16 @@ void wsap_ide_cancel_chord(wsap_ide *ide)
     wsap_modals_refresh_which_key(ide);
 }
 
+static wsap_key_match_result resolve_stroke(wsap_ide *ide, const wsap_keystroke *ks,
+                                             const wsap_context_env *env, wsap_key_match *match,
+                                             size_t *hint_count)
+{
+    return wsap_keymap_resolve(
+        ide->keymap, ide->pending_strokes, ide->pending_count, ks, env,
+        match, ide->pending_hints, sizeof(ide->pending_hints) / sizeof(ide->pending_hints[0]),
+        hint_count);
+}
+
 bool wsap_ide_handle_key(wsap_ide *ide, const wui_tk_key_event *ev)
 {
     if (!ide || !ev || !ev->pressed || !ide->keymap) return false;
@@ -5928,10 +5939,25 @@ bool wsap_ide_handle_key(wsap_ide *ide, const wui_tk_key_event *ev)
 
     wsap_key_match match = { 0 };
     size_t hint_count = 0u;
-    wsap_key_match_result res = wsap_keymap_resolve(
-        ide->keymap, ide->pending_strokes, ide->pending_count, &ks, &env,
-        &match, ide->pending_hints, sizeof(ide->pending_hints) / sizeof(ide->pending_hints[0]),
-        &hint_count);
+    wsap_key_match_result res = resolve_stroke(ide, &ks, &env, &match, &hint_count);
+    if (res == WSAP_KEY_NONE && !match.unbound && ev->native && ks.key_kind == WSAP_KEY_CHAR &&
+        (ks.mods & WSAP_MOD_SHIFT) && (ks.mods & (WSAP_MOD_CTRL | WSAP_MOD_ALT | WSAP_MOD_SUPER))) {
+        /* YASL supplies the layout's key label and its US position. A literal
+         * shortcut or explicit unbinding wins over either fallback. */
+        const wui_tk_input_key_event *key = ev->native;
+        if (!key->ime_handled && !(key->consumed_mods & (WUI_TK_INPUT_MOD_CTRL | WUI_TK_INPUT_MOD_ALT))) {
+            const uint32_t labels[] = { key->codepoint, key->base };
+            uint32_t literal = ks.codepoint;
+            for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+                uint32_t cp = labels[i];
+                if (cp < 0x80u) cp = (uint32_t)tolower((int)cp);
+                if (cp < 0x21u || cp == literal || cp == ks.codepoint) continue;
+                ks.codepoint = cp;
+                res = resolve_stroke(ide, &ks, &env, &match, &hint_count);
+                if (res != WSAP_KEY_NONE || match.unbound) break;
+            }
+        }
+    }
 
     if (res == WSAP_KEY_PENDING) {
         if (ide->pending_count < WSAP_KEYMAP_MAX_CHORD) {

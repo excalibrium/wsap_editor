@@ -38,9 +38,10 @@ if cc.get_argument_syntax() != 'msvc'
     add_project_link_arguments(cc.get_supported_link_arguments('-Wl,--gc-sections'), language: 'c')
 endif
 
-asset_defines = [
-    '-DWSAP_EDITOR_DATADIR="' + (get_option('prefix') / get_option('datadir') / 'wsap_editor') + '"',
-]
+asset_defines = []
+if system != 'windows'
+    asset_defines += ['-DWSAP_EDITOR_DATADIR="' + (get_option('prefix') / get_option('datadir') / 'wsap_editor') + '"']
+endif
 dev_assets_arg = '-DWSAP_EDITOR_DEV_ASSETS_DIR="' + (meson.project_source_root() / 'assets') + '"'
 if get_option('dev_paths')
     asset_defines += [dev_assets_arg]

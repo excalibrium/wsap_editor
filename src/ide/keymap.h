@@ -121,13 +121,15 @@ typedef struct wsap_key_hint {
     bool is_prefix;
 } wsap_key_hint;
 
-/* Resolved binding metadata returned on WSAP_KEY_MATCH. */
+/* Binding metadata for WSAP_KEY_MATCH. On WSAP_KEY_NONE, unbound distinguishes
+ * a deliberate unbinding from a key that has no entry in the current context. */
 typedef struct wsap_key_match {
     wsap_action_id action_id;
     const char *action_name;
     const char *arg_json;
     const char *context;
     size_t binding_index;
+    bool unbound;
 } wsap_key_match;
 
 /* One parsed binding stored inside a wsap_keymap instance. */

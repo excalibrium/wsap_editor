@@ -1409,7 +1409,9 @@ static bool load_platform_defaults(wsap_keymap *km, char *err_buf, size_t err_bu
         set_err(err_buf, err_buf_size, "invalid keymap");
         return false;
     }
+#if defined(WSAP_EDITOR_DEV_ASSETS_DIR) || defined(WSAP_EDITOR_DATADIR)
     char path[1024];
+#endif
 #ifdef WSAP_EDITOR_DEV_ASSETS_DIR
     snprintf(path, sizeof(path), "%s/keymaps/%s",
              WSAP_EDITOR_DEV_ASSETS_DIR, WSAP_DEFAULT_KEYMAP_FILE);
@@ -1465,6 +1467,7 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
     if (hint_count) {
         *hint_count = 0u;
     }
+    if (out_match) out_match->unbound = false;
     if (!km || !new_stroke || pending_count >= WSAP_KEYMAP_MAX_CHORD) {
         return WSAP_KEY_NONE;
     }
@@ -1555,7 +1558,11 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
     if (prefixes != local) free(prefixes);
     if (pending) return WSAP_KEY_PENDING;
 
-    if (exact && !exact->binding.is_unbind) {
+    if (exact && exact->binding.is_unbind) {
+        if (out_match) out_match->unbound = true;
+        return WSAP_KEY_NONE;
+    }
+    if (exact) {
         if (out_match) {
             out_match->action_id = exact->binding.action_id;
             out_match->action_name = exact->binding.action_name;
