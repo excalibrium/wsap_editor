@@ -71,8 +71,8 @@ Inline Git blame follows unchanged lines during edits and clears author and comm
 |---|---|
 | `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` | Move the active tab to the previous or next editor split |
 | `Cmd+J` / `Ctrl+J` | Focus the selected bottom panel, or return to the active editor pane |
-| `Ctrl+Tab`, `Ctrl+Shift+Tab` | Cycle tabs forward or backward in the active dock, terminal panel, or editor pane |
-| `Cmd+Shift+[`, `Cmd+Shift+]` | Switch tabs on macOS |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab` | Open the tab switcher in the editor or cycle tabs in a dock or terminal |
+| `Cmd+Shift+[` and `Cmd+Shift+]` / `Ctrl+PageUp` and `Ctrl+PageDown` | Switch directly to the previous or next tab |
 | `Escape` (while dragging) | Restore starting split size or cancel dock snapping |
 | `Ctrl` (while dragging) | Suppress dock edge snapping |
 
@@ -80,7 +80,7 @@ On macOS, "File", "Edit", "Selection", "View", "Go", "Debug", "Terminal", and "H
 
 Closing or moving the last tab removes the split. When all tabs close, the workspace remains empty if a directory is open or displays "Welcome" otherwise. Drag a divider to resize a split or dock, or drag the bottom panel divider upward to expand the bottom panel to full workspace height. Splits preserve their proportions across window resizes and display scale changes.
 
-`Ctrl+Tab` and `Ctrl+Shift+Tab` switch terminal sessions and restore the selected split in the Terminal panel, switch panels within the same dock in other tools, and cycle pane tabs in an editor pane (including a terminal placed inside an editor pane).
+In the tab switcher, type part of a filename and press `Enter` to open the selected tab. Enable [Zed Shortcuts](vim-and-shortcuts.md#zed-shortcuts-preset) to cycle editor tabs directly with `Ctrl+Tab` and `Ctrl+Shift+Tab`. These shortcuts always cycle within the focused dock or terminal. Switching terminal sessions restores the selected split.
 
 To float a tool or dock group, drag a tool tab out of the editor, drag the grip to move its whole group, double-click the tab or grip to toggle floating and docked states, or run commands such as "Float Search" and "Float Bottom Dock" in the command palette. To dock a floating window, drag the window to a highlighted edge guide on the left, right, top, or bottom, or drop the window onto a tab strip to join that group. Closing a floating window returns its tabs to the editor. On systems without global desktop coordinates, dock through double-click or a command such as "Dock Search".
 
