@@ -4016,12 +4016,13 @@ static enum ts_edit_kind ts_classify_edit(struct wsap_syntax *syn, const TSInput
 /* Compare every child, field, and byte range, including punctuation.
  * The local parse starts at byte zero. Tree-sitter has already shifted
  * the nodes in the document tree to their new positions. */
-static bool ts_same_function(TSTreeCursor *old, TSTreeCursor *fresh, uint32_t base)
+static bool ts_same_subtree(TSTreeCursor *old, TSTreeCursor *fresh, uint32_t base)
 {
     for (;;) {
         TSNode a = ts_tree_cursor_current_node(old);
         TSNode b = ts_tree_cursor_current_node(fresh);
         if (ts_node_symbol(a) != ts_node_symbol(b) ||
+            ts_node_is_missing(a) != ts_node_is_missing(b) ||
             ts_node_start_byte(a) - base != ts_node_start_byte(b) ||
             ts_node_end_byte(a) - base != ts_node_end_byte(b) ||
             ts_tree_cursor_current_field_id(old) != ts_tree_cursor_current_field_id(fresh) ||
@@ -4039,52 +4040,70 @@ static bool ts_same_function(TSTreeCursor *old, TSTreeCursor *fresh, uint32_t ba
     }
 }
 
-/* Validating a small top-level function costs less than walking thousands
- * of unchanged siblings. Parse with the installed C grammar so a new keyword,
- * type, or literal always takes the normal incremental parse path. */
+/* A top-level statement can be incomplete while the user types it. Include
+ * both neighbors so the parser has the same boundaries for error recovery.
+ * Verify every subtree before accepting a change to the identifier alone. */
 static bool ts_identifier_edit(struct wsap_syntax *syn, const TSInputEdit *edit,
                                bool had_structure)
 {
     TSNode root = ts_tree_root_node(syn->tree);
-    TSNode fn = ts_node_first_child_for_byte(root, edit->start_byte - 1);
-    if (ts_node_is_null(fn) || ts_node_has_error(fn)) return false;
-    uint32_t start = ts_node_start_byte(fn), end = ts_node_end_byte(fn);
+    TSNode node = ts_node_first_child_for_byte(root, edit->start_byte - 1);
+    if (ts_node_is_null(node)) return false;
+    const char *kind = ts_node_type(node);
+    bool function = !strcmp(kind, "function_definition");
+    TSNode siblings[3];
+    uint32_t count = 0;
+    if (function) {
+        if (ts_node_has_error(node)) return false;
+        siblings[count++] = node;
+    } else if (!strcmp(kind, "expression_statement") || !strcmp(kind, "declaration")) {
+        TSNode before = ts_node_prev_sibling(node), after = ts_node_next_sibling(node);
+        if (ts_node_is_null(before) || ts_node_has_error(before) ||
+            ts_node_is_null(after) || ts_node_has_error(after)) return false;
+        siblings[count++] = before;
+        siblings[count++] = node;
+        siblings[count++] = after;
+    } else {
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(siblings[0]);
+    uint32_t end = ts_node_end_byte(siblings[count - 1]);
     uint32_t length = end - start;
     if (start >= edit->start_byte || edit->new_end_byte >= end ||
-        length > 4096 || length > syn->len / 64 || strcmp(ts_node_type(fn), "function_definition"))
+        length > 4096 || length > syn->len / 64)
         return false;
     const char *bytes = syntax_bytes(syn, start, length);
     if (!bytes) return false;
     TSTree *local = ts_parser_parse_string(syn->parser, NULL, bytes, length);
     if (!local) return false;
     TSNode unit = ts_tree_root_node(local);
-    bool same = false;
-    if (!ts_node_has_error(unit) && ts_node_child_count(unit) == 1) {
-        TSTreeCursor a = ts_tree_cursor_new(fn);
-        TSTreeCursor b = ts_tree_cursor_new(ts_node_child(unit, 0));
-        same = ts_same_function(&a, &b, start);
+    bool same = ts_node_child_count(unit) == count;
+    for (uint32_t i = 0; same && i < count; ++i) {
+        TSTreeCursor a = ts_tree_cursor_new(siblings[i]);
+        TSTreeCursor b = ts_tree_cursor_new(ts_node_child(unit, i));
+        same = ts_same_subtree(&a, &b, start);
         ts_tree_cursor_delete(&b);
         ts_tree_cursor_delete(&a);
     }
     ts_tree_delete(local);
     if (same && had_structure) {
-        /* A body edit leaves the outline intact when this is the only
-         * symbol in the function's rows. Nested declarations and names
-         * on the same line can change their text or starting column. */
-        TSPoint pos = ts_node_start_point(fn);
-        uint32_t last = ts_node_end_point(fn).row;
+        /* Names on the same line can change their text or starting column.
+         * A body edit leaves the enclosing function's name intact. */
+        TSPoint pos = ts_node_start_point(node);
+        uint32_t last = ts_node_end_point(node).row;
         size_t lo = 0, hi = syn->sym_count;
         while (lo < hi) {
             size_t mid = lo + (hi - lo) / 2;
             if (syn->symbols[mid].start_line < pos.row) lo = mid + 1;
             else hi = mid;
         }
-        TSNode body = ts_node_child_by_field_name(fn, "body", 4);
-        syn->structure_valid = !ts_node_is_null(body) && ts_node_start_byte(body) < edit->start_byte &&
-            lo < syn->sym_count && syn->symbols[lo].kind == WSAP_SYM_FUNCTION &&
+        if (function && lo < syn->sym_count && syn->symbols[lo].kind == WSAP_SYM_FUNCTION &&
             syn->symbols[lo].start_line == pos.row && syn->symbols[lo].start_col == pos.column &&
-            syn->symbols[lo].end_line == last &&
-            (lo + 1 == syn->sym_count || syn->symbols[lo + 1].start_line > last);
+            syn->symbols[lo].end_line == last) {
+            TSNode body = ts_node_child_by_field_name(node, "body", 4);
+            if (!ts_node_is_null(body) && ts_node_start_byte(body) < edit->start_byte) ++lo;
+        }
+        syn->structure_valid = lo == syn->sym_count || syn->symbols[lo].start_line > last;
     }
     return same;
 }

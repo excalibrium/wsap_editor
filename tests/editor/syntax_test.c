@@ -1088,6 +1088,42 @@ static void test_local_function_edits(void)
     editor_text_destroy(text);
 }
 
+static void test_local_statement_edits(void)
+{
+    const char *prefix = "#include <stdio.h>\n";
+    const char *suffix = "\n#include <stdint.h>\nint previous;\nint total = 5;\nint next;\n";
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    struct editor_text *text = editor_text_create();
+    assert(syn && text);
+    assert(editor_text_set(text, prefix, strlen(prefix)));
+    assert(editor_text_insert(text, strlen(prefix), suffix, strlen(suffix)));
+    for (int i = 0; i < 256; ++i) {
+        const char *fn = "int compute(int x) { return x; }\n";
+        assert(editor_text_insert(text, editor_text_length(text), fn, strlen(fn)));
+    }
+    wsap_syntax_bind(syn, text);
+    assert(wsap_syntax_symbols(syn, NULL, 0) == 256);
+    const char *words[] = { "t", "tru", "true", "trues", "t", "typedef", "type", "t", "t;" };
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t at = strlen(prefix) + 1;
+        if (pass) at += 2 + (size_t)(strstr(suffix, "total") - suffix);
+        size_t remove = pass ? 4 : 0;
+        if (!pass) assert(editor_text_insert(text, at - 1, "t", 1));
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+            const char *next = words[i] + 1;
+            assert(editor_text_replace(text, at, remove, next, strlen(next)));
+            remove = strlen(next);
+            size_t len;
+            char *copy = editor_text_dup(text, &len);
+            assert(copy);
+            check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
+            free(copy);
+        }
+    }
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
 static void test_adjacent_edits(void)
 {
     struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
@@ -1168,6 +1204,7 @@ int main(void)
     test_cache_rebuild();
     test_content_edits();
     test_local_function_edits();
+    test_local_statement_edits();
     test_adjacent_edits();
     test_syntax_change_ranges();
     printf("editor syntax tests passed\n");
