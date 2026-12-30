@@ -112,6 +112,7 @@ struct wsap_symbol {
 
 /* Opaque syntax engine holding parser state, line states, folds, and symbols. */
 struct wsap_syntax;
+struct editor_text;
 
 /* Detects a language from file path (filename and extension) and optional
  * first line (shebang or diff header). Returns WSAP_LANG_PLAIN when no rule
@@ -141,11 +142,24 @@ struct wsap_syntax *wsap_syntax_create(enum wsap_lang lang);
 /* Destroys syn and releases all parser and cached buffer allocations. */
 void wsap_syntax_destroy(struct wsap_syntax *syn);
 
+/* Estimates the bytes of disposable parse data, excluding the source.
+ * Returns zero for NULL. */
+uint64_t wsap_syntax_cache_size(const struct wsap_syntax *syn);
+
+/* Releases parse data and preserves the language and source. The next
+ * syntax query rebuilds the data on demand. Accepts NULL. */
+void wsap_syntax_clear_cache(struct wsap_syntax *syn);
+
 /* Changes the active language of syn and clears cached parse state. */
 void wsap_syntax_set_lang(struct wsap_syntax *syn, enum wsap_lang lang);
 
 /* Returns the active language of syn. */
 enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn);
+
+/* Borrows text until the next bind, explicit parse, or destruction. Syntax
+ * queries parse the current contents on demand, including subsequent edits.
+ * Keep text alive and do not mutate it during a query. */
+void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text);
 
 /* Parses len UTF-8 bytes from utf8, using tree-sitter when enabled for the
  * active language and falling back to the built-in lexer otherwise. The call
@@ -153,11 +167,17 @@ enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn);
  * changed. Returns false on allocation failure. */
 bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len);
 
+/* For a bound text, reports a half-open line range covering all text or
+ * token changes since revision. Includes shifted lines. Returns false when
+ * the caller must drop the whole cache, including after a language change. */
+bool wsap_syntax_changed_lines(struct wsap_syntax *syn, uint64_t revision,
+                                uint32_t *first, uint32_t *after);
+
 /* Emits sorted syntax tokens for one line into out_toks (up to max_toks).
  * line_start is the byte offset of the line inside the parsed buffer; line_len
  * and utf8_line describe the line content without its terminator. Returns the
  * number of tokens written. */
-size_t wsap_syntax_tokens_for_line(const struct wsap_syntax *syn,
+size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
                                    uint32_t line_idx, uint32_t line_start,
                                    uint32_t line_len, const char *utf8_line,
                                    struct wsap_tok *out_toks, size_t max_toks);
@@ -178,13 +198,13 @@ size_t wsap_syntax_symbols(struct wsap_syntax *syn,
 /* Expands the byte range [start, end) to the smallest enclosing syntax node or
  * structural delimiter range strictly larger than [start, end). Returns false
  * when no strictly larger range exists. */
-bool wsap_syntax_select_larger(const struct wsap_syntax *syn, uint32_t start,
+bool wsap_syntax_select_larger(struct wsap_syntax *syn, uint32_t start,
                                uint32_t end, uint32_t *out_s, uint32_t *out_e);
 
 /* Shrinks the byte range [start, end) to the first child syntax node or inner
  * structural range strictly smaller than [start, end). Returns false when no
  * smaller range exists. */
-bool wsap_syntax_select_smaller(const struct wsap_syntax *syn, uint32_t start,
+bool wsap_syntax_select_smaller(struct wsap_syntax *syn, uint32_t start,
                                 uint32_t end, uint32_t *out_s, uint32_t *out_e);
 
 /* Moves the byte range [start, end) to the next sibling syntax node or

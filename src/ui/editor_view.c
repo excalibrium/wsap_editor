@@ -6363,7 +6363,7 @@ static int batch_removed_rows(struct wsap_editor_paint_cache *pc, wsap_editor_vi
     const struct wsap_inline_change *item = &changes->items[at->block];
     const struct wsap_diff_block *block = &changes->file.blocks[at->block];
     const struct wsap_diff_side *side = &changes->file.sides[0];
-    const struct wsap_syntax *syntax = wsap_inline_changes_syntax(changes);
+    struct wsap_syntax *syntax = wsap_inline_changes_syntax(changes);
     wui_tk_color bar = diff_color(th, block->count[1] ? WSAP_DIFF_MODIFIED : WSAP_DIFF_DELETED);
     uint32_t index = at->first;
     size_t skip = 0u;

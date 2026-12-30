@@ -723,7 +723,7 @@ static size_t describe_spans(void *ud, const wsap_editor_view *editor, uint32_t 
     return count;
 }
 
-static const struct wsap_syntax *file_syntax(struct wsap_diff_view *view, uint32_t index, int side)
+static struct wsap_syntax *file_syntax(struct wsap_diff_view *view, uint32_t index, int side)
 {
     struct file_state *state = &view->files[index];
     if (!state->parsed[side]) state->syntax[side] = wsap_diff_file_parse(&view->diff.files[index], side);
@@ -757,7 +757,7 @@ static size_t describe_tokens(void *ud, const wsap_editor_view *editor, uint32_t
     const struct diff_row *row = &view->rows.items[line];
     if (row->kind == WSAP_ROW_HEADER) return header_tokens(&view->diff.files[row->file], out, max);
     int side = row_side(view, row, editor_index(view, editor));
-    const struct wsap_syntax *syntax = side < 0 ? NULL : file_syntax(view, row->file, side);
+    struct wsap_syntax *syntax = side < 0 ? NULL : file_syntax(view, row->file, side);
     return syntax ? wsap_syntax_tokens_for_line(syntax, row->lines[side],
                                                 view->diff.files[row->file].sides[side].starts[row->lines[side]],
                                                 length, bytes, out, max) : 0;

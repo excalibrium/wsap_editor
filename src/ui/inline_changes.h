@@ -56,6 +56,6 @@ uint32_t wsap_inline_changes_rows_above(const struct wsap_inline_changes *change
 
 /* Returns the syntax of the Git version, parsing it on first use. NULL if the
  * language is unknown or the file is too large. */
-const struct wsap_syntax *wsap_inline_changes_syntax(struct wsap_inline_changes *changes);
+struct wsap_syntax *wsap_inline_changes_syntax(struct wsap_inline_changes *changes);
 
 #endif /* WSAP_UI_INLINE_CHANGES_H */

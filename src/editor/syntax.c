@@ -1,4 +1,5 @@
 #include "editor/syntax.h"
+#include "editor/text.h"
 
 #include <ctype.h>
 #include <stdlib.h>
@@ -26,18 +27,21 @@
 
 struct wsap_syntax {
     enum wsap_lang lang;
-    char *buf;
+    /* Views lend their text. Callers with a string use an owned snapshot. */
+    const struct editor_text *source;
+    struct editor_text *owned;
+    uint64_t revision, previous_revision;
+    uint32_t changed_first, changed_after;
+    bool incremental;
     size_t len;
-    size_t cap;
-    uint32_t *line_starts;
     size_t line_count;
-    size_t line_cap;
+    char *scratch;
+    size_t scratch_cap;
     uint8_t *line_states;
     size_t state_cap;
     bool line_states_valid;
-    /* buf, line_starts, and tree or line_states describe one text in lang. */
     bool parsed;
-    /* folds and symbols describe that text too. ensure_structure() collects them. */
+    bool no_braces;
     bool structure_valid;
     struct wsap_syntax_fold *folds;
     size_t fold_count;
@@ -48,7 +52,8 @@ struct wsap_syntax {
 #ifdef WSAP_HAS_TREE_SITTER
     TSParser *parser;
     TSTree *tree;
-    bool using_ts;
+    struct ts_role *roles;
+    uint32_t role_count;
 #endif
 };
 
@@ -1813,59 +1818,63 @@ static uint8_t lex_line_state_only(enum wsap_lang lang, const char *line,
     return make_state(mode, depth);
 }
 
-/* --- Line index and fallback folds/symbols --- */
+/* --- Source spans and fallback folds/symbols --- */
 
-static uint32_t line_length_no_eol(const struct wsap_syntax *syn, size_t idx)
+/* A line or identifier usually occupies one span. Only a range crossing a
+ * piece boundary needs scratch space, valid until the next such read. */
+static const char *syntax_bytes(struct wsap_syntax *syn, uint32_t start, size_t length)
 {
-    if (idx >= syn->line_count) {
-        return 0;
-    }
-    uint32_t start = syn->line_starts[idx];
-    uint32_t end = (idx + 1 < syn->line_count) ? syn->line_starts[idx + 1]
-                                               : (uint32_t)syn->len;
-    if (end > start && syn->buf[end - 1] == '\n') {
-        end--;
-    }
-    if (end > start && syn->buf[end - 1] == '\r') {
-        end--;
-    }
-    return end - start;
+    if (!length) return "";
+    size_t n;
+    const char *p = editor_text_span(syn->source, start, &n);
+    if (n >= length) return p;
+    if (!grow_buf((void **)&syn->scratch, &syn->scratch_cap, length, 1))
+        return NULL;
+    if (editor_text_copy(syn->source, start, length, syn->scratch) != length)
+        return NULL;
+    return syn->scratch;
 }
 
-static uint32_t byte_to_line(const struct wsap_syntax *syn, uint32_t offset)
+static const char *syntax_line(struct wsap_syntax *syn, size_t idx, uint32_t *length)
 {
-    if (syn->line_count == 0) {
-        return 0;
-    }
-    size_t lo = 0, hi = syn->line_count;
-    while (lo + 1 < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (syn->line_starts[mid] <= offset) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return (uint32_t)lo;
+    struct editor_line line;
+    if (!editor_text_line(syn->source, (uint32_t)idx, &line))
+        return NULL;
+    const char *p = syntax_bytes(syn, (uint32_t)line.start, line.length);
+    *length = (uint32_t)line.length;
+    /* The lexer also strips a lone CR on the last line. */
+    if (p && *length && idx + 1 == syn->line_count && p[*length - 1] == '\r')
+        --*length;
+    return p;
 }
 
-/* The bytes [start, old_end) of the parsed text became [start, new_end) of the
- * new text. The bytes around them are equal. */
-struct text_change {
-    size_t start;
-    size_t old_end;
-    size_t new_end;
-};
+static uint32_t syntax_line_start(const struct wsap_syntax *syn, uint32_t idx)
+{
+    struct editor_line line;
+    return editor_text_line(syn->source, idx, &line) ? (uint32_t)line.start : (uint32_t)syn->len;
+}
+
+static bool has_open_brace(const struct editor_text *text, uint64_t start, uint64_t end)
+{
+    while (start < end) {
+        size_t n;
+        const char *p = editor_text_span(text, start, &n);
+        if (n > end - start) n = (size_t)(end - start);
+        if (!n || memchr(p, '{', n)) return true;
+        start += n;
+    }
+    return false;
+}
 
 /* memcmp() skips equal blocks of this size, and a byte loop finds the
  * difference inside the next one. */
 #define DIFF_BLOCK 4096u
 
 /* Compares the parsed text with a new text. */
-static struct text_change find_change(const struct wsap_syntax *syn,
+static struct editor_text_change find_change(const struct wsap_syntax *syn,
                                       const char *text, size_t len)
 {
-    const char *old = syn->buf;
+    const char *old = editor_text_original(syn->owned, NULL);
     size_t common = syn->len < len ? syn->len : len;
     size_t start = 0;
     while (common - start >= DIFF_BLOCK &&
@@ -1878,7 +1887,7 @@ static struct text_change find_change(const struct wsap_syntax *syn,
     size_t old_end = syn->len;
     size_t new_end = len;
     if (start == old_end && start == new_end) {
-        return (struct text_change){start, old_end, new_end};
+        return (struct editor_text_change){start, old_end, new_end, 0};
     }
     size_t left = common - start;
     while (left >= DIFF_BLOCK &&
@@ -1893,7 +1902,10 @@ static struct text_change find_change(const struct wsap_syntax *syn,
         new_end--;
         left--;
     }
-    return (struct text_change){start, old_end, new_end};
+    size_t tail = old_end;
+    while (tail > start && old[tail - 1] != '\n')
+        --tail;
+    return (struct editor_text_change){start, old_end, new_end, old_end - tail};
 }
 
 /* The lines that a change touched. Lines from old_tail on moved to new_tail
@@ -1904,80 +1916,19 @@ struct line_change {
     size_t new_tail;
 };
 
-/* Replaces the parsed text and its line index with the new text. On an
- * allocation failure, it returns false and changes nothing. */
-static bool replace_text(struct wsap_syntax *syn, const char *text, size_t len,
-                         const struct text_change *ch, struct line_change *out)
-{
-    size_t added = 0;
-    for (size_t i = ch->start; i < ch->new_end; added++) {
-        const char *nl = memchr(text + i, '\n', ch->new_end - i);
-        if (!nl) {
-            break;
-        }
-        i = (size_t)(nl - text) + 1;
-    }
-    size_t old_count = syn->line_count;
-    size_t first = old_count ? byte_to_line(syn, (uint32_t)ch->start) : 0;
-    size_t old_tail =
-        old_count ? (size_t)byte_to_line(syn, (uint32_t)ch->old_end) + 1 : 0;
-    size_t new_tail = first + 1 + added;
-    size_t tail = old_count - old_tail;
-    if (!grow_buf((void **)&syn->buf, &syn->cap, len + 1, 1) ||
-        !grow_buf((void **)&syn->line_starts, &syn->line_cap, new_tail + tail,
-                  sizeof(*syn->line_starts))) {
-        return false;
-    }
-    if (syn->len > ch->old_end) {
-        memmove(syn->buf + ch->new_end, syn->buf + ch->old_end,
-                syn->len - ch->old_end);
-    }
-    if (ch->new_end > ch->start) {
-        memcpy(syn->buf + ch->start, text + ch->start, ch->new_end - ch->start);
-    }
-    syn->buf[len] = '\0';
-
-    uint32_t *starts = syn->line_starts;
-    if (old_count == 0) {
-        starts[0] = 0;
-    }
-    if (tail > 0) {
-        memmove(starts + new_tail, starts + old_tail, tail * sizeof(*starts));
-    }
-    uint32_t delta = (uint32_t)len - (uint32_t)syn->len;
-    if (delta != 0) {
-        for (size_t i = new_tail; i < new_tail + tail; i++) {
-            starts[i] += delta;
-        }
-    }
-    size_t at = ch->start;
-    for (size_t li = first + 1; li < new_tail; li++) {
-        const char *nl = memchr(text + at, '\n', ch->new_end - at);
-        at = (size_t)(nl - text) + 1;
-        starts[li] = (uint32_t)at;
-    }
-    syn->len = len;
-    syn->line_count = new_tail + tail;
-    *out = (struct line_change){first, old_tail, new_tail};
-    return true;
-}
-
-/* Updates the lexer entry state of each line after replace_text(). It lexes
- * from the first changed line until an unchanged line starts in the state that
- * it had before. */
+/* Continue until an unchanged line starts in its previous lexer state. */
 static bool update_line_states(struct wsap_syntax *syn, struct line_change ch)
 {
+    if (!lang_has_multiline_state(syn->lang)) {
+        syn->line_states_valid = false;
+        return true;
+    }
     if (!grow_buf((void **)&syn->line_states, &syn->state_cap, syn->line_count,
                   sizeof(*syn->line_states))) {
         return false;
     }
-    if (!lang_has_multiline_state(syn->lang)) {
-        memset(syn->line_states, LEX_NORMAL, syn->line_count);
-        syn->line_states_valid = true;
-        return true;
-    }
     if (syn->line_states_valid) {
-        if (syn->line_count > ch.new_tail) {
+        if (ch.new_tail != ch.old_tail && syn->line_count > ch.new_tail) {
             memmove(syn->line_states + ch.new_tail, syn->line_states + ch.old_tail,
                     syn->line_count - ch.new_tail);
         }
@@ -1990,9 +1941,13 @@ static bool update_line_states(struct wsap_syntax *syn, struct line_change ch)
         if (li >= ch.new_tail && syn->line_states[li] == state) {
             break;
         }
+        if (li >= syn->changed_after)
+            syn->changed_after = (uint32_t)li + 1;
         syn->line_states[li] = state;
-        state = lex_line_state_only(syn->lang, syn->buf + syn->line_starts[li],
-                                    line_length_no_eol(syn, li), state);
+        uint32_t length;
+        const char *line = syntax_line(syn, li, &length);
+        if (!line) return false;
+        state = lex_line_state_only(syn->lang, line, length, state);
     }
     syn->line_states_valid = true;
     return true;
@@ -2009,16 +1964,18 @@ static bool next_nonblank_starts_with_brace(const struct wsap_syntax *syn,
                                             size_t li)
 {
     for (size_t k = li + 1; k < syn->line_count && k <= li + 4; k++) {
-        uint32_t kl = line_length_no_eol(syn, k);
-        const char *kp = syn->buf + syn->line_starts[k];
-        uint32_t j = 0;
-        while (j < kl && (kp[j] == ' ' || kp[j] == '\t')) {
-            j++;
+        /* Look ahead without overwriting the caller's current line. */
+        struct editor_line line;
+        if (!editor_text_line(syn->source, (uint32_t)k, &line)) break;
+        for (uint64_t at = 0; at < line.length;) {
+            size_t n;
+            const char *p = editor_text_span(syn->source, line.start + at, &n);
+            if (n > line.length - at) n = (size_t)(line.length - at);
+            for (size_t j = 0; j < n; ++j) {
+                if (p[j] != ' ' && p[j] != '\t') return p[j] == '{';
+            }
+            at += n;
         }
-        if (j == kl) {
-            continue;
-        }
-        return kp[j] == '{';
     }
     return false;
 }
@@ -2170,9 +2127,10 @@ static void extract_lua_folds_and_symbols(struct wsap_syntax *syn)
     uint32_t cmt_start = 0;
 
     for (size_t li = 0; li < syn->line_count; li++) {
-        uint32_t ll = line_length_no_eol(syn, li);
-        const char *line = syn->buf + syn->line_starts[li];
-        uint8_t entry = syn->line_states[li];
+        uint32_t ll;
+        const char *line = syntax_line(syn, li, &ll);
+        if (!line) return;
+        uint8_t entry = syn->line_states_valid ? syn->line_states[li] : LEX_NORMAL;
         enum lex_mode mode = state_mode(entry);
         uint8_t depth = state_depth(entry);
 
@@ -2567,9 +2525,10 @@ static void extract_indent_folds_and_symbols(struct wsap_syntax *syn)
     size_t paren_open_sym_idx = SIZE_MAX;
 
     for (size_t li = 0; li < syn->line_count; li++) {
-        uint32_t ll = line_length_no_eol(syn, li);
-        const char *line = syn->buf + syn->line_starts[li];
-        uint8_t entry = syn->line_states[li];
+        uint32_t ll;
+        const char *line = syntax_line(syn, li, &ll);
+        if (!line) return;
+        uint8_t entry = syn->line_states_valid ? syn->line_states[li] : LEX_NORMAL;
         enum lex_mode mode = state_mode(entry);
 
         if (mode != LEX_NORMAL) {
@@ -3300,11 +3259,10 @@ static void extract_brace_folds_and_symbols(struct wsap_syntax *syn)
     bool nested_cmt = (syn->lang == WSAP_LANG_RUST);
 
     for (size_t li = 0; li < syn->line_count; li++) {
-        uint32_t ls = syn->line_starts[li];
-        uint32_t ll = line_length_no_eol(syn, li);
-        const char *line = syn->buf + ls;
-
-        uint8_t entry = syn->line_states[li];
+        uint32_t ll;
+        const char *line = syntax_line(syn, li, &ll);
+        if (!line) return;
+        uint8_t entry = syn->line_states_valid ? syn->line_states[li] : LEX_NORMAL;
         enum lex_mode mode = state_mode(entry);
         uint8_t cdepth = state_depth(entry);
 
@@ -3670,12 +3628,11 @@ static bool ts_type_is_atomic(enum wsap_lang lang, const char *type, bool named)
     return false;
 }
 
-static uint8_t ts_classify_node(const struct wsap_syntax *syn, TSNode node,
+static uint8_t ts_classify_node(struct wsap_syntax *syn, TSNode node, TSNode parent,
                                 const char *type, bool named)
 {
     uint32_t ns = ts_node_start_byte(node);
     uint32_t ne = ts_node_end_byte(node);
-    const char *text = (ns < syn->len) ? syn->buf + ns : "";
     size_t tlen = (ne <= syn->len && ne > ns) ? (size_t)(ne - ns) : 0;
 
     if (strcmp(type, "ERROR") == 0 || ts_node_is_missing(node)) {
@@ -3737,7 +3694,6 @@ static uint8_t ts_classify_node(const struct wsap_syntax *syn, TSNode node,
         return WSAP_TOK_PREPROC;
     }
     if (strcmp(type, "identifier") == 0) {
-        TSNode parent = ts_node_parent(node);
         if (!ts_node_is_null(parent)) {
             const char *pt = ts_node_type(parent);
             if (strcmp(pt, "call_expression") == 0 ||
@@ -3767,12 +3723,15 @@ static uint8_t ts_classify_node(const struct wsap_syntax *syn, TSNode node,
                                                     : WSAP_TOK_TAG;
             }
         }
-        if (is_all_caps_ident(text, tlen)) {
+        const char *text = syntax_bytes(syn, ns, tlen);
+        if (text && is_all_caps_ident(text, tlen)) {
             return WSAP_TOK_CONSTANT;
         }
         return lang_has_variable_idents(syn->lang) ? WSAP_TOK_VARIABLE : WSAP_TOK_DEFAULT;
     }
     if (!named && tlen > 0) {
+        const char *text = syntax_bytes(syn, ns, 1);
+        if (!text) return WSAP_TOK_DEFAULT;
         if (text[0] == '#') {
             return WSAP_TOK_PREPROC;
         }
@@ -3789,24 +3748,22 @@ static uint8_t ts_classify_node(const struct wsap_syntax *syn, TSNode node,
     return WSAP_TOK_DEFAULT;
 }
 
-static void ts_emit_line_tokens(const struct wsap_syntax *syn, TSNode node,
+/* All descendants share one cursor. Passing the parent avoids walking
+ * from the root again to classify every identifier. */
+static void ts_emit_line_tokens(struct wsap_syntax *syn, TSTreeCursor *cur,
+                                TSNode node, TSNode parent,
                                 uint32_t line_start, uint32_t line_end,
                                 struct wsap_tok *out, size_t max_out,
                                 size_t *count)
 {
-    if (*count >= max_out || ts_node_is_null(node)) {
-        return;
-    }
     uint32_t ns = ts_node_start_byte(node);
     uint32_t ne = ts_node_end_byte(node);
-    if (ne <= line_start || ns >= line_end) {
+    if (ne <= line_start || ns >= line_end)
         return;
-    }
     const char *type = ts_node_type(node);
     bool named = ts_node_is_named(node);
-    uint32_t cc = ts_node_child_count(node);
-    if (cc == 0 || ts_type_is_atomic(syn->lang, type, named)) {
-        uint8_t k = ts_classify_node(syn, node, type, named);
+    if (ts_node_child_count(node) == 0 || ts_type_is_atomic(syn->lang, type, named)) {
+        uint8_t k = ts_classify_node(syn, node, parent, type, named);
         if (k != WSAP_TOK_DEFAULT) {
             uint32_t cs = ns > line_start ? ns : line_start;
             uint32_t ce = ne < line_end ? ne : line_end;
@@ -3814,18 +3771,16 @@ static void ts_emit_line_tokens(const struct wsap_syntax *syn, TSNode node,
         }
         return;
     }
-    TSTreeCursor cur = ts_tree_cursor_new(node);
-    if (ts_tree_cursor_goto_first_child_for_byte(&cur, line_start) >= 0) {
+    if (ts_tree_cursor_goto_first_child_for_byte(cur, line_start) >= 0) {
         do {
-            TSNode ch = ts_tree_cursor_current_node(&cur);
-            if (ts_node_start_byte(ch) >= line_end) {
+            TSNode ch = ts_tree_cursor_current_node(cur);
+            if (ts_node_start_byte(ch) >= line_end)
                 break;
-            }
-            ts_emit_line_tokens(syn, ch, line_start, line_end, out, max_out,
-                                count);
-        } while (*count < max_out && ts_tree_cursor_goto_next_sibling(&cur));
+            ts_emit_line_tokens(syn, cur, ch, node, line_start, line_end,
+                                out, max_out, count);
+        } while (*count < max_out && ts_tree_cursor_goto_next_sibling(cur));
+        ts_tree_cursor_goto_parent(cur);
     }
-    ts_tree_cursor_delete(&cur);
 }
 
 static bool ts_is_fold_node(enum wsap_lang lang, const char *type,
@@ -3900,129 +3855,153 @@ static TSNode ts_unwrap_c_declarator(TSNode node)
     return node;
 }
 
-/* Collects the folds and symbols of the node at cur and of its named
- * descendants. cur points to the same node again on return. */
-static void ts_collect_folds_and_symbols(struct wsap_syntax *syn,
-                                         TSTreeCursor *cur,
-                                         uint32_t fold_depth,
-                                         uint32_t sym_depth)
+struct ts_role {
+    /* Zero marks a node without a fold or an outline entry. */
+    uint8_t fold;
+    uint8_t symbol;
+};
+
+static struct ts_role ts_role_for(enum wsap_lang lang, const char *type)
 {
-    TSNode node = ts_tree_cursor_current_node(cur);
-    const char *type = ts_node_type(node);
-    TSPoint sp = ts_node_start_point(node);
-    TSPoint ep = ts_node_end_point(node);
-
-    uint8_t fk = WSAP_FOLD_BLOCK;
-    uint32_t next_fold_depth = fold_depth;
-    if (ep.row > sp.row && ts_is_fold_node(syn->lang, type, &fk)) {
-        push_fold(syn, sp.row, ep.row, fold_depth, fk);
-        next_fold_depth++;
+    struct ts_role role = {0};
+    uint8_t fold;
+    if (ts_is_fold_node(lang, type, &fold))
+        role.fold = fold + 1;
+    if (lang == WSAP_LANG_C) {
+        if (!strcmp(type, "function_definition")) role.symbol = WSAP_SYM_FUNCTION + 1;
+        else if (!strcmp(type, "struct_specifier") || !strcmp(type, "union_specifier"))
+            role.symbol = WSAP_SYM_STRUCT + 1;
+        else if (!strcmp(type, "enum_specifier")) role.symbol = WSAP_SYM_ENUM + 1;
+        else if (!strcmp(type, "type_definition")) role.symbol = WSAP_SYM_TYPE + 1;
+    } else if (lang == WSAP_LANG_LUA && !strcmp(type, "function_declaration")) {
+        role.symbol = WSAP_SYM_FUNCTION + 1;
+    } else if ((lang == WSAP_LANG_MARKDOWN && (!strcmp(type, "atx_heading") ||
+                                                !strcmp(type, "setext_heading"))) ||
+               (lang == WSAP_LANG_VIMDOC && (!strcmp(type, "h1") || !strcmp(type, "h2") ||
+                                              !strcmp(type, "h3")))) {
+        role.symbol = WSAP_SYM_HEADING + 1;
     }
+    return role;
+}
 
-    uint32_t next_sym_depth = sym_depth;
+/* Classify each grammar symbol once. Most nodes carry neither a fold nor
+ * an outline entry, so a tree walk rarely needs positions or names. */
+static void ts_init_roles(struct wsap_syntax *syn)
+{
+    if (syn->roles) return;
+    const TSLanguage *lang = ts_parser_language(syn->parser);
+    uint32_t count = ts_language_symbol_count(lang);
+    syn->roles = calloc(count, sizeof(*syn->roles));
+    if (!syn->roles) return;
+    syn->role_count = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *type = ts_language_symbol_name(lang, (TSSymbol)i);
+        if (type) syn->roles[i] = ts_role_for(syn->lang, type);
+    }
+}
+
+static bool ts_add_symbol(struct wsap_syntax *syn, TSNode node, uint8_t kind, uint32_t depth)
+{
+    TSNode name = node;
     if (syn->lang == WSAP_LANG_C) {
-        if (strcmp(type, "function_definition") == 0) {
-            TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
-            TSNode id = ts_unwrap_c_declarator(decl);
-            if (!ts_node_is_null(id)) {
-                uint32_t bs = ts_node_start_byte(id);
-                uint32_t be = ts_node_end_byte(id);
-                if (be <= syn->len && be > bs) {
-                    push_symbol(syn, syn->buf + bs, be - bs, WSAP_SYM_FUNCTION,
-                                sp.row, ep.row, sp.column, sym_depth);
-                    next_sym_depth++;
-                }
-            }
-        } else if ((strcmp(type, "struct_specifier") == 0 ||
-                    strcmp(type, "union_specifier") == 0 ||
-                    strcmp(type, "enum_specifier") == 0) &&
-                   !ts_node_is_null(
-                       ts_node_child_by_field_name(node, "body", 4))) {
-            TSNode id = ts_node_child_by_field_name(node, "name", 4);
-            if (!ts_node_is_null(id)) {
-                uint32_t bs = ts_node_start_byte(id);
-                uint32_t be = ts_node_end_byte(id);
-                uint8_t sk = strcmp(type, "enum_specifier") == 0
-                                 ? WSAP_SYM_ENUM
-                                 : WSAP_SYM_STRUCT;
-                if (be <= syn->len && be > bs) {
-                    push_symbol(syn, syn->buf + bs, be - bs, sk, sp.row,
-                                ep.row, sp.column, sym_depth);
-                    next_sym_depth++;
-                }
-            }
-        } else if (strcmp(type, "type_definition") == 0) {
-            TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
-            TSNode id = ts_unwrap_c_declarator(decl);
-            if (!ts_node_is_null(id)) {
-                uint32_t bs = ts_node_start_byte(id);
-                uint32_t be = ts_node_end_byte(id);
-                if (be <= syn->len && be > bs) {
-                    push_symbol(syn, syn->buf + bs, be - bs, WSAP_SYM_TYPE,
-                                sp.row, ep.row, sp.column, sym_depth);
-                }
-            }
+        if (kind == WSAP_SYM_FUNCTION || kind == WSAP_SYM_TYPE) {
+            name = ts_unwrap_c_declarator(ts_node_child_by_field_name(node, "declarator", 10));
+        } else {
+            if (ts_node_is_null(ts_node_child_by_field_name(node, "body", 4))) return false;
+            name = ts_node_child_by_field_name(node, "name", 4);
         }
     } else if (syn->lang == WSAP_LANG_LUA) {
-        if (strcmp(type, "function_declaration") == 0) {
-            TSNode name = ts_node_child_by_field_name(node, "name", 4);
-            if (!ts_node_is_null(name)) {
-                uint32_t bs = ts_node_start_byte(name);
-                uint32_t be = ts_node_end_byte(name);
-                if (be <= syn->len && be > bs) {
-                    bool is_method = memchr(syn->buf + bs, ':', be - bs) != NULL;
-                    push_symbol(syn, syn->buf + bs, be - bs,
-                                is_method ? WSAP_SYM_METHOD : WSAP_SYM_FUNCTION,
-                                sp.row, ep.row, sp.column, sym_depth);
-                    next_sym_depth++;
-                }
-            }
-        }
-    } else if (syn->lang == WSAP_LANG_MARKDOWN) {
-        if (strcmp(type, "atx_heading") == 0 ||
-            strcmp(type, "setext_heading") == 0) {
-            uint32_t bs = ts_node_start_byte(node);
-            uint32_t be = ts_node_end_byte(node);
-            if (be <= syn->len && be > bs) {
-                const char *h = syn->buf + bs;
-                size_t hl = be - bs;
-                uint32_t lvl = 0;
-                while (lvl < hl && h[lvl] == '#') lvl++;
-                while (lvl < hl && h[lvl] == ' ') lvl++;
-                push_symbol(syn, h + lvl, hl - lvl, WSAP_SYM_HEADING, sp.row,
-                            ep.row, sp.column, sym_depth);
-            }
-        }
-    } else if (syn->lang == WSAP_LANG_VIMDOC) {
-        if (strcmp(type, "h1") == 0 || strcmp(type, "h2") == 0 ||
-            strcmp(type, "h3") == 0) {
-            uint32_t bs = ts_node_start_byte(node);
-            uint32_t be = ts_node_end_byte(node);
-            if (be <= syn->len && be > bs) {
-                const char *line_end = memchr(syn->buf + bs, '\n', be - bs);
-                size_t hl = line_end ? (size_t)(line_end - (syn->buf + bs))
-                                     : (size_t)(be - bs);
-                push_symbol(syn, syn->buf + bs, hl, WSAP_SYM_HEADING, sp.row,
-                            ep.row, sp.column, sym_depth);
-            }
-        }
+        name = ts_node_child_by_field_name(node, "name", 4);
     }
+    if (ts_node_is_null(name)) return false;
+    uint32_t start = ts_node_start_byte(name);
+    uint32_t end = ts_node_end_byte(name);
+    if (end > syn->len || end <= start) return false;
+    size_t len = end - start;
+    const char *bytes = syntax_bytes(syn, start, len);
+    if (!bytes) return false;
+    if (syn->lang == WSAP_LANG_LUA && memchr(bytes, ':', len)) {
+        kind = WSAP_SYM_METHOD;
+    } else if (syn->lang == WSAP_LANG_MARKDOWN) {
+        while (len && *bytes == '#') { ++bytes; --len; }
+        while (len && *bytes == ' ') { ++bytes; --len; }
+    } else if (syn->lang == WSAP_LANG_VIMDOC) {
+        const char *nl = memchr(bytes, '\n', len);
+        if (nl) len = (size_t)(nl - bytes);
+    }
+    TSPoint pos = ts_node_start_point(node);
+    push_symbol(syn, bytes, len, kind, pos.row, ts_node_end_point(node).row, pos.column, depth);
+    return kind != WSAP_SYM_TYPE && kind != WSAP_SYM_HEADING;
+}
 
-    if (ts_tree_cursor_goto_first_child(cur)) {
+static void ts_collect_folds_and_symbols(struct wsap_syntax *syn,
+                                         TSTreeCursor *cur, TSNode node,
+                                         uint32_t fold_depth, uint32_t sym_depth)
+{
+    TSSymbol id = ts_node_symbol(node);
+    struct ts_role role = id < syn->role_count ? syn->roles[id]
+                                               : ts_role_for(syn->lang, ts_node_type(node));
+    if (role.fold) {
+        uint32_t start = ts_node_start_point(node).row;
+        uint32_t end = ts_node_end_point(node).row;
+        if (end > start)
+            push_fold(syn, start, end, fold_depth++, role.fold - 1);
+    }
+    if (role.symbol && ts_add_symbol(syn, node, role.symbol - 1, sym_depth))
+        ++sym_depth;
+    if (ts_node_named_child_count(node) && ts_tree_cursor_goto_first_child(cur)) {
         do {
-            if (ts_node_is_named(ts_tree_cursor_current_node(cur))) {
-                ts_collect_folds_and_symbols(syn, cur, next_fold_depth,
-                                             next_sym_depth);
-            }
+            TSNode child = ts_tree_cursor_current_node(cur);
+            if (ts_node_is_named(child))
+                ts_collect_folds_and_symbols(syn, cur, child, fold_depth, sym_depth);
         } while (ts_tree_cursor_goto_next_sibling(cur));
         ts_tree_cursor_goto_parent(cur);
     }
 }
 
-static TSPoint ts_point_at(const struct wsap_syntax *syn, size_t offset)
+struct ts_reader {
+    const struct editor_text *source;
+    char buffer[64];
+};
+
+static const char *ts_read_span(void *payload, uint32_t offset, TSPoint position,
+                                uint32_t *bytes_read)
 {
-    uint32_t row = byte_to_line(syn, (uint32_t)offset);
-    return (TSPoint){row, (uint32_t)offset - syn->line_starts[row]};
+    (void)position;
+    struct ts_reader *reader = payload;
+    size_t length;
+    const char *p = editor_text_span(reader->source, offset, &length);
+    /* Tree-sitter retries an incomplete UTF-8 sequence at its first byte.
+     * Supply up to four bytes there even when a piece splits the sequence. */
+    if (length && length < 4) {
+        length = editor_text_copy(reader->source, offset, sizeof(reader->buffer), reader->buffer);
+        p = reader->buffer;
+    }
+    *bytes_read = (uint32_t)length;
+    return p;
+}
+
+/* Between ordinary word characters in a C comment or a string fragment,
+ * another word cannot open or close a delimiter or extend an escape.
+ * Tree-sitter still needs the byte and column shifts in every ancestor. */
+static bool ts_content_edit(struct wsap_syntax *syn, const TSInputEdit *edit)
+{
+    if (syn->lang != WSAP_LANG_C || !edit->start_byte || edit->new_end_byte >= syn->len ||
+        edit->start_point.row != edit->old_end_point.row ||
+        edit->start_point.row != edit->new_end_point.row)
+        return false;
+    size_t n = edit->new_end_byte - edit->start_byte + 2u;
+    if (n > 256) return false;
+    TSNode node = ts_node_descendant_for_byte_range(ts_tree_root_node(syn->tree),
+                                                     edit->start_byte - 1, edit->old_end_byte + 1);
+    if (ts_node_is_null(node) || ts_node_child_count(node)) return false;
+    const char *type = ts_node_type(node);
+    if (strcmp(type, "comment") && strcmp(type, "string_content")) return false;
+    const char *bytes = syntax_bytes(syn, edit->start_byte - 1, n);
+    if (!bytes) return false;
+    for (size_t i = 0; i < n; ++i)
+        if ((unsigned char)bytes[i] >= 128 || !is_ident_cont(bytes[i])) return false;
+    return true;
 }
 
 static bool ts_node_is_symbol_node(enum wsap_lang lang, TSNode node)
@@ -4050,20 +4029,31 @@ static bool ts_node_is_symbol_node(enum wsap_lang lang, TSNode node)
 }
 #endif
 
+static bool ensure_parsed(struct wsap_syntax *syn);
+
 /* Collects the folds and symbols of the parsed text on the first use after a
  * parse. Typing reparses on each key, but nothing reads them that often. */
 static void ensure_structure(struct wsap_syntax *syn)
 {
-    if (!syn->parsed || syn->structure_valid) {
+    if (!ensure_parsed(syn)) {
+        syn->fold_count = syn->sym_count = 0;
         return;
     }
+    if (syn->structure_valid) return;
     syn->structure_valid = true;
-    syn->fold_count = 0;
-    syn->sym_count = 0;
+    syn->fold_count = syn->sym_count = 0;
+    if (syn->lang == WSAP_LANG_PLAIN) {
+        if (syn->no_braces || !has_open_brace(syn->source, 0, syn->len)) {
+            syn->no_braces = true;
+            return;
+        }
+    }
 #ifdef WSAP_HAS_TREE_SITTER
     if (syn->tree) {
-        TSTreeCursor cur = ts_tree_cursor_new(ts_tree_root_node(syn->tree));
-        ts_collect_folds_and_symbols(syn, &cur, 0, 0);
+        ts_init_roles(syn);
+        TSNode root = ts_tree_root_node(syn->tree);
+        TSTreeCursor cur = ts_tree_cursor_new(root);
+        ts_collect_folds_and_symbols(syn, &cur, root, 0, 0);
         ts_tree_cursor_delete(&cur);
         return;
     }
@@ -4081,67 +4071,55 @@ struct wsap_syntax *wsap_syntax_create(enum wsap_lang lang)
     }
     syn->lang =
         ((int)lang >= 0 && lang < WSAP_LANG_COUNT) ? lang : WSAP_LANG_PLAIN;
-#ifdef WSAP_HAS_TREE_SITTER
-    const TSLanguage *tsl = ts_language_for(syn->lang);
-    if (tsl) {
-        syn->parser = ts_parser_new();
-        if (syn->parser && ts_parser_set_language(syn->parser, tsl)) {
-            syn->using_ts = true;
-        }
-    }
-#endif
     return syn;
+}
+
+uint64_t wsap_syntax_cache_size(const struct wsap_syntax *syn)
+{
+    if (!syn) return 0;
+    uint64_t bytes = syn->scratch_cap + syn->state_cap +
+        syn->fold_cap * sizeof(*syn->folds) + syn->sym_cap * sizeof(*syn->symbols);
+#ifdef WSAP_HAS_TREE_SITTER
+    /* Tree-sitter exposes node counts and keeps allocator sizes private.
+     * A representative C tree consumes about 96 bytes per node. */
+    if (syn->tree)
+        bytes += UINT64_C(96) * ts_node_descendant_count(ts_tree_root_node(syn->tree));
+    bytes += syn->role_count * sizeof(*syn->roles);
+#endif
+    return bytes;
+}
+
+void wsap_syntax_clear_cache(struct wsap_syntax *syn)
+{
+    if (!syn) return;
+#ifdef WSAP_HAS_TREE_SITTER
+    ts_tree_delete(syn->tree);
+    if (syn->parser) ts_parser_delete(syn->parser);
+    free(syn->roles);
+#endif
+    free(syn->scratch);
+    free(syn->line_states);
+    free(syn->folds);
+    free(syn->symbols);
+    *syn = (struct wsap_syntax){
+        .lang = syn->lang, .source = syn->source, .owned = syn->owned,
+    };
 }
 
 void wsap_syntax_destroy(struct wsap_syntax *syn)
 {
-    if (!syn) {
-        return;
-    }
-#ifdef WSAP_HAS_TREE_SITTER
-    if (syn->tree) {
-        ts_tree_delete(syn->tree);
-    }
-    if (syn->parser) {
-        ts_parser_delete(syn->parser);
-    }
-#endif
-    free(syn->buf);
-    free(syn->line_starts);
-    free(syn->line_states);
-    free(syn->folds);
-    free(syn->symbols);
+    if (!syn) return;
+    wsap_syntax_clear_cache(syn);
+    editor_text_destroy(syn->owned);
     free(syn);
 }
 
 void wsap_syntax_set_lang(struct wsap_syntax *syn, enum wsap_lang lang)
 {
-    if (!syn) {
-        return;
-    }
-    syn->lang =
-        ((int)lang >= 0 && lang < WSAP_LANG_COUNT) ? lang : WSAP_LANG_PLAIN;
-    syn->fold_count = 0;
-    syn->sym_count = 0;
-    syn->parsed = false;
-    syn->structure_valid = false;
-    syn->line_states_valid = false;
-#ifdef WSAP_HAS_TREE_SITTER
-    if (syn->tree) {
-        ts_tree_delete(syn->tree);
-        syn->tree = NULL;
-    }
-    syn->using_ts = false;
-    const TSLanguage *tsl = ts_language_for(syn->lang);
-    if (tsl) {
-        if (!syn->parser) {
-            syn->parser = ts_parser_new();
-        }
-        if (syn->parser && ts_parser_set_language(syn->parser, tsl)) {
-            syn->using_ts = true;
-        }
-    }
-#endif
+    if (!syn) return;
+    wsap_syntax_clear_cache(syn);
+    syn->lang = (int)lang >= 0 && lang < WSAP_LANG_COUNT ? lang : WSAP_LANG_PLAIN;
+    if (syn->source == syn->owned) syn->source = NULL;
 }
 
 enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn)
@@ -4149,83 +4127,181 @@ enum wsap_lang wsap_syntax_lang(const struct wsap_syntax *syn)
     return syn ? syn->lang : WSAP_LANG_PLAIN;
 }
 
-bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len)
+void wsap_syntax_bind(struct wsap_syntax *syn, const struct editor_text *text)
 {
-    if (!syn || len >= UINT32_MAX) {
-        return false;
-    }
-    if (!utf8 && len > 0) {
-        return false;
-    }
-    if (!utf8) {
-        utf8 = "";
-    }
-    struct text_change ch = {0, syn->len, len};
-    if (syn->parsed) {
-        ch = find_change(syn, utf8, len);
-        if (ch.start == ch.old_end && ch.start == ch.new_end) {
-            return true;
-        }
-    }
-#ifdef WSAP_HAS_TREE_SITTER
-    TSInputEdit edit = {
-        .start_byte = (uint32_t)ch.start,
-        .old_end_byte = (uint32_t)ch.old_end,
-        .new_end_byte = (uint32_t)ch.new_end,
-    };
-    if (syn->tree) {
-        edit.start_point = ts_point_at(syn, ch.start);
-        edit.old_end_point = ts_point_at(syn, ch.old_end);
-    }
-#endif
-    struct line_change lines;
-    if (!replace_text(syn, utf8, len, &ch, &lines)) {
-        return false;
-    }
-    syn->parsed = true;
+    if (!syn || syn->source == text) return;
+    wsap_syntax_set_lang(syn, syn->lang);
+    editor_text_destroy(syn->owned);
+    syn->owned = NULL;
+    syn->source = text;
+}
+
+/* Rows in the unchanged suffix shift by exactly the line count delta.
+ * removed_tail supplies the old end column even after a multiline delete. */
+static bool parse_source(struct wsap_syntax *syn, const struct editor_text_change *change)
+{
+    uint64_t length = editor_text_length(syn->source);
+    if (length >= UINT32_MAX) return false;
+    size_t old_count = syn->line_count;
+    syn->line_count = editor_text_line_count(syn->source);
+    syn->len = (size_t)length;
+    syn->previous_revision = syn->revision;
+    syn->revision = editor_text_revision(syn->source);
     syn->structure_valid = false;
+    syn->parsed = true;
+    uint32_t first = 0, last = 0;
+    uint64_t start_col = 0, end_col = 0;
+    struct line_change lines = {0, old_count, syn->line_count};
+    if (change) {
+        editor_text_locate(syn->source, change->start, &first, &start_col);
+        if (change->start == change->new_end) {
+            last = first;
+            end_col = start_col;
+        } else {
+            editor_text_locate(syn->source, change->new_end, &last, &end_col);
+        }
+        lines.first = first;
+        lines.new_tail = (size_t)last + 1;
+        lines.old_tail = old_count - (syn->line_count - lines.new_tail);
+    } else {
+        syn->line_states_valid = false;
+    }
+
+    syn->incremental = change && !syn->owned;
+    syn->changed_first = first;
+    syn->changed_after = old_count == syn->line_count ? (uint32_t)lines.new_tail : UINT32_MAX;
+    if (syn->lang == WSAP_LANG_PLAIN) {
+        syn->no_braces = change && syn->no_braces &&
+            !has_open_brace(syn->source, change->start, change->new_end);
+        return true;
+    }
 
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->using_ts && syn->parser && syn->len <= UINT32_MAX) {
-        if (syn->tree) {
-            edit.new_end_point = ts_point_at(syn, ch.new_end);
+    const TSLanguage *lang = ts_language_for(syn->lang);
+    if (lang && !syn->parser)
+        syn->parser = ts_parser_new();
+    if (lang && syn->parser && (ts_parser_language(syn->parser) == lang ||
+                               ts_parser_set_language(syn->parser, lang))) {
+        if (syn->tree && change) {
+            uint64_t old_col = change->removed_tail;
+            if (change->old_end - change->start == change->removed_tail)
+                old_col += start_col;
+            TSInputEdit edit = {
+                .start_byte = (uint32_t)change->start,
+                .old_end_byte = (uint32_t)change->old_end,
+                .new_end_byte = (uint32_t)change->new_end,
+                .start_point = {first, (uint32_t)start_col},
+                .old_end_point = {(uint32_t)(lines.old_tail - 1), (uint32_t)old_col},
+                .new_end_point = {last, (uint32_t)end_col},
+            };
+            bool content_only = ts_content_edit(syn, &edit);
             ts_tree_edit(syn->tree, &edit);
+            if (content_only) return true;
         }
-        TSTree *next_tree = ts_parser_parse_string(syn->parser, syn->tree,
-                                                   syn->buf, (uint32_t)syn->len);
-        if (syn->tree) {
-            ts_tree_delete(syn->tree);
+        struct ts_reader reader;
+        reader.source = syn->source;
+        TSInput input = {
+            .payload = &reader, .read = ts_read_span, .encoding = TSInputEncodingUTF8,
+        };
+        TSTree *next = ts_parser_parse(syn->parser, change ? syn->tree : NULL, input);
+        if (syn->incremental && syn->tree && next && old_count == syn->line_count) {
+            /* A changed parent can affect identifiers outside the edited
+             * bytes. Keep the byte edit too, even for identical node types. */
+            uint32_t count;
+            TSRange *ranges = ts_tree_get_changed_ranges(syn->tree, next, &count);
+            if (count) {
+                uint32_t start = ranges[0].start_point.row;
+                uint32_t end = ranges[count - 1].end_point.row + 1;
+                if (start < syn->changed_first) syn->changed_first = start;
+                if (end > syn->changed_after) syn->changed_after = end;
+            }
+            free(ranges);
+        } else if (!next || !syn->tree) {
+            syn->incremental = false;
+        } else {
+            /* Shifted rows invalidate the suffix. Conservatively include
+             * the prefix because a new parent can affect earlier tokens. */
+            syn->changed_first = 0;
         }
-        syn->tree = next_tree;
-        if (syn->tree) {
+        ts_tree_delete(syn->tree);
+        syn->tree = next;
+        if (next) {
             syn->line_states_valid = false;
             return true;
         }
     }
+#else
+    (void)end_col;
 #endif
     if (!update_line_states(syn, lines)) {
-        syn->parsed = false;
-        syn->line_states_valid = false;
+        syn->parsed = syn->line_states_valid = false;
         return false;
     }
     return true;
 }
 
-size_t wsap_syntax_tokens_for_line(const struct wsap_syntax *syn,
+static bool ensure_parsed(struct wsap_syntax *syn)
+{
+    if (!syn->source) return false;
+    if (syn->parsed) {
+        if (syn->revision == editor_text_revision(syn->source))
+            return true;
+        struct editor_text_change change;
+        if (editor_text_change_since(syn->source, syn->revision, &change))
+            return parse_source(syn, &change);
+    }
+    return parse_source(syn, NULL);
+}
+
+bool wsap_syntax_parse(struct wsap_syntax *syn, const char *utf8, size_t len)
+{
+    if (!syn || len >= UINT32_MAX || (!utf8 && len))
+        return false;
+    bool incremental = syn->owned && syn->source == syn->owned && syn->parsed;
+    struct editor_text_change change;
+    if (incremental) {
+        change = find_change(syn, utf8 ? utf8 : "", len);
+        if (change.start == change.old_end && change.start == change.new_end)
+            return true;
+    }
+    if (!syn->owned)
+        syn->owned = editor_text_create();
+    if (!editor_text_set(syn->owned, utf8, len))
+        return false;
+    syn->source = syn->owned;
+    return parse_source(syn, incremental ? &change : NULL);
+}
+
+bool wsap_syntax_changed_lines(struct wsap_syntax *syn, uint64_t revision,
+                                uint32_t *first, uint32_t *after)
+{
+    if (!syn || !first || !after || !ensure_parsed(syn) || !syn->incremental ||
+        revision != syn->previous_revision)
+        return false;
+    *first = syn->changed_first;
+    *after = syn->changed_after;
+    return true;
+}
+
+size_t wsap_syntax_tokens_for_line(struct wsap_syntax *syn,
                                    uint32_t line_idx, uint32_t line_start,
                                    uint32_t line_len, const char *utf8_line,
                                    struct wsap_tok *out_toks, size_t max_toks)
 {
-    if (!syn || !out_toks || max_toks == 0 || line_len == 0) {
+    if (!syn || syn->lang == WSAP_LANG_PLAIN || !out_toks || max_toks == 0 ||
+        line_len == 0 || (syn->source && !ensure_parsed(syn))) {
         return 0;
     }
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->using_ts && syn->tree && line_start < syn->len) {
+    if (syn->tree && line_start < syn->len) {
         size_t count = 0;
         uint32_t rem = (uint32_t)syn->len - line_start;
         uint32_t line_end = line_start + (line_len < rem ? line_len : rem);
-        ts_emit_line_tokens(syn, ts_tree_root_node(syn->tree), line_start,
+        TSNode root = ts_tree_root_node(syn->tree);
+        TSTreeCursor cur = ts_tree_cursor_new(root);
+        ts_emit_line_tokens(syn, &cur, root, (TSNode){0}, line_start,
                             line_end, out_toks, max_toks, &count);
+        ts_tree_cursor_delete(&cur);
         return count;
     }
 #else
@@ -4283,7 +4359,7 @@ static uint32_t sym_end_byte(const struct wsap_syntax *syn,
                              const struct wsap_symbol *sym)
 {
     if (sym->end_line + 1 < syn->line_count) {
-        return syn->line_starts[sym->end_line + 1];
+        return syntax_line_start(syn, sym->end_line + 1);
     }
     return (uint32_t)syn->len;
 }
@@ -4292,22 +4368,28 @@ static bool fallback_enclosing_bracket(const struct wsap_syntax *syn,
                                        uint32_t start, uint32_t end,
                                        uint32_t *out_s, uint32_t *out_e)
 {
-    if (!syn->buf || syn->len == 0) {
+    if (syn->len == 0) {
         return false;
     }
     uint32_t best_s = 0, best_e = 0;
     bool found = false;
     uint32_t stack[128];
-    size_t sp = 0;
+    char closing[128];
+    size_t sp = 0, left = 0;
+    const char *p = NULL;
     for (uint32_t i = 0; i < syn->len; i++) {
-        char c = syn->buf[i];
+        if (!left)
+            p = editor_text_span(syn->source, i, &left);
+        char c = *p++;
+        left--;
         if (c == '(' || c == '[' || c == '{') {
-            if (sp < 128) stack[sp++] = i;
+            if (sp < 128) {
+                closing[sp] = c == '(' ? ')' : c == '[' ? ']' : '}';
+                stack[sp++] = i;
+            }
         } else if ((c == ')' || c == ']' || c == '}') && sp > 0) {
             uint32_t op = stack[--sp];
-            char expected = syn->buf[op] == '(' ? ')' :
-                            syn->buf[op] == '[' ? ']' : '}';
-            if (c != expected) {
+            if (c != closing[sp]) {
                 continue;
             }
             if (op <= start && i + 1 >= end && (op < start || i + 1 > end)) {
@@ -4334,10 +4416,10 @@ static bool fallback_enclosing_bracket(const struct wsap_syntax *syn,
     return true;
 }
 
-bool wsap_syntax_select_larger(const struct wsap_syntax *syn, uint32_t start,
+bool wsap_syntax_select_larger(struct wsap_syntax *syn, uint32_t start,
                                uint32_t end, uint32_t *out_s, uint32_t *out_e)
 {
-    if (!syn || !out_s || !out_e || syn->len == 0) {
+    if (!syn || !out_s || !out_e || !ensure_parsed(syn) || syn->len == 0) {
         return false;
     }
     if (start > syn->len) start = (uint32_t)syn->len;
@@ -4345,7 +4427,7 @@ bool wsap_syntax_select_larger(const struct wsap_syntax *syn, uint32_t start,
     if (end < start) end = start;
 
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->using_ts && syn->tree) {
+    if (syn->tree) {
         TSNode root = ts_tree_root_node(syn->tree);
         TSNode node = ts_node_descendant_for_byte_range(root, start, end);
         while (!ts_node_is_null(node)) {
@@ -4372,16 +4454,16 @@ bool wsap_syntax_select_larger(const struct wsap_syntax *syn, uint32_t start,
     return false;
 }
 
-bool wsap_syntax_select_smaller(const struct wsap_syntax *syn, uint32_t start,
+bool wsap_syntax_select_smaller(struct wsap_syntax *syn, uint32_t start,
                                 uint32_t end, uint32_t *out_s, uint32_t *out_e)
 {
-    if (!syn || !out_s || !out_e || end <= start || !syn->buf) {
+    if (!syn || !out_s || !out_e || end <= start || !ensure_parsed(syn) || start >= syn->len) {
         return false;
     }
     if (end > syn->len) end = (uint32_t)syn->len;
 
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->using_ts && syn->tree) {
+    if (syn->tree) {
         TSNode root = ts_tree_root_node(syn->tree);
         TSNode node = ts_node_named_descendant_for_byte_range(root, start, end);
         if (ts_node_is_null(node) ||
@@ -4415,8 +4497,9 @@ bool wsap_syntax_select_smaller(const struct wsap_syntax *syn, uint32_t start,
     }
 #endif
     if (end - start >= 2) {
-        char a = syn->buf[start];
-        char b = syn->buf[end - 1];
+        char a, b;
+        editor_text_copy(syn->source, start, 1, &a);
+        editor_text_copy(syn->source, end - 1, 1, &b);
         if ((a == '(' && b == ')') || (a == '[' && b == ']') ||
             (a == '{' && b == '}')) {
             *out_s = start + 1;
@@ -4432,7 +4515,7 @@ static bool ts_step_sibling(struct wsap_syntax *syn, uint32_t start,
                             uint32_t *out_e)
 {
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->using_ts && syn->tree) {
+    if (syn->tree) {
         TSNode root = ts_tree_root_node(syn->tree);
         TSNode node = ts_node_named_descendant_for_byte_range(root, start, end);
         if (ts_node_is_null(node)) {
@@ -4457,7 +4540,7 @@ static bool ts_step_sibling(struct wsap_syntax *syn, uint32_t start,
 #endif
     ensure_structure(syn);
     for (size_t i = 0; i < syn->sym_count; i++) {
-        uint32_t ss = syn->line_starts[syn->symbols[i].start_line];
+        uint32_t ss = syntax_line_start(syn, syn->symbols[i].start_line);
         uint32_t se = sym_end_byte(syn, &syn->symbols[i]);
         if (forward && ss > start) {
             *out_s = ss;
@@ -4465,7 +4548,7 @@ static bool ts_step_sibling(struct wsap_syntax *syn, uint32_t start,
             return true;
         }
         if (!forward && i > 0 && ss >= start && se >= end) {
-            *out_s = syn->line_starts[syn->symbols[i - 1].start_line];
+            *out_s = syntax_line_start(syn, syn->symbols[i - 1].start_line);
             *out_e = sym_end_byte(syn, &syn->symbols[i - 1]);
             return true;
         }
@@ -4476,7 +4559,7 @@ static bool ts_step_sibling(struct wsap_syntax *syn, uint32_t start,
 bool wsap_syntax_select_next(struct wsap_syntax *syn, uint32_t start,
                              uint32_t end, uint32_t *out_s, uint32_t *out_e)
 {
-    if (!syn || !out_s || !out_e) {
+    if (!syn || !out_s || !out_e || !ensure_parsed(syn)) {
         return false;
     }
     return ts_step_sibling(syn, start, end, true, out_s, out_e);
@@ -4485,7 +4568,7 @@ bool wsap_syntax_select_next(struct wsap_syntax *syn, uint32_t start,
 bool wsap_syntax_select_prev(struct wsap_syntax *syn, uint32_t start,
                              uint32_t end, uint32_t *out_s, uint32_t *out_e)
 {
-    if (!syn || !out_s || !out_e) {
+    if (!syn || !out_s || !out_e || !ensure_parsed(syn)) {
         return false;
     }
     return ts_step_sibling(syn, start, end, false, out_s, out_e);
@@ -4495,14 +4578,14 @@ bool wsap_syntax_select_enclosing_symbol(struct wsap_syntax *syn,
                                          uint32_t offset, uint32_t *out_s,
                                          uint32_t *out_e)
 {
-    if (!syn || !out_s || !out_e) {
+    if (!syn || !out_s || !out_e || !ensure_parsed(syn)) {
         return false;
     }
     if (offset > syn->len) {
         offset = (uint32_t)syn->len;
     }
 #ifdef WSAP_HAS_TREE_SITTER
-    if (syn->using_ts && syn->tree) {
+    if (syn->tree) {
         TSNode root = ts_tree_root_node(syn->tree);
         TSNode node = ts_node_descendant_for_byte_range(root, offset, offset);
         while (!ts_node_is_null(node)) {
@@ -4516,7 +4599,8 @@ bool wsap_syntax_select_enclosing_symbol(struct wsap_syntax *syn,
     }
 #endif
     ensure_structure(syn);
-    uint32_t line = byte_to_line(syn, offset);
+    uint32_t line;
+    editor_text_locate(syn->source, offset, &line, NULL);
     bool found = false;
     uint32_t best_span = UINT32_MAX;
     for (size_t i = 0; i < syn->sym_count; i++) {
@@ -4524,7 +4608,7 @@ bool wsap_syntax_select_enclosing_symbol(struct wsap_syntax *syn,
         if (line >= s->start_line && line <= s->end_line) {
             uint32_t span = s->end_line - s->start_line;
             if (!found || span < best_span) {
-                *out_s = syn->line_starts[s->start_line];
+                *out_s = syntax_line_start(syn, s->start_line);
                 *out_e = sym_end_byte(syn, s);
                 best_span = span;
                 found = true;

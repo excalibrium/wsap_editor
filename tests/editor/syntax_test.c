@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "editor/syntax.h"
+#include "editor/text.h"
 
 static bool has_tok_kind(const struct wsap_tok *toks, size_t count,
                          uint8_t kind)
@@ -881,8 +882,8 @@ static void check_same_as_new_parse(struct wsap_syntax *syn, enum wsap_lang lang
 /* Inserts valid snippets at line starts. After a syntax error, tree-sitter can
  * recover differently in a reparse than in a new parse, so its languages get no
  * random text. */
-static size_t insert_snippet(char *text, size_t len, enum wsap_lang lang,
-                             uint32_t *rng)
+static size_t insert_snippet(struct editor_text *pieces, char *text, size_t len,
+                             enum wsap_lang lang, uint32_t *rng)
 {
     static const char *const c[] = {
         "int f(void) {\n    return 0;\n}\n", "struct S {\n    int a;\n};\n",
@@ -906,6 +907,7 @@ static size_t insert_snippet(char *text, size_t len, enum wsap_lang lang,
     while (at > 0 && at < len && text[at - 1] != '\n') {
         at--;
     }
+    assert(editor_text_insert(pieces, at, snippet, strlen(snippet)));
     memmove(text + at + strlen(snippet), text + at, len - at);
     memcpy(text + at, snippet, strlen(snippet));
     return len + strlen(snippet);
@@ -913,7 +915,8 @@ static size_t insert_snippet(char *text, size_t len, enum wsap_lang lang,
 
 /* Replaces random parts of text with pieces that open and close every kind of
  * multi-line token. */
-static size_t edit_at_random(char *text, size_t len, uint32_t *rng)
+static size_t edit_at_random(struct editor_text *buffer, char *text,
+                             size_t len, uint32_t *rng)
 {
     static const char *const pieces[] = {
         "/*", "*/", "\"\"\"", "'''", "`", "<!--", "-->", "--[[", "]]", "[==[",
@@ -940,6 +943,7 @@ static size_t edit_at_random(char *text, size_t len, uint32_t *rng)
         memcpy(add + add_len, p, strlen(p));
         add_len += strlen(p);
     }
+    assert(editor_text_replace(buffer, at, cut, add, add_len));
     memmove(text + at + add_len, text + at + cut, len - at - cut);
     memcpy(text + at, add, add_len);
     return len - cut + add_len;
@@ -956,29 +960,164 @@ static void test_edits_match_new_parse(void)
                        lang == WSAP_LANG_VIMDOC;
         uint32_t rng = 7u + (uint32_t)l;
         struct wsap_syntax *syn = wsap_syntax_create(lang);
-        assert(syn);
+        struct wsap_syntax *live = wsap_syntax_create(lang);
+        struct editor_text *pieces = editor_text_create();
+        assert(syn && live && pieces);
+        wsap_syntax_bind(live, pieces);
         size_t len = 0;
         for (int step = 0; step < STEPS; step++) {
             char *accent = memmem(text, len, "\xc3", 1);
             if (accent && step % 4 == 0) {
                 /* The change starts inside a character. */
                 accent[1] ^= '\x01';
+                assert(editor_text_replace(pieces, (size_t)(accent - text) + 1, 1,
+                                           accent + 1, 1));
             } else if (grammar) {
-                len = insert_snippet(text, len, lang, &rng);
+                len = insert_snippet(pieces, text, len, lang, &rng);
             } else {
-                len = edit_at_random(text, len, &rng);
+                len = edit_at_random(pieces, text, len, &rng);
             }
             assert(wsap_syntax_parse(syn, text, len));
             check_same_as_new_parse(syn, lang, text, len, step % 3 == 0);
+            /* Skip occasional queries to cover multiple edits between paints. */
+            if (step % 17)
+                check_same_as_new_parse(live, lang, text, len, step % 3 == 0);
         }
         /* A language change must drop the state of the other language. */
         enum wsap_lang other = (enum wsap_lang)((l + 5) % WSAP_LANG_COUNT);
+        wsap_syntax_set_lang(live, other);
+        check_same_as_new_parse(live, other, text, len, true);
+        wsap_syntax_destroy(live);
+        editor_text_destroy(pieces);
         wsap_syntax_set_lang(syn, other);
         assert(wsap_syntax_folds(syn, NULL, 0) == 0);
         assert(wsap_syntax_parse(syn, text, len));
         check_same_as_new_parse(syn, other, text, len, true);
         wsap_syntax_destroy(syn);
     }
+}
+
+static void test_cache_rebuild(void)
+{
+    const char *src = "int f(void) {\n  return 42;\n}\n";
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    struct editor_text *text = editor_text_create();
+    assert(syn && text && editor_text_set(text, src, strlen(src)));
+    assert(wsap_syntax_parse(syn, src, strlen(src)));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) wsap_syntax_bind(syn, text);
+        check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
+        assert(wsap_syntax_cache_size(syn));
+        wsap_syntax_clear_cache(syn);
+        assert(!wsap_syntax_cache_size(syn));
+        check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
+    }
+    wsap_syntax_clear_cache(syn);
+    assert(editor_text_insert(text, 0, "// note\n", 8));
+    size_t len;
+    char *copy = editor_text_dup(text, &len);
+    assert(copy);
+    check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
+    free(copy);
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
+static void test_content_edits(void)
+{
+    const char *src = "/* Comment */ int f(void) {\n"
+                      "   const char *s = \"hello world\"; // Comment\n"
+                      "   return 0;\n}\n";
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    struct editor_text *text = editor_text_create();
+    assert(syn && text && editor_text_set(text, src, strlen(src)));
+    wsap_syntax_bind(syn, text);
+    check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
+    const char *words[] = { "Comment", "hello", "world", "// Comment" };
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+        size_t at = (size_t)(strstr(src, words[i]) - src) + strlen(words[i]) - 2;
+        const char *edits[] = { "word", "hello", "*/ /*", "\\n", "\n", "x" };
+        size_t removed = 0;
+        for (size_t j = 0; j < sizeof(edits) / sizeof(edits[0]); ++j) {
+            assert(editor_text_replace(text, at, removed, edits[j], strlen(edits[j])));
+            removed = strlen(edits[j]);
+            size_t len;
+            char *copy = editor_text_dup(text, &len);
+            assert(copy);
+            check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
+            free(copy);
+        }
+        assert(editor_text_delete(text, at, removed));
+        check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
+    }
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
+static void test_adjacent_edits(void)
+{
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_C);
+    struct editor_text *text = editor_text_create();
+    const char *src = "int abc;\nint y;\nint z;\n";
+    assert(syn && text && editor_text_set(text, src, strlen(src)));
+    wsap_syntax_bind(syn, text);
+    check_same_as_new_parse(syn, WSAP_LANG_C, src, strlen(src), true);
+    for (unsigned batch = 0; batch < 6; ++batch) {
+        uint64_t revision = editor_text_revision(text);
+        uint32_t first, after;
+        for (unsigned i = 0; i < 32; ++i) {
+            switch (batch) {
+            case 0: assert(editor_text_insert(text, 4 + i, "q", 1)); break;
+            case 1: assert(editor_text_delete(text, 4 + 31 - i, 1)); break;
+            case 2: assert(editor_text_insert(text, 4 + i * 2, "é", 2)); break;
+            case 3: assert(editor_text_delete(text, 4, 2)); break;
+            case 4: assert(editor_text_insert(text, 4 + i, "x", 1)); break;
+            case 5: assert(editor_text_replace(text, 4 + i * 2, 1, "q_", 2)); break;
+            }
+        }
+        assert(wsap_syntax_changed_lines(syn, revision, &first, &after));
+        assert(first == 0 && after >= 1);
+        size_t len;
+        char *copy = editor_text_dup(text, &len);
+        assert(copy);
+        check_same_as_new_parse(syn, WSAP_LANG_C, copy, len, true);
+        free(copy);
+    }
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
+}
+
+static void test_syntax_change_ranges(void)
+{
+    struct wsap_syntax *syn = wsap_syntax_create(WSAP_LANG_CPP);
+    struct editor_text *text = editor_text_create();
+    const char *src = "int x;\nint y;\nint z;\n*/\nint a;\n";
+    assert(syn && text && editor_text_set(text, src, strlen(src)));
+    wsap_syntax_bind(syn, text);
+    uint64_t rev = editor_text_revision(text);
+    uint32_t first, after;
+    assert(!wsap_syntax_changed_lines(syn, rev, &first, &after));
+    assert(editor_text_insert(text, 7, "/*", 2));
+    assert(wsap_syntax_changed_lines(syn, rev, &first, &after));
+    assert(first == 1 && after == 4);
+    rev = editor_text_revision(text);
+    assert(editor_text_replace(text, 7, 2, "  ", 2));
+    assert(wsap_syntax_changed_lines(syn, rev, &first, &after));
+    assert(first == 1 && after == 4);
+    rev = editor_text_revision(text);
+    assert(editor_text_delete(text, 7, 2));
+    assert(wsap_syntax_changed_lines(syn, rev, &first, &after));
+    assert(first == 1 && after == 2);
+    assert(editor_text_set(text, src, strlen(src)));
+    assert(!wsap_syntax_changed_lines(syn, rev, &first, &after));
+    wsap_syntax_set_lang(syn, WSAP_LANG_PLAIN);
+    assert(wsap_syntax_folds(syn, NULL, 0) == 0);
+    assert(editor_text_insert(text, 7, "{\r\n}\n", 4));
+    assert(wsap_syntax_folds(syn, NULL, 0) == 1);
+    assert(editor_text_delete(text, 7, 4));
+    assert(wsap_syntax_folds(syn, NULL, 0) == 0);
+    wsap_syntax_destroy(syn);
+    editor_text_destroy(text);
 }
 
 int main(void)
@@ -992,6 +1131,10 @@ int main(void)
     test_lua_comments_and_strings_do_not_corrupt_depth();
     test_nested_symbols_python_and_brace_languages();
     test_edits_match_new_parse();
+    test_cache_rebuild();
+    test_content_edits();
+    test_adjacent_edits();
+    test_syntax_change_ranges();
     printf("editor syntax tests passed\n");
     return 0;
 }

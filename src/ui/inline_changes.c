@@ -148,7 +148,7 @@ uint32_t wsap_inline_changes_rows_above(const struct wsap_inline_changes *change
         ? changes->items[block].rows : 0;
 }
 
-const struct wsap_syntax *wsap_inline_changes_syntax(struct wsap_inline_changes *changes)
+struct wsap_syntax *wsap_inline_changes_syntax(struct wsap_inline_changes *changes)
 {
     if (!changes->parsed) changes->syntax = wsap_diff_file_parse(&changes->file, 0);
     changes->parsed = true;
