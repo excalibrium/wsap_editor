@@ -129,6 +129,19 @@ static int fake_lsp_server(int argc, char **argv)
                         "\"diagnostics\":[{\"message\":\"stale\"}]}}");
             write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
                         "\"params\":{\"uri\":\"file:///project/example.c\",\"diagnostics\":[]}}");
+        } else if (json_method_is(body, "initialized")) {
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"client/registerCapability\","
+                        "\"params\":{\"registrations\":[{\"id\":\"src\",\"method\":\"workspace/didChangeWatchedFiles\","
+                        "\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.{py,{c,h}pp}\"},"
+                        "{\"globPattern\":\"conf/*.toml\",\"kind\":2},{\"globPattern\":\"**/v[0-9].txt\"},"
+                        "{\"globPattern\":{\"baseUri\":\"file:///x\",\"pattern\":\"**\"}}]}},"
+                        "{\"id\":\"other\",\"method\":\"textDocument/formatting\"}]}}");
+        } else if (json_method_is(body, "workspace/didChangeWatchedFiles")) {
+            FILE *fp = log_path ? fopen(log_path, "wb") : NULL;
+            assert(fp && fwrite(body, 1u, len, fp) == len && !fclose(fp));
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"r2\",\"method\":\"client/unregisterCapability\","
+                        "\"params\":{\"unregisterations\":[{\"id\":\"src\","
+                        "\"method\":\"workspace/didChangeWatchedFiles\"}]}}");
         } else if (json_method_is(body, "textDocument/didSave")) {
             write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
                         "\"params\":{\"uri\":\"file:///project/fix.c\",\"diagnostics\":["
@@ -442,6 +455,78 @@ static void test_code_action_context(const char *self_exe, const char *root)
     wsap_lsp_destroy(client);
 }
 
+static size_t report_file(wsap_lsp_client *client, const char *root, const char *name,
+                          enum wsap_lsp_file_change change)
+{
+    char path[PATH_MAX];
+    if (name[0] == '/') snprintf(path, sizeof(path), "%s", name);
+    else test_path_join(path, sizeof(path), root, name);
+    return wsap_lsp_did_change_files(client, &(wsap_lsp_file_event){ path, change }, 1u);
+}
+
+/* The server receives only the changes that it asked for, until it stops
+ * asking. */
+static void test_watched_files(const char *self_exe, const char *root, const char *log)
+{
+    int init_calls = 0;
+    wsap_lsp_client *client = NULL;
+    const char *args[] = { "--fake-lsp", log };
+    assert(wsap_lsp_start(self_exe, args, 2u, root, NULL, &client));
+    assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
+    pump_until(client, &init_calls);
+    assert(!report_file(client, root, "a.py", WSAP_LSP_FILE_CHANGED));
+    assert(wsap_lsp_initialized(client));
+    for (int i = 0; i < 100; i++) {
+        assert(wsap_lsp_poll(client) >= 0);
+        nanosleep(&(struct timespec){ 0, 2000000L }, NULL);
+    }
+
+    static const struct { const char *name; enum wsap_lsp_file_change change; } ignored[] = {
+        { "a.c", WSAP_LSP_FILE_CHANGED },
+        { "a.pyc", WSAP_LSP_FILE_CHANGED },
+        { ".git/a.py", WSAP_LSP_FILE_CHANGED },
+        { "conf/a.toml", WSAP_LSP_FILE_CREATED }, /* Registered for changes only. */
+        { "conf/sub/a.toml", WSAP_LSP_FILE_CHANGED },
+        { "sub/conf/a.toml", WSAP_LSP_FILE_CHANGED },
+        { "vx.py/readme", WSAP_LSP_FILE_CHANGED },
+    };
+    for (size_t i = 0u; i < sizeof(ignored) / sizeof(ignored[0]); i++)
+        assert(!report_file(client, root, ignored[i].name, ignored[i].change));
+
+    char paths[7][PATH_MAX];
+    static const char *names[] = { "a.py", "sub/dir/b.cpp", "c.hpp", "conf/a.toml", "v1.txt", ".github/d.py", "e.c" };
+    wsap_lsp_file_event events[8];
+    for (size_t i = 0u; i < 7u; i++) {
+        test_path_join(paths[i], sizeof(paths[i]), root, names[i]);
+        events[i] = (wsap_lsp_file_event){ paths[i], i ? WSAP_LSP_FILE_CHANGED : WSAP_LSP_FILE_DELETED };
+    }
+    /* A project folder beside this server's root can still hold an import. */
+    events[7] = (wsap_lsp_file_event){ "/elsewhere/lib/f.py", WSAP_LSP_FILE_CREATED };
+    remove(log);
+    assert(wsap_lsp_did_change_files(client, events, 8u) == 7u);
+    char body[8192] = "";
+    for (int i = 0; i < 400 && !strstr(body, "]}}"); i++) {
+        assert(wsap_lsp_poll(client) >= 0);
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+        FILE *fp = fopen(log, "rb");
+        if (!fp) continue;
+        body[fread(body, 1u, sizeof(body) - 1u, fp)] = '\0';
+        fclose(fp);
+    }
+    assert(strstr(body, "/a.py\",\"type\":3}") && strstr(body, "/sub/dir/b.cpp\",\"type\":2}"));
+    assert(strstr(body, "file:///elsewhere/lib/f.py\",\"type\":1}") && !strstr(body, "/e.c\""));
+
+    /* The fake server unregisters after its first report. */
+    size_t sent = 1u;
+    for (int i = 0; i < 400 && sent; i++) {
+        assert(wsap_lsp_poll(client) >= 0);
+        sent = report_file(client, root, "a.py", WSAP_LSP_FILE_CHANGED);
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+    }
+    assert(!sent);
+    wsap_lsp_destroy(client);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
@@ -461,6 +546,7 @@ int main(int argc, char **argv)
     test_document_highlight_request(self_exe, root, change_log, false);
     test_markup_contents(self_exe, root);
     test_code_action_context(self_exe, root);
+    test_watched_files(self_exe, root, change_log);
     test_temp_dir_remove(root);
     return 0;
 }

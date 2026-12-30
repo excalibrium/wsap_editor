@@ -6901,6 +6901,37 @@ static void poll_lsp_doc_features(wsap_ide *ide, uint64_t now_ms)
     }
 }
 
+/* Tells the language servers what changed on disk. They keep their own copy of
+ * every file they read, and a server that is not told never reads it again. */
+static void report_files_to_servers(wsap_ide *ide, const struct wsap_watch_event *events, size_t count)
+{
+    wsap_lsp_file_event changes[64];
+    size_t n = 0;
+    for (size_t i = 0; i < count && n < 64u; ++i) {
+        const struct wsap_watch_event *event = &events[i];
+        if (event->kind & WSAP_WATCH_RESCAN) {
+            /* The lost events have no paths. A server that watches everything
+             * rescans a folder that it hears about again. */
+            for (size_t r = 0; r < wsap_project_root_count(ide->project) && n < 64u; ++r)
+                changes[n++] = (wsap_lsp_file_event){
+                    wsap_project_root_path(ide->project, r), WSAP_LSP_FILE_CREATED };
+            continue;
+        }
+        /* Saving by rename arrives as a move, and one event can cover several
+         * changes. The file as it is now decides which of them still holds. */
+        struct stat st;
+        bool added = event->kind & (WSAP_WATCH_CREATED | WSAP_WATCH_MOVED);
+        changes[n++] = (wsap_lsp_file_event){ event->path,
+            stat(event->path, &st) != 0 ? WSAP_LSP_FILE_DELETED
+            : added ? WSAP_LSP_FILE_CREATED : WSAP_LSP_FILE_CHANGED };
+    }
+    for (size_t i = 0; n && i < WSAP_LSP_POOL_MAX; ++i) {
+        const wsap_lsp_pool_slot *slot = &ide->lsp_pool[i];
+        if (slot->primary && slot->initialized) wsap_lsp_did_change_files(slot->primary, changes, n);
+        if (slot->aux && slot->aux_initialized) wsap_lsp_did_change_files(slot->aux, changes, n);
+    }
+}
+
 static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
 {
     bool changed = false;
@@ -6908,6 +6939,7 @@ static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
     struct wsap_watch_event evs[64];
     size_t n = wsap_watcher_poll(ide->watcher, evs, 64u);
     ide->watch_more = n == 64u;
+    if (n) report_files_to_servers(ide, evs, n);
     for (size_t i = 0; i < n; i++) {
         const struct wsap_watch_event *ev = &evs[i];
         if (ev->kind & (WSAP_WATCH_CREATED | WSAP_WATCH_DELETED |

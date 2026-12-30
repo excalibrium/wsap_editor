@@ -7,7 +7,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
+#include "ide/watcher.h"
+#include "ui/dispatch.h"
+#include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 
@@ -51,6 +55,52 @@ static void jump_and_return(wsap_ide *ide, wui_tk_surface *surface,
     assert(wui_tk_widget_has_focus(&ev->widget));
 }
 
+/* Waits until the file open in the active tab has, or no longer has, errors. */
+static bool wait_for_errors(wsap_ide *ide, bool expected, int polls)
+{
+    for (int i = 0; i < polls; i++) {
+        (void)wsap_ide_poll_io(ide);
+        const wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        if ((editor_diagnostics_count(ev->diagnostics) > 0u) == expected) return true;
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+    }
+    return false;
+}
+
+/* Another program changes a module while the server runs. Both a file that is
+ * open and a file that opens later must see the new version. */
+static void check_outside_changes(wsap_ide *ide, const char *root)
+{
+    char user[PATH_MAX], service[PATH_MAX], temporary[PATH_MAX];
+    test_path_join(user, sizeof(user), root, "user.py");
+    test_path_join(service, sizeof(service), root, "service.py");
+    test_path_join(temporary, sizeof(temporary), root, "service.tmp");
+    test_write_string(service, "class Service:\n    pass\n");
+    test_write_string(user, "from service import Service\n\nService().run()\n");
+    assert(wsap_ide_open_file(ide, user, 1, 1));
+    assert(wait_for_errors(ide, true, 600));
+
+    test_write_string(service, "class Service:\n    def run(self) -> None: ...\n");
+    assert(wait_for_errors(ide, false, 600));
+
+    /* Many editors save by replacing the file. */
+    test_write_string(temporary, "class Service:\n    pass\n");
+    assert(rename(temporary, service) == 0);
+    assert(wait_for_errors(ide, true, 600));
+
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM, NULL));
+    test_write_string(service, "class Service:\n    def run(self) -> None: ...\n");
+    for (int i = 0; i < 100; i++) {
+        (void)wsap_ide_poll_io(ide);
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+    }
+    assert(wsap_ide_open_file(ide, user, 1, 1));
+    assert(!wait_for_errors(ide, true, 200));
+
+    assert(unlink(service) == 0);
+    assert(wait_for_errors(ide, true, 600));
+}
+
 int main(void)
 {
     char root[PATH_MAX], base[PATH_MAX], child[PATH_MAX], main_py[PATH_MAX], ty_toml[PATH_MAX];
@@ -92,6 +142,8 @@ int main(void)
     ide.settings.vim_mode = true;
     ide.settings.lsp_enabled = true;
     assert(wsap_project_add_root(ide.project, root));
+    /* Opening a folder in the window also starts its watcher. */
+    assert(wsap_watcher_add_root(ide.watcher, root));
     wsap_ide_build_ui(&ide);
     wui_tk_surface surface;
     wui_tk_surface_init(&surface, NULL, NULL);
@@ -129,6 +181,8 @@ int main(void)
         if (strstr(row, "main.py:7:")) call = true;
     }
     assert(definition && call);
+    wsap_modals_close(&ide);
+    check_outside_changes(&ide, root);
 
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);

@@ -5,6 +5,7 @@
 #endif
 
 #include "ide/lsp.h"
+#include "ide/glob_internal.h"
 #include "ide/proc_internal.h"
 
 #include <ctype.h>
@@ -68,6 +69,13 @@ typedef struct open_doc {
     yyjson_doc *diagnostics;
 } open_doc;
 
+/* One pattern from a workspace/didChangeWatchedFiles registration. */
+typedef struct file_watch {
+    char *id;
+    char *pattern;
+    unsigned kinds; /* Bit n - 1 selects the FileChangeType n. */
+} file_watch;
+
 struct wsap_lsp_client {
     uint64_t session_id;
     pid_t pid;
@@ -92,6 +100,9 @@ struct wsap_lsp_client {
     open_doc *docs;
     size_t doc_count;
     size_t doc_cap;
+    file_watch *watches;
+    size_t watch_count;
+    size_t watch_cap;
 };
 
 static char *dup_str(const char *src)
@@ -1135,6 +1146,125 @@ static open_doc *doc_find(wsap_lsp_client *client, const char *uri)
     return NULL;
 }
 
+#define FILE_WATCH_METHOD "workspace/didChangeWatchedFiles"
+
+static void register_file_watches(wsap_lsp_client *client, yyjson_val *params)
+{
+    size_t i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(yyjson_obj_get(params, "registrations"), i, max, item) {
+        const char *method = yyjson_get_str(yyjson_obj_get(item, "method"));
+        const char *id = yyjson_get_str(yyjson_obj_get(item, "id"));
+        if (!method || !id || strcmp(method, FILE_WATCH_METHOD)) continue;
+        size_t j, count;
+        yyjson_val *watcher;
+        yyjson_arr_foreach(yyjson_obj_get(yyjson_obj_get(item, "registerOptions"), "watchers"),
+                           j, count, watcher) {
+            const char *pattern = yyjson_get_str(yyjson_obj_get(watcher, "globPattern"));
+            if (!pattern) continue;
+            if (client->watch_count == client->watch_cap) {
+                size_t cap = client->watch_cap ? client->watch_cap * 2u : 8u;
+                file_watch *grown = realloc(client->watches, cap * sizeof(*grown));
+                if (!grown) return;
+                client->watches = grown;
+                client->watch_cap = cap;
+            }
+            yyjson_val *kind = yyjson_obj_get(watcher, "kind");
+            file_watch watch = {
+                .id = dup_str(id), .pattern = dup_str(pattern),
+                .kinds = yyjson_is_uint(kind) ? (unsigned)yyjson_get_uint(kind) : 7u,
+            };
+            if (!watch.id || !watch.pattern) {
+                free(watch.id);
+                free(watch.pattern);
+                return;
+            }
+            client->watches[client->watch_count++] = watch;
+        }
+    }
+}
+
+static void unregister_file_watches(wsap_lsp_client *client, yyjson_val *params)
+{
+    size_t i, max;
+    yyjson_val *item;
+    /* The protocol misspells this name. */
+    yyjson_arr_foreach(yyjson_obj_get(params, "unregisterations"), i, max, item) {
+        const char *id = yyjson_get_str(yyjson_obj_get(item, "id"));
+        for (size_t j = client->watch_count; id && j > 0u; j--) {
+            file_watch *watch = &client->watches[j - 1u];
+            if (strcmp(watch->id, id)) continue;
+            free(watch->id);
+            free(watch->pattern);
+            *watch = client->watches[--client->watch_count];
+        }
+    }
+}
+
+/* Matches an LSP glob. Tries each alternative of a {a,b} group in turn, and
+ * lets a [range] match any one character, which can only report too much.
+ * Budget limits the alternatives that nested groups can produce. */
+static bool watch_glob_match(const char *pattern, const char *path, int *budget)
+{
+    char expanded[1024];
+    size_t length = strlen(pattern);
+    if (length >= sizeof(expanded) || --*budget < 0) return false;
+    const char *open = strchr(pattern, '{');
+    const char *close = NULL;
+    int depth = 0;
+    for (const char *p = open; p && *p && !close; p++) {
+        if (*p == '{') depth++;
+        else if (*p == '}' && --depth == 0) close = p;
+    }
+    if (close) {
+        size_t head = (size_t)(open - pattern);
+        for (const char *start = open + 1, *p = start; p <= close; p++) {
+            if (*p == '{') depth++;
+            else if (*p == '}' && p < close) depth--;
+            if (p < close && (depth || *p != ',')) continue;
+            size_t body = (size_t)(p - start);
+            memcpy(expanded, pattern, head);
+            memcpy(expanded + head, start, body);
+            strcpy(expanded + head + body, close + 1);
+            if (watch_glob_match(expanded, path, budget)) return true;
+            start = p + 1;
+        }
+        return false;
+    }
+    size_t n = 0u;
+    for (const char *p = pattern; *p; p++) {
+        const char *end = *p == '[' && p[1] ? strchr(p + 2, ']') : NULL;
+        expanded[n++] = end ? '?' : *p;
+        if (end) p = end;
+    }
+    expanded[n] = '\0';
+    return wsap_ide_gitignore_glob(expanded, path);
+}
+
+static bool watches_file(const wsap_lsp_client *client, const wsap_lsp_file_event *event)
+{
+    /* Git rewrites its own files on almost every command. */
+    const char *git = strstr(event->path, "/.git");
+    if (git && (git[5] == '/' || !git[5])) return false;
+    const char *relative = NULL;
+    size_t root = client->root_path ? strlen(client->root_path) : 0u;
+    if (root && !strncmp(event->path, client->root_path, root)) {
+        if (event->path[root] == '/') relative = event->path + root + 1;
+        else if (!event->path[root]) relative = "";
+    }
+    for (size_t i = 0u; i < client->watch_count; i++) {
+        const file_watch *watch = &client->watches[i];
+        if (!(watch->kinds & 1u << (event->change - 1))) continue;
+        int budget = 256;
+        if (relative && watch_glob_match(watch->pattern, relative, &budget)) return true;
+        /* Servers also write patterns for absolute paths, and an import can
+         * lead to a project folder outside this server's root. */
+        budget = 256;
+        if (watch_glob_match(watch->pattern, event->path, &budget)) return true;
+    }
+    return false;
+}
+
 static void dispatch_message(wsap_lsp_client *client, const char *json, size_t len)
 {
     yyjson_doc *doc = yyjson_read(json, len, 0);
@@ -1176,6 +1306,11 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                 }
                 yyjson_mut_obj_add_val(reply, rr, "result", arr);
             } else {
+                yyjson_val *params = yyjson_obj_get(root, "params");
+                if (!strcmp(method, "client/registerCapability"))
+                    register_file_watches(client, params);
+                else if (!strcmp(method, "client/unregisterCapability"))
+                    unregister_file_watches(client, params);
                 yyjson_mut_obj_add_null(reply, rr, "result");
             }
             (void)send_json_doc(client, reply);
@@ -1766,6 +1901,11 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
         yyjson_doc_free(client->docs[i].diagnostics);
     }
     free(client->docs);
+    for (size_t i = 0u; i < client->watch_count; i++) {
+        free(client->watches[i].id);
+        free(client->watches[i].pattern);
+    }
+    free(client->watches);
     free(client);
 }
 
@@ -2067,6 +2207,13 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_obj_add_val(mdoc, ca, "codeActionLiteralSupport", cl);
     yyjson_mut_obj_add_val(mdoc, td, "codeAction", ca);
     yyjson_mut_obj_add_val(mdoc, caps, "textDocument", td);
+    /* Relative patterns are not declared. Servers use them to ask for folders
+     * outside the project, which the editor does not watch. */
+    yyjson_mut_val *files = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, files, "dynamicRegistration", true);
+    yyjson_mut_val *workspace = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, workspace, "didChangeWatchedFiles", files);
+    yyjson_mut_obj_add_val(mdoc, caps, "workspace", workspace);
     yyjson_mut_obj_add_val(mdoc, params, "capabilities", caps);
 
     return send_request(client, "initialize", WSAP_LSP_REQ_INITIALIZE,
@@ -2202,6 +2349,35 @@ bool wsap_lsp_did_save(wsap_lsp_client *client, const char *uri,
     if (text)
         yyjson_mut_obj_add_strcpy(mdoc, params, "text", text);
     return send_notification(client, "textDocument/didSave", mdoc, params);
+}
+
+size_t wsap_lsp_did_change_files(wsap_lsp_client *client, const wsap_lsp_file_event *events,
+                                 size_t count)
+{
+    if (!client || !client->alive || !events || !client->watch_count)
+        return 0u;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return 0u;
+    yyjson_mut_val *params = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *changes = yyjson_mut_arr(mdoc);
+    yyjson_mut_obj_add_val(mdoc, params, "changes", changes);
+    size_t sent = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        char *uri = watches_file(client, &events[i]) ? wsap_lsp_path_to_uri(events[i].path) : NULL;
+        if (!uri) continue;
+        yyjson_mut_val *change = yyjson_mut_obj(mdoc);
+        yyjson_mut_obj_add_strcpy(mdoc, change, "uri", uri);
+        yyjson_mut_obj_add_int(mdoc, change, "type", events[i].change);
+        yyjson_mut_arr_add_val(changes, change);
+        free(uri);
+        sent++;
+    }
+    if (!sent) {
+        yyjson_mut_doc_free(mdoc);
+        return 0u;
+    }
+    return send_notification(client, FILE_WATCH_METHOD, mdoc, params) ? sent : 0u;
 }
 
 bool wsap_lsp_did_close(wsap_lsp_client *client, const char *uri)

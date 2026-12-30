@@ -386,6 +386,24 @@ bool wsap_lsp_did_change(wsap_lsp_client *client, const char *uri,
 bool wsap_lsp_did_save(wsap_lsp_client *client, const char *uri,
                        const char *text);
 
+/* A change to a file or folder on disk, with the values of LSP FileChangeType. */
+enum wsap_lsp_file_change {
+    WSAP_LSP_FILE_CREATED = 1,
+    WSAP_LSP_FILE_CHANGED = 2,
+    WSAP_LSP_FILE_DELETED = 3,
+};
+
+typedef struct wsap_lsp_file_event {
+    const char *path; /* Absolute and borrowed. */
+    enum wsap_lsp_file_change change;
+} wsap_lsp_file_event;
+
+/* Sends workspace/didChangeWatchedFiles with the events that match a pattern
+ * the server registered. Returns the number of events sent, which is 0 for a
+ * server that registered none. */
+size_t wsap_lsp_did_change_files(wsap_lsp_client *client, const wsap_lsp_file_event *events,
+                                 size_t count);
+
 /* Sends textDocument/didClose for uri and forgets its tracked version. */
 bool wsap_lsp_did_close(wsap_lsp_client *client, const char *uri);
 
