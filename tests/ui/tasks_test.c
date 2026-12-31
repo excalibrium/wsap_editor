@@ -182,14 +182,14 @@ int main(int argc, char **argv)
           "\"env\":{\"WSAP_TASK_ENV\":\"win-bat\"}},\n", fp);
 
     /* Task 6: Bare cmd.exe builtin. */
-    fputs("  {\"label\":\"WinBuiltin\",\"command\":\"echo\",\"args\":[\"BUILTIN_OK\"]},\n", fp);
+    fputs("  {\"label\":\"WinBuiltin\",\"command\":\"echo\",\"args\":[\"BUILTIN_OK\"]}\n", fp);
 #else
     /* Task 5: Relative symlink command resolved against project cwd preserves argv[0]. */
     fputs("  {\"label\":\"Symlink\",\"command\":\"./venv/probe-link\",\"args\":[\"--task-probe\"]},\n", fp);
 
     /* Task 6: Bare command resolved via relative PATH override in task env. */
     fputs("  {\"label\":\"PathOverride\",\"command\":\"custom-probe\",\"args\":[\"--task-probe\"],"
-          "\"env\":{\"PATH\":\"./custom-bin\",\"WSAP_TASK_ENV\":\"via-path\"}},\n", fp);
+          "\"env\":{\"PATH\":\"./custom-bin\",\"WSAP_TASK_ENV\":\"via-path\"}}\n", fp);
 #endif
     fputs("]\n", fp);
     assert(fclose(fp) == 0);

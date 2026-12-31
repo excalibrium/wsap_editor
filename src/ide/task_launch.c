@@ -344,6 +344,16 @@ static char *win_strip_quotes(const char *entry, size_t len)
     return out;
 }
 
+static bool win_explicit_leaf_invalid(const char *command)
+{
+    const char *leaf = command;
+    for (const char *p = command; *p; ++p) {
+        if (win_is_sep(*p)) leaf = p + 1;
+    }
+    if (leaf == command && win_has_drive_prefix(command)) leaf = command + 2;
+    return leaf[0] == '\0' || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0;
+}
+
 bool wsap_task_win_resolve_with_probe(const char *command, const char *cwd,
                                       const char *path_env,
                                       const char *pathext_env,
@@ -364,7 +374,7 @@ bool wsap_task_win_resolve_with_probe(const char *command, const char *cwd,
     size_t ext_count = win_parse_pathext(pathext_env, exts, kinds);
 
     if (wsap_task_win_is_explicit_path(command)) {
-        if (win_is_sep(command[strlen(command) - 1u])) return false;
+        if (win_explicit_leaf_invalid(command)) return false;
         char *base = win_resolve_against_cwd(cwd, command);
         if (!base) return false;
         wsap_task_win_kind kind = WSAP_TASK_WIN_NONE;

@@ -305,6 +305,7 @@ static void test_win_task_resolution_and_escaping(void)
         "C:\\Tools\\order.cmd",
         "C:\\Program Files\\Nodejs\\npm",
         "C:\\Program Files\\Nodejs\\npm.cmd",
+        "C:\\Users\\me\\proj.exe",
         "C:\\Users\\me\\proj\\scripts\\build.bat",
         "C:\\Users\\me\\proj\\bin\\local.exe",
         "C:\\Users\\me\\proj\\drive_rel.exe",
@@ -388,8 +389,20 @@ static void test_win_task_resolution_and_escaping(void)
            kind == WSAP_TASK_WIN_SHELL);
     free(program);
 
-    /* Trailing separator is rejected. */
+    /* Trailing separators, bare drive prefixes, and dot leaves are rejected. */
     assert(!wsap_task_win_resolve_with_probe("C:\\Tools\\", "C:/Users/me/proj", path_env,
+                                             NULL, win_probe_has_file, NULL, &ctx,
+                                             &program, &kind, &builtin));
+    assert(!wsap_task_win_resolve_with_probe("C:", "C:/Users/me/proj", path_env,
+                                             NULL, win_probe_has_file, NULL, &ctx,
+                                             &program, &kind, &builtin));
+    assert(!wsap_task_win_resolve_with_probe("C:.", "C:/Users/me/proj", path_env,
+                                             NULL, win_probe_has_file, NULL, &ctx,
+                                             &program, &kind, &builtin));
+    assert(!wsap_task_win_resolve_with_probe("./.", "C:/Users/me/proj", path_env,
+                                             NULL, win_probe_has_file, NULL, &ctx,
+                                             &program, &kind, &builtin));
+    assert(!wsap_task_win_resolve_with_probe("scripts/..", "C:/Users/me/proj", path_env,
                                              NULL, win_probe_has_file, NULL, &ctx,
                                              &program, &kind, &builtin));
 
