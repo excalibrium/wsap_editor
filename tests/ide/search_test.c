@@ -1142,6 +1142,89 @@ static void test_pathological_glob_filter(const char *root)
     wsap_search_project_hits_free(hits, count);
 }
 
+/* Returns the score of path and checks the matched letters against marks, which
+ * repeats path with a caret under each of them. */
+static int file_score(const char *query, const char *path, const char *marks)
+{
+    const char *slash = strrchr(path, '/');
+    size_t name = slash ? (size_t)(slash + 1 - path) : 0, count = 99;
+    uint32_t pos[64];
+    int score = wsap_file_match_score(query, path, name, pos, 64, &count);
+    assert(score == wsap_file_match_score(query, path, name, NULL, 0, NULL));
+    if (score < 0) {
+        assert(!marks && !count);
+        return score;
+    }
+    size_t n = 0;
+    for (size_t i = 0; marks && marks[i]; ++i) {
+        if (marks[i] != '^') continue;
+        assert(n < count && pos[n] == i);
+        ++n;
+    }
+    assert(!marks || n == count);
+    for (size_t i = 1; i < count; ++i) assert(pos[i - 1] < pos[i]);
+    return score;
+}
+
+static void test_file_match(void)
+{
+    /* The words match in any order, across the folder and the name. */
+    int tasks = file_score("user tasks", "backend/user/tasks.py",
+                                         "        ^^^^ ^^^^^");
+    assert(tasks == file_score("tasks user", "backend/user/tasks.py", "        ^^^^ ^^^^^"));
+    assert(file_score("  USER   Tasks ", "backend/user/tasks.py", "        ^^^^ ^^^^^") > 0);
+    assert(file_score("user tasks", "backend/core/tasks.py", NULL) < 0);
+    assert(file_score("tsk usr", "backend/user/tasks.py", "        ^^ ^ ^ ^^") > 0);
+    assert(file_score("", "a/b.c", "") == 0 && file_score(" ", "a/b.c", "") == 0);
+
+    /* Each path ranks above the next one. */
+    static const struct { const char *query, *paths[5]; } ranks[] = {
+        { "user tasks", { "backend/user/tasks.py", "backend/user/tasks_helper.py",
+                          "web/src/components/user/TaskList.tsx",
+                          "backend/utils/swagger/swagger_hooks.py" } },
+        { "tasks", { "a/very/deep/folder/for/tasks.py", "tasks/run.py", "a/track_sinks.py" } },
+        { "dap", { "src/ide/dap.c", "tests/ide/dap_test.c", "docs/feature-parity-audit.md" } },
+        { "ui/mod", { "src/ui/modals.c", "src/build/model.c" } },
+    };
+    for (size_t i = 0; i < sizeof(ranks) / sizeof(ranks[0]); ++i) {
+        int above = INT_MAX;
+        for (const char *const *path = ranks[i].paths; *path; ++path) {
+            const char *slash = strrchr(*path, '/');
+            int score = wsap_file_match_score(ranks[i].query, *path, (size_t)(slash + 1 - *path), NULL, 0, NULL);
+            assert(score >= 0 && score < above);
+            above = score;
+        }
+    }
+
+    /* Matches past the buffer are dropped, and long words do not fit a path. */
+    uint32_t pos[3];
+    size_t count;
+    assert(wsap_file_match_score("user tasks", "user/tasks.py", 5, pos, 3, &count) > 0 && count == 3);
+    char word[600];
+    memset(word, 'a', sizeof(word) - 1);
+    word[sizeof(word) - 1] = '\0';
+    assert(wsap_file_match_score(word, word, 0, NULL, 0, NULL) < 0);
+    word[200] = '\0';
+    assert(wsap_file_match_score(word, word, 0, NULL, 0, NULL) > 0);
+}
+
+static void test_split_location(void)
+{
+    static const struct { const char *query; size_t len; uint32_t line, col; } cases[] = {
+        { "", 0, 0, 0 }, { "a.c", 3, 0, 0 }, { "a.c:", 3, 0, 0 }, { "a.c:12", 3, 12, 0 },
+        { "a.c:12:", 3, 12, 0 }, { "a.c:12:5", 3, 12, 5 }, { "a.c:12:5:", 3, 12, 5 },
+        { "a.c:12 ", 3, 12, 0 }, { "a b:7", 3, 7, 0 }, { ":12", 3, 0, 0 }, { ":", 1, 0, 0 },
+        { "a:x", 3, 0, 0 }, { "a:1x", 4, 0, 0 }, { "a:1:2:3", 3, 2, 3 },
+        { "a:999999999", 1, 999999999, 0 }, { "a:1234567890", 12, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint32_t line = 99, col = 99;
+        assert(wsap_split_location(cases[i].query, &line, &col) == cases[i].len);
+        assert(line == cases[i].line && col == cases[i].col);
+        assert(wsap_split_location(cases[i].query, NULL, NULL) == cases[i].len);
+    }
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1154,6 +1237,8 @@ int main(void)
     test_async_search_job(root);
     test_dense_project_search(root);
     test_fuzzy_score();
+    test_file_match();
+    test_split_location();
     test_piece_search();
     test_literal_search_edge_cases(root);
     test_pathological_glob_filter(root);

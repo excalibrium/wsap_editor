@@ -133,6 +133,7 @@ typedef struct wsap_settings {
     bool inlay_hints;
     bool show_minimap;
     bool diff_split; /* Show diffs side by side. */
+    bool finder_preview; /* Show a source preview next to finder results. */
     wsap_indent_guides indent_guides;
     enum wsap_show_whitespaces show_whitespaces;
     bool server_side_decorations;

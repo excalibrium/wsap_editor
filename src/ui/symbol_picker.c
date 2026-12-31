@@ -47,7 +47,7 @@ static float sample_size(const wsap_ide *ide)
 float wsap_picker_row_height(const wsap_ide *ide)
 {
     float size = wsap_picker_font(ide).size;
-    if (ide->modal_kind == WSAP_MODAL_LANGUAGES)
+    if (ide->modal_kind == WSAP_MODAL_LANGUAGES || wsap_modal_lists_files(ide->modal_kind))
         return fmaxf(26, ceilf(size * 1.35f) + 6);
     float detail = fmaxf(location_size(size), sample_size(ide));
     return 8 + ceilf(size * 1.55f) + ceilf(detail * 1.6f);
@@ -107,10 +107,9 @@ static void draw(wui_tk_canvas *canvas, wui_tk_text_spec font, wui_tk_color colo
  * query changes. Adjacent matches share a background, even for UTF-8 names. */
 static void draw_matched(const wui_tk_widget *widget, wui_tk_canvas *canvas,
                          wui_tk_text_spec font, wui_tk_rect2f box,
-                         wui_tk_color fg, wui_tk_color bg, const char *text,
+                         wui_tk_color fg, wui_tk_color bg, const char *text, size_t len,
                          size_t start, const uint32_t *matches, size_t count)
 {
-    size_t len = strlen(text);
     for (size_t i = 0; i < count && matches[i] < len;) {
         size_t first = matches[i++], end = first + 1;
         if (first < start) continue;
@@ -131,10 +130,9 @@ static void draw_matched(const wui_tk_widget *widget, wui_tk_canvas *canvas,
  * If the query matches a parent directory, keep that match in view instead. */
 static size_t path_start(const wui_tk_widget *widget, wui_tk_canvas *canvas,
                          wui_tk_text_spec font, wui_tk_color color, wui_tk_rect2f *box,
-                         const char *path, const uint32_t *matches, size_t count)
+                         const char *path, size_t n, const uint32_t *matches, size_t count)
 {
     float avail = box->width;
-    size_t n = strlen(path);
     if (width(widget, font, path, n) <= avail) return 0;
     float dots = width(widget, font, "…", strlen("…"));
     avail -= dots;
@@ -158,6 +156,43 @@ static size_t path_start(const wui_tk_widget *widget, wui_tk_canvas *canvas,
     return low;
 }
 
+static wui_tk_color muted_color(const wsap_theme *th, float opacity)
+{
+    return wui_tk_color_opacity(wui_tk_color_lerp(th->fg_muted, th->fg, 0.38f), opacity);
+}
+
+static wui_tk_color match_color(const wsap_theme *th, float opacity)
+{
+    return wui_tk_color_opacity(wui_tk_color_lerp(th->tok[WSAP_TOK_KEYWORD], th->fg, 0.32f), 0.34f * opacity);
+}
+
+void wsap_picker_file_text(const wsap_ide *ide, const wui_tk_widget *widget,
+                           wui_tk_canvas *canvas, wui_tk_rect2f box, const char *label,
+                           const char *path, size_t name, const uint32_t *matches, size_t count)
+{
+    const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    wui_tk_color match = match_color(th, opacity);
+    wui_tk_text_spec font = wsap_picker_font(ide);
+    size_t label_len = strlen(label), in_folder = 0, in_name = 0;
+    uint32_t shifted[64];
+    while (in_folder < count && matches[in_folder] < name) in_folder++;
+    for (size_t i = in_folder; i < count && in_name < 64; ++i)
+        shifted[in_name++] = matches[i] - (uint32_t)name;
+    wui_tk_rect2f row = {box.x, box.y + 2, box.width, box.height - 4};
+    draw_matched(widget, canvas, font, row, wui_tk_color_opacity(th->fg, opacity), match,
+                 label, label_len, 0, shifted, in_name);
+
+    float used = width(widget, font, label, label_len) + 10;
+    row.x += used;
+    row.width -= used;
+    if (!name || row.width < 40) return;
+    font.size = location_size(font.size);
+    wui_tk_color muted = muted_color(th, opacity);
+    size_t start = path_start(widget, canvas, font, muted, &row, path, name, matches, in_folder);
+    draw_matched(widget, canvas, font, row, muted, match, path, name, start, matches, in_folder);
+}
+
 void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
                           wui_tk_canvas *canvas, wui_tk_rect2f box,
                           const wsap_picker_entry *e, bool detail_match,
@@ -166,9 +201,7 @@ void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
     const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
     float opacity = wui_tk_css_effective_opacity(&widget->style);
     wui_tk_color fg = wui_tk_color_opacity(th->fg, opacity);
-    wui_tk_color muted = wui_tk_color_opacity(wui_tk_color_lerp(th->fg_muted, th->fg, 0.38f), opacity);
-    wui_tk_color match = wui_tk_color_opacity(
-        wui_tk_color_lerp(th->tok[WSAP_TOK_KEYWORD], th->fg, 0.32f), 0.34f * opacity);
+    wui_tk_color muted = muted_color(th, opacity), match = match_color(th, opacity);
     wui_tk_text_spec font = wsap_picker_font(ide);
     bool project = ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS;
     bool symbol = project || ide->modal_kind == WSAP_MODAL_OUTLINE;
@@ -194,10 +227,11 @@ void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
     }
     size_t name_count = detail_match ? 0 : count;
     size_t name_start = ide->modal_kind == WSAP_MODAL_REFERENCES
-        ? path_start(widget, canvas, font, fg, &title, e->label, matches, name_count) : 0;
+        ? path_start(widget, canvas, font, fg, &title, e->label, strlen(e->label),
+                     matches, name_count) : 0;
     draw_matched(widget, canvas, font, title,
                  symbol ? wui_tk_color_opacity(symbol_color(th, e->symbol_kind), opacity) : fg,
-                 match, e->label, name_start, matches, name_count);
+                 match, e->label, strlen(e->label), name_start, matches, name_count);
 
     wui_tk_rect2f detail = box;
     if (compact) {
@@ -226,10 +260,10 @@ void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
     }
     wui_tk_color color = project ? fg : muted;
     size_t start = 0;
-    if (project || wsap_modal_lists_files(ide->modal_kind) ||
-        ide->modal_kind == WSAP_MODAL_TAB_SWITCHER || ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS)
-        start = path_start(widget, canvas, font, color, &detail, e->detail, matches, count);
-    draw_matched(widget, canvas, font, detail, color, match, e->detail, start, matches, count);
+    size_t len = strlen(e->detail);
+    if (project || ide->modal_kind == WSAP_MODAL_TAB_SWITCHER || ide->modal_kind == WSAP_MODAL_RECENT_PROJECTS)
+        start = path_start(widget, canvas, font, color, &detail, e->detail, len, matches, count);
+    draw_matched(widget, canvas, font, detail, color, match, e->detail, len, start, matches, count);
     if (project) {
         detail.x += width(widget, font, e->detail + start, strlen(e->detail + start));
         draw(canvas, font, wui_tk_color_scale_alpha(fg, 0.46f), detail.x, detail.y, detail.height,
@@ -247,6 +281,11 @@ typedef struct symbol_preview {
     struct editor_document *disk;
     struct wsap_syntax *syntax;
     bool has_result;
+    /* Source of the lines below, which stay while the same place is shown. */
+    char *path;
+    const struct editor_text *text;
+    uint64_t revision;
+    uint32_t line, tab_size;
     uint32_t first, count, target;
     uint32_t offsets[PREVIEW_LINES + 1];
     char source[PREVIEW_LINES * (PREVIEW_LINE_BYTES + 1) + 1];
@@ -254,14 +293,16 @@ typedef struct symbol_preview {
     wsap_scrollbar scrollbar;
 } symbol_preview;
 
-static const struct editor_text *preview_text(symbol_preview *p, const char *path)
+static const struct editor_text *preview_text(symbol_preview *p, const char *path, uint64_t *revision)
 {
-    if (!*path) {
-        const wsap_editor_view *ev = wsap_ide_active_editor(p->ide);
-        return ev ? editor_document_text(ev->doc) : NULL;
+    const wsap_editor_view *ev = *path ? NULL : wsap_ide_active_editor(p->ide);
+    const struct editor_document *doc = *path ? wsap_ide_find_open_document(p->ide, path)
+                                              : ev ? ev->doc : NULL;
+    if (doc) {
+        *revision = editor_document_revision(doc);
+        return editor_document_text(doc);
     }
-    const struct editor_document *doc = wsap_ide_find_open_document(p->ide, path);
-    if (doc) return editor_document_text(doc);
+    if (!*path) return NULL;
 
     if (!p->disk) p->disk = editor_document_create();
     if (!p->disk) return NULL;
@@ -280,19 +321,32 @@ void wsap_symbol_preview_update(wui_tk_widget *widget, const wsap_picker_entry *
     if (!widget) return;
     symbol_preview *p = WUI_TK_CONTAINER_OF(widget, symbol_preview, widget);
     const wsap_ide *ide = p->ide;
+    uint32_t line = entry && entry->line ? entry->line : 1;
+    unsigned tab = ide->settings.tab_size ? ide->settings.tab_size : 4;
+    uint64_t revision = 0;
+    const struct editor_text *text = entry && entry->payload
+        ? preview_text(p, entry->payload, &revision) : NULL;
+    if (text && p->count && p->text == text && p->revision == revision && p->line == line &&
+        p->tab_size == tab && p->path && !strcmp(p->path, entry->payload)) return;
+    free(p->path);
+    p->path = text ? strdup(entry->payload) : NULL;
+    p->text = text;
+    p->revision = revision;
+    p->line = line;
+    p->tab_size = tab;
     wsap_scrollbar_reset(&p->scrollbar, widget);
     p->count = 0;
     p->scroll = 0;
     wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     p->has_result = entry != NULL;
-    if (!entry || !entry->payload) return;
-    uint32_t line = entry->line ? entry->line : 1;
-    const struct editor_text *text = preview_text(p, entry->payload);
-    if (!text || line > editor_text_line_count(text)) return;
+    if (!text) return;
+    /* A typed line number can lie past the end of the file. */
+    uint32_t lines = editor_text_line_count(text);
+    if (line > lines && wsap_modal_lists_files(ide->modal_kind)) line = lines;
+    if (!line || line > lines) return;
     p->target = line - 1;
     p->first = p->target > PREVIEW_LINES / 2 ? p->target - PREVIEW_LINES / 2 : 0;
     uint32_t used = 0;
-    unsigned tab = ide->settings.tab_size ? ide->settings.tab_size : 4;
     while (p->count < PREVIEW_LINES) {
         struct editor_line li;
         if (!editor_text_line(text, p->first + p->count, &li)) break;
@@ -439,6 +493,7 @@ static void preview_destroy(wui_tk_widget *widget)
     symbol_preview *p = WUI_TK_CONTAINER_OF(widget, symbol_preview, widget);
     editor_document_destroy(p->disk);
     wsap_syntax_destroy(p->syntax);
+    free(p->path);
 }
 
 static const wui_tk_widget_ops PREVIEW_OPS = {

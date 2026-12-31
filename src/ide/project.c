@@ -1137,6 +1137,15 @@ bool wsap_project_new_file(wsap_project *proj, const char *path)
         return false;
     }
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0 && errno == ENOENT) {
+        char *folder = dup_str(path);
+        char *slash = folder ? strrchr(folder, '/') : NULL;
+        if (slash && slash != folder) {
+            *slash = '\0';
+            if (mkdir_p(folder)) fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        }
+        free(folder);
+    }
     if (fd < 0) {
         return false;
     }

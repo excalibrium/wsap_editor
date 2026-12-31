@@ -306,6 +306,8 @@ typedef struct wsap_picker_entry {
     uint8_t symbol_kind, symbol_lang;
     uint64_t tab_id;
     bool pinned; /* Tab switcher marker, separate from the searchable title. */
+    bool recent; /* File Finder: visited in this window. */
+    bool create; /* File Finder: creates the file named by the query. */
 } wsap_picker_entry;
 
 /* Pending text-prompt action callback kind. */

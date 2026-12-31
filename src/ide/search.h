@@ -209,4 +209,19 @@ int wsap_fuzzy_score(const char *query,
                      size_t max_pos,
                      size_t *out_pos_count);
 
+/* Scores path for a file finder query. Spaces separate the words of the query.
+ * Every word must match the path, in any order, and matches in the file name,
+ * which starts at byte offset name, rank above matches in a folder. An unbroken
+ * match ranks above scattered letters. Writes up to max_pos matched byte offsets
+ * into path in ascending order without duplicates and sets *out_pos_count when
+ * non-NULL. Returns a negative value when a word does not match, and 0 for a
+ * query without words. */
+int wsap_file_match_score(const char *query, const char *path, size_t name,
+                          uint32_t *positions, size_t max_pos, size_t *out_pos_count);
+
+/* Splits "path:line" or "path:line:column" at the end of a file finder query.
+ * Returns the length of the path. Sets *line and *col to the 1-based position,
+ * or to 0 where the query has none. A final colon belongs to neither part. */
+size_t wsap_split_location(const char *query, uint32_t *line, uint32_t *col);
+
 #endif /* WSAP_IDE_SEARCH_H */

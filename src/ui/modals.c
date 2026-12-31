@@ -172,7 +172,6 @@ typedef struct wsap_modal_extra {
     wui_tk_widget *symbol_preview;
     wui_tk_button *preview_button;
     wui_tk_button *split_button, *edit_button;
-    bool preview_open;
 
     /* Persistent incremental scoring & bitmask state (survives across refreshes). */
     uint64_t items_gen;
@@ -181,6 +180,16 @@ typedef struct wsap_modal_extra {
     char scored_query[256];
     size_t matched_count;
     bool items_order_dirty;
+    /* The File Finder list ends with a "Create File" row. While it is hidden, it
+     * lies outside the matches of scored_query. */
+    bool create_row, create_row_hidden;
+    /* Project Symbols keeps the rows of shown_symbol_query until the worker
+     * has rows for the current query. */
+    char shown_symbol_query[256];
+    bool symbols_stale;
+    uint64_t symbols_stale_ns;
+    bool symbols_answered;
+    bool confirm_symbol; /* Enter was pressed while the rows were stale. */
     wsap_picker_mask *item_masks;
     size_t item_masks_count;
     size_t item_masks_cap;
@@ -280,7 +289,8 @@ static void modal_extra_reset_state(wsap_modal_extra *ex)
     ex->char_target_tv = NULL;
     ex->snippet_picker_active = false;
     ex->extensions_active = false;
-    ex->preview_open = false;
+    ex->shown_symbol_query[0] = '\0';
+    ex->symbols_stale = ex->symbols_answered = ex->confirm_symbol = false;
     ex->lsp_args_payload[0] = '\0';
     if (ide) {
         ide->lsp_args_focused = false;
@@ -1150,6 +1160,17 @@ static const char *relative_to_root(const wsap_ide *ide, const char *path)
     return wsap_project_relative_path(ide->project, path, path ? path : "");
 }
 
+/* Writes the path shown for a file of the project. With several roots, it
+ * starts with the folder name of the root. */
+static void display_path(const wsap_ide *ide, const char *path, char *out, size_t cap)
+{
+    const char *rel = relative_to_root(ide, path);
+    const char *root = wsap_project_root_count(ide->project) > 1
+        ? wsap_project_root_for_path(ide->project, path) : NULL;
+    if (root) snprintf(out, cap, "%s/%s", basename_of(root), rel);
+    else snprintf(out, cap, "%s", rel);
+}
+
 static const char *symbol_kind_name(uint8_t kind)
 {
     switch ((enum wsap_symbol_kind)kind) {
@@ -1293,6 +1314,7 @@ static void picker_mark_items_changed(wsap_ide *ide)
     ex->scored_items_gen = 0u;
     ex->scored_query[0] = '\0';
     ex->items_order_dirty = false;
+    ex->create_row = false;
     ex->tracked_items_ptr = ide->picker_items;
     ex->tracked_items_count = ide->picker_count;
     ex->matched_count = ide->picker_count;
@@ -1457,6 +1479,7 @@ static void picker_clear(wsap_ide *ide)
         ex->scored_items_gen = 0u;
         ex->scored_query[0] = '\0';
         ex->items_order_dirty = false;
+        ex->create_row = false;
         ex->item_masks_count = 0u;
         ex->tracked_items_ptr = NULL;
         ex->tracked_items_count = 0u;
@@ -1779,22 +1802,134 @@ static bool query_is_ci_extension(const char *prev, const char *next)
     return strncasecmp(next, prev, plen) == 0;
 }
 
+/* Returns the path that a file row is matched against. The label repeats its
+ * last part, which starts at *name. */
+static const char *file_row_path(const wsap_picker_entry *entry, size_t *name)
+{
+    const char *path = entry->detail && *entry->detail ? entry->detail : entry->label;
+    *name = (size_t)(basename_of(path) - path);
+    return path;
+}
+
+/* The row is the last one with the highest index, so it follows every match. */
+static bool has_create_row(const wsap_ide *ide)
+{
+    const wsap_modal_extra *ex = modal_extra_get(ide);
+    return ex && ide->modal_kind == WSAP_MODAL_FILE_FINDER && ex->create_row &&
+           ex->tracked_items_ptr == ide->picker_items && ex->tracked_items_count == ide->picker_count;
+}
+
+/* Writes the file that the query names relative to a project root. Returns
+ * false for a query that cannot name a file in the project. */
+static bool query_file_name(const char *query, char *out, size_t cap)
+{
+    query += strspn(query, " \t");
+    size_t len = wsap_split_location(query, NULL, NULL);
+    if (!len || len >= cap || query[len - 1] == '/') return false;
+    memcpy(out, query, len);
+    out[len] = '\0';
+    if (wsap_path_absolute(out)) return false;
+    for (const char *part = out; part; part = strchr(part, '/')) {
+        part += *part == '/';
+        size_t n = strcspn(part, "/");
+        if (!n || (n <= 2 && !strncmp(part, "..", n))) return false;
+    }
+    return true;
+}
+
+/* Copies the query of a file list without the line number at its end. */
+static void file_query(const wsap_ide *ide, char out[static sizeof(ide->modal_query)])
+{
+    size_t len = wsap_split_location(ide->modal_query, NULL, NULL);
+    memcpy(out, ide->modal_query, len);
+    out[len] = '\0';
+}
+
+/* Writes the path of the file that the query names. A new file belongs to the
+ * project root of the active tab, or to the first root. */
+static bool create_file_path(const wsap_ide *ide, char *out, size_t cap)
+{
+    char name[sizeof(ide->modal_query)];
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    const char *root = tab && tab->path ? wsap_project_root_for_path(ide->project, tab->path) : NULL;
+    return query_file_name(ide->modal_query, name, sizeof(name)) && resolve_path(ide, name, root, out, cap);
+}
+
+/* Sorts behind every match: no score is lower, and no index is higher. */
+static void update_create_row(const wsap_ide *ide, wsap_picker_entry *entry, const char *path)
+{
+    char label[PATH_MAX + 32], shown[PATH_MAX];
+    display_path(ide, path, shown, sizeof(shown));
+    snprintf(label, sizeof(label), "Create File: %s", shown);
+    char *copy = strdup(label);
+    if (copy) {
+        free(entry->label);
+        entry->label = copy;
+    }
+    entry->score = 0;
+}
+
+/* Keeps one row at the end of the list that offers to create the file named by
+ * the query. Adding or removing it leaves the other rows and masks in place. */
+static void sync_create_row(wsap_ide *ide, wsap_modal_extra *ex)
+{
+    char name[sizeof(ide->modal_query)];
+    bool wanted = ide->modal_kind == WSAP_MODAL_FILE_FINDER && ide->project &&
+                  wsap_project_root_count(ide->project) &&
+                  query_file_name(ide->modal_query, name, sizeof(name));
+    if (!wanted || ex->create_row) return;
+    wsap_picker_entry *items = realloc(ide->picker_items, (ide->picker_count + 1) * sizeof(*items));
+    if (!items) return;
+    ide->picker_items = items;
+    ex->tracked_items_ptr = items;
+    char *label = strdup("");
+    if (!label) return;
+    size_t n = ide->picker_count;
+    if (ex->item_masks_count == n && n == ex->item_masks_cap) {
+        wsap_picker_mask *masks = realloc(ex->item_masks, (n + 1) * sizeof(*masks));
+        if (masks) {
+            ex->item_masks = masks;
+            ex->item_masks_cap = n + 1;
+        }
+    }
+    if (ex->item_masks_count == n && n < ex->item_masks_cap)
+        ex->item_masks[ex->item_masks_count++] = (wsap_picker_mask){ 0 };
+    items[n] = (wsap_picker_entry){ .label = label, .index = INT_MAX, .create = true };
+    ex->tracked_items_count = ide->picker_count = n + 1;
+    ex->create_row = ex->create_row_hidden = true;
+}
+
+/* Drops the row from a list that is sorted by index. */
+static void remove_create_row(wsap_ide *ide, wsap_modal_extra *ex)
+{
+    size_t last = ide->picker_count - 1;
+    if (!has_create_row(ide) || !ide->picker_items[last].create) return;
+    free(ide->picker_items[last].label);
+    ex->tracked_items_count = ide->picker_count = last;
+    if (ex->item_masks_count > last) ex->item_masks_count = last;
+    ex->create_row = false;
+}
+
+/* Raises a file visited in this window above files that match about as well. */
+enum { RECENT_FILE_BONUS = 15 };
+
 static void score_and_sort_items(wsap_ide *ide)
 {
     if (!ide) return;
     wsap_modal_extra *ex = modal_extra_ensure(ide);
     if (!ex) return;
 
+    if (ex->tracked_items_ptr != ide->picker_items ||
+        ex->tracked_items_count != ide->picker_count) {
+        picker_mark_items_changed(ide);
+    }
+    sync_create_row(ide, ex);
+
     if (ide->picker_count == 0u) {
         ex->matched_count = 0u;
         ex->scored_items_gen = ex->items_gen;
         snprintf(ex->scored_query, sizeof(ex->scored_query), "%s", ide->modal_query);
         return;
-    }
-
-    if (ex->tracked_items_ptr != ide->picker_items ||
-        ex->tracked_items_count != ide->picker_count) {
-        picker_mark_items_changed(ide);
     }
 
     /* Project Symbols are pre-scored and sorted by the background symbol worker. */
@@ -1827,7 +1962,8 @@ static void score_and_sort_items(wsap_ide *ide)
         if (!sorted) {
             picker_sort_paired(ide->picker_items, masks, n);
         }
-        ex->matched_count = n;
+        remove_create_row(ide, ex);
+        ex->matched_count = ide->picker_count;
         ex->scored_items_gen = ex->items_gen;
         ex->scored_query[0] = '\0';
         ex->items_order_dirty = false;
@@ -1845,17 +1981,31 @@ static void score_and_sort_items(wsap_ide *ide)
     size_t scan_n = n;
     if (ex->scored_items_gen == ex->items_gen &&
         query_is_ci_extension(ex->scored_query, ide->modal_query) &&
-        ex->matched_count <= n) {
+        ex->matched_count <= n && !ex->create_row_hidden) {
         scan_n = ex->matched_count;
     }
 
     wsap_picker_mask *masks = (ex->item_masks_count == n) ? ex->item_masks : NULL;
-    uint64_t q_mask = ascii_mask_for_str(ide->modal_query);
     const char *query = ide->modal_query;
+    uint64_t q_mask = ascii_mask_for_str(query);
+    bool files = wsap_modal_lists_files(ide->modal_kind);
+    char path_query[sizeof(ide->modal_query)], new_path[PATH_MAX];
+    bool create = false;
+    if (files) {
+        file_query(ide, path_query);
+        query = path_query;
+        q_mask = ascii_mask_for_str(query) & ~ascii_mask_for_str(" \t");
+        create = ex->create_row && create_file_path(ide, new_path, sizeof(new_path));
+    }
     size_t matched = 0u;
 
     for (size_t i = 0u; i < scan_n; i++) {
         wsap_picker_entry *e = &ide->picker_items[i];
+        if (e->create) {
+            update_create_row(ide, e, create ? new_path : "");
+            picker_swap(ide->picker_items, masks, matched++, i);
+            continue;
+        }
         int best = -1;
         bool may_match_label = true;
         bool may_match_detail = (e->detail && e->detail[0]);
@@ -1869,6 +2019,14 @@ static void score_and_sort_items(wsap_ide *ide)
             }
             may_match_label = ((q_mask & ~m.label) == 0u);
             may_match_detail = may_match_detail && ((q_mask & ~m.detail) == 0u);
+        }
+        if (files) {
+            size_t name;
+            const char *path = file_row_path(e, &name);
+            best = wsap_file_match_score(query, path, name, NULL, 0, NULL);
+            if (best >= 0 && e->recent) best += RECENT_FILE_BONUS;
+            if (create && e->payload && !strcmp(e->payload, new_path)) create = false;
+            may_match_label = may_match_detail = false;
         }
         if (may_match_label && e->label && e->label[0] && is_subseq_ci(query, e->label)) {
             best = wsap_fuzzy_score(query, e->label, NULL, 0u, NULL);
@@ -1891,6 +2049,8 @@ static void score_and_sort_items(wsap_ide *ide)
     if (matched > 1u) {
         picker_sort_paired(ide->picker_items, masks, matched);
     }
+    ex->create_row_hidden = ex->create_row && !create;
+    if (ex->create_row_hidden) ide->picker_items[--matched].score = -1;
 
     ex->matched_count = matched;
     ex->scored_items_gen = ex->items_gen;
@@ -2301,6 +2461,57 @@ static void merge_active_editor_symbols(const wsap_ide *ide,
     free(syms);
 }
 
+/* Names of symbols have no spaces, so words of a query match in sequence. */
+static void symbol_query(const wsap_ide *ide, char out[static sizeof(ide->modal_query)])
+{
+    size_t n = 0;
+    for (const char *c = ide->modal_query; *c; ++c)
+        if (*c != ' ' && *c != '\t') out[n++] = *c;
+    out[n] = '\0';
+}
+
+/* Replaces the rows by the matches in the active editor and in the optional
+ * snapshot. Adds the number of matches in the editor to *matched. */
+static void show_symbols(wsap_ide *ide, const char *query, wsap_symbol_snapshot *snap, size_t *matched)
+{
+    wsap_picker_entry *items = NULL;
+    size_t count = 0, cap = 0;
+    merge_active_editor_symbols(ide, query, &items, &count, &cap, matched);
+    for (size_t i = 0; snap && i < snap->count; ++i) {
+        const wsap_symbol_hit *h = &snap->hits[i];
+        if (!*query && count >= WSAP_SYMBOL_INDEX_PREVIEW_LIMIT) {
+            snap->partial = true;
+            break;
+        }
+        push_project_symbol(&items, &count, &cap, h->name, h->rel_path, h->path,
+                            h->line, h->col, h->kind, h->lang, h->score);
+    }
+    if (count > 1 && (*query || !snap)) qsort(items, count, sizeof(*items), picker_entry_cmp);
+
+    /* Keep the selected declaration when new results sort ahead of it.
+     * While the user is still on the first row, follow the best match. */
+    size_t selected = 0;
+    if (ide->picker_selected && ide->picker_selected < ide->picker_count) {
+        const wsap_picker_entry *prev = &ide->picker_items[ide->picker_selected];
+        for (size_t i = 0; i < count; i++) {
+            if (items[i].line == prev->line && items[i].col == prev->col &&
+                !strcmp(items[i].payload, prev->payload) && !strcmp(items[i].label, prev->label)) {
+                selected = i;
+                break;
+            }
+        }
+    }
+    picker_clear(ide);
+    ide->picker_items = items;
+    ide->picker_count = count;
+    ide->picker_selected = selected;
+    picker_mark_items_changed(ide);
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (!ex) return;
+    snprintf(ex->shown_symbol_query, sizeof(ex->shown_symbol_query), "%s", query);
+    ex->symbols_stale = false;
+}
+
 static void dispatch_project_symbol_query(wsap_ide *ide)
 {
     if (!ide) return;
@@ -2310,28 +2521,24 @@ static void dispatch_project_symbol_query(wsap_ide *ide)
         active_path = editor_document_path(ev->doc);
     }
 
-    picker_clear(ide);
-    wsap_picker_entry *items = NULL;
-    size_t count = 0u;
-    size_t cap = 0u;
-    size_t active_matched = 0u;
-    merge_active_editor_symbols(ide, ide->modal_query, &items, &count, &cap, &active_matched);
-    if (count > 1u) {
-        qsort(items, count, sizeof(*items), picker_entry_cmp);
-    }
-    ide->picker_items = items;
-    ide->picker_count = count;
-    ide->picker_selected = 0u;
-    picker_mark_items_changed(ide);
-    ide->sym_total_matched = active_matched;
-    ide->sym_partial = false;
-
-    if (ide->sym_index && ide->project && wsap_project_root_count(ide->project) > 0u) {
-        ide->sym_scanning = true;
-        (void)wsap_symbol_index_query(ide->sym_index, ide->modal_query, active_path);
+    char query[sizeof(ide->modal_query)];
+    symbol_query(ide, query);
+    wsap_modal_extra *ex = modal_extra_ensure(ide);
+    bool search = ide->sym_index && ide->project && wsap_project_root_count(ide->project) > 0;
+    if (ex && search && ide->picker_count) {
+        /* The worker needs a few milliseconds. Clearing the list until then
+         * would make it flash on every key. */
+        if (!ex->symbols_stale) ex->symbols_stale_ns = wsap_clock_ns();
+        ex->symbols_stale = true;
     } else {
-        ide->sym_scanning = false;
+        size_t matched = 0;
+        show_symbols(ide, query, NULL, &matched);
+        ide->sym_total_matched = matched;
+        ide->sym_partial = false;
     }
+    if (ex) ex->confirm_symbol = false;
+    ide->sym_scanning = search;
+    if (search) (void)wsap_symbol_index_query(ide->sym_index, query, active_path);
 }
 
 static void activate_modal_input(wsap_ide *ide);
@@ -2441,6 +2648,8 @@ static bool confirm_web_theme(wsap_ide *ide)
     return true;
 }
 
+#define STALE_SYMBOLS_NS (200 * UINT64_C(1000000))
+
 bool wsap_modals_poll_async(wsap_ide *ide)
 {
     if (wsap_modals_theme_pending(ide)) return poll_theme_picker(ide);
@@ -2452,49 +2661,30 @@ bool wsap_modals_poll_async(wsap_ide *ide)
         return false;
     }
 
-    wsap_picker_entry *items = NULL;
-    size_t count = 0u;
-    size_t cap = 0u;
-    size_t active_matched = 0u;
-    merge_active_editor_symbols(ide, ide->modal_query, &items, &count, &cap, &active_matched);
-
-    for (size_t i = 0u; i < snap.count; i++) {
-        const wsap_symbol_hit *h = &snap.hits[i];
-        if (!ide->modal_query[0] && count >= WSAP_SYMBOL_INDEX_PREVIEW_LIMIT) {
-            snap.partial = true;
-            break;
-        }
-        push_project_symbol(&items, &count, &cap, h->name, h->rel_path, h->path,
-                            h->line, h->col, h->kind, h->lang, h->score);
-    }
-    if (count > 1u && ide->modal_query[0]) {
-        qsort(items, count, sizeof(*items), picker_entry_cmp);
+    /* Old rows stay while the worker has nothing to show for the new query, but
+     * not for the whole first scan of a large project. */
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex && !snap.scanning) ex->symbols_answered = true;
+    if (ex && ex->symbols_stale && snap.scanning && !snap.count &&
+        wsap_clock_ns() - ex->symbols_stale_ns < STALE_SYMBOLS_NS) {
+        wsap_symbol_snapshot_free(&snap);
+        return false;
     }
 
-    /* Keep the selected declaration when new results sort ahead of it.
-     * While the user is still on the first row, follow the best match. */
-    size_t selected = 0;
-    if (ide->picker_selected && ide->picker_selected < ide->picker_count) {
-        const wsap_picker_entry *prev = &ide->picker_items[ide->picker_selected];
-        for (size_t i = 0; i < count; i++) {
-            if (items[i].line == prev->line && items[i].col == prev->col &&
-                !strcmp(items[i].payload, prev->payload) && !strcmp(items[i].label, prev->label)) {
-                selected = i;
-                break;
-            }
-        }
-    }
-    picker_clear(ide);
-    ide->picker_items = items;
-    ide->picker_count = count;
-    ide->picker_selected = selected;
-    picker_mark_items_changed(ide);
+    char query[sizeof(ide->modal_query)];
+    symbol_query(ide, query);
+    size_t active_matched = 0;
+    show_symbols(ide, query, &snap, &active_matched);
     ide->sym_total_matched = active_matched + snap.total_matched;
     ide->sym_scanning = snap.scanning;
     ide->sym_partial = snap.partial;
 
     wsap_symbol_snapshot_free(&snap);
     wsap_modals_refresh(ide);
+    if (ex && ex->confirm_symbol) {
+        ex->confirm_symbol = false;
+        wsap_modals_confirm(ide, false);
+    }
     return true;
 }
 
@@ -2567,6 +2757,45 @@ static void populate_fonts(wsap_ide *ide, wsap_modal_kind kind, wsap_picker_entr
         }
     }
     wui_tk_font_done_family_list(families);
+}
+
+static bool push_project_file(const wsap_ide *ide, const char *path, bool recent,
+                              wsap_picker_entry **items, size_t *count, size_t *cap)
+{
+    char shown[PATH_MAX];
+    display_path(ide, path, shown, sizeof(shown));
+    if (!picker_push(items, count, cap, basename_of(path), shown, path, (int)*count)) return false;
+    (*items)[*count - 1].recent = recent;
+    return true;
+}
+
+/* Lists the files visited in this window first, the latest on top. The active
+ * file stays in path order, so that Enter returns to the file before it. The
+ * paths are sorted. */
+static void add_project_files(const wsap_ide *ide, char **paths, size_t n,
+                              wsap_picker_entry **items, size_t *count, size_t *cap)
+{
+    wsap_recent_file recent[64];
+    bool *listed = calloc(n, sizeof(*listed)), *visited = calloc(n, sizeof(*visited));
+    size_t total = listed && visited
+        ? wsap_ide_recent_files(ide, recent, sizeof(recent) / sizeof(recent[0])) : 0;
+    const wsap_tab *active = wsap_ide_active_tab(ide);
+    bool ok = true;
+    for (size_t i = 0; i < total && ok; ++i) {
+        char *const *found = bsearch(&recent[i].path, paths, n, sizeof(*paths), compare_file_paths);
+        if (!found) continue;
+        size_t at = (size_t)(found - paths);
+        visited[at] = true;
+        if (active && active->path && !strcmp(active->path, *found)) continue;
+        listed[at] = true;
+        ok = push_project_file(ide, *found, true, items, count, cap);
+    }
+    for (size_t i = 0; i < n && ok; ++i) {
+        if (listed && listed[i]) continue;
+        ok = push_project_file(ide, paths[i], visited && visited[i], items, count, cap);
+    }
+    free(listed);
+    free(visited);
 }
 
 static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
@@ -2642,13 +2871,10 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
                 }
             }
             if (nfiles) {
-                items = malloc(nfiles * sizeof(*items));
-                if (items) cap = nfiles;
-                for (size_t i = 0u; i < nfiles; ++i) {
-                    const char *p = paths[i];
-                    if (!picker_push(&items, &count, &cap, basename_of(p),
-                                     relative_to_root(ide, p), p, (int)i)) break;
-                }
+                /* Leave room for the "Create File" row. */
+                items = malloc((nfiles + 1) * sizeof(*items));
+                if (items) cap = nfiles + 1;
+                add_project_files(ide, paths, nfiles, &items, &count, &cap);
             }
             if (!ex) wsap_project_free_file_list(paths, nfiles);
         } else if (ide->active_pane) {
@@ -3229,9 +3455,16 @@ static bool picker_has_preview(wsap_modal_kind kind)
 
 static void update_picker_preview(wsap_ide *ide, wsap_modal_extra *ex, size_t visible)
 {
-    if (!ex || !ex->preview_open || !ex->symbol_preview) return;
-    wsap_symbol_preview_update(ex->symbol_preview,
-        ide->picker_selected < visible ? &ide->picker_items[ide->picker_selected] : NULL);
+    if (!ex || !ide->settings.finder_preview || !ex->symbol_preview) return;
+    if (ide->picker_selected >= visible || ide->picker_items[ide->picker_selected].create) {
+        wsap_symbol_preview_update(ex->symbol_preview, NULL);
+        return;
+    }
+    wsap_picker_entry entry = ide->picker_items[ide->picker_selected];
+    uint32_t line = 0;
+    if (wsap_modal_lists_files(ide->modal_kind)) wsap_split_location(ide->modal_query, &line, NULL);
+    if (line) entry.line = line;
+    wsap_symbol_preview_update(ex->symbol_preview, &entry);
 }
 
 static void toggle_picker_preview(wui_tk_button *button, void *ud)
@@ -3240,9 +3473,11 @@ static void toggle_picker_preview(wui_tk_button *button, void *ud)
     wsap_ide *ide = ud;
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (!ex || !picker_has_preview(ide->modal_kind) || !ex->symbol_preview) return;
-    ex->preview_open = !ex->preview_open;
+    ide->settings.finder_preview = !ide->settings.finder_preview;
     wsap_modals_refresh(ide);
     wui_tk_widget_focus(wui_tk_input_widget(ide->modal_input));
+    if (!ide->headless && !wsap_ide_save_settings(ide))
+        wsap_ide_show_toast(ide, "Could not save the preview setting", NULL);
 }
 
 static bool modal_input_key_capture(wui_tk_widget *widget, const wui_tk_ui_event *event, void *ud)
@@ -4285,10 +4520,11 @@ static void overlay_host_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
     if (h->role == WSAP_OVERLAY_ROLE_MODAL && wsap_modal_lists_files(h->ide->modal_kind)) {
         /* Anchor the input to the full-height picker. Filtering a long list
          * must not move the input or resize the preview on every keystroke. */
-        if (extra && !extra->preview_open) {
-            float rows = (float)h->ide->picker_count;
+        if (!h->ide->settings.finder_preview) {
+            /* The "Create File" row comes and goes with the query. */
+            float rows = (float)(h->ide->picker_count - has_create_row(h->ide));
             float chrome = 37 + 32 + 35 + 8 + 2; /* input, modes, footer, padding, border */
-            size.y = fminf(size.y, chrome + fmaxf(1, rows) * wsap_picker_row_height(h->ide));
+            size.y = fminf(size.y, chrome + fmaxf(4, rows) * wsap_picker_row_height(h->ide));
         }
     }
     float slide = *closing ? h->slide_out_px : h->slide_in_px;
@@ -4752,6 +4988,29 @@ static bool confirm_project_prompt(wsap_ide *ide, wsap_prompt_kind prompt, const
     if (!folder) wsap_ide_open_file(ide, full, 0u, 0u);
     wsap_ide_show_toast(ide, folder ? "Created directory" : "Created file", NULL);
     return true;
+}
+
+/* Creates the file named by the query with its missing folders and opens it. */
+static bool create_queried_file(wsap_ide *ide)
+{
+    char path[PATH_MAX];
+    uint32_t line = 0, col = 0;
+    struct stat st;
+    if (!create_file_path(ide, path, sizeof(path))) return false;
+    wsap_split_location(ide->modal_query, &line, &col);
+    ide->focused_dock = -1;
+    wsap_modals_close(ide);
+    /* The list omits ignored files. Open one of them instead of failing. */
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
+        return wsap_ide_open_file(ide, path, line, col) != NULL;
+    if (!wsap_project_new_file(ide->project, path)) {
+        wsap_ide_show_toast(ide, "Failed to create file", NULL);
+        return false;
+    }
+    file_cache_invalidate(ide);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_FILES);
+    wsap_ide_show_toast(ide, "Created file", NULL);
+    return wsap_ide_open_file(ide, path, 0, 0) != NULL;
 }
 
 static bool confirm_prompt(wsap_ide *ide, char *val)
@@ -5223,8 +5482,13 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     if (visible == 0u || ide->picker_selected >= visible) {
         return false;
     }
+    if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ex && ex->symbols_stale) {
+        ex->confirm_symbol = true;
+        return true;
+    }
     const wsap_picker_entry *sel = &ide->picker_items[ide->picker_selected];
     wsap_modal_kind kind = ide->modal_kind;
+    if (sel->create) return create_queried_file(ide);
     if ((kind == WSAP_MODAL_THEMES || kind == WSAP_MODAL_COMMAND_PALETTE) &&
         !strcmp(sel->payload, THEME_SEARCH_COMMAND)) {
 #ifdef WSAP_HAS_LIBARCHIVE
@@ -5263,6 +5527,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     }
     uint64_t tab_id = sel->tab_id;
     uint32_t symbol_line = sel->line, symbol_col = sel->col;
+    if (wsap_modal_lists_files(kind)) wsap_split_location(ide->modal_query, &symbol_line, &symbol_col);
     char *payload = sel->payload ? strdup(sel->payload) : strdup("");
     if (!payload) return false;
 
@@ -5559,6 +5824,8 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         break;
     }
 
+    if (ok && wsap_modal_lists_files(kind) && symbol_line)
+        wsap_ide_jump_to(ide, symbol_line, symbol_col);
     free(payload);
     return ok;
 }
@@ -5650,8 +5917,10 @@ static ptrdiff_t picker_list_row_at(const wsap_picker_list *pl, wui_tk_vec2f pos
     return idx < visible ? (ptrdiff_t)idx : -1;
 }
 
+/* A label is a path for a file row, with its file name at offset name, and
+ * plain text when name is SIZE_MAX. */
 static const wsap_picker_hl_slot *picker_list_get_hl(wsap_picker_list *pl,
-                                                     const char *label,
+                                                     const char *label, size_t name,
                                                      const char *query,
                                                      uint64_t query_gen)
 {
@@ -5673,9 +5942,11 @@ static const wsap_picker_hl_slot *picker_list_get_hl(wsap_picker_list *pl,
     }
     wsap_picker_hl_slot *dst = &pl->hl_cache[victim];
     size_t pos_count = 0u;
-    int score = is_subseq_ci(query, label)
-        ? wsap_fuzzy_score(query, label, dst->match_pos, 64u, &pos_count)
-        : -1;
+    int score = -1;
+    if (name != SIZE_MAX)
+        score = wsap_file_match_score(query, label, name, dst->match_pos, 64u, &pos_count);
+    else if (is_subseq_ci(query, label))
+        score = wsap_fuzzy_score(query, label, dst->match_pos, 64u, &pos_count);
     dst->label_ptr = label;
     dst->query_gen = query_gen;
     dst->match_count = (score >= 0 && pos_count > 0u)
@@ -5712,6 +5983,8 @@ static bool picker_resolve_row_icon(const wsap_ide *ide,
 {
     if (!ide || !ide->icon_cache || !e || !out_ref) return false;
     const wsap_theme *th = ide->theme ? ide->theme : wsap_theme_at(0);
+    if (e->create)
+        return wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_PLUS, th->fg_muted, icon_px, out_ref);
     if (wsap_modal_lists_files(ide->modal_kind) || ide->modal_kind == WSAP_MODAL_REFERENCES) {
         const char *path = (e->payload && e->payload[0]) ? e->payload : e->label;
         return picker_resolve_file_icon(ide, path, icon_px, out_ref);
@@ -5744,13 +6017,24 @@ static void picker_file_status(const wsap_ide *ide, const wui_tk_widget *widget,
 {
     if (row->width < 180 || !wsap_modal_lists_files(ide->modal_kind)) return;
     const wsap_tab *tab = wsap_ide_last_file_tab(ide, entry->payload, NULL, NULL);
-    if (!tab) return;
+    if (!tab) {
+        wui_tk_image_ref icon;
+        float scale = wui_tk_widget_scale(widget);
+        uint32_t px = (uint32_t)wui_tk_max_i32(1, wui_tk_snap_px(scale, 14));
+        if (!entry->recent || !ide->icon_cache ||
+            !wsap_icon_cache_get(ide->icon_cache, WSAP_ICON_HISTORY, ide->theme->fg_muted, px, &icon)) return;
+        float y = (float)wui_tk_snap_px(scale, row->y + (row->height - 14) / 2) / scale;
+        wui_tk_canvas_image(canvas, (wui_tk_rect2f){row->x + row->width - 18, y, 14, 14}, &icon,
+                            (uint8_t)round_px(opacity * 255.0f));
+        row->width -= 26;
+        return;
+    }
     bool dirty = tab->editor && editor_document_modified(tab->editor->doc);
     const char *text = dirty ? "Modified" : tab == wsap_ide_active_tab(ide) ? "Active" : "Open";
-    wui_tk_text_spec font = { .role = WUI_TK_FONT_REGULAR, .size = 12, .weight = 500 };
+    wui_tk_text_spec font = { .role = WUI_TK_FONT_REGULAR, .size = 11, .weight = 500 };
     wui_tk_str label = wui_tk_str_from(text, strlen(text));
     float width = ceilf(wui_tk_widget_measure_text(widget, font, label).x) + 16;
-    wui_tk_rect2f badge = {row->x + row->width - width, row->y + (row->height - 22) / 2, width, 22};
+    wui_tk_rect2f badge = {row->x + row->width - width, row->y + (row->height - 18) / 2, width, 18};
     wui_tk_color color = dirty ? ide->theme->accent :
         wui_tk_color_lerp(ide->theme->fg_muted, ide->theme->fg, 0.55f);
     wui_tk_canvas_rounded_rect(canvas, badge, 5, wui_tk_color_opacity(color, opacity * 0.13f));
@@ -5779,11 +6063,13 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     float row_h = wsap_picker_row_height(ide);
     size_t visible = modal_visible_count(ide);
 
+    const wsap_modal_extra *ex = modal_extra_get(ide);
     picker_list_sync_scroll(pl, bounds, visible, row_h);
     if (visible == 0u) {
         const char *msg = "No matching items";
         if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS)
-            msg = ide->sym_scanning ? "Searching project symbols..." : "No matching symbols";
+            msg = ide->sym_scanning && !(ex && ex->symbols_answered)
+                ? "Searching project symbols..." : "No matching symbols";
         if (ide->modal_kind == WSAP_MODAL_WEB_THEMES && !modal_uses_fuzzy_filter(ide)) {
             msg = wsap_modals_theme_pending(ide) ? "Press Escape to cancel"
                                                : "Enter a theme name and press Enter to search";
@@ -5814,9 +6100,17 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
     uint32_t icon_px = (uint32_t)wui_tk_max_i32(1, wui_tk_min_i32(wui_tk_snap_px(scale, 16.0f), 4096));
     uint8_t img_alpha = (uint8_t)round_px(opacity * 255.0f);
 
-    const wsap_modal_extra *ex = modal_extra_get(ide);
     uint64_t query_gen = ex ? ex->query_gen : 0u;
-    bool do_hl = ide->modal_query[0] &&
+    bool files = wsap_modal_lists_files(ide->modal_kind);
+    char path_query[sizeof(ide->modal_query)];
+    const char *query = ide->modal_query;
+    if (files) {
+        file_query(ide, path_query);
+        query = path_query;
+    } else if (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ex) {
+        query = ex->shown_symbol_query;
+    }
+    bool do_hl = query[0] &&
         (modal_uses_fuzzy_filter(ide) || ide->modal_kind == WSAP_MODAL_WEB_THEMES);
 
     for (size_t i = first_row; i < end_row; i++) {
@@ -5850,15 +6144,25 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
         }
 
         row.x = (float)wui_tk_snap_px(scale, x) / scale;
-        row.width -= row.x + (scrollable ? 12 : 6);
+        /* File badges keep their place when the scrollbar comes and goes. */
+        row.width -= row.x + (scrollable || files ? 12 : 6);
         picker_file_status(ide, widget, canvas, e, &row, opacity);
         if (row.width <= 0 || !wui_tk_canvas_push_clip(canvas, row)) continue;
         const wsap_picker_hl_slot *hl = NULL;
         bool detail_match = false;
-        if (do_hl) {
-            hl = picker_list_get_hl(pl, e->label, ide->modal_query, query_gen);
+        if (files && !e->create) {
+            size_t name;
+            const char *path = file_row_path(e, &name);
+            if (do_hl) hl = picker_list_get_hl(pl, path, name, query, query_gen);
+            wsap_picker_file_text(ide, widget, canvas, row, e->label, path, name,
+                                  hl ? hl->match_pos : NULL, hl ? hl->match_count : 0);
+            wui_tk_canvas_pop_clip(canvas);
+            continue;
+        }
+        if (do_hl && !e->create) {
+            hl = picker_list_get_hl(pl, e->label, SIZE_MAX, query, query_gen);
             if ((!hl || !hl->match_count) && e->detail && *e->detail) {
-                hl = picker_list_get_hl(pl, e->detail, ide->modal_query, query_gen);
+                hl = picker_list_get_hl(pl, e->detail, SIZE_MAX, query, query_gen);
                 detail_match = true;
             }
         }
@@ -5989,6 +6293,8 @@ static void modal_format_status(const wsap_ide *ide, size_t visible, char *out, 
         return;
     }
     if (modal_uses_fuzzy_filter(ide) && ide->picker_count > 0u) {
+        const wsap_modal_extra *ex = modal_extra_get(ide);
+        if (visible && has_create_row(ide) && !ex->create_row_hidden) --visible;
         snprintf(out, cap, "%s  (%zu)", ide->modal_title, visible);
     } else {
         snprintf(out, cap, "%s", ide->modal_title);
@@ -6237,7 +6543,7 @@ void wsap_modals_refresh(wsap_ide *ide)
 
     wsap_modal_extra *ex = modal_extra_get(ide);
     bool picker = modal_uses_picker_view(ide);
-    bool preview = picker && picker_has_preview(ide->modal_kind) && ex && ex->preview_open;
+    bool preview = picker && picker_has_preview(ide->modal_kind) && ide->settings.finder_preview;
     const char *style = ex && ex->review ? "ide-overlay ide-review" : "ide-overlay";
     if (picker) {
         if (preview) style = "ide-overlay ide-search-picker preview";

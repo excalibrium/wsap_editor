@@ -16,7 +16,7 @@ Click the search field in the title bar to open the picker. Choose Files, Recent
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | Open the command palette |
 | `Cmd+K`, `Cmd+D` / `Ctrl+K`, `Ctrl+D` | Move the newest selection to the next match and keep earlier selections |
 | `Cmd+T` / `Ctrl+T` | Open Project Symbols |
-| `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle "Preview" in File Finder, Recent, Project Symbols, Outline, and References |
+| `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle "Preview" in File Finder, Recent, Project Symbols, Outline, and References. The editor remembers the choice. |
 | `Cmd+N` / `Ctrl+N` | Create an untitled document tab |
 | `Cmd+S` / `Ctrl+S` | Save the active document |
 
@@ -25,6 +25,16 @@ An unsaved tab displays a dot in its close button. Hover over the dot or focus t
 In "Files", scroll horizontally with a touchpad, `Shift`+wheel, or the bottom scrollbar to read long file names; the file tree preserves its scroll position on refresh. In document views, pan in both directions with a touchpad or scroll horizontally with `Shift`+wheel. Soft wrap aligns text at the left edge, and thin overlay scrollbars expand when the pointer approaches a scrollbar.
 
 Each editor pane retains its own Find query, replacement, and search options. Project Search opens on the left by default, and the shortcut follows the panel when moved to another dock. In File Finder and Project Symbols, navigate with the arrow keys, press `Enter` to open a result, or press `Escape` to cancel.
+
+File Finder matches every word of the query against the file name and its folder, in any order: `user tasks` finds `backend/user/tasks.py`. Matches in the file name rank first.
+
+| Query | Result |
+|---|---|
+| Empty | The files visited in this window come first. `Enter` returns to the previous file. |
+| `tasks.py:12` or `tasks.py:12:5` | Opens the file at line 12, or at line 12 and column 5 |
+| `web/new/page.ts` | The last row, "Create File", creates the file and its missing folders in the project of the active file |
+
+A clock marks a closed file that you visited in this window. In a workspace with several folders, each path starts with the name of its folder.
 
 | Task | How to use it |
 |---|---|

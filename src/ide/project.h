@@ -123,8 +123,8 @@ bool wsap_project_get_compare_pair(const wsap_project *proj,
                                    const char **out_first,
                                    const char **out_second);
 
-/* Creates an empty file at path, records an undo entry, and refreshes proj.
- * Fails if path already exists. */
+/* Creates an empty file at path and the missing folders above it, records an
+ * undo entry for the file, and refreshes proj. Fails if path already exists. */
 bool wsap_project_new_file(wsap_project *proj, const char *path);
 
 /* Creates a directory at path, records an undo entry, and refreshes proj.

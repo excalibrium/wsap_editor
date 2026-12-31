@@ -142,14 +142,24 @@ static bool scene_has_text(const wui_tk_scene *scene, const char *needle)
     return scene_text(scene, needle) != NULL;
 }
 
+/* File rows show the name and its folder on one line. Other rows show the
+ * detail below the label. */
 static void assert_picker_match(const wsap_ide *ide, const wui_tk_scene *scene,
                                 bool detail_match)
 {
     const wsap_picker_entry *item = &ide->picker_items[ide->picker_selected];
+    bool file = wsap_modal_lists_files(ide->modal_kind);
+    char text[PATH_MAX];
+    snprintf(text, sizeof(text), "%.*s",
+             (int)(strlen(item->detail) - (file ? strlen(item->label) : 0)), item->detail);
     const wui_tk_scene_op *label = scene_text(scene, item->label);
-    const wui_tk_scene_op *detail = scene_text(scene, item->detail);
-    assert(label && detail && label->bounds_px.x == detail->bounds_px.x);
-    assert(label->bounds_px.y < detail->bounds_px.y);
+    const wui_tk_scene_op *detail = scene_text(scene, text);
+    assert(label && detail);
+    if (file) {
+        assert(label->bounds_px.x < detail->bounds_px.x && label->bounds_px.y == detail->bounds_px.y);
+    } else {
+        assert(label->bounds_px.x == detail->bounds_px.x && label->bounds_px.y < detail->bounds_px.y);
+    }
     const wui_tk_scene_op *target = detail_match ? detail : label;
     wui_tk_color bg = wui_tk_color_opacity(wui_tk_color_lerp(
         ide->theme->tok[WSAP_TOK_KEYWORD], ide->theme->fg, 0.32f), 0.34f);
@@ -199,11 +209,8 @@ static void assert_matches_reference(const wsap_ide *ide, const char *query,
             ref[i].score = 0;
             ref_matched++;
         } else {
-            int s1 = wsap_fuzzy_score(query, ref[i].label, NULL, 0u, NULL);
-            int s2 = (ref[i].detail && ref[i].detail[0])
-                ? wsap_fuzzy_score(query, ref[i].detail, NULL, 0u, NULL)
-                : -1;
-            ref[i].score = s1 >= s2 ? s1 : s2;
+            ref[i].score = wsap_file_match_score(query, ref[i].detail,
+                strlen(ref[i].detail) - strlen(ref[i].label), NULL, 0u, NULL);
             if (ref[i].score >= 0) ref_matched++;
         }
     }
@@ -355,7 +362,7 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
         ref_orig[i].detail = strdup(ide.picker_items[i].detail);
         ref_orig[i].index = ide.picker_items[i].index;
     }
-    const char *ref_queries[] = { "", "m", "mo", "mod", "modu", "mo", "ui/mod", "hdr", "" };
+    const char *ref_queries[] = { "", "m", "mo", "mod", "modu", "mo", "ui/mod", "hdr", "ui", "ui ", "ui h", "ui ha", "ha ui", "" };
     for (size_t q = 0u; q < sizeof(ref_queries) / sizeof(ref_queries[0]); q++) {
         snprintf(ide.modal_query, sizeof(ide.modal_query), "%s", ref_queries[q]);
         wsap_modals_refresh(&ide);
@@ -563,6 +570,204 @@ static void test_file_finder_cache_freshness(const char *root)
     assert(!strcmp(ide.picker_items[1].payload, f2));
     wsap_modals_close(&ide);
     wsap_ide_destroy(&ide);
+}
+
+static void type_query(wsap_ide *ide, const char *text)
+{
+    wui_tk_ui_event event = wui_tk_ui_event_text(text, (uint32_t)strlen(text), 0);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide->modal_input), &event));
+}
+
+static void open_finder(wsap_ide *ide, const char *query)
+{
+    wsap_modals_open(ide, WSAP_MODAL_FILE_FINDER);
+    if (*query) type_query(ide, query);
+}
+
+static const char *row_detail(const wsap_ide *ide, size_t row)
+{
+    assert(row < ide->picker_count && ide->picker_items[row].score >= 0);
+    return ide->picker_items[row].create ? "+" : ide->picker_items[row].detail;
+}
+
+static bool offers_file(const wsap_ide *ide)
+{
+    size_t rows = count_visible_matches(ide);
+    for (size_t i = 0; i + 1 < rows; ++i) assert(!ide->picker_items[i].create);
+    return rows && ide->picker_items[rows - 1].create;
+}
+
+static uint32_t caret_line(const wsap_ide *ide)
+{
+    uint32_t line = 0;
+    const wsap_editor_view *view = wsap_ide_active_editor(ide);
+    assert(view && editor_text_locate(editor_document_text(view->doc), wsap_editor_view_caret_offset(view), &line, NULL));
+    return line + 1;
+}
+
+static void test_file_finder_queries(wui_tk_font_session *fonts, const char *root)
+{
+    static const char *const names[] = {
+        "README.md", "backend/core/log_handlers.py", "backend/core/tasks.py", "backend/user/models.py",
+        "backend/user/tasks.py", "backend/user/views.py", "backend/utils/swagger/swagger_hooks.py",
+        "web/user/TaskList.tsx",
+    };
+    enum { COUNT = sizeof(names) / sizeof(names[0]), MODELS = 3, TASKS = 4, VIEWS = 5 };
+    char dir[PATH_MAX], other[PATH_MAX], path[COUNT][PATH_MAX], text[4096] = "";
+    test_path_join(dir, sizeof(dir), root, "query-proj");
+    test_path_join(other, sizeof(other), root, "second-proj");
+    for (int i = 1; i <= 90; ++i) snprintf(text + strlen(text), sizeof(text) - strlen(text), "line%d = %d\n", i, i);
+    for (size_t i = 0; i < COUNT; ++i) {
+        test_path_join(path[i], sizeof(path[i]), dir, names[i]);
+        char folder[PATH_MAX];
+        snprintf(folder, sizeof(folder), "%s", path[i]);
+        *strrchr(folder, '/') = '\0';
+        test_mkdir_p(folder);
+        test_write_string(path[i], text);
+    }
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.fonts = fonts;
+    wsap_modals_build_overlays(&ide);
+    wsap_ide_open_folder(&ide, dir);
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.modal_backdrop));
+    wui_tk_font_begin_frame(fonts, 1);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 800));
+    wui_tk_scene scene = {0};
+
+    /* Every key keeps rows on screen, and the dialog keeps its size. */
+    open_finder(&ide, "");
+    assert(ide.picker_count == COUNT && !offers_file(&ide) && !strcmp(row_detail(&ide, 0), names[0]));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i box = ide.modal_overlay->bounds;
+    wui_tk_scene_destroy(&scene);
+    for (const char *key = "user tasks"; *key; ++key) {
+        type_query(&ide, (char[]){*key, '\0'});
+        assert(offers_file(&ide) && count_visible_matches(&ide) > 2);
+        assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+        assert(wui_tk_rect2i_eq(box, ide.modal_overlay->bounds));
+        assert(!scene_has_text(&scene, "No matching items"));
+        wui_tk_scene_destroy(&scene);
+    }
+    assert(count_visible_matches(&ide) == 4 && !strcmp(row_detail(&ide, 0), names[TASKS]));
+    assert(!strcmp(row_detail(&ide, 1), "web/user/TaskList.tsx"));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "tasks.py") && scene_has_text(&scene, "backend/user/"));
+    assert(scene_has_text(&scene, "Create File: user tasks") && scene_has_text(&scene, "File Finder  (3)"));
+    assert_picker_match(&ide, &scene, false);
+    assert_picker_match(&ide, &scene, true);
+    wui_tk_scene_destroy(&scene);
+    assert(wsap_modals_confirm(&ide, false) && !strcmp(wsap_ide_active_tab(&ide)->path, path[TASKS]));
+
+    /* Recent files come first, but Enter does not reopen the active file. */
+    assert(wsap_ide_open_file(&ide, path[MODELS], 0, 0) && wsap_ide_open_file(&ide, path[VIEWS], 0, 0));
+    wsap_ide_close_tab(&ide, ide.active_pane, 0, false);
+    open_finder(&ide, "");
+    assert(ide.picker_count == COUNT);
+    assert(!strcmp(row_detail(&ide, 0), names[MODELS]) && !strcmp(row_detail(&ide, 1), names[TASKS]));
+    assert(!strcmp(row_detail(&ide, 2), names[0]));
+    assert(ide.picker_items[0].recent && ide.picker_items[1].recent && !ide.picker_items[2].recent);
+    type_query(&ide, "tasks");
+    assert(!strcmp(row_detail(&ide, 0), names[TASKS]) && !strcmp(row_detail(&ide, 1), "backend/core/tasks.py"));
+    wsap_modals_close(&ide);
+    open_finder(&ide, "");
+    assert(wsap_modals_confirm(&ide, false) && !strcmp(wsap_ide_active_tab(&ide)->path, path[MODELS]));
+
+    /* A line number moves the caret and the preview. */
+    ide.settings.finder_preview = true;
+    open_finder(&ide, "tasks user:70");
+    assert(!strcmp(row_detail(&ide, 0), names[TASKS]));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "70") && !scene_has_text(&scene, "58") && !scene_has_text(&scene, "82"));
+    wui_tk_scene_destroy(&scene);
+
+    /* The preview keeps its scroll position while the same file is selected. */
+    wui_tk_widget *preview = wui_tk_widget_child_at(wui_tk_widget_child_at(ide.modal_list, 1), 1);
+    wui_tk_ui_event wheel = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .notches = true, .scroll_y = -2,
+        .pos = {preview->bounds.x + 50, preview->bounds.y + 50},
+    }, 1);
+    assert(wui_tk_surface_dispatch(&surface, &wheel));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    bool top = scene_has_text(&scene, "58"), bottom = scene_has_text(&scene, "82");
+    assert(top != bottom);
+    wui_tk_scene_destroy(&scene);
+    type_query(&ide, " ");
+    assert(!strcmp(row_detail(&ide, 0), names[TASKS]));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "58") == top && scene_has_text(&scene, "82") == bottom);
+    wui_tk_scene_destroy(&scene);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, path[TASKS]) && caret_line(&ide) == 70);
+    open_finder(&ide, "views.py:3:4:");
+    assert(wsap_modals_confirm(&ide, false) && caret_line(&ide) == 3);
+    assert(wsap_editor_view_caret_offset(wsap_ide_active_editor(&ide)) == 2 * strlen("line1 = 1\n") + 3);
+    ide.settings.finder_preview = false;
+
+    /* The last row creates the file, unless the query already names one. */
+    open_finder(&ide, "README.m");
+    assert(offers_file(&ide));
+    type_query(&ide, "d");
+    assert(!offers_file(&ide) && count_visible_matches(&ide) == 1);
+    type_query(&ide, "x");
+    assert(offers_file(&ide) && count_visible_matches(&ide) == 1);
+    static const char *const refused[] = { "web/", "../a.py", "web/../a.py", "web//a.py", "/tmp/a.py", " ", "./a.py" };
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+        wsap_modals_close(&ide);
+        open_finder(&ide, refused[i]);
+        assert(!offers_file(&ide));
+    }
+    wsap_modals_close(&ide);
+    open_finder(&ide, "web/");
+    type_query(&ide, "u");
+    assert(offers_file(&ide) && !strcmp(row_detail(&ide, 0), "web/user/TaskList.tsx"));
+    wsap_modals_close(&ide);
+    open_finder(&ide, " web/new/deep/page.ts:4 ");
+    assert(offers_file(&ide) && !strcmp(ide.picker_items[0].label, "Create File: web/new/deep/page.ts"));
+    char created[PATH_MAX];
+    struct stat st;
+    test_path_join(created, sizeof(created), dir, "web/new/deep/page.ts");
+    assert(stat(created, &st) != 0 && wsap_modals_confirm(&ide, false));
+    assert(stat(created, &st) == 0 && !st.st_size && !strcmp(wsap_ide_active_tab(&ide)->path, created));
+    open_finder(&ide, "page deep");
+    assert(!strcmp(row_detail(&ide, 0), "web/new/deep/page.ts"));
+    wsap_modals_close(&ide);
+
+    /* A file that appeared after the scan is opened and keeps its text. */
+    open_finder(&ide, "late.py");
+    assert(count_visible_matches(&ide) == 1 && offers_file(&ide));
+    test_path_join(created, sizeof(created), dir, "late.py");
+    test_write_string(created, "a = 1\n");
+    assert(wsap_modals_confirm(&ide, false) && !strcmp(wsap_ide_active_tab(&ide)->path, created));
+    assert(editor_text_length(editor_document_text(wsap_ide_active_editor(&ide)->doc)) == 6);
+
+    /* With several roots, the folder starts with the name of the root, and a
+     * new file belongs to the root of the active file. */
+    test_mkdir_p(other);
+    test_path_join(created, sizeof(created), other, "README.md");
+    test_write_string(created, "b\n");
+    assert(wsap_project_add_root(ide.project, other));
+    assert(wsap_ide_open_file(&ide, created, 0, 0));
+    open_finder(&ide, "second readme");
+    assert(!strcmp(row_detail(&ide, 0), "second-proj/README.md"));
+    wsap_modals_close(&ide);
+    open_finder(&ide, "query readme");
+    assert(!strcmp(row_detail(&ide, 0), "query-proj/README.md"));
+    wsap_modals_close(&ide);
+    open_finder(&ide, "zz.py");
+    assert(!strcmp(ide.picker_items[0].label, "Create File: second-proj/zz.py"));
+
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
 }
 
 /* 4. Verify transitions between picker modals and non-picker modals (Confirm, Extensions, Go-to-Line). */
@@ -785,8 +990,17 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(720, 520));
 
     wsap_modals_open(&ide, WSAP_MODAL_PROJECT_SYMBOLS);
-    wui_tk_ui_event text = wui_tk_ui_event_text("xpro", 4, 0);
+    wait_for_symbols(&ide);
+    /* The rows of the previous query stay until the worker answers. */
+    wui_tk_ui_event text = wui_tk_ui_event_text("x", 1, 0);
+    size_t before = ide.picker_count;
+    const wsap_picker_entry *rows = ide.picker_items;
+    assert(before > 3 && wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    assert(ide.sym_scanning && ide.picker_count == before && ide.picker_items == rows);
+    wait_for_symbols(&ide);
+    text = wui_tk_ui_event_text("  pr o", 6, 0);
     assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    assert(ide.picker_count);
     wait_for_symbols(&ide);
     assert(ide.picker_count == 3);
     assert(!strcmp(ide.picker_items[0].label, "XProvider"));
@@ -840,7 +1054,7 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(wui_tk_surface_dispatch(&surface, &key));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(!scene_has_text(&scene, "login") && scene_has_text(&scene, "registry"));
-    assert(ide.picker_selected == 1 && !strcmp(ide.modal_query, "xpro"));
+    assert(ide.picker_selected == 1 && !strcmp(ide.modal_query, "x  pr o"));
     assert(ide.active_pane->tab_count == 1 && wsap_ide_active_tab(&ide) == tab);
     assert(wsap_cursors_primary(&tab->editor->cursors)->head == 0);
     wui_tk_scene_destroy(&scene);
@@ -861,9 +1075,27 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(wui_tk_surface_dispatch(&surface, &click));
     click.data.pointer.kind = WUI_TK_POINTER_RELEASE;
     assert(wui_tk_surface_dispatch(&surface, &click));
-    assert(preview->impl.hidden);
+    assert(preview->impl.hidden && !ide.settings.finder_preview);
+
+    /* Enter waits for the rows of the last query. */
+    text = wui_tk_ui_event_text("q", 1, 3);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    wait_for_symbols(&ide);
+    assert(!ide.picker_count);
+    wui_tk_input_set_text(ide.modal_input, "");
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "%s", "");
+    text = wui_tk_ui_event_text("login", 5, 3);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    wait_for_symbols(&ide);
+    assert(!strcmp(ide.picker_items[0].label, "login"));
+    wui_tk_input_set_text(ide.modal_input, "");
+    text = wui_tk_ui_event_text("extract_providers", 17, 3);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    assert(!strcmp(ide.picker_items[0].label, "login"));
     key = wui_tk_ui_event_key((wui_tk_key_event){.key = WUI_TK_UI_KEY_ENTER, .pressed = 1}, 4);
     assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(ide.modal_kind == WSAP_MODAL_PROJECT_SYMBOLS);
+    wait_for_symbols(&ide);
     assert(ide.modal_kind == WSAP_MODAL_NONE);
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
     assert(wsap_cursors_primary(&wsap_ide_active_editor(&ide)->cursors)->head == strlen("# module\n"));
@@ -882,7 +1114,13 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     wsap_ide_split_pane(&ide, WSAP_SPLIT_HORIZONTAL, false);
     wsap_tab *untitled = wsap_ide_active_tab(&ide);
     assert(untitled && !untitled->path && wsap_ide_find_open_document(&ide, path) == tab->editor->doc);
+    /* The preview stays open for the next dialog until it is closed. */
     wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(ide.modal_overlay->bounds.width == 704 && scene_has_text(&scene, "registry"));
+    wui_tk_scene_destroy(&scene);
+    key = wui_tk_ui_event_key(toggle, 5);
+    assert(wui_tk_surface_dispatch(&surface, &key));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(ide.modal_overlay->bounds.width == 546);
     assert_picker_scrim(&ide, &scene);
@@ -913,7 +1151,7 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     text = wui_tk_ui_event_text("zzzz", 4, 7);
     assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    assert(scene_has_text(&scene, "No matching items"));
+    assert(scene_has_text(&scene, "Create File: providerzzzz") && scene_has_text(&scene, "File Finder  (0)"));
     assert(!scene_has_text(&scene, "login") && !scene_has_text(&scene, "Preview unavailable"));
     assert(wsap_ide_active_tab(&ide) == untitled);
     wui_tk_scene_destroy(&scene);
@@ -923,8 +1161,6 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     wsap_modals_open_references(&ide, &ref, 1);
     free(ref.uri);
     assert(ide.picker_count == 1 && !strcmp(ide.picker_items[0].label, "extract.py:2:1"));
-    key = wui_tk_ui_event_key(toggle, 8);
-    assert(wui_tk_surface_dispatch(&surface, &key));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_text(&scene, "registry"));
     assert(wsap_ide_active_tab(&ide) == untitled);
@@ -1110,6 +1346,7 @@ int main(void)
     test_virtualized_16k_picker_and_zero_churn(fonts);
     test_mouse_scroll_and_click_hidpi(fonts);
     test_file_finder_cache_freshness(root);
+    test_file_finder_queries(fonts, root);
     test_picker_and_non_picker_transitions(fonts);
     test_review(fonts);
     test_project_symbols(fonts, root);

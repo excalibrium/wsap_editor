@@ -1870,3 +1870,125 @@ int wsap_fuzzy_score(const char *query,
                                candidate, first_match, (size_t)(cp - cand_u8),
                                positions, max_pos, out_pos_count);
 }
+
+/* Values for matches of a word in a path. One letter of an unbroken match is
+ * worth as much as in wsap_fuzzy_score(), so the scores can be compared. */
+enum { MATCH_LETTER = 15, MATCH_FOLDER_START = 20, MATCH_WHOLE = 15, MATCH_NAME = 30 };
+
+static bool equal_ci(const char *a, const char *b, size_t len)
+{
+    for (size_t i = 0; i < len; ++i)
+        if (ASCII_LOWER[(uint8_t)a[i]] != ASCII_LOWER[(uint8_t)b[i]]) return false;
+    return true;
+}
+
+/* Finds the best unbroken match of word. The last of equal matches wins because
+ * a folder near the file says more about it than a folder near the root. */
+static int unbroken_match(const char *word, size_t len, const char *path, size_t path_len, size_t *at)
+{
+    int best = -1;
+    for (size_t i = 0; i + len <= path_len; ++i) {
+        if (!equal_ci(path + i, word, len)) continue;
+        int score = (int)len * MATCH_LETTER - (int)(path_len / 4);
+        bool start = i == 0 || path[i - 1] == '/';
+        char next = path[i + len];
+        if (start) score += MATCH_FOLDER_START;
+        else score += PREV_SEP_BONUS[(uint8_t)path[i - 1]];
+        if (start && (next == '/' || next == '.' || !next)) score += MATCH_WHOLE;
+        if (score < 0) score = 0;
+        if (score >= best) {
+            best = score;
+            *at = i;
+        }
+    }
+    return best;
+}
+
+/* Adds count sorted offsets, moved by shift, to the sorted offsets in out. */
+static size_t merge_positions(uint32_t *out, size_t total, size_t max_pos,
+                              const uint32_t *add, size_t count, size_t shift)
+{
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t pos = add[i] + (uint32_t)shift;
+        size_t j = total;
+        while (j && out[j - 1] > pos) --j;
+        if (j && out[j - 1] == pos) continue;
+        if (total == max_pos) return total;
+        memmove(out + j + 1, out + j, (total - j) * sizeof(*out));
+        out[j] = pos;
+        ++total;
+    }
+    return total;
+}
+
+int wsap_file_match_score(const char *query, const char *path, size_t name,
+                          uint32_t *positions, size_t max_pos, size_t *out_pos_count)
+{
+    if (out_pos_count) *out_pos_count = 0;
+    if (!query || !path) return -1;
+    size_t path_len = strlen(path), stored = 0;
+    if (name > path_len) name = path_len;
+    size_t stem = strcspn(path + name, ".");
+    bool want_positions = positions && max_pos;
+    int64_t total = 0;
+    for (;;) {
+        query += strspn(query, " \t");
+        size_t len = strcspn(query, " \t");
+        if (!len) break;
+        char word[256];
+        uint32_t found[WSAP_FUZZY_MAX_Q];
+        size_t count = 0, at = 0;
+        if (len > path_len || len >= sizeof(word)) return -1;
+        memcpy(word, query, len);
+        word[len] = '\0';
+        query += len;
+
+        size_t limit = want_positions ? WSAP_FUZZY_MAX_Q : 0;
+        int in_name = wsap_fuzzy_score(word, path + name, want_positions ? found : NULL, limit, &count);
+        if (in_name >= 0) {
+            in_name += MATCH_NAME;
+            if ((len == stem || len == path_len - name) && equal_ci(word, path + name, len))
+                in_name += MATCH_WHOLE;
+        }
+        int best = in_name;
+        size_t shift = name;
+        int unbroken = unbroken_match(word, len, path, path_len, &at);
+        if (unbroken > best) {
+            best = unbroken;
+            shift = 0;
+            count = want_positions ? (len < WSAP_FUZZY_MAX_Q ? len : WSAP_FUZZY_MAX_Q) : 0;
+            for (size_t i = 0; i < count; ++i) found[i] = (uint32_t)(at + i);
+        } else if (best < 0) {
+            best = wsap_fuzzy_score(word, path, want_positions ? found : NULL, limit, &count);
+            shift = 0;
+            if (best < 0) return -1;
+        }
+        total += best;
+        if (want_positions) stored = merge_positions(positions, stored, max_pos, found, count, shift);
+    }
+    if (out_pos_count) *out_pos_count = stored;
+    return total > INT_MAX ? INT_MAX : (int)total;
+}
+
+size_t wsap_split_location(const char *query, uint32_t *line, uint32_t *col)
+{
+    uint32_t numbers[2] = { 0, 0 };
+    size_t found = 0, end = strlen(query);
+    while (end && (query[end - 1] == ' ' || query[end - 1] == '\t')) --end;
+    size_t whole = end;
+    if (end > 1 && query[end - 1] == ':') whole = --end;
+    while (found < 2) {
+        size_t start = end;
+        while (start && query[start - 1] >= '0' && query[start - 1] <= '9') --start;
+        /* A column cannot follow a missing path, and nine digits always fit. */
+        if (start == end || start < 2 || query[start - 1] != ':' || end - start > 9) break;
+        numbers[1] = numbers[0];
+        numbers[0] = 0;
+        for (size_t i = start; i < end; ++i) numbers[0] = numbers[0] * 10 + (uint32_t)(query[i] - '0');
+        whole = end = start - 1;
+        ++found;
+    }
+    if (line) *line = numbers[0];
+    if (col) *col = numbers[1];
+    return whole;
+}

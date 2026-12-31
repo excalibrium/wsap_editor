@@ -338,10 +338,13 @@ static void test_profile_identity(const char *root)
     assert(wsap_settings_cycle_profile(&s));
     assert(!strcmp(s.profile_name, "Work") && s.ui_font_size == 17);
     assert(!s.dark_mode && !strcmp(s.theme_name, "One Light"));
+    assert(!s.finder_preview);
+    s.finder_preview = true;
     assert(wsap_settings_save_file(&s, path));
     wsap_settings_clear(&s);
     wsap_settings_init_defaults(&s);
     assert(wsap_settings_load_file(&s, path) && !strcmp(s.profile_name, "Work"));
+    assert(s.finder_preview);
     assert(wsap_settings_cycle_profile(&s));
     assert(!strcmp(s.profile_name, "Home") && s.ui_font_size == 20 && s.dark_mode);
     const char *invalid[] = {

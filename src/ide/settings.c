@@ -600,6 +600,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
     load_bool_field(root, "show_minimap", &s->show_minimap);
     load_bool_field(root, "diff_split", &s->diff_split);
+    load_bool_field(root, "finder_preview", &s->finder_preview);
     load_indent_guides(root, &s->indent_guides);
     s->show_whitespaces = load_choice(root, "show_whitespaces", SHOW_WHITESPACES_NAMES, 5u,
                                       s->show_whitespaces);
@@ -699,6 +700,7 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
     yyjson_mut_obj_add_bool(mdoc, root, "inlay_hints", s->inlay_hints);
     yyjson_mut_obj_add_bool(mdoc, root, "show_minimap", s->show_minimap);
     yyjson_mut_obj_add_bool(mdoc, root, "diff_split", s->diff_split);
+    yyjson_mut_obj_add_bool(mdoc, root, "finder_preview", s->finder_preview);
     unsigned ws_idx = (unsigned)s->show_whitespaces < 5u ? (unsigned)s->show_whitespaces : 0u;
     unsigned gc_idx = (unsigned)s->indent_guides.coloring < 3u
         ? (unsigned)s->indent_guides.coloring : 0u;
