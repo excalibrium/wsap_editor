@@ -12,8 +12,10 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +39,7 @@ enum {
 struct list {
     wsap_dap_config *items;
     size_t count, capacity;
+    wsap_dap_config unused;
     bool failed;
 };
 
@@ -84,11 +87,19 @@ static char *read_text(const char *path, size_t limit)
     size_t size = 0, capacity = 8192;
     char *text = malloc(capacity);
     while (text && size < limit) {
-        size_t got = fread(text + size, 1, capacity - size - 1, file);
+        size_t avail = capacity - size - 1;
+        size_t rem = limit - size;
+        size_t got = fread(text + size, 1, avail < rem ? avail : rem, file);
         if (!got) break;
         size += got;
-        if (size + 1 < capacity) continue;
-        char *next = realloc(text, capacity *= 2);
+        if (size == limit || size + 1 < capacity) continue;
+        if (capacity > SIZE_MAX / 2u) {
+            free(text);
+            text = NULL;
+            break;
+        }
+        capacity *= 2u;
+        char *next = realloc(text, capacity);
         if (!next) free(text);
         text = next;
     }
@@ -153,6 +164,7 @@ static size_t identifier(const char *text, char *out, size_t size)
 
 static void set_text(struct list *list, char **field, const char *text)
 {
+    if (list->failed) return;
     free(*field);
     *field = strdup(text);
     if (!*field) list->failed = true;
@@ -160,6 +172,7 @@ static void set_text(struct list *list, char **field, const char *text)
 
 static void add_to(struct list *list, char ***items, size_t *count, const char *text)
 {
+    if (list->failed) return;
     char **next = realloc(*items, (*count + 1) * sizeof(*next));
     if (next) *items = next;
     if (!next || !(next[*count] = strdup(text))) list->failed = true;
@@ -170,19 +183,18 @@ static void add_to(struct list *list, char ***items, size_t *count, const char *
 static wsap_dap_config *add(struct list *list, const char *adapter, const char *source, const char *cwd,
                             const char *format, ...)
 {
-    static wsap_dap_config unused;
     char label[512];
     va_list args;
     va_start(args, format);
     vsnprintf(label, sizeof(label), format, args);
     va_end(args);
+    if (list->failed) return &list->unused;
     if (list->count == list->capacity) {
         size_t capacity = list->capacity ? list->capacity * 2 : 16;
         wsap_dap_config *next = realloc(list->items, capacity * sizeof(*next));
         if (!next) {
             list->failed = true;
-            wsap_dap_config_clear(&unused);
-            return &unused;
+            return &list->unused;
         }
         list->items = next;
         list->capacity = capacity;
@@ -436,29 +448,35 @@ static bool python_test_at(const char *text, uint32_t line, char *out, size_t si
 {
     struct { size_t indent; bool function; char name[128]; } scopes[8];
     size_t depth = 0;
-    bool quoted = false, decorator = false;
+    bool quoted = false, decorator = false, past = false;
     const char *p = text;
-    for (uint32_t i = 0; *p && (i <= line || decorator); i++, p = next_line(p)) {
+    for (uint32_t i = 0; *p; p = next_line(p)) {
         size_t indent = strspn(p, " \t"), length = strcspn(p, "\n");
         const char *code = p + indent;
         bool skip = quoted || strchr("\r\n#)]}", *code);
-        for (const char *q = p; q + 2 < p + length; q++) {
-            if (strncmp(q, "\"\"\"", 3) && strncmp(q, "'''", 3)) continue;
+        for (size_t k = 0; k + 2 < length; k++) {
+            if (strncmp(p + k, "\"\"\"", 3) && strncmp(p + k, "'''", 3)) continue;
             quoted = !quoted;
-            q += 2;
+            k += 2;
         }
-        if (skip) continue;
-        while (depth && scopes[depth - 1].indent >= indent) depth--;
-        /* A decorator belongs to the definition below it. */
-        decorator = *code == '@';
-        if (!strncmp(code, "async ", 6)) code += 6;
-        bool function = !strncmp(code, "def ", 4);
-        if (!function && strncmp(code, "class ", 6)) continue;
-        if (depth == sizeof(scopes) / sizeof(*scopes)) break;
-        code += function ? 4 : 6;
-        if (!identifier(code, scopes[depth].name, sizeof(scopes[depth].name))) continue;
-        scopes[depth].indent = indent;
-        scopes[depth++].function = function;
+        if (i == line) past = true;
+        if (!skip) {
+            while (depth && scopes[depth - 1].indent >= indent) depth--;
+            /* A decorator belongs to the definition below it. */
+            decorator = *code == '@';
+            if (!strncmp(code, "async ", 6)) code += 6;
+            bool function = !strncmp(code, "def ", 4);
+            if (function || !strncmp(code, "class ", 6)) {
+                if (depth == sizeof(scopes) / sizeof(*scopes)) break;
+                code += function ? 4 : 6;
+                if (identifier(code, scopes[depth].name, sizeof(scopes[depth].name))) {
+                    scopes[depth].indent = indent;
+                    scopes[depth++].function = function;
+                }
+            }
+        }
+        if (past && !decorator) break;
+        if (!past) i++;
     }
     size_t used = 0;
     for (size_t i = 0; i < depth; i++) {
@@ -779,7 +797,8 @@ static bool js_test_at(const char *text, uint32_t line, struct js_test *test)
         const char *open = word && previous != '.' ? test_call(p, &suite) : NULL;
         if (open) {
             const char *name = open + 1 + strspn(open + 1, " \t\r\n"), *after = skip_literal(name, '(');
-            if (strchr("\"'`", *name) && after > name + 1 && count < sizeof(calls) / sizeof(*calls)) {
+            if (strchr("\"'`", *name) && after > name + 1 && after[-1] == *name &&
+                count < sizeof(calls) / sizeof(*calls)) {
                 calls[count].start = p;
                 calls[count].name = name;
                 calls[count].length = (size_t)(after - name) - 2;
@@ -896,13 +915,16 @@ static void add_node(struct list *list, const struct package *package, const cha
  * groups. Newer versions of Vitest separate them with " > " instead of spaces. */
 static void full_pattern(const struct js_test *test, enum js_runner runner, char *out, size_t size)
 {
+    if (!size) return;
     const char *separator = runner == VITEST ? "( > | )" : " ";
-    size_t length = (size_t)snprintf(out, size, runner == VITEST ? "^ ?" : "^");
+    int start = snprintf(out, size, runner == VITEST ? "^ ?" : "^");
+    if (start < 0 || (size_t)start >= size) return;
+    size_t length = (size_t)start;
     for (const char *p = test->pattern; *p; p++) {
         int n = *p == '\n' ? snprintf(out + length, size - length, "%s", separator)
                            : snprintf(out + length, size - length, "%c", *p);
+        if (n < 0 || (size_t)n >= size - length) return;
         length += (size_t)n;
-        if (length >= size) return;
     }
     snprintf(out + length, size - length, "%s", test->suite ? "( |$)" : "$");
 }
@@ -1016,8 +1038,13 @@ static int script_port(yyjson_val *scripts)
         const char *command = yyjson_get_str(yyjson_obj_get(scripts, names[i]));
         for (size_t j = 0; command && j < 2; j++) {
             const char *at = strstr(command, flags[j]);
-            int port = at ? atoi(at + strlen(flags[j]) + strspn(at + strlen(flags[j]), " =")) : 0;
-            if (port > 0 && port <= UINT16_MAX) return port;
+            if (!at) continue;
+            const char *num = at + strlen(flags[j]);
+            num += strspn(num, " =");
+            char *end = NULL;
+            errno = 0;
+            long port = strtol(num, &end, 10);
+            if (end != num && errno == 0 && port > 0 && port <= UINT16_MAX) return (int)port;
         }
     }
     return 0;
@@ -1143,10 +1170,14 @@ static bool builds_file(yyjson_val *target, const char *path)
 {
     size_t i, j, groups, files;
     yyjson_val *group, *file;
-    if (!path) return false;
-    yyjson_arr_foreach(yyjson_obj_get(target, "target_sources"), i, groups, group)
-        yyjson_arr_foreach(yyjson_obj_get(group, "sources"), j, files, file)
+    yyjson_val *target_sources = yyjson_obj_get(target, "target_sources");
+    if (!path || !yyjson_is_arr(target_sources)) return false;
+    yyjson_arr_foreach(target_sources, i, groups, group) {
+        yyjson_val *sources = yyjson_obj_get(group, "sources");
+        if (!yyjson_is_arr(sources)) continue;
+        yyjson_arr_foreach(sources, j, files, file)
             if (yyjson_equals_str(file, path)) return true;
+    }
     return false;
 }
 
@@ -1156,12 +1187,15 @@ static bool meson_has_symbols(const char *dir)
     char path[PATH_MAX];
     char *text = join(path, dir, "meson-info/intro-buildoptions.json") ? read_text(path, MAX_TARGETS) : NULL;
     yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
     bool symbols = false;
-    size_t i, n;
-    yyjson_val *option;
-    yyjson_arr_foreach(yyjson_doc_get_root(doc), i, n, option)
-        if (yyjson_equals_str(yyjson_obj_get(option, "name"), "debug"))
-            symbols = yyjson_is_true(yyjson_obj_get(option, "value"));
+    if (yyjson_is_arr(root)) {
+        size_t i, n;
+        yyjson_val *option;
+        yyjson_arr_foreach(root, i, n, option)
+            if (yyjson_equals_str(yyjson_obj_get(option, "name"), "debug"))
+                symbols = yyjson_is_true(yyjson_obj_get(option, "value"));
+    }
     yyjson_doc_free(doc);
     free(text);
     return symbols;
@@ -1182,13 +1216,16 @@ static void add_meson(struct list *list, const struct wsap_debug_context *contex
         free(text);
         if (!folder.targets) continue;
         size_t at = meson_has_symbols(folder.dir) ? symbols++ : count;
-        memmove(&folders[at + 1], &folders[at], (count++ - at) * sizeof(*folders));
+        if (at < count) memmove(&folders[at + 1], &folders[at], (count - at) * sizeof(*folders));
+        count++;
         folders[at] = folder;
     }
     for (size_t pass = 0; pass < 3 * count; pass++) {
         const char *dir = folders[pass % count].dir;
+        yyjson_val *root = yyjson_doc_get_root(folders[pass % count].targets);
+        if (!yyjson_is_arr(root)) continue;
         yyjson_val *item;
-        yyjson_arr_foreach(yyjson_doc_get_root(folders[pass % count].targets), i, n, item) {
+        yyjson_arr_foreach(root, i, n, item) {
             const char *name = yyjson_get_str(yyjson_obj_get(item, "name"));
             const char *output = yyjson_get_str(yyjson_arr_get_first(yyjson_obj_get(item, "filename")));
             if (list->count >= limit) break;
@@ -1327,10 +1364,12 @@ static bool go_main(const char *text)
 static bool go_test_at(const char *text, uint32_t line, char *out, size_t size)
 {
     bool found = false;
-    for (uint32_t i = 0; *text && i <= line; i++, text = next_line(text)) {
+    for (uint32_t i = 0; *text; text = next_line(text)) {
         if (!strncmp(text, "func ", 5))
             found = !strncmp(text + 5, "Test", 4) && identifier(text + 5, out, size);
         else if (*text == '}' && i < line) found = false;
+        if (i == line) break;
+        i++;
     }
     return found;
 }

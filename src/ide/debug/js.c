@@ -13,6 +13,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 
 #define JS_DEBUG_VERSION "1.151.0"
@@ -44,16 +45,17 @@ static char *nvm_node(const char *home)
     const char *custom = getenv("NVM_DIR");
     int n = custom && *custom ? snprintf(folder, sizeof(folder), "%s/versions/node", custom)
                               : snprintf(folder, sizeof(folder), "%s/.nvm/versions/node", home);
-    DIR *stream = n > 0 && n < PATH_MAX ? opendir(folder) : NULL;
+    DIR *stream = n > 0 && n < (int)sizeof(folder) ? opendir(folder) : NULL;
     struct dirent *entry;
-    long best = -1;
+    int64_t best = -1;
     char *found = NULL;
     while (stream && (entry = readdir(stream))) {
         int major, minor, patch;
         if (sscanf(entry->d_name, "v%d.%d.%d", &major, &minor, &patch) != 3) continue;
-        long version = (major * 1000L + minor) * 1000 + patch;
-        snprintf(path, sizeof(path), "%s/%s/bin/node", folder, entry->d_name);
-        if (version <= best || !wsap_program_file(path)) continue;
+        if (major < 0 || major > 1000000 || minor < 0 || minor >= 1000 || patch < 0 || patch >= 1000) continue;
+        int64_t version = ((int64_t)major * 1000 + minor) * 1000 + patch;
+        int len = snprintf(path, sizeof(path), "%s/%s/bin/node", folder, entry->d_name);
+        if (len <= 0 || len >= (int)sizeof(path) || version <= best || !wsap_program_file(path)) continue;
         best = version;
         free(found);
         found = strdup(path);
@@ -88,6 +90,7 @@ char *wsap_node_program(void)
 
 char *wsap_node_environment(const char *program)
 {
+    if (!program) return NULL;
     const char *path = getenv("PATH"), *slash = strrchr(program, '/');
 #ifdef _WIN32
     const char *other = strrchr(program, '\\');
@@ -95,6 +98,7 @@ char *wsap_node_environment(const char *program)
 #endif
     if (!slash) return NULL;
     size_t length = (size_t)(slash - program);
+    if (length > INT_MAX) return NULL;
     for (const char *entry = path; entry && *entry;) {
         size_t n = strcspn(entry, WSAP_PATH_SEPARATOR);
         if (n == length && !strncmp(entry, program, n)) return NULL;
@@ -126,6 +130,7 @@ bool wsap_node_process(int pid)
 
 bool wsap_node_open_inspector(struct wsap_node_inspector *inspector, int pid)
 {
+    if (!inspector || pid <= 0) return false;
     *inspector = (struct wsap_node_inspector){.pid = pid};
     if (!wsap_node_process(pid)) return false;
     inspector->count = wsap_process_ports(pid, inspector->ports, sizeof(inspector->ports) / sizeof(*inspector->ports));
@@ -145,6 +150,7 @@ bool wsap_node_open_inspector(struct wsap_node_inspector *inspector, int pid)
 
 int wsap_node_inspector_port(const struct wsap_node_inspector *inspector)
 {
+    if (!inspector || inspector->pid <= 0) return 0;
     uint16_t ports[32];
     size_t count = wsap_process_ports(inspector->pid, ports, sizeof(ports) / sizeof(*ports));
     for (size_t i = 0; i < count; i++) {
@@ -264,6 +270,7 @@ struct wsap_install *wsap_js_debug_install(void)
 
 struct wsap_install *wsap_install_start(const char *url, const char *sha256, const char *folder, const char *target)
 {
+    if (!url || !sha256 || !folder || !target) return NULL;
     struct wsap_install *install = calloc(1, sizeof(*install));
     if (!install) return NULL;
     install->child = (struct wsap_process){.in = WSAP_NO_PIPE, .out = WSAP_NO_PIPE, .err = WSAP_NO_PIPE};
@@ -275,7 +282,7 @@ struct wsap_install *wsap_install_start(const char *url, const char *sha256, con
         "--connect-timeout", "10", "--max-time", "120", "--", (char *)url, NULL,
     };
     int n = snprintf(install->stage, sizeof(install->stage), "%s.%d.part", target, (int)getpid());
-    if (!install->folder || !install->target || n >= (int)sizeof(install->stage) ||
+    if (!install->folder || !install->target || n < 0 || n >= (int)sizeof(install->stage) ||
         !wsap_process_start(&install->child, &(struct wsap_spawn){.argv = command, .output = true})) {
         wsap_install_free(install);
         return NULL;
@@ -293,7 +300,8 @@ static const char *unpack(struct wsap_install *install)
     (void)wsap_project_remove_tree(install->stage);
     install->staged = true;
     FILE *file = join(path, install->stage, "archive.tar.gz") && wsap_config_prepare_path(path) ? fopen(path, "wb") : NULL;
-    bool written = file && fwrite(install->archive.data, 1, install->archive.size, file) == install->archive.size;
+    bool written = file && (!install->archive.size ||
+                            (install->archive.data && fwrite(install->archive.data, 1, install->archive.size, file) == install->archive.size));
     if (file && fclose(file)) written = false;
     if (!written) return "Could not write to the data folder.";
     char *command[] = {"tar", "-xzf", "archive.tar.gz", NULL};
@@ -313,6 +321,7 @@ static const char *move_to_target(struct wsap_install *install)
 
 enum wsap_install_state wsap_install_poll(struct wsap_install *install, const char **error)
 {
+    if (!install || !error) return WSAP_INSTALL_FAILED;
     *error = install->error;
     if (install->state != WSAP_INSTALL_RUNNING) return install->state;
     for (int i = 0; i < 64 && install->child.out != WSAP_NO_PIPE; i++) {
