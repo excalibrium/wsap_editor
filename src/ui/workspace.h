@@ -336,6 +336,7 @@ typedef struct wsap_dock_terminal {
     wsap_terminal_view *view;
     char title[64];
     uint64_t run_source_tab; /* Nonzero for a file run in this terminal. */
+    bool debug_build;        /* Ran the build step of a debug configuration. */
     struct wsap_term *split_term;
     wsap_terminal_view *split_view;
     wsap_split_dir split_dir;
@@ -483,6 +484,9 @@ typedef struct wsap_ide {
     char *python_venv_active;
     struct wsap_vim_register *vim_register; /* Shared by all editors. */
     wsap_dap_client *dap;
+    wsap_dap_config *debug_suggestions;
+    size_t debug_suggestion_count;
+    struct wsap_debug_build *debug_build; /* A launch that waits for its build step, or NULL. */
     wsap_task_list tasks;
     struct wsap_checker *checker;
     struct wsap_pytest *tests;

@@ -35,6 +35,21 @@ typedef struct wsap_dap_config {
     size_t env_count;
     char *cwd;
     int attach_pid;
+    /* JSON object of keys that only the adapter knows, such as "module". Can be NULL. */
+    char *options;
+    /* Command that has to succeed before the launch, or the label of a task. The client
+     * ignores it, so the caller has to run it first. */
+    char **build;
+    size_t build_count;
+    bool build_is_task;
+    /* Shown to the user: the file that contains the configuration, or a language. */
+    char *source;
+    /* adapter is a Python interpreter that runs debugpy. */
+    bool python;
+    /* The adapter prints the address of a TCP port and speaks the protocol there. */
+    bool listens;
+    /* Part of the client's configuration list. A rerun looks for the current version there. */
+    bool registered;
 } wsap_dap_config;
 
 /* Thread entry returned by the DAP threads request. */
@@ -112,14 +127,25 @@ void wsap_dap_destroy(wsap_dap_client *client);
 
 /* Loads launch configurations from <root_dir>/.wsap/debug.json or
  * <root_dir>/.zed/debug.json. Relative working directories resolve against
- * root_dir, which is also the default. Release *out_configs with wsap_dap_configs_free.
+ * root_dir, which is also the default. Replaces variables such as $ZED_WORKTREE_ROOT, and
+ * $ZED_FILE if file is not NULL. Release *out_configs with wsap_dap_configs_free.
  * Returns true with no configurations when neither file exists. If a file is invalid,
  * returns false and writes a message with its name and line to error. */
-bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
+bool wsap_dap_load_configs(const char *root_dir, const char *file, wsap_dap_config **out_configs,
                            size_t *out_count, char *error, size_t error_size);
 
 /* Releases an array of launch configurations returned by wsap_dap_load_configs. */
 void wsap_dap_configs_free(wsap_dap_config *configs, size_t count);
+
+/* Copies all strings and lists of src to dst. Release dst with wsap_dap_config_clear. */
+bool wsap_dap_config_copy(wsap_dap_config *dst, const wsap_dap_config *src);
+
+/* Releases the contents of one configuration and resets it to zero. */
+void wsap_dap_config_clear(wsap_dap_config *config);
+
+/* Returns config as an indented entry for debug.json, or NULL on allocation failure.
+ * Paths below root start with $ZED_WORKTREE_ROOT. The caller frees the result. */
+char *wsap_dap_config_json(const wsap_dap_config *config, const char *root);
 
 /* Copies config into client's launch configuration list (for example from a new
  * process modal). Returns true on success. */
@@ -132,6 +158,10 @@ void wsap_dap_clear_configs(wsap_dap_client *client);
 /* Starts the registered launch at index. Returns false if the index is invalid
  * or the adapter cannot start. Reruns require a matching registered launch. */
 bool wsap_dap_start_config(wsap_dap_client *client, size_t index);
+
+/* Starts the adapter of config and launches the program or attaches to it. Copies config,
+ * which can be part of client. Returns false if the adapter cannot start. */
+bool wsap_dap_launch(wsap_dap_client *client, const wsap_dap_config *config);
 
 /* Returns the number of launch configurations registered on client. */
 size_t wsap_dap_config_count(const wsap_dap_client *client);
@@ -185,8 +215,12 @@ bool wsap_dap_start(wsap_dap_client *client, const char *adapter_cmd,
 bool wsap_dap_start_python(wsap_dap_client *client, const char *interpreter,
                            const char *program, const char *cwd);
 
-/* Returns the last direct Python launch, or NULL for other launch types. */
-const wsap_dap_config *wsap_dap_python_launch(const wsap_dap_client *client);
+/* Returns the last launch if it did not use a registered configuration, or NULL. */
+const wsap_dap_config *wsap_dap_direct_launch(const wsap_dap_client *client);
+
+/* Returns the configuration that a rerun uses: the last direct launch, or the current version
+ * of the last registered one. Returns NULL if there is none or if it was removed. */
+const wsap_dap_config *wsap_dap_rerun_config(const wsap_dap_client *client);
 
 /* Source breakpoints owned by an editor document. */
 struct wsap_breakpoints;

@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ui/modals.h"
+#include "ui/debug.h"
 #include "platform/path.h"
 #include "ui/scrollbar.h"
 
@@ -170,7 +171,7 @@ typedef struct wsap_modal_extra {
     wsap_picker_list *picker_list;
     wui_tk_widget *symbol_preview;
     wui_tk_button *preview_button;
-    wui_tk_button *split_button;
+    wui_tk_button *split_button, *edit_button;
     bool preview_open;
 
     /* Persistent incremental scoring & bitmask state (survives across refreshes). */
@@ -237,7 +238,7 @@ static void modal_extra_clear_widgets(wsap_modal_extra *ex)
     ex->picker_list = NULL;
     ex->symbol_preview = NULL;
     ex->preview_button = NULL;
-    ex->split_button = NULL;
+    ex->split_button = ex->edit_button = NULL;
 }
 
 static void modal_extra_reset_state(wsap_modal_extra *ex)
@@ -2138,24 +2139,19 @@ static void append_outline_symbols(struct wsap_syntax *syn, const char *path, si
     free(syms);
 }
 
-static void populate_dap_configs(const wsap_ide *ide, wsap_picker_entry **items,
+static void populate_dap_configs(wsap_ide *ide, wsap_picker_entry **items,
                                  size_t *count, size_t *cap)
 {
     if (!ide || !ide->dap) return;
-    size_t n = wsap_dap_config_count(ide->dap);
-    for (size_t i = 0u; i < n; i++) {
-        const wsap_dap_config *cfg = wsap_dap_config_get(ide->dap, i);
-        if (!cfg) continue;
+    wsap_debug_refresh_suggestions(ide);
+    const wsap_dap_config *cfg;
+    for (size_t i = 0u; (cfg = wsap_debug_item(ide, i)); i++) {
         const char *label = (cfg->label && cfg->label[0])
             ? cfg->label
             : (cfg->program && cfg->program[0] ? cfg->program : "Debug Session");
-        char detail[256];
-        snprintf(detail, sizeof(detail), "%s  %s",
-                 cfg->request ? cfg->request : "launch",
-                 cfg->adapter ? cfg->adapter : "");
         char payload[32];
         snprintf(payload, sizeof(payload), "%zu", i);
-        picker_push(items, count, cap, label, detail, payload, (int)i);
+        picker_push(items, count, cap, label, cfg->source ? cfg->source : "", payload, (int)i);
     }
 }
 
@@ -2223,7 +2219,7 @@ static void modal_placeholder_for(const wsap_ide *ide, char *out, size_t cap)
     case WSAP_MODAL_NEW_PROCESS:
         if (ide->new_process_tab == 0) snprintf(out, cap, "Command to launch...");
         else if (ide->new_process_tab == 1) snprintf(out, cap, "Process ID (PID) to attach...");
-        else if (ide->new_process_tab == 2) snprintf(out, cap, "Filter debug configurations...");
+        else if (ide->new_process_tab == 2) snprintf(out, cap, "Find a program, test, or debug configuration...");
         else snprintf(out, cap, "Filter tasks...");
         break;
     case WSAP_MODAL_PROMPT:
@@ -4949,17 +4945,6 @@ static bool confirm_prompt(wsap_ide *ide, char *val)
     }
 }
 
-static bool confirm_debug_config(wsap_ide *ide, size_t idx)
-{
-    if (wsap_dap_start_config(ide->dap, idx)) {
-        wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
-        wsap_ide_show_toast(ide, "Debug session started", NULL);
-        return true;
-    }
-    wsap_ide_show_toast(ide, "Failed to start debug session", NULL);
-    return false;
-}
-
 static bool apply_settings_profile(wsap_ide *ide, const char *name)
 {
     const wsap_settings_profile *profile = NULL;
@@ -5536,7 +5521,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_DEBUG_SESSIONS: {
         size_t idx = 0u;
         if (parse_size_arg(payload, &idx)) {
-            ok = confirm_debug_config(ide, idx);
+            ok = secondary ? wsap_debug_edit_item(ide, idx) : wsap_debug_start_item(ide, idx);
         }
         break;
     }
@@ -5568,7 +5553,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_NEW_PROCESS: {
         size_t idx = 0u;
         if (parse_size_arg(payload, &idx)) {
-            if (np_tab == 2) ok = confirm_debug_config(ide, idx);
+            if (np_tab == 2) ok = secondary ? wsap_debug_edit_item(ide, idx) : wsap_debug_start_item(ide, idx);
             else if (np_tab == 3) ok = wsap_ide_run_task(ide, idx);
         }
         break;
@@ -6082,7 +6067,7 @@ static void add_search_modes(wsap_ide *ide)
     }
 }
 
-static void open_picker_file_beside(wui_tk_button *button, void *data)
+static void confirm_picker_secondary(wui_tk_button *button, void *data)
 {
     (void)button;
     wsap_modals_confirm(data, true);
@@ -6187,10 +6172,15 @@ static void ensure_picker_ui(wsap_ide *ide)
                                                "Preview", PICKER_PREVIEW_KEY);
             if (ex->preview_button) wui_tk_button_on_click(ex->preview_button, toggle_picker_preview, ide);
         }
+        if (ide->modal_kind == WSAP_MODAL_NEW_PROCESS || ide->modal_kind == WSAP_MODAL_DEBUG_SESSIONS) {
+            ex->edit_button = picker_action(ide, footer, WSAP_ICON_EDIT, "Edit in debug.json  " PICKER_SPLIT_KEY,
+                                            "Edit in debug.json", PICKER_SPLIT_KEY);
+            if (ex->edit_button) wui_tk_button_on_click(ex->edit_button, confirm_picker_secondary, ide);
+        }
         if (wsap_modal_lists_files(ide->modal_kind)) {
             ex->split_button = picker_action(ide, footer, WSAP_ICON_SPLIT, "Open to Side  " PICKER_SPLIT_KEY,
                                              "Open to Side", PICKER_SPLIT_KEY);
-            if (ex->split_button) wui_tk_button_on_click(ex->split_button, open_picker_file_beside, ide);
+            if (ex->split_button) wui_tk_button_on_click(ex->split_button, confirm_picker_secondary, ide);
         }
         if (ide->modal_kind != WSAP_MODAL_PROJECT_SYMBOLS) {
             if (ex->preview_button) {
@@ -6271,6 +6261,12 @@ void wsap_modals_refresh(wsap_ide *ide)
             if (ex->preview_button)
                 wui_tk_widget_set_class(wui_tk_button_widget(ex->preview_button),
                                         preview ? "ide-picker-toggle active" : "ide-picker-toggle");
+        }
+        if (ex && ex->edit_button) {
+            wui_tk_widget *action = wui_tk_button_widget(ex->edit_button);
+            wui_tk_widget_set_disabled(action, !visible);
+            wui_tk_widget_set_hidden(action->parent, ide->modal_kind == WSAP_MODAL_NEW_PROCESS &&
+                                                     ide->new_process_tab != 2);
         }
         if (ex && ex->split_button)
             wui_tk_widget_set_disabled(wui_tk_button_widget(ex->split_button), !visible);

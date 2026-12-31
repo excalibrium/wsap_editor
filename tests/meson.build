@@ -39,6 +39,7 @@ endforeach
 ide_test_src = files(
     'ide/action_coverage_test.c',
     'ide/dap_test.c',
+    'ide/debug_config_test.c',
     'ide/diff_test.c',
     'ide/git_test.c',
     'ide/icon_pack_test.c',
@@ -87,6 +88,7 @@ test('terminal_test', terminal_test)
 ui_test_src = files(
     'ui/buffer_search_test.c',
     'ui/chrome_test.c',
+    'ui/debug_test.c',
     'ui/diff_view_test.c',
     'ui/dispatch_test.c',
     'ui/dnd_test.c',

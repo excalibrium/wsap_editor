@@ -110,7 +110,7 @@ static void test_debugger(wsap_ide *ide, const char *root)
     assert(ide->modal_kind == WSAP_MODAL_PROMPT && wsap_modals_confirm(ide, false));
     assert(wsap_settings_is_path_trusted(&ide->settings, root));
     assert(wsap_dap_get_state(ide->dap) == WSAP_DAP_STARTING);
-    assert(!strcmp(wsap_dap_python_launch(ide->dap)->cwd, root));
+    assert(!strcmp(wsap_dap_direct_launch(ide->dap)->cwd, root));
     for (unsigned i = 0; find_variable(ide, "items") == SIZE_MAX || !wsap_dap_watch_result(ide->dap, 0); ++i)
         tick(ide, i);
     assert(!strcmp(wsap_dap_watch_result(ide->dap, 0), "22"));

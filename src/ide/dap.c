@@ -14,6 +14,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -45,12 +46,13 @@ typedef struct watch {
     int64_t seq;
 } watch;
 
-/* One DAP connection. The main session uses the pipes of the adapter process. An adapter
- * can request one more session for each process that the debuggee starts. */
+/* One DAP connection. The main session uses the pipes of the adapter process, unless the
+ * adapter listens on a port. An adapter can request one more session for each process that
+ * the debuggee starts. */
 typedef struct session {
     struct session *next;
     wsap_pipe *in, *out;
-    /* The connection of a child session. in and out of the main session point to its pipes. */
+    /* The connection of a session that does not use the pipes of the adapter process. */
     wsap_pipe streams[2];
     /* JSON arguments of the attach request, or NULL for the main session. */
     char *attach;
@@ -84,8 +86,6 @@ struct wsap_dap_client {
 
     wsap_dap_config last_launch;
     bool has_last_launch;
-    bool launched_from_config;
-    bool python;
     bool inspector_changed;
     /* The last resumption was a step, which returns to the same session. */
     bool stepping;
@@ -181,8 +181,9 @@ static void bb_consume(bytebuf *bb, size_t n)
     bb->data[bb->len] = '\0';
 }
 
-static void free_config_fields(wsap_dap_config *cfg)
+void wsap_dap_config_clear(wsap_dap_config *cfg)
 {
+    if (!cfg) return;
     free(cfg->label);
     free(cfg->adapter);
     for (size_t i = 0; i < cfg->adapter_arg_count; i++)
@@ -199,6 +200,11 @@ static void free_config_fields(wsap_dap_config *cfg)
     }
     free(cfg->env);
     free(cfg->cwd);
+    free(cfg->options);
+    for (size_t i = 0; i < cfg->build_count; i++)
+        free(cfg->build[i]);
+    free(cfg->build);
+    free(cfg->source);
     memset(cfg, 0, sizeof(*cfg));
 }
 
@@ -241,7 +247,7 @@ static bool copy_env(wsap_dap_config *dst, const wsap_dap_config *src)
     return true;
 }
 
-static bool clone_config(wsap_dap_config *dst, const wsap_dap_config *src)
+bool wsap_dap_config_copy(wsap_dap_config *dst, const wsap_dap_config *src)
 {
     memset(dst, 0, sizeof(*dst));
     dst->label = dup_str(src->label ? src->label : "");
@@ -249,16 +255,24 @@ static bool clone_config(wsap_dap_config *dst, const wsap_dap_config *src)
     dst->request = dup_str(src->request ? src->request : "launch");
     dst->program = dup_str(src->program ? src->program : "");
     dst->cwd = src->cwd ? dup_str(src->cwd) : NULL;
+    dst->options = dup_str(src->options);
+    dst->source = dup_str(src->source);
     dst->attach_pid = src->attach_pid;
+    dst->build_is_task = src->build_is_task;
+    dst->python = src->python;
+    dst->listens = src->listens;
+    dst->registered = src->registered;
     if (!dst->label || !dst->adapter || !dst->request || !dst->program ||
-        (src->cwd && !dst->cwd) ||
+        (src->cwd && !dst->cwd) || (src->options && !dst->options) || (src->source && !dst->source) ||
         !copy_str_list((const char *const *)src->adapter_args,
                        src->adapter_arg_count,
                        &dst->adapter_args, &dst->adapter_arg_count) ||
         !copy_str_list((const char *const *)src->args,
                        src->arg_count, &dst->args, &dst->arg_count) ||
+        !copy_str_list((const char *const *)src->build,
+                       src->build_count, &dst->build, &dst->build_count) ||
         !copy_env(dst, src)) {
-        free_config_fields(dst);
+        wsap_dap_config_clear(dst);
         return false;
     }
     return true;
@@ -447,6 +461,10 @@ static void close_process(wsap_dap_client *c)
         free_session(s);
     }
     session *s = c->focus = &c->main;
+    wsap_pipe_close(&s->streams[0]);
+    wsap_pipe_close(&s->streams[1]);
+    s->in = &c->child.in;
+    s->out = &c->child.out;
     s->in_buf.len = 0;
     s->out_buf.len = 0;
     s->out_pos = 0;
@@ -462,7 +480,8 @@ wsap_dap_client *wsap_dap_create(const wsap_dap_callbacks *callbacks)
         return NULL;
     c->state = WSAP_DAP_IDLE;
     c->child.in = c->child.out = c->child.err = WSAP_NO_PIPE;
-    c->main = (session){.in = &c->child.in, .out = &c->child.out, .next_seq = 1};
+    c->main = (session){.in = &c->child.in, .out = &c->child.out,
+                        .streams = {WSAP_NO_PIPE, WSAP_NO_PIPE}, .next_seq = 1};
     c->focus = &c->main;
     c->frame_id = -1;
     if (callbacks)
@@ -476,7 +495,7 @@ void wsap_dap_destroy(wsap_dap_client *c)
         return;
     c->callbacks = (wsap_dap_callbacks){0};
     wsap_dap_stop(c);
-    free_config_fields(&c->last_launch);
+    wsap_dap_config_clear(&c->last_launch);
     wsap_dap_configs_free(c->configs, c->config_count);
     clear_stop(c);
     for (size_t i = 0; i < c->watch_count; i++)
@@ -564,7 +583,128 @@ static bool parse_env(yyjson_val *env, wsap_dap_config *cfg)
     return true;
 }
 
-bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
+/* Returns the value of a variable in debug.json as an owned string, or NULL. */
+static char *variable_value(const char *name, size_t length, const char *root, const char *file)
+{
+    char path[PATH_MAX];
+    const char *relative = file ? file : "";
+    size_t root_length = strlen(root);
+    if (!strncmp(relative, root, root_length) && relative[root_length] == '/') relative += root_length + 1;
+#define IS(text) (length == sizeof(text) - 1 && !memcmp(name, text, length))
+    if (IS("WORKTREE_ROOT")) return dup_str(root);
+    if (!file) return NULL;
+    if (IS("FILE")) return dup_str(file);
+    if (IS("RELATIVE_FILE")) return dup_str(relative);
+    const char *slash = strrchr(file, '/');
+    if (IS("FILENAME")) return dup_str(slash ? slash + 1 : file);
+    bool directory = IS("DIRNAME"), stem = IS("STEM");
+    if (!directory && !stem && !IS("RELATIVE_DIR")) return NULL;
+#undef IS
+    if (snprintf(path, sizeof(path), "%s", stem ? slash ? slash + 1 : file : directory ? file : relative) >=
+        (int)sizeof(path)) return NULL;
+    char *end = strrchr(path, stem ? '.' : '/');
+    if (end) *end = '\0';
+    else if (!stem) *path = '\0';
+    return dup_str(path);
+}
+
+/* Replaces $ZED_NAME, ${ZED_NAME}, and ${ZED_NAME:default} inside the strings of a JSON text.
+ * Leaves a variable without a value as it is. Takes ownership of raw. */
+static char *expand_variables(char *raw, size_t *length, const char *root, const char *file)
+{
+    if (!strstr(raw, "$ZED_") && !strstr(raw, "${ZED_")) return raw;
+    bytebuf out = {0};
+    bool ok = true;
+    for (const char *p = raw; ok && *p;) {
+        bool braces = !strncmp(p, "${ZED_", 6);
+        if (!braces && strncmp(p, "$ZED_", 5)) {
+            size_t plain = 1 + strcspn(p + 1, "$");
+            ok = bb_append(&out, p, plain);
+            p += plain;
+            continue;
+        }
+        const char *name = p + (braces ? 6 : 5), *end = name;
+        while (isalnum((unsigned char)*end) || *end == '_') end++;
+        char *value = variable_value(name, (size_t)(end - name), root, file);
+        const char *next = end;
+        if (braces) {
+            next += strcspn(next, "}\"");
+            if (*next != '}') next = NULL;
+            else if (!value && *end == ':') value = strndup(end + 1, (size_t)(next - end - 1));
+            if (next) next++;
+        }
+        if (!value || !next) {
+            ok = bb_append(&out, p, (size_t)(end - p));
+            p = end;
+        } else {
+            for (const char *c = value; ok && *c; c++) {
+                if (*c == '"' || *c == '\\') ok = bb_append(&out, "\\", 1);
+                ok = ok && bb_append(&out, c, 1);
+            }
+            p = next;
+        }
+        free(value);
+    }
+    free(raw);
+    if (!ok) {
+        free(out.data);
+        return NULL;
+    }
+    *length = out.len;
+    return out.data;
+}
+
+/* The editor handles these keys. The adapter receives all others unchanged. */
+static bool own_key(const char *key)
+{
+    static const char *const keys[] = {
+        "label", "name", "adapter", "adapterArgs", "request", "program", "args", "env", "cwd", "processId", "build",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (!strcmp(key, keys[i])) return true;
+    return false;
+}
+
+static bool parse_options(yyjson_val *object, wsap_dap_config *cfg)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *options = yyjson_mut_obj(doc), *name, *copy;
+    size_t i, max;
+    yyjson_val *key, *value;
+    bool ok = options != NULL;
+    yyjson_mut_doc_set_root(doc, options);
+    yyjson_obj_foreach(object, i, max, key, value) {
+        if (own_key(yyjson_get_str(key))) continue;
+        name = yyjson_val_mut_copy(doc, key);
+        copy = yyjson_val_mut_copy(doc, value);
+        ok = ok && name && copy && yyjson_mut_obj_add(options, name, copy);
+    }
+    if (ok && yyjson_mut_obj_size(options)) ok = (cfg->options = yyjson_mut_write(doc, 0, NULL)) != NULL;
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+/* Zed writes the build step as the label of a task or as an object with a command. */
+static bool parse_build(yyjson_val *build, wsap_dap_config *cfg)
+{
+    const char *command = yyjson_get_str(yyjson_is_str(build) ? build : yyjson_obj_get(build, "command"));
+    if (!command) return true;
+    cfg->build_is_task = yyjson_is_str(build);
+    char **args = NULL;
+    size_t count = 0;
+    (void)parse_json_str_array(yyjson_obj_get(build, "args"), &args, &count);
+    cfg->build = calloc(count + 1, sizeof(*cfg->build));
+    if (cfg->build && (cfg->build[0] = dup_str(command))) {
+        cfg->build_count = count + 1;
+        for (size_t i = 0; i < count; i++) cfg->build[i + 1] = args[i];
+    } else {
+        for (size_t i = 0; i < count; i++) free(args[i]);
+    }
+    free(args);
+    return cfg->build_count != 0;
+}
+
+bool wsap_dap_load_configs(const char *root_dir, const char *file, wsap_dap_config **out_configs,
                            size_t *out_count, char *error, size_t error_size)
 {
     if (!root_dir || !out_configs || !out_count)
@@ -589,6 +729,9 @@ bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
     }
     if (!raw)
         return true;
+    raw = expand_variables(raw, &raw_len, root_dir, file);
+    if (!raw)
+        return false;
 
     yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS;
     yyjson_read_err invalid;
@@ -630,7 +773,9 @@ bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
             cfg->request = dup_json_str(yyjson_obj_get(cv, "request"));
             cfg->program = dup_json_str(yyjson_obj_get(cv, "program"));
             cfg->cwd = wsap_project_resolve_path(root_dir, yyjson_get_str(yyjson_obj_get(cv, "cwd")));
-            if (!cfg->cwd || !parse_env(yyjson_obj_get(cv, "env"), cfg)) {
+            cfg->source = dup_str(name);
+            if (!cfg->cwd || !cfg->source || !parse_env(yyjson_obj_get(cv, "env"), cfg) ||
+                !parse_options(cv, cfg) || !parse_build(yyjson_obj_get(cv, "build"), cfg)) {
                 wsap_dap_configs_free(cfgs, count);
                 yyjson_doc_free(doc);
                 return false;
@@ -655,8 +800,73 @@ void wsap_dap_configs_free(wsap_dap_config *configs, size_t count)
     if (!configs)
         return;
     for (size_t i = 0; i < count; i++)
-        free_config_fields(&configs[i]);
+        wsap_dap_config_clear(&configs[i]);
     free(configs);
+}
+
+/* Adds a path that stays valid when the project folder moves. */
+static bool add_path(yyjson_mut_doc *doc, yyjson_mut_val *object, const char *key, const char *path, const char *root)
+{
+    static const char variable[] = "$ZED_WORKTREE_ROOT";
+    size_t length = strlen(root);
+    if (strncmp(path, root, length) || (path[length] && path[length] != '/'))
+        return yyjson_mut_obj_add_strcpy(doc, object, key, path);
+    size_t size = sizeof(variable) + strlen(path + length);
+    char *text = malloc(size);
+    if (!text) return false;
+    snprintf(text, size, "%s%s", variable, path + length);
+    bool ok = yyjson_mut_obj_add_strcpy(doc, object, key, text);
+    free(text);
+    return ok;
+}
+
+static bool add_strings(yyjson_mut_doc *doc, yyjson_mut_val *object, const char *key, char *const *items, size_t count)
+{
+    if (!count) return true;
+    yyjson_mut_val *list = yyjson_mut_obj_add_arr(doc, object, key);
+    for (size_t i = 0; i < count; i++)
+        if (!yyjson_mut_arr_add_str(doc, list, items[i])) return false;
+    return list != NULL;
+}
+
+char *wsap_dap_config_json(const wsap_dap_config *cfg, const char *root)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *object = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, object);
+    bool ok = object && yyjson_mut_obj_add_str(doc, object, "label", cfg->label) &&
+              yyjson_mut_obj_add_str(doc, object, "adapter", cfg->adapter) &&
+              add_strings(doc, object, "adapterArgs", cfg->adapter_args, cfg->adapter_arg_count) &&
+              yyjson_mut_obj_add_str(doc, object, "request", cfg->request ? cfg->request : "launch");
+    if (cfg->build_count && cfg->build_is_task) {
+        ok = ok && yyjson_mut_obj_add_str(doc, object, "build", cfg->build[0]);
+    } else if (cfg->build_count) {
+        yyjson_mut_val *build = yyjson_mut_obj_add_obj(doc, object, "build");
+        ok = ok && yyjson_mut_obj_add_str(doc, build, "command", cfg->build[0]) &&
+             add_strings(doc, build, "args", cfg->build + 1, cfg->build_count - 1);
+    }
+    if (cfg->program && *cfg->program) ok = ok && add_path(doc, object, "program", cfg->program, root);
+    if (cfg->options) {
+        yyjson_doc *options = yyjson_read(cfg->options, strlen(cfg->options), 0);
+        size_t i, max;
+        yyjson_val *key, *value;
+        ok = ok && options;
+        yyjson_obj_foreach(yyjson_doc_get_root(options), i, max, key, value)
+            ok = ok && yyjson_mut_obj_add(object, yyjson_val_mut_copy(doc, key), yyjson_val_mut_copy(doc, value));
+        yyjson_doc_free(options);
+    }
+    ok = ok && add_strings(doc, object, "args", cfg->args, cfg->arg_count);
+    if (cfg->env_count) {
+        yyjson_mut_val *env = yyjson_mut_obj_add_obj(doc, object, "env");
+        for (size_t i = 0; i < cfg->env_count; i++)
+            ok = ok && (cfg->env[i].value ? yyjson_mut_obj_add_str(doc, env, cfg->env[i].name, cfg->env[i].value)
+                                          : yyjson_mut_obj_add_null(doc, env, cfg->env[i].name));
+    }
+    if (cfg->attach_pid > 0) ok = ok && yyjson_mut_obj_add_int(doc, object, "processId", cfg->attach_pid);
+    if (cfg->cwd && strcmp(cfg->cwd, root)) ok = ok && add_path(doc, object, "cwd", cfg->cwd, root);
+    char *json = ok ? yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL) : NULL;
+    yyjson_mut_doc_free(doc);
+    return json;
 }
 
 bool wsap_dap_add_config(wsap_dap_client *c, const wsap_dap_config *config)
@@ -671,16 +881,16 @@ bool wsap_dap_add_config(wsap_dap_client *c, const wsap_dap_config *config)
         c->configs = next;
         c->config_cap = ncap;
     }
-    if (!clone_config(&c->configs[c->config_count], config))
+    if (!wsap_dap_config_copy(&c->configs[c->config_count], config))
         return false;
-    c->config_count++;
+    c->configs[c->config_count++].registered = true;
     return true;
 }
 
 void wsap_dap_clear_configs(wsap_dap_client *c)
 {
     if (!c) return;
-    for (size_t i = 0; i < c->config_count; ++i) free_config_fields(&c->configs[i]);
+    for (size_t i = 0; i < c->config_count; ++i) wsap_dap_config_clear(&c->configs[i]);
     c->config_count = 0;
 }
 
@@ -714,6 +924,7 @@ int wsap_dap_error_fd(const wsap_dap_client *c)
 size_t wsap_dap_child_fds(const wsap_dap_client *c, int fds[WSAP_DAP_CHILD_FD_MAX])
 {
     size_t n = 0;
+    if (c && c->main.streams[1] != WSAP_NO_PIPE) fds[n++] = wsap_pipe_fd(c->main.streams[1]);
     for (const session *s = c ? c->children : NULL; s && n < WSAP_DAP_CHILD_FD_MAX; s = s->next)
         fds[n++] = wsap_pipe_fd(*s->out);
     return n;
@@ -752,7 +963,7 @@ static bool send_initialize(wsap_dap_client *c, session *s)
     if (!doc) return false;
     yyjson_mut_val *args = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, args, "clientID", "wsap_editor");
-    yyjson_mut_obj_add_str(doc, args, "adapterID", c->python ? "python" : "wsap_dap");
+    yyjson_mut_obj_add_str(doc, args, "adapterID", c->last_launch.python ? "python" : "wsap_dap");
     yyjson_mut_obj_add_str(doc, args, "pathFormat", "path");
     yyjson_mut_obj_add_bool(doc, args, "linesStartAt1", true);
     yyjson_mut_obj_add_bool(doc, args, "columnsStartAt1", true);
@@ -773,12 +984,24 @@ static bool send_launch(wsap_dap_client *c, session *s)
         yyjson_doc_free(config);
         return send_request(s, "attach", doc, args) > 0;
     }
-    yyjson_mut_val *args = yyjson_mut_obj(doc);
-    if (lc->attach_pid > 0) {
-        yyjson_mut_obj_add_int(doc, args, "pid", lc->attach_pid);
+    yyjson_doc *options = lc->options ? yyjson_read(lc->options, strlen(lc->options), 0) : NULL;
+    yyjson_mut_val *args = options ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(options)) : yyjson_mut_obj(doc);
+    yyjson_doc_free(options);
+    bool attach = lc->attach_pid > 0 || !strcmp(lc->request, "attach");
+    if (lc->attach_pid > 0)
+        yyjson_mut_obj_add_int(doc, args, lc->python || lc->listens ? "processId" : "pid", lc->attach_pid);
+    if (lc->listens) {
+        if (!yyjson_mut_obj_get(args, "mode")) yyjson_mut_obj_add_str(doc, args, "mode", attach ? "local" : "debug");
+        yyjson_mut_obj_add_str(doc, args, "outputMode", "remote");
+    }
+    if (attach) {
+        if (lc->python) {
+            yyjson_mut_obj_add_str(doc, args, "type", "python");
+            yyjson_mut_obj_add_str(doc, args, "request", "attach");
+        }
         return send_request(s, "attach", doc, args) > 0;
     }
-    yyjson_mut_obj_add_str(doc, args, "program", lc->program);
+    if (*lc->program) yyjson_mut_obj_add_str(doc, args, "program", lc->program);
     if (lc->cwd) yyjson_mut_obj_add_str(doc, args, "cwd", lc->cwd);
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
     for (size_t i = 0; i < lc->arg_count; i++) yyjson_mut_arr_add_str(doc, arr, lc->args[i]);
@@ -791,15 +1014,17 @@ static bool send_launch(wsap_dap_client *c, session *s)
                                e->value ? yyjson_mut_str(doc, e->value) : yyjson_mut_null(doc));
         }
     }
-    if (c->python) {
+    if (lc->python) {
         yyjson_mut_obj_add_str(doc, args, "type", "python");
-        yyjson_mut_obj_add_str(doc, args, "name", "Python File");
+        yyjson_mut_obj_add_str(doc, args, "name", *lc->label ? lc->label : "Python File");
         yyjson_mut_obj_add_str(doc, args, "request", "launch");
-        yyjson_mut_obj_add_str(doc, args, "console", "internalConsole");
-        yyjson_mut_obj_add_bool(doc, args, "redirectOutput", true);
-        yyjson_mut_val *python = yyjson_mut_arr(doc);
-        yyjson_mut_arr_add_str(doc, python, lc->adapter);
-        yyjson_mut_obj_add_val(doc, args, "python", python);
+        /* The editor has no terminal for the program, so its output has to reach the console. */
+        yyjson_mut_obj_put(args, yyjson_mut_str(doc, "console"), yyjson_mut_str(doc, "internalConsole"));
+        yyjson_mut_obj_put(args, yyjson_mut_str(doc, "redirectOutput"), yyjson_mut_true(doc));
+        if (!yyjson_mut_obj_get(args, "python")) {
+            yyjson_mut_val *python = yyjson_mut_obj_add_arr(doc, args, "python");
+            yyjson_mut_arr_add_str(doc, python, lc->adapter);
+        }
     }
     return send_request(s, "launch", doc, args) > 0;
 }
@@ -1264,6 +1489,40 @@ static int read_session(wsap_dap_client *c, session *s, bool *open, int *error)
     return dispatched;
 }
 
+/* Reads the standard output of an adapter that listens on a port. Connects when the output
+ * names the port, such as "DAP server listening at: 127.0.0.1:4711". Sets *open to false if
+ * the adapter ends before that or if the connection fails. */
+static int read_listener(wsap_dap_client *c, bool *open)
+{
+    session *s = &c->main;
+    char tmp[4096];
+    ssize_t nr = 1;
+    int count = 0;
+    while (count < 32 && (nr = wsap_pipe_read(c->child.out, tmp, sizeof(tmp) - 1)) > 0) {
+        tmp[nr] = '\0';
+        count++;
+        if (*s->in != WSAP_NO_PIPE) {
+            push_console(c, "stdout", tmp);
+            continue;
+        }
+        if (s->in_buf.len > sizeof(tmp) || !bb_append(&s->in_buf, tmp, (size_t)nr)) break;
+        const char *address = strstr(s->in_buf.data, "listening at: ");
+        const char *end = address ? strchr(address, '\n') : NULL;
+        if (!end) continue;
+        const char *colon = end;
+        while (colon > address && *colon != ':') colon--;
+        int port = atoi(colon + 1);
+        s->in_buf.len = 0;
+        if (!wsap_connect_loopback(port, strstr(address, "[::1]") != NULL, s->in, s->out) ||
+            !send_initialize(c, s)) {
+            *open = false;
+            break;
+        }
+    }
+    if (!count && !nr && *s->in == WSAP_NO_PIPE) *open = false;
+    return count;
+}
+
 int wsap_dap_poll(wsap_dap_client *c)
 {
     if (!c || c->child.out == WSAP_NO_PIPE)
@@ -1283,9 +1542,10 @@ int wsap_dap_poll(wsap_dap_client *c)
         push_console(c, "stderr", tmp);
         dispatched++;
     }
-    bool open;
-    int error;
-    dispatched += read_session(c, &c->main, &open, &error);
+    bool open = true;
+    int error = 0;
+    if (c->last_launch.listens) dispatched += read_listener(c, &open);
+    if (*c->main.out != WSAP_NO_PIPE) dispatched += read_session(c, &c->main, &open, &error);
     if (error) {
         close_process(c);
         set_state(c, WSAP_DAP_EXITED);
@@ -1303,7 +1563,7 @@ int wsap_dap_poll(wsap_dap_client *c)
 
     if (!open || (c->state == WSAP_DAP_EXITED && c->exit_code == -1)) {
         if (c->state == WSAP_DAP_STARTING)
-            launch_failed(c, c->python ? "Could not start Python debugging. Check debugpy in the selected interpreter."
+            launch_failed(c, c->last_launch.python ? "Could not start Python debugging. Check debugpy in the selected interpreter."
                                        : "The debug adapter closed during startup.");
         close_process(c);
         set_state(c, WSAP_DAP_EXITED);
@@ -1312,23 +1572,21 @@ int wsap_dap_poll(wsap_dap_client *c)
     return dispatched;
 }
 
-static bool start(wsap_dap_client *c, const wsap_dap_config *config, bool python)
+bool wsap_dap_launch(wsap_dap_client *c, const wsap_dap_config *config)
 {
     if (!c || !config || !config->adapter || !config->adapter[0]) return false;
     wsap_dap_config cloned;
-    if (!clone_config(&cloned, config)) return false;
+    if (!wsap_dap_config_copy(&cloned, config)) return false;
     if (c->child.in != WSAP_NO_PIPE) wsap_dap_stop(c);
     else close_process(c);
     clear_stop(c);
     c->stopped_thread_id = 0;
     c->exit_code = 0;
     c->has_last_launch = false;
-    c->launched_from_config = false;
-    c->python = python;
-    free_config_fields(&c->last_launch);
+    wsap_dap_config_clear(&c->last_launch);
     c->last_launch = cloned;
     struct wsap_spawn spec = { .cwd = cloned.cwd, .errors = WSAP_CAPTURE };
-    char *venv = python ? wsap_python_normalize_venv(cloned.adapter) : NULL;
+    char *venv = cloned.python ? wsap_python_normalize_venv(cloned.adapter) : NULL;
     char *env[3];
     bool ready = wsap_python_environment(venv, env);
     spec.env = (const char *const *)env;
@@ -1340,11 +1598,17 @@ static bool start(wsap_dap_client *c, const wsap_dap_config *config, bool python
     free(env[0]);
     free(env[1]);
     if (!started) {
-        launch_failed(c, "Could not start the debug adapter");
+        char message[256];
+        snprintf(message, sizeof(message), "Could not start the debug adapter \"%.200s\"", cloned.adapter);
+        launch_failed(c, message);
         return false;
     }
+    if (cloned.listens) {
+        c->main.in = &c->main.streams[0];
+        c->main.out = &c->main.streams[1];
+    }
     set_state(c, WSAP_DAP_STARTING);
-    if (!send_initialize(c, &c->main)) {
+    if (!cloned.listens && !send_initialize(c, &c->main)) {
         close_process(c);
         launch_failed(c, "Could not initialize the debug adapter");
         return false;
@@ -1369,7 +1633,7 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
         .cwd = (char *)cwd,
         .attach_pid = attach_pid,
     };
-    return start(c, &config, false);
+    return wsap_dap_launch(c, &config);
 }
 
 bool wsap_dap_start_python(wsap_dap_client *c, const char *interpreter,
@@ -1380,22 +1644,19 @@ bool wsap_dap_start_python(wsap_dap_client *c, const char *interpreter,
     wsap_dap_config config = {
         .adapter = (char *)interpreter, .adapter_args = args,
         .adapter_arg_count = sizeof(args) / sizeof(args[0]),
-        .program = (char *)program, .cwd = (char *)cwd,
+        .program = (char *)program, .cwd = (char *)cwd, .python = true,
     };
-    return start(c, &config, true);
+    return wsap_dap_launch(c, &config);
 }
 
-const wsap_dap_config *wsap_dap_python_launch(const wsap_dap_client *c)
+const wsap_dap_config *wsap_dap_direct_launch(const wsap_dap_client *c)
 {
-    return c && c->has_last_launch && c->python ? &c->last_launch : NULL;
+    return c && c->has_last_launch && !c->last_launch.registered ? &c->last_launch : NULL;
 }
 
 bool wsap_dap_start_config(wsap_dap_client *c, size_t index)
 {
-    const wsap_dap_config *cfg = wsap_dap_config_get(c, index);
-    if (!start(c, cfg, false)) return false;
-    c->launched_from_config = true;
-    return true;
+    return wsap_dap_launch(c, wsap_dap_config_get(c, index));
 }
 
 static bool send_breakpoints(session *s, const char *file, const struct wsap_breakpoints *points)
@@ -1473,7 +1734,7 @@ bool wsap_dap_stop(wsap_dap_client *c)
             yyjson_mut_obj_add_bool(mdoc, args, "terminateDebuggee", true);
             if (send_request(&c->main, "disconnect", mdoc, args) > 0 && c->state != WSAP_DAP_EXITED) {
                 /* The adapter needs time to deliver termination to its debuggee. */
-                wsap_pipe_close(&c->child.in);
+                wsap_pipe_close(c->main.in);
                 wsap_process_wait(&c->child, 150);
             }
         }
@@ -1483,17 +1744,27 @@ bool wsap_dap_stop(wsap_dap_client *c)
     return true;
 }
 
+static bool same_text(const char *a, const char *b)
+{
+    return !strcmp(a ? a : "", b ? b : "");
+}
+
+static bool same_strings(char *const *a, size_t a_count, char *const *b, size_t b_count)
+{
+    if (a_count != b_count) return false;
+    for (size_t i = 0; i < a_count; i++)
+        if (strcmp(a[i], b[i])) return false;
+    return true;
+}
+
 static bool same_launch(const wsap_dap_config *a, const wsap_dap_config *b)
 {
-    if (a->attach_pid != b->attach_pid || a->arg_count != b->arg_count ||
-        a->adapter_arg_count != b->adapter_arg_count || strcmp(a->adapter, b->adapter) ||
-        strcmp(a->program, b->program) || strcmp(a->cwd ? a->cwd : "", b->cwd ? b->cwd : ""))
-        return false;
-    for (size_t i = 0; i < a->arg_count; i++)
-        if (strcmp(a->args[i], b->args[i])) return false;
-    for (size_t i = 0; i < a->adapter_arg_count; i++)
-        if (strcmp(a->adapter_args[i], b->adapter_args[i])) return false;
-    if (a->env_count != b->env_count) return false;
+    if (a->attach_pid != b->attach_pid || a->env_count != b->env_count || a->build_is_task != b->build_is_task ||
+        strcmp(a->adapter, b->adapter) || strcmp(a->request, b->request) || strcmp(a->program, b->program) ||
+        !same_text(a->cwd, b->cwd) || !same_text(a->options, b->options) ||
+        !same_strings(a->args, a->arg_count, b->args, b->arg_count) ||
+        !same_strings(a->adapter_args, a->adapter_arg_count, b->adapter_args, b->adapter_arg_count) ||
+        !same_strings(a->build, a->build_count, b->build, b->build_count)) return false;
     for (size_t i = 0; i < a->env_count; i++) {
         const char *x = a->env[i].value, *y = b->env[i].value;
         if (strcmp(a->env[i].name, b->env[i].name) || !x != !y || (x && strcmp(x, y))) return false;
@@ -1501,26 +1772,25 @@ static bool same_launch(const wsap_dap_config *a, const wsap_dap_config *b)
     return true;
 }
 
+const wsap_dap_config *wsap_dap_rerun_config(const wsap_dap_client *c)
+{
+    if (!c || !c->has_last_launch) return NULL;
+    const wsap_dap_config *last = &c->last_launch, *match = NULL;
+    if (!last->registered) return last;
+    for (size_t i = 0; i < c->config_count; ++i) {
+        if (same_launch(last, &c->configs[i])) return &c->configs[i];
+        /* An edited configuration keeps its label. */
+        if (!match && last->label[0] && !strcmp(last->label, c->configs[i].label)) match = &c->configs[i];
+    }
+    return match;
+}
+
 bool wsap_dap_rerun(wsap_dap_client *c)
 {
-    if (!c || !c->has_last_launch)
-        return false;
-    if (c->launched_from_config) {
-        const wsap_dap_config *last = &c->last_launch;
-        size_t match = c->config_count;
-        for (size_t i = 0; i < c->config_count; ++i) {
-            if (same_launch(last, &c->configs[i])) {
-                match = i;
-                break;
-            }
-            /* An edited configuration keeps its label. */
-            if (match == c->config_count && last->label[0] && !strcmp(last->label, c->configs[i].label)) match = i;
-        }
-        if (match == c->config_count) return false;
-        (void)wsap_dap_stop(c);
-        return wsap_dap_start_config(c, match);
-    }
-    return start(c, &c->last_launch, c->python);
+    const wsap_dap_config *config = wsap_dap_rerun_config(c);
+    if (!config) return false;
+    if (config->registered) (void)wsap_dap_stop(c);
+    return wsap_dap_launch(c, config);
 }
 
 static int64_t evaluate(wsap_dap_client *c, const char *expr, int64_t frame_id)

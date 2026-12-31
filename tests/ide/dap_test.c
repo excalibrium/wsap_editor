@@ -201,6 +201,33 @@ static int reloader(void)
     return 0;
 }
 
+/* Reports a port on the standard output and serves DAP there, like Delve does. */
+static int listening_adapter(const char *start, const char *expected)
+{
+    intptr_t listener = new_listener();
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(listener >= 0 && !bind(listener, (struct sockaddr *)&address, sizeof(address)) && !listen(listener, 1));
+    socklen_t size = sizeof(address);
+    assert(!getsockname(listener, (struct sockaddr *)&address, &size));
+    /* The message arrives in two parts. */
+    printf("starting\nserver listening at: 127.0");
+    fflush(stdout);
+    nanosleep(&(struct timespec){0, 20000000L}, NULL);
+    printf(".0.1:%d\n", ntohs(address.sin_port));
+    fflush(stdout);
+    int fd = accept_fd(listener);
+    assert(fd >= 0);
+    use((struct link){fdopen(fd, "rb"), fdopen(dup(fd), "wb")});
+    serve_setup(start, expected);
+    printf("program output\n");
+    fflush(stdout);
+    stop_at(5, "listening");
+    reply(request("continue", "\"threadId\":5"), "continue", "{}");
+    event("exited", "{\"exitCode\":0}");
+    event("terminated", "{}");
+    return 0;
+}
+
 static int adapter(bool fail)
 {
     from = stdin;
@@ -312,7 +339,7 @@ static void real_session(const char *python, const char *root, struct session *s
         "print('sum', total)\n");
     assert(wsap_dap_add_watch(c, "total + i"));
     assert(wsap_dap_start_python(c, python, s->path, root));
-    assert(!strcmp(wsap_dap_python_launch(c)->adapter, python));
+    assert(!strcmp(wsap_dap_direct_launch(c)->adapter, python));
     for (int run = 0; run < 2; ++run) {
         if (run) assert(wsap_dap_rerun(c));
         WAIT(variable(c, "total", "3") && wsap_dap_watch_result(c, 0));
@@ -338,6 +365,16 @@ static void real_session(const char *python, const char *root, struct session *s
     fprintf(stderr, "debugpy verified\n");
 }
 
+/* Waits until the adapter process has ended. */
+static void wait_for_end(wsap_dap_client *c)
+{
+    for (int i = 0; wsap_dap_poll_fd(c) >= 0; i++) {
+        assert(i < 8000);
+        (void)wsap_dap_poll(c);
+        nanosleep(&(struct timespec){0, 1000000L}, NULL);
+    }
+}
+
 static bool shows(const wsap_dap_client *c, const char *reason)
 {
     size_t n;
@@ -358,7 +395,7 @@ static void child_sessions(const char *self, const char *root, struct session *s
     wsap_dap_config *configs;
     size_t count;
     char error[128];
-    assert(wsap_dap_load_configs(root, &configs, &count, error, sizeof(error)));
+    assert(wsap_dap_load_configs(root, NULL, &configs, &count, error, sizeof(error)));
     assert(count == 1 && configs[0].env_count == 3);
     wsap_dap_client *c = s->dap;
     assert(wsap_dap_add_config(c, &configs[0]));
@@ -383,6 +420,39 @@ static void child_sessions(const char *self, const char *root, struct session *s
     assert(!wsap_dap_exit_code(c) && wsap_dap_stop(c));
 }
 
+static void listening_session(const char *self, const char *root, struct session *s)
+{
+    wsap_dap_client *c = s->dap;
+    char *args[] = {"--listen"}, *attach[] = {"--listen-attach"};
+    wsap_dap_config config = {
+        .label = "tool", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 1, .listens = true,
+        .program = "tool", .cwd = (char *)root, .options = "{\"mode\":\"test\",\"extra\":[1]}",
+    };
+    for (int run = 0; run < 2; run++) {
+        assert(wsap_dap_launch(c, &config));
+        assert(wsap_dap_direct_launch(c) && !strcmp(wsap_dap_direct_launch(c)->label, "tool"));
+        WAIT(shows(c, "listening"));
+        int fds[WSAP_DAP_CHILD_FD_MAX];
+        assert(wsap_dap_child_fds(c, fds) == 1 && fds[0] >= 0 && fds[0] != wsap_dap_poll_fd(c));
+        WAIT(console_has(c, "program output"));
+        assert(wsap_dap_continue(c));
+        WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
+        wait_for_end(c);
+        assert(!wsap_dap_exit_code(c) && !wsap_dap_child_fds(c, fds));
+        assert(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
+        config.adapter_args = attach;
+        config.request = "attach";
+        config.attach_pid = 12;
+        config.options = NULL;
+    }
+    /* An adapter that ends without a port fails to start. */
+    char *silent[] = {"--silent"};
+    config.adapter_args = silent;
+    assert(wsap_dap_launch(c, &config));
+    wait_for_end(c);
+    assert(wsap_dap_get_state(c) == WSAP_DAP_EXITED && wsap_dap_exit_code(c));
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -392,6 +462,11 @@ int main(int argc, char **argv)
     }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--reloader")) return reloader();
+    if (argc > 1 && !strcmp(argv[1], "--silent")) return 0;
+    if (argc > 1 && !strcmp(argv[1], "--listen"))
+        return listening_adapter("launch", "\"mode\":\"test\",\"extra\":[1],\"outputMode\":\"remote\",\"program\":\"tool\"");
+    if (argc > 1 && !strcmp(argv[1], "--listen-attach"))
+        return listening_adapter("attach", "\"processId\":12,\"mode\":\"local\"");
     if (argc > 1) return adapter(!strcmp(argv[1], "--fail"));
     char root[PATH_MAX], sub[PATH_MAX], path[PATH_MAX], self[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "dap");
@@ -423,6 +498,7 @@ int main(int argc, char **argv)
     WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
     assert(wsap_dap_exit_code(c) != 0 && console_has(c, "launch error"));
     child_sessions(self, sub, &s);
+    listening_session(self, sub, &s);
     const char *python = getenv("WSAP_TEST_PYTHON");
     if (python && *python) real_session(python, sub, &s);
     wsap_dap_destroy(c);

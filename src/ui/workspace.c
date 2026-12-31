@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "ui/workspace.h"
+#include "ui/debug.h"
 #include "ui/python.h"
 #include "ui/python_console.h"
 #include "ui/buffer_search.h"
@@ -15,6 +16,7 @@
 #include <sys/stat.h>
 #include "platform/clock.h"
 #include "platform/path.h"
+#include "ide/debug_config.h"
 #include "ide/python.h"
 #include "ide/pytest.h"
 #include "ide/lsp.h"
@@ -884,6 +886,7 @@ void wsap_ide_destroy(wsap_ide *ide)
     free(ide->picker_items);
     free(ide->python_venv_active);
     if (ide->dap) wsap_dap_destroy(ide->dap);
+    wsap_debug_free(ide);
     wsap_blame_job_release(ide->blame_job);
     wsap_history_clear(ide);
     wsap_call_preview_cancel(ide, NULL);
@@ -7490,6 +7493,7 @@ bool wsap_ide_reload_debug_configs(wsap_ide *ide)
         wsap_modals_close(ide);
     wsap_dap_clear_configs(ide->dap);
     bool ok = true;
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
     size_t roots = wsap_project_root_count(ide->project);
     for (size_t i = 0; i < roots; ++i) {
         const char *root = wsap_project_root_path(ide->project, i);
@@ -7497,11 +7501,17 @@ bool wsap_ide_reload_debug_configs(wsap_ide *ide)
         wsap_dap_config *configs = NULL;
         size_t count = 0;
         char error[sizeof(ide->toast_text)];
-        if (!wsap_dap_load_configs(root, &configs, &count, error, sizeof(error))) {
+        const char *file = tab ? tab->path : NULL;
+        if (!wsap_dap_load_configs(root, file, &configs, &count, error, sizeof(error))) {
             if (ok) wsap_ide_show_toast(ide, error, NULL);
             ok = false;
         }
-        for (size_t j = 0; j < count; ++j) wsap_dap_add_config(ide->dap, &configs[j]);
+        const char *owner = file ? wsap_project_root_for_path(ide->project, file) : NULL;
+        bool inside = owner && !strcmp(owner, root);
+        char *python = count ? wsap_ide_python_interpreter(ide, root, inside ? file : root, NULL) : NULL;
+        for (size_t j = 0; j < count; ++j)
+            if (wsap_debug_resolve(&configs[j], python)) wsap_dap_add_config(ide->dap, &configs[j]);
+        free(python);
         wsap_dap_configs_free(configs, count);
     }
     return ok;
@@ -9056,6 +9066,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
         else if (i / 2 == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
     }
     if (server_ended) lsp_status_changed(ide);
+    if (wsap_debug_poll_build(ide)) changed = true;
     if (wsap_dap_poll_fd(ide->dap) >= 0) {
         if (wsap_dap_poll(ide->dap) != 0) changed = true;
         if (wsap_dap_take_inspector_change(ide->dap)) {
@@ -9176,7 +9187,7 @@ uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
         ide->icon_install_job || ide->watch_more || ide->blame_job ||
         ide->call_preview || wsap_history_pending(ide) || wsap_modals_theme_pending(ide) ||
         (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) ||
-        wsap_dap_needs_poll(ide->dap)) {
+        wsap_dap_needs_poll(ide->dap) || wsap_debug_needs_poll(ide)) {
         return WSAP_IDE_POLL_MS;
     }
     for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {

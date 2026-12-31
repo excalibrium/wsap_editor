@@ -16,7 +16,16 @@ bool wsap_python_poll_tests(wsap_ide *ide);
 /* Drops results and cancels the worker when its project closes. */
 void wsap_python_clear_tests(wsap_ide *ide);
 
-/* Checks project trust again before restarting a direct Python launch. */
-bool wsap_debug_rerun(wsap_ide *ide);
+/* Returns an owned copy of the project root for path, or the folder of the file outside of
+ * the open projects. Returns NULL for a missing file. */
+char *wsap_ide_source_root(const wsap_ide *ide, const char *path);
+
+/* Returns the owned path of the interpreter that the user selected for path, or of the closest
+ * environment. Returns NULL if there is none. Sets *venv to its owned environment, or NULL for
+ * the system interpreter, unless venv is NULL. */
+char *wsap_ide_python_interpreter(const wsap_ide *ide, const char *root, const char *path, char **venv);
+
+/* Saves a modified file before it runs. Returns false after a failure or a disk conflict. */
+bool wsap_ide_save_source(wsap_ide *ide, wsap_tab *tab);
 
 #endif

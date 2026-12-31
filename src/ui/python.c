@@ -20,7 +20,7 @@ bool wsap_python_source(const wsap_tab *tab)
            tab->editor->syntax && wsap_syntax_lang(tab->editor->syntax) == WSAP_LANG_PYTHON;
 }
 
-static char *source_root(const wsap_ide *ide, const char *path)
+char *wsap_ide_source_root(const wsap_ide *ide, const char *path)
 {
     const char *root = wsap_project_root_for_path(ide->project, path);
     if (root) return strdup(root);
@@ -49,7 +49,7 @@ static void confirm_python(enum wsap_dirty_choice choice, void *data)
     wsap_ide *ide = request->ide;
     if (choice == WSAP_DIRTY_SAVE) {
         wsap_tab *tab = wsap_ide_active_tab(ide);
-        char *root = wsap_python_source(tab) ? source_root(ide, tab->path) : NULL;
+        char *root = wsap_python_source(tab) ? wsap_ide_source_root(ide, tab->path) : NULL;
         const struct wsap_cursor *cursor = root ? wsap_cursors_primary_const(&tab->editor->cursors) : NULL;
         if (!root || strcmp(root, request->root) || request->tab != tab->id ||
             request->revision != editor_document_revision(tab->editor->doc) ||
@@ -68,10 +68,10 @@ static void confirm_python(enum wsap_dirty_choice choice, void *data)
     free(request);
 }
 
-static bool save_source(wsap_ide *ide, wsap_tab *tab)
+bool wsap_ide_save_source(wsap_ide *ide, wsap_tab *tab)
 {
     if (tab->disk_conflict) {
-        wsap_ide_show_toast(ide, "Resolve the file conflict before running Python", NULL);
+        wsap_ide_show_toast(ide, "Resolve the file conflict before running the file", NULL);
         return false;
     }
     return !editor_document_modified(tab->editor->doc) || wsap_ide_save_tab(ide, tab, false);
@@ -158,19 +158,27 @@ static void start_tests(wsap_ide *ide, const char *root, const char *python, con
     wsap_ide_activate_dock_panel(ide, WSAP_PANEL_TESTS);
 }
 
-static void execute(wsap_ide *ide, wsap_action_id action, wsap_tab *tab,
-                    const char *root, const char *path)
+char *wsap_ide_python_interpreter(const wsap_ide *ide, const char *root, const char *path, char **venv)
 {
     const char *project = wsap_project_root_for_path(ide->project, path);
     const char *preference = wsap_settings_python_venv(&ide->settings, project);
-    char *venv = preference && *preference ? wsap_python_normalize_venv(preference)
-                                          : wsap_python_detect_venv(root, path, NULL);
-    char *python = preference && *preference && !venv ? NULL : wsap_python_interpreter(venv);
+    bool selected = preference && *preference;
+    char *found = selected ? wsap_python_normalize_venv(preference) : wsap_python_detect_venv(root, path, NULL);
+    char *python = selected && !found ? NULL : wsap_python_interpreter(found);
+    if (venv) *venv = found;
+    else free(found);
+    return python;
+}
+
+static void execute(wsap_ide *ide, wsap_action_id action, wsap_tab *tab,
+                    const char *root, const char *path)
+{
+    char *venv, *python = wsap_ide_python_interpreter(ide, root, path, &venv);
     if (!python) {
         wsap_ide_show_toast(ide, "Python not found. Select a Python interpreter.", NULL);
     } else if (action == WSAP_ACT_PYTHON_RUN_SELECTION || action == WSAP_ACT_PYTHON_SHOW_CONSOLE) {
         wsap_python_open_console(ide, root, python, venv, action == WSAP_ACT_PYTHON_RUN_SELECTION ? tab : NULL);
-    } else if (!tab || save_source(ide, tab)) {
+    } else if (!tab || wsap_ide_save_source(ide, tab)) {
         switch (action) {
         case WSAP_ACT_PYTHON_DEBUG_FILE:
             if (wsap_dap_start_python(ide->dap, python, path, root)) {
@@ -208,7 +216,7 @@ static void rerun_failures(wsap_ide *ide)
         return;
     }
     char *path = realpath(run->path, NULL);
-    char *root = path ? source_root(ide, path) : NULL;
+    char *root = path ? wsap_ide_source_root(ide, path) : NULL;
     if (!root || strcmp(root, run->root) || !wsap_settings_is_path_trusted(&ide->settings, root)) {
         wsap_ide_show_toast(ide, "Open the test file in a trusted folder and run it again", NULL);
     } else {
@@ -258,7 +266,7 @@ void wsap_python_action(wsap_ide *ide, wsap_action_id action)
         wsap_ide_show_toast(ide, "Open a saved Python source file first", NULL);
         return;
     }
-    char *root = source_root(ide, tab->path);
+    char *root = wsap_ide_source_root(ide, tab->path);
     if (!root) {
         wsap_ide_show_toast(ide, "Could not locate the Python project", NULL);
         return;
@@ -284,20 +292,4 @@ void wsap_python_action(wsap_ide *ide, wsap_action_id action)
 
     execute(ide, action, tab, root, tab->path);
     free(root);
-}
-
-bool wsap_debug_rerun(wsap_ide *ide)
-{
-    const wsap_dap_config *launch = wsap_dap_python_launch(ide->dap);
-    if (launch) {
-        if (!wsap_settings_is_path_trusted(&ide->settings, launch->cwd)) {
-            wsap_ide_show_toast(ide, "Trust the project before restarting Python", NULL);
-            return false;
-        }
-        wsap_pane *pane;
-        size_t index;
-        if (wsap_ide_last_file_tab(ide, launch->program, &pane, &index) &&
-            !save_source(ide, pane->tabs[index])) return false;
-    }
-    return wsap_dap_rerun(ide->dap);
 }

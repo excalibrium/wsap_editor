@@ -10546,6 +10546,7 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
     };
     static const wui_tk_menu_item debug_items[] = {
         MENU_ITEM("Start Debugging", WSAP_ACT_DEBUGGER_START),
+        MENU_ITEM("Choose Program or Test...", WSAP_ACT_NEW_PROCESS_MODAL_ACTIVATE_DEBUG_TAB),
         MENU_ITEM("Continue", WSAP_ACT_DEBUGGER_CONTINUE),
         MENU_ITEM("Pause", WSAP_ACT_DEBUGGER_PAUSE),
         MENU_ITEM("Step Over", WSAP_ACT_DEBUGGER_STEP_OVER),

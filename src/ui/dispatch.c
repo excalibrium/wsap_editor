@@ -2,6 +2,7 @@
 
 #include "ui/dispatch.h"
 #include "ui/lsp_edits.h"
+#include "ui/debug.h"
 #include "ui/python.h"
 #include "ui/buffer_search.h"
 #include "ide/config_file.h"
@@ -2308,6 +2309,12 @@ static void notebook_run_selected(wsap_ide *ide, bool advance, bool run_all)
     invalidate_widget(&tab->nb_view->widget);
 }
 
+static void open_debug_picker(wsap_ide *ide)
+{
+    ide->new_process_tab = 2;
+    wsap_modals_open(ide, WSAP_MODAL_NEW_PROCESS);
+}
+
 static void apply_editor_move_or_select(wsap_ide *ide, wsap_action_id id,
                                         const char *arg_json)
 {
@@ -2592,7 +2599,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     case WSAP_ACT_DEBUGGER_STOP:
-        if (ide->dap && wsap_dap_stop(ide->dap)) {
+        if (wsap_debug_cancel_build(ide)) {
+            wsap_ide_show_toast(ide, "Build canceled", NULL);
+        } else if (ide->dap && wsap_dap_stop(ide->dap)) {
             wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
             wsap_ide_show_toast(ide, "Debug session stopped", NULL);
         } else {
@@ -2601,24 +2610,23 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_DEBUGGER_RERUN:
     case WSAP_ACT_DEBUGGER_RERUN_SESSION:
-        if (!wsap_dap_python_launch(ide->dap) && !wsap_ide_reload_debug_configs(ide)) return true;
-        if (wsap_debug_rerun(ide)) {
-            wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
-            wsap_ide_show_toast(ide, "Restarted debug session", NULL);
-        } else if (!wsap_dap_python_launch(ide->dap)) {
+        if (!wsap_dap_direct_launch(ide->dap) && !wsap_ide_reload_debug_configs(ide)) return true;
+        if (!wsap_dap_rerun_config(ide->dap)) {
             if (!wsap_dap_config_count(ide->dap) && wsap_python_source(wsap_ide_active_tab(ide)))
                 wsap_python_action(ide, WSAP_ACT_PYTHON_DEBUG_FILE);
-            else wsap_modals_open(ide, WSAP_MODAL_NEW_PROCESS);
+            else open_debug_picker(ide);
+        } else if (wsap_debug_rerun(ide) && !ide->debug_build) {
+            wsap_ide_show_toast(ide, "Restarted debug session", NULL);
         }
         return true;
     case WSAP_ACT_DEBUGGER_START:
         if (!wsap_ide_reload_debug_configs(ide)) return true;
         if (!wsap_dap_config_count(ide->dap) && wsap_python_source(wsap_ide_active_tab(ide))) {
             wsap_python_action(ide, WSAP_ACT_PYTHON_DEBUG_FILE);
-        } else if (!ide->headless && wsap_dap_start_config(ide->dap, 0u)) {
-            wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
+        } else if (ide->headless || !wsap_dap_config_count(ide->dap)) {
+            open_debug_picker(ide);
         } else {
-            wsap_modals_open(ide, WSAP_MODAL_NEW_PROCESS);
+            wsap_debug_start(ide, wsap_dap_config_get(ide->dap, 0u));
         }
         return true;
     case WSAP_ACT_DEBUGGER_NEXT_BREAKPOINT_PROPERTY:
@@ -4304,8 +4312,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_modals_open(ide, WSAP_MODAL_NEW_PROCESS);
         return true;
     case WSAP_ACT_NEW_PROCESS_MODAL_ACTIVATE_DEBUG_TAB:
-        ide->new_process_tab = 2;
-        wsap_modals_open(ide, WSAP_MODAL_NEW_PROCESS);
+        open_debug_picker(ide);
         return true;
     case WSAP_ACT_NEW_PROCESS_MODAL_ACTIVATE_TASK_TAB:
         ide->new_process_tab = 3;

@@ -170,32 +170,62 @@ Open a Python file and press `Alt+Shift+E` to send the primary selection or curr
 
 The console requires project trust. It accepts up to 4 MiB per selection. Each window supports eight sessions, each with 32 single-line history entries and up to 1,024 output rows or 1 MiB of scrollback. Closing a project stops its consoles. The editor discards sessions on exit.
 
+### Start a program or test in the debugger
+
+Select "Debug → Choose Program or Test..." to list what the open folders can run. The entries for the active file come first.
+
+| Project | Suggestions | Debugger |
+|---|---|---|
+| Python | The pytest test at the caret, the test file, and all tests, the Django development server, FastAPI with automatic reload, Flask, and the active file as a script or module | debugpy in the selected environment |
+| Rust | Each binary of a Cargo package | `lldb-dap` or GDB 14 or later |
+| C and C++ | The programs of configured Meson and CMake build folders, and the programs beside a Makefile | `lldb-dap` or GDB 14 or later |
+| Go | The active package, its tests, the test at the caret, and other main packages | [Delve](https://github.com/go-delve/delve) |
+| Zig and Swift | The programs in the build folder | `lldb-dap` or GDB 14 or later |
+
+Press `Enter` to start an entry. The editor saves the active file, builds the program in a terminal, and starts the debugger after a successful build. The first start asks for permission to trust the folder. The output of a failed build stays open. "Debug → Stop" also cancels a build, and "Debug → Restart" repeats it.
+
+Press `Ctrl+Enter`, or `Cmd+Enter` on macOS, to add the entry to `debug.json` and change its arguments or environment there. For an entry that is already in the file, the same shortcut opens it.
+
+`F4` starts the first configuration in `debug.json`. In a project without configurations, it debugs the active Python file or opens this list for other files.
+
 ### Debug configurations
 
-To debug a program that needs arguments, such as a web server, describe it in `.wsap/debug.json` or `.zed/debug.json` in the project root. This example starts a Django development server:
+The editor reads `.wsap/debug.json` or `.zed/debug.json` in the project root and accepts the format of [Zed](https://zed.dev/docs/debugger). This example starts a Django development server and a program that needs a build:
 
 ```json
 [
     {
         "label": "Django",
-        "adapter": ".venv/bin/python",
-        "adapterArgs": ["-m", "debugpy.adapter"],
+        "adapter": "Debugpy",
         "request": "launch",
-        "program": "manage.py",
+        "program": "$ZED_WORKTREE_ROOT/manage.py",
         "args": ["runserver"],
+        "django": true,
         "env": { "DJANGO_SETTINGS_MODULE": "mysite.settings.dev" }
+    },
+    {
+        "label": "Server",
+        "adapter": "CodeLLDB",
+        "request": "launch",
+        "build": { "command": "cargo", "args": ["build", "--bin", "server"] },
+        "program": "$ZED_WORKTREE_ROOT/target/debug/server"
     }
 ]
 ```
 
-Press `F4` or select "Debug → Start Debugging" to start the first configuration. Save changed files first, including `debug.json`: the editor reads it again for each start.
+Save changed files first, including `debug.json`: the editor reads it again for each start.
 
 | Key | Behavior |
 |---|---|
+| `adapter` | `Debugpy`, `CodeLLDB`, `GDB`, or `Delve` selects the installed debugger. The editor uses `lldb-dap` for `CodeLLDB`. Any other value is the program of a debug adapter. |
+| `adapterArgs` | Passes arguments to the adapter program. The editor then uses `adapter` as a program name. |
+| `build` | Runs before each start: an object with `command` and `args`, or the label of a task in `.zed/tasks.json`. |
 | `cwd` | Sets the working directory. The default is the project root. |
 | `env` | Adds environment variables to those of the editor. `null` removes a variable. |
 
-The debugger attaches to each Python process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one.
+The debug adapter receives all other keys unchanged, such as `module` and `justMyCode` for debugpy. Strings can contain `$ZED_WORKTREE_ROOT`, `$ZED_FILE`, `$ZED_RELATIVE_FILE`, `$ZED_FILENAME`, `$ZED_STEM`, `$ZED_DIRNAME`, and `$ZED_RELATIVE_DIR`.
+
+For Python, the debugger attaches to each process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one.
 
 ## Code intelligence and previews
 
