@@ -51,6 +51,14 @@ static void check_tabbar_scroll(wui_tk_widget *bar)
     assert(wui_tk_widget_scroll_offset(bar).x == 15);
 }
 
+/* Returns the window width that leaves the menu as much room as width does with the window
+ * controls on the right. On the left, their 98 pixels count twice because the title bar
+ * reserves equal space on both sides of the centered search field. */
+static int width_for_menu(const wsap_ide *ide, int width)
+{
+    return width + (ide->controls_on_left ? 2 * 98 : 0);
+}
+
 static void check_workspace_scale(wsap_ide *ide)
 {
     wui_tk_widget_set_hidden(ide->dock_left, false);
@@ -76,12 +84,12 @@ static void check_workspace_scale(wsap_ide *ide)
 
         /* A larger UI font needs more space for the inline menu. */
         ide->settings.ui_font_size = 14;
-        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1200, true);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, width_for_menu(ide, 1200), true);
         assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
         wsap_settings_zoom_ui(&ide->settings, 0);
-        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1200, true);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, width_for_menu(ide, 1200), true);
         assert(wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
-        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 1440, true);
+        wsap_ide_sync_chrome(ide, YASL_STATE_CSD, width_for_menu(ide, 1440), true);
         assert(!wui_tk_widget_is_hidden(ide->menu_strip) && !ide->title_compact);
         wsap_ide_sync_chrome(ide, YASL_STATE_CSD, 360, true);
         assert(wui_tk_widget_is_hidden(ide->menu_strip) && ide->title_compact);
@@ -1067,7 +1075,7 @@ int main(void)
     assert(!ide.settings.server_side_decorations);
     wsap_ide_build_ui(&ide);
     assert(wsap_ide_open_new_file(&ide));
-    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 1280, true);
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, width_for_menu(&ide, 1280), true);
     assert(!wui_tk_widget_is_hidden(ide.window_controls));
     assert(rounded(&ide));
     assert(wui_tk_widget_is_hidden(ide.menu_toggle));
