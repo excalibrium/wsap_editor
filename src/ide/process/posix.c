@@ -5,6 +5,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 
+#include "platform/clock.h"
 #include "platform/process.h"
 #include "ide/process/internal.h"
 
@@ -41,12 +42,12 @@ void wsap_pipe_close(wsap_pipe *stream)
 
 bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out)
 {
+    if (!in || !out || port <= 0 || port > UINT16_MAX) return false;
     struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port),
                               .sin6_addr = IN6ADDR_LOOPBACK_INIT};
     const struct sockaddr *address = ipv6 ? (const struct sockaddr *)&v6 : (const struct sockaddr *)&v4;
-    if (port <= 0 || port > UINT16_MAX) return false;
     int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return false;
 #ifdef SO_NOSIGPIPE
@@ -59,9 +60,17 @@ bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out)
     int flags = fcntl(fd, F_GETFL), error = 0, copy = -1;
     socklen_t size = sizeof(error);
     if (flags >= 0 && !fcntl(fd, F_SETFD, FD_CLOEXEC) && !fcntl(fd, F_SETFL, flags | O_NONBLOCK) &&
-        (!connect(fd, address, ipv6 ? sizeof(v6) : sizeof(v4)) || errno == EINPROGRESS) &&
-        poll(&wait, 1, 1000) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && !error)
-        copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        (!connect(fd, address, ipv6 ? sizeof(v6) : sizeof(v4)) || errno == EINPROGRESS)) {
+        uint64_t deadline = wsap_clock_ns() + UINT64_C(1000000000);
+        int ready;
+        do {
+            uint64_t now = wsap_clock_ns();
+            int delay = now >= deadline ? 0 : (int)((deadline - now + 999999u) / 1000000u);
+            ready = poll(&wait, 1, delay);
+        } while (ready < 0 && errno == EINTR);
+        if (ready == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && !error)
+            copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    }
     if (copy < 0) {
         close(fd);
         return false;
@@ -105,6 +114,10 @@ static bool connect_pipe(int fds[2], int parent)
 
 bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spec)
 {
+    if (!child || !spec || !spec->argv || !spec->argv[0] || (spec->env_count && !spec->env)) {
+        errno = EINVAL;
+        return false;
+    }
     int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
     int null_fd = -1;
     char **env = spec->env_count ? wsap_ide_build_child_env(spec->env, spec->env_count) : NULL;
@@ -188,6 +201,7 @@ bool wsap_process_wait(struct wsap_process *child, int timeout_ms)
 
 void wsap_process_stop(struct wsap_process *child, int grace_ms)
 {
+    if (grace_ms < 0) grace_ms = 0;
     wsap_pipe_close(&child->in);
     wsap_pipe_close(&child->out);
     wsap_pipe_close(&child->err);
@@ -234,6 +248,7 @@ bool wsap_process_program(int pid, char *path, size_t size)
 
 size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity)
 {
+    if (pid <= 0 || !ports || !capacity) return 0;
     int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
     struct proc_fdinfo *fds = size > 0 ? malloc((size_t)size) : NULL;
     size_t count = 0;
@@ -286,6 +301,7 @@ static bool owns_socket(int pid, unsigned long inode)
 
 size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity)
 {
+    if (pid <= 0 || !ports || !capacity) return 0;
     size_t count = 0;
     for (int v6 = 0; v6 < 2; v6++) {
         char path[64], line[512];

@@ -11,7 +11,8 @@
 bool wsap_start_tool(struct wsap_process *child, struct wsap_spawn spec,
                      const char *command, const char *const *args, size_t count)
 {
-    if (!command || !command[0] || count > SIZE_MAX / sizeof(char *) - 2) return false;
+    if (!child || !command || !command[0] || (count && !args) ||
+        count > SIZE_MAX / sizeof(char *) - 2) return false;
     char **argv = malloc((count + 2) * sizeof(*argv));
     if (!argv) return false;
     argv[0] = (char *)command;
@@ -32,11 +33,16 @@ static bool retry_io(void)
 /* Read one chunk per ready stream so a busy child cannot starve its input. */
 bool wsap_collect_pipe(wsap_pipe *pipe, struct wsap_capture *buf, size_t limit)
 {
+    if (buf->size >= limit) {
+        errno = EFBIG;
+        return false;
+    }
     if (buf->capacity - buf->size <= 1) {
         size_t capacity = buf->capacity ? buf->capacity : 4096;
         if (buf->capacity) capacity = capacity <= SIZE_MAX / 2 ? capacity * 2 : SIZE_MAX;
-        if (capacity > limit) capacity = limit + 1;
-        if (capacity <= buf->size + 1) {
+        size_t max_cap = limit < SIZE_MAX ? limit + 1 : SIZE_MAX;
+        if (capacity > max_cap) capacity = max_cap;
+        if (capacity - buf->size <= 1) {
             errno = EFBIG;
             return false;
         }
