@@ -252,6 +252,18 @@ static void test_layouts(wui_tk_font_session *fonts)
     uint32_t line, hunk;
     assert(wsap_diff_view_position(f.view, &line) && line == 2);
     assert(wsap_diff_view_current(f.view, &hunk) && hunk == 0);
+    struct wsap_diff_lines selected;
+    assert(wsap_diff_view_selected_lines(f.view, &selected) && !selected.paired);
+    assert(selected.start[0] == 1 && selected.count[0] == 1 && !selected.count[1]);
+    const struct editor_text *text = editor_document_text(right->doc);
+    struct editor_line start, end;
+    assert(editor_text_line(text, 2, &start) && editor_text_line(text, 3, &end));
+    wsap_cursors_set(&right->cursors, end.start, start.start);
+    assert(wsap_diff_view_selected_lines(f.view, &selected));
+    assert(!selected.count[0] && selected.start[1] == 1 && selected.count[1] == 1);
+    wsap_editor_view_set_caret(right, 7, 0);
+    assert(!wsap_diff_view_selected_lines(f.view, &selected));
+    wsap_editor_view_set_caret(right, 1, 0);
     struct wsap_row_span spans[4];
     assert(right->decor->spans(right->decor->ud, right, 1, spans, 4) == 1 && spans[0].start == 4 && spans[0].end == 7);
     struct wsap_tok tokens[8];
@@ -287,6 +299,9 @@ static void test_layouts(wui_tk_font_session *fonts)
      * removed line has the caret. */
     press_row(&f.surface, left, 1, false, 0);
     assert(f.calls.editor_changed == 1 && wsap_diff_view_editor(f.view) == left);
+    assert(wsap_diff_view_selected_lines(f.view, &selected) && selected.paired);
+    assert(selected.start[0] == 1 && selected.start[1] == 1);
+    assert(selected.count[0] == 1 && selected.count[1] == 1);
     assert(wsap_diff_view_position(f.view, &line) && line == 2);
     wsap_diff_view_set_split(f.view, false);
     assert(wsap_diff_view_editor(f.view) == right && f.calls.editor_changed == 2 && right->soft_wrap);
@@ -370,7 +385,7 @@ static void test_hidden_lines(wui_tk_font_session *fonts)
     uint32_t hunk;
     assert(!wsap_diff_view_current(f.view, &hunk) && !wsap_diff_view_step(f.view, 1));
     render(&f);
-    assert(!find_button(wsap_diff_view_widget(f.view), "Stage"));
+    assert(!find_button(wsap_diff_view_widget(f.view), "Stage Hunk"));
     finish(&f);
 }
 
@@ -399,8 +414,11 @@ static void test_commit(wui_tk_font_session *fonts)
                         "#||c.bin\n!||Binary file\n#||run.sh\n!||File mode changed from 100644 to 100755\n"
                         "#||crlf.txt  -1  +1\n!||Line endings changed from CRLF to LF\n-1||a\n+|1|a\n"
                         "!||2 more changed files are not shown\n");
-    assert(!find_button(wsap_diff_view_widget(f.view), "Stage"));
-    assert(!find_button(wsap_diff_view_widget(f.view), "Discard"));
+    assert(!find_button(wsap_diff_view_widget(f.view), "Stage Hunk"));
+    assert(!find_button(wsap_diff_view_widget(f.view), "Discard Hunk"));
+    assert(!find_button(wsap_diff_view_widget(f.view), "Stage Lines"));
+    struct wsap_diff_lines selected;
+    assert(!wsap_diff_view_selected_lines(f.view, &selected));
 
     /* The gutter of a header closes its file. Steps skip closed files. */
     press_row(&f.surface, editor, 0, true, 0);
@@ -485,7 +503,7 @@ static void test_repository(wui_tk_font_session *fonts, const char *root)
 
     /* Staging the first change leaves the second, which becomes current. */
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    press_widget(&surface, find_button(wsap_diff_view_widget(tab->diff_view), "Stage"));
+    press_widget(&surface, find_button(wsap_diff_view_widget(tab->diff_view), "Stage Hunk"));
     const struct wsap_diff *diff = wsap_diff_view_diff(tab->diff_view);
     assert(diff->file_count == 1 && diff->files[0].block_count == 1 && diff->files[0].blocks[0].start[1] == 10);
     wsap_tab *staged = wsap_ide_open_git_diff(&ide, "a.txt", true);
@@ -513,10 +531,57 @@ static void test_repository(wui_tk_font_session *fonts, const char *root)
     poll_files(&ide);
     assert(wsap_diff_view_diff(tab->diff_view)->file_count == 1);
 
+    /* On the two-line replacement, a reverse selection ending at column
+     * zero stages only its first row. It must not fall back to the hunk. */
+    wsap_editor_view *right = wsap_diff_view_side(tab->diff_view, 1);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    uint32_t count = editor_text_line_count(editor_document_text(right->doc));
+    struct editor_line row;
+    const struct editor_text *lines = editor_document_text(right->doc);
+    assert(editor_text_line(lines, count - 1, &row));
+    uint32_t last = row.length ? count - 1 : count - 2;
+    press_row(&surface, right, last - 1, false, 0);
+    struct editor_line first, end;
+    assert(editor_text_line(lines, last - 1, &first) && editor_text_line(lines, last, &end));
+    wsap_cursors_set(&right->cursors, end.start, first.start);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_widget(&surface, find_button(wsap_diff_view_widget(tab->diff_view), "Stage Lines"));
+    assert(wsap_ide_open_git_diff(&ide, "a.txt", true) == staged);
+    diff = wsap_diff_view_diff(staged->diff_view);
+    assert(diff->file_count == 1 && diff->additions == 1 && diff->deletions == 1);
+    assert(!strcmp(diff->files->sides[1].text, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\neleven\n12\n"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_UNSTAGE_RANGE, NULL));
+    assert(!wsap_diff_view_diff(staged->diff_view)->file_count);
+    assert(wsap_ide_open_git_diff(&ide, "a.txt", false) == tab);
+    wsap_diff_view_set_split(tab->diff_view, false);
+    wsap_editor_view_set_caret(tab->editor, 0, 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_STAGE_RANGE, NULL));
+    assert(strstr(ide.toast_text, "changed lines"));
+    wsap_editor_view_set_caret(tab->editor, 2, 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_STAGE_RANGE, NULL));
+    assert(wsap_ide_open_git_diff(&ide, "a.txt", true) == staged);
+    diff = wsap_diff_view_diff(staged->diff_view);
+    assert(diff->file_count == 1 && diff->additions == 1 && !diff->deletions);
+    assert(!strcmp(diff->files->sides[1].text, "1\n2\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    press_widget(&surface, find_button(wsap_diff_view_widget(staged->diff_view), "Unstage Lines"));
+    assert(!wsap_diff_view_diff(staged->diff_view)->file_count);
+    assert(wsap_ide_open_git_diff(&ide, "a.txt", false) == tab);
+    wsap_diff_view_set_split(tab->diff_view, true);
+
+    /* A save between selection and button release invalidates the displayed lines. */
+    wsap_editor_view_set_caret(tab->editor, 1, 0);
+    test_write_string(path, "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\neleven\ntwelve\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_STAGE_RANGE, NULL));
+    assert(strstr(ide.toast_text, "Review the diff again"));
+    assert(!wsap_diff_view_diff(staged->diff_view)->file_count);
+    test_write_string(path, "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\neleven\ntwelve\n");
+    poll_files(&ide);
+
     /* Discarding asks first, then restores only the current change. */
     wsap_editor_view_set_caret(tab->editor, 0, 0);
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
-    press_widget(&surface, find_button(wsap_diff_view_widget(tab->diff_view), "Discard"));
+    press_widget(&surface, find_button(wsap_diff_view_widget(tab->diff_view), "Discard Hunk"));
     assert(ide.modal_kind != WSAP_MODAL_NONE);
     char *text = read_text(path);
     assert(strstr(text, "two\n"));

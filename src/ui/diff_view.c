@@ -76,7 +76,7 @@ struct wsap_diff_view {
     struct wsap_row_decor decor;
 
     wui_tk_widget *root, *divider, *commit_box;
-    wui_tk_button *previous, *next, *stage, *discard, *open, *expand, *layouts[2];
+    wui_tk_button *previous, *next, *stage, *lines, *discard, *open, *expand, *layouts[2];
     wui_tk_label *position, *path, *deletions, *additions, *commit_meta, *commit_message;
     wui_tk_retired_storage retired;
 };
@@ -445,12 +445,44 @@ static void repaint(struct wsap_diff_view *view)
         wui_tk_widget_invalidate_flags(&view->editors[i]->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-static void set_button(struct wsap_diff_view *view, wui_tk_button *button, const char *text,
-                       const char *tooltip)
+static void set_button(wui_tk_button *button, const char *text, const char *tooltip)
 {
-    (void)view;
     if (strcmp(wui_tk_button_text(button), text)) wui_tk_button_set_text(button, text);
     wui_tk_widget_set_tooltip(wui_tk_button_widget(button), tooltip);
+}
+
+bool wsap_diff_view_selected_lines(const struct wsap_diff_view *view, struct wsap_diff_lines *lines)
+{
+    if (!view || !lines || view->origin == WSAP_DIFF_FROM_COMMIT || view->diff.file_count != 1 ||
+        !wsap_diff_file_can_stage_lines(view->diff.files)) return false;
+    const wsap_editor_view *editor = view->editors[view->active];
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&editor->cursors);
+    uint32_t first, last;
+    if (editor->cursors.count != 1 || !cursor ||
+        !wsap_cursor_line_range(editor_document_text(editor->doc), *cursor, &first, &last)) return false;
+    *lines = (struct wsap_diff_lines){.paired = view->split};
+    for (size_t i = first; i <= last && i < view->rows.count; ++i) {
+        const struct diff_row *row = &view->rows.items[i];
+        if (row->block == WSAP_DIFF_NONE) continue;
+        for (int side = 0; side < 2; ++side) {
+            uint32_t at = row->lines[side];
+            if (at == WSAP_DIFF_NONE) continue;
+            if (!lines->count[side]) lines->start[side] = at;
+            lines->count[side] = at - lines->start[side] + 1;
+        }
+    }
+    return lines->count[0] || lines->count[1];
+}
+
+static void sync_line_button(struct wsap_diff_view *view, uint32_t row)
+{
+    if (view->origin == WSAP_DIFF_FROM_COMMIT || !view->rows.count) return;
+    const struct wsap_cursors *cursors = &view->editors[view->active]->cursors;
+    const struct wsap_cursor *c = wsap_cursors_primary_const(cursors);
+    /* Only the command needs to inspect the full selection during a drag. */
+    bool enabled = cursors->count == 1 && c &&
+                   (c->head != c->anchor || view->rows.items[row].block != WSAP_DIFF_NONE);
+    wui_tk_widget_set_disabled(wui_tk_button_widget(view->lines), !enabled);
 }
 
 static void sync_toolbar(struct wsap_diff_view *view)
@@ -480,10 +512,15 @@ static void sync_toolbar(struct wsap_diff_view *view)
     bool commit = view->origin == WSAP_DIFF_FROM_COMMIT, staged = view->origin == WSAP_DIFF_FROM_INDEX;
     wui_tk_widget_set_hidden(wui_tk_button_widget(view->stage), commit || !target);
     wui_tk_widget_set_hidden(wui_tk_button_widget(view->discard), commit || staged || !target);
-    set_button(view, view->stage, staged ? whole ? "Unstage File" : "Unstage" : whole ? "Stage File" : "Stage",
+    wui_tk_widget_set_hidden(wui_tk_button_widget(view->lines), commit || !wsap_diff_file_can_stage_lines(target));
+    sync_line_button(view, caret_row(view, NULL));
+    set_button(view->lines, staged ? "Unstage Lines" : "Stage Lines",
+               staged ? "Unstage the selected lines or the line at the caret"
+                      : "Stage the selected lines or the line at the caret");
+    set_button(view->stage, staged ? whole ? "Unstage File" : "Unstage Hunk" : whole ? "Stage File" : "Stage Hunk",
                staged ? whole ? "Unstage the file" : "Unstage the marked change"
                       : whole ? "Stage the file" : "Stage the marked change");
-    set_button(view, view->discard, "Discard",
+    set_button(view->discard, whole ? "Discard File" : "Discard Hunk",
                target && target->untracked ? "Move the untracked file to the trash"
                : whole ? "Discard the changes in the file" : "Discard the marked change");
     wui_tk_widget_set_disabled(wui_tk_button_widget(view->open), !file);
@@ -491,7 +528,7 @@ static void sync_toolbar(struct wsap_diff_view *view)
     bool expandable = view->gaps || view->show_all || view->shown_count;
     wui_tk_widget_set_disabled(wui_tk_button_widget(view->expand), !expandable);
     wsap_icon_set_button(view->icons, view->expand, view->gaps ? WSAP_ICON_EXPAND : WSAP_ICON_COLLAPSE);
-    set_button(view, view->expand, view->gaps ? "Show Unchanged Lines" : "Hide Unchanged Lines",
+    set_button(view->expand, view->gaps ? "Show Unchanged Lines" : "Hide Unchanged Lines",
                view->gaps ? "Show Unchanged Lines" : "Hide Unchanged Lines");
     for (int i = 0; i < 2; ++i)
         wui_tk_widget_set_class(wui_tk_button_widget(view->layouts[i]),
@@ -500,7 +537,12 @@ static void sync_toolbar(struct wsap_diff_view *view)
 
 static void sync_position(struct wsap_diff_view *view)
 {
-    uint32_t change = change_at(view, caret_row(view, NULL));
+    uint32_t row = caret_row(view, NULL);
+    uint32_t change = change_at(view, row);
+    if (change == view->change && view->diff.file_count == 1) {
+        sync_line_button(view, row);
+        return;
+    }
     if (change != view->change) {
         view->change = change;
         repaint(view);
@@ -649,7 +691,10 @@ bool wsap_diff_view_set_diff(struct wsap_diff_view *view, struct wsap_diff *diff
 
     uint64_t column = 0;
     struct row_anchor caret = {0}, top = {0};
-    if (view->loaded) {
+    /* An empty diff has only a placeholder. New changes start at the first
+     * changed row so line commands never point at its preceding context. */
+    bool anchored = view->loaded && view->diff.file_count;
+    if (anchored) {
         caret = make_anchor(view, caret_row(view, &column));
         caret.column = column;
         int first = view->editors[view->active]->scroll_y_lines;
@@ -663,7 +708,7 @@ bool wsap_diff_view_set_diff(struct wsap_diff_view *view, struct wsap_diff *diff
     view->files = files;
     view->change_rows = change_rows;
     view->change_count = changes;
-    if (!show_rows(view, view->loaded ? &caret : NULL, &top)) {
+    if (!show_rows(view, anchored ? &caret : NULL, &top)) {
         view->diff = old;
         view->files = old_files;
         view->change_rows = old_change_rows;
@@ -865,8 +910,9 @@ static void command_cb(wui_tk_button *button, void *ud)
 {
     struct wsap_diff_view *view = ud;
     wui_tk_widget_focus(&view->editors[view->active]->widget);
-    view->host.command(view->host.ud, view, button == view->stage ? WSAP_DIFF_COMMAND_STAGE
-                                                                  : WSAP_DIFF_COMMAND_DISCARD);
+    enum wsap_diff_command command = button == view->lines ? WSAP_DIFF_COMMAND_LINES :
+        button == view->stage ? WSAP_DIFF_COMMAND_STAGE : WSAP_DIFF_COMMAND_DISCARD;
+    view->host.command(view->host.ud, view, command);
 }
 
 static void open_cb(wui_tk_button *button, void *ud)
@@ -938,7 +984,8 @@ static bool build_widgets(struct wsap_diff_view *view)
     view->path = add_label(bar, "ide-diff-path", WUI_TK_LABEL_ELLIPSIS);
     view->deletions = add_label(bar, "ide-git-deletions", WUI_TK_LABEL_CLIP);
     view->additions = add_label(bar, "ide-git-additions", WUI_TK_LABEL_CLIP);
-    view->stage = add_button(view, bar, "Stage", "ide-btn-compact", command_cb);
+    view->lines = add_button(view, bar, "Stage Lines", "ide-btn-compact", command_cb);
+    view->stage = add_button(view, bar, "Stage Hunk", "ide-btn-compact", command_cb);
     view->discard = add_button(view, bar, "Discard", "ide-btn-compact", command_cb);
     view->open = add_icon_button(view, bar, "Open File", WSAP_ICON_OPEN_IN_TAB, open_cb);
     view->expand = add_icon_button(view, bar, "Show Unchanged Lines", WSAP_ICON_EXPAND, expand_cb);
@@ -965,7 +1012,7 @@ static bool build_widgets(struct wsap_diff_view *view)
     if (!view->divider) return false;
     wui_tk_widget_set_class(view->divider, "ide-diff-divider");
     return wui_tk_widget_add_child(body, &view->editors[1]->widget) &&
-           view->previous && view->next && view->stage && view->discard && view->open && view->expand &&
+           view->previous && view->next && view->stage && view->lines && view->discard && view->open && view->expand &&
            view->layouts[0] && view->layouts[1] && view->position && view->path && view->deletions &&
            view->additions && view->commit_meta && view->commit_message;
 }

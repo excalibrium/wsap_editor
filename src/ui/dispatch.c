@@ -1773,13 +1773,19 @@ static bool run_diff_action(wsap_ide *ide, wsap_action_id action)
                  action == WSAP_ACT_GIT_RESTORE_FILE;
     bool stages = action == WSAP_ACT_GIT_STAGE_FILE || action == WSAP_ACT_GIT_STAGE_AND_NEXT ||
                   action == WSAP_ACT_GIT_STAGE_RANGE;
-    bool unstages = action == WSAP_ACT_GIT_UNSTAGE_FILE || action == WSAP_ACT_GIT_UNSTAGE_AND_NEXT;
+    bool unstages = action == WSAP_ACT_GIT_UNSTAGE_FILE || action == WSAP_ACT_GIT_UNSTAGE_AND_NEXT ||
+                    action == WSAP_ACT_GIT_UNSTAGE_RANGE;
     if ((stages && tab->diff.staged) || (unstages && !tab->diff.staged)) {
         wsap_ide_show_toast(ide, stages ? "This change is already staged" : "This change is not staged", NULL);
         return true;
     }
     bool discard = !stages && !unstages && action != WSAP_ACT_GIT_TOGGLE_STAGED;
-    wsap_ide_run_diff_command(ide, tab, discard ? WSAP_DIFF_COMMAND_DISCARD : WSAP_DIFF_COMMAND_STAGE, whole);
+    const struct wsap_cursor *c = wsap_cursors_primary_const(&tab->editor->cursors);
+    bool lines = action == WSAP_ACT_GIT_STAGE_RANGE || action == WSAP_ACT_GIT_UNSTAGE_RANGE ||
+                 (action == WSAP_ACT_GIT_TOGGLE_STAGED && c && c->head != c->anchor);
+    enum wsap_diff_command command = discard ? WSAP_DIFF_COMMAND_DISCARD :
+        lines ? WSAP_DIFF_COMMAND_LINES : WSAP_DIFF_COMMAND_STAGE;
+    wsap_ide_run_diff_command(ide, tab, command, whole);
     return true;
 }
 
@@ -4217,10 +4223,20 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
+    case WSAP_ACT_GIT_UNSTAGE_RANGE:
     case WSAP_ACT_GIT_STAGE_RANGE: {
-        /* The lines of a diff view are not the lines of the file. */
         if (run_diff_action(ide, id)) return true;
+        const wsap_tab *tab = wsap_ide_active_tab(ide);
+        if (id == WSAP_ACT_GIT_UNSTAGE_RANGE || (tab && tab->diff_view)) {
+            wsap_ide_show_toast(ide, id == WSAP_ACT_GIT_UNSTAGE_RANGE ?
+                                "Open a staged diff first" : "Open an unstaged diff first", NULL);
+            return true;
+        }
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
+        if (ev && ev->doc && (editor_document_modified(ev->doc) || editor_document_disk_changed(ev->doc))) {
+            wsap_ide_show_toast(ide, "Save or reload the file before staging lines", NULL);
+            return true;
+        }
         char rel[PATH_MAX];
         if (ev && ev->doc && git_target_rel_path(ide, rel, sizeof(rel), NULL)) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);

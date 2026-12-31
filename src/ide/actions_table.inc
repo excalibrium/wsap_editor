@@ -248,6 +248,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_GIT_UNSTAGE_ALL, "git::UnstageAll", "Git: Unstage All", "git", 7u, false },
     { WSAP_ACT_GIT_UNSTAGE_AND_NEXT, "git::UnstageAndNext", "Git: Unstage And Next", "git", 7u, false },
     { WSAP_ACT_GIT_UNSTAGE_FILE, "git::UnstageFile", "Git: Unstage File", "git", 7u, false },
+    { WSAP_ACT_GIT_UNSTAGE_RANGE, "git::UnstageRange", "Git: Unstage Range", "git", 7u, false },
     { WSAP_ACT_GIT_WORKTREE, "git::Worktree", "Git: Worktree", "git", 7u, false },
     { WSAP_ACT_GIT_GRAPH_FOCUS_NEXT_TAB_STOP, "git_graph::FocusNextTabStop", "Git Graph: Focus Next Tab Stop", "git_graph", 7u, false },
     { WSAP_ACT_GIT_GRAPH_FOCUS_PREVIOUS_TAB_STOP, "git_graph::FocusPreviousTabStop", "Git Graph: Focus Previous Tab Stop", "git_graph", 7u, false },

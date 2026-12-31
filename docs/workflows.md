@@ -63,7 +63,15 @@ Open files without unsaved edits reload automatically via FSEvents on macOS, ino
 | 8 MiB | Maximum file size shown in commit diffs before a notice replaces the file |
 | 20,000 lines | Maximum file length for inline Git blame |
 
-In Changes, use the branch button to switch branches and the arrow beside Commit for additional Git actions. Switching to History keeps the draft commit message. Use `Up` and `Down` to select a file, `Enter` to open the diff, or `Alt+Enter` on Linux and Windows to open the working file. Choose Unified or Split to set the layout for subsequent diff tabs. The arrow buttons navigate changes. Stage, Unstage, and Discard apply to the marked change. Click an unchanged-line row to expand it. The diff tab follows edits, commits, and external file changes and supports Find, copy, and Vim motions.
+In Changes, use the branch button to switch branches and the arrow beside Commit for additional Git actions. Switching to History keeps the draft commit message. Use `Up` and `Down` to select a file, `Enter` to open the diff, or `Alt+Enter` on Linux and Windows to open the working file. Choose Unified or Split to set the layout for subsequent diff tabs. The arrow buttons navigate changes. The hunk buttons apply to the marked change. The file buttons apply to the entire file. Click an unchanged-line row to expand it. The diff tab follows edits, commits, and external file changes and supports Find, copy, and Vim motions.
+
+To stage part of a change, place the caret on a changed line or select a contiguous range and choose **Stage Lines**. Open the staged diff and choose **Unstage Lines** to undo the selection in the index. The commands also appear as **Git: Stage Range** and **Git: Unstage Range**. Both leave the working file intact. If another program changes either version, review the refreshed diff before trying again.
+
+| Layout | Which lines change in the index |
+|---|---|
+| Split | A row with text on both sides replaces the old line with the new line. A row with only one side adds or removes that line. |
+| Unified | A selected `-` line removes the old text. A selected `+` line adds the new text. Select both for a replacement. |
+| Either | The editor skips context, headers and missing-newline notices. A selection ending at column one of the next line excludes that line. |
 
 In History, filter loaded commits by ID, author, subject, or message body. Use `Up`, `Down`, and `Enter` to open a commit, or choose "Copy Commit ID" to copy its full ID. "Show File History" follows the file through detected renames along the first parent of each commit. Use "Open Line Commit" on an attributed line to jump directly to its commit. Open the commit graph from the History toolbar.
 

@@ -55,6 +55,7 @@ OWN_ACTIONS = (
     "git::OpenLineCommit",
     "git::SearchCommits",
     "git::ShowFileHistory",
+    "git::UnstageRange",
     "language_servers::Configure",
     "pane::MoveTabToNextSplit",
     "pane::MoveTabToPreviousSplit",

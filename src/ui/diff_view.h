@@ -22,6 +22,7 @@ enum wsap_diff_origin {
 enum wsap_diff_command {
     WSAP_DIFF_COMMAND_STAGE = 0, /* Unstages in a view of staged changes. */
     WSAP_DIFF_COMMAND_DISCARD,
+    WSAP_DIFF_COMMAND_LINES, /* Applies only the selected rows or the changed line at the caret. */
 };
 
 /* What the owner does for the view. All calls run on the UI thread. */
@@ -39,6 +40,10 @@ struct wsap_diff_view_host {
     /* The user chose a layout. */
     void (*layout_changed)(void *ud, bool split);
 };
+
+/* Maps a single selection or caret to changed source lines. Skips context,
+ * headers and gaps. Returns false on a commit or if there are no changed rows. */
+bool wsap_diff_view_selected_lines(const struct wsap_diff_view *view, struct wsap_diff_lines *lines);
 
 /* Creates an empty view without a parent. Borrows theme, fonts, and icons.
  * Returns NULL on allocation failure. */

@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 631,
-  "ide_count": 538,
+  "total_union": 632,
+  "ide_count": 539,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -4799,6 +4799,20 @@
       "contexts": [
         "GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_GIT_UNSTAGE_RANGE",
+      "name": "git::UnstageRange",
+      "label": "Git: Unstage Range",
+      "namespace": "git",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_GIT_WORKTREE",

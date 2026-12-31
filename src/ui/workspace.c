@@ -4241,6 +4241,18 @@ void wsap_ide_run_diff_command(wsap_ide *ide, wsap_tab *tab, enum wsap_diff_comm
         wsap_ide_show_toast(ide, file ? "Unstage the change before you discard it" : "No changes left", NULL);
         return;
     }
+    if (command == WSAP_DIFF_COMMAND_LINES) {
+        struct wsap_diff_lines lines;
+        if (!wsap_diff_view_selected_lines(tab->diff_view, &lines)) {
+            wsap_ide_show_toast(ide, "Select one range containing changed lines", NULL);
+            return;
+        }
+        wsap_git_err err = wsap_git_apply_lines(ide->git, file, tab->diff.staged, &lines);
+        wsap_ide_show_toast(ide, err ? wsap_git_last_error(ide->git)
+                                  : tab->diff.staged ? "Unstaged selected lines" : "Staged selected lines", NULL);
+        wsap_panels_git_refresh(ide, WSAP_ACT_NONE);
+        return;
+    }
     wsap_panels_git_change(ide, tab->diff.path, tab->diff.staged, file->untracked,
                            whole_file ? WSAP_DIFF_NONE : hunk,
                            wsap_diff_view_diff(tab->diff_view)->patch_hash, discard);
