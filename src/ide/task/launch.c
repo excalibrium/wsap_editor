@@ -9,7 +9,7 @@
 #include "platform/win32/utf.h"
 #endif
 
-#include "ide/task_launch.h"
+#include "ide/task/launch.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -434,7 +434,7 @@ size_t wsap_task_win_cmd_max_units(void)
     wchar_t system[MAX_PATH];
     UINT n = GetSystemDirectoryW(system, ARRAYSIZE(system));
     if (!n || n >= ARRAYSIZE(system)) return 0u;
-    /* Matches shell_command() in pty_win32.c:
+    /* Matches shell_command() in pty/win32.c:
      * "<system>\cmd.exe" /D /E:ON /V:OFF /S /C "<cmdline>" */
     size_t overhead = (size_t)n + (sizeof("\\cmd.exe") - 1u) +
                       (sizeof(" /D /E:ON /V:OFF /S /C ") - 1u) + 4u;

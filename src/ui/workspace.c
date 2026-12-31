@@ -20,7 +20,7 @@
 #include "ide/python.h"
 #include "ide/pytest.h"
 #include "ide/lsp.h"
-#include "ide/task_launch.h"
+#include "ide/task/launch.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"
 #include "platform/win32/utf.h"

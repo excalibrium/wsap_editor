@@ -4,7 +4,7 @@
 #endif
 
 #include "ide/tasks.h"
-#include "ide/task_launch.h"
+#include "ide/task/launch.h"
 #include "platform/program.h"
 
 #include <assert.h>
