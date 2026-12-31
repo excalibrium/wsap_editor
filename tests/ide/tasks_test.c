@@ -57,6 +57,16 @@ static void test_tasks(const char *dir)
     char cmd[256];
     assert(wsap_tasks_build_cmdline(&list.items[0], cmd, sizeof(cmd)));
     assert(strcmp(cmd, "echo 'hello world' 'it'\\''s ok'") == 0);
+    assert(!wsap_tasks_build_cmdline(&list.items[0], cmd, strlen(cmd)));
+    assert(wsap_tasks_build_cmdline(&list.items[0], cmd, strlen(cmd) + 1));
+    wsap_task bad_args = {.command = "echo", .args = NULL, .arg_count = 1};
+    assert(wsap_tasks_build_cmdline(&bad_args, cmd, sizeof(cmd)) && !strcmp(cmd, "echo"));
+    wsap_tasks_free(&list);
+
+    wsap_tasks_init(&list);
+    assert(wsap_tasks_load_root(&list, dir) && list.count == 1);
+    assert(!wsap_tasks_load_root(&list, NULL));
+    assert(wsap_tasks_load_workspace(&list, dir) && list.count == 2);
     wsap_tasks_free(&list);
 }
 
@@ -139,6 +149,8 @@ static void test_notebook(const char *dir)
     assert(nb.cells[0].kind == WSAP_CELL_CODE);
     assert(wsap_notebook_move_cell_down(&nb, 0));
     assert(nb.cells[1].kind == WSAP_CELL_CODE);
+    assert(!wsap_notebook_move_cell_down(&nb, SIZE_MAX));
+    assert(!wsap_notebook_move_cell_down(&nb, nb.cell_count - 1));
     assert(wsap_notebook_delete_cell(&nb, 2));
     assert(nb.cell_count == 2);
 
@@ -186,7 +198,31 @@ static void test_notebook(const char *dir)
     assert(max_nb.next_exec_count == INT_MAX);
     assert(wsap_notebook_run_cell(&max_nb, 0, WSAP_PYTHON_EXE) == 0);
     assert(max_nb.next_exec_count == INT_MAX);
+    assert(wsap_notebook_kernel_running(&max_nb));
+    assert(wsap_notebook_kernel_restart(&max_nb));
+    assert(wsap_notebook_kernel_running(&max_nb));
     wsap_notebook_free(&max_nb);
+
+    /* Load execute_result, display_data, and error outputs; run a one-shot shell cell. */
+    char out_ipynb[PATH_MAX];
+    test_path_join(out_ipynb, sizeof(out_ipynb), dir, "outputs.ipynb");
+    test_write_string(out_ipynb,
+        "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{\"kernelspec\":{\"name\":\"sh\"},"
+        "\"language_info\":{\"name\":\"sh\"}},\"cells\":[{\"cell_type\":\"code\","
+        "\"execution_count\":2,\"source\":\"echo hi\\n\",\"outputs\":["
+        "{\"output_type\":\"execute_result\",\"data\":{\"text/plain\":[\"res\\n\"]}},"
+        "{\"output_type\":\"display_data\",\"data\":{\"text/plain\":\"disp\\n\"}},"
+        "{\"output_type\":\"error\",\"ename\":\"Boom\",\"evalue\":\"bad\"}]}]}");
+    wsap_notebook sh_nb;
+    wsap_notebook_init(&sh_nb);
+    assert(wsap_notebook_load(&sh_nb, out_ipynb));
+    assert(sh_nb.cell_count == 1 && !strcmp(sh_nb.language, "sh"));
+    assert(!strcmp(sh_nb.cells[0].outputs_text, "res\ndisp\nBoom: bad\n"));
+#ifndef _WIN32
+    assert(wsap_notebook_run_cell(&sh_nb, 0, NULL) == 0);
+    assert(!strcmp(sh_nb.cells[0].outputs_text, "hi\n"));
+#endif
+    wsap_notebook_free(&sh_nb);
 }
 
 struct win_probe_ctx {

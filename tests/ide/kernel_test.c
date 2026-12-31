@@ -108,6 +108,9 @@ int main(void)
         assert(i < 4000);
         nanosleep(&(struct timespec){0, 1000000L}, NULL);
     }
+    int status = 0;
+    assert(!wsap_kernel_poll(k, NULL, NULL, &status));
+    assert(!wsap_kernel_poll(NULL, NULL, NULL, &status));
     wsap_kernel_free(k);
     test_temp_dir_remove(root);
     return 0;

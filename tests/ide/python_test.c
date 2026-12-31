@@ -59,6 +59,36 @@ int main(void)
     assert(local && strstr(local, "A project/.venv"));
     free(local);
 
+    /* Interpreter path normalizes to its venv root; invalid system path returns NULL. */
+    char exe[PATH_MAX], nested[PATH_MAX];
+    test_path_join(exe, sizeof(exe), venv, WSAP_PYTHON_BIN "/" WSAP_PYTHON_EXE);
+    char *norm = wsap_python_normalize_venv(exe);
+    assert(norm && !strcmp(norm, venv));
+    free(norm);
+    assert(!wsap_python_normalize_venv("/bin/python3"));
+    assert(!wsap_python_environment(venv, NULL));
+    assert(!setenv("VIRTUAL_ENV", venv, 1));
+    assert(!setenv("CONDA_PREFIX", venv, 1));
+    test_path_join(nested, sizeof(nested), b, "sub/app.py");
+    n = wsap_python_list_venvs(b, nested, &found);
+    assert(n > 0);
+    wsap_python_free_venvs(found, n);
+    assert(!setenv("VIRTUAL_ENV", "", 1));
+    assert(!setenv("CONDA_PREFIX", "", 1));
+
+    char conda[PATH_MAX];
+    test_path_join(conda, sizeof(conda), root, "conda_env");
+    test_path_join(path, sizeof(path), conda, WSAP_PYTHON_BIN);
+    test_mkdir_p(path);
+    test_path_join(exe, sizeof(exe), path, WSAP_PYTHON_EXE);
+    test_write_string(exe, "");
+#ifndef _WIN32
+    assert(chmod(exe, 0755) == 0);
+#endif
+    test_path_join(path, sizeof(path), conda, "conda-meta");
+    test_mkdir_p(path);
+    assert(wsap_python_venv_is_valid(conda));
+
     wsap_settings settings;
     wsap_settings_init_defaults(&settings);
     assert(wsap_settings_set_python_venv(&settings, NULL, home));

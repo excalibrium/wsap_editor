@@ -6,6 +6,7 @@
 #include "python_kernel.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +37,7 @@ wsap_notebook_kernel *wsap_kernel_start(const char *interpreter, const char *roo
     bool ok = k->interpreter && wsap_python_environment(venv, env) &&
         wsap_start_tool(&k->child, (struct wsap_spawn){
             .cwd = root, .process_group = true, .errors = WSAP_MERGE,
-            .env = (const char *const *)env, .env_count = env[0] ? 2u : 0u,
+            .env = (const char *const *)env, .env_count = env[0] ? (env[1] ? 2u : 1u) : 0u,
 #ifdef _WIN32
             .interrupt_event = true,
 #endif
@@ -177,7 +178,10 @@ static bool parse_line(wsap_notebook_kernel *k, char *line, size_t length, int *
                 valid = *output != NULL;
             }
             if (valid) {
-                if (!reading) *status = yyjson_get_int(rc);
+                if (!reading) {
+                    int64_t code = yyjson_get_sint(rc);
+                    *status = code < INT_MIN ? INT_MIN : (code > INT_MAX ? INT_MAX : (int)code);
+                }
                 k->busy = k->reading = reading;
                 if (frame != line && callback) callback(data, line, (size_t)(frame - line));
             }
@@ -195,9 +199,10 @@ static bool exchange(wsap_notebook_kernel *k, int *status, char **output,
                      wsap_kernel_line_cb callback, void *data)
 {
     struct wsap_capture *buf = &k->input;
-    if (!flush_request(k) || !wsap_collect_pipe(&k->child.out, buf, MAX_FRAME + 1u)) return false;
+    if (k->child.out == WSAP_NO_PIPE || !flush_request(k) ||
+        !wsap_collect_pipe(&k->child.out, buf, MAX_FRAME + 1u)) return false;
     size_t used = 0;
-    while (k->scanned < buf->size) {
+    while (k->scanned < buf->size && k->busy && !k->reading) {
         char *end = memchr(buf->data + k->scanned, '\n', buf->size - k->scanned);
         if (!end) break;
         size_t length = (size_t)(end - buf->data) - used;

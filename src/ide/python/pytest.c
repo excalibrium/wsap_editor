@@ -75,7 +75,7 @@ struct wsap_pytest *wsap_pytest_start(const char *root, const char *path, const 
     const char *args[] = {"-u", "-c", WSAP_PYTEST_RUNNER, path, target};
     if (!wsap_start_tool(&io->child, (struct wsap_spawn){
             .cwd = root, .process_group = true, .env = (const char *const *)env,
-            .env_count = env[0] ? 2u : 0u, .errors = WSAP_MERGE,
+            .env_count = env[0] ? (env[1] ? 2u : 1u) : 0u, .errors = WSAP_MERGE,
         }, python, args, sizeof(args) / sizeof(args[0]))) goto fail;
     if (!io->length) wsap_pipe_close(&io->child.in);
     free(env[0]);
