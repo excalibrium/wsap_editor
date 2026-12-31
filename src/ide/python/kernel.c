@@ -202,7 +202,12 @@ static bool exchange(wsap_notebook_kernel *k, int *status, char **output,
     if (k->child.out == WSAP_NO_PIPE || !flush_request(k) ||
         !wsap_collect_pipe(&k->child.out, buf, MAX_FRAME + 1u)) return false;
     size_t used = 0;
-    while (k->scanned < buf->size && k->busy && !k->reading) {
+    bool stopped = false;
+    while (k->scanned < buf->size) {
+        if (!k->busy || k->reading) {
+            stopped = true;
+            break;
+        }
         char *end = memchr(buf->data + k->scanned, '\n', buf->size - k->scanned);
         if (!end) break;
         size_t length = (size_t)(end - buf->data) - used;
@@ -214,7 +219,7 @@ static bool exchange(wsap_notebook_kernel *k, int *status, char **output,
         buf->size -= used;
         memmove(buf->data, buf->data + used, buf->size);
     }
-    k->scanned = buf->size;
+    k->scanned = stopped ? 0 : buf->size;
     if (!k->busy && !buf->size && buf->capacity > 65536) {
         free(buf->data);
         *buf = (struct wsap_capture){0};
