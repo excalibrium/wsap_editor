@@ -1184,6 +1184,12 @@ struct wsap_term *wsap_term_create_program(int cols, int rows, const char *cwd, 
     return create_terminal(cols, rows, cwd, title, NULL, argv, env);
 }
 
+struct wsap_term *wsap_term_create_shell(int cols, int rows, const char *cwd, const char *cmd,
+                                         const char *title, const char *const *env)
+{
+    return create_terminal(cols, rows, cwd, title, cmd, NULL, env);
+}
+
 void wsap_term_destroy(struct wsap_term *t)
 {
     if (!t)

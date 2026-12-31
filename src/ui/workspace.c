@@ -20,6 +20,7 @@
 #include "ide/python.h"
 #include "ide/pytest.h"
 #include "ide/lsp.h"
+#include "ide/task_launch.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"
 #include "platform/win32/utf.h"
@@ -3502,17 +3503,22 @@ static void init_terminal_view(wsap_ide *ide, wsap_terminal_view *view, struct w
     view->caret.window_inactive = &ide->window_inactive;
 }
 
-static wsap_tab *open_terminal_tab_at(wsap_ide *ide, const char *cmd, const char *title,
-                                      const char *cwd)
+static wsap_tab *open_terminal_tab_spec(wsap_ide *ide, const char *cmd,
+                                        const char *const *argv,
+                                        const char *const *env,
+                                        const char *title, const char *cwd)
 {
     if (!ide || !ide->active_pane) return NULL;
     wsap_tab *tab = new_tab(ide);
     if (!tab) return NULL;
     tab->kind = WSAP_ITEM_TERMINAL;
     tab->title = strdup(title && title[0] ? title : "Terminal");
-    if (!cwd && ide->project && wsap_project_root_count(ide->project))
+    if ((!cwd || !cwd[0]) && ide->project && wsap_project_root_count(ide->project))
         cwd = wsap_project_root_path(ide->project, 0u);
-    tab->term = wsap_term_create(100, 28, cwd, cmd, tab->title);
+    if (argv)
+        tab->term = wsap_term_create_program(100, 28, cwd, tab->title, argv, env);
+    else
+        tab->term = wsap_term_create_shell(100, 28, cwd, cmd, tab->title, env);
     if (!tab->term) {
         tab_destroy(tab);
         return NULL;
@@ -3526,6 +3532,12 @@ static wsap_tab *open_terminal_tab_at(wsap_ide *ide, const char *cmd, const char
     init_terminal_view(ide, tv, tab->term);
     tab->term_view = tv;
     return show_new_tab(ide, tab);
+}
+
+static wsap_tab *open_terminal_tab_at(wsap_ide *ide, const char *cmd, const char *title,
+                                      const char *cwd)
+{
+    return open_terminal_tab_spec(ide, cmd, NULL, NULL, title, cwd);
 }
 
 wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char *title)
@@ -7523,13 +7535,94 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
         wsap_ide_refresh_diagnostics(ide);
         wsap_ide_show_toast(ide, title, NULL);
     } else {
-        char cmd[512];
-        if (!wsap_tasks_build_cmdline(task, cmd, sizeof(cmd))) {
-            wsap_ide_show_toast(ide, "Task command line too long", NULL);
+        const char *command = task->command;
+        if (!wsap_task_command_valid(command)) {
+            wsap_ide_show_toast(ide, "Could not start the task", NULL);
             return false;
         }
-        if (ide->headless) wsap_ide_show_toast(ide, title, NULL);
-        else if (!open_terminal_tab_at(ide, cmd, title, task->cwd)) return false;
+        const char *cwd = task->cwd;
+        if ((!cwd || !cwd[0]) && ide->project && wsap_project_root_count(ide->project))
+            cwd = wsap_project_root_path(ide->project, 0u);
+        char **env = NULL;
+        const char *bad_key = NULL;
+        wsap_task_env_status env_status = wsap_task_build_env(task, &env, &bad_key);
+        if (env_status != WSAP_TASK_ENV_OK) {
+            if (env_status == WSAP_TASK_ENV_INVALID) {
+                char message[256];
+                if (bad_key) {
+                    snprintf(message, sizeof(message),
+                             "Invalid task environment variable \"%.120s\"", bad_key);
+                } else {
+                    snprintf(message, sizeof(message),
+                             "Invalid task environment variable name");
+                }
+                wsap_ide_show_toast(ide, message, NULL);
+            } else {
+                wsap_ide_show_toast(ide, "Could not start the task", NULL);
+            }
+            return false;
+        }
+        if (ide->headless) {
+            wsap_task_free_env(env);
+            wsap_ide_show_toast(ide, title, NULL);
+        } else {
+            /* Reject a missing working directory before launching so Windows
+             * shell tasks do not silently fall back to the editor directory. */
+            if (cwd && cwd[0] && !is_dir_path(cwd)) {
+                wsap_ide_show_toast(ide, "Could not start the task", NULL);
+                wsap_task_free_env(env);
+                return false;
+            }
+            char *program = NULL;
+            bool shell = false;
+            bool builtin = false;
+            if (!wsap_task_resolve_program(command, cwd, env, &program,
+                                           &shell, &builtin)) {
+                char message[256];
+                snprintf(message, sizeof(message), "Task program \"%.160s\" not found", command);
+                wsap_ide_show_toast(ide, message, NULL);
+                wsap_task_free_env(env);
+                return false;
+            }
+#ifdef _WIN32
+            if (shell) {
+                char *cmdline = wsap_task_win_build_cmd_line(program, builtin, task,
+                                                             wsap_task_win_cmd_max_units());
+                free(program);
+                if (!cmdline) {
+                    wsap_ide_show_toast(ide, "Could not start the task", NULL);
+                    wsap_task_free_env(env);
+                    return false;
+                }
+                wsap_tab *opened = open_terminal_tab_spec(ide, cmdline, NULL,
+                                                          (const char *const *)env,
+                                                          title, cwd);
+                free(cmdline);
+                wsap_task_free_env(env);
+                if (!opened) {
+                    wsap_ide_show_toast(ide, "Could not start the task", NULL);
+                    return false;
+                }
+            } else
+#endif
+            {
+                (void)shell;
+                (void)builtin;
+                const char **argv = wsap_task_build_argv(task, program);
+                if (!argv ||
+                    !open_terminal_tab_spec(ide, NULL, argv,
+                                            (const char *const *)env, title, cwd)) {
+                    wsap_ide_show_toast(ide, "Could not start the task", NULL);
+                    free(argv);
+                    free(program);
+                    wsap_task_free_env(env);
+                    return false;
+                }
+                free(argv);
+                free(program);
+                wsap_task_free_env(env);
+            }
+        }
     }
     free(ide->last_task_cmd);
     ide->last_task_cmd = NULL;

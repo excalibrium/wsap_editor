@@ -22,6 +22,7 @@ ide_src = files(
     'snippets.c',
     'subprocess.c',
     'symbol_index.c',
+    'task_launch.c',
     'tasks.c',
     'viewers.c',
     'watcher.c',
