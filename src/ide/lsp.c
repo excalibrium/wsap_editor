@@ -6,6 +6,7 @@
 #endif
 
 #include "ide/lsp.h"
+#include "ide/config_file.h"
 #include "ide/python.h"
 #include "editor/position.h"
 #include "ide/glob_internal.h"
@@ -488,18 +489,149 @@ static char *parse_markup(yyjson_val *v, bool string_is_markdown)
     return parse_markup_depth(v, string_is_markdown, 0);
 }
 
-static void free_text_edits(wsap_lsp_text_edit *edits, size_t count)
+void wsap_lsp_text_edits_free(wsap_lsp_text_edit *edits, size_t count)
 {
     for (size_t i = 0; i < count; i++)
         free(edits[i].new_text);
     free(edits);
 }
 
+struct wsap_lsp_completions {
+    yyjson_doc *doc;
+    size_t refs, count;
+    yyjson_val *items[];
+};
+
+static wsap_lsp_completions *completion_list(yyjson_doc *doc, yyjson_val *result, size_t *count)
+{
+    yyjson_val *items = yyjson_is_arr(result) ? result : yyjson_obj_get(result, "items");
+    size_t n = yyjson_arr_size(items);
+    if (!n || n > (SIZE_MAX - sizeof(wsap_lsp_completions)) / sizeof(yyjson_val *)) return NULL;
+    wsap_lsp_completions *list = malloc(sizeof(*list) + n * sizeof(*list->items));
+    if (!list) return NULL;
+    list->refs = 1;
+    list->doc = doc;
+    list->count = *count = n;
+    size_t i, max;
+    yyjson_val *item;
+    yyjson_arr_foreach(items, i, max, item) list->items[i] = item;
+    return list;
+}
+
+wsap_lsp_completions *wsap_lsp_completions_retain(wsap_lsp_completions *list)
+{
+    if (list) ++list->refs;
+    return list;
+}
+
+void wsap_lsp_completions_release(wsap_lsp_completions *list)
+{
+    if (list && !--list->refs) {
+        yyjson_doc_free(list->doc);
+        free(list);
+    }
+}
+
+bool wsap_lsp_completion_at(const wsap_lsp_completions *list, size_t index,
+                            wsap_lsp_completion_item *out)
+{
+    if (!list || index >= list->count || !out) return false;
+    yyjson_val *entry = list->items[index];
+    const char *label = wsap_config_string(yyjson_obj_get(entry, "label"));
+    if (!label || !*label || yyjson_get_int(yyjson_obj_get(entry, "insertTextFormat")) == 2)
+        return false;
+    yyjson_val *details = yyjson_obj_get(entry, "labelDetails");
+    const char *detail = wsap_config_string(yyjson_obj_get(details, "description"));
+    if (!detail || !*detail) detail = wsap_config_string(yyjson_obj_get(details, "detail"));
+    if (!detail || !*detail) detail = wsap_config_string(yyjson_obj_get(entry, "detail"));
+    *out = (wsap_lsp_completion_item){
+        .label = label, .detail = detail,
+        .filter_text = wsap_config_string(yyjson_obj_get(entry, "filterText")),
+        .kind = (int)yyjson_get_int(yyjson_obj_get(entry, "kind")),
+        .has_additional_edits = yyjson_arr_size(yyjson_obj_get(entry, "additionalTextEdits")) != 0,
+    };
+    return true;
+}
+
+static bool read_edit_position(yyjson_val *value, wsap_lsp_position *out)
+{
+    yyjson_val *line = yyjson_obj_get(value, "line"), *col = yyjson_obj_get(value, "character");
+    if (!yyjson_is_uint(line) || !yyjson_is_uint(col) ||
+        yyjson_get_uint(line) > INT32_MAX || yyjson_get_uint(col) > INT32_MAX) return false;
+    *out = (wsap_lsp_position){(uint32_t)yyjson_get_uint(line), (uint32_t)yyjson_get_uint(col)};
+    return true;
+}
+
+static bool read_edit_range(yyjson_val *value, wsap_lsp_range *out)
+{
+    return read_edit_position(yyjson_obj_get(value, "start"), &out->start) &&
+           read_edit_position(yyjson_obj_get(value, "end"), &out->end) &&
+           (out->start.line < out->end.line ||
+            (out->start.line == out->end.line && out->start.character <= out->end.character));
+}
+
+static bool read_text_edit(yyjson_val *value, wsap_lsp_text_edit *edit)
+{
+    const char *text = wsap_config_string(yyjson_obj_get(value, "newText"));
+    return text && read_edit_range(yyjson_obj_get(value, "range"), &edit->range) &&
+           (edit->new_text = dup_str(text)) != NULL;
+}
+
+wsap_lsp_text_edit *wsap_lsp_completion_edits(const wsap_lsp_completions *list, size_t index,
+                                              wsap_lsp_range fallback, bool replace,
+                                              size_t *count)
+{
+    if (!count) return NULL;
+    *count = 0;
+    wsap_lsp_completion_item item;
+    if (!wsap_lsp_completion_at(list, index, &item)) return NULL;
+    yyjson_val *entry = list->items[index];
+    yyjson_val *extra = yyjson_obj_get(entry, "additionalTextEdits");
+    if (extra && !yyjson_is_arr(extra)) return NULL;
+    size_t n = yyjson_arr_size(extra);
+    wsap_lsp_text_edit *edits = calloc(n + 1, sizeof(*edits));
+    if (!edits) return NULL;
+    if (n) {
+        size_t i, max;
+        yyjson_val *value;
+        yyjson_arr_foreach(extra, i, max, value) {
+            if (!read_text_edit(value, &edits[i])) goto fail;
+        }
+    }
+    yyjson_val *primary = yyjson_obj_get(entry, "textEdit");
+    const char *text;
+    if (primary) {
+        text = wsap_config_string(yyjson_obj_get(primary, "newText"));
+        yyjson_val *range = yyjson_obj_get(primary, "range");
+        if (range) {
+            if (!read_edit_range(range, &edits[n].range)) goto fail;
+        } else {
+            wsap_lsp_range ins, rep;
+            if (!read_edit_range(yyjson_obj_get(primary, "insert"), &ins) ||
+                !read_edit_range(yyjson_obj_get(primary, "replace"), &rep) ||
+                ins.start.line != rep.start.line || ins.start.character != rep.start.character ||
+                ins.end.line != rep.end.line || ins.end.character > rep.end.character) goto fail;
+            edits[n].range = replace ? rep : ins;
+        }
+        if (edits[n].range.start.line != edits[n].range.end.line) goto fail;
+    } else {
+        yyjson_val *insert = yyjson_obj_get(entry, "insertText");
+        text = insert ? wsap_config_string(insert) : item.label;
+        edits[n].range = fallback;
+    }
+    if (!text || !(edits[n].new_text = dup_str(text))) goto fail;
+    *count = n + 1;
+    return edits;
+fail:
+    wsap_lsp_text_edits_free(edits, n + 1);
+    return NULL;
+}
+
 static void free_workspace_edit(wsap_lsp_workspace_edit *we)
 {
     for (size_t i = 0; i < we->entry_count; i++) {
         free(we->entries[i].uri);
-        free_text_edits(we->entries[i].edits, we->entries[i].edit_count);
+        wsap_lsp_text_edits_free(we->entries[i].edits, we->entries[i].edit_count);
     }
     free(we->entries);
     memset(we, 0, sizeof(*we));
@@ -707,19 +839,11 @@ static void free_call_item(wsap_lsp_call_hierarchy_item *item)
 static void free_response(wsap_lsp_response *r)
 {
     free(r->error_message);
-    free(r->raw_result_json);
     for (size_t i = 0; i < r->location_count; i++)
         free(r->locations[i].uri);
     free(r->locations);
     free(r->highlights);
-    for (size_t i = 0; i < r->completion_count; i++) {
-        free(r->completions[i].label);
-        free(r->completions[i].detail);
-        free(r->completions[i].insert_text);
-        free(r->completions[i].filter_text);
-        free(r->completions[i].text_edit.new_text);
-    }
-    free(r->completions);
+    wsap_lsp_completions_release(r->completions);
     free(r->hover.markdown);
     for (size_t i = 0; i < r->signature_help.signature_count; i++) {
         free(r->signature_help.signatures[i].label);
@@ -734,7 +858,7 @@ static void free_response(wsap_lsp_response *r)
         free_workspace_edit(&r->code_actions[i].edit);
     }
     free(r->code_actions);
-    free_text_edits(r->edits, r->edit_count);
+    wsap_lsp_text_edits_free(r->edits, r->edit_count);
     for (size_t i = 0; i < r->symbol_count; i++) {
         free(r->symbols[i].name);
         free(r->symbols[i].detail);
@@ -762,53 +886,10 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
 {
     if (!res || yyjson_is_null(res))
         return;
-    resp->raw_result_json = yyjson_val_write(res, 0, NULL);
 
     switch (resp->kind) {
-    case WSAP_LSP_REQ_COMPLETION: {
-        yyjson_val *items = yyjson_is_arr(res) ? res : yyjson_obj_get(res, "items");
-        if (yyjson_is_arr(items)) {
-            size_t n = yyjson_arr_size(items);
-            resp->completions = n ? calloc(n, sizeof(*resp->completions)) : NULL;
-            if (resp->completions) {
-                size_t i, max;
-                yyjson_val *iv;
-                yyjson_arr_foreach(items, i, max, iv) {
-                    if (!yyjson_is_obj(iv))
-                        continue;
-                    wsap_lsp_completion_item *c = &resp->completions[resp->completion_count++];
-                    c->label = dup_json_str(yyjson_obj_get(iv, "label"));
-                    c->detail = dup_json_str(yyjson_obj_get(iv, "detail"));
-                    c->insert_text = dup_json_str(yyjson_obj_get(iv, "insertText"));
-                    c->filter_text = dup_json_str(yyjson_obj_get(iv, "filterText"));
-                    yyjson_val *te = yyjson_obj_get(iv, "textEdit");
-                    if (yyjson_is_obj(te)) {
-                        yyjson_val *nt = yyjson_obj_get(te, "newText");
-                        yyjson_val *rng = yyjson_obj_get(te, "range");
-                        yyjson_val *ins_rng = yyjson_obj_get(te, "insert");
-                        yyjson_val *rep_rng = yyjson_obj_get(te, "replace");
-                        if (yyjson_is_str(nt) && yyjson_is_obj(rng)) {
-                            c->has_text_edit = true;
-                            c->text_edit.range = parse_range(rng);
-                            c->text_edit.new_text = dup_str(yyjson_get_str(nt));
-                        } else if (yyjson_is_str(nt) && yyjson_is_obj(ins_rng)) {
-                            c->has_text_edit = true;
-                            c->text_edit.range = parse_range(ins_rng);
-                            c->text_edit.new_text = dup_str(yyjson_get_str(nt));
-                            if (yyjson_is_obj(rep_rng)) {
-                                c->has_replace_range = true;
-                                c->replace_range = parse_range(rep_rng);
-                            }
-                        }
-                    }
-                    yyjson_val *kind = yyjson_obj_get(iv, "kind");
-                    if (yyjson_is_int(kind))
-                        c->kind = (int)yyjson_get_int(kind);
-                }
-            }
-        }
+    case WSAP_LSP_REQ_COMPLETION:
         break;
-    }
     case WSAP_LSP_REQ_HOVER:
         if (yyjson_is_obj(res)) {
             resp->hover.markdown = parse_markup(yyjson_obj_get(res, "contents"), true);
@@ -1465,6 +1546,9 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                         resp.has_error = true;
                         resp.error_message = dup_str("Incomplete workspace diagnostics");
                     }
+                } else if (req.kind == WSAP_LSP_REQ_COMPLETION) {
+                    resp.completions = completion_list(doc, res, &resp.completion_count);
+                    if (resp.completions) doc = NULL;
                 } else {
                     populate_response(&resp, res);
                 }
@@ -1949,6 +2033,12 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_val *sync = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_bool(mdoc, sync, "didSave", true);
     yyjson_mut_obj_add_val(mdoc, td, "synchronization", sync);
+    yyjson_mut_val *completion = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *item = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, item, "labelDetailsSupport", true);
+    yyjson_mut_obj_add_bool(mdoc, item, "insertReplaceSupport", true);
+    yyjson_mut_obj_add_val(mdoc, completion, "completionItem", item);
+    yyjson_mut_obj_add_val(mdoc, td, "completion", completion);
     yyjson_mut_val *ds = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_bool(mdoc, ds, "hierarchicalDocumentSymbolSupport", true);
     yyjson_mut_obj_add_val(mdoc, td, "documentSymbol", ds);

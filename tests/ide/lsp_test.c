@@ -282,7 +282,7 @@ static void on_workspace_done(const wsap_lsp_response *response, void *data)
 {
     struct workspace_fixture *fixture = data;
     assert(response->kind == WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC);
-    assert(response->id == fixture->id && !response->has_error && !response->raw_result_json);
+    assert(response->id == fixture->id && !response->has_error);
     assert(!wsap_lsp_diagnostic_batch(fixture->client));
     fixture->done++;
 }

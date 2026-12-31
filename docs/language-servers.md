@@ -39,6 +39,12 @@ This entry in a trusted folder's `.zed/tasks.json` runs `ty` even when language 
 | Output | The checker can write to stdout or stderr. The editor rejects output at 8 MiB or above and reports with more than 65,536 findings. |
 | Results | The newest successful checker replaces the previous task's reports and leaves language server results intact. A failed run without diagnostics retains the last report. Stop Workspace Checks cancels the checker and clears its results. |
 
+## Completion and imports
+
+Press `Ctrl+Space` to request completions. When a server such as `ty` suggests a name from another module, the popup includes the module when the server supplies it. Select the suggestion and press `Enter` or `Tab`. Use `Shift+Enter` to replace the rest of the word when the server offers separate insert and replace ranges.
+
+The editor applies the completion and its [additional text edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#completionItem) in a single undo step. For example, selecting `Path` from `pathlib` can add `from pathlib import Path` at the top of the file. If the edits overlap or the source has changed outside the typed prefix, request completions again.
+
 ## Configuration
 
 "Settings → Language & Tools → Language Servers" lists every recognized language server with its version, workspace directories, or the reason the server is not running. Clicking "Configure" opens fields for the server executable path, arguments, and environment variables. `wsap_editor` parses quotes and backslashes with shell-like escaping without variable or glob expansion. "Save and Restart" writes `settings.json` and restarts the server.

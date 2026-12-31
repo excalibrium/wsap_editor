@@ -139,6 +139,41 @@ static void check_workspace_reports(wsap_ide *ide, const char *root)
     assert(unlink(closed) == 0);
 }
 
+static void check_auto_import(wsap_ide *ide, const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "auto_import.py");
+    const char *source = "file = Pat";
+    test_write_string(path, source);
+    wsap_tab *tab = wsap_ide_open_file(ide, path, 1, 1);
+    assert(tab);
+    wsap_editor_view *ev = tab->editor;
+    wui_tk_ui_event append = wui_tk_ui_event_text("A", 1, 0);
+    assert(wui_tk_widget_event(&ev->widget, &append));
+    assert(wsap_cursors_primary_const(&ev->cursors)->head == strlen(source));
+    wsap_dispatch_trigger_completion(ide, 0, true);
+    for (int i = 0; i < 1600 && !ev->popup_visible; ++i) poll_server(ide);
+    assert(ev->popup_visible && ev->popup_mode == WSAP_POPUP_COMPLETIONS);
+    size_t i;
+    for (i = 0; i < ev->popup_filtered_count; ++i) {
+        const struct wsap_popup_item *item = &ev->popup_items[ev->popup_filtered[i]];
+        if (!strcmp(item->label, "Path") && strstr(item->detail, "pathlib")) break;
+    }
+    assert(i < ev->popup_filtered_count);
+    ev->popup_selected = i;
+    assert(wsap_editor_view_popup_accept(ev, false));
+    char *text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    assert(!strcmp(text, "from pathlib import Path\nfile = Path"));
+    assert(wsap_cursors_primary_const(&ev->cursors)->head == strlen(text));
+    free(text);
+    assert(editor_document_undo(ev->doc, NULL));
+    text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    assert(!strcmp(text, source));
+    free(text);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM, NULL));
+    assert(unlink(path) == 0);
+}
+
 int main(void)
 {
     char root[PATH_MAX], base[PATH_MAX], child[PATH_MAX], main_py[PATH_MAX], ty_toml[PATH_MAX];
@@ -222,6 +257,7 @@ int main(void)
     wsap_modals_close(&ide);
     check_workspace_reports(&ide, root);
     check_outside_changes(&ide, root);
+    check_auto_import(&ide, root);
 
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);

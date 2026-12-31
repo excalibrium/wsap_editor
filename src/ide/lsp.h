@@ -70,18 +70,32 @@ typedef struct wsap_lsp_text_edit {
     char *new_text;
 } wsap_lsp_text_edit;
 
-/* One completion candidate returned by textDocument/completion. */
+/* A completion response retains the server message until the popup closes. */
+typedef struct wsap_lsp_completions wsap_lsp_completions;
+
+/* Display strings borrow storage from the completion list. */
 typedef struct wsap_lsp_completion_item {
-    char *label;
-    char *detail;
-    char *insert_text;
+    const char *label, *detail, *filter_text;
     int kind;
-    char *filter_text;
-    bool has_text_edit;
-    wsap_lsp_text_edit text_edit;
-    bool has_replace_range;
-    wsap_lsp_range replace_range;
+    bool has_additional_edits;
 } wsap_lsp_completion_item;
+
+/* Extends the lifetime of a completion list past the response callback. */
+wsap_lsp_completions *wsap_lsp_completions_retain(wsap_lsp_completions *list);
+/* Releases a reference to the list. Accepts NULL. */
+void wsap_lsp_completions_release(wsap_lsp_completions *list);
+/* Reads the display fields of a plain-text completion. Returns false for
+ * unsupported snippets, invalid labels, or an out-of-range index. */
+bool wsap_lsp_completion_at(const wsap_lsp_completions *list, size_t index,
+                            wsap_lsp_completion_item *out);
+/* Decodes only the selected candidate. The main edit follows its additional
+ * edits and uses fallback when the server supplied no range. Returns an owned
+ * array to release with wsap_lsp_text_edits_free, or NULL on invalid input. */
+wsap_lsp_text_edit *wsap_lsp_completion_edits(const wsap_lsp_completions *list, size_t index,
+                                              wsap_lsp_range fallback, bool replace,
+                                              size_t *count);
+/* Frees an owned array of count text edits and their replacement strings. */
+void wsap_lsp_text_edits_free(wsap_lsp_text_edit *edits, size_t count);
 
 /* Hover text and optional target range. Plain text and language-tagged strings
  * from the server arrive as Markdown code fences. */
@@ -179,8 +193,8 @@ typedef struct wsap_lsp_folding_range_info {
     char *kind;
 } wsap_lsp_folding_range_info;
 
-/* Parsed LSP response delivered to request callbacks. All pointed-to memory is
- * owned by the dispatcher and invalidated as soon as the callback returns. */
+/* Response data expires when the callback returns. A callback can retain the
+ * completion list with wsap_lsp_completions_retain. */
 typedef struct wsap_lsp_response {
     /* Request IDs are unique within a single server session. */
     uint64_t session_id;
@@ -189,7 +203,6 @@ typedef struct wsap_lsp_response {
     bool has_error;
     int error_code;
     char *error_message;
-    char *raw_result_json;
 
     wsap_lsp_location *locations;
     size_t location_count;
@@ -197,7 +210,7 @@ typedef struct wsap_lsp_response {
     wsap_lsp_document_highlight_info *highlights;
     size_t highlight_count;
 
-    wsap_lsp_completion_item *completions;
+    wsap_lsp_completions *completions;
     size_t completion_count;
 
     wsap_lsp_hover_info hover;

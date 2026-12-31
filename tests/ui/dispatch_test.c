@@ -326,6 +326,14 @@ static void test_caret_navigation(const char *root)
     press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
     type_keys(ev, "i");
 
+    const struct wsap_popup_item matches[] = {
+        {.label = "conflict"}, {.label = "first"}, {.label = "left"}, {.label = "right"},
+        {.label = "second", .filter_text = "f2"}, {.label = "after"}, {.label = "flag"},
+    };
+    wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, matches, 7, NULL, NULL);
+    const size_t order[] = {1, 4, 6, 0, 2, 5};
+    assert(ev->popup_filtered_count == 6);
+    assert(!memcmp(order, ev->popup_filtered, sizeof(order)));
     const struct wsap_popup_item items[] = { { .label = "foobar" }, { .label = "foos" } };
     wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, 2, NULL, NULL);
     press_key(ev, WUI_TK_UI_KEY_DOWN, 0, 0);

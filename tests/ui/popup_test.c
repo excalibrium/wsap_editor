@@ -384,12 +384,15 @@ static void check_popup_resize(wsap_editor_view *view, wui_tk_surface *surface, 
 {
     wui_tk_scene scene = { 0 };
     struct wsap_popup_item items[15] = { 0 };
+    char names[15][16];
     for (int i = 0; i < 15; i++) {
-        snprintf(items[i].label, sizeof(items[i].label), "entry%d", i);
+        snprintf(names[i], sizeof(names[i]), "entry%d", i);
+        items[i].label = names[i];
         items[i].user_index = i;
     }
     int accepted = -1;
     wsap_editor_view_show_items(view, WSAP_POPUP_CODE_ACTIONS, items, 15u, accept_item, &accepted);
+    memset(names, 0, sizeof(names));
     wsap_editor_view_popup_move(view, INT_MAX);
     build(surface, &scene);
     assert(find_run(&scene, "entry14"));
@@ -537,7 +540,7 @@ static void check_item_preview(wsap_editor_view *view, wui_tk_surface *surface, 
         "Ruff (SIM105): Replace `try`-`except`-`pass` with `contextlib.suppress(OSError)`";
     struct wsap_popup_item items[3] = { { .user_index = 0 }, { .label = "Disable for this line", .user_index = 1 },
                                         { .label = "Fix all problems", .user_index = 2 } };
-    snprintf(items[0].label, sizeof(items[0].label), "%s", title);
+    items[0].label = title;
     char *text = malloc(65536);
     assert(text);
     wsap_cursors_set(&view->cursors, 0u, editor_text_length(editor_document_text(view->doc)));
@@ -617,7 +620,7 @@ static void check_item_preview(wsap_editor_view *view, wui_tk_surface *surface, 
 
     /* The list moves left of a caret near the right edge to keep the preview on
      * its right. It stays there for an item without changes. */
-    snprintf(items[0].label, sizeof(items[0].label), "Fix");
+    items[0].label = "Fix";
     wui_tk_surface_resize(surface, wui_tk_vec2i_make(wui_tk_px(scale, 1000), wui_tk_px(scale, 700)));
     char spaces[91];
     memset(spaces, ' ', 90u);

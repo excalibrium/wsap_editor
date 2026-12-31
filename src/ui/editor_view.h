@@ -51,15 +51,9 @@ struct wsap_popup_card {
 
 /* One selectable entry displayed in an interactive editor popup list. */
 struct wsap_popup_item {
-    char label[256];
-    char detail[128];
-    char insert_text[256];
-    char filter_text[128];
+    const char *label, *detail, *filter_text;
     int32_t kind;
     int32_t user_index;
-    bool has_edit;
-    uint32_t edit_start;
-    uint32_t edit_end;
 };
 
 /* Invoked when the user accepts an item from an interactive editor popup. */
@@ -315,6 +309,7 @@ typedef struct wsap_editor_view {
     bool popup_filter_anchor_valid;
     wsap_popup_accept_cb popup_on_accept;
     void *popup_accept_ud;
+    void (*popup_release)(void *ud);
     struct wsap_item_preview item_preview;
     wsap_popup_trigger_cb on_completion_trigger;
     void *completion_trigger_ud;
@@ -661,6 +656,13 @@ void wsap_editor_view_show_items(struct wsap_editor_view *ev,
                                  const struct wsap_popup_item *items,
                                  size_t count,
                                  wsap_popup_accept_cb on_accept, void *ud);
+
+/* Takes ownership of the heap array, including on failure. Strings must
+ * remain valid until release(ud) runs on dismissal or after acceptance. */
+void wsap_editor_view_take_items(wsap_editor_view *ev, enum wsap_popup_mode mode,
+                                 struct wsap_popup_item *items, size_t count,
+                                 wsap_popup_accept_cb on_accept, void *ud,
+                                 void (*release)(void *ud));
 
 /* Shows a preview of the selected item next to the open item list. The list
  * drops load and ud when it closes or is replaced. No-op without an open list. */

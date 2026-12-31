@@ -4541,6 +4541,8 @@ static void popup_clear_interactive(wsap_editor_view *view)
 {
     clear_item_preview(&view->item_preview);
     free(view->popup_items);
+    if (view->popup_release) view->popup_release(view->popup_accept_ud);
+    view->popup_release = NULL;
     free(view->popup_filtered);
     view->popup_items = NULL;
     view->popup_filtered = NULL;
@@ -4615,27 +4617,25 @@ static void popup_refilter_items(wsap_editor_view *view, bool keep_all_on_empty)
     }
     prefix[plen] = '\0';
 
-    size_t out = 0u;
-    if (plen == 0u) {
-        for (size_t i = 0u; i < view->popup_item_count; i++) {
+    size_t out = 0u, tail = view->popup_item_count;
+    /* Preserve server order within each group. Store substring matches from
+     * the far end so each candidate only needs one prefix comparison. */
+    for (size_t i = 0; i < view->popup_item_count; ++i) {
+        const char *key = view->popup_items[i].filter_text;
+        if (!plen || str_starts_with_ci(key, prefix, plen)) {
             view->popup_filtered[out++] = i;
-        }
-    } else {
-        for (size_t i = 0u; i < view->popup_item_count; i++) {
-            const char *key = view->popup_items[i].filter_text[0]
-                ? view->popup_items[i].filter_text : view->popup_items[i].label;
-            if (str_starts_with_ci(key, prefix, plen)) {
-                view->popup_filtered[out++] = i;
-            }
-        }
-        for (size_t i = 0u; i < view->popup_item_count; i++) {
-            const char *key = view->popup_items[i].filter_text[0]
-                ? view->popup_items[i].filter_text : view->popup_items[i].label;
-            if (!str_starts_with_ci(key, prefix, plen) && str_contains_ci(key, prefix, plen)) {
-                view->popup_filtered[out++] = i;
-            }
+        } else if (*key && str_contains_ci(key + 1, prefix, plen)) {
+            view->popup_filtered[--tail] = i;
         }
     }
+    for (size_t i = view->popup_item_count; i > tail; --i) {
+        size_t target = out + view->popup_item_count - i;
+        if (target >= i - 1) break;
+        size_t tmp = view->popup_filtered[target];
+        view->popup_filtered[target] = view->popup_filtered[i - 1];
+        view->popup_filtered[i - 1] = tmp;
+    }
+    out += view->popup_item_count - tail;
 
     if (out == 0u) {
         if (keep_all_on_empty) {
@@ -8517,7 +8517,8 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     return true;
                 }
                 if (k->key == WUI_TK_UI_KEY_ENTER || k->key == WUI_TK_UI_KEY_TAB) {
-                    (void)wsap_editor_view_popup_accept(view, false);
+                    bool replace = k->key == WUI_TK_UI_KEY_ENTER && (k->mods & WUI_TK_UI_MOD_SHIFT);
+                    (void)wsap_editor_view_popup_accept(view, replace);
                     return true;
                 }
                 if (k->key == WUI_TK_UI_KEY_ESCAPE) {
@@ -8536,6 +8537,8 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
                     if (handled) {
                         if (view->popup_mode == WSAP_POPUP_COMPLETIONS) {
                             popup_refilter_items(view, false);
+                            if (view->popup_visible && view->popup_release && view->on_completion_trigger)
+                                view->on_completion_trigger(view->completion_trigger_ud, 0, false);
                         } else {
                             wsap_editor_view_popup_dismiss(view);
                         }
@@ -9708,20 +9711,58 @@ void wsap_editor_view_show_items(struct wsap_editor_view *ev,
         wsap_editor_view_popup_dismiss(ev);
         return;
     }
-    struct wsap_popup_item *copy = malloc(count * sizeof(*copy));
-    size_t *filt = malloc(count * sizeof(*filt));
-    if (!copy || !filt) {
-        free(copy);
-        free(filt);
+    if (count > SIZE_MAX / sizeof(*items)) return;
+    size_t size = count * sizeof(*items);
+    for (size_t i = 0; i < count; ++i) {
+        const char *strings[] = {items[i].label, items[i].detail, items[i].filter_text};
+        for (size_t k = 0; k < 3; ++k) {
+            if (!strings[k]) continue;
+            size_t length = strlen(strings[k]) + 1;
+            if (length > SIZE_MAX - size) return;
+            size += length;
+        }
+    }
+    struct wsap_popup_item *copy = malloc(size);
+    if (!copy) return;
+    char *dst = (char *)(copy + count);
+    for (size_t i = 0; i < count; ++i) {
+        copy[i] = items[i];
+        const char **strings[] = {&copy[i].label, &copy[i].detail, &copy[i].filter_text};
+        for (size_t k = 0; k < 3; ++k) {
+            const char *src = *strings[k];
+            if (!src) continue;
+            size_t length = strlen(src) + 1;
+            *strings[k] = memcpy(dst, src, length);
+            dst += length;
+        }
+    }
+    wsap_editor_view_take_items(ev, mode, copy, count, on_accept, ud, NULL);
+}
+
+void wsap_editor_view_take_items(wsap_editor_view *ev, enum wsap_popup_mode mode,
+                                 struct wsap_popup_item *items, size_t count,
+                                 wsap_popup_accept_cb on_accept, void *ud,
+                                 void (*release)(void *ud))
+{
+    size_t *filt = ev && items && count && mode != WSAP_POPUP_TEXT
+        ? calloc(count, sizeof(*filt)) : NULL;
+    if (!filt) {
+        free(items);
+        if (release) release(ud);
+        wsap_editor_view_popup_dismiss(ev);
         return;
     }
-    memcpy(copy, items, count * sizeof(*copy));
-
+    for (size_t i = 0; i < count; ++i) {
+        if (!items[i].label) items[i].label = "";
+        if (!items[i].detail) items[i].detail = "";
+        if (!items[i].filter_text || !*items[i].filter_text) items[i].filter_text = items[i].label;
+    }
     popup_clear_interactive(ev);
     clear_popup_anchor(ev);
     ev->hover_pending = false;
     ev->blame_hover_pending = false;
-    ev->popup_items = copy;
+    ev->popup_items = items;
+    ev->popup_release = release;
     ev->popup_item_count = count;
     ev->popup_filtered = filt;
     ev->popup_filtered_count = 0u;
@@ -9798,14 +9839,19 @@ void wsap_editor_view_popup_move(struct wsap_editor_view *ev, int delta)
 bool wsap_editor_view_popup_accept(struct wsap_editor_view *ev, bool replace_word)
 {
     if (!wsap_editor_view_popup_is_interactive(ev)) return false;
-    struct wsap_popup_item chosen = ev->popup_items[ev->popup_filtered[ev->popup_selected]];
+    struct wsap_popup_item *items = ev->popup_items;
+    size_t selected = ev->popup_filtered[ev->popup_selected];
+    void (*release)(void *) = ev->popup_release;
+    ev->popup_items = NULL;
+    ev->popup_release = NULL;
     enum wsap_popup_mode mode = ev->popup_mode;
     wsap_popup_accept_cb cb = ev->popup_on_accept;
     void *ud = ev->popup_accept_ud;
     wsap_editor_view_popup_dismiss(ev);
-    if (!cb) return false;
-    cb(ud, mode, &chosen, replace_word);
-    return true;
+    if (cb) cb(ud, mode, &items[selected], replace_word);
+    free(items);
+    if (release) release(ud);
+    return cb != NULL;
 }
 
 void wsap_editor_view_popup_dismiss(struct wsap_editor_view *ev)

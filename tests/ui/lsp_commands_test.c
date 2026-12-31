@@ -37,6 +37,29 @@ static const char SAMPLE_SOURCE[] =
     "    return add(1, 2);\n"
     "}\n";
 
+#define AT(line_, col_) "{\"line\":" #line_ ",\"character\":" #col_ "}"
+#define SPAN(a, b) "{\"start\":" a ",\"end\":" b "}"
+static const char import_completions[] =
+    "{\"items\":[{\"label\":\"PatSnippet\",\"insertTextFormat\":2},"
+    "{\"label\":\"Path\",\"labelDetails\":{\"detail\":\" (import pathlib)\"},"
+    "\"textEdit\":{\"insert\":" SPAN(AT(1,3), AT(1,6)) ",\"replace\":" SPAN(AT(1,3), AT(1,9))
+    ",\"newText\":\"Path\"},\"additionalTextEdits\":[{\"range\":" SPAN(AT(2,0), AT(2,0))
+    ",\"newText\":\"# end\\n\"},{\"range\":" SPAN(AT(0,0), AT(0,0))
+    ",\"newText\":\"from pathlib import Path\\n\"}]},"
+    "{\"label\":\"PathOverlap\",\"additionalTextEdits\":[{\"range\":" SPAN(AT(1,4), AT(1,5))
+    ",\"newText\":\"invalid\"}]},"
+    "{\"label\":\"PathInvalid\",\"additionalTextEdits\":[{\"range\":" SPAN(AT(1,1), AT(1,1))
+    ",\"newText\":\"inside surrogate\"}]},"
+    "{\"label\":\"PathMissing\",\"additionalTextEdits\":[{\"newText\":\"missing range\"}]},"
+    "{\"label\":\"PathStale\",\"insertText\":\"Path\",\"additionalTextEdits\":[{\"range\":"
+    SPAN(AT(0,0), AT(0,0)) ",\"newText\":\"from pathlib import Path\\n\"}]},"
+    "{\"label\":\"PathLong\",\"insertText\":\""
+    "...................................................................................................."
+    "...................................................................................................."
+    "....................................................................................................\"}]}";
+#undef SPAN
+#undef AT
+
 /* For definition requests name is the target URI. For code actions it
  * names the action to return, or "none" for an empty response. */
 static int fake_action_server(const char *name)
@@ -66,7 +89,8 @@ static int fake_action_server(const char *name)
                 "[{\"label\":\"example\"}]";
             if (!signature && !strcmp(name, "completion") && strstr(body, "\"character\":0"))
                 result = "[]";
-            char reply[256];
+            if (!signature && !strcmp(name, "imports")) result = import_completions;
+            char reply[sizeof(import_completions) + 256];
             int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":%s}",
                              strtoll(id + 5, NULL, 10), result);
             printf("Content-Length: %d\r\n\r\n%s", n, reply);
@@ -1306,6 +1330,68 @@ static void test_language_and_root(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void test_import_completion(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "imports.c");
+    const char *source = "# start\r\n😀 PatOld\r\n";
+    test_write_string(path, source);
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(tab);
+    wsap_editor_view *ev = tab->editor;
+    const char *args[] = {"--fake-actions", "imports"};
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    install_pool_client(&ide, client, root);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    size_t head = (size_t)(strstr(source, "Old") - source);
+    for (int i = 0; i < 7; ++i) {
+        wsap_cursors_set(&ev->cursors, head, head);
+        wsap_dispatch_trigger_completion(&ide, 0, true);
+        pump(client, 1);
+        assert(ev->popup_visible && ev->popup_filtered_count == 6);
+        assert(strstr(ev->popup_items[0].detail, "pathlib"));
+        ev->popup_selected = i ? (size_t)i - 1 : 0;
+        if (i == 5) assert(editor_document_insert(ev->doc, 0, "!", 1));
+        uint64_t before = editor_document_revision(ev->doc);
+        wui_tk_ui_event enter = wui_tk_ui_event_key((wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .mods = i == 1 ? WUI_TK_UI_MOD_SHIFT : 0,
+        }, 0);
+        assert(wui_tk_widget_event(&ev->widget, &enter));
+        char *text = editor_text_dup(editor_document_text(ev->doc), NULL);
+        if (i <= 1) {
+            const char *prefix = "from pathlib import Path\r\n# start\r\n😀 Path";
+            assert(strncmp(text, prefix, strlen(prefix)) == 0);
+            assert(!strcmp(text + strlen(prefix), i ? "\r\n# end\r\n" : "Old\r\n# end\r\n"));
+            assert(wsap_cursors_primary_const(&ev->cursors)->head == strlen(prefix));
+            assert(editor_document_revision(ev->doc) == before + 1);
+        } else if (i == 6) {
+            assert(strspn(text + head - 3, ".") == 300);
+            assert(!strcmp(text + head - 3 + 300, "Old\r\n"));
+        } else {
+            assert(editor_document_revision(ev->doc) == before);
+            assert(!strcmp(text + (i == 5), source));
+        }
+        free(text);
+        if (i <= 1 || i == 5 || i == 6) assert(editor_document_undo(ev->doc, NULL));
+        text = editor_text_dup(editor_document_text(ev->doc), NULL);
+        assert(!strcmp(text, source));
+        free(text);
+    }
+    wsap_cursors_set(&ev->cursors, head, head);
+    wsap_dispatch_trigger_completion(&ide, 0, true);
+    pump(client, 1);
+    assert(wsap_editor_view_type(ev, "h", 1));
+    assert(wsap_editor_view_popup_accept(ev, true));
+    char *completed = editor_text_dup(editor_document_text(ev->doc), NULL);
+    assert(!strcmp(completed, "from pathlib import Path\r\n# start\r\n😀 Path\r\n# end\r\n"));
+    free(completed);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_completion_frames(const char *root, const char *self_exe)
 {
     wsap_ide ide;
@@ -1566,6 +1652,7 @@ int main(int argc, char **argv)
     test_language_and_root(root, self_exe);
     test_command_origin(root, self_exe);
     test_completion_frames(root, self_exe);
+    test_import_completion(root, self_exe);
     test_restart_clears_pool(root, self_exe);
     test_edit_notifications(root, self_exe);
     test_outline_delivery(root, self_exe);

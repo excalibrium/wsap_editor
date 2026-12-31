@@ -672,27 +672,6 @@ void wsap_dispatch_invalidate_tab(wsap_ide *ide, const wsap_tab *tab)
     if (state->code_actions.tab_id == tab->id) clear_code_action_cache(state);
 }
 
-static void copy_str_trunc(char *dst, size_t cap, const char *src)
-{
-    if (!dst || cap == 0u) {
-        return;
-    }
-    dst[0] = '\0';
-    if (!src) {
-        return;
-    }
-    size_t len = strlen(src);
-    if (len >= cap) {
-        len = cap - 1u;
-        /* Back up across trailing UTF-8 continuation bytes so codepoints stay intact. */
-        while (len > 0u && ((unsigned char)src[len] & 0xC0u) == 0x80u) {
-            len--;
-        }
-    }
-    memcpy(dst, src, len);
-    dst[len] = '\0';
-}
-
 static bool is_ident_byte(unsigned char c)
 {
     return isalnum(c) || c == '_';
@@ -700,66 +679,33 @@ static bool is_ident_byte(unsigned char c)
 
 static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *we);
 
+static void completion_span(wsap_editor_view *ev, bool replace, uint64_t *start, uint64_t *end)
+{
+    const struct editor_text *text = editor_document_text(ev->doc);
+    const struct wsap_cursor *cursor = wsap_cursors_primary_const(&ev->cursors);
+    uint64_t head = cursor ? cursor->head : 0;
+    *start = *end = head;
+    char ch;
+    while (*start && editor_text_copy(text, *start - 1, 1, &ch) == 1 &&
+           is_ident_byte((unsigned char)ch)) --*start;
+    while (replace && *end < editor_text_length(text) &&
+           editor_text_copy(text, *end, 1, &ch) == 1 && is_ident_byte((unsigned char)ch)) ++*end;
+}
+
 static void popup_accept_cb(void *ud, enum wsap_popup_mode mode,
-                            const struct wsap_popup_item *item,
-                            bool replace_word)
+                            const struct wsap_popup_item *item, bool replace_word)
 {
     wsap_ide *ide = ud;
-    if (!ide || !item) {
-        return;
-    }
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    if (!ev || !ev->doc) {
-        return;
-    }
+    if (!ev || !ev->doc || ev->read_only || !item) return;
     if (mode == WSAP_POPUP_COMPLETIONS) {
-        if (ev->read_only) {
-            return;
+        uint64_t start, end;
+        completion_span(ev, replace_word, &start, &end);
+        struct editor_replacement edit = {start, end - start, item->label, strlen(item->label)};
+        if (editor_document_replace_many(ev->doc, &edit, 1)) {
+            wsap_cursors_set(&ev->cursors, start + edit.length, start + edit.length);
+            reparse_and_refresh_editor(ide, ev);
         }
-        const char *ins = item->insert_text[0] ? item->insert_text : item->label;
-        const struct editor_text *txt = editor_document_text(ev->doc);
-        uint64_t tlen = editor_text_length(txt);
-        uint64_t start = 0u;
-        uint64_t end = 0u;
-        if (item->has_edit) {
-            start = item->edit_start <= tlen ? (uint64_t)item->edit_start : tlen;
-            end = item->edit_end <= tlen ? (uint64_t)item->edit_end : tlen;
-            if (end < start) {
-                end = start;
-            }
-        } else {
-            const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
-            uint64_t head = (pc && pc->head <= tlen) ? pc->head : tlen;
-            start = head;
-            end = head;
-            uint64_t back_limit = head > 256u ? head - 256u : 0u;
-            while (start > back_limit) {
-                char ch = 0;
-                if (editor_text_copy(txt, start - 1u, 1u, &ch) != 1u ||
-                    !is_ident_byte((unsigned char)ch)) {
-                    break;
-                }
-                start--;
-            }
-            if (replace_word) {
-                uint64_t fwd_limit = tlen - head > 256u ? head + 256u : tlen;
-                while (end < fwd_limit) {
-                    char ch = 0;
-                    if (editor_text_copy(txt, end, 1u, &ch) != 1u ||
-                        !is_ident_byte((unsigned char)ch)) {
-                        break;
-                    }
-                    end++;
-                }
-            }
-        }
-        size_t ins_len = strlen(ins);
-        editor_document_break_undo(ev->doc);
-        editor_document_replace(ev->doc, start, end - start, ins, ins_len);
-        uint64_t caret = start + (uint64_t)ins_len;
-        wsap_cursors_set(&ev->cursors, caret, caret);
-        wsap_editor_view_type(ev, "", 0u);
-        reparse_and_refresh_editor(ide, ev);
         return;
     }
     if (mode == WSAP_POPUP_CODE_ACTIONS) {
@@ -808,6 +754,7 @@ static void show_word_completions(wsap_ide *ide, wsap_editor_view *ev)
     }
     size_t plen = head - pstart;
     struct wsap_popup_item items[32];
+    char words[32][64];
     size_t seen = 0u;
     size_t i = 0u;
     while (i < len && seen < 32u) {
@@ -828,7 +775,7 @@ static void show_word_completions(wsap_ide *ide, wsap_editor_view *ev)
         if (ws == pstart) {
             continue;
         }
-        char word[64];
+        char *word = words[seen];
         memcpy(word, text + ws, wlen);
         word[wlen] = '\0';
         bool dup = false;
@@ -841,12 +788,7 @@ static void show_word_completions(wsap_ide *ide, wsap_editor_view *ev)
         if (dup) {
             continue;
         }
-        memset(&items[seen], 0, sizeof(items[seen]));
-        copy_str_trunc(items[seen].label, sizeof(items[seen].label), word);
-        copy_str_trunc(items[seen].insert_text, sizeof(items[seen].insert_text), word);
-        copy_str_trunc(items[seen].filter_text, sizeof(items[seen].filter_text), word);
-        copy_str_trunc(items[seen].detail, sizeof(items[seen].detail), "word");
-        items[seen].user_index = (int32_t)seen;
+        items[seen] = (struct wsap_popup_item){.label = word, .detail = "word", .user_index = (int32_t)seen};
         seen++;
     }
     free(text);
@@ -977,27 +919,54 @@ static uint64_t map_position(uint64_t position, const struct editor_replacement 
     return position;
 }
 
-static bool apply_edits_to_document(struct editor_document *doc, struct wsap_cursors *cursors,
-                                    const wsap_lsp_text_edit *edits, size_t count)
+/* The completion edit is last in server order. Compute its final caret in
+ * the original coordinate space before changing any bytes. */
+static struct editor_replacement *plan_lsp_edits(const struct editor_text *text,
+                                                 const wsap_lsp_text_edit *edits, size_t count,
+                                                 size_t *used, uint64_t *completion_caret)
 {
-    if (!doc || !edits || !count) return false;
+    if (!text || !edits || !count) return NULL;
     const wsap_lsp_text_edit **order = calloc(count, sizeof(*order));
     struct editor_replacement *items = calloc(count, sizeof(*items));
-    bool ok = false;
-    if (!order || !items) goto done;
+    if (!order || !items) goto fail;
     for (size_t i = 0; i < count; ++i) order[i] = &edits[i];
-    qsort(order, count, sizeof(*order), compare_lsp_edits);
-    const struct editor_text *text = editor_document_text(doc);
-    size_t used = 0;
+    if (count > 1) qsort(order, count, sizeof(*order), compare_lsp_edits);
+    size_t n = 0;
     for (size_t i = 0; i < count; ++i) {
         uint64_t start, end;
         if (!resolve_edit_offset(text, order[i]->range.start, &start) ||
-            !resolve_edit_offset(text, order[i]->range.end, &end) || end < start) goto done;
+            !resolve_edit_offset(text, order[i]->range.end, &end) || end < start) goto fail;
+        if (n && start < items[n - 1].offset + items[n - 1].remove) goto fail;
         const char *insert = order[i]->new_text ? order[i]->new_text : "";
-        if (start == end && !insert[0]) continue;
-        items[used++] = (struct editor_replacement){start, end - start, insert, strlen(insert)};
+        size_t length = strlen(insert);
+        if (completion_caret) {
+            if (n && start == items[n - 1].offset && start == end) goto fail;
+            if (order[i] == &edits[count - 1]) {
+                if (start > *completion_caret || end < *completion_caret) goto fail;
+                *completion_caret = map_position(start, items, n) + length;
+            }
+        }
+        if (start != end || length)
+            items[n++] = (struct editor_replacement){start, end - start, insert, length};
     }
-    ok = !used || editor_document_replace_many(doc, items, used);
+    free(order);
+    *used = n;
+    return items;
+fail:
+    free(order);
+    free(items);
+    return NULL;
+}
+
+static bool apply_edits_to_document(struct editor_document *doc, struct wsap_cursors *cursors,
+                                    const wsap_lsp_text_edit *edits, size_t count)
+{
+    if (!doc) return false;
+    size_t used = 0;
+    struct editor_replacement *items = plan_lsp_edits(editor_document_text(doc), edits, count,
+                                                      &used, NULL);
+    if (!items) return false;
+    bool ok = !used || editor_document_replace_many(doc, items, used);
     if (ok && cursors) {
         for (size_t i = 0; i < cursors->count; ++i) {
             struct wsap_cursor *cursor = &cursors->items[i];
@@ -1007,8 +976,6 @@ static bool apply_edits_to_document(struct editor_document *doc, struct wsap_cur
         }
         wsap_cursors_normalize(cursors, doc);
     }
-done:
-    free(order);
     free(items);
     return ok;
 }
@@ -1234,56 +1201,146 @@ static void apply_workspace_edit(wsap_ide *ide, const wsap_lsp_workspace_edit *w
     wsap_ide_show_toast(ide, msg, NULL);
 }
 
+struct completion_popup {
+    wsap_ide *ide;
+    command_origin origin;
+    wsap_lsp_completions *list;
+    uint64_t text_revision;
+};
+
+static void close_completions(void *data)
+{
+    struct completion_popup *popup = data;
+    wsap_lsp_completions_release(popup->list);
+    free(popup);
+}
+
+static bool use_crlf(wsap_lsp_text_edit *edits, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        const char *s = edits[i].new_text;
+        size_t extra = 0;
+        for (size_t j = 0; s[j]; ++j)
+            if (s[j] == '\n' && (!j || s[j - 1] != '\r')) ++extra;
+        if (!extra) continue;
+        size_t length = strlen(s);
+        if (extra >= SIZE_MAX - length) return false;
+        char *converted = malloc(length + extra + 1);
+        if (!converted) return false;
+        size_t n = 0;
+        for (size_t j = 0; j < length; ++j) {
+            if (s[j] == '\n' && (!j || s[j - 1] != '\r')) converted[n++] = '\r';
+            converted[n++] = s[j];
+        }
+        converted[n] = '\0';
+        free(edits[i].new_text);
+        edits[i].new_text = converted;
+    }
+    return true;
+}
+
+/* A filtered candidate can outlive its request while the user types the rest
+ * of the same ASCII name. Other edits require a new response. */
+static bool completion_current(const struct completion_popup *popup, const struct editor_text *text,
+                               uint64_t start, uint32_t *added)
+{
+    command_origin old = popup->origin;
+    if (origin_current(popup->ide, old)) return true;
+    command_origin now = capture_origin(popup->ide, 0);
+    struct editor_text_change change;
+    if (old.tab_id != now.tab_id || old.session_id != now.session_id ||
+        old.anchor != old.head || now.anchor != now.head || now.head <= old.head ||
+        start > old.head || now.head - old.head > INT32_MAX ||
+        !editor_text_change_since(text, popup->text_revision, &change) ||
+        change.start != old.head || change.old_end != old.head || change.new_end != now.head)
+        return false;
+    *added = (uint32_t)(now.head - old.head);
+    return true;
+}
+
+static void accept_completion(void *data, enum wsap_popup_mode mode,
+                              const struct wsap_popup_item *item, bool replace)
+{
+    struct completion_popup *popup = data;
+    wsap_ide *ide = popup->ide;
+    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    if (mode != WSAP_POPUP_COMPLETIONS || !ev || ev->read_only) return;
+    const struct editor_text *text = editor_document_text(ev->doc);
+    uint64_t start, end;
+    completion_span(ev, replace, &start, &end);
+    uint32_t added = 0;
+    if (!completion_current(popup, text, start, &added)) {
+        wsap_ide_show_toast(ide, "The completion is out of date", NULL);
+        return;
+    }
+    struct editor_position first, last;
+    if (!editor_text_position(text, start, EDITOR_COLUMN_UTF16, &first) ||
+        !editor_text_position(text, end, EDITOR_COLUMN_UTF16, &last)) return;
+    if (added > last.character) return;
+    wsap_lsp_range fallback = {{first.line, first.character}, {last.line, last.character - added}};
+    size_t count = 0, used = 0;
+    uint64_t caret = popup->origin.head + added;
+    wsap_lsp_text_edit *edits = wsap_lsp_completion_edits(popup->list, item->user_index,
+                                                          fallback, replace, &count);
+    if (added && edits) {
+        uint32_t column = first.character + (uint32_t)(popup->origin.head - start);
+        for (size_t i = 0; i < count; ++i) {
+            wsap_lsp_range *r = &edits[i].range;
+            if (i + 1 == count) {
+                if (r->end.line == first.line && r->end.character >= column) r->end.character += added;
+            } else if (r->start.line == first.line && r->start.character >= column) {
+                r->start.character += added;
+                if (r->end.line == first.line) r->end.character += added;
+            }
+        }
+    }
+    struct editor_replacement *items = NULL;
+    if (edits && (editor_text_line_ending(text) != EDITOR_LINE_CRLF || use_crlf(edits, count)))
+        items = plan_lsp_edits(text, edits, count, &used, &caret);
+    if (items && (!used || editor_document_replace_many(ev->doc, items, used))) {
+        wsap_cursors_set(&ev->cursors, caret, caret);
+        reparse_and_refresh_editor(ide, ev);
+    } else {
+        wsap_ide_show_toast(ide, "Cannot apply this completion to the current text", NULL);
+    }
+    free(items);
+    wsap_lsp_text_edits_free(edits, count);
+}
+
 static void lsp_completion_cb(const wsap_lsp_response *resp, void *ud)
 {
     wsap_ide *ide = ud;
     dispatch_state *slot = dispatch_cache_for(ide);
     if (!slot || !take_reply(ide, &slot->completion, resp)) return;
-    bool explicit_req = slot->comp_explicit;
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    if (resp->has_error || resp->completion_count == 0u) {
-        if (explicit_req) {
+    size_t count = resp->has_error ? 0 : resp->completion_count;
+    struct wsap_popup_item *items = count ? calloc(count, sizeof(*items)) : NULL;
+    size_t shown = 0;
+    for (size_t i = 0; items && i < count; ++i) {
+        wsap_lsp_completion_item entry;
+        if (!wsap_lsp_completion_at(resp->completions, i, &entry)) continue;
+        const char *detail = entry.detail;
+        if ((!detail || !*detail) && entry.has_additional_edits) detail = "Additional edits";
+        items[shown++] = (struct wsap_popup_item){
+            .label = entry.label, .detail = detail, .filter_text = entry.filter_text,
+            .kind = entry.kind, .user_index = (int32_t)i,
+        };
+    }
+    struct completion_popup *popup = shown ? malloc(sizeof(*popup)) : NULL;
+    if (!popup) {
+        free(items);
+        wsap_editor_view_popup_dismiss(ev);
+        if (slot->comp_explicit)
             wsap_ide_show_toast(ide, resp->has_error ? "Completion error" : "No completions", NULL);
-        } else {
-            wsap_editor_view_popup_dismiss(ev);
-        }
         return;
     }
-    size_t count = resp->completion_count;
-    struct wsap_popup_item *items = calloc(count, sizeof(*items));
-    if (!items) {
-        return;
-    }
-    const struct editor_text *txt = editor_document_text(ev->doc);
-    for (size_t i = 0u; i < count; i++) {
-        const wsap_lsp_completion_item *c = &resp->completions[i];
-        const char *label = (c->label && c->label[0]) ? c->label : "";
-        const char *filter = (c->filter_text && c->filter_text[0]) ? c->filter_text : label;
-        const char *ins = (c->has_text_edit && c->text_edit.new_text)
-            ? c->text_edit.new_text
-            : ((c->insert_text && c->insert_text[0]) ? c->insert_text : label);
-        copy_str_trunc(items[i].label, sizeof(items[i].label), label);
-        copy_str_trunc(items[i].detail, sizeof(items[i].detail), c->detail);
-        copy_str_trunc(items[i].insert_text, sizeof(items[i].insert_text), ins);
-        copy_str_trunc(items[i].filter_text, sizeof(items[i].filter_text), filter);
-        if (c->has_text_edit && txt) {
-            uint64_t s = wsap_lsp_byte_offset(txt, c->text_edit.range.start);
-            uint64_t e = wsap_lsp_byte_offset(txt, c->text_edit.range.end);
-            if (e < s) {
-                e = s;
-            }
-            if (s <= UINT32_MAX && e <= UINT32_MAX) {
-                items[i].has_edit = true;
-                items[i].edit_start = (uint32_t)s;
-                items[i].edit_end = (uint32_t)e;
-            }
-        }
-        items[i].kind = c->kind;
-        items[i].user_index = (int32_t)i;
-    }
-    wsap_editor_view_show_items(ev, WSAP_POPUP_COMPLETIONS, items, count,
-                                popup_accept_cb, ide);
-    free(items);
+    *popup = (struct completion_popup){
+        .ide = ide, .origin = slot->completion,
+        .list = wsap_lsp_completions_retain(resp->completions),
+        .text_revision = editor_text_revision(editor_document_text(ev->doc)),
+    };
+    wsap_editor_view_take_items(ev, WSAP_POPUP_COMPLETIONS, items, shown,
+                                accept_completion, popup, close_completions);
 }
 
 void wsap_dispatch_trigger_completion(struct wsap_ide *ide, char trigger_char,
@@ -1553,8 +1610,7 @@ static void append_code_actions(wsap_ide *ide, dispatch_state *slot, wsap_editor
     memset(edits + old, 0, (count - old) * sizeof(*edits));
     for (size_t i = old; i < count; i++) {
         const wsap_lsp_code_action_info *ca = &resp->code_actions[i - old];
-        copy_str_trunc(items[i].label, sizeof(items[i].label),
-                       (ca->title && ca->title[0]) ? ca->title : "Action");
+        items[i].label = (ca->title && ca->title[0]) ? ca->title : "Action";
         items[i].user_index = (int32_t)i;
         clone_workspace_edit(&ca->edit, &edits[i]);
     }
