@@ -16,8 +16,22 @@ static bool check_report(const struct wsap_problem_report *r, void *data)
     return true;
 }
 
+static bool stop_after_first(const struct wsap_problem_report *r, void *data)
+{
+    (void)r;
+    size_t *seen = data;
+    (*seen)++;
+    return false;
+}
+
 int main(void)
 {
+    assert(wsap_problem_severity(1) == EDITOR_SEVERITY_ERROR);
+    assert(wsap_problem_severity(2) == EDITOR_SEVERITY_WARNING);
+    assert(wsap_problem_severity(3) == EDITOR_SEVERITY_INFO);
+    assert(wsap_problem_severity(4) == EDITOR_SEVERITY_HINT);
+    assert(wsap_problem_severity(99) == EDITOR_SEVERITY_ERROR);
+
     char root[PATH_MAX], path[PATH_MAX], other[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "problems");
     test_path_join(path, sizeof(path), root, "first.py");
@@ -70,6 +84,16 @@ int main(void)
     assert(!p.pending && p.size == 100 && p.counts[1] == 100);
     assert(wsap_problems_publish(&p, other, 4, NULL, NULL, 0, false, false, 0));
     assert(p.counts[1] == 99);
+    size_t seen = 0;
+    wsap_problems_visit(&p, stop_after_first, &seen);
+    assert(seen == 1);
+    assert(wsap_problems_publish(&p, other, 4, "server", ds, 1, false, false, 9));
+    test_write_string(other, "changed on disk\n");
+    assert(wsap_problems_set_open(&p, other, true, NULL, NULL));
+    assert(p.size == 99);
+    assert(!wsap_problems_publish(&p, other, 4, "server", ds, 1, true, false, 1));
+    assert(wsap_problems_set_open(&p, other, false, NULL, NULL));
+    assert(wsap_problems_publish(&p, other, 4, "server", ds, 1, false, false, 2));
     assert(unlink(other) == 0);
     assert(!wsap_problems_publish(&p, other, 1, NULL, ds, 1, false, false, 0));
     assert(!wsap_problems_publish(&p, path, 1, NULL, NULL, 0, false, true, 0));

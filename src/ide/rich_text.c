@@ -36,19 +36,21 @@ static bool push_run(struct wsap_rich_text *rt, size_t start, unsigned styles, u
     if (rt->run_count > 0u) {
         struct wsap_rich_run *last = &rt->runs[rt->run_count - 1u];
         if (last->start + last->len == start && last->styles == styles && last->tok == tok &&
-            (!url || (last->url && strlen(last->url) == url_len &&
-                      (url_len == 0u || memcmp(last->url, url, url_len) == 0)))) {
+            (!url ? !last->url : (last->url && strlen(last->url) == url_len &&
+                                  (url_len == 0u || memcmp(last->url, url, url_len) == 0)))) {
             last->len = rt->len - last->start;
             return true;
         }
     }
     if (rt->run_count == rt->run_cap) {
+        if (rt->run_cap > SIZE_MAX / 2u / sizeof(*rt->runs)) return false;
         size_t cap = rt->run_cap ? rt->run_cap * 2u : 16u;
         struct wsap_rich_run *next = realloc(rt->runs, cap * sizeof(*next));
         if (!next) return false;
         rt->runs = next;
         rt->run_cap = cap;
     }
+    if (url && url_len == SIZE_MAX) return false;
     char *target = url ? malloc(url_len + 1u) : NULL;
     if (url && !target) return false;
     if (url) {
@@ -69,7 +71,8 @@ static bool push_linked(struct wsap_rich_text *rt, const char *src, size_t len,
     size_t from = 0u;
     for (size_t i = 0u; i < len; i++) {
         bool tab = src[i] == '\t';
-        bool nbsp = i + 1u < len && src[i] == '\xC2' && src[i + 1u] == '\xA0';
+        bool nbsp = i + 1u < len && (unsigned char)src[i] == 0xC2u &&
+                    (unsigned char)src[i + 1u] == 0xA0u;
         if (!tab && !nbsp) continue;
         if (!push_bytes(rt, src + from, i - from) ||
             !push_bytes(rt, "    ", tab ? 4u : 1u)) {
@@ -274,7 +277,7 @@ static bool push_code(struct wsap_rich_text *rt, const wsap_md_block *blk)
         const char *nl = memchr(code + start, '\n', len - start);
         size_t line_len = nl ? (size_t)(nl - code) - start : len - start;
         struct wsap_tok toks[RICH_MAX_LINE_TOKENS];
-        size_t count = parsed
+        size_t count = (parsed && start <= UINT32_MAX && line_len <= UINT32_MAX)
             ? wsap_syntax_tokens_for_line(syn, line, (uint32_t)start, (uint32_t)line_len,
                                           code + start, toks, RICH_MAX_LINE_TOKENS)
             : 0u;

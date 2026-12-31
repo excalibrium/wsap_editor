@@ -23,6 +23,7 @@
 #endif
 #include <errno.h>
 #include <limits.h>
+#include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -237,7 +238,8 @@ static bool path_join_buf(const char *dir, const char *name, char *out, size_t o
     size_t dlen = strlen(dir);
     size_t nlen = strlen(name);
     bool need_slash = !(dlen == 1u && dir[0] == '/');
-    if (dlen + (need_slash ? 1u : 0u) + nlen >= out_size) {
+    size_t sep = need_slash ? 1u : 0u;
+    if (nlen >= out_size || sep >= out_size - nlen || dlen >= out_size - nlen - sep) {
         return false;
     }
     memcpy(out, dir, dlen);
@@ -777,6 +779,19 @@ void wsap_watcher_remove_root(struct wsap_watcher *w, const char *root_path)
         if (!covered_by_any_root(w, w->watches[i - 1u].path)) {
             remove_watch_index(w, i - 1u, true);
         }
+    }
+    size_t kept = 0u;
+    for (size_t i = 0u; i < w->pending_count; i++) {
+        if (covered_by_any_root(w, w->pending[i].path)) {
+            if (kept != i) {
+                w->pending[kept] = w->pending[i];
+            }
+            kept++;
+        }
+    }
+    w->pending_count = kept;
+    if (w->root_count == 0u) {
+        w->rescan = false;
     }
     /* Removing watches may free kernel slots below the OS watch limit. */
     w->watch_limit_hit = false;

@@ -82,7 +82,8 @@ bool wsap_diff_side_set(struct wsap_diff_side *side, char *text, size_t length)
         const char *newline = memchr(p, '\n', (size_t)(end - p));
         p = newline ? newline + 1 : end;
     }
-    uint32_t *starts = length < UINT32_MAX ? malloc((lines + 1) * sizeof(*starts)) : NULL;
+    uint32_t *starts = (length < UINT32_MAX && lines < SIZE_MAX / sizeof(*starts) - 1u)
+        ? malloc((lines + 1) * sizeof(*starts)) : NULL;
     if (!starts) {
         free(text);
         return false;
@@ -152,7 +153,9 @@ void wsap_diff_file_finish(struct wsap_diff_file *file)
         struct wsap_diff_block *block = &file->blocks[i];
         if (i) {
             const struct wsap_diff_block *previous = block - 1;
-            uint32_t distance = block->start[0] - (previous->start[0] + previous->count[0]);
+            uint32_t prev_end = previous->start[0] + previous->count[0];
+            uint32_t distance = (prev_end >= previous->start[0] && block->start[0] >= prev_end)
+                ? block->start[0] - prev_end : 0u;
             /* Git merges hunks whose context lines touch or overlap. */
             if (distance > 2 * WSAP_DIFF_CONTEXT) ++file->hunk_count;
         }
@@ -184,6 +187,7 @@ static enum word_class word_class_of(unsigned char c)
 static struct word_token *tokenize(const struct wsap_diff_side *side, uint32_t first, uint32_t count,
                                    size_t *out_count)
 {
+    if (count > UINT32_MAX - first) return NULL;
     size_t cap = 256, n = 0;
     struct word_token *tokens = malloc(cap * sizeof(*tokens));
     for (uint32_t line = first; tokens && line < first + count; ++line) {
@@ -406,7 +410,7 @@ static bool collect_spans(const struct word_token *tokens, size_t count,
 
 const struct wsap_diff_words *wsap_diff_block_words(struct wsap_diff_file *file, size_t index)
 {
-    if (index >= file->block_count) return NULL;
+    if (!file || index >= file->block_count) return NULL;
     struct wsap_diff_block *block = &file->blocks[index];
     if (block->words) return block->words;
     struct wsap_diff_words *words = calloc(1, sizeof(*words));
@@ -439,6 +443,7 @@ const struct wsap_diff_span *wsap_diff_line_words(struct wsap_diff_file *file, s
                                                   uint32_t line, size_t *count)
 {
     *count = 0;
+    if (!file || (side != 0 && side != 1)) return NULL;
     const struct wsap_diff_words *words = wsap_diff_block_words(file, block);
     if (!words) return NULL;
     const struct wsap_diff_span *spans = words->spans[side];

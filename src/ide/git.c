@@ -211,7 +211,9 @@ static wsap_git_err run_sync_cmd(wsap_git *repo, const char *subcmd,
                                  const char *branch,
                                  wsap_git_sync_result *out_result)
 {
-    if (!repo || !repo->workdir)
+    if (!repo || !repo->workdir ||
+        (remote && remote[0] == '-') ||
+        (branch && branch[0] == '-'))
         return WSAP_GIT_ERR_INVALID;
     const char *args[4];
     size_t n = 0;
@@ -331,7 +333,9 @@ wsap_git_async_job *wsap_git_async_start(const wsap_git *repo,
                                          const char *remote,
                                          const char *branch)
 {
-    if (!repo || !repo->workdir || !repo->workdir[0])
+    if (!repo || !repo->workdir || !repo->workdir[0] ||
+        (remote && remote[0] == '-') ||
+        (branch && branch[0] == '-'))
         return NULL;
     wsap_git_async_job *job = calloc(1u, sizeof(*job));
     if (!job)
@@ -530,10 +534,11 @@ static bool is_safe_relpath(const char *path)
         while (*p && *p != '/')
             p++;
         size_t len = (size_t)(p - seg);
-        if (len == 2 && seg[0] == '.' && seg[1] == '.')
+        if ((len == 1 && seg[0] == '.') ||
+            (len == 2 && seg[0] == '.' && seg[1] == '.'))
             return false;
     }
-    return true;
+    return strchr(path, '\\') == NULL;
 }
 
 static bool remove_tree_recursive(const char *path)
@@ -554,6 +559,7 @@ static bool remove_tree_recursive(const char *path)
         size_t plen = strlen(path) + 1 + strlen(ent->d_name) + 1;
         char *child = malloc(plen);
         if (!child) {
+            errno = ENOMEM;
             ok = false;
             break;
         }
@@ -811,9 +817,17 @@ wsap_git_err wsap_git_diff_file(wsap_git *repo, const char *path, bool staged,
         if (git_patch_from_diff(&patch, diff, di) != 0 || !patch)
             continue;
         git_buf buf = GIT_BUF_INIT;
+        bool append_ok = true;
         if (git_patch_to_buf(&buf, patch) == 0 && buf.ptr)
-            (void)sb_append_mem(&patch_sb, buf.ptr, buf.size);
+            append_ok = sb_append_mem(&patch_sb, buf.ptr, buf.size);
         git_buf_dispose(&buf);
+        if (!append_ok) {
+            git_patch_free(patch);
+            git_diff_free(diff);
+            free(hunks);
+            sb_free(&patch_sb);
+            return WSAP_GIT_ERR_NOMEM;
+        }
 
         size_t nh = git_patch_num_hunks(patch);
         for (size_t hi = 0; hi < nh; hi++) {
@@ -897,6 +911,10 @@ wsap_git_err wsap_git_diff_file(wsap_git *repo, const char *path, bool staged,
 
     git_diff_free(diff);
     out_diff->patch = patch_sb.data ? patch_sb.data : dup_str("");
+    if (!out_diff->patch) {
+        free(hunks);
+        return WSAP_GIT_ERR_NOMEM;
+    }
     out_diff->hunks = hunks;
     out_diff->hunk_count = hunk_count;
     set_err(repo, NULL);
@@ -1066,6 +1084,11 @@ wsap_git_err wsap_git_load_file_diff(wsap_git *repo, const char *path, bool stag
 static int add_text_block(const git_diff_delta *delta, const git_diff_hunk *hunk, void *data)
 {
     (void)delta;
+    if (hunk->old_start < 0 || hunk->new_start < 0 ||
+        hunk->old_lines < 0 || hunk->new_lines < 0 ||
+        (hunk->old_lines > 0 && hunk->old_start == 0) ||
+        (hunk->new_lines > 0 && hunk->new_start == 0))
+        return GIT_ERROR;
     /* An empty range names the line before it, and any other its first line. */
     uint32_t old_start = (uint32_t)hunk->old_start - (hunk->old_lines ? 1u : 0u);
     uint32_t new_start = (uint32_t)hunk->new_start - (hunk->new_lines ? 1u : 0u);
@@ -1495,28 +1518,32 @@ static wsap_git_err build_single_hunk_patch(wsap_git *repo, const char *path,
     const char *old_path = (delta && delta->old_file.path) ? delta->old_file.path : path;
     const char *new_path = (delta && delta->new_file.path) ? delta->new_file.path : path;
 
-    (void)sb_append_fmt(out_patch, "diff --git a/%s b/%s\n", old_path, new_path);
-    if (is_new) {
+    bool ok = sb_append_fmt(out_patch, "diff --git a/%s b/%s\n", old_path, new_path);
+    if (ok && is_new) {
         uint32_t mode = (delta && delta->new_file.mode) ? delta->new_file.mode : 0100644u;
-        (void)sb_append_fmt(out_patch, "new file mode %06o\n", (unsigned)mode);
-        (void)sb_append_str(out_patch, "--- /dev/null\n");
-    } else {
+        ok = sb_append_fmt(out_patch, "new file mode %06o\n", (unsigned)mode) &&
+             sb_append_str(out_patch, "--- /dev/null\n");
+    } else if (ok) {
         if (is_deleted) {
             uint32_t mode = (delta && delta->old_file.mode) ? delta->old_file.mode : 0100644u;
-            (void)sb_append_fmt(out_patch, "deleted file mode %06o\n", (unsigned)mode);
+            ok = sb_append_fmt(out_patch, "deleted file mode %06o\n", (unsigned)mode);
         }
-        (void)sb_append_fmt(out_patch, "--- a/%s\n", old_path);
+        if (ok)
+            ok = sb_append_fmt(out_patch, "--- a/%s\n", old_path);
     }
-    if (is_deleted)
-        (void)sb_append_str(out_patch, "+++ /dev/null\n");
-    else
-        (void)sb_append_fmt(out_patch, "+++ b/%s\n", new_path);
+    if (ok) {
+        if (is_deleted)
+            ok = sb_append_str(out_patch, "+++ /dev/null\n");
+        else
+            ok = sb_append_fmt(out_patch, "+++ b/%s\n", new_path);
+    }
 
-    (void)sb_append_mem(out_patch, gh->header, gh->header_len);
-    if (gh->header_len == 0 || gh->header[gh->header_len - 1] != '\n')
-        (void)sb_append_mem(out_patch, "\n", 1);
+    if (ok)
+        ok = sb_append_mem(out_patch, gh->header, gh->header_len);
+    if (ok && (gh->header_len == 0 || gh->header[gh->header_len - 1] != '\n'))
+        ok = sb_append_mem(out_patch, "\n", 1);
 
-    for (size_t li = 0; li < nlines; li++) {
+    for (size_t li = 0; ok && li < nlines; li++) {
         const git_diff_line *gl = NULL;
         if (git_patch_get_line_in_hunk(&gl, patch, hunk_index, li) != 0 || !gl)
             continue;
@@ -1524,18 +1551,22 @@ static wsap_git_err build_single_hunk_patch(wsap_git *repo, const char *path,
         if (origin == GIT_DIFF_LINE_CONTEXT ||
             origin == GIT_DIFF_LINE_ADDITION ||
             origin == GIT_DIFF_LINE_DELETION) {
-            (void)sb_append_mem(out_patch, &origin, 1);
-            (void)sb_append_mem(out_patch, gl->content, gl->content_len);
+            ok = sb_append_mem(out_patch, &origin, 1) &&
+                 sb_append_mem(out_patch, gl->content, gl->content_len);
         } else if (origin == GIT_DIFF_LINE_CONTEXT_EOFNL ||
                    origin == GIT_DIFF_LINE_ADD_EOFNL ||
                    origin == GIT_DIFF_LINE_DEL_EOFNL) {
-            (void)sb_append_mem(out_patch, gl->content, gl->content_len);
+            ok = sb_append_mem(out_patch, gl->content, gl->content_len);
         }
     }
 
     git_patch_free(patch);
     git_diff_free(diff);
-    return out_patch->data ? WSAP_GIT_OK : WSAP_GIT_ERR_NOMEM;
+    if (!ok || !out_patch->data) {
+        sb_free(out_patch);
+        return WSAP_GIT_ERR_NOMEM;
+    }
+    return WSAP_GIT_OK;
 }
 
 wsap_git_err wsap_git_apply_hunk(wsap_git *repo, const char *patch,
@@ -1815,8 +1846,9 @@ wsap_git_err wsap_git_blame_load(wsap_git *repo, const char *path, const char *r
     wsap_git_err err = WSAP_GIT_ERR_NOMEM;
     if (source) {
         const char *raw = git_blob_rawcontent((git_blob *)blob);
-        size_t length = (size_t)git_blob_rawsize((git_blob *)blob);
-        err = blame_text(raw ? raw : "", length, &source->text, &source->length);
+        git_object_size_t raw_size = git_blob_rawsize((git_blob *)blob);
+        if (raw_size <= (git_object_size_t)SIZE_MAX)
+            err = blame_text(raw ? raw : "", (size_t)raw_size, &source->text, &source->length);
     }
     git_object_free(blob);
     if (err) {
@@ -1959,7 +1991,7 @@ wsap_git_err wsap_git_blame_buffer_iter(const wsap_git_blame_source *source,
 static void blame_pick_line(const wsap_git_blame_hunk_info *info, void *ud)
 {
     wsap_git_blame *out = ud;
-    if (out->line < info->start_line || out->line - info->start_line >= info->line_count) return;
+    if (out->hash[0] || out->line < info->start_line || out->line - info->start_line >= info->line_count) return;
     snprintf(out->hash, sizeof(out->hash), "%s", info->hash);
     memcpy(out->short_hash, info->short_hash, sizeof(out->short_hash));
     out->author = dup_str(info->author);
@@ -2252,7 +2284,8 @@ static int follow_rename(git_repository *repo, git_tree *base, git_tree *tree,
     *stop = true;
     for (size_t i = 0; !rc && i < git_diff_num_deltas(diff); ++i) {
         const git_diff_delta *d = git_diff_get_delta(diff, i);
-        if (d->status != GIT_DELTA_RENAMED || strcmp(d->new_file.path, *path)) continue;
+        if (d->status != GIT_DELTA_RENAMED || !d->new_file.path || !d->old_file.path ||
+            strcmp(d->new_file.path, *path)) continue;
         char *old_path = dup_str(d->old_file.path);
         if (!old_path) {
             rc = GIT_ERROR;

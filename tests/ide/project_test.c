@@ -7,9 +7,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "ide/config_file.h"
 #include "ide/project.h"
 #include "ide/settings.h"
 #include "../test_support.h"
+#include <yyjson.h>
 
 static bool exists(const char *path)
 {
@@ -453,13 +455,233 @@ static void test_changed_copies(const char *root)
     wsap_project_destroy(p);
 }
 
+struct move_note {
+    int calls;
+    bool directory;
+    bool roots_changed;
+};
+
+static void on_move(void *user, const char *old_path, const char *new_path,
+                    bool directory, bool roots_changed)
+{
+    (void)old_path;
+    (void)new_path;
+    struct move_note *note = user;
+    note->calls++;
+    note->directory = directory;
+    note->roots_changed = roots_changed;
+}
+
+static void test_config_and_settings_edges(const char *root)
+{
+    /* Exact 64-bit integer comparison and embedded-NUL rejection in config_file.c. */
+    const char *j1 = "{\"a\":9007199254740992,\"b\":1,\"c\":-1,\"s\":\"ok\\u0000bad\"}";
+    const char *j2 = "{\"a\":9007199254740993,\"b\":1.0,\"c\":18446744073709551615,\"d\":2}";
+    yyjson_doc *d1 = yyjson_read(j1, strlen(j1), 0);
+    yyjson_doc *d2 = yyjson_read(j2, strlen(j2), 0);
+    assert(d1 && d2);
+    yyjson_val *r1 = yyjson_doc_get_root(d1);
+    yyjson_val *r2 = yyjson_doc_get_root(d2);
+    assert(wsap_config_key_changed(r1, r2, "a"));
+    assert(!wsap_config_key_changed(r1, r2, "b"));
+    assert(wsap_config_key_changed(r1, r2, "c"));
+    assert(wsap_config_key_changed(r1, r2, "d"));
+    assert(wsap_config_key_changed(r1, r2, "s"));
+    assert(wsap_config_string(yyjson_obj_get(r1, "s")) == NULL);
+    yyjson_doc_free(d1);
+    yyjson_doc_free(d2);
+
+    /* Config path helpers. */
+    char *p1 = wsap_settings_config_path();
+    char *p2 = wsap_settings_session_path();
+    char *p3 = wsap_settings_keymap_path();
+    char *p4 = wsap_settings_tasks_path();
+    assert(p1 && strstr(p1, "settings.json"));
+    assert(p2 && strstr(p2, "session.json"));
+    assert(p3 && strstr(p3, "keymap.json"));
+    assert(p4 && strstr(p4, "tasks.json"));
+    free(p1);
+    free(p2);
+    free(p3);
+    free(p4);
+
+    /* Profiles, LSP round-trip, Python overrides, embedded-NUL rejection, and recent cap. */
+    char cfg[PATH_MAX];
+    test_path_join(cfg, sizeof(cfg), root, "edge-settings.json");
+    test_write_string(
+        cfg,
+        "{\n"
+        "  \"show_whitespaces\": \"all\\u0000x\",\n"
+        "  \"left_dock_panel\": \"bad\\u0000panel\",\n"
+        "  \"profile_name\": \"Focus\",\n"
+        "  \"profiles\": [\n"
+        "    {\"name\": \"Focus\", \"theme_name\": \"Nord\", \"dark_mode\": false, \"ui_font_size\": 18, \"vim_mode\": true, \"soft_wrap\": true, \"line_numbers\": 2},\n"
+        "    {\"name\": \"Reading\", \"buffer_font_size\": 20}\n"
+        "  ],\n"
+        "  \"tab_size\": 2,\n"
+        "  \"lsp\": {\n"
+        "    \"python\": {\"binary\": {\"path\": \"/usr/bin/py\", \"arguments\": [\"--stdio\"], \"env\": {\"GOOD\": \"1\", \"BAD=NAME\": \"2\"}}},\n"
+        "    \"broken\": 42\n"
+        "  },\n"
+        "  \"python_venv\": \"/global/venv\",\n"
+        "  \"python_environments\": {\n"
+        "    \"/proj/a\": \"/proj/a/.venv\",\n"
+        "    \"/proj/b\": \"\"\n"
+        "  }\n"
+        "}\n");
+    wsap_settings s;
+    wsap_settings_init_defaults(&s);
+    assert(wsap_settings_load_file(&s, cfg));
+    assert(strcmp(s.theme_name, "Nord") == 0);
+    assert(strcmp(s.left_dock_panel, "project") == 0);
+    assert(s.show_whitespaces == WSAP_SHOW_WHITESPACES_SELECTION);
+    assert(s.profile_count == 2u);
+    assert(strcmp(wsap_settings_python_venv(&s, "/proj/a"), "/proj/a/.venv") == 0);
+    assert(wsap_settings_python_venv(&s, "/proj/b") == NULL ||
+           wsap_settings_python_venv(&s, "/proj/b")[0] == '\0');
+    assert(strcmp(wsap_settings_python_venv(&s, "/proj/other"), "/global/venv") == 0);
+    /* Setting a project venv to NULL keeps an explicit auto-detect override over global. */
+    assert(wsap_settings_set_python_venv(&s, "/proj/a", NULL));
+    assert(wsap_settings_python_venv(&s, "/proj/a") == NULL);
+    /* Clearing the global venv then removing the project override cleans up the entry. */
+    assert(wsap_settings_set_python_venv(&s, NULL, NULL));
+    assert(wsap_settings_set_python_venv(&s, "/proj/a", NULL));
+    assert(wsap_settings_python_venv(&s, "/proj/a") == NULL);
+    assert(!wsap_settings_set_python_venv(NULL, "/x", "/y"));
+    assert(!wsap_settings_apply_profile(&s, &(wsap_settings_profile){ .name = "" }));
+    assert(wsap_settings_cycle_profile(&s));
+    assert(strcmp(s.profile_name, "Reading") == 0);
+    assert(wsap_settings_apply_profile(&s, NULL));
+
+    for (int i = 0; i < 25; i++) {
+        char proj[64];
+        snprintf(proj, sizeof(proj), "/work/p%d", i);
+        assert(wsap_settings_add_recent_project(&s, proj));
+    }
+    assert(s.recent_project_count == 20u);
+    assert(strcmp(s.recent_projects[0], "/work/p24") == 0);
+    assert(wsap_settings_remove_recent_project(&s, "/work/p24"));
+    assert(!wsap_settings_remove_recent_project(&s, "/work/missing"));
+
+    char saved[PATH_MAX];
+    test_path_join(saved, sizeof(saved), root, "edge-saved.json");
+    assert(wsap_settings_save_file(&s, saved));
+    wsap_settings s2;
+    wsap_settings_init_defaults(&s2);
+    assert(wsap_settings_load_file(&s2, saved));
+    assert(s2.profile_count == 2u);
+    assert(!wsap_settings_merge_session(&s2, &s));
+    wsap_settings_clear(&s2);
+    wsap_settings_clear(&s);
+
+    /* Duplicate/reserved profile names, embedded-NUL theme_name, invalid JSON, and array root fail cleanly. */
+    char bad[PATH_MAX];
+    test_path_join(bad, sizeof(bad), root, "bad-settings.json");
+    wsap_settings_init_defaults(&s);
+    const char *bad_payloads[] = {
+        "[1, 2, 3]",
+        "{broken",
+        "{\"theme_name\":\"bad\\u0000name\"}",
+        "{\"profiles\":[{\"name\":\"Default\"}]}",
+        "{\"profiles\":[{\"name\":\"Dup\"},{\"name\":\"Dup\"}]}",
+        "{\"profiles\":[\"not-an-object\"]}",
+    };
+    for (size_t i = 0u; i < sizeof(bad_payloads) / sizeof(bad_payloads[0]); i++) {
+        test_write_string(bad, bad_payloads[i]);
+        assert(!wsap_settings_load_file(&s, bad));
+    }
+    wsap_settings_clear(&s);
+}
+
+static void test_project_edges(const char *root)
+{
+    char dir[PATH_MAX], real_dir[PATH_MAX], target_file[PATH_MAX];
+    char link_dir[PATH_MAX], moved_link[PATH_MAX], gi[PATH_MAX], keep[PATH_MAX], skip[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "proj_edges");
+    test_path_join(real_dir, sizeof(real_dir), dir, "real_dir");
+    test_path_join(target_file, sizeof(target_file), real_dir, "keep.txt");
+    test_path_join(link_dir, sizeof(link_dir), dir, "link_dir");
+    test_path_join(moved_link, sizeof(moved_link), dir, "moved_link");
+    test_path_join(gi, sizeof(gi), dir, ".gitignore");
+    test_path_join(keep, sizeof(keep), dir, "keep.log");
+    test_path_join(skip, sizeof(skip), dir, "skip.log");
+    test_mkdir_p(real_dir);
+    test_write_string(target_file, "inside");
+    test_write_string(keep, "keep");
+    test_write_string(skip, "skip");
+
+    /* Overlong .gitignore line ending in '*' must be discarded rather than ignoring all files. */
+    char long_gi[1400];
+    memset(long_gi, 'x', 1250u);
+    memcpy(long_gi + 1250u, "\n*.log\n!keep.log\n", 18u);
+    test_write_string(gi, long_gi);
+
+    wsap_project *p = wsap_project_create();
+    assert(p && wsap_project_add_root(p, dir));
+    struct move_note note = {0};
+    wsap_project_set_move_callback(p, on_move, &note);
+    size_t sel = 0;
+    wsap_project_track_selection(p, &sel);
+
+#ifndef _WIN32
+    assert(symlink(real_dir, link_dir) == 0);
+    assert(wsap_project_refresh(p));
+    assert(wsap_project_rename(p, link_dir, moved_link));
+    assert(note.calls == 1 && !note.directory);
+    assert(exists(target_file));
+#endif
+
+    char *abs_new = wsap_project_absolute_entry_path(keep);
+    assert(abs_new && strstr(abs_new, "keep.log"));
+    free(abs_new);
+    char *resolved = wsap_project_resolve_path(dir, "sub/file.c");
+    assert(resolved && strstr(resolved, "sub/file.c"));
+    free(resolved);
+    assert(wsap_project_resolve_path(NULL, NULL) == NULL);
+
+    /* Duplicate collision produces "copy" and "copy 2". */
+    char *c1 = NULL, *c2 = NULL;
+    assert(wsap_project_duplicate(p, keep, &c1));
+    assert(wsap_project_duplicate(p, keep, &c2));
+    assert(c1 && strstr(c1, "keep copy.log"));
+    assert(c2 && strstr(c2, "keep copy 2.log"));
+    free(c1);
+    free(c2);
+
+    /* Nested .gitignore negation and max_files limit. */
+    char **files = NULL;
+    size_t fcount = 0;
+    assert(wsap_project_list_files(p, false, 0u, &files, &fcount));
+    bool saw_keep = false, saw_skip = false;
+    for (size_t i = 0; i < fcount; i++) {
+        if (strstr(files[i], "keep.log")) saw_keep = true;
+        if (strstr(files[i], "skip.log")) saw_skip = true;
+    }
+    assert(saw_keep && !saw_skip);
+    wsap_project_free_file_list(files, fcount);
+    assert(wsap_project_list_files(p, true, 1u, &files, &fcount));
+    assert(fcount == 1u);
+    wsap_project_free_file_list(files, fcount);
+
+    assert(wsap_project_set_expanded(p, 0, true));
+    assert(wsap_project_toggle_expanded(p, 0));
+    assert(wsap_project_toggle_mark(p, 0));
+    wsap_project_clear_marks(p);
+    assert(wsap_project_marked_count(p) == 0u);
+    wsap_project_track_selection(p, NULL);
+    wsap_project_set_move_callback(p, NULL, NULL);
+    wsap_project_destroy(p);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "project");
     test_env_isolate(root);
     test_settings_roundtrip(root);
+    test_config_and_settings_edges(root);
     test_project_tree_and_ops(root);
+    test_project_edges(root);
     test_removed_root(root);
     test_changed_history_targets(root);
     test_removed_entries(root);

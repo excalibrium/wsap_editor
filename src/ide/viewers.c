@@ -1007,7 +1007,10 @@ static bool decode_jpeg(const uint8_t *data, size_t len, struct wsap_image *out)
     }
     jpeg_create_decompress(&st->cinfo);
     jpeg_mem_src(&st->cinfo, data, (unsigned long)len);
-    if (jpeg_read_header(&st->cinfo, TRUE) != JPEG_HEADER_OK) {
+    if (jpeg_read_header(&st->cinfo, TRUE) != JPEG_HEADER_OK ||
+        st->cinfo.image_width == 0 || st->cinfo.image_height == 0 ||
+        st->cinfo.image_width > WSAP_MAX_IMAGE_DIM ||
+        st->cinfo.image_height > WSAP_MAX_IMAGE_DIM) {
         jpeg_destroy_decompress(&st->cinfo);
         free(st);
         return false;
@@ -1096,6 +1099,8 @@ static bool find_svg_attr(const char *tag, size_t tag_len, const char *attr,
         size_t vs = j;
         while (j < tag_len && tag[j] != q)
             j++;
+        if (j >= tag_len)
+            return false;
         size_t vlen = j - vs;
         if (vlen >= cap)
             vlen = cap - 1;
@@ -1416,7 +1421,7 @@ void wsap_image_view_init(wsap_image_view *view)
 
 static double clamp_zoom(const wsap_image_view *view, double z)
 {
-    if (z < view->min_zoom)
+    if (!isfinite(z) || z < view->min_zoom)
         return view->min_zoom;
     if (z > view->max_zoom)
         return view->max_zoom;

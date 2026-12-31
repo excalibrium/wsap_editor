@@ -6,6 +6,8 @@
 #include "editor_shortcuts.h"
 
 #include <ctype.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,25 +147,53 @@ static uint32_t utf8_decode_one(const char *s, size_t len, size_t *out_bytes)
         *out_bytes = 1u;
         return p[0];
     }
-    if ((p[0] & 0xE0u) == 0xC0u && len >= 2u) {
+    if ((p[0] & 0xE0u) == 0xC0u) {
+        if (len < 2u || (p[1] & 0xC0u) != 0x80u) {
+            *out_bytes = 0u;
+            return 0u;
+        }
+        uint32_t cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        if (cp < 0x80u) {
+            *out_bytes = 0u;
+            return 0u;
+        }
         *out_bytes = 2u;
-        return ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        return cp;
     }
-    if ((p[0] & 0xF0u) == 0xE0u && len >= 3u) {
+    if ((p[0] & 0xF0u) == 0xE0u) {
+        if (len < 3u || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) {
+            *out_bytes = 0u;
+            return 0u;
+        }
+        uint32_t cp = ((uint32_t)(p[0] & 0x0Fu) << 12) |
+                      ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                      (uint32_t)(p[2] & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+            *out_bytes = 0u;
+            return 0u;
+        }
         *out_bytes = 3u;
-        return ((uint32_t)(p[0] & 0x0Fu) << 12) |
-               ((uint32_t)(p[1] & 0x3Fu) << 6) |
-               (uint32_t)(p[2] & 0x3Fu);
+        return cp;
     }
-    if ((p[0] & 0xF8u) == 0xF0u && len >= 4u) {
+    if ((p[0] & 0xF8u) == 0xF0u) {
+        if (len < 4u || (p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u ||
+            (p[3] & 0xC0u) != 0x80u) {
+            *out_bytes = 0u;
+            return 0u;
+        }
+        uint32_t cp = ((uint32_t)(p[0] & 0x07u) << 18) |
+                      ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(p[2] & 0x3Fu) << 6) |
+                      (uint32_t)(p[3] & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) {
+            *out_bytes = 0u;
+            return 0u;
+        }
         *out_bytes = 4u;
-        return ((uint32_t)(p[0] & 0x07u) << 18) |
-               ((uint32_t)(p[1] & 0x3Fu) << 12) |
-               ((uint32_t)(p[2] & 0x3Fu) << 6) |
-               (uint32_t)(p[3] & 0x3Fu);
+        return cp;
     }
-    *out_bytes = 1u;
-    return p[0];
+    *out_bytes = 0u;
+    return 0u;
 }
 
 static size_t utf8_encode_one(uint32_t cp, char out[4])
@@ -650,6 +680,12 @@ static void ctx_next(ctx_parser *p)
                 ch = p->src[p->pos++];
             }
             if (len + 2u > cap) {
+                if (cap > SIZE_MAX / 2u) {
+                    free(buf);
+                    ctx_fail(p, "out of memory");
+                    p->tok = TOK_EOF;
+                    return;
+                }
                 cap *= 2u;
                 char *nb = realloc(buf, cap);
                 if (!nb) {
@@ -730,6 +766,10 @@ static bool parse_in_items(ctx_parser *p, wsap_ctx_node *node)
         while (p->tok != close_tok && p->tok != TOK_EOF && !p->failed) {
             if (p->tok != TOK_IDENT && p->tok != TOK_STRING) {
                 ctx_fail(p, "expected value inside 'in' list");
+                return false;
+            }
+            if (node->item_count >= SIZE_MAX / sizeof(char *) - 1u) {
+                ctx_fail(p, "out of memory");
                 return false;
             }
             char **ni = realloc(node->items, (node->item_count + 1u) * sizeof(char *));
@@ -1048,7 +1088,8 @@ static int compare_values(const char *lhs, const char *rhs)
     char *end_b = NULL;
     double da = strtod(lhs, &end_a);
     double db = strtod(rhs, &end_b);
-    if (end_a != lhs && *end_a == '\0' && end_b != rhs && *end_b == '\0') {
+    if (end_a != lhs && *end_a == '\0' && end_b != rhs && *end_b == '\0' &&
+        !isnan(da) && !isnan(db)) {
         if (da < db) {
             return -1;
         }
@@ -1530,6 +1571,10 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
         }
         if (p == count) {
             if (count == cap) {
+                if (cap > SIZE_MAX / 2u / sizeof(*prefixes)) {
+                    if (prefixes != local) free(prefixes);
+                    return WSAP_KEY_NONE;
+                }
                 bool on_stack = prefixes == local;
                 size_t *more = realloc(on_stack ? NULL : prefixes, 2 * cap * sizeof(*more));
                 if (!more) {

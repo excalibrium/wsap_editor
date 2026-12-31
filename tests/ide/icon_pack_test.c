@@ -573,6 +573,91 @@ int main(int argc, char **argv)
 #endif
     }
 
+    /* Edge coverage: NULL guards, leading-'-' archive filenames, invalid JSON, Zed discovery. */
+    assert(!wsap_icon_pack_install_poll(NULL, NULL, NULL, NULL, 0u, NULL, 0u));
+    assert(wsap_icon_pack_install_async(NULL, NULL) == NULL);
+    assert(!wsap_icon_pack_remove(NULL));
+    assert(!wsap_icon_pack_remove(""));
+    assert(!wsap_icon_pack_remove("../escape"));
+    assert(wsap_icon_pack_load(NULL, true) == NULL);
+
+    char edge_dir[PATH_MAX], pack_src[PATH_MAX], pack_dest[PATH_MAX], bad_json[PATH_MAX];
+    test_path_join(edge_dir, sizeof(edge_dir), root, "icon_edges");
+    test_path_join(pack_src, sizeof(pack_src), edge_dir, "src");
+    test_path_join(pack_dest, sizeof(pack_dest), edge_dir, "dest");
+    test_mkdir_p(pack_src);
+    test_mkdir_p(pack_dest);
+    test_path_join(bad_json, sizeof(bad_json), edge_dir, "bad.json");
+    test_write_string(bad_json, "{not valid");
+    assert(wsap_icon_pack_load(bad_json, true) == NULL);
+    test_write_string(bad_json, "[1,2,3]");
+    assert(wsap_icon_pack_load(bad_json, true) == NULL);
+
+    char theme_file[PATH_MAX], icon_file[PATH_MAX];
+    test_path_join(theme_file, sizeof(theme_file), pack_src, "icon-theme.json");
+    test_path_join(icon_file, sizeof(icon_file), pack_src, "file.svg");
+    test_write_string(icon_file, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"/>");
+    test_write_string(
+        theme_file,
+        "{\"iconDefinitions\":{\"f\":{\"iconPath\":\"./file.svg\"}},"
+        "\"file\":\"f\",\"languageIds\":{\"c\":\"f\"},\"fileExtensions\":{\"h\":\"f\"}}");
+    char pkg_file[PATH_MAX];
+    test_path_join(pkg_file, sizeof(pkg_file), pack_src, "package.json");
+    test_write_string(
+        pkg_file,
+        "{\"name\":\"dash-pack\",\"displayName\":\"Dash Pack\","
+        "\"contributes\":{\"iconThemes\":[{\"id\":\"d\",\"label\":\"Dash Pack\",\"path\":\"./icon-theme.json\"}]}}");
+
+#ifndef _WIN32
+    char dash_zip[PATH_MAX], dash_tar[PATH_MAX];
+    test_path_join(dash_zip, sizeof(dash_zip), edge_dir, "-pack.zip");
+    test_path_join(dash_tar, sizeof(dash_tar), edge_dir, "-pack.tar.gz");
+    create_zip_from_dir(pack_src, dash_zip, ".");
+    create_tar_gz_from_dir(pack_src, dash_tar, ".");
+
+    char saved_cwd[PATH_MAX];
+    assert(getcwd(saved_cwd, sizeof(saved_cwd)) != NULL);
+    assert(chdir(edge_dir) == 0);
+    const char *dash_specs[2] = { "-pack.zip", "-pack.tar.gz" };
+    for (int i = 0; i < 2; i++) {
+        wsap_icon_install_job *j = wsap_icon_pack_install_async(dash_specs[i], pack_dest);
+        assert(j != NULL);
+        bool done = false, ok = false;
+        char msg[256] = {0}, out_theme[PATH_MAX] = {0};
+        for (int t = 0; t < 200 && !done; t++) {
+            assert(wsap_icon_pack_install_poll(j, &done, &ok, msg, sizeof(msg),
+                                               out_theme, sizeof(out_theme)));
+            if (!done) {
+                struct timespec ts = { 0, 10000000 };
+                nanosleep(&ts, NULL);
+            }
+        }
+        wsap_icon_pack_install_destroy(j);
+        assert(done && ok && out_theme[0]);
+    }
+    assert(chdir(saved_cwd) == 0);
+
+    /* XDG_DATA_HOME Zed pack discovery. */
+    char edge_zed_dir[PATH_MAX], edge_zed_theme[PATH_MAX];
+    test_path_join(edge_zed_dir, sizeof(edge_zed_dir), root, "data/zed/extensions/installed/my-zed/icon_themes");
+    test_mkdir_p(edge_zed_dir);
+    test_path_join(edge_zed_theme, sizeof(edge_zed_theme), edge_zed_dir, "icons.json");
+    test_write_string(
+        edge_zed_theme,
+        "{\"name\":\"My Zed\",\"themes\":[{\"name\":\"My Zed\",\"appearance\":\"dark\","
+        "\"directory_icons\":{},\"file_stems\":{},\"file_suffixes\":{}}]}");
+    wsap_icon_pack_info *edge_infos = NULL;
+    size_t n_infos = wsap_icon_pack_discover(&edge_infos);
+    bool saw_zed = false;
+    for (size_t i = 0; i < n_infos; i++) {
+        if (edge_infos[i].is_zed && edge_infos[i].name && strcmp(edge_infos[i].name, "My Zed") == 0) {
+            saw_zed = true;
+        }
+    }
+    wsap_icon_pack_info_free(edge_infos, n_infos);
+    assert(saw_zed);
+#endif
+
     free(packs_dir);
     test_temp_dir_remove(root);
     printf("icon_pack_test: ok\n");
