@@ -235,6 +235,68 @@ static void test_root_watch_failure_contract(const char *root)
 }
 #endif
 
+#ifdef __linux__
+static void test_remove_root_purges_pending_and_wd_grow(const char *root)
+{
+    char dir_a[PATH_MAX], dir_b[PATH_MAX], file_a[PATH_MAX], file_b[PATH_MAX];
+    char many[PATH_MAX], sub[PATH_MAX];
+    test_path_join(dir_a, sizeof(dir_a), root, "purge_a");
+    test_path_join(dir_b, sizeof(dir_b), root, "purge_b");
+    test_path_join(many, sizeof(many), root, "many_dirs");
+    test_mkdir_p(dir_a);
+    test_mkdir_p(dir_b);
+    test_mkdir_p(many);
+
+    /* Create >64 subdirectories so wd_map_grow triggers and rehashes tombstones. */
+    for (int i = 0; i < 80; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "sub_%03d", i);
+        test_path_join(sub, sizeof(sub), many, name);
+        test_mkdir_p(sub);
+    }
+
+    struct wsap_watcher *w = wsap_watcher_create();
+    assert(w != NULL);
+    assert(wsap_watcher_poll(NULL, NULL, 0u) == 0u);
+    assert(wsap_watcher_poll(w, NULL, 0u) == 0u);
+    assert(wsap_watcher_add_root(w, dir_a));
+    assert(wsap_watcher_add_root(w, dir_b));
+    assert(wsap_watcher_add_root(w, many));
+
+    /* Removing an unwatched path must be a harmless no-op. */
+    char absent[PATH_MAX];
+    test_path_join(absent, sizeof(absent), root, "does_not_exist");
+    wsap_watcher_remove_root(w, absent);
+
+    test_path_join(file_a, sizeof(file_a), dir_a, "a.txt");
+    test_path_join(file_b, sizeof(file_b), dir_b, "b.txt");
+    test_write_string(file_a, "a");
+    test_write_string(file_b, "b");
+
+    /* Drain inotify events into w->pending without consuming them. */
+    struct pollfd pfd = { .fd = wsap_watcher_fd(w), .events = POLLIN };
+    assert(poll(&pfd, 1, 2000) > 0);
+    assert(wsap_watcher_poll(w, NULL, 0u) == 0u);
+
+    /* Removing dir_a must drop queued pending events under dir_a while keeping dir_b. */
+    wsap_watcher_remove_root(w, dir_a);
+    struct wsap_watch_event events[32];
+    size_t n = read_changes(w, events, 32u);
+    assert(find_event(events, n, file_a) == NULL);
+    assert(find_event(events, n, file_b) != NULL);
+
+    /* Remove and recreate subdirs to exercise tombstone rehash on clear. */
+    for (int i = 0; i < 40; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "sub_%03d", i);
+        test_path_join(sub, sizeof(sub), many, name);
+        assert(rmdir(sub) == 0);
+    }
+    wsap_watcher_clear(w);
+    wsap_watcher_destroy(w);
+}
+#endif
+
 int main(void)
 {
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
@@ -244,6 +306,7 @@ int main(void)
     test_watcher_lifecycle_and_coalescing(root);
 #ifdef __linux__
     test_root_watch_failure_contract(root);
+    test_remove_root_purges_pending_and_wd_grow(root);
 #endif
     test_temp_dir_remove(root);
     printf("PASS: watcher tests\n");
