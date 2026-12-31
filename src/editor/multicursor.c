@@ -1909,38 +1909,106 @@ bool wsap_edit_delete(struct wsap_cursors *cursors,
     return ok;
 }
 
+struct delete_range {
+    uint64_t start;
+    uint64_t end;
+};
+
+static int cmp_delete_range(const void *pa, const void *pb)
+{
+    const struct delete_range *a = pa;
+    const struct delete_range *b = pb;
+    if (a->start != b->start) return a->start < b->start ? -1 : 1;
+    if (a->end != b->end) return a->end < b->end ? -1 : 1;
+    return 0;
+}
+
+static uint64_t offset_after_deletes(uint64_t offset,
+                                     const struct delete_range *ranges,
+                                     size_t count)
+{
+    uint64_t removed = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (offset < ranges[i].start) break;
+        if (offset <= ranges[i].end) return ranges[i].start - removed;
+        removed += ranges[i].end - ranges[i].start;
+    }
+    return offset - removed;
+}
+
 static bool edit_delete_motion(struct wsap_cursors *cursors,
                                struct editor_document *doc, unsigned motion)
 {
     if (!cursors || !doc) return false;
+    if (cursors->count == 0) {
+        wsap_cursors_normalize(cursors, doc);
+        return true;
+    }
+    wsap_cursors_normalize(cursors, doc);
     /* Resolve every target before deleting anything. Later cursors can
      * remove the separator that defines an earlier cursor's target. */
-    uint64_t local[8];
-    uint64_t *targets = cursors->count <= 8 ? local : malloc(cursors->count * sizeof(*targets));
-    if (!targets) return false;
+    struct delete_range local_ranges[8];
+    uint64_t local_offsets[8];
+    size_t n = cursors->count;
+    struct delete_range *ranges =
+        n <= 8 ? local_ranges : malloc(n * sizeof(*ranges));
+    uint64_t *offsets = n <= 8 ? local_offsets : malloc(n * sizeof(*offsets));
+    if (!ranges || !offsets) {
+        if (ranges != local_ranges) free(ranges);
+        if (offsets != local_offsets) free(offsets);
+        return false;
+    }
     const struct editor_text *text = editor_document_text(doc);
     for (size_t i = 0; i < cursors->count; ++i) {
         struct wsap_cursor c = cursors->items[i];
-        if (wsap_cursor_empty(c)) targets[i] = word_target(text, c.head, motion);
+        uint64_t start = wsap_cursor_start(c);
+        uint64_t end = wsap_cursor_end(c);
+        if (start == end) {
+            uint64_t target = word_target(text, c.head, motion);
+            if (motion & WORD_BACKWARD) start = u64_min(start, target);
+            else end = u64_max(end, target);
+        }
+        offsets[i] = start;
+        ranges[i] = (struct delete_range){start, end};
+    }
+    qsort(ranges, cursors->count, sizeof(*ranges), cmp_delete_range);
+    size_t count = 0;
+    for (size_t i = 0; i < cursors->count; ++i) {
+        if (count > 0 && ranges[i].start <= ranges[count - 1].end) {
+            ranges[count - 1].end = u64_max(ranges[count - 1].end, ranges[i].end);
+        } else {
+            ranges[count++] = ranges[i];
+        }
     }
     size_t undo = editor_document_mark_undo(doc);
     bool ok = true;
-    for (size_t i = cursors->count; i > 0; --i) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        if (s == e) {
-            if (motion & WORD_BACKWARD) s = targets[idx];
-            else e = targets[idx];
-        }
-        if (!apply_cursor_replace(cursors, doc, idx, s, e, "", 0, s, s)) {
+    size_t first_applied = count;
+    for (size_t i = count; i > 0; --i) {
+        uint64_t start = ranges[i - 1].start;
+        uint64_t end = ranges[i - 1].end;
+        if (end > start &&
+            !editor_document_replace(doc, start, end - start, "", 0)) {
             ok = false;
             break;
         }
+        first_applied = i - 1;
     }
-    if (targets != local) free(targets);
     editor_document_join_undo(doc, undo);
-    wsap_cursors_normalize(cursors, doc);
+    if (first_applied < count) {
+        const struct delete_range *applied = ranges + first_applied;
+        size_t applied_count = count - first_applied;
+        for (size_t i = 0; i < cursors->count; ++i) {
+            if (offsets[i] < applied[0].start) continue;
+            uint64_t offset =
+                offset_after_deletes(offsets[i], applied, applied_count);
+            cursors->items[i].anchor = offset;
+            cursors->items[i].head = offset;
+            cursors->items[i].has_preferred_col = false;
+        }
+        wsap_cursors_normalize(cursors, doc);
+    }
+    if (ranges != local_ranges) free(ranges);
+    if (offsets != local_offsets) free(offsets);
     return ok;
 }
 
