@@ -64,7 +64,11 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
                                  spec->errors == WSAP_CAPTURE ? err[1] : null_fd, STDERR_FILENO))
             _exit(127);
         if (env) environ = env;
-        if (spec->cwd && spec->cwd[0]) (void)!chdir(spec->cwd);
+        if (spec->cwd && spec->cwd[0] && chdir(spec->cwd) < 0) {
+            static const char failure[] = "Could not open the working directory\n";
+            (void)!write(STDERR_FILENO, failure, sizeof(failure) - 1);
+            _exit(126);
+        }
         execvp(spec->argv[0], spec->argv);
         static const char message[] = "Could not run the program\n";
         (void)!write(STDERR_FILENO, message, sizeof(message) - 1);

@@ -65,6 +65,15 @@ int main(int argc, char **argv)
     assert(!wsap_capture_cmd(spec, NULL, 0, 3, &out, &n, NULL, &code));
     assert(!out && !n && code == -1);
 
+    /* Running a project task in the editor's directory can change unrelated files. */
+    spec.cwd = argv[0];
+    bool ran = wsap_capture_cmd(spec, NULL, 0, 256, &out, &n, &err, &code);
+    if (ran) {
+        assert(code == 126 && !n && strstr(err, "working directory"));
+        free(out);
+        free(err);
+    }
+
     char *child[] = {argv[0], "--pump", NULL};
     char *input = malloc(TOTAL);
     assert(input);
