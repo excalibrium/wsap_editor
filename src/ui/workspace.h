@@ -879,6 +879,20 @@ wsap_tab *wsap_ide_find_editor_tab(const wsap_ide *ide, const char *path, bool *
 /* Returns WSAP_ICON_NONE for tabs whose icon comes from the file pack. */
 wsap_icon_id wsap_special_tab_icon(const wsap_theme *theme, wsap_item_kind kind, wui_tk_color *tint);
 wsap_editor_view *wsap_ide_active_editor(const wsap_ide *ide);
+/* A file in a batch edit. A zero tab ID requires a closed file. The callback
+ * borrows tab after the editor resolves every path. */
+struct wsap_edit_buffer {
+    const char *path;
+    uint64_t tab_id;
+    wsap_tab *tab;
+};
+
+/* Calls commit once with writable buffers for every path. Attach new tabs in
+ * the background only on success. The callback must leave existing buffers
+ * unchanged on failure and must not change the pane tree. */
+bool wsap_ide_edit_buffers(wsap_ide *ide, struct wsap_edit_buffer *files, size_t count,
+                            bool (*commit)(void *data), void *data);
+
 /* Borrows the open buffer selected by wsap_ide_find_editor_tab. */
 const struct editor_document *wsap_ide_find_open_document(const wsap_ide *ide, const char *path);
 struct wsap_term *wsap_ide_active_term(const wsap_ide *ide);

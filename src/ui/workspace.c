@@ -4606,6 +4606,63 @@ wsap_tab *wsap_ide_find_editor_tab(const wsap_ide *ide, const char *path, bool *
     return find_editor_tab(ide, path, NULL, conflict);
 }
 
+bool wsap_ide_edit_buffers(wsap_ide *ide, struct wsap_edit_buffer *files, size_t count,
+                            bool (*commit)(void *data), void *data)
+{
+    wsap_pane *pane = ide ? ide->active_pane : NULL;
+    if (!pane || !files || !count || !commit || ide->pending_close_kind) return false;
+    size_t prepared = 0, opening = 0;
+    while (prepared < count) {
+        struct wsap_edit_buffer *file = &files[prepared];
+        bool conflict;
+        wsap_tab *tab = wsap_ide_find_editor_tab(ide, file->path, &conflict);
+        if (conflict || (tab ? tab->id : 0) != file->tab_id) goto fail;
+        if (!tab) {
+            tab = create_file_tab(ide, file->path);
+            if (!tab) goto fail;
+            ++opening;
+        }
+        file->tab = tab;
+        ++prepared;
+        if (!tab->editor || tab->editor->read_only || tab->disk_conflict ||
+            editor_document_read_only(tab->editor->doc) || editor_document_lossy(tab->editor->doc) ||
+            editor_document_disk_changed(tab->editor->doc)) goto fail;
+    }
+    if (!pane_reserve(pane, opening) || !commit(data)) goto fail;
+
+    /* No pane activation or navigation entry for files opened by a refactor. */
+    bool diagnostics = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (files[i].tab_id) continue;
+        wsap_tab *tab = files[i].tab;
+        pane->tabs[pane->tab_count++] = tab;
+        connect_previews(ide, tab);
+        diagnostics |= wsap_problems_set_open(&ide->problems, diagnostic_path(tab), true,
+                                               restore_file_report, tab);
+        /* didOpen already carries the edited text. A second full didChange
+         * would resend the same bytes and advance the server version. */
+        tab->editor->notified_revision = editor_document_revision(tab->editor->doc);
+        sync_tab_modified(ide, tab);
+        const char *lang = tab->editor->syntax ? lsp_lang_id(wsap_syntax_lang(tab->editor->syntax)) : NULL;
+        wsap_lsp_pool_slot *slot = lsp_slot_for_file(ide, lang, tab->path);
+        if (slot && slot->initialized) lsp_send_did_open_for_client(slot->primary, lang, tab);
+        if (slot && slot->aux_initialized) lsp_send_did_open_for_client(slot->aux, lang, tab);
+    }
+    if (opening) {
+        if (diagnostics) wsap_ide_refresh_diagnostics(ide);
+        wsap_ide_rebuild_panes(ide);
+        wsap_ide_mark_session_dirty(ide);
+    }
+    return true;
+
+fail:
+    for (size_t i = 0; i < prepared; ++i) {
+        if (!files[i].tab_id) tab_destroy(files[i].tab);
+        files[i].tab = NULL;
+    }
+    return false;
+}
+
 static void refresh_config_tabs(wsap_ide *ide, const char *path, const wsap_tab *source)
 {
     for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {

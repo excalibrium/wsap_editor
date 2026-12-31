@@ -188,7 +188,16 @@ Markdown, SVG, and CSV previews follow unsaved edits from the source tab and mov
 
 With a language server that supports call hierarchy, run "Call Hierarchy → Show Incoming Calls" and switch direction to inspect callees. Hover a symbol or call for its path, line, column, and nearby code (open documents include unsaved edits), and click to jump to the marked line. Reference search response behavior and picker controls follow [Find All References](find-references-behavior.md).
 
-Click the gutter lightbulb, or press `Cmd+.` on macOS or `Ctrl+.` on Linux and Windows, to open code actions. A second popup displays a scrollable diff preview of lines that the selected action adds and removes in each file; press `Enter` to apply the action.
+Press `F2` on a symbol, enter its new name, and press `Enter`. A rename confined to the active document takes effect in one undo step. When a rename touches other files, **Review Rename** opens a list of the affected files. Use the arrow keys to inspect each diff, switch between Unified and Split, or expand unchanged lines. Press `Esc` to cancel.
+
+| Rename review | Behavior |
+|---|---|
+| Apply Rename | Opens previously closed files in background tabs. Each file has one undo step. Use Save All to write the changes to disk. |
+| Conflicts | The editor rechecks every target before making the first change. A stale revision, external change, or conflicting buffer cancels the whole rename. |
+| Scope | Text edits in the source file and open project folders. File operations and changes outside those folders require a separate workflow. |
+| Limits | Up to 256 files with less than 128 MiB of combined original and proposed text |
+
+Click the gutter lightbulb or press `Cmd+.` on macOS or `Ctrl+.` on Linux and Windows to open code actions. The preview shows which lines each action adds and removes. Extraction appears when the server supplies the corresponding edit. Press `Enter` to apply the selected action. Code actions can write files that are closed.
 
 Configure language servers through "Settings → Language & Tools → Language Servers" or the status bar server entry ([language servers](language-servers.md)). Install local snippet archives through "Extensions & Tooling → Install VSIX..." and insert snippets via "Snippets: Insert Snippet..." in the command palette ([local VSIX snippet support](vsix.md)).
 
@@ -215,4 +224,4 @@ Install color themes through "Theme Selector → Search Themes on Web..." or "Se
 
 `wsap_editor` watches `settings.json` and `keymap.json`. If a change cannot be parsed, `wsap_editor` preserves the last working configuration. The Settings and Keymap tabs refuse to overwrite unsaved JSON edits or a file that changed on disk; resolve conflicts in the JSON tab before saving from the controls.
 
-The action registry maps 509 actions from the bundled Linux, macOS, and Windows Zed keymaps and adds 12 editor-specific actions, primarily for Vim keys. This count measures registration rather than behavioral equivalence with Zed or VS Code. The [local editor feature audit](feature-parity-audit.md) distinguishes verified workflows from partial implementations and exclusions.
+The [action generator](../tools/gen_actions.py) combines the bundled Linux, macOS, and Windows Zed keymaps with editor-specific commands. The [coverage test](../tests/ide/action_coverage_test.c) checks registration. The [feature audit](feature-parity-audit.md) identifies verified workflows, partial implementations, and exclusions.

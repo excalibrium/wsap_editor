@@ -1435,12 +1435,22 @@ static void lsp_prepare_rename_cb(const wsap_lsp_response *resp, void *ud)
 static void lsp_workspace_edit_cb(const wsap_lsp_response *resp, void *ud)
 {
     wsap_ide *ide = ud;
-    if (!take_edit_target(ide, resp)) return;
+    wsap_editor_view *ev = take_edit_target(ide, resp);
+    if (!ev) return;
     if (resp->has_error) {
-        wsap_ide_show_toast(ide, "LSP edit failed", NULL);
-        return;
+        wsap_ide_show_toast(ide, resp->error_message ? resp->error_message : "LSP edit failed", NULL);
+    } else if (resp->kind == WSAP_LSP_REQ_RENAME) {
+        wsap_review_rename(ide, ev, &resp->workspace_edit);
+    } else {
+        for (size_t i = 0; i < resp->code_action_count; ++i) {
+            const wsap_lsp_code_action_info *action = &resp->code_actions[i];
+            if (action->edit.entry_count && (!action->kind || !strcmp(action->kind, "source.organizeImports"))) {
+                wsap_apply_code_action(ide, &action->edit);
+                return;
+            }
+        }
+        wsap_ide_show_toast(ide, "No import edits available", NULL);
     }
-    wsap_apply_code_action(ide, &resp->workspace_edit);
 }
 
 /* --- Git helpers --- */

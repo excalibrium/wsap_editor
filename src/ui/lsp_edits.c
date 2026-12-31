@@ -3,6 +3,8 @@
 
 #include "ui/lsp_edits.h"
 #include "ui/dispatch.h"
+#include "ui/review.h"
+#include "editor/file.h"
 #include "ui/change_preview.h"
 #include "editor/position.h"
 #include "ide/project.h"
@@ -54,8 +56,8 @@ static uint64_t map_position(uint64_t position, const struct editor_replacement 
 /* The completion edit is last in server order. Compute its final caret in
  * the original coordinate space before changing any bytes. */
 struct editor_replacement *wsap_lsp_plan_edits(const struct editor_text *text,
-                                                 const wsap_lsp_text_edit *edits, size_t count,
-                                                 size_t *used, uint64_t *completion_caret)
+                                               const wsap_lsp_text_edit *edits, size_t count,
+                                               size_t *used, uint64_t *completion_caret)
 {
     if (!text || !edits || !count) return NULL;
     const wsap_lsp_text_edit **order = calloc(count, sizeof(*order));
@@ -90,6 +92,18 @@ fail:
     return NULL;
 }
 
+static void map_cursors(struct editor_document *doc, struct wsap_cursors *cursors,
+                        const struct editor_replacement *items, size_t used)
+{
+    for (size_t i = 0; i < cursors->count; ++i) {
+        struct wsap_cursor *cursor = &cursors->items[i];
+        cursor->head = map_position(cursor->head, items, used);
+        cursor->anchor = map_position(cursor->anchor, items, used);
+        cursor->has_preferred_col = false;
+    }
+    wsap_cursors_normalize(cursors, doc);
+}
+
 static bool apply_edits_to_document(struct editor_document *doc, struct wsap_cursors *cursors,
                                     const wsap_lsp_text_edit *edits, size_t count)
 {
@@ -99,15 +113,7 @@ static bool apply_edits_to_document(struct editor_document *doc, struct wsap_cur
                                                       &used, NULL);
     if (!items) return false;
     bool ok = !used || editor_document_replace_many(doc, items, used);
-    if (ok && cursors) {
-        for (size_t i = 0; i < cursors->count; ++i) {
-            struct wsap_cursor *cursor = &cursors->items[i];
-            cursor->head = map_position(cursor->head, items, used);
-            cursor->anchor = map_position(cursor->anchor, items, used);
-            cursor->has_preferred_col = false;
-        }
-        wsap_cursors_normalize(cursors, doc);
-    }
+    if (ok && cursors) map_cursors(doc, cursors, items, used);
     free(items);
     return ok;
 }
@@ -193,35 +199,91 @@ static grouped_file_edits *group_workspace_edit(const wsap_lsp_workspace_edit *w
     return groups;
 }
 
-/* Previews one file by applying its edits to a copy. */
+struct proposed_edit {
+    struct editor_replacement *items;
+    size_t count;
+    char *path, *before, *after;
+    size_t before_len, after_len;
+    struct editor_file_state disk;
+    uint64_t revision;
+};
+
+static void clear_proposal(struct proposed_edit *edit)
+{
+    free(edit->items);
+    free(edit->path);
+    free(edit->before);
+    free(edit->after);
+}
+
+/* Fill the preview in one pass. Point the replacements into the result so
+ * applying a reviewed change never reads the original server response. */
+static bool propose(struct proposed_edit *edit, const grouped_file_edits *group,
+                    const struct editor_document *doc, size_t budget)
+{
+    const struct editor_text *text = editor_document_text(doc);
+    uint64_t size = editor_text_length(text);
+    if (size >= budget || editor_document_lossy(doc)) return false;
+    edit->items = wsap_lsp_plan_edits(text, group->edits, group->count, &edit->count, NULL);
+    if (!edit->items || !edit->count) return false;
+    size_t after_len = (size_t)size;
+    for (size_t i = 0; i < edit->count; ++i) {
+        const struct editor_replacement *item = &edit->items[i];
+        after_len -= item->remove;
+        if (item->length >= SIZE_MAX - after_len) return false;
+        after_len += item->length;
+    }
+    if (after_len >= budget - size) return false;
+    edit->revision = editor_document_revision(doc);
+    edit->before = editor_text_dup(text, &edit->before_len);
+    edit->after = malloc(after_len + 1);
+    if (!edit->before || !edit->after || memchr(edit->before, 0, edit->before_len)) return false;
+    edit->after_len = after_len;
+    char *out = edit->after;
+    size_t pos = 0;
+    for (size_t i = 0; i < edit->count; ++i) {
+        struct editor_replacement *item = &edit->items[i];
+        size_t unchanged = (size_t)item->offset - pos;
+        memcpy(out, edit->before + pos, unchanged);
+        out += unchanged;
+        memcpy(out, item->bytes, item->length);
+        item->bytes = out;
+        out += item->length;
+        pos = (size_t)(item->offset + item->remove);
+    }
+    memcpy(out, edit->before + pos, edit->before_len - pos + 1);
+    return true;
+}
+
+static bool propose_for_file(struct proposed_edit *edit, const grouped_file_edits *group,
+                             const wsap_tab *tab, size_t budget)
+{
+    if (tab) return propose(edit, group, tab->editor->doc, budget);
+    struct editor_document *doc = editor_document_create();
+    bool ok = doc && editor_document_open(doc, edit->path ? edit->path : group->path) &&
+              propose(edit, group, doc, budget);
+    editor_document_destroy(doc);
+    return ok;
+}
+
 static bool preview_file_edits(wsap_ide *ide, const wsap_editor_view *active, const grouped_file_edits *g,
                                bool only_file, struct wsap_change_preview *out)
 {
-    bool conflict = false;
+    bool conflict;
     wsap_tab *tab = wsap_ide_find_editor_tab(ide, g->path, &conflict);
-    struct editor_document *file = tab ? NULL : editor_document_create();
-    if (!tab && (!file || !editor_document_open(file, g->path))) {
-        editor_document_destroy(file);
+    struct proposed_edit edit = {0};
+    if (conflict || !propose_for_file(&edit, g, tab, SIZE_MAX)) {
+        clear_proposal(&edit);
         return false;
     }
-    size_t before_len = 0u, after_len = 0u;
-    char *before = editor_text_dup(editor_document_text(tab ? tab->editor->doc : file), &before_len);
-    editor_document_destroy(file);
-    struct editor_document *copy = before ? editor_document_create_snapshot(before, before_len) : NULL;
-    char *after = copy && apply_edits_to_document(copy, NULL, g->edits, g->count)
-        ? editor_text_dup(editor_document_text(copy), &after_len) : NULL;
-    editor_document_destroy(copy);
-    if (!after) {
-        free(before);
-        return false;
-    }
+    free(edit.items);
     bool here = tab && tab->editor == active;
     enum wsap_lang lang = tab && tab->editor->syntax ? wsap_syntax_lang(tab->editor->syntax)
                                                      : wsap_lang_detect(g->path, NULL);
     const char *name = here && only_file ? NULL
         : wsap_project_relative_path(ide->project, g->path, g->path);
-    return wsap_change_preview_add_file(out, name, before, before_len, after, after_len, lang,
-                                        active->tab_size);
+    return wsap_change_preview_add_file(out, name, edit.before, edit.before_len, edit.after,
+                                        edit.after_len, lang, active->tab_size);
 }
 
 void wsap_preview_code_action(wsap_ide *ide, const wsap_editor_view *ev,
@@ -326,4 +388,193 @@ void wsap_apply_code_action(wsap_ide *ide, const wsap_lsp_workspace_edit *we)
         snprintf(msg, sizeof(msg), "Applied %zu edit(s)", applied_edits);
     }
     wsap_ide_show_toast(ide, msg, NULL);
+}
+
+/* Each accepted target gets an undoable buffer, including previously closed
+ * files. Bound both the number of editor views and the retained snapshots. */
+enum { RENAME_MAX_FILES = 256, RENAME_MAX_BYTES = 128 * 1024 * 1024 };
+
+struct rename_review {
+    wsap_ide *ide;
+    uint64_t source, revision;
+    size_t count, changes;
+    struct wsap_edit_buffer *files;
+    struct proposed_edit *proposals;
+};
+
+static void destroy_rename(void *data)
+{
+    struct rename_review *review = data;
+    for (size_t i = 0; i < review->count; ++i) {
+        clear_proposal(&review->proposals[i]);
+    }
+    free(review->files);
+    free(review->proposals);
+    free(review);
+}
+
+static const char *rename_path(const struct rename_review *review, size_t index)
+{
+    const char *path = review->files[index].path;
+    return wsap_project_relative_path(review->ide->project, path, path);
+}
+
+static void describe_rename(void *data, size_t index, char *label, size_t capacity)
+{
+    struct rename_review *review = data;
+    snprintf(label, capacity, "%s  (%zu)", rename_path(review, index), review->proposals[index].count);
+}
+
+static bool preview_rename(void *data, size_t index, struct wsap_diff_file *file)
+{
+    struct rename_review *review = data;
+    const struct proposed_edit *edit = &review->proposals[index];
+    return wsap_review_compare(file, rename_path(review, index), strdup(edit->before), edit->before_len,
+                               strdup(edit->after), edit->after_len);
+}
+
+static bool same_text(const struct editor_text *text, const struct proposed_edit *edit)
+{
+    if (editor_text_length(text) != edit->before_len) return false;
+    for (size_t pos = 0; pos < edit->before_len;) {
+        size_t length;
+        const char *bytes = editor_text_span(text, pos, &length);
+        if (!bytes || !length || memcmp(bytes, edit->before + pos, length)) return false;
+        pos += length;
+    }
+    return true;
+}
+
+static bool commit_rename(void *data)
+{
+    struct rename_review *review = data;
+    for (size_t i = 0; i < review->count; ++i) {
+        const struct wsap_edit_buffer *file = &review->files[i];
+        const struct proposed_edit *edit = &review->proposals[i];
+        struct editor_document *doc = file->tab->editor->doc;
+        if ((file->tab_id && editor_document_revision(doc) != edit->revision) ||
+            editor_file_check(&edit->disk, file->path) != EDITOR_FILE_UNCHANGED ||
+            !same_text(editor_document_text(doc), edit)) return false;
+    }
+    for (size_t i = 0; i < review->count; ++i) {
+        const struct proposed_edit *edit = &review->proposals[i];
+        struct editor_document *doc = review->files[i].tab->editor->doc;
+        if (editor_document_replace_many(doc, edit->items, edit->count)) continue;
+        /* No cursor movement, notifications, or file writes before the last
+         * successful replacement. Each replacement list is one undo group. */
+        while (i) editor_document_undo(review->files[--i].tab->editor->doc, NULL);
+        return false;
+    }
+    return true;
+}
+
+static bool current_rename(const struct rename_review *review)
+{
+    wsap_ide *ide = review->ide;
+    wsap_tab *tab = wsap_ide_tab_by_id(ide, review->source, NULL, NULL);
+    if (!tab || !tab->editor || editor_document_revision(tab->editor->doc) != review->revision)
+        return false;
+    for (size_t i = 0; i < review->count; ++i) {
+        const struct wsap_edit_buffer *file = &review->files[i];
+        const struct proposed_edit *edit = &review->proposals[i];
+        if ((file->tab_id != review->source && !wsap_project_root_for_path(ide->project, file->path)) ||
+            editor_file_check(&edit->disk, file->path) != EDITOR_FILE_UNCHANGED) return false;
+    }
+    return true;
+}
+
+static void apply_rename(void *data, size_t index)
+{
+    (void)index;
+    struct rename_review *review = data;
+    wsap_ide *ide = review->ide;
+    if (!current_rename(review) ||
+        !wsap_ide_edit_buffers(ide, review->files, review->count, commit_rename, review)) {
+        wsap_ide_show_toast(ide, "Cannot apply this rename. Check the files and retry.", NULL);
+        return;
+    }
+    for (size_t i = 0; i < review->count; ++i) {
+        wsap_editor_view *ev = review->files[i].tab->editor;
+        const struct proposed_edit *edit = &review->proposals[i];
+        map_cursors(ev->doc, &ev->cursors, edit->items, edit->count);
+        wsap_dispatch_refresh_edit(ide, ev);
+    }
+    char message[128];
+    snprintf(message, sizeof(message), "Renamed %zu occurrence%s in %zu file%s. Changes are unsaved.",
+             review->changes, review->changes == 1 ? "" : "s",
+             review->count, review->count == 1 ? "" : "s");
+    wsap_ide_show_toast(ide, message, NULL);
+}
+
+static bool prepare_rename(struct rename_review *review, grouped_file_edits *groups, size_t count)
+{
+    review->files = calloc(count, sizeof(*review->files));
+    review->proposals = calloc(count, sizeof(*review->proposals));
+    if (!review->files || !review->proposals) return false;
+    review->count = count;
+    wsap_ide *ide = review->ide;
+    size_t budget = RENAME_MAX_BYTES;
+    for (size_t i = 0; i < count; ++i) {
+        struct wsap_edit_buffer *file = &review->files[i];
+        struct proposed_edit *edit = &review->proposals[i];
+        edit->path = realpath(groups[i].path, NULL);
+        file->path = edit->path;
+        if (!file->path || !editor_file_state_get(file->path, &edit->disk) ||
+            edit->disk.size >= budget) return false;
+        for (size_t j = 0; j < i; ++j) {
+            const struct editor_file_state *other = &review->proposals[j].disk;
+            if (other->device == edit->disk.device && other->inode == edit->disk.inode) return false;
+        }
+        bool conflict;
+        wsap_tab *tab = wsap_ide_find_editor_tab(ide, file->path, &conflict);
+        file->tab_id = tab ? tab->id : 0;
+        if ((file->tab_id != review->source && !wsap_project_root_for_path(ide->project, file->path)) ||
+            conflict || (tab && (tab->disk_conflict || tab->editor->read_only ||
+                        editor_document_read_only(tab->editor->doc) ||
+                        editor_document_disk_changed(tab->editor->doc)))) return false;
+        if (!propose_for_file(edit, &groups[i], tab, budget)) return false;
+        budget -= edit->before_len + edit->after_len;
+        review->changes += edit->count;
+    }
+    return true;
+}
+
+void wsap_review_rename(wsap_ide *ide, const wsap_editor_view *source,
+                        const wsap_lsp_workspace_edit *edit)
+{
+    wsap_tab *tab = wsap_ide_active_tab(ide);
+    if (!tab || !source || tab->editor != source || ide->modal_kind != WSAP_MODAL_NONE) return;
+    if (!edit->entry_count) {
+        wsap_ide_show_toast(ide, "No occurrences to rename", NULL);
+        return;
+    }
+    size_t count = 0, failed = 0;
+    grouped_file_edits *groups = group_workspace_edit(edit, &count, &failed);
+    struct rename_review *review = calloc(1, sizeof(*review));
+    bool ready = false;
+    if (review && count && !failed && count <= RENAME_MAX_FILES) {
+        review->ide = ide;
+        review->source = tab->id;
+        review->revision = editor_document_revision(source->doc);
+        ready = prepare_rename(review, groups, count);
+    }
+    free_grouped_file_edits(groups, count);
+    if (!ready) {
+        if (review) destroy_rename(review);
+        wsap_ide_show_toast(ide, count > RENAME_MAX_FILES ? "Rename exceeds 256 files" :
+                            "Cannot rename. Check for changed, unsupported, or out-of-project files.", NULL);
+        return;
+    }
+    if (count == 1 && review->files[0].tab_id == tab->id) {
+        apply_rename(review, 0);
+        destroy_rename(review);
+        return;
+    }
+    char message[160];
+    snprintf(message, sizeof(message), "%zu edit%s in %zu file%s. Changes stay unsaved until you save them.",
+             review->changes, review->changes == 1 ? "" : "s", count, count == 1 ? "" : "s");
+    if (!wsap_review_open(ide, "Review Rename", message, "Apply Rename", (struct wsap_review_source){
+            .data = review, .count = count, .icon = WSAP_ICON_FILE_CODE, .describe = describe_rename,
+            .preview = preview_rename, .apply = apply_rename, .destroy = destroy_rename,
+        })) wsap_ide_show_toast(ide, "Could not preview the rename", NULL);
 }

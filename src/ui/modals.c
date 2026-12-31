@@ -4278,16 +4278,16 @@ static void overlay_host_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
 
     wui_tk_vec2f size = wui_tk_custom_measure_child(h->child,
         (wui_tk_constraintsf){ .max = wui_tk_rect2f_size(bounds) });
-    if (h->role == WSAP_OVERLAY_ROLE_MODAL && modal_uses_picker_view(h->ide)) {
+    const wsap_modal_extra *extra = modal_extra_get(h->ide);
+    if (h->role == WSAP_OVERLAY_ROLE_MODAL && (modal_uses_picker_view(h->ide) || (extra && extra->review))) {
         size.x = fminf(size.x, fmaxf(0, bounds.width - 16));
         size.y = fminf(size.y, fmaxf(0, bounds.height - 16));
     }
     float free_h = wui_tk_max_f(0.0f, bounds.height - size.y);
     if (h->role == WSAP_OVERLAY_ROLE_MODAL && wsap_modal_lists_files(h->ide->modal_kind)) {
-        const wsap_modal_extra *ex = modal_extra_get(h->ide);
         /* Anchor the input to the full-height picker. Filtering a long list
          * must not move the input or resize the preview on every keystroke. */
-        if (ex && !ex->preview_open) {
+        if (extra && !extra->preview_open) {
             float rows = (float)h->ide->picker_count;
             float chrome = 37 + 32 + 35 + 8 + 2; /* input, modes, footer, padding, border */
             size.y = fminf(size.y, chrome + fmaxf(1, rows) * wsap_picker_row_height(h->ide));

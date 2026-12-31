@@ -57,8 +57,6 @@ static const char import_completions[] =
     "...................................................................................................."
     "...................................................................................................."
     "....................................................................................................\"}]}";
-#undef SPAN
-#undef AT
 
 /* For definition requests name is the target URI. For code actions it
  * names the action to return, or "none" for an empty response. */
@@ -155,6 +153,21 @@ static int fake_action_server(const char *name)
             assert(n > 0 && (size_t)n < sizeof(reply));
             printf("Content-Length: %d\r\n\r\n%s", n, reply);
             fflush(stdout);
+        } else if (id && strstr(body, "\"textDocument/rename\"") && !strncmp(name, "file://", 7)) {
+            char reply[2 * PATH_MAX + 640], closed[PATH_MAX + 256] = "";
+            if (!strstr(body, "\"newName\":\"single\"")) {
+                const char *range = strstr(body, "\"newName\":\"invalid\"")
+                    ? SPAN(AT(44,4), AT(44,5)) : SPAN(AT(0,4), AT(0,5));
+                snprintf(closed, sizeof(closed),
+                         ",\"%s/closed.c\":[{\"range\":%s,\"newText\":\"fruit\"}]", name, range);
+            }
+            int n = snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"changes\":{"
+                "\"%s/actions.c\":[{\"range\":" SPAN(AT(0,12), AT(0,13))
+                ",\"newText\":\"fruit\"}]%s}}}", strtoll(id + 5, NULL, 10), name, closed);
+            assert(n > 0 && (size_t)n < sizeof(reply));
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
         } else if (id && strstr(body, "\"textDocument/codeAction\"")) {
             char reply[2 * PATH_MAX + 512], action[2 * PATH_MAX + 384] = "";
             if (!strncmp(name, "file://", 7u)) {
@@ -175,6 +188,9 @@ static int fake_action_server(const char *name)
     }
     return 0;
 }
+
+#undef SPAN
+#undef AT
 
 static int fake_lsp_server(const char *log_path)
 {
@@ -1550,7 +1566,94 @@ static void test_code_actions_of_both_servers(const char *root, const char *self
 
 /* The preview shows what an action would do to open and closed files, without
  * changing them. Accepting the action then makes the same change. */
-static void test_code_action_preview(const char *root, const char *self_exe)
+static void expect_buffer(const wsap_editor_view *ev, const char *expected)
+{
+    char *text = editor_text_dup(editor_document_text(ev->doc), NULL);
+    assert(text && !strcmp(text, expected));
+    free(text);
+}
+
+static void request_rename(wsap_ide *ide, const char *args, bool prompt)
+{
+    assert(wsap_dispatch_action(ide, WSAP_ACT_EDITOR_RENAME, args));
+    pump(ide->lsp, 1);
+    assert(ide->modal_kind == (prompt ? WSAP_MODAL_PROMPT : WSAP_MODAL_NONE));
+}
+
+static void test_rename_review(wsap_ide *ide, const char *open_path, const char *closed_path)
+{
+    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    struct editor_document *doc = ev->doc;
+    const char *both = "{\"name\":\"fruit\"}";
+    const char *original = "/* x */ int a;\n";
+    wsap_cursors_set(&ev->cursors, 12, 12);
+    uint64_t rev = editor_document_revision(doc);
+    size_t tabs = ide->active_pane->tab_count;
+    request_rename(ide, "{\"name\":\"invalid\"}", false);
+    request_rename(ide, both, true);
+    wsap_modals_move_selection(ide, 1, 0);
+    wsap_modals_close(ide);
+    assert(!wsap_ide_find_editor_tab(ide, closed_path, NULL));
+    assert(ide->active_pane->tab_count == tabs && rev == editor_document_revision(doc));
+    expect_buffer(ev, original);
+
+    request_rename(ide, both, true);
+    test_write_string(closed_path, "int different;\n");
+    assert(wsap_modals_confirm(ide, false));
+    assert(ide->active_pane->tab_count == tabs && rev == editor_document_revision(doc));
+    char *text = read_file_text(closed_path);
+    assert(!strcmp(text, "int different;\n"));
+    free(text);
+    test_write_string(closed_path, "int b;\n");
+
+    request_rename(ide, both, true);
+    assert(editor_document_insert(doc, 0, "!", 1));
+    assert(wsap_modals_confirm(ide, false));
+    expect_buffer(ev, "!/* x */ int a;\n");
+    assert(ide->active_pane->tab_count == tabs);
+    assert(editor_document_undo(doc, NULL));
+
+    request_rename(ide, both, true);
+    editor_document_set_read_only(doc, true);
+    assert(wsap_modals_confirm(ide, false));
+    assert(ide->active_pane->tab_count == tabs);
+    expect_buffer(ev, original);
+    editor_document_set_read_only(doc, false);
+
+    request_rename(ide, "{\"name\":\"single\"}", false);
+    expect_buffer(ev, "/* x */ int fruit;\n");
+    assert(editor_document_undo(doc, NULL));
+    wsap_cursors_set(&ev->cursors, 13, 13);
+    request_rename(ide, both, true);
+    wsap_modals_move_selection(ide, 1, 0);
+    assert(wsap_modals_confirm(ide, false));
+    assert(ide->active_pane->tab_count == tabs + 1 && wsap_ide_active_editor(ide) == ev);
+    wsap_tab *other = wsap_ide_find_editor_tab(ide, closed_path, NULL);
+    assert(other && editor_document_modified(other->editor->doc));
+    assert(wsap_cursors_primary_const(&ev->cursors)->head == 17);
+    expect_buffer(ev, "/* x */ int fruit;\n");
+    expect_buffer(other->editor, "int fruit;\n");
+    text = read_file_text(open_path);
+    assert(!strcmp(text, "int a;\n"));
+    free(text);
+    text = read_file_text(closed_path);
+    assert(!strcmp(text, "int b;\n"));
+    free(text);
+    assert(editor_document_undo(doc, NULL) && editor_document_undo(other->editor->doc, NULL));
+    expect_buffer(ev, original);
+    expect_buffer(other->editor, "int b;\n");
+    assert(!editor_document_modified(other->editor->doc));
+    wsap_cursors_set(&ev->cursors, 12, 12);
+
+    request_rename(ide, both, true);
+    assert(editor_document_insert(other->editor->doc, 0, "!", 1));
+    assert(wsap_modals_confirm(ide, false));
+    expect_buffer(ev, original);
+    expect_buffer(other->editor, "!int b;\n");
+    assert(editor_document_undo(other->editor->doc, NULL));
+}
+
+static void test_workspace_edits(const char *root, const char *self_exe)
 {
     char open_path[PATH_MAX], closed_path[PATH_MAX];
     test_path_join(open_path, sizeof(open_path), root, "actions.c");
@@ -1606,6 +1709,13 @@ static void test_code_action_preview(const char *root, const char *self_exe)
     assert(!strcmp(text, "// new\n/* x */ int a;\n") && !strcmp(closed, "// new\nint b;\n"));
     free(text);
     free(closed);
+    assert(editor_document_undo(ev->doc, NULL));
+    test_write_string(closed_path, "int b;\n");
+    test_rename_review(&ide, open_path, closed_path);
+
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_ORGANIZE_IMPORTS, NULL));
+    pump(client, 1);
+    expect_buffer(ev, "// new\n/* x */ int a;\n");
     free(folder);
     wui_tk_scene_destroy(&scene);
     assert(wui_tk_surface_finish(&surface));
@@ -1641,7 +1751,7 @@ int main(int argc, char **argv)
     char self_exe[PATH_MAX];
     assert(realpath(argv[0], self_exe) != NULL);
 
-    test_code_action_preview(root, self_exe);
+    test_workspace_edits(root, self_exe);
     test_call_preview(root, self_exe, true);
     test_call_preview(root, self_exe, false);
     test_highlighted_command_scale();

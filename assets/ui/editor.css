@@ -249,8 +249,6 @@
 .ide-overlay { width: 700px; max-height: 460px; background: var(--elevated); border-color: var(--border); border-width: 1px; border-radius: 8px; padding: 10px; gap: 6px; flex-direction: column; align-items: stretch; box-shadow: 0 10px 18px #000000aa; }
 .ide-overlay.ide-review { width: 1100px; height: 554px; max-height: 554px; padding: 12px; }
 .ide-review-dialog { flex-direction: column; align-items: stretch; width: grow; height: grow; min-height: 0; gap: 6px; }
-.ide-review-dialog .ide-section-title { color: var(--fg); font-size: 16px; padding: 2px 0; }
-.ide-review-dialog .ide-picker-label { color: var(--muted); padding-bottom: 4px; }
 .ide-review-body { flex-direction: row; align-items: stretch; width: grow; height: grow; min-height: 0; border-width: 1px; border-color: var(--border); background: var(--panel); overflow: clip; }
 .ide-review-body .ide-diff { min-width: 0; }
 .ide-review-list { width: 250px; min-width: 118px; flex-shrink: 1; padding: 4px 0; border-right-width: 1px; border-color: var(--border); }
@@ -346,6 +344,8 @@
 .ide-btn-danger:active { opacity: 0.82; }
 .ide-confirm-actions { flex-direction: row; align-items: center; justify-content: flex-end; width: grow; gap: 8px; padding-top: 8px; flex-shrink: 0; }
 .ide-section-title { color: var(--muted); padding: 6px 10px 2px 10px; }
+.ide-review-dialog .ide-section-title { color: var(--fg); font-size: 16px; padding: 2px 0; }
+.ide-review-dialog .ide-picker-label { color: var(--muted); padding-bottom: 4px; }
 .ide-empty-state { flex-direction: column; align-items: center; justify-content: center; width: grow; height: grow; gap: 10px; color: var(--muted); }
 .ide-form-row { flex-direction: row; align-items: center; width: grow; padding: 4px 12px; gap: 10px; }
 .ide-welcome { overflow-y: auto; padding: 16px; gap: 14px; }

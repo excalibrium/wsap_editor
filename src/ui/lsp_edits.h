@@ -18,4 +18,9 @@ void wsap_preview_code_action(wsap_ide *ide, const wsap_editor_view *active,
 /* Applies a chosen code action and reports skipped files in the editor. */
 void wsap_apply_code_action(wsap_ide *ide, const wsap_lsp_workspace_edit *edit);
 
+/* Applies an in-file rename or opens an all-files review. Copies proposed
+ * changes and rechecks file identity, revisions, and text before accepting. */
+void wsap_review_rename(wsap_ide *ide, const wsap_editor_view *source,
+                        const wsap_lsp_workspace_edit *edit);
+
 #endif
