@@ -1,7 +1,8 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 
 #include "terminal/pty.h"
 #include "terminal/terminal.h"
+#include "../test_support.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -1073,8 +1074,33 @@ static void test_rapid_create_destroy_no_fd_leak(void)
 
 #endif
 
-int main(void)
+static void test_program(const char *self)
 {
+    char root[PATH_MAX], cwd[PATH_MAX], exe[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "terminal-program");
+    test_path_join(cwd, sizeof(cwd), root, "working dir");
+    assert(realpath(self, exe));
+    const char *args[] = {exe, "hello & %TERM% $(x) \"quoted\" \\", "", NULL};
+    const char *env[] = {"WSAP_TERM_ARG=verified", NULL};
+    assert(!wsap_term_create_program(96, 24, cwd, "Test", args, env));
+    test_mkdir_p(cwd);
+    struct wsap_term *t = wsap_term_create_program(96, 24, cwd, "Test", args, env);
+    assert(t && !t->last_command);
+    assert(pump_until_text(t, "verified|hello & %TERM% $(x) \"quoted\" \\|0", 6000, NULL, NULL));
+    wsap_term_destroy(t);
+    test_temp_dir_remove(root);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 3) {
+        assert(getenv("WSAP_TERM_ARG"));
+        printf("%s|%s|%zu\n", getenv("WSAP_TERM_ARG"), argv[1], strlen(argv[2]));
+        fflush(stdout);
+        sleep_ms(100);
+        return 0;
+    }
+    test_program(argv[0]);
 #ifdef _WIN32
     test_conpty();
 #else

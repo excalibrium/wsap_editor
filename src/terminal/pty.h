@@ -43,8 +43,11 @@ struct wsap_pty_spec {
     /* Optional shell command. Windows uses cmd.exe. POSIX runs commands with
      * /bin/sh and starts $SHELL or /bin/sh for an interactive session. */
     const char *shell_or_cmd;
-    /* Working directory for the child process. When NULL, empty, or invalid,
-     * the child retains the parent working directory. */
+    /* Optional NULL-terminated arguments for a direct program launch. argv[0]
+     * is an absolute executable path. Takes precedence over shell_or_cmd. */
+    const char *const *argv;
+    /* A NULL or empty value inherits the parent directory. Direct launches
+     * fail if the requested directory is unavailable. */
     const char *cwd;
     /* Value assigned to TERM; when NULL or empty, defaults to
      * "xterm-256color". */

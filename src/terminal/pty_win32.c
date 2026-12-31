@@ -32,14 +32,15 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
     if (!spec) spec = &(struct wsap_pty_spec){0};
     *pty = (struct wsap_pty){.master_fd = -1, .pid = -1, .child.code = -1};
     HANDLE input = NULL, output = NULL;
-    wchar_t *line = shell_command(spec->shell_or_cmd);
+    if (spec->argv && (!spec->argv[0] || !*spec->argv[0])) return -1;
+    wchar_t *line = spec->argv ? NULL : shell_command(spec->shell_or_cmd);
     const char *term = spec->term_env && *spec->term_env ? spec->term_env : "xterm-256color";
     size_t length = strlen(term) + sizeof("TERM=");
     char *term_pair = malloc(length);
     size_t extra = 0;
     if (spec->extra_env) while (spec->extra_env[extra]) ++extra;
     const char **env = calloc(extra + 2, sizeof(*env));
-    if (!line || !term_pair || !env) goto failed;
+    if ((!spec->argv && !line) || !term_pair || !env) goto failed;
     snprintf(term_pair, length, "TERM=%s", term);
     env[0] = term_pair;
     env[1] = "COLORTERM=truecolor";
@@ -52,10 +53,15 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
     COORD size = {dimension(spec->cols, 80), dimension(spec->rows, 24)};
     if (FAILED(CreatePseudoConsole(size, input, output, 0, &pty->console))) goto failed;
     struct stat st;
-    const char *cwd = spec->cwd && *spec->cwd && !stat(spec->cwd, &st) &&
-                      S_ISDIR(st.st_mode) ? spec->cwd : ".";
+    const char *cwd = spec->cwd && *spec->cwd ? spec->cwd : ".";
+    if (stat(cwd, &st) || !S_ISDIR(st.st_mode)) {
+        if (spec->argv) goto failed;
+        cwd = ".";
+    }
     pty->cwd = realpath(cwd, NULL);
-    struct wsap_spawn launch = {.cwd = pty->cwd, .env = env, .env_count = extra + 2};
+    if (spec->argv && !pty->cwd) goto failed;
+    struct wsap_spawn launch = {.argv = (char *const *)spec->argv, .cwd = pty->cwd,
+                                .env = env, .env_count = extra + 2};
     if (!wsap_win_launch(&pty->child, &launch, NULL, pty->console, line)) goto failed;
     CloseHandle(input);
     CloseHandle(output);

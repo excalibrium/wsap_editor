@@ -310,6 +310,7 @@ struct child_launch {
     const char *cwd;
     const char *exec_path;
     const char *shell_or_cmd;
+    const char *const *argv;
     char *const *envp;
     long max_fd;
 };
@@ -342,8 +343,15 @@ static void exec_child(int master_fd, int slave_fd, const struct child_launch *l
     }
     close_extra_fds(launch->max_fd);
 
-    if (launch->cwd && launch->cwd[0])
-        (void)chdir(launch->cwd);
+    if (launch->cwd && launch->cwd[0] && chdir(launch->cwd) < 0 && launch->argv)
+        _exit(126);
+
+    if (launch->argv) {
+        execve(launch->argv[0], (char *const *)launch->argv, launch->envp);
+        static const char message[] = "Could not start the requested program\n";
+        (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
+        _exit(127);
+    }
 
     if (launch->shell_or_cmd && launch->shell_or_cmd[0]) {
         char *const argv[] = {
@@ -419,6 +427,13 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
             resolved_cwd = cwd_buf;
     }
 
+    const char *const *argv = spec ? spec->argv : NULL;
+    if (argv && (!argv[0] || argv[0][0] != '/' || access(argv[0], X_OK) ||
+                 (spec->cwd && *spec->cwd && !resolved_cwd))) {
+        close(master_fd);
+        close(slave_fd);
+        return -1;
+    }
     struct child_env_list child_env = { 0 };
     if (!build_child_env(&child_env, spec, resolved_cwd)) {
         close(master_fd);
@@ -428,8 +443,8 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
 
     const char *shell_or_cmd = (spec && spec->shell_or_cmd && spec->shell_or_cmd[0])
         ? spec->shell_or_cmd : NULL;
-    char *exec_path = shell_or_cmd ? NULL : resolve_shell_path(getenv("SHELL"));
-    if (!shell_or_cmd && !exec_path) {
+    char *exec_path = argv || shell_or_cmd ? NULL : resolve_shell_path(getenv("SHELL"));
+    if (!argv && !shell_or_cmd && !exec_path) {
         child_env_free(&child_env);
         close(master_fd);
         close(slave_fd);
@@ -446,6 +461,7 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
         .cwd = spec ? spec->cwd : NULL,
         .exec_path = exec_path ? exec_path : "/bin/sh",
         .shell_or_cmd = shell_or_cmd,
+        .argv = argv,
         .envp = child_env.items,
         .max_fd = max_fd,
     };

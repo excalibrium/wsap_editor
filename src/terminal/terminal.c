@@ -1076,8 +1076,9 @@ static bool term_drain_host_mailbox(struct wsap_term *t)
     return changed;
 }
 
-struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
-                                   const char *cmd, const char *title)
+static struct wsap_term *create_terminal(int cols, int rows, const char *cwd, const char *title,
+                                         const char *cmd, const char *const *argv,
+                                         const char *const *env)
 {
     struct wsap_term *t = calloc(1, sizeof(*t));
     if (!t)
@@ -1145,9 +1146,10 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
         .cell_w = 0,
         .cell_h = 0,
         .shell_or_cmd = cmd,
+        .argv = argv,
         .cwd = cwd,
         .term_env = "xterm-256color",
-        .extra_env = NULL,
+        .extra_env = env,
     };
     if (wsap_pty_spawn(&t->pty, &spec) < 0)
         goto fail;
@@ -1167,6 +1169,19 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
 fail:
     wsap_term_destroy(t);
     return NULL;
+}
+
+struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
+                                   const char *cmd, const char *title)
+{
+    return create_terminal(cols, rows, cwd, title, cmd, NULL, NULL);
+}
+
+struct wsap_term *wsap_term_create_program(int cols, int rows, const char *cwd, const char *title,
+                                           const char *const *argv, const char *const *env)
+{
+    if (!argv || !argv[0] || !*argv[0]) return NULL;
+    return create_terminal(cols, rows, cwd, title, NULL, argv, env);
 }
 
 void wsap_term_destroy(struct wsap_term *t)

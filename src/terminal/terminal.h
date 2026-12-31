@@ -103,10 +103,16 @@ struct wsap_term_match {
 
 /* Creates a terminal session backed by a newly spawned PTY. Dimensions <= 0
  * default to 80x24. cwd, cmd, and title are copied when non-NULL; cmd is
- * executed via "/bin/sh -c <cmd>" and stored in last_command. Returns NULL on
+ * passed to the platform shell and stored in last_command. Returns NULL on
  * allocation or PTY spawn failure. */
 struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
                                    const char *cmd, const char *title);
+
+/* Runs an absolute program path and its arguments in a fresh PTY. argv and
+ * optional KEY=VALUE overrides are borrowed NULL-terminated arrays. Returns
+ * NULL if the terminal cannot start. Direct launches have no shell history. */
+struct wsap_term *wsap_term_create_program(int cols, int rows, const char *cwd, const char *title,
+                                           const char *const *argv, const char *const *env);
 
 /* Terminates the PTY child, releases wsap_vtcore and snapshot state, and frees
  * t. Passing NULL is safe. */
