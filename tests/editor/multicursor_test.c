@@ -697,8 +697,62 @@ static void test_ide_stores_and_wrap(void)
     assert(wsap_wrap_line("abcdef", 6, 0, 4, segs, 8) == 1);
 }
 
+static size_t read_gaps(const void *data, uint32_t line, struct wsap_line_gap out[WSAP_LINE_GAPS_MAX])
+{
+    const struct wsap_line_gap *gaps = data;
+    size_t count = 0;
+    while (!line && count < 4 && gaps[count].columns > 0.0f) {
+        out[count] = gaps[count];
+        count++;
+    }
+    return count;
+}
+
+static void check_gaps(const char *line, const struct wsap_line_gap gaps[4])
+{
+    char text[256];
+    snprintf(text, sizeof(text), "%s\n%080d\n", line, 0);
+    struct editor_document *doc = doc_with(text);
+    const struct editor_text *source = editor_document_text(doc);
+    const struct wsap_line_gaps reader = { read_gaps, gaps };
+    uint64_t end = strlen(line), last = wsap_visible_column(&reader, source, end);
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    cs.gaps = reader;
+    for (uint64_t column = 0; column < last + 5; column++) {
+        uint64_t at = wsap_offset_at_visible_column(&reader, source, 0, column);
+        uint64_t seen = wsap_visible_column(&reader, source, at);
+        uint64_t distance = seen > column ? seen - column : column - seen;
+        assert(at <= end && ((unsigned char)line[at] & 0xC0) != 0x80);
+        for (uint64_t other = 0; other <= end; other++) {
+            if (((unsigned char)line[other] & 0xC0) == 0x80) continue;
+            uint64_t x = wsap_visible_column(&reader, source, other);
+            assert((x > column ? x - column : column - x) >= distance);
+        }
+        /* Moving away and back returns to the same place. */
+        wsap_cursors_set(&cs, end + 1 + column, end + 1 + column);
+        wsap_cursors_move_up(&cs, doc, false);
+        assert(cs.items[0].head == at);
+        wsap_cursors_move_down(&cs, doc, false);
+        assert(cs.items[0].head == end + 1 + column);
+    }
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
+static void test_line_gaps(void)
+{
+    check_gaps("ids = list(x)", (struct wsap_line_gap[4]){ { 3, 11.4f, false } });
+    check_gaps("run(x, y)", (struct wsap_line_gap[4]){ { 4, 6.3f, true }, { 7, 6.3f, true } });
+    check_gaps("a\xC3\xA9 = f(\xC3\xA9, 1)", (struct wsap_line_gap[4]){ { 3, 7.7f, false }, { 8, 4.5f, true } });
+    check_gaps("ab", (struct wsap_line_gap[4]){ { 0, 5.0f, true }, { 1, 3.0f, false }, { 1, 4.0f, true }, { 2, 9.0f, false } });
+    check_gaps("ab", (struct wsap_line_gap[4]){ { 0, 5.0f, false }, { 1, 0.4f, false }, { 2, 0.4f, false } });
+    check_gaps("", (struct wsap_line_gap[4]){ { 0, 8.0f, false } });
+}
+
 int main(void)
 {
+    test_line_gaps();
     test_normalize_and_utf8();
     test_history_undo_redo();
     test_movement_and_subwords();

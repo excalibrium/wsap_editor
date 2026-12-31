@@ -130,6 +130,7 @@ static bool run_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_special_k
     wsap_editor_view_language(view, &language, indent);
     vim->syntax = view->syntax;
     vim->language = &language;
+    vim->gaps = view->cursors.gaps;
     vim->view_first = view->scroll_y_lines > 0 ? (uint32_t)view->scroll_y_lines : 0u;
     vim->view_last = wsap_editor_view_last_visible_line(view);
     struct wsap_vim_result result = wsap_vim_handle_keys(
