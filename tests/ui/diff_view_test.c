@@ -7,6 +7,8 @@
 #include "ui/diff_view.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
+#include "ui/preview/change.h"
+#include "ui/review.h"
 #include "ui/workspace.h"
 
 #include <assert.h>
@@ -650,6 +652,65 @@ static void test_repository(wui_tk_font_session *fonts, const char *root)
 }
 #endif
 
+static void test_defensive_edges(wui_tk_font_session *fonts)
+{
+    /* Setting a theme before any diff is loaded must not index empty rows. */
+    const struct wsap_diff_view_host host = {0};
+    wsap_icon_cache *icons = wsap_icon_cache_create();
+    struct wsap_diff_view *empty_view =
+        wsap_diff_view_create(WSAP_DIFF_FROM_INDEX, false, &host, wsap_theme_at(0), fonts, icons, 14);
+    assert(empty_view);
+    wsap_diff_view_set_theme(empty_view, wsap_theme_at(0));
+
+    /* Stepping with a zero line height must not divide by zero. */
+    struct wsap_diff conflicted = {0};
+    add_file(&conflicted, "c.txt", "c.txt", "a\n", "b\n");
+    conflicted.files[0].status = WSAP_DIFF_FILE_CONFLICTED;
+    assert(wsap_diff_view_set_diff(empty_view, &conflicted));
+    wsap_editor_view *ed = wsap_diff_view_editor(empty_view);
+    int saved_lh = ed->line_h;
+    ed->line_h = 0;
+    assert(wsap_diff_view_step(empty_view, 1));
+    ed->line_h = saved_lh;
+    uint32_t hunk = 0;
+    assert(wsap_diff_view_current(empty_view, &hunk) && hunk == WSAP_DIFF_NONE);
+
+    /* Unterminated heading lines <= 160 bytes must not read past side->text. */
+    const char heading[] = "void foo()\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nend";
+    char *exact_old = malloc(sizeof(heading) - 1);
+    char *exact_new = malloc(sizeof(heading) - 1);
+    assert(exact_old && exact_new);
+    memcpy(exact_old, heading, sizeof(heading) - 1);
+    memcpy(exact_new, heading, sizeof(heading) - 1);
+    exact_old[sizeof(heading) - 2] = 'D';
+    struct wsap_diff exact_diff = {0};
+    exact_diff.files = calloc(1, sizeof(*exact_diff.files));
+    assert(exact_diff.files);
+    exact_diff.file_count = 1;
+    exact_diff.files[0].paths[0] = strdup("u.c");
+    exact_diff.files[0].paths[1] = strdup("u.c");
+    assert(wsap_diff_side_set(&exact_diff.files[0].sides[0], exact_old, sizeof(heading) - 1));
+    assert(wsap_diff_side_set(&exact_diff.files[0].sides[1], exact_new, sizeof(heading) - 1));
+    assert(wsap_diff_file_compare(&exact_diff.files[0]));
+    assert(wsap_diff_view_set_diff(empty_view, &exact_diff));
+    wsap_diff_view_destroy(empty_view);
+    wsap_icon_cache_destroy(icons);
+
+    /* Change preview handles NULL row text and clamps extreme tab_size values. */
+    struct wsap_change_preview preview = {0};
+    assert(!wsap_change_preview_add_row(&preview, WSAP_ROW_NOTE, NULL));
+    assert(preview.count == 0);
+    assert(wsap_change_preview_add_file(&preview, "t.c", strdup("\ta\n"), 3, strdup("\tb\n"), 3,
+                                        WSAP_LANG_C, UINT32_MAX));
+    assert(preview.count > 0);
+    wsap_change_preview_clear(&preview);
+
+    /* Review helpers accept NULL safely. */
+    wsap_review_finish(NULL, true);
+    wsap_review_move(NULL, 1, 0);
+    assert(!wsap_review_open(NULL, "T", "M", "OK", (struct wsap_review_source){0}));
+}
+
 int main(void)
 {
     wui_tk_font_session *fonts = NULL;
@@ -659,6 +720,7 @@ int main(void)
     test_hidden_lines(fonts);
     test_commit(fonts);
     test_preview(fonts);
+    test_defensive_edges(fonts);
 #ifdef WSAP_HAS_LIBGIT2
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "wsap-diff-view");

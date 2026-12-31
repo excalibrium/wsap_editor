@@ -3,6 +3,7 @@
 #undef NDEBUG
 #endif
 
+#include "ui/buffer_search.h"
 #include "ui/dispatch.h"
 #include "../test_support.h"
 
@@ -163,6 +164,36 @@ static void test_query_change(wsap_ide *ide, wui_tk_surface *surface)
     assert(!pane->buffer_search_open && !ev->search_match_count);
 }
 
+static void test_null_and_readonly_edges(wsap_ide *ide)
+{
+    wsap_buffer_search_dispose(NULL);
+    wsap_pane *saved = ide->active_pane;
+    ide->active_pane = NULL;
+    wsap_ide_pane_search_step(ide, NULL, 1);
+    wsap_buffer_search_toggle_selection(ide);
+    wsap_buffer_search_sync_vim(ide, WSAP_VIM_ACT_WORD_SEARCH);
+    wsap_buffer_search_replace(ide, NULL, false);
+    ide->active_pane = saved;
+
+    wsap_editor_view *ev = wsap_ide_open_new_file(ide)->editor;
+    assert(editor_document_insert(ev->doc, 0, "hello hello", 11));
+    wsap_ide_pane_set_search_open(ide, saved, true, true, false);
+    assert(wsap_ide_set_buffer_query(ide, "hello"));
+    ev->read_only = true;
+    wsap_buffer_search_replace(ide, saved, false);
+    expect_document(ev, "hello hello");
+    ev->read_only = false;
+
+    wsap_editor_view_set_vim_enabled(ev, true);
+    free(ev->vim->last_search);
+    ev->vim->last_search = strdup("hello");
+    assert(ev->vim->last_search);
+    ev->vim->last_search_whole_word = true;
+    wsap_buffer_search_sync_vim(ide, WSAP_VIM_ACT_WORD_SEARCH);
+    assert(saved->search_opts.whole_word && saved->search_opts.case_sensitive);
+    wsap_ide_pane_set_search_open(ide, saved, false, false, false);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -180,6 +211,7 @@ int main(void)
     test_selection_and_edits(&ide, &surface);
     test_query_change(&ide, &surface);
     test_preserve_case(&ide, &surface);
+    test_null_and_readonly_edges(&ide);
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);

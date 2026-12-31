@@ -5,6 +5,7 @@
 #include "editor/document.h"
 #include "ide/git.h"
 #include "ui/dispatch.h"
+#include "ui/git/history.h"
 #include "ui/inline_changes.h"
 #include "ui/workspace.h"
 
@@ -479,6 +480,24 @@ static void test_vim_keys(struct fixture *f)
     assert(removed_rows(ev, 1) == 1);
     f->ide.settings.vim_mode = false;
 }
+static void test_unborn_history_and_empty_side(wui_tk_font_session *fonts, const char *root)
+{
+    /* Empty side[1] with NULL text must not trigger NULL + 0 pointer arithmetic. */
+    struct wsap_diff_file empty = {0};
+    struct wsap_inline_changes *changes = wsap_inline_changes_create(&empty);
+    assert(changes && !changes->file.block_count);
+    wsap_inline_changes_destroy(changes);
+
+    /* Unborn HEAD must not pass an uninitialized buffer to strcmp(). */
+    struct fixture f;
+    start(&f, fonts, root);
+    const wsap_git_commit_info *rows = NULL;
+    size_t count = 0;
+    assert(wsap_history_list_request(&f.ide, NULL, &rows, &count) == WSAP_HISTORY_READY);
+    assert(!rows && !count);
+    wsap_history_clear(&f.ide);
+    finish(&f);
+}
 #endif
 
 int main(void)
@@ -487,9 +506,11 @@ int main(void)
     wui_tk_font_session *fonts = NULL;
     assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
     wui_tk_font_begin_frame(fonts, 1.0f);
-    char root[PATH_MAX];
+    char root[PATH_MAX], empty_root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "wsap-inline-changes");
+    test_temp_dir_create(empty_root, sizeof(empty_root), "wsap-empty-repo");
     test_env_isolate(root);
+    test_unborn_history_and_empty_side(fonts, empty_root);
     struct fixture f;
     start(&f, fonts, root);
     test_clicks(&f);
@@ -501,6 +522,7 @@ int main(void)
     test_wrapping(&f);
     test_vim_keys(&f);
     finish(&f);
+    test_temp_dir_remove(empty_root);
     test_temp_dir_remove(root);
     wui_tk_font_done_session(fonts);
 #endif
