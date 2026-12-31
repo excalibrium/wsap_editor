@@ -68,9 +68,9 @@ static inline ssize_t wsap_ide_write_pipe(int fd, const void *data, size_t size)
          * SIGPIPE or blocking if another thread dequeues a shared signal. */
         if (written < 0 && error == EPIPE && sigismember(&previous, SIGPIPE) == 0 &&
             !sigpending(&pending) && sigismember(&pending, SIGPIPE) == 1) {
-#if defined(__linux__) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L)
+#if (defined(__linux__) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L)) && !defined(__APPLE__)
             struct timespec zero = {0, 0};
-            (void)sigtimedwait(&blocked, NULL, &zero);
+            while (sigtimedwait(&blocked, NULL, &zero) < 0 && errno == EINTR) {}
 #else
             int signal_number;
             (void)sigwait(&blocked, &signal_number);
