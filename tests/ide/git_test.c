@@ -348,6 +348,81 @@ static void test_file_diff(const char *root)
 }
 #endif
 
+static void test_audit_edges(const char *root, wsap_git *repo)
+{
+    /* Leading '-' arguments must be rejected to prevent Git option injection. */
+    assert(wsap_git_fetch(repo, "--upload-pack=true", NULL) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_pull(repo, "-v", NULL, NULL) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_pull_rebase(repo, NULL, "--help", NULL) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_push(repo, "--exec=true", NULL, NULL) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_force_push(repo, "origin", "--all", NULL) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_async_start(repo, WSAP_GIT_ASYNC_FETCH, "-v", NULL) == NULL);
+    assert(wsap_git_async_start(repo, WSAP_GIT_ASYNC_PUSH, "origin", "--mirror") == NULL);
+
+    /* Async job lifecycle using a nonexistent local remote (no network). */
+    assert(!wsap_git_async_is_done(NULL));
+    assert(wsap_git_async_get_op(NULL) == WSAP_GIT_ASYNC_FETCH);
+    assert(!wsap_git_async_finish(NULL, NULL));
+    wsap_git_async_destroy(NULL);
+    wsap_git_async_job *job = wsap_git_async_start(repo, WSAP_GIT_ASYNC_FETCH,
+                                                   "missing-remote-for-test", NULL);
+    assert(job != NULL);
+    assert(wsap_git_async_get_op(job) == WSAP_GIT_ASYNC_FETCH);
+    wsap_git_async_result res = {0};
+    assert(wsap_git_async_finish(job, &res));
+    assert(res.op == WSAP_GIT_ASYNC_FETCH);
+    assert(res.err == WSAP_GIT_ERR_IO);
+    wsap_git_sync_result_free(&res.sync);
+
+    /* Non-repo open, NULL guards, and unsafe blame paths (including '.' and '\'). */
+    char nonrepo[PATH_MAX];
+    test_path_join(nonrepo, sizeof(nonrepo), root, "not-a-repo");
+    test_mkdir_p(nonrepo);
+    wsap_git *none = NULL;
+    assert(wsap_git_open(nonrepo, &none) == WSAP_GIT_ERR_NOT_FOUND && !none);
+    assert(wsap_git_last_error(NULL)[0] == '\0');
+    char head[65] = {0};
+    assert(!wsap_git_head_id(NULL, head));
+    assert(wsap_git_head_id(repo, head) && strlen(head) == 40);
+
+    wsap_git_blame_source *src = NULL;
+    assert(wsap_git_blame_load(repo, "../outside", NULL, &src) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_blame_load(repo, "./scratch.tmp", NULL, &src) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_blame_load(repo, "a\\b", NULL, &src) == WSAP_GIT_ERR_INVALID);
+    assert(wsap_git_blame_load(repo, "scratch.tmp", "not-a-hex-rev", &src) == WSAP_GIT_ERR_INVALID);
+
+    /* Compare text without a repository. */
+    struct wsap_diff_file df = {0};
+    char *s0 = strdup("one\ntwo\n");
+    char *s1 = strdup("one\nTHREE\n");
+    assert(s0 && s1);
+    assert(wsap_diff_side_set(&df.sides[0], s0, strlen(s0)));
+    assert(wsap_diff_side_set(&df.sides[1], s1, strlen(s1)));
+    assert(wsap_git_compare_text(&df) == WSAP_GIT_OK);
+    assert(df.block_count == 1u && df.additions == 1u && df.deletions == 1u);
+    wsap_diff_file_clear(&df);
+
+    /* Out-of-bounds hunk actions, stash apply/drop, and worktree add/remove. */
+    assert(wsap_git_stage_hunk(repo, "scratch.tmp", 99u) == WSAP_GIT_ERR_NOT_FOUND);
+    assert(wsap_git_unstage_hunk(repo, "scratch.tmp", 99u) == WSAP_GIT_ERR_NOT_FOUND);
+    assert(wsap_git_discard_hunk(repo, "scratch.tmp", 99u) == WSAP_GIT_ERR_NOT_FOUND);
+
+    char f[PATH_MAX];
+    test_path_join(f, sizeof(f), wsap_git_workdir(repo), "stash-edge.txt");
+    test_write_string(f, "dirty\n");
+    assert(wsap_git_stash_save(repo, "edge", true) == WSAP_GIT_OK);
+    assert(wsap_git_stash_apply(repo, 0u) == WSAP_GIT_OK);
+    assert(wsap_git_stash_drop(repo, 0u) == WSAP_GIT_OK);
+    (void)unlink(f);
+
+    char saved_branch[128] = {0};
+    assert(wsap_git_current_branch(repo, saved_branch, sizeof(saved_branch)) == WSAP_GIT_OK);
+    char wt_dir[PATH_MAX];
+    test_path_join(wt_dir, sizeof(wt_dir), root, "edge-wt");
+    assert(wsap_git_add_worktree(repo, "edge-wt", wt_dir, NULL) == WSAP_GIT_OK);
+    assert(wsap_git_remove_worktree(repo, "edge-wt", true) == WSAP_GIT_OK);
+}
+
 int main(void)
 {
 #ifndef WSAP_HAS_LIBGIT2
@@ -668,6 +743,7 @@ int main(void)
     test_file_history(root);
     test_file_diff(root);
     test_line_staging(root);
+    test_audit_edges(root, repo);
 
     wsap_git_close(repo);
     wsap_git_shutdown();
