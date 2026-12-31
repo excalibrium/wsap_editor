@@ -3,6 +3,7 @@
 
 #include "ide/checker.h"
 #include "ide/project.h"
+#include "editor/file.h"
 #include "platform/process.h"
 
 #include <errno.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 enum { OUTPUT_LIMIT = 8 * 1024 * 1024, ROW_LIMIT = 65536, CHUNK = 16384 };
 
@@ -23,6 +25,7 @@ struct wsap_checker {
     char *cwd, *label, *output;
     char error[192];
     size_t bytes, capacity;
+    int64_t started_ns;
     struct finding *rows;
     size_t count;
     wsap_lsp_diagnostic *report;
@@ -60,6 +63,9 @@ struct wsap_checker *wsap_checker_start(const wsap_task *task, const char *root)
     if (!task || !task->command || !*task->command || !root || !*root) return NULL;
     struct wsap_checker *check = calloc(1, sizeof(*check));
     if (!check) return NULL;
+    struct timespec start;
+    if (timespec_get(&start, TIME_UTC) == TIME_UTC)
+        check->started_ns = (int64_t)start.tv_sec * INT64_C(1000000000) + start.tv_nsec;
     check->cwd = wsap_project_resolve_path(root, task->cwd);
     check->label = strdup(task->label ? task->label : task->command);
     if (check->cwd && check->label && launch(check, task)) return check;
@@ -233,6 +239,13 @@ void wsap_checker_visit(struct wsap_checker *check, wsap_problem_visitor visit, 
         char *resolved = joined ? realpath(joined, NULL) : NULL;
         free(joined);
         if (!resolved) continue;
+        /* A tool reads from disk at an unknown point during the run. */
+        struct editor_file_state state;
+        if (!editor_file_state_get(resolved, &state) || !state.present ||
+            (check->started_ns && state.mtime_ns > check->started_ns)) {
+            free(resolved);
+            continue;
+        }
         bool more = visit(&(struct wsap_problem_report){
             .path = resolved, .items = check->report, .count = n,
         }, data);

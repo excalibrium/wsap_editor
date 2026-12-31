@@ -795,6 +795,79 @@ static const char *problems_tooltip(wsap_ide *ide)
     return NULL;
 }
 
+static void wait_for_checker(wsap_ide *ide)
+{
+    assert(ide->checker);
+    for (int i = 0; i < 2000 && ide->checker; ++i) {
+        (void)wsap_ide_poll_io(ide);
+        nanosleep(&(struct timespec){0, 2000000L}, NULL);
+    }
+    assert(!ide->checker);
+}
+
+static void test_checker_task(const char *root, const char *self_exe)
+{
+    char project[PATH_MAX], source[PATH_MAX], path[PATH_MAX], json[PATH_MAX + 256];
+    test_path_join(project, sizeof(project), root, "check-tasks");
+    test_path_join(path, sizeof(path), project, ".zed");
+    test_mkdir_p(path);
+    test_path_join(source, sizeof(source), project, "open.c");
+    test_write_string(source, "int x;\n");
+    test_path_join(path, sizeof(path), project, "not open.h");
+    test_write_string(path, "int y;\n");
+    test_path_join(path, sizeof(path), root, "external.h");
+    test_write_string(path, "int z;\n");
+    test_path_join(path, sizeof(path), project, ".zed/tasks.json");
+    int n = snprintf(json, sizeof(json), "[{\"command\":\"%s\",\"label\":\"Check code\","
+        "\"args\":[\"--check-task\"],\"problem_matcher\":\"file:line\"}]", self_exe);
+    assert(n > 0 && (size_t)n < sizeof(json));
+    test_write_string(path, json);
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.trust_all_worktrees = false;
+    wsap_ide_build_ui(&ide);
+    wsap_ide_open_folder(&ide, project);
+    assert(!ide.tasks.count && !ide.checker);
+    assert(wsap_settings_add_trusted_path(&ide.settings, project));
+    wsap_ide_reload_project_configs(&ide);
+    assert(ide.tasks.count == 1 && ide.tasks.items[0].report_problems && !ide.checker);
+    wsap_tab *tab = wsap_ide_open_file(&ide, source, 1, 1);
+    assert(tab && tab->editor);
+    struct editor_diagnostics *d = tab->editor->diagnostics;
+    assert(editor_diagnostics_add(d, &(struct editor_diagnostic){.message = "local"}));
+    assert(wsap_ide_run_task(&ide, 0));
+    wait_for_checker(&ide);
+    assert(wsap_tasks_last_index(&ide.tasks) == 0 && wsap_ide_active_tab(&ide) == tab);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (3)"));
+    assert(ide.problems.counts[EDITOR_SEVERITY_WARNING] == 1 && editor_diagnostics_count(d) == 2);
+    struct editor_diagnostic result;
+    assert(editor_diagnostics_get(d, 1, &result) && !strcmp(result.source, "Check code"));
+    assert(result.range.start == 4 && result.range.length == 1);
+    test_path_join(path, sizeof(path), project, "failed");
+    test_write_string(path, "");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_TASK_RERUN, NULL));
+    wait_for_checker(&ide);
+    assert(strstr(ide.toast_text, "exited with 2") && editor_diagnostics_count(d) == 2);
+    assert(unlink(path) == 0);
+    test_path_join(path, sizeof(path), project, "fixed");
+    test_write_string(path, "");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(wsap_ide_run_task(&ide, 0));
+    wait_for_checker(&ide);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (3)"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)") && editor_diagnostics_count(d) == 1);
+    assert(unlink(path) == 0);
+    assert(wsap_ide_run_task(&ide, 0));
+    wait_for_checker(&ide);
+    assert(wsap_ide_run_task(&ide, 0));
+    wsap_ide_stop_workspace_checks(&ide);
+    assert(!ide.checker && !ide.checker_batch && !ide.problems.size);
+    assert(editor_diagnostics_count(d) == 1);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_closed_diagnostics(const char *root, const char *self_exe)
 {
     char project[PATH_MAX], path[PATH_MAX], other[PATH_MAX], moved[PATH_MAX];
@@ -1461,6 +1534,15 @@ int main(int argc, char **argv)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+    if (argc >= 2 && !strcmp(argv[1], "--check-task")) {
+        if (access("failed", F_OK) == 0) return 2;
+        if (access("fixed", F_OK) == 0) return 0;
+        puts("open.c:1:5: error: unused variable");
+        puts("not open.h:1:5: warning: unused variable");
+        puts("not open.h:1:5: warning: unused variable");
+        puts("../external.h:1:5: error: outside");
+        return 1;
+    }
     if (argc >= 3 && strcmp(argv[1], "--fake-actions") == 0) {
         return fake_action_server(argv[2]);
     }
@@ -1491,6 +1573,7 @@ int main(int argc, char **argv)
     test_doc_feature_delivery(root, self_exe);
     test_diagnostic_refresh(root, self_exe);
     test_closed_diagnostics(root, self_exe);
+    test_checker_task(root, self_exe);
     test_rename_uses_typed_args(root, self_exe);
     test_code_actions_of_both_servers(root, self_exe, "Organize", "Fix");
     test_code_actions_of_both_servers(root, self_exe, "none", "Fix");

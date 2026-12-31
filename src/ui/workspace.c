@@ -27,6 +27,7 @@
 #include "editor/text.h"
 #include "editor/vim.h"
 #include "ide/config_file.h"
+#include "ide/checker.h"
 #include "ide/project.h"
 #include "ide/watcher.h"
 #include <wui_tk/custom.h>
@@ -103,7 +104,6 @@ static void discard_pending_diagnostics(wsap_tab *tab, uint64_t session)
 
 static void clear_lsp_doc_features(wsap_tab *tab)
 {
-    discard_pending_diagnostics(tab, 0);
     tab->lsp_features_due_ms = 0;
     tab->inlay_request = (wsap_lsp_doc_request){0};
     tab->fold_request = (wsap_lsp_doc_request){0};
@@ -750,6 +750,7 @@ void wsap_ide_destroy(wsap_ide *ide)
     free(ide->pending_close_root);
     ide->settings.lsp_enabled = false;
     lsp_pool_stop_all(ide);
+    wsap_checker_free(ide->checker);
     wsap_problems_clear(&ide->problems);
     wsap_dispatch_cleanup_ide(ide);
     wsap_panels_cleanup(ide);
@@ -2247,6 +2248,7 @@ static void editor_on_change_cb(void *ud, wsap_editor_view *ev)
     }
     wsap_tab *tab = find_tab_for_editor(ide, ev);
     if (tab) {
+        discard_pending_diagnostics(tab, 0);
         clear_lsp_doc_features(tab);
         if (tab->preview_count && !ide->preview_due_ms)
             ide->preview_due_ms = (ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0) + 150u;
@@ -4957,6 +4959,7 @@ static bool unbind_language_server(wsap_ide *ide, wsap_tab *target)
     cancel_format_save(ide, target);
     lsp_send_did_close_for_tab(ide, target, target->path);
     wsap_dispatch_invalidate_tab(ide, target);
+    discard_pending_diagnostics(target, 0);
     clear_lsp_doc_features(target);
     if (ide->hover_req_ev == target->editor) ide->hover_req_ev = NULL;
     wsap_editor_view_dismiss_hover(target->editor);
@@ -6678,8 +6681,8 @@ void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled)
             for (size_t i = 0; i < n->pane->tab_count; i++) {
                 wsap_tab *tab = n->pane->tabs[i];
                 if (!tab->editor) continue;
+                /* Disconnecting each server already removed its reports. */
                 clear_lsp_doc_features(tab);
-                editor_diagnostics_clear(tab->editor->diagnostics);
                 if (!tab->editor->debug_hover_active && !tab->editor->blame_popup_active) {
                     wsap_editor_view_dismiss_hover(tab->editor);
                 }
@@ -6821,6 +6824,15 @@ static void start_project_python(wsap_ide *ide)
     }
 }
 
+static void show_workspace_problems(wsap_ide *ide)
+{
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_PROBLEMS);
+    if ((!tab || tab->kind != WSAP_ITEM_DIAGNOSTICS) && dock >= 0 &&
+        (!wsap_dock_is_open(ide, dock) || ide->dock_active_panel[dock] != WSAP_PANEL_PROBLEMS))
+        wsap_ide_activate_dock_panel(ide, WSAP_PANEL_PROBLEMS);
+}
+
 void wsap_ide_check_workspace(wsap_ide *ide)
 {
     if (!ide) return;
@@ -6833,19 +6845,92 @@ void wsap_ide_check_workspace(wsap_ide *ide)
     ide->workspace_checks = true;
     bool pending = request_workspace_checks(ide);
     if (!pending) ide->workspace_checks = false;
-    const wsap_tab *tab = wsap_ide_active_tab(ide);
-    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_PROBLEMS);
-    if (pending && (!tab || tab->kind != WSAP_ITEM_DIAGNOSTICS) && dock >= 0 &&
-        (!wsap_dock_is_open(ide, dock) || ide->dock_active_panel[dock] != WSAP_PANEL_PROBLEMS))
-        wsap_ide_activate_dock_panel(ide, WSAP_PANEL_PROBLEMS);
+    if (pending) show_workspace_problems(ide);
     wsap_ide_refresh_diagnostics(ide);
     wsap_ide_show_toast(ide, pending ? "Checking workspace" :
                         "No active server supports workspace checks. Published problems remain visible.", NULL);
 }
 
+/* The most recent checker task owns one provider independent of LSP sessions. */
+#define CHECKER_PROVIDER UINT64_MAX
+
+struct checker_target {
+    wsap_tab *tab;
+    bool received;
+};
+
+static bool restore_checker(const struct wsap_problem_report *r, void *data)
+{
+    struct checker_target *target = data;
+    if (r->provider == CHECKER_PROVIDER && !tab_is_dirty(target->tab)) {
+        target->received = true;
+        restore_file_report(r, target->tab);
+    }
+    return true;
+}
+
+static void sync_checker_documents(wsap_ide *ide)
+{
+    for (wsap_pane_node *node = wsap_pane_first_leaf(ide->pane_root); node; node = wsap_pane_next_leaf(node)) {
+        for (size_t i = 0; i < node->pane->tab_count; ++i) {
+            wsap_tab *tab = node->pane->tabs[i];
+            if (tab->kind != WSAP_ITEM_EDITOR) continue;
+            struct checker_target target = {.tab = tab};
+            discard_pending_diagnostics(tab, CHECKER_PROVIDER);
+            if (ide->checker_batch)
+                wsap_problems_set_open(&ide->problems, diagnostic_path(tab), true, restore_checker, &target);
+            if (!target.received && editor_diagnostics_count(tab->editor->diagnostics))
+                apply_diagnostics(tab->editor, CHECKER_PROVIDER, NULL);
+        }
+    }
+}
+
+static void stop_checker(wsap_ide *ide)
+{
+    wsap_checker_free(ide->checker);
+    ide->checker = NULL;
+    if (!ide->checker_batch) return;
+    ide->checker_batch = 0;
+    wsap_problems_finish(&ide->problems, CHECKER_PROVIDER, 0, false);
+    sync_checker_documents(ide);
+}
+
+static bool collect_checker_report(const struct wsap_problem_report *r, void *data)
+{
+    wsap_ide *ide = data;
+    if (wsap_project_root_for_path(ide->project, r->path))
+        wsap_problems_publish(&ide->problems, r->path, CHECKER_PROVIDER, NULL, r->items,
+                              r->count, false, ide->diag_refresh_paused, ide->checker_batch);
+    return true;
+}
+
+static bool poll_checker(wsap_ide *ide)
+{
+    if (!ide->checker) return false;
+    int status = wsap_checker_poll(ide->checker);
+    if (!status) return false;
+    const char *label = wsap_checker_message(ide->checker);
+    if (status > 0) {
+        ++ide->checker_batch;
+        wsap_checker_visit(ide->checker, collect_checker_report, ide);
+        wsap_problems_finish(&ide->problems, CHECKER_PROVIDER, ide->checker_batch, ide->diag_refresh_paused);
+        sync_checker_documents(ide);
+        char text[192];
+        snprintf(text, sizeof(text), "%.158s finished", label);
+        wsap_ide_show_toast(ide, text, NULL);
+    } else {
+        wsap_ide_show_toast(ide, label, NULL);
+    }
+    wsap_checker_free(ide->checker);
+    ide->checker = NULL;
+    wsap_ide_refresh_diagnostics(ide);
+    return true;
+}
+
 void wsap_ide_stop_workspace_checks(wsap_ide *ide)
 {
     if (!ide) return;
+    stop_checker(ide);
     ide->workspace_checks = false;
     ide->workspace_check_due_ms = 0;
     for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i) {
@@ -7160,14 +7245,34 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
 {
     if (!ide || index >= ide->tasks.count) return false;
     const wsap_task *task = &ide->tasks.items[index];
-    char cmd[512];
-    if (!wsap_tasks_build_cmdline(task, cmd, sizeof(cmd))) {
-        wsap_ide_show_toast(ide, "Task command line too long", NULL);
-        return false;
-    }
     const char *title = task->label ? task->label : "Task";
-    if (ide->headless) wsap_ide_show_toast(ide, title, NULL);
-    else if (!open_terminal_tab_at(ide, cmd, title, task->cwd)) return false;
+    if (task->report_problems) {
+        const wsap_tab *tab = wsap_ide_active_tab(ide);
+        const char *root = tab && tab->path ? wsap_project_root_for_path(ide->project, tab->path) : NULL;
+        if (!root) root = wsap_project_root_path(ide->project, 0);
+        if (!root) {
+            wsap_ide_show_toast(ide, "Open a project before running a checker", NULL);
+            return false;
+        }
+        struct wsap_checker *job = wsap_checker_start(task, root);
+        if (!job) {
+            wsap_ide_show_toast(ide, "Could not start the checker", NULL);
+            return false;
+        }
+        wsap_checker_free(ide->checker);
+        ide->checker = job;
+        show_workspace_problems(ide);
+        wsap_ide_refresh_diagnostics(ide);
+        wsap_ide_show_toast(ide, title, NULL);
+    } else {
+        char cmd[512];
+        if (!wsap_tasks_build_cmdline(task, cmd, sizeof(cmd))) {
+            wsap_ide_show_toast(ide, "Task command line too long", NULL);
+            return false;
+        }
+        if (ide->headless) wsap_ide_show_toast(ide, title, NULL);
+        else if (!open_terminal_tab_at(ide, cmd, title, task->cwd)) return false;
+    }
     free(ide->last_task_cmd);
     ide->last_task_cmd = NULL;
     return wsap_tasks_set_last_index(&ide->tasks, index);
@@ -7176,6 +7281,7 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
 static bool same_task(const wsap_task *a, const wsap_task *b)
 {
     if (a->arg_count != b->arg_count || a->env_count != b->env_count ||
+        a->report_problems != b->report_problems ||
         strcmp(a->label, b->label) || strcmp(a->command, b->command) ||
         strcmp(a->cwd ? a->cwd : "", b->cwd ? b->cwd : "")) return false;
     for (size_t i = 0; i < a->arg_count; ++i)
@@ -7189,6 +7295,10 @@ static bool same_task(const wsap_task *a, const wsap_task *b)
 void wsap_ide_reload_project_configs(wsap_ide *ide)
 {
     if (!ide) return;
+    if (ide->checker || ide->checker_batch) {
+        stop_checker(ide);
+        wsap_ide_refresh_diagnostics(ide);
+    }
     /* A picker payload names a position in the previous list. */
     if (ide->modal_kind == WSAP_MODAL_TASKS || ide->modal_kind == WSAP_MODAL_DEBUG_SESSIONS ||
         (ide->modal_kind == WSAP_MODAL_NEW_PROCESS && ide->new_process_tab >= 2))
@@ -8735,6 +8845,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     if (ide->dap && wsap_dap_poll(ide->dap) > 0) changed = true;
     uint64_t now_ms = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
     if (poll_watcher(ide, now_ms)) changed = true;
+    if (poll_checker(ide)) changed = true;
     if (ide->workspace_check_due_ms && workspace_now_ms(ide) >= ide->workspace_check_due_ms)
         request_workspace_checks(ide);
     ide->collecting_diagnostics = false;
@@ -8817,6 +8928,7 @@ size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX])
         all[n++] = wsap_lsp_error_fd(ide->lsp_pool[i].aux);
     }
     all[n++] = wsap_dap_poll_fd(ide->dap);
+    all[n++] = wsap_checker_fd(ide->checker);
     all[n++] = wsap_watcher_fd(ide->watcher);
     size_t count = 0u;
     for (size_t i = 0u; i < n; i++) {
@@ -8832,7 +8944,7 @@ static bool lsp_needs_poll(const wsap_lsp_client *client)
 
 uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
 {
-    if (now_ms == 0u || ide->icon_install_job || ide->watch_more || ide->blame_job ||
+    if (now_ms == 0u || (ide->checker && wsap_checker_fd(ide->checker) < 0) || ide->icon_install_job || ide->watch_more || ide->blame_job ||
         ide->call_preview || wsap_history_pending(ide) || wsap_modals_theme_pending(ide) ||
         (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) ||
         wsap_dap_has_queued_output(ide->dap)) {

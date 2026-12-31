@@ -15,6 +15,30 @@ Open the command palette and run **Diagnostics: Check Workspace**, or click the 
 
 [ty](https://docs.astral.sh/ty/reference/editor-settings/#diagnosticmode) provides project reports and publishes updates for open Python files. Other servers determine their own coverage. The editor keeps each server's results separate and discards closed-file reports outside the project.
 
+### Run a type checker as a task
+
+Use **Task: Spawn** to select a configured checker. **Task: Rerun** repeats the last task. The editor launches the executable directly with its arguments, environment overrides and working directory. Only an explicit task invocation runs this command. Workspace refreshes and file changes do not run project tasks.
+
+This entry in a trusted folder's `.zed/tasks.json` runs `ty` even when language servers are off.
+
+```json
+[
+  {
+    "label": "Check Python types",
+    "command": "ty",
+    "args": ["check", "--output-format", "concise"],
+    "problem_matcher": "file:line"
+  }
+]
+```
+
+| Setting | Behavior |
+|---|---|
+| `problem_matcher` | `file:line` reads lines such as `src/main.py:4:9: error: invalid assignment`. The column is optional. Coordinates start at 1. The parser also accepts `error[code] message`. |
+| `cwd` | Relative directories resolve against the task's project folder. User tasks default to the active file's project or the first open folder. |
+| Output | The checker can write to stdout or stderr. The editor rejects output at 8 MiB or above and reports with more than 65,536 findings. |
+| Results | The newest successful checker replaces the previous task's reports and leaves language server results intact. A failed run without diagnostics retains the last report. Stop Workspace Checks cancels the checker and clears its results. |
+
 ## Configuration
 
 "Settings → Language & Tools → Language Servers" lists every recognized language server with its version, workspace directories, or the reason the server is not running. Clicking "Configure" opens fields for the server executable path, arguments, and environment variables. `wsap_editor` parses quotes and backslashes with shell-like escaping without variable or glob expansion. "Save and Restart" writes `settings.json` and restarts the server.

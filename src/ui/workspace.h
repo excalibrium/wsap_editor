@@ -479,6 +479,8 @@ typedef struct wsap_ide {
     struct wsap_vim_register *vim_register; /* Shared by all editors. */
     wsap_dap_client *dap;
     wsap_task_list tasks;
+    struct wsap_checker *checker;
+    uint64_t checker_batch;
     wsap_toolchain_registry toolchains;
 
     /* Workspace layout and panes. */
@@ -1227,7 +1229,7 @@ bool wsap_ide_poll_terminals(wsap_ide *ide);
  * and grid slots so a scene build can detect deferred layout changes. */
 uint64_t wsap_ide_term_layout_sig(const wsap_ide *ide);
 
-/* Polls non-blocking PTY, LSP, and DAP file descriptors. Returns true if UI changed. */
+/* Polls nonblocking terminal, checker, LSP and DAP streams. Returns true if UI changed. */
 bool wsap_ide_poll_io(wsap_ide *ide);
 
 /* Interval of wsap_ide_poll_io() calls while work is pending that signals no
@@ -1235,7 +1237,7 @@ bool wsap_ide_poll_io(wsap_ide *ide);
 #define WSAP_IDE_POLL_MS 20u
 
 /* Largest number of descriptors that wsap_ide_poll_fds() reports. */
-#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 2u)
+#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 3u)
 
 /* Writes the descriptors whose input wsap_ide_poll_io() reads to fds and returns
  * their number. The set can change with each event and each poll. */

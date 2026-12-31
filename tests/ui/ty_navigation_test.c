@@ -236,6 +236,26 @@ int main(void)
     assert(unlink(user) == 0);
     wsap_ide_open_folder(&ide, root);
     check_workspace_reports(&ide, root);
+
+    /* A configured task can supply project problems with LSP disabled. */
+    wsap_ide_set_lsp_enabled(&ide, false);
+    char task_path[PATH_MAX];
+    test_path_join(task_path, sizeof(task_path), root, "tasks.json");
+    test_write_string(task_path, "[{\"command\":\"ty\",\"args\":[\"check\",\"--output-format\","
+                                 "\"concise\"],\"problem_matcher\":\"file:line\"}]");
+    size_t idx = ide.tasks.count;
+    assert(wsap_tasks_load_file(&ide.tasks, task_path));
+    test_write_string(user, "x: int = 'bad'\n");
+    for (int n = 0; n < 2; ++n) {
+        assert(wsap_ide_run_task(&ide, idx));
+        for (int i = 0; i < 1200 && ide.checker; ++i) {
+            wsap_ide_poll_io(&ide);
+            nanosleep(&(struct timespec){0, 5000000L}, NULL);
+        }
+        assert(!ide.checker && ide.checker_batch == (uint64_t)n + 1);
+        assert(ide.problems.counts[EDITOR_SEVERITY_ERROR] == (n == 0 ? 1u : 0u));
+        test_write_string(user, "x: int = 0\n");
+    }
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);
     puts("PASS: ty navigation");

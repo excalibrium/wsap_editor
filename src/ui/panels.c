@@ -7778,7 +7778,7 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
     } else if (active_panel == WSAP_PANEL_PROBLEMS) {
         add_svg_btn(ide, hdr, "Check Workspace", WSAP_ICON_REFRESH, "ide-icon-btn",
                     "Check Workspace", dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DIAGNOSTICS_CHECK_WORKSPACE);
-        if (ide->workspace_checks)
+        if (ide->workspace_checks || ide->checker)
             add_svg_btn(ide, hdr, "Stop Workspace Checks", WSAP_ICON_STOP, "ide-icon-btn",
                         "Stop Workspace Checks", dispatch_btn_cb, ide,
                         (uintptr_t)WSAP_ACT_DIAGNOSTICS_STOP_WORKSPACE_CHECKS);
