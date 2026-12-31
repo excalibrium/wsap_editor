@@ -99,7 +99,9 @@ static void show_shortcut(wsap_ide *ide, NSMenuItem *item, const wsap_context_en
             continue;
         }
         if (entry->action == WSAP_ACT_ZED_QUIT) continue;
-        NSMenuItem *item = [menu addItemWithTitle:[NSString stringWithUTF8String:entry->label]
+        NSString *title = [NSString stringWithUTF8String:entry->label];
+        if (!title) continue;
+        NSMenuItem *item = [menu addItemWithTitle:title
                                            action:@selector(performEditorAction:) keyEquivalent:@""];
         item.tag = entry->action;
         item.target = self;
@@ -116,7 +118,7 @@ static void show_shortcut(wsap_ide *ide, NSMenuItem *item, const wsap_context_en
 
 - (void)menuNeedsUpdate:(NSMenu *)menu
 {
-    if (menu == [entries objectAtIndex:0].submenu) {
+    if (entries.count > 0 && menu == [entries objectAtIndex:0].submenu) {
         size_t count = ide->project ? wsap_project_root_count(ide->project) : 0;
         if (count != roots) {
             roots = count;
@@ -159,7 +161,7 @@ static void show_shortcut(wsap_ide *ide, NSMenuItem *item, const wsap_context_en
     if (edit || item.tag == WSAP_ACT_BUFFER_SEARCH_DEPLOY ||
         item.tag == WSAP_ACT_BUFFER_SEARCH_DEPLOY_REPLACE) return ev != NULL;
     if (item.tag == WSAP_ACT_PANE_GO_BACK) return ide->nav_pos > 1;
-    if (item.tag == WSAP_ACT_PANE_GO_FORWARD) return ide->nav_pos < ide->nav_count;
+    if (item.tag == WSAP_ACT_PANE_GO_FORWARD) return ide->nav_pos > 0 && ide->nav_pos < ide->nav_count;
     if (item.tag == WSAP_ACT_PANE_CLOSE_ACTIVE_ITEM) return wsap_focused_tab_count(ide) > 0;
     if (item.tag == WSAP_ACT_PANE_ACTIVATE_NEXT_ITEM ||
         item.tag == WSAP_ACT_PANE_ACTIVATE_PREVIOUS_ITEM) return wsap_focused_tab_count(ide) > 1;
@@ -245,6 +247,7 @@ void wsap_macos_menu_install(wsap_ide *ide)
 
 void wsap_macos_menu_remove(wsap_ide *ide)
 {
+    if (!ide || !ide->native_menu) return;
     @autoreleasepool {
         WSAPMenuController *controller = ide->native_menu;
         [controller detach];
@@ -256,8 +259,8 @@ void wsap_macos_menu_remove(wsap_ide *ide)
 
 void wsap_macos_menu_open(wsap_ide *ide, int index)
 {
+    if (!ide || !ide->native_menu || index < 0 || index >= WSAP_APP_MENU_COUNT) return;
     WSAPMenuController *controller = ide->native_menu;
-    if (!controller || index < 0 || index >= WSAP_APP_MENU_COUNT) return;
     NSMenu *menu = [controller->entries objectAtIndex:index].submenu;
     [menu popUpMenuPositioningItem:nil atLocation:[NSEvent mouseLocation] inView:nil];
 }

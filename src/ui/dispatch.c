@@ -423,7 +423,8 @@ static void unfold_matching_lines(wsap_editor_view *ev, uint32_t lo, uint32_t hi
 static bool find_enclosing_syntax_fold(struct wsap_syntax *syn, uint32_t line,
                                        struct wsap_syntax_fold *out)
 {
-    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, line, line + 1);
+    uint32_t end = line < UINT32_MAX ? line + 1u : line;
+    struct wsap_syntax_outline outline = wsap_syntax_outline_for_lines(syn, line, end);
     const struct wsap_syntax_fold *sfolds = outline.folds;
     bool found = false;
     uint32_t best_span = UINT32_MAX;
@@ -450,8 +451,9 @@ static void fold_recursive_at_caret(wsap_editor_view *ev)
     if (!find_enclosing_syntax_fold(ev->syntax, wsap_editor_view_cursor_line(ev), &enc)) {
         return;
     }
+    uint32_t end = enc.end_line < UINT32_MAX ? enc.end_line + 1u : enc.end_line;
     struct wsap_syntax_outline outline =
-        wsap_syntax_outline_for_lines(ev->syntax, enc.start_line, enc.end_line + 1);
+        wsap_syntax_outline_for_lines(ev->syntax, enc.start_line, end);
     const struct wsap_syntax_fold *sfolds = outline.folds;
     for (size_t i = 0u; i < outline.fold_count; i++) {
         if (sfolds[i].start_line >= enc.start_line &&
@@ -673,6 +675,7 @@ static void popup_accept_cb(void *ud, enum wsap_popup_mode mode,
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
     if (!ev || !ev->doc || ev->read_only || !item) return;
     if (mode == WSAP_POPUP_COMPLETIONS) {
+        if (!item->label) return;
         uint64_t start, end;
         completion_span(ev, replace_word, &start, &end);
         struct editor_replacement edit = {start, end - start, item->label, strlen(item->label)};
@@ -940,7 +943,7 @@ static void accept_completion(void *data, enum wsap_popup_mode mode,
     struct completion_popup *popup = data;
     wsap_ide *ide = popup->ide;
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    if (mode != WSAP_POPUP_COMPLETIONS || !ev || ev->read_only) return;
+    if (mode != WSAP_POPUP_COMPLETIONS || !ev || !ev->doc || ev->read_only || !item) return;
     const struct editor_text *text = editor_document_text(ev->doc);
     uint64_t start, end;
     completion_span(ev, replace, &start, &end);
@@ -1273,7 +1276,10 @@ static void append_code_actions(wsap_ide *ide, dispatch_state *slot, wsap_editor
                                 const wsap_lsp_response *resp)
 {
     size_t old = slot->ca_count;
+    if (resp->code_action_count > SIZE_MAX - old) return;
     size_t count = old + resp->code_action_count;
+    if (count > SIZE_MAX / sizeof(*slot->ca_edits)) return;
+    if (old > 0u && (!ev->popup_items || ev->popup_item_count < old)) return;
     size_t selected = old > 0u ? ev->popup_selected : 0u;
     size_t scroll = old > 0u ? ev->popup_scroll : 0u;
     struct wsap_popup_item *items = calloc(count, sizeof(*items));
@@ -2822,7 +2828,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc) {
             bool forward = id == WSAP_ACT_EDITOR_SELECT_NEXT;
-            bool sensitive = ide->active_pane->search_opts.case_sensitive;
+            bool sensitive = ide->active_pane && ide->active_pane->search_opts.case_sensitive;
             bool changed;
             wsap_cursors_snapshot_push(&ev->cursors);
             if (arg_bool(arg_json, "replace_newest", false)) {
@@ -2839,8 +2845,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_SELECT_ALL_MATCHES: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc) {
+            bool sensitive = ide->active_pane && ide->active_pane->search_opts.case_sensitive;
             wsap_cursors_snapshot_push(&ev->cursors);
-            wsap_cursors_select_all_matches(&ev->cursors, ev->doc, ide->active_pane->search_opts.case_sensitive);
+            wsap_cursors_select_all_matches(&ev->cursors, ev->doc, sensitive);
             refresh_editor(ide, ev);
         }
         return true;
@@ -3004,7 +3011,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_MOVE_LINE_UP: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
+        if (ev && ev->doc && !ev->read_only && ev->cursors.count > 0u) {
             uint64_t from = wsap_cursor_start(*wsap_cursors_primary(&ev->cursors));
             wsap_edit_move_line_up(&ev->cursors, ev->doc);
             wsap_editor_vim_moved(ev, from);
@@ -3014,7 +3021,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_MOVE_LINE_DOWN: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->doc && !ev->read_only) {
+        if (ev && ev->doc && !ev->read_only && ev->cursors.count > 0u) {
             uint64_t from = wsap_cursor_start(*wsap_cursors_primary(&ev->cursors));
             wsap_edit_move_line_down(&ev->cursors, ev->doc);
             wsap_editor_vim_moved(ev, from);
@@ -3562,7 +3569,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_SELECT_LARGER_SYNTAX_NODE: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->syntax) {
+        if (ev && ev->syntax && ev->cursors.count > 0u) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
             uint32_t s = 0u, e = 0u;
             if (wsap_syntax_select_larger(ev->syntax,
@@ -3575,7 +3582,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_SELECT_SMALLER_SYNTAX_NODE: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->syntax) {
+        if (ev && ev->syntax && ev->cursors.count > 0u) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
             uint32_t s = 0u, e = 0u;
             if (wsap_syntax_select_smaller(ev->syntax,
@@ -3588,7 +3595,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_SELECT_NEXT_SYNTAX_NODE: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->syntax) {
+        if (ev && ev->syntax && ev->cursors.count > 0u) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
             uint32_t s = 0u, e = 0u;
             if (wsap_syntax_select_next(ev->syntax,
@@ -3601,7 +3608,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_SELECT_PREVIOUS_SYNTAX_NODE: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->syntax) {
+        if (ev && ev->syntax && ev->cursors.count > 0u) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
             uint32_t s = 0u, e = 0u;
             if (wsap_syntax_select_prev(ev->syntax,
@@ -3614,7 +3621,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     }
     case WSAP_ACT_EDITOR_SELECT_ENCLOSING_SYMBOL: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->syntax) {
+        if (ev && ev->syntax && ev->cursors.count > 0u) {
             const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
             uint32_t s = 0u, e = 0u;
             if (wsap_syntax_select_enclosing_symbol(ev->syntax, (uint32_t)pc->head, &s, &e)) {
@@ -4056,8 +4063,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
                 size_t opened = 0u;
                 for (size_t i = 0u; i < count && opened < 16u; i++) {
                     if (!entries[i].path || !wd) continue;
-                    char full[1024];
-                    snprintf(full, sizeof(full), "%s/%s", wd, entries[i].path);
+                    char full[PATH_MAX];
+                    int fn = snprintf(full, sizeof(full), "%s/%s", wd, entries[i].path);
+                    if (fn < 0 || (size_t)fn >= sizeof(full)) continue;
                     wsap_ide_open_file(ide, full, 0u, 0u);
                     opened++;
                 }
@@ -4771,8 +4779,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             : wsap_search_history_prev(&ide->search_history);
         if (!q) return true;
         if (ide->focus_part == WSAP_FOCUS_SEARCH_PANEL) {
-            wui_tk_input_set_text(ide->dock_search_input, q);
-            wsap_panels_invalidate_search(ide);
+            if (ide->dock_search_input) {
+                wui_tk_input_set_text(ide->dock_search_input, q);
+                wsap_panels_invalidate_search(ide);
+            }
         } else {
             wsap_ide_set_buffer_query(ide, q);
         }
@@ -4790,7 +4800,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (ide->focus_part == WSAP_FOCUS_SEARCH_PANEL) return true;
         wsap_ide_pane_update_search(ide, ide->active_pane);
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && ev->search_match_count > 0u) {
+        if (ev && ev->search_matches && ev->search_match_count > 0u) {
             wsap_cursors_snapshot_push(&ev->cursors);
             wsap_cursors_set(&ev->cursors, ev->search_matches[0].start,
                              ev->search_matches[0].end);

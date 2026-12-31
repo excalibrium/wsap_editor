@@ -452,6 +452,16 @@ static bool read_files(theme_package *pkg, struct archive *ar, bool zed)
                 la_int64_t size = archive_entry_size(entry);
                 if (size < 0 || (uint64_t)size > MAX_EXPANDED_BYTES - expanded) return false;
                 expanded += (size_t)size;
+            } else {
+                char discard[16384];
+                for (;;) {
+                    la_ssize_t n = archive_read_data(ar, discard, sizeof(discard));
+                    if (n == ARCHIVE_RETRY) continue;
+                    if (n < 0) return false;
+                    if (n == 0) break;
+                    if ((uint64_t)n > MAX_EXPANDED_BYTES - expanded) return false;
+                    expanded += (size_t)n;
+                }
             }
             continue;
         }

@@ -49,7 +49,8 @@ static void append(struct wsap_python_console *c, enum wsap_console_kind kind,
     memcpy(line, prefix, start);
     memcpy(line + start, text, length);
     memcpy(line + start + length, truncate ? "..." : "", truncate ? 4 : 1);
-    while (c->count == sizeof(c->lines) / sizeof(c->lines[0]) || c->bytes + bytes > LOG_BYTES)
+    while (c->count > 0 &&
+           (c->count == sizeof(c->lines) / sizeof(c->lines[0]) || c->bytes + bytes > LOG_BYTES))
         drop_line(c);
     c->lines[row_index(c, c->count)] = (struct wsap_console_line){line, kind};
     ++c->count;
@@ -99,8 +100,10 @@ static void remove_console(wsap_ide *ide, size_t index)
 {
     dispose(ide->consoles[index]);
     --ide->console_count;
-    memmove(ide->consoles + index, ide->consoles + index + 1,
-            (ide->console_count - index) * sizeof(*ide->consoles));
+    if (index < ide->console_count) {
+        memmove(ide->consoles + index, ide->consoles + index + 1,
+                (ide->console_count - index) * sizeof(*ide->consoles));
+    }
     if (ide->console_index && (index < ide->console_index || ide->console_index == ide->console_count))
         --ide->console_index;
 }
@@ -228,6 +231,7 @@ void wsap_python_open_console(wsap_ide *ide, const char *root, const char *inter
                               const char *venv, const wsap_tab *source)
 {
     if (!wsap_settings_is_path_trusted(&ide->settings, root)) return;
+    if (source && !source->editor) return;
     uint32_t first = 0;
     char *code = source ? selected_code(source->editor, &first) : NULL;
     if (source && (!code || !code[strspn(code, " \t\n\r")])) {

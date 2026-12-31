@@ -37,6 +37,7 @@ static void clear_suggestions(wsap_ide *ide)
 
 static bool configured(const wsap_ide *ide, const wsap_dap_config *suggestion)
 {
+    if (!suggestion->label) return false;
     for (size_t i = 0; i < wsap_dap_config_count(ide->dap); i++) {
         const wsap_dap_config *config = wsap_dap_config_get(ide->dap, i);
         if (config->label && !strcmp(config->label, suggestion->label)) return true;
@@ -47,8 +48,11 @@ static bool configured(const wsap_ide *ide, const wsap_dap_config *suggestion)
 /* Moves the suggestions that debug.json does not contain yet to the list of ide. */
 static void add_suggestions(wsap_ide *ide, wsap_dap_config *configs, size_t count)
 {
-    wsap_dap_config *all = count ? realloc(ide->debug_suggestions, (ide->debug_suggestion_count + count) *
-                                           sizeof(*all)) : NULL;
+    bool fits = count > 0 && count <= SIZE_MAX - ide->debug_suggestion_count &&
+                ide->debug_suggestion_count + count <= SIZE_MAX / sizeof(*ide->debug_suggestions);
+    wsap_dap_config *all = fits
+        ? realloc(ide->debug_suggestions, (ide->debug_suggestion_count + count) * sizeof(*all))
+        : NULL;
     if (all) ide->debug_suggestions = all;
     for (size_t i = 0; i < count; i++) {
         if (!all || configured(ide, &configs[i])) wsap_dap_config_clear(&configs[i]);
@@ -145,14 +149,30 @@ static struct wsap_term *start_command(wsap_ide *ide, const char *cwd, const cha
         return NULL;
     }
     size_t env_count = task ? task->env_count : 0;
+    if (count == SIZE_MAX || env_count == SIZE_MAX) {
+        free(program);
+        wsap_ide_show_toast(ide, "Could not start the build", NULL);
+        return NULL;
+    }
     const char **args = calloc(count + 1, sizeof(*args));
     char **env = calloc(env_count + 1, sizeof(*env));
     bool ready = args && env;
     for (size_t i = 0; ready && i < count; i++) args[i] = i ? command[i] : program;
     for (size_t i = 0; ready && i < env_count; i++) {
-        size_t size = strlen(task->env[i].key) + strlen(task->env[i].value) + 2;
+        const char *k = task->env[i].key;
+        const char *v = task->env[i].value;
+        if (!k || !v) {
+            ready = false;
+            break;
+        }
+        size_t klen = strlen(k), vlen = strlen(v);
+        if (klen > SIZE_MAX - 2u || vlen > SIZE_MAX - 2u - klen) {
+            ready = false;
+            break;
+        }
+        size_t size = klen + vlen + 2u;
         ready = (env[i] = malloc(size)) != NULL;
-        if (ready) snprintf(env[i], size, "%s=%s", task->env[i].key, task->env[i].value);
+        if (ready) snprintf(env[i], size, "%s=%s", k, v);
     }
     struct wsap_term *term = ready ? wsap_ide_start_program(ide, cwd, title, args, (const char *const *)env) : NULL;
     if (!term) wsap_ide_show_toast(ide, "Could not start the build", NULL);
@@ -180,6 +200,7 @@ static bool start_build(wsap_ide *ide, wsap_dap_config *config)
             wsap_ide_show_toast(ide, message, NULL);
             return false;
         }
+        if (task->arg_count == SIZE_MAX || task->arg_count + 1 > SIZE_MAX / sizeof(*words)) return false;
         count = task->arg_count + 1;
         words = malloc(count * sizeof(*words));
         if (!words) return false;
@@ -190,7 +211,7 @@ static bool start_build(wsap_ide *ide, wsap_dap_config *config)
     }
     for (size_t i = 0; i < ide->dock_term_count; i++) {
         const wsap_dock_terminal *old = &ide->dock_terms[i];
-        if (!old->debug_build || old->split_term || !old->term->exited) continue;
+        if (!old->debug_build || old->split_term || !old->term || !old->term->exited) continue;
         wsap_ide_close_dock_terminal(ide, i);
         break;
     }
@@ -205,7 +226,8 @@ static bool start_build(wsap_ide *ide, wsap_dap_config *config)
         free(pending);
         return false;
     }
-    ide->dock_terms[terminal_index(ide, term)].debug_build = true;
+    size_t idx = terminal_index(ide, term);
+    if (idx < ide->dock_term_count) ide->dock_terms[idx].debug_build = true;
     *pending = (struct wsap_pending_launch){.config = *config, .term = term};
     *config = (wsap_dap_config){0};
     ide->pending_launch = pending;
@@ -375,6 +397,7 @@ bool wsap_debug_start_item(wsap_ide *ide, size_t index)
     if (config->registered) return wsap_debug_start(ide, config);
     const char *root = wsap_project_root_for_path(ide->project, config->cwd);
     if (!root) root = config->cwd;
+    if (!root) return false;
     if (wsap_settings_is_path_trusted(&ide->settings, root)) return start_suggestion(ide, config);
     struct trust_request *request = calloc(1, sizeof(*request));
     if (!request || !(request->root = strdup(root)) || !wsap_dap_config_copy(&request->config, config)) {
@@ -416,6 +439,10 @@ static uint32_t line_of_label(const char *text, const char *label)
     size_t length = strlen(label);
     for (const char *at = text; (at = strstr(at, label)); at++) {
         if (at == text || at[-1] != '"' || at[length] != '"') continue;
+        const char *after = at + length + 1;
+        while (*after == ' ' || *after == '\t') after++;
+        /* Skip object keys so a label such as "program" jumps to its value. */
+        if (*after == ':') continue;
         uint32_t line = 1;
         for (const char *p = text; p < at; p++) line += *p == '\n';
         return line;
@@ -446,13 +473,26 @@ bool wsap_debug_edit_item(wsap_ide *ide, size_t index)
     if (config->registered) return open_configured(ide, config);
     const char *root = wsap_project_root_for_path(ide->project, config->cwd);
     if (!root) root = config->cwd;
+    if (!root) return false;
     char path[PATH_MAX];
     struct stat st;
-    snprintf(path, sizeof(path), "%s/.wsap/debug.json", root);
+    int pn = snprintf(path, sizeof(path), "%s/.wsap/debug.json", root);
+    if (pn < 0 || (size_t)pn >= sizeof(path)) {
+        wsap_ide_show_toast(ide, "Could not create debug.json", NULL);
+        return false;
+    }
     if (stat(path, &st)) {
-        snprintf(path, sizeof(path), "%s/.zed", root);
+        pn = snprintf(path, sizeof(path), "%s/.zed", root);
+        if (pn < 0 || (size_t)pn >= sizeof(path)) {
+            wsap_ide_show_toast(ide, "Could not create debug.json", NULL);
+            return false;
+        }
         bool zed = !stat(path, &st) && S_ISDIR(st.st_mode);
-        snprintf(path, sizeof(path), "%s/%s/debug.json", root, zed ? ".zed" : ".wsap");
+        pn = snprintf(path, sizeof(path), "%s/%s/debug.json", root, zed ? ".zed" : ".wsap");
+        if (pn < 0 || (size_t)pn >= sizeof(path)) {
+            wsap_ide_show_toast(ide, "Could not create debug.json", NULL);
+            return false;
+        }
         if (stat(path, &st)) {
             FILE *file = wsap_config_prepare_path(path) ? fopen(path, "wb") : NULL;
             bool written = file && fputs("[]\n", file) >= 0;
@@ -464,11 +504,11 @@ bool wsap_debug_edit_item(wsap_ide *ide, size_t index)
         }
     }
     char *json = wsap_dap_config_json(config, root);
-    char *label = strdup(config->label);
+    char *label = config->label ? strdup(config->label) : NULL;
     wsap_tab *tab = json && label ? wsap_ide_open_file(ide, path, 0, 0) : NULL;
     char *text = tab && tab->editor ? editor_text_dup(editor_document_text(tab->editor->doc), NULL) : NULL;
     size_t offset;
-    char *entry = text ? wsap_debug_list_entry(text, json, &offset) : NULL;
+    char *entry = text && !tab->editor->read_only ? wsap_debug_list_entry(text, json, &offset) : NULL;
     if (entry) {
         bool modified = editor_document_modified(tab->editor->doc);
         wsap_cursors_set(&tab->editor->cursors, offset, offset);
@@ -478,6 +518,8 @@ bool wsap_debug_edit_item(wsap_ide *ide, size_t index)
         text = editor_text_dup(editor_document_text(tab->editor->doc), NULL);
         uint32_t line = text ? line_of_label(text, label) : 0;
         if (line) wsap_ide_open_file(ide, path, line, 1);
+    } else if (tab && tab->editor && tab->editor->read_only) {
+        wsap_ide_show_toast(ide, "debug.json is read-only", NULL);
     } else if (tab) {
         wsap_ide_show_toast(ide, "debug.json: expected a list of configurations", NULL);
     }

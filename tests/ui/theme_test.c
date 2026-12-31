@@ -4,6 +4,7 @@
 #endif
 
 #include "ui/modals.h"
+#include "ui/theme/catalog.h"
 #include "ui/theme/import.h"
 
 #include <assert.h>
@@ -304,10 +305,21 @@ static void test_import_streaming_and_limits(void)
     assert(archive_write_set_format_zip(a) == ARCHIVE_OK);
     assert(archive_write_open_memory(a, zip_buf, sizeof(zip_buf), &zip_used) == ARCHIVE_OK);
 
+    /* Non-JSON member with unset size exercises streaming skip accounting. */
+    struct archive_entry *e = archive_entry_new();
+    assert(e);
+    archive_entry_set_pathname(e, "extension/README.txt");
+    archive_entry_set_filetype(e, AE_IFREG);
+    archive_entry_set_perm(e, 0644);
+    assert(archive_write_header(a, e) == ARCHIVE_OK);
+    const char *readme = "ignored readme payload";
+    assert(archive_write_data(a, readme, strlen(readme)) == (la_ssize_t)strlen(readme));
+    archive_entry_free(e);
+
     const char *pkg_json =
         "{\"contributes\":{\"themes\":["
         "{\"label\":\"StreamDark\",\"uiTheme\":\"vs-dark\",\"path\":\"./theme.json\"}]}}";
-    struct archive_entry *e = archive_entry_new();
+    e = archive_entry_new();
     assert(e);
     archive_entry_set_pathname(e, "extension/package.json");
     archive_entry_set_filetype(e, AE_IFREG);
@@ -405,6 +417,42 @@ static void test_library(void)
     assert(unlink(path) == 0);
     wsap_theme_entries_free(list);
     wsap_theme_entries_free(entry);
+
+    /* A stale caller key must not bypass deduplication against the canonical key. */
+    list = NULL;
+    entry = wsap_theme_entry_new(wsap_theme_at(0), "Canon", "Zed · canon");
+    assert(entry && wsap_theme_install(&list, entry));
+    strcpy(entry->key, "stale / mismatch");
+    entry->theme.bg = wui_tk_rgb(9, 8, 7);
+    assert(wsap_theme_install(&list, entry));
+    assert(list && !list->next && wui_tk_color_eq(list->theme.bg, entry->theme.bg));
+    assert(strcmp(list->key, "Zed · canon / Canon") == 0);
+    assert(unlink(path) == 0);
+    wsap_theme_entries_free(list);
+    wsap_theme_entries_free(entry);
+
+    /* Font family validation rejects empty, control, and CSS-breaking characters. */
+    assert(wsap_font_family_valid("JetBrains Mono"));
+    assert(!wsap_font_family_valid(NULL));
+    assert(!wsap_font_family_valid(""));
+    assert(!wsap_font_family_valid("Bad\"Font"));
+    assert(!wsap_font_family_valid("Bad;Font"));
+    assert(!wsap_font_family_valid("Bad\x01" "Font"));
+    assert(!wsap_font_family_valid("Bad\x7f" "Font"));
+    assert(!wsap_font_family_valid("Bad\nFont"));
+
+    /* Empty/whitespace/NULL/oversized queries and NULL selections are rejected without spawning jobs. */
+    char too_long[300];
+    memset(too_long, 'a', sizeof(too_long) - 1u);
+    too_long[sizeof(too_long) - 1u] = '\0';
+    assert(wsap_theme_search_async(NULL) == NULL);
+    assert(wsap_theme_search_async("   \t ") == NULL);
+    assert(wsap_theme_search_async(too_long) == NULL);
+    assert(wsap_theme_download_async(NULL) == NULL);
+    wsap_theme_result empty_sel = {0};
+    assert(wsap_theme_download_async(&empty_sel) == NULL);
+    assert(wsap_theme_job_poll(NULL) == NULL);
+    wsap_theme_job_release(NULL);
 }
 
 int main(int argc, char **argv)

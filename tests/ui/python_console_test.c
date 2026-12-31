@@ -156,6 +156,11 @@ static void test_console(wsap_ide *ide, wui_tk_surface *surface, const char *a, 
     assert(ide->console_count == 1 && wsap_python_current_console(ide) == first);
     assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_CLOSE_CONSOLE, NULL));
     assert(!ide->console_count);
+
+    /* Calling wsap_python_open_console with a non-editor tab must return safely. */
+    wsap_tab dummy = { .kind = WSAP_ITEM_DIAGNOSTICS, .editor = NULL };
+    wsap_python_open_console(ide, a, "python3", NULL, &dummy);
+    assert(!ide->console_count);
 }
 
 int main(void)

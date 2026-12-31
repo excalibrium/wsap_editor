@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "ui/icons/icons.h"
 #include "ui/icons/raster.h"
 
@@ -7,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #ifdef WSAP_HAS_RSVG
 #include <cairo.h>
@@ -791,7 +796,8 @@ static RsvgRectangle centered_svg_viewport(RsvgHandle *handle,
         }
     }
     RsvgRectangle vp = { 0.0, 0.0, target_w, target_h };
-    if (src_w > 0.0 && src_h > 0.0 && fabs(src_w - src_h) > 1e-3) {
+    if (isfinite(src_w) && isfinite(src_h) && src_w > 0.0 && src_h > 0.0 &&
+        fabs(src_w - src_h) > 1e-3) {
         if (src_w > src_h) {
             vp.height = target_w * (src_h / src_w);
             vp.y = (target_h - vp.height) * 0.5;
@@ -1032,7 +1038,12 @@ bool wsap_icon_cache_get_path(wsap_icon_cache *cache,
     FILE *fp = fopen(svg_path, "rb");
     uint32_t *argb = NULL;
     if (fp) {
-        if (fseek(fp, 0, SEEK_END) == 0) {
+        bool regular = true;
+#ifndef _WIN32
+        struct stat st;
+        regular = fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode);
+#endif
+        if (regular && fseek(fp, 0, SEEK_END) == 0) {
             long sz = ftell(fp);
             if (sz > 0 && sz <= 512 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
                 size_t len = (size_t)sz;

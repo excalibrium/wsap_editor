@@ -5,6 +5,7 @@
 #endif
 
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -661,6 +662,61 @@ static void test_cancel_tab_drag(void)
     test_temp_dir_remove(root);
 }
 
+static void test_extreme_coords_and_guides(void)
+{
+    test_ctx ctx = {
+        .next_hit = true,
+        .next_target = { .kind = WSAP_DND_TARGET_FLOAT },
+    };
+    wsap_dnd_callbacks cb = { .ud = &ctx, .hit_test = test_hit_cb };
+    wui_tk_surface surf = {0};
+    wui_tk_surface_init(&surf, NULL, NULL);
+    wui_tk_widget *root = wui_tk_row_new(NULL);
+    assert(root && wui_tk_surface_set_root(&surf, root));
+    wui_tk_surface_resize(&surf, wui_tk_vec2i_make(1280, 800));
+
+    wsap_dnd dnd = {0};
+    wsap_dnd_init(&dnd, &cb);
+    assert(wsap_dnd_attach_surface(&dnd, &surf));
+    wsap_dnd_set_theme(&dnd, wsap_theme_at(0), NULL);
+
+    /* Extreme pointer deltas must not overflow signed distance arithmetic. */
+    wsap_dnd_payload p = {
+        .kind = WSAP_DND_DOCK_PANEL,
+        .label = "Git",
+        .dock_panel_id = 1,
+        .src_dock = 0,
+        .dock_area = wui_tk_rect2i_make(0, 0, 1280, 800),
+    };
+    wsap_dnd_begin_candidate(&dnd, &p, wui_tk_vec2i_make(INT32_MIN, INT32_MIN),
+                             wui_tk_rect2i_make(0, 0, 40, 24));
+    assert(wsap_dnd_pointer_move(&dnd, wui_tk_vec2i_make(INT32_MAX, INT32_MAX), 10u));
+    assert(wsap_dnd_is_active(&dnd));
+    assert(wsap_dnd_active_payload(&dnd)->kind == WSAP_DND_DOCK_PANEL);
+    assert(wsap_dnd_active_target(&dnd)->kind == WSAP_DND_TARGET_FLOAT);
+    assert(strcmp(wsap_dnd_target_badge(WSAP_DND_TARGET_FLOAT), "Float") == 0);
+
+    assert(wui_tk_rect2i_is_empty(wsap_dnd_guide_rect(p.dock_area, -1, false, 1.0f)));
+    assert(wui_tk_rect2i_is_empty(wsap_dnd_guide_rect(p.dock_area, 5, false, 1.0f)));
+    assert(wui_tk_rect2i_is_empty(wsap_dnd_guide_rect((wui_tk_rect2i){0}, 0, false, 1.0f)));
+    for (int edge = 0; edge <= 4; edge++) {
+        assert(!wui_tk_rect2i_is_empty(wsap_dnd_guide_rect(p.dock_area, edge, false, 1.0f)));
+        if (edge < 4) {
+            assert(!wui_tk_rect2i_is_empty(wsap_dnd_guide_rect(p.dock_area, edge, true, 1.0f)));
+        }
+    }
+
+    wui_tk_surface_tick(&surf, 200u);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surf, &scene) == WUI_TK_OK);
+    assert(scene.op_count > 0u);
+    wui_tk_scene_destroy(&scene);
+
+    wsap_dnd_destroy(&dnd);
+    assert(wui_tk_surface_finish(&surf));
+    wui_tk_widget_destroy(root);
+}
+
 int main(void)
 {
     test_pane_zones();
@@ -671,6 +727,7 @@ int main(void)
     test_dock_panel_header_dnd();
     test_ghost_cache_and_utf8_truncation();
     test_cancel_tab_drag();
+    test_extreme_coords_and_guides();
     printf("ui_dnd_test: PASS\n");
     return 0;
 }
