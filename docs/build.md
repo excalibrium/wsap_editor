@@ -12,15 +12,7 @@ meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
-After the `wui_tk` pin changes, run `meson subprojects update wui_tk` from `wsap_editor` and rebuild. If `subprojects/wui_tk` is a symlink to a local checkout, update that checkout directly instead.
-
-On a fresh wrap download, Meson applies the Core Text stem patch ([`wui_tk-coretext-stems.patch`](../subprojects/packagefiles/wui_tk-coretext-stems.patch)) for 1× macOS displays. To apply that patch to an existing checkout at the pinned revision, run these commands from `wsap_editor` and rebuild (when `subprojects/wui_tk` is a symlink, these commands update the linked checkout):
-
-```sh
-patch="$PWD/subprojects/packagefiles/wui_tk-coretext-stems.patch"
-git -C subprojects/wui_tk apply --reverse --check --quiet "$patch" ||
-    git -C subprojects/wui_tk apply "$patch"
-```
+After a pin in `subprojects/*.wrap` changes, run `meson subprojects update --reset` from `wsap_editor` and rebuild. The `--reset` option is required: Meson stashes local changes in a subproject before it checks out the new revision, and only `--reset` restores the build files from `subprojects/packagefiles`. Without them, configuration stops with `Subproject exists but has no meson.build file`. If `subprojects/wui_tk` is a symlink to a local checkout, update that checkout directly instead.
 
 ## Local dependencies without downloads
 

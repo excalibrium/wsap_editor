@@ -1,8 +1,7 @@
 [wrap-git]
 url = https://github.com/wenekar/wui_tk.git
-revision = 40e96118c909fbbe916ed8436f703c2783f13a9c
+revision = aa87c2953f0eb37b73aedb092ba0b90402d7cd27
 depth = 1
-diff_files = wui_tk-coretext-stems.patch
 
 [provide]
 dependency_names = wui_tk, wui_tk-base, wui_tk-scene, wui_tk-font, wui_tk-render, wui_tk-ui, wui_tk-host-common, wui_tk-host-yasl
