@@ -3506,6 +3506,7 @@ static void init_terminal_view(wsap_ide *ide, wsap_terminal_view *view, struct w
 
 static wsap_tab *open_terminal_tab_spec(wsap_ide *ide, const char *cmd,
                                         const char *const *argv,
+                                        const char *const *env,
                                         const char *title, const char *cwd)
 {
     if (!ide || !ide->active_pane) return NULL;
@@ -3515,8 +3516,12 @@ static wsap_tab *open_terminal_tab_spec(wsap_ide *ide, const char *cmd,
     tab->title = strdup(title && title[0] ? title : "Terminal");
     if (!cwd && ide->project && wsap_project_root_count(ide->project))
         cwd = wsap_project_root_path(ide->project, 0u);
-    tab->term = argv ? wsap_term_create_program(100, 28, cwd, tab->title, argv, NULL)
-                     : wsap_term_create(100, 28, cwd, cmd, tab->title);
+    if (argv)
+        tab->term = wsap_term_create_program(100, 28, cwd, tab->title, argv, env);
+    else if (env)
+        tab->term = wsap_term_create_shell(100, 28, cwd, cmd, tab->title, env);
+    else
+        tab->term = wsap_term_create(100, 28, cwd, cmd, tab->title);
     if (!tab->term) {
         tab_destroy(tab);
         return NULL;
@@ -3535,7 +3540,7 @@ static wsap_tab *open_terminal_tab_spec(wsap_ide *ide, const char *cmd,
 static wsap_tab *open_terminal_tab_at(wsap_ide *ide, const char *cmd, const char *title,
                                       const char *cwd)
 {
-    return open_terminal_tab_spec(ide, cmd, NULL, title, cwd);
+    return open_terminal_tab_spec(ide, cmd, NULL, NULL, title, cwd);
 }
 
 wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char *title)
@@ -7531,12 +7536,12 @@ static bool task_command_valid(const char *command)
 
 #ifndef _WIN32
 /* Returns the owned absolute executable path for a task command. */
-static char *task_program_path(const char *program, const char *cwd)
+static char *task_program_path(const char *program, const char *cwd, const char *path)
 {
     char *resolved = cwd && task_has_path_separator(program)
                          ? wsap_project_resolve_path(cwd, program)
                          : NULL;
-    char *found = wsap_find_program(resolved ? resolved : program, NULL);
+    char *found = wsap_find_program(resolved ? resolved : program, path);
     free(resolved);
     if (!found) return NULL;
     if (found[0] == '/') return found;
@@ -7570,13 +7575,13 @@ static char *task_program_path(const char *program, const char *cwd)
     return absolute;
 }
 
-static bool task_resolve_program(const char *command, const char *cwd,
+static bool task_resolve_program(const char *command, const char *cwd, const char *path,
                                  char **out_program, bool *out_shell)
 {
     *out_program = NULL;
     *out_shell = false;
     if (!task_command_valid(command)) return false;
-    *out_program = task_program_path(command, cwd);
+    *out_program = task_program_path(command, cwd, path);
     return *out_program != NULL;
 }
 #else
@@ -7723,7 +7728,7 @@ static bool task_resolve_bare(const char *command, const char *path,
     return false;
 }
 
-static bool task_resolve_program(const char *command, const char *cwd,
+static bool task_resolve_program(const char *command, const char *cwd, const char *path,
                                  char **out_program, bool *out_shell)
 {
     *out_program = NULL;
@@ -7737,7 +7742,7 @@ static bool task_resolve_program(const char *command, const char *cwd,
         program = strdup(command);
         if (!program) return false;
         kind = TASK_PROGRAM_SHELL;
-    } else if (!task_resolve_bare(command, getenv("PATH"), &program, &kind)) {
+    } else if (!task_resolve_bare(command, path, &program, &kind)) {
         return false;
     }
     *out_program = program;
@@ -7869,6 +7874,62 @@ static char *task_build_cmd_line(const char *command, const wsap_task *task)
 }
 #endif
 
+static void task_free_env(char **env)
+{
+    if (!env) return;
+    for (size_t i = 0u; env[i]; ++i) free(env[i]);
+    free(env);
+}
+
+typedef enum task_env_result {
+    TASK_ENV_OK = 0,
+    TASK_ENV_INVALID,
+    TASK_ENV_ERROR,
+} task_env_result;
+
+/* Builds the owned KEY=VALUE environment for a task. Sets *out to NULL when empty. */
+static task_env_result task_build_env(const wsap_task *task, char ***out,
+                                      const char **bad_key)
+{
+    *out = NULL;
+    if (bad_key) *bad_key = NULL;
+    if (!task || !task->env_count) return TASK_ENV_OK;
+    if (task->env_count > (SIZE_MAX / sizeof(char *)) - 1u) return TASK_ENV_ERROR;
+    char **env = calloc(task->env_count + 1u, sizeof(*env));
+    if (!env) return TASK_ENV_ERROR;
+    for (size_t i = 0u; i < task->env_count; ++i) {
+        const wsap_task_env *pair = &task->env[i];
+        if (!pair->key || !pair->key[0] || strchr(pair->key, '=') || !pair->value) {
+            if (bad_key && pair->key && pair->key[0]) *bad_key = pair->key;
+            task_free_env(env);
+            return TASK_ENV_INVALID;
+        }
+        size_t size = strlen(pair->key) + strlen(pair->value) + 2u;
+        env[i] = malloc(size);
+        if (!env[i]) {
+            task_free_env(env);
+            return TASK_ENV_ERROR;
+        }
+        snprintf(env[i], size, "%s=%s", pair->key, pair->value);
+    }
+    *out = env;
+    return TASK_ENV_OK;
+}
+
+/* Returns the PATH override from env, matching the child launcher's rules. */
+static const char *task_env_path(char *const *env)
+{
+    const char *path = NULL;
+    for (size_t i = 0u; env && env[i]; ++i) {
+#ifdef _WIN32
+        if (!_strnicmp(env[i], "PATH=", 5)) path = env[i] + 5;
+#else
+        if (!strncmp(env[i], "PATH=", 5)) path = env[i] + 5;
+#endif
+    }
+    return path;
+}
+
 /* Returns an owned NULL-terminated argv borrowing task's argument strings. */
 static const char **task_build_argv(const wsap_task *task, const char *program)
 {
@@ -7917,15 +7978,37 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
         const char *cwd = task->cwd;
         if (!cwd && ide->project && wsap_project_root_count(ide->project))
             cwd = wsap_project_root_path(ide->project, 0u);
+        char **env = NULL;
+        const char *bad_key = NULL;
+        task_env_result env_result = task_build_env(task, &env, &bad_key);
+        if (env_result != TASK_ENV_OK) {
+            if (env_result == TASK_ENV_INVALID) {
+                char message[256];
+                if (bad_key) {
+                    snprintf(message, sizeof(message),
+                             "Invalid task environment variable \"%.120s\"", bad_key);
+                } else {
+                    snprintf(message, sizeof(message),
+                             "Invalid task environment variable name");
+                }
+                wsap_ide_show_toast(ide, message, NULL);
+            } else {
+                wsap_ide_show_toast(ide, "Could not start the task", NULL);
+            }
+            return false;
+        }
         if (ide->headless) {
+            task_free_env(env);
             wsap_ide_show_toast(ide, title, NULL);
         } else {
             char *program = NULL;
             bool shell = false;
-            if (!task_resolve_program(command, cwd, &program, &shell)) {
+            if (!task_resolve_program(command, cwd, task_env_path(env),
+                                      &program, &shell)) {
                 char message[256];
                 snprintf(message, sizeof(message), "Task program \"%.160s\" not found", command);
                 wsap_ide_show_toast(ide, message, NULL);
+                task_free_env(env);
                 return false;
             }
 #ifdef _WIN32
@@ -7934,10 +8017,14 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
                 free(program);
                 if (!cmdline) {
                     wsap_ide_show_toast(ide, "Could not start the task", NULL);
+                    task_free_env(env);
                     return false;
                 }
-                wsap_tab *opened = open_terminal_tab_spec(ide, cmdline, NULL, title, cwd);
+                wsap_tab *opened = open_terminal_tab_spec(ide, cmdline, NULL,
+                                                          (const char *const *)env,
+                                                          title, cwd);
                 free(cmdline);
+                task_free_env(env);
                 if (!opened) {
                     wsap_ide_show_toast(ide, "Could not start the task", NULL);
                     return false;
@@ -7947,14 +8034,17 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
             {
                 const char **argv = task_build_argv(task, program);
                 if (!argv ||
-                    !open_terminal_tab_spec(ide, NULL, argv, title, cwd)) {
+                    !open_terminal_tab_spec(ide, NULL, argv,
+                                            (const char *const *)env, title, cwd)) {
                     wsap_ide_show_toast(ide, "Could not start the task", NULL);
                     free(argv);
                     free(program);
+                    task_free_env(env);
                     return false;
                 }
                 free(argv);
                 free(program);
+                task_free_env(env);
             }
         }
     }

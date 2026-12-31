@@ -114,6 +114,11 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
 struct wsap_term *wsap_term_create_program(int cols, int rows, const char *cwd, const char *title,
                                            const char *const *argv, const char *const *env);
 
+/* Runs cmd through the platform shell with optional KEY=VALUE environment
+ * overrides. Returns NULL if the terminal cannot start. */
+struct wsap_term *wsap_term_create_shell(int cols, int rows, const char *cwd, const char *cmd,
+                                         const char *title, const char *const *env);
+
 /* Terminates the PTY child, releases wsap_vtcore and snapshot state, and frees
  * t. Passing NULL is safe. */
 void wsap_term_destroy(struct wsap_term *t);
