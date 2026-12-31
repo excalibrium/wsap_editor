@@ -1,0 +1,952 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#else
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "ide/task/tasks.h"
+#include "ide/process/subprocess.h"
+#include "platform/program.h"
+#include "ide/project.h"
+#include "ide/settings.h"
+
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <yyjson.h>
+
+#define WSAP_TASKS_MAX_FILE_BYTES (16u * 1024u * 1024u)
+#define WSAP_NB_MAX_FILE_BYTES (64u * 1024u * 1024u)
+#define WSAP_NB_MAX_RX_BYTES (32u * 1024u * 1024u)
+
+static char *dup_str(const char *src)
+{
+    if (!src)
+        src = "";
+    size_t len = strlen(src);
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    memcpy(out, src, len + 1);
+    return out;
+}
+
+static char *read_entire_file(const char *path, size_t *out_len, size_t max_bytes)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return NULL;
+    struct stat st;
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uintmax_t)st.st_size > (uintmax_t)max_bytes) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz + 1u);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t got = sz > 0u ? fread(buf, 1u, sz, fp) : 0u;
+    bool err = ferror(fp) != 0;
+    fclose(fp);
+    if (err || got != sz) {
+        free(buf);
+        return NULL;
+    }
+    buf[got] = '\0';
+    if (out_len)
+        *out_len = got;
+    return buf;
+}
+
+static int clamp_json_int(yyjson_val *val, int fallback)
+{
+    if (yyjson_is_uint(val)) {
+        uint64_t u = yyjson_get_uint(val);
+        return (u > (uint64_t)INT_MAX) ? INT_MAX : (int)u;
+    }
+    if (yyjson_is_sint(val)) {
+        int64_t v = yyjson_get_sint(val);
+        if (v < (int64_t)INT_MIN)
+            return INT_MIN;
+        if (v > (int64_t)INT_MAX)
+            return INT_MAX;
+        return (int)v;
+    }
+    return fallback;
+}
+
+static int next_exec_count_step(wsap_notebook *nb)
+{
+    int cur = nb->next_exec_count;
+    if (nb->next_exec_count < INT_MAX)
+        nb->next_exec_count++;
+    return cur;
+}
+
+void wsap_tasks_init(wsap_task_list *list)
+{
+    if (!list)
+        return;
+    memset(list, 0, sizeof(*list));
+    list->last_index = SIZE_MAX;
+}
+
+static void free_task(wsap_task *t)
+{
+    free(t->label);
+    free(t->command);
+    for (size_t i = 0; i < t->arg_count; i++)
+        free(t->args[i]);
+    free(t->args);
+    free(t->cwd);
+    for (size_t i = 0; i < t->env_count; i++) {
+        free(t->env[i].key);
+        free(t->env[i].value);
+    }
+    free(t->env);
+    memset(t, 0, sizeof(*t));
+}
+
+void wsap_tasks_free(wsap_task_list *list)
+{
+    if (!list)
+        return;
+    for (size_t i = 0; i < list->count; i++)
+        free_task(&list->items[i]);
+    free(list->items);
+    wsap_tasks_init(list);
+}
+
+static bool append_task(wsap_task_list *list, const wsap_task *task)
+{
+    if (list->count == list->cap) {
+        if (list->cap > SIZE_MAX / 2u / sizeof(*list->items))
+            return false;
+        size_t next_cap = list->cap ? list->cap * 2u : 8u;
+        wsap_task *next = realloc(list->items, next_cap * sizeof(*next));
+        if (!next)
+            return false;
+        list->items = next;
+        list->cap = next_cap;
+    }
+    list->items[list->count++] = *task;
+    return true;
+}
+
+static bool load_tasks_file(wsap_task_list *list, const char *path, const char *workspace_root)
+{
+    if (!list || !path)
+        return false;
+    size_t len = 0;
+    char *raw = read_entire_file(path, &len, WSAP_TASKS_MAX_FILE_BYTES);
+    if (!raw)
+        return false;
+
+    yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS |
+                             YYJSON_READ_ALLOW_TRAILING_COMMAS |
+                             YYJSON_READ_ALLOW_BOM;
+    yyjson_doc *doc = yyjson_read(raw, len, flags);
+    free(raw);
+    if (!doc)
+        return false;
+
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *arr = yyjson_is_arr(root) ? root : yyjson_obj_get(root, "tasks");
+    if (!yyjson_is_arr(arr)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+
+    size_t idx, max;
+    yyjson_val *val;
+    yyjson_arr_foreach(arr, idx, max, val) {
+        if (!yyjson_is_obj(val))
+            continue;
+        yyjson_val *cmd = yyjson_obj_get(val, "command");
+        if (!yyjson_is_str(cmd))
+            continue;
+        wsap_task task = { 0 };
+        yyjson_val *label = yyjson_obj_get(val, "label");
+        task.label = dup_str(yyjson_is_str(label) ? yyjson_get_str(label) : yyjson_get_str(cmd));
+        task.command = dup_str(yyjson_get_str(cmd));
+        const char *matcher = yyjson_get_str(yyjson_obj_get(val, "problem_matcher"));
+        if (!matcher) matcher = yyjson_get_str(yyjson_obj_get(val, "problemMatcher"));
+        task.report_problems = matcher && (!strcmp(matcher, "file:line") || !strcmp(matcher, "$gcc"));
+        const char *cwd = yyjson_get_str(yyjson_obj_get(val, "cwd"));
+        if (cwd || workspace_root) {
+            task.cwd = wsap_project_resolve_path(workspace_root, cwd);
+            if (!task.cwd) {
+                free_task(&task);
+                yyjson_doc_free(doc);
+                return false;
+            }
+        }
+
+        yyjson_val *args = yyjson_obj_get(val, "args");
+        if (yyjson_is_arr(args)) {
+            size_t ac = yyjson_arr_size(args);
+            if (ac > 0) {
+                task.args = calloc(ac, sizeof(*task.args));
+                if (!task.args) {
+                    free_task(&task);
+                    yyjson_doc_free(doc);
+                    return false;
+                }
+                size_t ai, amax;
+                yyjson_val *av;
+                yyjson_arr_foreach(args, ai, amax, av) {
+                    if (yyjson_is_str(av)) {
+                        char *copy = dup_str(yyjson_get_str(av));
+                        if (!copy) {
+                            free_task(&task);
+                            yyjson_doc_free(doc);
+                            return false;
+                        }
+                        task.args[task.arg_count++] = copy;
+                    }
+                }
+            }
+        }
+
+        yyjson_val *env = yyjson_obj_get(val, "env");
+        if (yyjson_is_obj(env)) {
+            size_t ec = yyjson_obj_size(env);
+            if (ec > 0) {
+                task.env = calloc(ec, sizeof(*task.env));
+                if (!task.env) {
+                    free_task(&task);
+                    yyjson_doc_free(doc);
+                    return false;
+                }
+                yyjson_obj_iter iter;
+                yyjson_obj_iter_init(env, &iter);
+                yyjson_val *k;
+                while ((k = yyjson_obj_iter_next(&iter)) != NULL) {
+                    yyjson_val *v = yyjson_obj_iter_get_val(k);
+                    if (!yyjson_is_str(v))
+                        continue;
+                    char *kdup = dup_str(yyjson_get_str(k));
+                    char *vdup = dup_str(yyjson_get_str(v));
+                    if (!kdup || !vdup) {
+                        free(kdup);
+                        free(vdup);
+                        free_task(&task);
+                        yyjson_doc_free(doc);
+                        return false;
+                    }
+                    task.env[task.env_count].key = kdup;
+                    task.env[task.env_count].value = vdup;
+                    task.env_count++;
+                }
+            }
+        }
+
+        if (!task.label || !task.command || !append_task(list, &task)) {
+            free_task(&task);
+            yyjson_doc_free(doc);
+            return false;
+        }
+    }
+
+    yyjson_doc_free(doc);
+    return true;
+}
+
+bool wsap_tasks_load_file(wsap_task_list *list, const char *path)
+{
+    return load_tasks_file(list, path, NULL);
+}
+
+bool wsap_tasks_load_root(wsap_task_list *list, const char *root)
+{
+    if (!list || !root || !root[0]) return false;
+    char *path = wsap_project_resolve_path(root, ".zed/tasks.json");
+    bool loaded = load_tasks_file(list, path, root);
+    free(path);
+    return loaded;
+}
+
+bool wsap_tasks_load_workspace(wsap_task_list *list, const char *workspace_root)
+{
+    if (!list) return false;
+    bool loaded = wsap_tasks_load_root(list, workspace_root);
+    char *path = wsap_settings_tasks_path();
+    bool user = wsap_tasks_load_file(list, path);
+    free(path);
+    return loaded || user;
+}
+
+size_t wsap_tasks_last_index(const wsap_task_list *list)
+{
+    return list ? list->last_index : SIZE_MAX;
+}
+
+bool wsap_tasks_set_last_index(wsap_task_list *list, size_t index)
+{
+    if (!list || index >= list->count)
+        return false;
+    list->last_index = index;
+    return true;
+}
+
+static bool append_quoted(char *buf, size_t cap, size_t *pos, const char *arg)
+{
+    bool needs_quote = (arg[0] == '\0');
+    for (const char *p = arg; *p; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+              c == '.' || c == '/' || c == ':' || c == '=' || c == '+')) {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        size_t len = strlen(arg);
+        if (*pos + len >= cap)
+            return false;
+        memcpy(buf + *pos, arg, len);
+        *pos += len;
+        buf[*pos] = '\0';
+        return true;
+    }
+    if (*pos + 1 >= cap)
+        return false;
+    buf[(*pos)++] = '\'';
+    for (const char *p = arg; *p; p++) {
+        if (*p == '\'') {
+            if (*pos + 4 >= cap)
+                return false;
+            memcpy(buf + *pos, "'\\''", 4);
+            *pos += 4;
+        } else {
+            if (*pos + 1 >= cap)
+                return false;
+            buf[(*pos)++] = *p;
+        }
+    }
+    if (*pos + 1 >= cap)
+        return false;
+    buf[(*pos)++] = '\'';
+    buf[*pos] = '\0';
+    return true;
+}
+
+bool wsap_tasks_build_cmdline(const wsap_task *task, char *buf, size_t cap)
+{
+    if (!task || !task->command || !buf || cap == 0)
+        return false;
+    size_t pos = 0;
+    buf[0] = '\0';
+    if (!append_quoted(buf, cap, &pos, task->command))
+        return false;
+    for (size_t i = 0; i < task->arg_count; i++) {
+        if (!task->args[i])
+            continue;
+        if (pos + 1 >= cap)
+            return false;
+        buf[pos++] = ' ';
+        buf[pos] = '\0';
+        if (!append_quoted(buf, cap, &pos, task->args[i]))
+            return false;
+    }
+    return true;
+}
+
+void wsap_toolchains_init(wsap_toolchain_registry *reg)
+{
+    if (reg)
+        memset(reg, 0, sizeof(*reg));
+}
+
+void wsap_toolchains_free(wsap_toolchain_registry *reg)
+{
+    if (!reg)
+        return;
+    for (size_t i = 0; i < reg->count; i++) {
+        free(reg->items[i].name);
+        free(reg->items[i].path);
+        free(reg->items[i].language);
+    }
+    free(reg->items);
+    memset(reg, 0, sizeof(*reg));
+}
+
+static bool push_toolchain(wsap_toolchain_registry *reg, const char *name,
+                           const char *path, const char *language,
+                           bool user_defined)
+{
+    if (reg->count == reg->cap) {
+        size_t next_cap = reg->cap ? reg->cap * 2 : 16;
+        wsap_toolchain *next = realloc(reg->items, next_cap * sizeof(*next));
+        if (!next)
+            return false;
+        reg->items = next;
+        reg->cap = next_cap;
+    }
+    wsap_toolchain *tc = &reg->items[reg->count];
+    tc->name = dup_str(name);
+    tc->path = dup_str(path);
+    tc->language = dup_str(language ? language : "");
+    tc->user_defined = user_defined;
+    if (!tc->name || !tc->path || !tc->language) {
+        free(tc->name);
+        free(tc->path);
+        free(tc->language);
+        return false;
+    }
+    reg->count++;
+    return true;
+}
+
+size_t wsap_toolchains_detect(wsap_toolchain_registry *reg)
+{
+    if (!reg)
+        return 0;
+    static const struct {
+        const char *name;
+        const char *lang;
+    } k_defaults[] = {
+        { WSAP_PYTHON_EXE, "python" },
+#ifdef _WIN32
+        { "cl", "c" },
+#endif
+        { "cc", "c" },
+        { "clang", "c" },
+        { "rustc", "rust" },
+        { "cargo", "rust" },
+        { "go", "go" },
+        { "node", "javascript" },
+        { "lua", "lua" },
+        { "zig", "zig" },
+    };
+    size_t added = 0;
+    for (size_t i = 0; i < sizeof(k_defaults) / sizeof(k_defaults[0]); i++) {
+        char *resolved = wsap_find_program(k_defaults[i].name, NULL);
+        if (!resolved)
+            continue;
+        if (push_toolchain(reg, k_defaults[i].name, resolved, k_defaults[i].lang, false))
+            added++;
+        free(resolved);
+    }
+    return added;
+}
+
+bool wsap_toolchains_add(wsap_toolchain_registry *reg, const char *name,
+                         const char *path, const char *language)
+{
+    if (!reg || !name || !name[0] || !path || !path[0])
+        return false;
+    return push_toolchain(reg, name, path, language, true);
+}
+
+const wsap_toolchain *wsap_toolchains_find(const wsap_toolchain_registry *reg,
+                                           const char *name)
+{
+    if (!reg || !name)
+        return NULL;
+    for (size_t i = 0; i < reg->count; i++) {
+        if (strcmp(reg->items[i].name, name) == 0)
+            return &reg->items[i];
+    }
+    return NULL;
+}
+
+void wsap_notebook_init(wsap_notebook *nb)
+{
+    if (!nb)
+        return;
+    memset(nb, 0, sizeof(*nb));
+    nb->nbformat = 4;
+    nb->nbformat_minor = 5;
+    nb->next_exec_count = 1;
+    nb->kernel_name = dup_str("python3");
+    nb->language = dup_str("python");
+}
+
+static void free_cell(wsap_notebook_cell *c)
+{
+    free(c->source);
+    free(c->outputs_text);
+    memset(c, 0, sizeof(*c));
+}
+
+void wsap_notebook_free(wsap_notebook *nb)
+{
+    if (!nb)
+        return;
+    wsap_kernel_free(nb->kernel);
+    for (size_t i = 0; i < nb->cell_count; i++)
+        free_cell(&nb->cells[i]);
+    free(nb->cells);
+    free(nb->kernel_name);
+    free(nb->language);
+    memset(nb, 0, sizeof(*nb));
+}
+
+static char *join_json_text(yyjson_val *val)
+{
+    if (!val)
+        return dup_str("");
+    if (yyjson_is_str(val))
+        return dup_str(yyjson_get_str(val));
+    if (!yyjson_is_arr(val))
+        return dup_str("");
+    size_t total = 0;
+    size_t idx, max;
+    yyjson_val *line;
+    yyjson_arr_foreach(val, idx, max, line) {
+        if (yyjson_is_str(line)) {
+            size_t l = yyjson_get_len(line);
+            if (l > SIZE_MAX - 1u - total)
+                return NULL;
+            total += l;
+        }
+    }
+    char *out = malloc(total + 1u);
+    if (!out)
+        return NULL;
+    size_t pos = 0;
+    yyjson_arr_foreach(val, idx, max, line) {
+        if (yyjson_is_str(line)) {
+            size_t l = yyjson_get_len(line);
+            if (l > 0u)
+                memcpy(out + pos, yyjson_get_str(line), l);
+            pos += l;
+        }
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+static bool append_text_buf(char **dst, size_t *len, size_t *cap,
+                            const char *src, size_t slen)
+{
+    if (!src || slen == 0u)
+        return true;
+    if (slen > WSAP_NB_MAX_RX_BYTES || *len > WSAP_NB_MAX_RX_BYTES - slen)
+        return false;
+    size_t need = *len + slen + 1u;
+    if (need > *cap) {
+        size_t next_cap = *cap ? *cap : 256u;
+        while (next_cap < need) {
+            if (next_cap > (WSAP_NB_MAX_RX_BYTES + 1u) / 2u) {
+                next_cap = need;
+                break;
+            }
+            next_cap *= 2u;
+        }
+        char *next = realloc(*dst, next_cap);
+        if (!next)
+            return false;
+        *dst = next;
+        *cap = next_cap;
+    }
+    memcpy(*dst + *len, src, slen);
+    *len += slen;
+    (*dst)[*len] = '\0';
+    return true;
+}
+
+static yyjson_mut_val *split_text_to_json_lines(yyjson_mut_doc *mdoc, const char *text)
+{
+    yyjson_mut_val *arr = yyjson_mut_arr(mdoc);
+    if (!arr)
+        return NULL;
+    if (!text || !text[0])
+        return arr;
+    const char *p = text;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p + 1) : strlen(p);
+        yyjson_mut_arr_add_val(arr, yyjson_mut_strncpy(mdoc, p, len));
+        p += len;
+    }
+    return arr;
+}
+
+bool wsap_notebook_load(wsap_notebook *nb, const char *path)
+{
+    if (!nb || !path)
+        return false;
+    size_t len = 0;
+    char *raw = read_entire_file(path, &len, WSAP_NB_MAX_FILE_BYTES);
+    if (!raw)
+        return false;
+    yyjson_doc *doc = yyjson_read(raw, len, YYJSON_READ_ALLOW_BOM);
+    free(raw);
+    if (!doc)
+        return false;
+
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *cells = yyjson_obj_get(root, "cells");
+    if (!yyjson_is_arr(cells)) {
+        yyjson_doc_free(doc);
+        return false;
+    }
+
+    wsap_notebook loaded;
+    wsap_notebook_init(&loaded);
+    yyjson_val *fmt = yyjson_obj_get(root, "nbformat");
+    yyjson_val *fmt_minor = yyjson_obj_get(root, "nbformat_minor");
+    loaded.nbformat = clamp_json_int(fmt, loaded.nbformat);
+    loaded.nbformat_minor = clamp_json_int(fmt_minor, loaded.nbformat_minor);
+
+    yyjson_val *meta = yyjson_obj_get(root, "metadata");
+    if (yyjson_is_obj(meta)) {
+        yyjson_val *ks = yyjson_obj_get(meta, "kernelspec");
+        yyjson_val *kn = yyjson_is_obj(ks) ? yyjson_obj_get(ks, "name") : NULL;
+        if (yyjson_is_str(kn)) {
+            free(loaded.kernel_name);
+            loaded.kernel_name = dup_str(yyjson_get_str(kn));
+        }
+        yyjson_val *li = yyjson_obj_get(meta, "language_info");
+        yyjson_val *ln = yyjson_is_obj(li) ? yyjson_obj_get(li, "name") : NULL;
+        if (yyjson_is_str(ln)) {
+            free(loaded.language);
+            loaded.language = dup_str(yyjson_get_str(ln));
+        }
+    }
+
+    int max_exec = 0;
+    size_t idx, max;
+    yyjson_val *cv;
+    yyjson_arr_foreach(cells, idx, max, cv) {
+        if (!yyjson_is_obj(cv))
+            continue;
+        yyjson_val *ct = yyjson_obj_get(cv, "cell_type");
+        const char *ctype = yyjson_is_str(ct) ? yyjson_get_str(ct) : "code";
+        wsap_cell_kind kind = (strcmp(ctype, "markdown") == 0)
+            ? WSAP_CELL_MARKDOWN
+            : WSAP_CELL_CODE;
+        char *src = join_json_text(yyjson_obj_get(cv, "source"));
+        if (!wsap_notebook_add_cell(&loaded, kind, loaded.cell_count, src ? src : "")) {
+            free(src);
+            wsap_notebook_free(&loaded);
+            yyjson_doc_free(doc);
+            return false;
+        }
+        free(src);
+        wsap_notebook_cell *cell = &loaded.cells[loaded.cell_count - 1];
+        yyjson_val *ec = yyjson_obj_get(cv, "execution_count");
+        if (yyjson_is_int(ec)) {
+            cell->execution_count = clamp_json_int(ec, -1);
+            if (cell->execution_count > max_exec)
+                max_exec = cell->execution_count;
+        } else {
+            cell->execution_count = -1;
+        }
+
+        yyjson_val *outputs = yyjson_obj_get(cv, "outputs");
+        if (yyjson_is_arr(outputs)) {
+            char *obuf = NULL;
+            size_t olen = 0;
+            size_t ocap = 0;
+            size_t oi, omax;
+            yyjson_val *ov;
+            yyjson_arr_foreach(outputs, oi, omax, ov) {
+                if (!yyjson_is_obj(ov))
+                    continue;
+                yyjson_val *otype = yyjson_obj_get(ov, "output_type");
+                const char *ot = yyjson_is_str(otype) ? yyjson_get_str(otype) : "";
+                if (strcmp(ot, "stream") == 0) {
+                    char *t = join_json_text(yyjson_obj_get(ov, "text"));
+                    if (t) {
+                        (void)append_text_buf(&obuf, &olen, &ocap, t, strlen(t));
+                        free(t);
+                    }
+                } else if (strcmp(ot, "execute_result") == 0 ||
+                           strcmp(ot, "display_data") == 0) {
+                    yyjson_val *data = yyjson_obj_get(ov, "data");
+                    char *t = yyjson_is_obj(data)
+                        ? join_json_text(yyjson_obj_get(data, "text/plain"))
+                        : NULL;
+                    if (t) {
+                        (void)append_text_buf(&obuf, &olen, &ocap, t, strlen(t));
+                        free(t);
+                    }
+                } else if (strcmp(ot, "error") == 0) {
+                    yyjson_val *ename = yyjson_obj_get(ov, "ename");
+                    yyjson_val *evalue = yyjson_obj_get(ov, "evalue");
+                    if (yyjson_is_str(ename)) {
+                        (void)append_text_buf(&obuf, &olen, &ocap, yyjson_get_str(ename),
+                                              yyjson_get_len(ename));
+                        (void)append_text_buf(&obuf, &olen, &ocap, ": ", 2u);
+                    }
+                    if (yyjson_is_str(evalue)) {
+                        (void)append_text_buf(&obuf, &olen, &ocap, yyjson_get_str(evalue),
+                                              yyjson_get_len(evalue));
+                        (void)append_text_buf(&obuf, &olen, &ocap, "\n", 1u);
+                    }
+                }
+            }
+            free(cell->outputs_text);
+            cell->outputs_text = obuf ? obuf : dup_str("");
+        }
+    }
+
+    loaded.active_cell = 0;
+    loaded.next_exec_count = (max_exec < INT_MAX) ? (max_exec + 1) : INT_MAX;
+    yyjson_doc_free(doc);
+    wsap_notebook_free(nb);
+    *nb = loaded;
+    return true;
+}
+
+bool wsap_notebook_save(const wsap_notebook *nb, const char *path)
+{
+    if (!nb || !path)
+        return false;
+    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
+    if (!mdoc)
+        return false;
+    yyjson_mut_val *root = yyjson_mut_obj(mdoc);
+    yyjson_mut_doc_set_root(mdoc, root);
+
+    yyjson_mut_obj_add_int(mdoc, root, "nbformat", nb->nbformat ? nb->nbformat : 4);
+    yyjson_mut_obj_add_int(mdoc, root, "nbformat_minor",
+                           nb->nbformat_minor ? nb->nbformat_minor : 5);
+
+    yyjson_mut_val *meta = yyjson_mut_obj(mdoc);
+    yyjson_mut_val *ks = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_strcpy(mdoc, ks, "name", nb->kernel_name ? nb->kernel_name : "python3");
+    yyjson_mut_obj_add_val(mdoc, meta, "kernelspec", ks);
+    yyjson_mut_val *li = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_strcpy(mdoc, li, "name", nb->language ? nb->language : "python");
+    yyjson_mut_obj_add_val(mdoc, meta, "language_info", li);
+    yyjson_mut_obj_add_val(mdoc, root, "metadata", meta);
+
+    yyjson_mut_val *cells = yyjson_mut_arr(mdoc);
+    for (size_t i = 0; i < nb->cell_count; i++) {
+        const wsap_notebook_cell *c = &nb->cells[i];
+        yyjson_mut_val *co = yyjson_mut_obj(mdoc);
+        yyjson_mut_obj_add_strcpy(mdoc, co, "cell_type",
+                                  c->kind == WSAP_CELL_MARKDOWN ? "markdown" : "code");
+        yyjson_mut_obj_add_val(mdoc, co, "metadata", yyjson_mut_obj(mdoc));
+        yyjson_mut_obj_add_val(mdoc, co, "source",
+                               split_text_to_json_lines(mdoc, c->source));
+        if (c->kind == WSAP_CELL_CODE) {
+            if (c->execution_count >= 0)
+                yyjson_mut_obj_add_int(mdoc, co, "execution_count", c->execution_count);
+            else
+                yyjson_mut_obj_add_null(mdoc, co, "execution_count");
+            yyjson_mut_val *outputs = yyjson_mut_arr(mdoc);
+            if (c->outputs_text && c->outputs_text[0]) {
+                yyjson_mut_val *out = yyjson_mut_obj(mdoc);
+                yyjson_mut_obj_add_strcpy(mdoc, out, "output_type", "stream");
+                yyjson_mut_obj_add_strcpy(mdoc, out, "name", "stdout");
+                yyjson_mut_obj_add_val(mdoc, out, "text",
+                                       split_text_to_json_lines(mdoc, c->outputs_text));
+                yyjson_mut_arr_add_val(outputs, out);
+            }
+            yyjson_mut_obj_add_val(mdoc, co, "outputs", outputs);
+        }
+        yyjson_mut_arr_add_val(cells, co);
+    }
+    yyjson_mut_obj_add_val(mdoc, root, "cells", cells);
+
+    bool ok = yyjson_mut_write_file(path, mdoc, YYJSON_WRITE_PRETTY, NULL, NULL);
+    yyjson_mut_doc_free(mdoc);
+    return ok;
+}
+
+bool wsap_notebook_add_cell(wsap_notebook *nb, wsap_cell_kind kind,
+                            size_t index, const char *source)
+{
+    if (!nb)
+        return false;
+    if (nb->cell_count == nb->cell_cap) {
+        size_t next_cap = nb->cell_cap ? nb->cell_cap * 2 : 8;
+        wsap_notebook_cell *next = realloc(nb->cells, next_cap * sizeof(*next));
+        if (!next)
+            return false;
+        nb->cells = next;
+        nb->cell_cap = next_cap;
+    }
+    if (index > nb->cell_count)
+        index = nb->cell_count;
+    char *src = dup_str(source ? source : "");
+    char *out = dup_str("");
+    if (!src || !out) {
+        free(src);
+        free(out);
+        return false;
+    }
+    if (index < nb->cell_count) {
+        memmove(&nb->cells[index + 1], &nb->cells[index],
+                (nb->cell_count - index) * sizeof(nb->cells[0]));
+    }
+    nb->cells[index].kind = kind;
+    nb->cells[index].source = src;
+    nb->cells[index].outputs_text = out;
+    nb->cells[index].execution_count = -1;
+    nb->cell_count++;
+    nb->active_cell = index;
+    return true;
+}
+
+bool wsap_notebook_delete_cell(wsap_notebook *nb, size_t index)
+{
+    if (!nb || index >= nb->cell_count)
+        return false;
+    free_cell(&nb->cells[index]);
+    if (index + 1 < nb->cell_count) {
+        memmove(&nb->cells[index], &nb->cells[index + 1],
+                (nb->cell_count - index - 1) * sizeof(nb->cells[0]));
+    }
+    nb->cell_count--;
+    if (nb->active_cell >= nb->cell_count)
+        nb->active_cell = nb->cell_count ? nb->cell_count - 1 : 0;
+    return true;
+}
+
+bool wsap_notebook_move_cell_up(wsap_notebook *nb, size_t index)
+{
+    if (!nb || index == 0 || index >= nb->cell_count)
+        return false;
+    wsap_notebook_cell tmp = nb->cells[index - 1];
+    nb->cells[index - 1] = nb->cells[index];
+    nb->cells[index] = tmp;
+    nb->active_cell = index - 1;
+    return true;
+}
+
+bool wsap_notebook_move_cell_down(wsap_notebook *nb, size_t index)
+{
+    if (!nb || index + 1 >= nb->cell_count)
+        return false;
+    wsap_notebook_cell tmp = nb->cells[index + 1];
+    nb->cells[index + 1] = nb->cells[index];
+    nb->cells[index] = tmp;
+    nb->active_cell = index + 1;
+    return true;
+}
+
+bool wsap_notebook_set_cell_source(wsap_notebook *nb, size_t index,
+                                   const char *source)
+{
+    if (!nb || index >= nb->cell_count)
+        return false;
+    char *copy = dup_str(source ? source : "");
+    if (!copy)
+        return false;
+    free(nb->cells[index].source);
+    nb->cells[index].source = copy;
+    return true;
+}
+
+void wsap_notebook_clear_outputs(wsap_notebook *nb)
+{
+    if (!nb)
+        return;
+    for (size_t i = 0; i < nb->cell_count; i++) {
+        free(nb->cells[i].outputs_text);
+        nb->cells[i].outputs_text = dup_str("");
+        nb->cells[i].execution_count = -1;
+    }
+}
+
+void wsap_notebook_set_command_mode(wsap_notebook *nb, bool command_mode)
+{
+    if (nb)
+        nb->command_mode = command_mode;
+}
+
+static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
+                               const char *interp)
+{
+    if (nb->kernel && (!wsap_kernel_running(nb->kernel) ||
+                       strcmp(wsap_kernel_interpreter(nb->kernel), interp))) {
+        wsap_kernel_free(nb->kernel);
+        nb->kernel = NULL;
+    }
+    if (!nb->kernel) nb->kernel = wsap_kernel_start(interp, NULL, NULL);
+    if (!nb->kernel) return -1;
+    char *output = NULL;
+    int rc = wsap_kernel_cell(nb->kernel, cell->source ? cell->source : "", &output);
+    if (!output) {
+        wsap_kernel_free(nb->kernel);
+        nb->kernel = NULL;
+        output = dup_str("Kernel exited unexpectedly\n");
+    }
+    free(cell->outputs_text);
+    cell->outputs_text = output;
+    cell->execution_count = next_exec_count_step(nb);
+    return rc;
+}
+
+static int run_cell_oneshot(wsap_notebook *nb, wsap_notebook_cell *cell,
+                            const char *interp, const char *flag)
+{
+    char *argv[] = {(char *)interp, (char *)flag, NULL};
+    const char *src = cell->source ? cell->source : "";
+    char *out;
+    int code;
+    if (!wsap_capture_cmd((struct wsap_spawn){.argv = argv, .errors = WSAP_MERGE},
+                          src, strlen(src), WSAP_NB_MAX_RX_BYTES + 1u, &out, NULL, NULL, &code))
+        return -1;
+    free(cell->outputs_text);
+    cell->outputs_text = out;
+    cell->execution_count = next_exec_count_step(nb);
+    return code;
+}
+
+bool wsap_notebook_kernel_interrupt(struct wsap_notebook *nb)
+{
+    return nb && wsap_kernel_interrupt(nb->kernel);
+}
+
+bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
+{
+    if (!nb) return false;
+    const char *interp = wsap_kernel_interpreter(nb->kernel);
+    if (!interp && (!nb->language || !strcmp(nb->language, "python"))) interp = WSAP_PYTHON_EXE;
+    wsap_notebook_kernel *next = wsap_kernel_start(interp, NULL, NULL);
+    wsap_kernel_free(nb->kernel);
+    nb->kernel = next;
+    return next != NULL;
+}
+
+bool wsap_notebook_kernel_running(const struct wsap_notebook *nb)
+{
+    return nb && wsap_kernel_running(nb->kernel);
+}
+
+int wsap_notebook_run_cell(wsap_notebook *nb, size_t index,
+                           const char *interpreter)
+{
+    if (!nb || index >= nb->cell_count)
+        return -1;
+    wsap_notebook_cell *cell = &nb->cells[index];
+    if (cell->kind != WSAP_CELL_CODE)
+        return -1;
+
+    const char *interp = interpreter;
+    const char *flag = "-s";
+    bool is_python = false;
+    if (!interp || !interp[0]) {
+        if (nb->language && (strcmp(nb->language, "sh") == 0 ||
+                             strcmp(nb->language, "bash") == 0 ||
+                             strcmp(nb->language, "shell") == 0)) {
+            interp = "/bin/sh";
+            flag = "-s";
+        } else {
+            interp = WSAP_PYTHON_EXE;
+            is_python = true;
+        }
+    } else if (strstr(interp, "python")) {
+        is_python = true;
+    }
+
+    if (is_python)
+        return run_cell_persistent(nb, cell, interp);
+    return run_cell_oneshot(nb, cell, interp, flag);
+}

@@ -3,7 +3,7 @@
 #include <wui_tk/chrome.h>
 #include <yasl/yasl.h>
 
-#include "ui/docking.h"
+#include "ui/docking/docking.h"
 #include "ui/panels.h"
 
 const char *const wsap_app_menu_names[WSAP_APP_MENU_COUNT] = {

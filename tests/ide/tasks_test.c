@@ -3,7 +3,7 @@
 #undef NDEBUG
 #endif
 
-#include "ide/tasks.h"
+#include "ide/task/tasks.h"
 #include "ide/task/launch.h"
 #include "platform/program.h"
 

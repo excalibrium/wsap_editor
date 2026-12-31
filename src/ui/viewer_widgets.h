@@ -8,9 +8,9 @@
 
 #include "ide/actions.h"
 #include "ide/git.h"
-#include "ide/tasks.h"
+#include "ide/task/tasks.h"
 #include "ide/viewers.h"
-#include "ui/theme.h"
+#include "ui/theme/theme.h"
 #include "ui/scrollbar.h"
 
 /* Preview font sizes, text layout, and scroll distances use logical pixels.

@@ -4,8 +4,8 @@
 #include <string.h>
 
 #include "editor/syntax.h"
-#include "editor/vim.h"
-#include "editor/vim_text.h"
+#include "editor/vim/vim.h"
+#include "editor/vim/text.h"
 
 static void set_doc(struct editor_document *doc, struct wsap_cursor *sel, const char *text)
 {

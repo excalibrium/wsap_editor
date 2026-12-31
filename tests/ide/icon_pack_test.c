@@ -16,7 +16,7 @@
 #include <unistd.h>
 
 #include "ide/icon_pack.h"
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 #include "../test_curl.h"
 
 #ifndef PATH_MAX

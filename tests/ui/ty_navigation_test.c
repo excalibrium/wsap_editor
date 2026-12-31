@@ -11,7 +11,7 @@
 
 #include "ide/watcher.h"
 #include "ui/dispatch.h"
-#include "ui/docking.h"
+#include "ui/docking/docking.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"

@@ -3,12 +3,12 @@
 #undef NDEBUG
 #endif
 
-#include "ide/python.h"
-#include "ide/pytest.h"
+#include "ide/python/python.h"
+#include "ide/python/pytest.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
-#include "ui/python.h"
+#include "ui/python/python.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 #include "../test_tool.h"

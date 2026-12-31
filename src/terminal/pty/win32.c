@@ -1,4 +1,4 @@
-#include "terminal/pty.h"
+#include "terminal/pty/pty.h"
 #include "platform/win32/child.h"
 #include "platform/win32/utf.h"
 

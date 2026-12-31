@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <wui_tk/font.h>
 
-#include "ui/terminal_view.h"
+#include "ui/terminal/view.h"
 
 typedef struct input_fixture {
     struct wsap_term *term;

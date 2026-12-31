@@ -29,7 +29,7 @@
 #include "ui/modals.h"
 #include "ui/review.h"
 #include "ui/symbol_picker.h"
-#include "ui/theme.h"
+#include "ui/theme/theme.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 

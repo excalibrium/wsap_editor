@@ -1,7 +1,7 @@
 #ifndef WSAP_TEST_TOOL_H
 #define WSAP_TEST_TOOL_H
 
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 
 #include <assert.h>
 #include <stdio.h>

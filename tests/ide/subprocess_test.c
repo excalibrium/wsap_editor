@@ -3,7 +3,7 @@
 #undef NDEBUG
 #endif
 
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 
 #include <assert.h>
 #include <stdint.h>

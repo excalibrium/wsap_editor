@@ -2,7 +2,7 @@
 #define WSAP_IDE_PROBLEMS_H
 
 #include "editor/annotations.h"
-#include "ide/lsp.h"
+#include "ide/lsp/lsp.h"
 
 /* One provider's diagnostics for a project file, in UTF-16 coordinates. */
 struct wsap_problem_report {

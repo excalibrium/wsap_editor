@@ -1,7 +1,7 @@
 #ifndef WSAP_IDE_SETTINGS_H
 #define WSAP_IDE_SETTINGS_H
 
-#include "ide/lsp_config.h"
+#include "ide/lsp/config.h"
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -4,7 +4,7 @@
 #include "ide/checker.h"
 #include "ide/project.h"
 #include "editor/file.h"
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 
 #include <errno.h>
 #include <stdio.h>

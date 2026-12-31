@@ -4,7 +4,7 @@
 #endif
 
 #include "editor/multicursor.h"
-#include "ide/dap.h"
+#include "ide/debug/dap.h"
 #include "../test_support.h"
 #include "../test_frame.h"
 

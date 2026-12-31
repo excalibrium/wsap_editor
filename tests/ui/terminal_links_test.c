@@ -13,7 +13,7 @@
 #include <unistd.h>
 #include <wui_tk/font.h>
 
-#include "ui/terminal_view.h"
+#include "ui/terminal/view.h"
 #include "../test_support.h"
 
 typedef struct opened_link {

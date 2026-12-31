@@ -3,10 +3,10 @@
 #undef NDEBUG
 #endif
 
-#include "ide/python.h"
+#include "ide/python/python.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
-#include "ui/python_console.h"
+#include "ui/python/console.h"
 #include "../test_support.h"
 
 #include <time.h>

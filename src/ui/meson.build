@@ -1,45 +1,45 @@
 ui_src = files(
     'app.c',
     'buffer_search.c',
-    'call_preview.c',
-    'change_preview.c',
-    'diff_view.c',
     'chrome.c',
+    'debug.c',
+    'diff_view.c',
     'dispatch.c',
     'dnd.c',
-    'docking.c',
-    'editor_view.c',
-    'editor_vim.c',
-    'git_blame.c',
-    'git_history.c',
-    'icons.c',
+    'docking/docking.c',
+    'editor/view.c',
+    'editor/vim.c',
+    'git/blame.c',
+    'git/history.c',
+    'icons/icons.c',
     'inline_changes.c',
-    'lsp_edits.c',
+    'lsp/edits.c',
     'modals.c',
-    'symbol_picker.c',
     'mono.c',
     'panels.c',
-    'scrollbar.c',
-    'terminal_links.c',
-    'terminal_view.c',
-    'theme.c',
-    'theme_catalog.c',
-    'theme_import.c',
-    'theme_library.c',
-    'viewer_widgets.c',
-    'debug.c',
-    'python.c',
-    'python_console.c',
+    'preview/call.c',
+    'preview/change.c',
+    'python/console.c',
+    'python/python.c',
     'review.c',
+    'scrollbar.c',
+    'symbol_picker.c',
+    'terminal/links.c',
+    'terminal/view.c',
+    'theme/catalog.c',
+    'theme/import.c',
+    'theme/library.c',
+    'theme/theme.c',
+    'viewer_widgets.c',
     'workspace.c',
 )
 
 if system == 'darwin'
-    ui_src += files('menu_macos.m', 'docking_macos.m')
+    ui_src += files('menu/macos.m', 'docking/macos.m')
 endif
 
 if use_appkit_icons
-    ui_src += files('icons_macos.m')
+    ui_src += files('icons/macos.m')
 endif
 
 editor_css_header = custom_target(

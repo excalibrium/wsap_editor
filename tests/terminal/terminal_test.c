@@ -1,6 +1,6 @@
 #define _XOPEN_SOURCE 700
 
-#include "terminal/pty.h"
+#include "terminal/pty/pty.h"
 #include "terminal/terminal.h"
 #include "../test_support.h"
 

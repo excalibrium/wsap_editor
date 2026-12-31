@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "terminal/pty.h"
+#include "terminal/pty/pty.h"
 
 #include <errno.h>
 #include <fcntl.h>

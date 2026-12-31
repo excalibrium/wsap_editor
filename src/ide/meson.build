@@ -1,29 +1,29 @@
 ide_src = files(
     'actions.c',
+    'checker.c',
     'config_file.c',
-    'dap.c',
-    'debug_config.c',
+    'debug/config.c',
+    'debug/dap.c',
+    'debug/js.c',
     'diff.c',
     'git.c',
     'icon_pack.c',
-    'js_debug.c',
     'keymap.c',
-    'kernel.c',
-    'lsp.c',
-    'lsp_config.c',
+    'lsp/config.c',
+    'lsp/lsp.c',
     'problems.c',
-    'checker.c',
+    'process/subprocess.c',
     'project.c',
-    'python.c',
-    'pytest.c',
+    'python/kernel.c',
+    'python/pytest.c',
+    'python/python.c',
     'rich_text.c',
     'search.c',
     'settings.c',
     'snippets.c',
-    'subprocess.c',
     'symbol_index.c',
     'task/launch.c',
-    'tasks.c',
+    'task/tasks.c',
     'viewers.c',
     'watcher.c',
 )
@@ -33,7 +33,7 @@ if use_lunasvg
 endif
 
 if system != 'windows'
-    ide_src += files('process_posix.c')
+    ide_src += files('process/posix.c')
 endif
 if system == 'darwin'
     ide_src += files('login_env.c')
@@ -59,14 +59,14 @@ editor_shortcuts_header = custom_target(
 
 kernel_header = custom_target(
     'wsap-editor-python-kernel',
-    input: 'python_kernel.py',
+    input: 'python/kernel.py',
     output: 'python_kernel.h',
     command: embed_text + ['WSAP_PYTHON_KERNEL', '@INPUT@', '@OUTPUT@'],
 )
 
 pytest_header = custom_target(
     'wsap-editor-pytest-runner',
-    input: 'pytest_runner.py',
+    input: 'python/pytest_runner.py',
     output: 'pytest_runner.h',
     command: embed_text + ['WSAP_PYTEST_RUNNER', '@INPUT@', '@OUTPUT@'],
 )

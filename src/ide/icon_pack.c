@@ -2,7 +2,7 @@
 
 #include "platform/fd_io.h"
 #include "ide/icon_pack.h"
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 
 #include <ctype.h>
 #include <dirent.h>

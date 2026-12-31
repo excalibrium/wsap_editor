@@ -3,7 +3,7 @@
 #undef NDEBUG
 #endif
 
-#include "ide/js_debug.h"
+#include "ide/debug/js.h"
 #include "platform/process.h"
 #include "platform/program.h"
 #include "../test_support.h"

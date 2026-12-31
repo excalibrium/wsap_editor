@@ -10,7 +10,7 @@
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 
-#include "ui/editor_view.h"
+#include "ui/editor/view.h"
 
 /* Widths that no other rectangle in the text area has. */
 #define LINE_W 3

@@ -21,7 +21,7 @@
 #include <unistd.h>
 #include <wui_tk/custom.h>
 #include <wui_tk/unicode.h>
-#include "ui/icons.h"
+#include "ui/icons/icons.h"
 
 #include "editor/annotations.h"
 #include "editor/document.h"
@@ -30,15 +30,15 @@
 #include "editor/position.h"
 #include "editor/syntax.h"
 #include "editor/text.h"
-#include "ide/pytest.h"
-#include "ui/call_preview.h"
+#include "ide/python/pytest.h"
+#include "ui/preview/call.h"
 #include "ui/debug.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
-#include "ui/docking.h"
-#include "ui/git_history.h"
+#include "ui/docking/docking.h"
+#include "ui/git/history.h"
 #include "ui/modals.h"
-#include "ui/python_console.h"
+#include "ui/python/console.h"
 #include "ui/scrollbar.h"
 #include "ui/text_fit.h"
 

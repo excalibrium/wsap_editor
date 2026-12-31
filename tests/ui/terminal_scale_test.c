@@ -14,8 +14,8 @@
 #include <wui_tk/scene.h>
 #include <wui_tk/widgets.h>
 
-#include "ui/icons.h"
-#include "ui/terminal_view.h"
+#include "ui/icons/icons.h"
+#include "ui/terminal/view.h"
 
 static double now_sec(void)
 {

@@ -4,7 +4,7 @@
 #endif
 
 #include "ui/modals.h"
-#include "ui/theme_import.h"
+#include "ui/theme/import.h"
 
 #include <assert.h>
 #include <time.h>

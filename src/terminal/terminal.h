@@ -1,7 +1,7 @@
 #ifndef WSAP_EDITOR_TERMINAL_H
 #define WSAP_EDITOR_TERMINAL_H
 
-#include "terminal/pty.h"
+#include "terminal/pty/pty.h"
 
 #include <pthread.h>
 #include <stdatomic.h>

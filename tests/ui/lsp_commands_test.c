@@ -19,10 +19,10 @@
 
 #include "editor/document.h"
 #include "ide/actions.h"
-#include "ide/lsp.h"
-#include "ui/call_preview.h"
+#include "ide/lsp/lsp.h"
+#include "ui/preview/call.h"
 #include "ui/dispatch.h"
-#include "ui/docking.h"
+#include "ui/docking/docking.h"
 #include "ui/panels.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"

@@ -2,7 +2,7 @@
 
 #include "ide/login_env.h"
 
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 #include "platform/clock.h"
 
 #include <poll.h>

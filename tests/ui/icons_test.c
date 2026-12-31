@@ -7,8 +7,8 @@
 
 #include "ide/icon_pack.h"
 #include "editor/syntax.h"
-#include "ui/icons.h"
-#include "ui/theme.h"
+#include "ui/icons/icons.h"
+#include "ui/theme/theme.h"
 #include "../test_support.h"
 
 static void test_builtin_icons(wsap_icon_cache *cache, uint32_t scale)

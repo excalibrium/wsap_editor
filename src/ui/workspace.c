@@ -1,8 +1,8 @@
 #define _XOPEN_SOURCE 700
 #include "ui/workspace.h"
 #include "ui/debug.h"
-#include "ui/python.h"
-#include "ui/python_console.h"
+#include "ui/python/python.h"
+#include "ui/python/console.h"
 #include "ui/buffer_search.h"
 
 #include <ctype.h>
@@ -16,10 +16,10 @@
 #include <sys/stat.h>
 #include "platform/clock.h"
 #include "platform/path.h"
-#include "ide/debug_config.h"
-#include "ide/python.h"
-#include "ide/pytest.h"
-#include "ide/lsp.h"
+#include "ide/debug/config.h"
+#include "ide/python/python.h"
+#include "ide/python/pytest.h"
+#include "ide/lsp/lsp.h"
 #include "ide/task/launch.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"
@@ -32,7 +32,7 @@
 #include "editor/document.h"
 #include "editor/position.h"
 #include "editor/text.h"
-#include "editor/vim.h"
+#include "editor/vim/vim.h"
 #include "ide/config_file.h"
 #include "ide/checker.h"
 #include "ide/project.h"
@@ -45,14 +45,14 @@
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
-#include "ui/docking.h"
-#include "ui/git_blame.h"
-#include "ui/call_preview.h"
-#include "ui/git_history.h"
+#include "ui/docking/docking.h"
+#include "ui/git/blame.h"
+#include "ui/preview/call.h"
+#include "ui/git/history.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
-#include "ui/terminal_links.h"
-#include "ui/theme_import.h"
+#include "ui/terminal/links.h"
+#include "ui/theme/import.h"
 
 static bool is_dir_path(const char *path)
 {

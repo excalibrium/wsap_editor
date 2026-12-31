@@ -20,7 +20,7 @@
 #include "editor/document.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
-#include "ui/git_blame.h"
+#include "ui/git/blame.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"

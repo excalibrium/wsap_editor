@@ -2,7 +2,7 @@
 #define WSAP_IDE_CHECKER_H
 
 #include "ide/problems.h"
-#include "ide/tasks.h"
+#include "ide/task/tasks.h"
 
 /* One explicitly launched task and its bounded diagnostic output. */
 struct wsap_checker;

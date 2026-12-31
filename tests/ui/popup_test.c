@@ -11,7 +11,7 @@
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 
-#include "ui/editor_view.h"
+#include "ui/editor/view.h"
 
 /* Returns the only painted text run equal to text, or NULL. */
 static const wui_tk_scene_op *find_run(const wui_tk_scene *scene, const char *text)

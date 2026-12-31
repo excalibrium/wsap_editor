@@ -13,7 +13,7 @@
 #ifdef _WIN32
 #include "platform/win32/shell.h"
 #else
-#include "ide/proc_internal.h"
+#include "ide/process/internal.h"
 #include <sys/wait.h>
 #endif
 

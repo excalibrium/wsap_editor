@@ -1,7 +1,7 @@
 #ifndef WSAP_TEST_TERMINAL_CAPTURE_H
 #define WSAP_TEST_TERMINAL_CAPTURE_H
 
-#include "terminal/pty.h"
+#include "terminal/pty/pty.h"
 #include <assert.h>
 #include <fcntl.h>
 #include <unistd.h>

@@ -3,12 +3,12 @@
 #include "ui/debug.h"
 #include "editor/multicursor.h"
 #include "ide/config_file.h"
-#include "ide/debug_config.h"
-#include "ide/js_debug.h"
+#include "ide/debug/config.h"
+#include "ide/debug/js.h"
 #include "platform/program.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
-#include "ui/python.h"
+#include "ui/python/python.h"
 
 #include <limits.h>
 #include <stdio.h>

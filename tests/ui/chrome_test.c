@@ -8,8 +8,8 @@
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
-#include "ui/docking.h"
-#include "ui/icons.h"
+#include "ui/docking/docking.h"
+#include "ui/icons/icons.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
 #include "ui/workspace.h"

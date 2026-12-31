@@ -3,7 +3,7 @@
 #undef NDEBUG
 #endif
 
-#include "ide/pytest.h"
+#include "ide/python/pytest.h"
 #include "../test_support.h"
 
 #include <time.h>

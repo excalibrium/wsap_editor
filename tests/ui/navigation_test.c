@@ -4,7 +4,7 @@
 #endif
 
 #include "editor/syntax.h"
-#include "ide/lsp.h"
+#include "ide/lsp/lsp.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"

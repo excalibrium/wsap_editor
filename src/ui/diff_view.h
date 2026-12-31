@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 #include "ide/diff.h"
-#include "ui/editor_view.h"
-#include "ui/icons.h"
+#include "ui/editor/view.h"
+#include "ui/icons/icons.h"
 
 /* Read-only view of the changes in one or more files. Shows both versions side
  * by side or in one column, and hides long runs of unchanged lines. */

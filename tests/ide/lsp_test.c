@@ -21,12 +21,12 @@
 #include <yyjson.h>
 
 #include "editor/position.h"
-#include "ide/python.h"
-#include "ide/lsp.h"
+#include "ide/python/python.h"
+#include "ide/lsp/lsp.h"
 #ifdef _WIN32
 #include "platform/win32/child.h"
 #else
-#include "ide/proc_internal.h"
+#include "ide/process/internal.h"
 #endif
 #include "ide/settings.h"
 #include "../test_support.h"

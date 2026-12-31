@@ -11,8 +11,8 @@ editor_src = files(
     'syntax.c',
     'text.c',
     'undo.c',
-    'vim.c',
-    'vim_text.c',
+    'vim/vim.c',
+    'vim/text.c',
 )
 
 editor_deps = core_deps

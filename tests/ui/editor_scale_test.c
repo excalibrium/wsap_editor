@@ -9,7 +9,7 @@
 #include <wui_tk/font.h>
 #include <wui_tk/scene.h>
 
-#include "ui/editor_view.h"
+#include "ui/editor/view.h"
 
 static void check_scale(wsap_editor_view *view, wui_tk_surface *surface,
                         float scale, float logical_size)

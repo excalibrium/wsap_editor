@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ui/viewer_widgets.h"
-#include "ui/icon_raster.h"
+#include "ui/icons/raster.h"
 #include "ui/text_fit.h"
 #include "ide/settings.h"
 #include "editor/file.h"

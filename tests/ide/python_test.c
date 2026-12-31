@@ -3,7 +3,7 @@
 #undef NDEBUG
 #endif
 
-#include "ide/python.h"
+#include "ide/python/python.h"
 #include "ide/settings.h"
 #include "platform/program.h"
 #include "../test_support.h"

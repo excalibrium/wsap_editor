@@ -7,7 +7,7 @@
 #include <assert.h>
 #include <time.h>
 
-#include "ide/lsp_config.h"
+#include "ide/lsp/config.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"

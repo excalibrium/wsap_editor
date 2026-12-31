@@ -11,8 +11,8 @@
 #include <wui_tk/geom.h>
 #include <wui_tk/view.h>
 
-#include "ui/icons.h"
-#include "ui/theme.h"
+#include "ui/icons/icons.h"
+#include "ui/theme/theme.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096

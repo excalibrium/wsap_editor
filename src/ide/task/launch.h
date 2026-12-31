@@ -1,7 +1,7 @@
 #ifndef WSAP_IDE_TASK_LAUNCH_H
 #define WSAP_IDE_TASK_LAUNCH_H
 
-#include "ide/tasks.h"
+#include "ide/task/tasks.h"
 
 #include <stdbool.h>
 #include <stddef.h>

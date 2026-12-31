@@ -6,7 +6,7 @@
 #endif
 
 #include "ide/git.h"
-#include "ide/subprocess.h"
+#include "ide/process/subprocess.h"
 
 #include <ctype.h>
 #include <dirent.h>

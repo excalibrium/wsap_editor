@@ -2,7 +2,7 @@
 #define WSAP_UI_SCROLLBAR_H
 
 #include <wui_tk/view.h>
-#include "ui/theme.h"
+#include "ui/theme/theme.h"
 
 /* The lane takes the pointer, also where the thin bar at rest does not show. */
 enum { WSAP_SCROLLBAR_LANE = 10, WSAP_SCROLLBAR_MIN = 24 };

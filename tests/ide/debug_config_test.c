@@ -3,7 +3,7 @@
 #undef NDEBUG
 #endif
 
-#include "ide/debug_config.h"
+#include "ide/debug/config.h"
 #include "platform/program.h"
 #include "../test_support.h"
 
