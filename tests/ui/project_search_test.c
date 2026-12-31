@@ -366,8 +366,9 @@ static void test_preview_fit(wsap_ide *ide, wui_tk_surface *surface, const char 
     wui_tk_font_session *fonts = wui_tk_surface_fonts(surface);
     wui_tk_scene scene = {0};
     for (int dpr = 2; dpr >= 1; --dpr) {
-        wui_tk_font_begin_frame(fonts, dpr);
-        wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = dpr });
+        const float scale = (float)dpr;
+        wui_tk_font_begin_frame(fonts, scale);
+        wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
         wui_tk_surface_resize(surface, (wui_tk_vec2i){ 2560 * dpr, 960 * dpr });
         for (int frame = 0; frame < 2; ++frame) {
             wui_tk_widget_invalidate_flags(view, WUI_TK_WIDGET_INVALIDATE_PAINT);
