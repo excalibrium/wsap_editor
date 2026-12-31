@@ -1,6 +1,8 @@
 #ifndef WSAP_IDE_TASKS_H
 #define WSAP_IDE_TASKS_H
 
+#include "ide/kernel.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -59,9 +61,6 @@ typedef struct wsap_notebook_cell {
     char *outputs_text;
     int execution_count;
 } wsap_notebook_cell;
-
-/* Opaque handle for a persistent notebook kernel subprocess. */
-typedef struct wsap_notebook_kernel wsap_notebook_kernel;
 
 /* In-memory Jupyter nbformat v4 notebook model. */
 typedef struct wsap_notebook {

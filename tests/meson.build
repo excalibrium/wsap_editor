@@ -48,6 +48,7 @@ ide_test_src = files(
     'ide/checker_test.c',
     'ide/project_test.c',
     'ide/python_test.c',
+    'ide/kernel_test.c',
     'ide/pytest_test.c',
     'ide/rich_text_test.c',
     'ide/search_test.c',

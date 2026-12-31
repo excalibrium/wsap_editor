@@ -6,6 +6,7 @@ ide_src = files(
     'git.c',
     'icon_pack.c',
     'keymap.c',
+    'kernel.c',
     'lsp.c',
     'lsp_config.c',
     'problems.c',
@@ -50,6 +51,13 @@ editor_shortcuts_header = custom_target(
     command: embed_text + ['WSAP_EDITOR_SHORTCUTS', '@INPUT@', '@OUTPUT@'],
 )
 
+kernel_header = custom_target(
+    'wsap-editor-python-kernel',
+    input: 'python_kernel.py',
+    output: 'python_kernel.h',
+    command: embed_text + ['WSAP_PYTHON_KERNEL', '@INPUT@', '@OUTPUT@'],
+)
+
 pytest_header = custom_target(
     'wsap-editor-pytest-runner',
     input: 'pytest_runner.py',
@@ -59,7 +67,7 @@ pytest_header = custom_target(
 
 ide_lib = static_library(
     'wsap-editor-ide',
-    ide_src + [keymap_header, editor_shortcuts_header, pytest_header],
+    ide_src + [keymap_header, editor_shortcuts_header, kernel_header, pytest_header],
     override_options: use_lunasvg ? ['cpp_std=c++17', 'cpp_eh=sc'] : [],
     c_args: ['-DWSAP_DEFAULT_KEYMAP_FILE="' + default_keymap + '"'],
     include_directories: inc,

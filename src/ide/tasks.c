@@ -10,11 +10,7 @@
 #include "ide/project.h"
 #include "ide/settings.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,75 +20,9 @@
 #include <unistd.h>
 #include <yyjson.h>
 
-#define WSAP_NB_FRAME_PREFIX "__WSAP_NB_FRAME__"
 #define WSAP_TASKS_MAX_FILE_BYTES (16u * 1024u * 1024u)
 #define WSAP_NB_MAX_FILE_BYTES (64u * 1024u * 1024u)
 #define WSAP_NB_MAX_RX_BYTES (32u * 1024u * 1024u)
-
-struct wsap_notebook_kernel {
-    struct wsap_process child;
-    char *interpreter;
-    uint64_t next_seq;
-    char *rx_buf;
-    size_t rx_len;
-    size_t rx_cap;
-};
-
-static const char WSAP_NB_PYTHON_KERNEL[] =
-    "import contextlib, io, json, sys, traceback\n"
-    "_in = sys.stdin\n"
-    "_out = sys.stdout\n"
-    "_ns = {'__name__': '__main__'}\n"
-    "_pfx = '" WSAP_NB_FRAME_PREFIX "'\n"
-#ifdef _WIN32
-    /* A console control event cannot target a hidden interpreter. The event
-     * only wakes this kernel and preserves its namespace between cells. */
-    "import ctypes, _thread, threading\n"
-    "_event = ctypes.c_void_p(int(sys.argv.pop()))\n"
-    "_executing = False\n"
-    "def _interrupt():\n"
-    "    wait = ctypes.windll.kernel32.WaitForSingleObject\n"
-    "    while wait(_event, -1) == 0:\n"
-    "        if _executing: _thread.interrupt_main()\n"
-    "threading.Thread(target=_interrupt, daemon=True).start()\n"
-#endif
-    "while True:\n"
-    "    line = _in.readline()\n"
-    "    if not line:\n"
-    "        break\n"
-    "    try:\n"
-    "        req = json.loads(line)\n"
-    "    except Exception:\n"
-    "        continue\n"
-    "    rid = req.get('id', 0)\n"
-    "    code = req.get('code', '')\n"
-    "    buf = io.StringIO()\n"
-    "    rc = 0\n"
-    "    try:\n"
-#ifdef _WIN32
-    "        _executing = True\n"
-#endif
-    "        compiled = compile(code, '<cell>', 'exec')\n"
-    "        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n"
-    "            exec(compiled, _ns)\n"
-    "    except KeyboardInterrupt:\n"
-    "        traceback.print_exc(file=buf)\n"
-    "        rc = 130\n"
-    "    except SystemExit as e:\n"
-    "        if isinstance(e.code, int):\n"
-    "            rc = e.code\n"
-    "        elif e.code is not None:\n"
-    "            buf.write(str(e.code) + '\\n')\n"
-    "            rc = 1\n"
-    "    except BaseException:\n"
-    "        traceback.print_exc(file=buf)\n"
-    "        rc = 1\n"
-#ifdef _WIN32
-    "    finally:\n"
-    "        _executing = False\n"
-#endif
-    "    _out.write(_pfx + json.dumps({'id': rid, 'rc': rc, 'output': buf.getvalue()}) + '\\n')\n"
-    "    _out.flush()\n";
 
 static char *dup_str(const char *src)
 {
@@ -549,13 +479,11 @@ static void free_cell(wsap_notebook_cell *c)
     memset(c, 0, sizeof(*c));
 }
 
-static void kernel_stop(wsap_notebook *nb);
-
 void wsap_notebook_free(wsap_notebook *nb)
 {
     if (!nb)
         return;
-    kernel_stop(nb);
+    wsap_kernel_free(nb->kernel);
     for (size_t i = 0; i < nb->cell_count; i++)
         free_cell(&nb->cells[i]);
     free(nb->cells);
@@ -932,238 +860,25 @@ void wsap_notebook_set_command_mode(wsap_notebook *nb, bool command_mode)
         nb->command_mode = command_mode;
 }
 
-static bool kernel_refresh_alive(wsap_notebook_kernel *k)
-{
-    return k && !wsap_process_wait(&k->child, 0);
-}
-
-static void kernel_stop(wsap_notebook *nb)
-{
-    if (!nb || !nb->kernel) return;
-    wsap_notebook_kernel *k = nb->kernel;
-    nb->kernel = NULL;
-    wsap_process_stop(&k->child, 100);
-    free(k->interpreter);
-    free(k->rx_buf);
-    free(k);
-}
-
-static bool kernel_spawn(wsap_notebook *nb, const char *interp)
-{
-    if (!nb || !interp || !interp[0]) return false;
-    wsap_notebook_kernel *k = calloc(1, sizeof(*k));
-    if (!k) return false;
-    k->next_seq = 1;
-    k->interpreter = dup_str(interp);
-    char *argv[] = {(char *)interp, "-u", "-X", "utf8", "-c", (char *)WSAP_NB_PYTHON_KERNEL, NULL};
-    struct wsap_spawn spec = {.argv = argv, .input = true, .output = true, .errors = WSAP_MERGE};
-#ifdef _WIN32
-    spec.interrupt_event = true;
-#endif
-    if (!k->interpreter || !wsap_process_start(&k->child, &spec)) {
-        free(k->interpreter);
-        free(k);
-        return false;
-    }
-    nb->kernel = k;
-    return true;
-}
-
-static bool kernel_rx_append(wsap_notebook_kernel *k, const char *data, size_t len)
-{
-    if (len == 0u)
-        return true;
-    if (len > WSAP_NB_MAX_RX_BYTES || k->rx_len > WSAP_NB_MAX_RX_BYTES - len)
-        return false;
-    size_t need = k->rx_len + len + 1u;
-    if (need > k->rx_cap) {
-        size_t next_cap = k->rx_cap ? k->rx_cap * 2u : 4096u;
-        while (next_cap < need) {
-            if (next_cap > (WSAP_NB_MAX_RX_BYTES + 1u) / 2u) {
-                next_cap = need;
-                break;
-            }
-            next_cap *= 2u;
-        }
-        char *next = realloc(k->rx_buf, next_cap);
-        if (!next)
-            return false;
-        k->rx_buf = next;
-        k->rx_cap = next_cap;
-    }
-    memcpy(k->rx_buf + k->rx_len, data, len);
-    k->rx_len += len;
-    k->rx_buf[k->rx_len] = '\0';
-    return true;
-}
-
-static bool kernel_pop_frame(wsap_notebook_kernel *k, uint64_t want_id,
-                             int *out_rc, char **out_text)
-{
-    size_t pfx_len = strlen(WSAP_NB_FRAME_PREFIX);
-    while (k->rx_len > 0u) {
-        char *nl = memchr(k->rx_buf, '\n', k->rx_len);
-        if (!nl)
-            return false;
-        size_t line_len = (size_t)(nl - k->rx_buf);
-        bool matched = false;
-        if (line_len >= pfx_len &&
-            memcmp(k->rx_buf, WSAP_NB_FRAME_PREFIX, pfx_len) == 0) {
-            yyjson_doc *doc = yyjson_read(k->rx_buf + pfx_len, line_len - pfx_len, 0);
-            if (doc) {
-                yyjson_val *root = yyjson_doc_get_root(doc);
-                yyjson_val *idv = yyjson_obj_get(root, "id");
-                if (yyjson_is_uint(idv) && yyjson_get_uint(idv) == want_id) {
-                    yyjson_val *rcv = yyjson_obj_get(root, "rc");
-                    yyjson_val *outv = yyjson_obj_get(root, "output");
-                    *out_rc = yyjson_is_int(rcv) ? (int)yyjson_get_int(rcv) : 0;
-                    *out_text = dup_str(yyjson_is_str(outv) ? yyjson_get_str(outv) : "");
-                    matched = true;
-                }
-                yyjson_doc_free(doc);
-            }
-        }
-        size_t consumed = line_len + 1u;
-        size_t rem = k->rx_len - consumed;
-        if (rem > 0u)
-            memmove(k->rx_buf, k->rx_buf + consumed, rem);
-        k->rx_len = rem;
-        if (k->rx_buf)
-            k->rx_buf[rem] = '\0';
-        if (matched)
-            return true;
-    }
-    return false;
-}
-
 static int run_cell_persistent(wsap_notebook *nb, wsap_notebook_cell *cell,
                                const char *interp)
 {
-    if (nb->kernel) {
-        if (!kernel_refresh_alive(nb->kernel) ||
-            strcmp(nb->kernel->interpreter ? nb->kernel->interpreter : "", interp) != 0) {
-            kernel_stop(nb);
-        }
+    if (nb->kernel && (!wsap_kernel_running(nb->kernel) ||
+                       strcmp(wsap_kernel_interpreter(nb->kernel), interp))) {
+        wsap_kernel_free(nb->kernel);
+        nb->kernel = NULL;
     }
-    if (!nb->kernel && !kernel_spawn(nb, interp))
-        return -1;
-    wsap_notebook_kernel *k = nb->kernel;
-    uint64_t req_id = k->next_seq++;
-
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return -1;
-    yyjson_mut_val *root = yyjson_mut_obj(mdoc);
-    yyjson_mut_doc_set_root(mdoc, root);
-    yyjson_mut_obj_add_uint(mdoc, root, "id", req_id);
-    yyjson_mut_obj_add_strcpy(mdoc, root, "code", cell->source ? cell->source : "");
-    size_t req_len = 0u;
-    char *req_json = yyjson_mut_write(mdoc, 0, &req_len);
-    yyjson_mut_doc_free(mdoc);
-    if (!req_json)
-        return -1;
-
-    char *req_line = malloc(req_len + 2u);
-    if (!req_line) {
-        free(req_json);
-        return -1;
-    }
-    memcpy(req_line, req_json, req_len);
-    req_line[req_len] = '\n';
-    req_line[req_len + 1u] = '\0';
-    free(req_json);
-    size_t send_len = req_len + 1u;
-    size_t send_pos = 0u;
-
-    int rc = -1;
+    if (!nb->kernel) nb->kernel = wsap_kernel_start(interp, NULL, NULL);
+    if (!nb->kernel) return -1;
     char *output = NULL;
-    bool got_frame = false;
-    bool eof = false;
-    char tmp[4096];
-
-    while (!got_frame && !eof) {
-        struct pollfd pfds[2];
-        nfds_t nfds = 0;
-        int in_idx = -1, out_idx = -1;
-        if (send_pos < send_len && k->child.in != WSAP_NO_PIPE) {
-            in_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = wsap_pipe_fd(k->child.in), .events = POLLOUT };
-        }
-        if (k->child.out != WSAP_NO_PIPE) {
-            out_idx = (int)nfds;
-            pfds[nfds++] = (struct pollfd){ .fd = wsap_pipe_fd(k->child.out), .events = POLLIN };
-        }
-        if (nfds == 0)
-            break;
-        int pr = poll(pfds, nfds, 100);
-        if (pr < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        if (in_idx >= 0 && (pfds[in_idx].revents & (POLLOUT | POLLERR | POLLHUP))) {
-            ssize_t nw = wsap_pipe_write(k->child.in, req_line + send_pos, send_len - send_pos);
-            if (nw > 0) {
-                send_pos += (size_t)nw;
-            } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                eof = true;
-                break;
-            }
-        }
-        if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-            for (;;) {
-                ssize_t nr = wsap_pipe_read(k->child.out, tmp, sizeof(tmp));
-                if (nr > 0) {
-                    if (!kernel_rx_append(k, tmp, (size_t)nr)) {
-                        eof = true;
-                        break;
-                    }
-                    if (kernel_pop_frame(k, req_id, &rc, &output)) {
-                        got_frame = true;
-                        break;
-                    }
-                } else if (nr == 0) {
-                    eof = true;
-                    break;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
-                } else if (errno != EINTR) {
-                    eof = true;
-                    break;
-                }
-            }
-        }
-        if (!got_frame && !eof && !kernel_refresh_alive(k)) {
-            /* Drain any buffered frame emitted just before exit. */
-            if (k->child.out != WSAP_NO_PIPE) {
-                for (;;) {
-                    ssize_t nr = wsap_pipe_read(k->child.out, tmp, sizeof(tmp));
-                    if (nr > 0) {
-                        (void)kernel_rx_append(k, tmp, (size_t)nr);
-                        if (kernel_pop_frame(k, req_id, &rc, &output)) {
-                            got_frame = true;
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-            }
-            eof = true;
-        }
+    int rc = wsap_kernel_cell(nb->kernel, cell->source ? cell->source : "", &output);
+    if (!output) {
+        wsap_kernel_free(nb->kernel);
+        nb->kernel = NULL;
+        output = dup_str("Kernel exited unexpectedly\n");
     }
-    free(req_line);
-
-    if (!got_frame) {
-        kernel_stop(nb);
-        free(cell->outputs_text);
-        cell->outputs_text = dup_str("Kernel exited unexpectedly\n");
-        cell->execution_count = next_exec_count_step(nb);
-        return -1;
-    }
-
     free(cell->outputs_text);
-    cell->outputs_text = output ? output : dup_str("");
+    cell->outputs_text = output;
     cell->execution_count = next_exec_count_step(nb);
     return rc;
 }
@@ -1186,30 +901,23 @@ static int run_cell_oneshot(wsap_notebook *nb, wsap_notebook_cell *cell,
 
 bool wsap_notebook_kernel_interrupt(struct wsap_notebook *nb)
 {
-    return nb && nb->kernel && wsap_process_interrupt(&nb->kernel->child);
+    return nb && wsap_kernel_interrupt(nb->kernel);
 }
 
 bool wsap_notebook_kernel_restart(struct wsap_notebook *nb)
 {
-    if (!nb)
-        return false;
-    char *interp = NULL;
-    if (nb->kernel && nb->kernel->interpreter && nb->kernel->interpreter[0]) {
-        interp = dup_str(nb->kernel->interpreter);
-    } else if (!nb->language || strcmp(nb->language, "python") == 0) {
-        interp = dup_str(WSAP_PYTHON_EXE);
-    }
-    kernel_stop(nb);
-    if (!interp)
-        return false;
-    bool ok = kernel_spawn(nb, interp);
-    free(interp);
-    return ok;
+    if (!nb) return false;
+    const char *interp = wsap_kernel_interpreter(nb->kernel);
+    if (!interp && (!nb->language || !strcmp(nb->language, "python"))) interp = WSAP_PYTHON_EXE;
+    wsap_notebook_kernel *next = wsap_kernel_start(interp, NULL, NULL);
+    wsap_kernel_free(nb->kernel);
+    nb->kernel = next;
+    return next != NULL;
 }
 
 bool wsap_notebook_kernel_running(const struct wsap_notebook *nb)
 {
-    return nb && nb->kernel && wsap_process_running(&nb->kernel->child);
+    return nb && wsap_kernel_running(nb->kernel);
 }
 
 int wsap_notebook_run_cell(wsap_notebook *nb, size_t index,
