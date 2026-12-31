@@ -4,7 +4,7 @@
 #include "ide/checker.h"
 #include "ide/project.h"
 #include "editor/file.h"
-#include "platform/process.h"
+#include "ide/subprocess.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -13,7 +13,7 @@
 #include <unistd.h>
 #include <time.h>
 
-enum { OUTPUT_LIMIT = 8 * 1024 * 1024, ROW_LIMIT = 65536, CHUNK = 16384 };
+enum { OUTPUT_LIMIT = 8 * 1024 * 1024, ROW_LIMIT = 65536 };
 
 struct finding {
     const char *path;
@@ -22,9 +22,9 @@ struct finding {
 
 struct wsap_checker {
     struct wsap_process child;
-    char *cwd, *label, *output;
+    char *cwd, *label;
+    struct wsap_capture output;
     char error[192];
-    size_t bytes, capacity;
     int64_t started_ns;
     struct finding *rows;
     size_t count;
@@ -49,7 +49,7 @@ static bool launch(struct wsap_checker *check, const wsap_task *task)
     }
     ok = wsap_process_start(&check->child, &(struct wsap_spawn){
         .argv = argv, .env = (const char *const *)env, .env_count = task->env_count,
-        .cwd = check->cwd, .output = true, .errors = WSAP_MERGE,
+        .cwd = check->cwd, .output = true, .errors = WSAP_MERGE, .process_group = true,
     });
 done:
     if (env) for (size_t i = 0; i < task->env_count; ++i) free(env[i]);
@@ -158,11 +158,10 @@ static int parse_output(struct wsap_checker *check)
 {
     if (check->child.signal_number || check->child.code < 0)
         return fail(check, "Checker terminated unexpectedly");
-    if (memchr(check->output, '\0', check->bytes))
+    if (memchr(check->output.data, '\0', check->output.size))
         return fail(check, "Checker returned binary output");
-    check->output[check->bytes] = '\0';
     size_t cap = 0;
-    for (char *line = check->output, *next; line && *line; line = next) {
+    for (char *line = check->output.data, *next; line && *line; line = next) {
         next = strchr(line, '\n');
         if (next) *next++ = '\0';
         size_t n = strlen(line);
@@ -184,7 +183,7 @@ static int parse_output(struct wsap_checker *check)
     if (!check->count) {
         if (!check->child.code) return 1;
         snprintf(check->error, sizeof(check->error), "Checker exited with %d. %.148s",
-                 check->child.code, check->output);
+                 check->child.code, check->output.data);
         return -1;
     }
     qsort(check->rows, check->count, sizeof(*check->rows), compare_paths);
@@ -199,24 +198,9 @@ static int parse_output(struct wsap_checker *check)
 
 int wsap_checker_poll(struct wsap_checker *check)
 {
-    for (int i = 0; i < 4 && check->child.out != WSAP_NO_PIPE; ++i) {
-        if (check->capacity == check->bytes) {
-            if (check->bytes == OUTPUT_LIMIT) return fail(check, "Checker output reached 8 MiB");
-            size_t cap = check->capacity ? check->capacity * 2 : CHUNK;
-            char *output = realloc(check->output, cap + 1);
-            if (!output) return fail(check, "Insufficient memory for checker output");
-            check->output = output;
-            check->capacity = cap;
-        }
-        size_t space = check->capacity - check->bytes;
-        ssize_t n = wsap_pipe_read(check->child.out, check->output + check->bytes,
-                                   space < CHUNK ? space : CHUNK);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
-            return fail(check, "Could not read checker output");
-        }
-        if (!n) wsap_pipe_close(&check->child.out);
-        check->bytes += (size_t)n;
+    if (check->child.out != WSAP_NO_PIPE &&
+        !wsap_collect_pipe(&check->child.out, &check->output, OUTPUT_LIMIT)) {
+        return fail(check, errno == EFBIG ? "Checker output reached 8 MiB" : "Could not read checker output");
     }
     if (check->child.out != WSAP_NO_PIPE || !wsap_process_wait(&check->child, 0)) return 0;
     return parse_output(check);
@@ -260,7 +244,7 @@ void wsap_checker_free(struct wsap_checker *check)
     wsap_process_stop(&check->child, 0);
     free(check->cwd);
     free(check->label);
-    free(check->output);
+    free(check->output.data);
     free(check->rows);
     free(check->report);
     free(check);

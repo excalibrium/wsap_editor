@@ -11,6 +11,17 @@
 bool wsap_start_tool(struct wsap_process *child, struct wsap_spawn spec,
                      const char *command, const char *const *args, size_t count);
 
+/* Zero-initialized output buffer. The caller frees data and can discard
+ * consumed bytes between reads by moving the tail and reducing size. */
+struct wsap_capture {
+    char *data;
+    size_t size, capacity;
+};
+
+/* Appends up to 64 KiB without blocking. Closes the pipe and terminates the
+ * buffer on EOF. Returns false on an I/O error or at the exclusive limit. */
+bool wsap_collect_pipe(wsap_pipe *pipe, struct wsap_capture *buf, size_t limit);
+
 /* Sends length bytes while draining stdout and stderr. Supplies owned strings
  * for requested outputs, with an exclusive byte limit on each. A NULL errors
  * pointer honors spec.errors. Returns false on launch, I/O, or size failure. */

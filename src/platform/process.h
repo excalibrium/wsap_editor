@@ -27,6 +27,8 @@ struct wsap_spawn {
     bool input;
     bool output;
     enum wsap_stderr_mode errors;
+    /* Isolate descendants for cancellation. Windows always uses a job. */
+    bool process_group;
 #ifdef _WIN32
     /* Append a private, inheritable auto-reset event as the last argument. */
     bool interrupt_event;
@@ -42,6 +44,8 @@ struct wsap_process {
     void *handle;
     void *job;
     void *interrupt;
+#else
+    bool process_group;
 #endif
 };
 

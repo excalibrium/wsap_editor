@@ -57,6 +57,7 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
     pid_t pid = fork();
     if (pid < 0) goto failed;
     if (pid == 0) {
+        if (spec->process_group && setpgid(0, 0) < 0) _exit(127);
         /* All original pipe ends are close-on-exec. */
         if (!wsap_ide_dup2_retry(spec->input ? in[0] : null_fd, STDIN_FILENO) ||
             !wsap_ide_dup2_retry(spec->output ? out[1] : null_fd, STDOUT_FILENO) ||
@@ -74,13 +75,16 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
         (void)!write(STDERR_FILENO, message, sizeof(message) - 1);
         _exit(127);
     }
+    /* Either side can run first. Establish the group before a caller can
+     * cancel, including when the child has already reached exec. */
+    if (spec->process_group) (void)setpgid(pid, pid);
     free(env);
     wsap_pipe_close(&null_fd);
     wsap_pipe_close(&in[0]);
     wsap_pipe_close(&out[1]);
     wsap_pipe_close(&err[1]);
     *child = (struct wsap_process){.in = in[1], .out = out[0], .err = err[0],
-                                   .pid = pid, .code = -1};
+                                   .pid = pid, .code = -1, .process_group = spec->process_group};
     return true;
 failed: {
         int error = errno;
@@ -124,9 +128,11 @@ void wsap_process_stop(struct wsap_process *child, int grace_ms)
     wsap_pipe_close(&child->out);
     wsap_pipe_close(&child->err);
     if (child->pid > 0) {
-        kill(child->pid, SIGTERM);
+        int target = child->process_group ? -child->pid : child->pid;
+        int signal = child->process_group && !grace_ms ? SIGKILL : SIGTERM;
+        if (kill(target, signal) < 0 && child->process_group) kill(child->pid, signal);
         if (!wsap_process_wait(child, grace_ms)) {
-            kill(child->pid, SIGKILL);
+            if (kill(target, SIGKILL) < 0 && child->process_group) kill(child->pid, SIGKILL);
             wsap_process_wait(child, -1);
         }
     }

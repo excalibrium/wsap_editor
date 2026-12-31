@@ -24,18 +24,13 @@ bool wsap_start_tool(struct wsap_process *child, struct wsap_spawn spec,
     return ok;
 }
 
-struct capture {
-    char *data;
-    size_t size, capacity;
-};
-
 static bool retry_io(void)
 {
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
 /* Read one chunk per ready stream so a busy child cannot starve its input. */
-static bool collect(wsap_pipe *pipe, struct capture *buf, size_t limit)
+bool wsap_collect_pipe(wsap_pipe *pipe, struct wsap_capture *buf, size_t limit)
 {
     if (buf->capacity - buf->size <= 1) {
         size_t capacity = buf->capacity ? buf->capacity : 4096;
@@ -83,7 +78,7 @@ bool wsap_capture_cmd(struct wsap_spawn spec, const char *input, size_t length,
     struct wsap_process child;
     if (!wsap_process_start(&child, &spec)) return false;
 
-    struct capture out = {0}, err = {0};
+    struct wsap_capture out = {0}, err = {0};
     while (child.in != WSAP_NO_PIPE || child.out != WSAP_NO_PIPE || child.err != WSAP_NO_PIPE) {
         struct pollfd fds[] = {
             {.fd = wsap_pipe_fd(child.in), .events = POLLOUT},
@@ -105,8 +100,8 @@ bool wsap_capture_cmd(struct wsap_spawn spec, const char *input, size_t length,
             }
             if (!length) wsap_pipe_close(&child.in);
         }
-        if (fds[1].revents && !collect(&child.out, &out, limit)) goto failed;
-        if (fds[2].revents && !collect(&child.err, &err, limit)) goto failed;
+        if (fds[1].revents && !wsap_collect_pipe(&child.out, &out, limit)) goto failed;
+        if (fds[2].revents && !wsap_collect_pipe(&child.err, &err, limit)) goto failed;
     }
 
     wsap_process_wait(&child, -1);

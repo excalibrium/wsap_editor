@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -44,6 +44,10 @@ static int pump(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--pump")) return pump();
+    if (argc > 1 && !strcmp(argv[1], "--wait")) {
+        while (getchar() != EOF) {}
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--args")) {
         if (argc != 7 || strcmp(argv[2], "") || strcmp(argv[3], "a b") ||
             strcmp(argv[4], "a\\\"b") || strcmp(argv[5], "ends in \\") ||
@@ -52,6 +56,17 @@ int main(int argc, char **argv)
         fputs("abc", stdout);
         return 0;
     }
+
+    char *waiting[] = {argv[0], "--wait", NULL};
+    struct wsap_process group;
+    assert(wsap_process_start(&group, &(struct wsap_spawn){
+        .argv = waiting, .input = true, .process_group = true,
+    }));
+#ifndef _WIN32
+    assert(getpgid(group.pid) == group.pid && group.pid != getpgrp());
+#endif
+    wsap_process_stop(&group, 0);
+    assert(!wsap_process_running(&group) && group.in == WSAP_NO_PIPE);
 
     char *args[] = {argv[0], "--args", "", "a b", "a\\\"b", "ends in \\", "c & (d) | e", NULL};
     const char *env[] = {"WSAP_TEST_ENV=a=b c"};
