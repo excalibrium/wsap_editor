@@ -5,6 +5,8 @@
 
 #include <math.h>
 #include <wui_tk/dpi.h>
+#include <wui_tk/font.h>
+#include <wui_tk/render.h>
 #include <yasl/yasl.h>
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
@@ -1063,6 +1065,87 @@ static void test_empty_workspace(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static uint32_t color_argb(wui_tk_color c)
+{
+    return ((uint32_t)c.a << 24) | ((uint32_t)c.r << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.b;
+}
+
+static void render_floating_frame(wui_tk_surface *surface, wui_tk_font_session *fonts,
+                                  int width, int height, uint32_t *pixels)
+{
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(width, height));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    memset(pixels, 0, (size_t)width * (size_t)height * sizeof(*pixels));
+    wui_tk_render_scene_cpu_clipped(&scene, fonts, NULL, pixels, width, height, width,
+                                    wui_tk_rect2i_make(0, 0, width, height));
+    wui_tk_scene_destroy(&scene);
+}
+
+/* Closing all tabs in a rounded floating window must keep the editor area
+ * opaque with the theme editor background instead of exposing transparent pixels. */
+static void test_empty_pane_opaque_background(const char *root)
+{
+    enum { W = 960, H = 600 };
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.left_dock_width = 220;
+    ide.settings.right_dock_width = 220;
+    ide.settings.bottom_dock_height = 160;
+    wsap_ide_build_ui(&ide);
+    wui_tk_widget_set_hidden(ide.dock_left, false);
+    wui_tk_widget_set_hidden(ide.dock_right, true);
+    wui_tk_widget_set_hidden(ide.dock_bottom, true);
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, W, true);
+    assert(rounded(&ide));
+
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_surface surface;
+    wui_tk_css_sheet sheet = {0};
+    mount_workspace(&ide, &surface, &sheet, 1.0f);
+    wui_tk_surface_set_fonts(&surface, fonts);
+
+    uint32_t *pixels = malloc((size_t)W * (size_t)H * sizeof(*pixels));
+    assert(pixels != NULL);
+    uint32_t editor_bg = color_argb(ide.theme->bg);
+
+    /* Case 1: Floating Welcome view (no folder, no tabs) paints editor_bg opaquely. */
+    render_floating_frame(&surface, fonts, W, H, pixels);
+    wui_tk_rect2i panes = wui_tk_widget_bounds(ide.panes_host);
+    assert(panes.width > 100 && panes.height > 100);
+    assert((pixels[0] >> 24) == 0u);
+    assert(pixels[(panes.y + 8) * W + (panes.x + 8)] == editor_bg);
+
+    /* Case 2: Open a folder and file, then close all tabs; editor area stays opaque. */
+    wsap_ide_open_folder(&ide, root);
+    assert(wsap_ide_open_new_file(&ide));
+    wsap_ide_close_all_tabs(&ide, ide.active_pane);
+    assert(!ide.active_pane->tab_count && !ide.panes_host->first_child);
+    render_floating_frame(&surface, fonts, W, H, pixels);
+    panes = wui_tk_widget_bounds(ide.panes_host);
+    assert(panes.width > 100 && panes.height > 100);
+    assert((pixels[0] >> 24) == 0u);
+    assert(pixels[(panes.y + panes.height / 2) * W + (panes.x + panes.width / 2)] == editor_bg);
+    assert(pixels[(panes.y + 8) * W + (panes.x + 8)] == editor_bg);
+    assert(pixels[(panes.y + panes.height - 8) * W + (panes.x + panes.width - 8)] == editor_bg);
+
+    /* Dock sash divider paints its border color rather than remaining blank. */
+    wui_tk_rect2i sash = wui_tk_widget_bounds(ide.sash_left);
+    assert(sash.width > 0 && sash.height > 0);
+    assert(pixels[(sash.y + sash.height / 2) * W + (sash.x + sash.width - 1)] ==
+           color_argb(ide.theme->border));
+
+    free(pixels);
+    wui_tk_surface_set_root(&surface, NULL);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wsap_ide_destroy(&ide);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1125,6 +1208,7 @@ int main(void)
     test_dock_resize();
     test_dock_session();
     test_empty_workspace(root);
+    test_empty_pane_opaque_background(root);
     test_live_dock_settings();
     test_dock_tab_visibility();
     test_dock_drop_geometry();

@@ -1877,8 +1877,15 @@ static void dock_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
     }
 }
 
+static void paint_styled_box(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+{
+    wui_tk_paint_box_style style = wui_tk_paint_box_style_of(&widget->style, &widget->style_scale);
+    (void)wui_tk_paint_box(paint, wui_tk_paint_bounds(paint), &style, NULL);
+}
+
 static const wui_tk_widget_ops DOCK_LAYOUT_OPS = {
     .name = "wsap_workspace_docks",
+    .paint_px = paint_styled_box,
     .layout = dock_layout,
 };
 
@@ -10377,6 +10384,7 @@ static void split_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
 
 static const wui_tk_widget_ops SPLIT_LAYOUT_OPS = {
     .name = "wsap_pane_split",
+    .paint_px = paint_styled_box,
     .layout = split_layout,
 };
 
@@ -10464,6 +10472,7 @@ static bool sash_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
 
 static const wui_tk_widget_ops SASH_OPS = {
     .name = "wsap_sash",
+    .paint_px = paint_styled_box,
     .event_px = sash_event,
 };
 
