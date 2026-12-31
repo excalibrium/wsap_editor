@@ -19,7 +19,7 @@ static wchar_t *shell_command(const char *command)
     size_t capacity = n + (cmd ? wcslen(cmd) : 0) + 40;
     wchar_t *line = malloc(capacity * sizeof(*line));
     if (line) {
-        if (cmd) swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /S /C \"%ls\"", system, cmd);
+        if (cmd) swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /V:OFF /S /C \"%ls\"", system, cmd);
         else swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D", system);
     }
     free(cmd);
