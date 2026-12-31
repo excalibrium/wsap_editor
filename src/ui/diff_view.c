@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "ui/diff_view.h"
 
 #include <limits.h>
@@ -208,11 +210,13 @@ static bool add_gap(struct diff_rows *rows, const struct wsap_diff *diff, uint32
     /* The end of a file has no change below it that needs a heading. */
     uint32_t heading = new_line + count < side->line_count
         ? wsap_diff_side_heading(side, new_line + count) : WSAP_DIFF_NONE;
-    if (heading != WSAP_DIFF_NONE) {
+    if (heading != WSAP_DIFF_NONE && used > 0 && (size_t)used < sizeof(text)) {
         size_t length;
         const char *line = wsap_diff_side_line(side, heading, &length);
-        if (length > 160) length = 160;
-        while (length && ((unsigned char)line[length] & 0xC0) == 0x80) --length;
+        if (length > 160) {
+            length = 160;
+            while (length && ((unsigned char)line[length] & 0xC0) == 0x80) --length;
+        }
         snprintf(text + used, sizeof(text) - (size_t)used, "   %.*s", (int)length, line);
     }
     row->text = strdup(text);
@@ -356,6 +360,7 @@ static struct editor_document *build_document(const struct wsap_diff_view *view,
     size_t total = 0, length;
     for (size_t i = 0; i < rows->count; ++i) {
         (void)row_text(view, &rows->items[i], editor, &length);
+        if (length >= SIZE_MAX - total) return NULL;
         total += length + 1;
     }
     char *text = malloc(total + 1);
@@ -382,6 +387,10 @@ static int editor_index(const struct wsap_diff_view *view, const wsap_editor_vie
 
 static uint32_t caret_row(const struct wsap_diff_view *view, uint64_t *column)
 {
+    if (!view->rows.count) {
+        if (column) *column = 0;
+        return 0;
+    }
     const wsap_editor_view *editor = view->editors[view->active];
     uint32_t line = 0;
     uint64_t at = 0;
@@ -686,6 +695,10 @@ bool wsap_diff_view_set_diff(struct wsap_diff_view *view, struct wsap_diff *diff
     for (size_t i = 0; files && i < diff->file_count; ++i) {
         files[i].first_change = changes;
         if (i < view->diff.file_count) files[i].collapsed = view->files[i].collapsed;
+        if (diff->files[i].hunk_count > UINT32_MAX - changes) {
+            free(files);
+            return false;
+        }
         changes += diff->files[i].hunk_count;
     }
     uint32_t *change_rows = calloc(changes ? changes : 1, sizeof(*change_rows));
@@ -1196,9 +1209,10 @@ bool wsap_diff_view_step(struct wsap_diff_view *view, int direction)
     wsap_editor_view *editor = view->editors[view->active];
     wsap_editor_view_set_caret(editor, target, 0);
     int height = editor->widget.bounds.height, offset = wsap_editor_view_line_offset(editor, target);
+    int lh = editor->line_h > 0 ? editor->line_h : 1;
     /* Whole lines above the change keep the first one from being cut off. */
-    if (offset < 2 * editor->line_h || offset > height / 2)
-        wsap_editor_view_scroll_line_to(editor, target, height / 4 / editor->line_h * editor->line_h);
+    if (offset < 2 * lh || offset > height / 2)
+        wsap_editor_view_scroll_line_to(editor, target, (height / 4 / lh) * lh);
     sync_position(view);
     if (view->host.moved) view->host.moved(view->host.ud, view);
     return true;

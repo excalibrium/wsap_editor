@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "ui/preview/change.h"
 
 #include "ide/diff.h"
@@ -44,11 +46,17 @@ static struct wsap_preview_row *push_row(struct wsap_change_preview *preview, en
 bool wsap_change_preview_add_row(struct wsap_change_preview *preview, enum wsap_row_kind kind,
                                  const char *text)
 {
+    if (!preview || !text) return false;
+    char *copy = strdup(text);
+    if (!copy) return false;
     struct wsap_preview_row *row = push_row(preview, kind);
-    if (!row) return false;
-    row->text = strdup(text);
-    row->length = row->text ? (uint32_t)strlen(row->text) : 0;
-    return row->text;
+    if (!row) {
+        free(copy);
+        return false;
+    }
+    row->text = copy;
+    row->length = (uint32_t)strlen(copy);
+    return true;
 }
 
 struct preview_source {
@@ -116,6 +124,7 @@ static bool add_line(struct wsap_change_preview *preview, const struct preview_s
         for (size_t i = first; i < *next_word; ++i) {
             const struct wsap_diff_span *span = &words->spans[side][i];
             if (span->start >= length) break;
+            if (span->end < span->start) continue;
             row->spans[row->span_count++] = (struct wsap_row_span){
                 at[span->start], at[span->end < length ? span->end : length] };
         }
@@ -187,7 +196,8 @@ static bool add_changes(struct wsap_change_preview *preview, const struct previe
         }
         shown = start + block->count[1];
         uint32_t next = i + 1 < file->block_count ? file->blocks[i + 1].start[1] : file->sides[1].line_count;
-        for (uint32_t stop = shown + PREVIEW_CONTEXT; shown < next && shown < stop; ++shown)
+        uint32_t stop = shown <= UINT32_MAX - PREVIEW_CONTEXT ? shown + PREVIEW_CONTEXT : UINT32_MAX;
+        for (; shown < next && shown < stop; ++shown)
             if (!add_line(preview, source, 1, shown, WSAP_ROW_CONTEXT, NULL, NULL)) return false;
     }
     return true;
@@ -199,7 +209,8 @@ bool wsap_change_preview_add_file(struct wsap_change_preview *preview, const cha
                                   enum wsap_lang lang, uint32_t tab_size)
 {
     struct wsap_diff_file file = {0};
-    struct preview_source source = { .file = &file, .tab_size = tab_size ? tab_size : 4 };
+    uint32_t clamped_tab = tab_size ? (tab_size > 16u ? 16u : tab_size) : 4u;
+    struct preview_source source = { .file = &file, .tab_size = clamped_tab };
     bool ok = wsap_diff_side_set(&file.sides[0], before, before_length);
     if (ok) ok = wsap_diff_side_set(&file.sides[1], after, after_length);
     else free(after);
