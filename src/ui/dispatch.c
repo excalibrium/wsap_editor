@@ -6,6 +6,7 @@
 #include "ui/python/python.h"
 #include "ui/buffer_search.h"
 #include "ide/config_file.h"
+#include "platform/path.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -341,15 +342,18 @@ static void parent_dir_of(const char *path, char *out, size_t cap)
     if (!path || !path[0]) {
         return;
     }
-    const char *slash = strrchr(path, '/');
+    const char *slash = wsap_last_path_sep(path);
     if (!slash) {
         snprintf(out, cap, ".");
         return;
     }
     size_t len = (size_t)(slash - path);
     if (len == 0u) {
-        snprintf(out, cap, "/");
+        snprintf(out, cap, "%c", *slash);
         return;
+    }
+    if (wsap_drive_path(path) && len == 2u) {
+        len = 3u;
     }
     if (len >= cap) {
         len = cap - 1u;

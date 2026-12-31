@@ -4,6 +4,7 @@
 #endif
 
 #include "ide/git.h"
+#include "platform/path.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -348,6 +349,55 @@ static void test_file_diff(const char *root)
 }
 #endif
 
+static bool create_nonrepo_dir(const char *root, char *out, size_t cap)
+{
+    char cur[PATH_MAX];
+    char outer[PATH_MAX] = {0};
+    int n = snprintf(cur, sizeof(cur), "%s", root);
+    assert(n > 0 && (size_t)n < sizeof(cur));
+    bool enclosed = false;
+    for (;;) {
+        char marker[PATH_MAX];
+        test_path_join(marker, sizeof(marker), cur, ".git");
+        struct stat st;
+        if (stat(marker, &st) == 0) {
+            n = snprintf(outer, sizeof(outer), "%s", cur);
+            assert(n > 0 && (size_t)n < sizeof(outer));
+            enclosed = true;
+        }
+        const char *slash = wsap_last_path_sep(cur);
+        if (!slash) break;
+        size_t cut = (size_t)(slash - cur);
+        if (cut == 0u || (wsap_drive_path(cur) && cut == 2u)) {
+            if (cur[cut + 1u] == '\0') break;
+            cur[cut + 1u] = '\0';
+            continue;
+        }
+        cur[cut] = '\0';
+    }
+    if (!enclosed) {
+        test_path_join(out, cap, root, "not-a-repo");
+        test_mkdir_p(out);
+        return true;
+    }
+    /* When TMPDIR is unset and cwd sits inside the checkout, place the
+     * non-repo probe above the outermost enclosing .git entry so libgit2's
+     * upward discovery returns WSAP_GIT_ERR_NOT_FOUND. */
+    const char *slash = wsap_last_path_sep(outer);
+    if (!slash) return false;
+    size_t cut = (size_t)(slash - outer);
+    if (cut == 0u || (wsap_drive_path(outer) && cut == 2u)) {
+        outer[cut + 1u] = '\0';
+    } else {
+        outer[cut] = '\0';
+    }
+    size_t len = strlen(outer);
+    const char *sep = (len > 0u && wsap_is_path_sep(outer[len - 1u])) ? "" : "/";
+    n = snprintf(out, cap, "%s%swsap-nonrepo-XXXXXX", outer, sep);
+    assert(n > 0 && (size_t)n < cap);
+    return mkdtemp(out) != NULL;
+}
+
 static void test_audit_edges(const char *root, wsap_git *repo)
 {
     /* Leading '-' arguments must be rejected to prevent Git option injection. */
@@ -376,10 +426,10 @@ static void test_audit_edges(const char *root, wsap_git *repo)
 
     /* Non-repo open, NULL guards, and unsafe blame paths (including '.' and '\'). */
     char nonrepo[PATH_MAX];
-    test_path_join(nonrepo, sizeof(nonrepo), root, "not-a-repo");
-    test_mkdir_p(nonrepo);
+    assert(create_nonrepo_dir(root, nonrepo, sizeof(nonrepo)));
     wsap_git *none = NULL;
     assert(wsap_git_open(nonrepo, &none) == WSAP_GIT_ERR_NOT_FOUND && !none);
+    test_temp_dir_remove(nonrepo);
     assert(wsap_git_last_error(NULL)[0] == '\0');
     char head[65] = {0};
     assert(!wsap_git_head_id(NULL, head));

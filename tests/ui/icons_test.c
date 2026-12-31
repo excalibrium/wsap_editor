@@ -3,6 +3,9 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include <wui_tk/widgets.h>
 
 #include "ide/icon_pack.h"
@@ -295,8 +298,14 @@ static void test_pack_icon(wsap_icon_cache *cache)
     test_path_join(path, sizeof(path), dir, "bad.svg");
     test_write_string(path, "not an SVG");
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 16, &image));
-    /* Directories must be rejected as non-regular files. */
+    /* Directories and FIFOs must be rejected without blocking. */
     assert(!wsap_icon_cache_get_path(cache, dir, wui_tk_rgb(255, 0, 0), 16, &image));
+#ifndef _WIN32
+    char fifo[PATH_MAX];
+    test_path_join(fifo, sizeof(fifo), dir, "pipe.svg");
+    assert(mkfifo(fifo, 0600) == 0);
+    assert(!wsap_icon_cache_get_path(cache, fifo, wui_tk_rgb(255, 0, 0), 16, &image));
+#endif
     /* Out-of-range sizes must be rejected immediately without caching or disk reads. */
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 0, &image));
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 4097, &image));

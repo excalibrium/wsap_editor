@@ -360,7 +360,7 @@ static struct editor_document *build_document(const struct wsap_diff_view *view,
     size_t total = 0, length;
     for (size_t i = 0; i < rows->count; ++i) {
         (void)row_text(view, &rows->items[i], editor, &length);
-        if (length >= SIZE_MAX - total) return NULL;
+        if (total > SIZE_MAX - 2u || length > SIZE_MAX - 2u - total) return NULL;
         total += length + 1;
     }
     char *text = malloc(total + 1);

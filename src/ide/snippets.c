@@ -562,16 +562,7 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
     }
 
     char *final_path = path_join(dir, "installed.json");
-    char *tmp_path = NULL;
-    if (final_path) {
-#ifdef _WIN32
-        char tmp_name[96];
-        snprintf(tmp_name, sizeof(tmp_name), "installed.json.tmp.%ld", (long)getpid());
-        tmp_path = path_join(dir, tmp_name);
-#else
-        tmp_path = path_join(dir, "installed.json.tmp.XXXXXX");
-#endif
-    }
+    char *tmp_path = final_path ? path_join(dir, "installed.json.tmp.XXXXXX") : NULL;
     if (!final_path || !tmp_path) {
         free(json);
         free(final_path);
@@ -579,10 +570,8 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
         if (err && err_cap) snprintf(err, err_cap, "Out of memory");
         return false;
     }
-#ifdef _WIN32
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-#else
     int fd = mkstemp(tmp_path);
+#ifndef _WIN32
     if (fd >= 0) {
         (void)fchmod(fd, 0644);
         int fl = fcntl(fd, F_GETFD);

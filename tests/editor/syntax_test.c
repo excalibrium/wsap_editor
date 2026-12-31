@@ -1008,9 +1008,11 @@ static size_t edit_at_random(struct editor_text *buffer, char *text,
         memcpy(add + add_len, p, strlen(p));
         add_len += strlen(p);
     }
-    assert(editor_text_replace(buffer, at, cut, add, add_len));
+    assert(editor_text_replace(buffer, at, cut, add_len ? add : "", add_len));
     memmove(text + at + add_len, text + at + cut, len - at - cut);
-    memcpy(text + at, add, add_len);
+    if (add_len) {
+        memcpy(text + at, add, add_len);
+    }
     return len - cut + add_len;
 }
 

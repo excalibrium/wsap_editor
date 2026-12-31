@@ -10,7 +10,9 @@
 #include <string.h>
 #include <strings.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #ifdef WSAP_HAS_RSVG
@@ -28,6 +30,7 @@
 #include "editor/syntax.h"
 #include "ide/icon_pack.h"
 #include "ide/viewers.h"
+#include "platform/path.h"
 #include "ui/theme/theme.h"
 
 typedef struct icon_cache_entry {
@@ -511,7 +514,7 @@ void wsap_icon_for_file(const wsap_theme *th,
     wsap_icon_id id = WSAP_ICON_FILE;
     wui_tk_color col = th ? th->fg_muted : wui_tk_rgb(140, 148, 160);
     if (name_or_path && name_or_path[0]) {
-        const char *slash = strrchr(name_or_path, '/');
+        const char *slash = wsap_last_path_sep(name_or_path);
         const char *name = slash ? slash + 1 : name_or_path;
         if (strcasecmp(name, ".gitignore") == 0 ||
             strcasecmp(name, ".gitattributes") == 0 ||
@@ -1035,15 +1038,25 @@ bool wsap_icon_cache_get_path(wsap_icon_cache *cache,
         }
     }
 
-    FILE *fp = fopen(svg_path, "rb");
+    /* Open non-blocking before fstat so a FIFO cannot stall the UI thread. */
+    FILE *fp = NULL;
+#ifdef _WIN32
+    fp = fopen(svg_path, "rb");
+#else
+    int fd = open(svg_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            fp = fdopen(fd, "rb");
+        }
+        if (!fp) {
+            close(fd);
+        }
+    }
+#endif
     uint32_t *argb = NULL;
     if (fp) {
-        bool regular = true;
-#ifndef _WIN32
-        struct stat st;
-        regular = fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode);
-#endif
-        if (regular && fseek(fp, 0, SEEK_END) == 0) {
+        if (fseek(fp, 0, SEEK_END) == 0) {
             long sz = ftell(fp);
             if (sz > 0 && sz <= 512 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
                 size_t len = (size_t)sz;

@@ -316,8 +316,9 @@ static void test_piece_boundaries(void)
     /* Split the first CRLF, cross several line-index boundaries in the
      * insertion, then backspace through the added and original bytes. */
     size_t at = boundary;
+    static const char chars[] = "x\r\n\n";
     for (int i = 0; i < 400; ++i) {
-        const char *ch = "x\r\n\n" + i % 4;
+        const char *ch = &chars[i % 4];
         assert(editor_text_insert(text, at, ch, 1));
         model_insert(&model, at++, ch, 1);
     }

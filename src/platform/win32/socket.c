@@ -5,11 +5,20 @@
 #include <iphlpapi.h>
 #include "platform/win32/child.h"
 
+static INIT_ONCE sockets_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_sockets(PINIT_ONCE once, PVOID param, PVOID *context)
+{
+    (void)once;
+    (void)param;
+    (void)context;
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}
+
 static bool start_sockets(void)
 {
-    static bool started;
-    WSADATA data;
-    return started || (started = !WSAStartup(MAKEWORD(2, 2), &data));
+    return InitOnceExecuteOnce(&sockets_once, init_sockets, NULL, NULL) != FALSE;
 }
 
 HANDLE wsap_win_socket_open(int port, bool ipv6)

@@ -25,13 +25,14 @@ char *wsap_ide_source_root(const wsap_ide *ide, const char *path)
     const char *root = wsap_project_root_for_path(ide->project, path);
     if (root) return strdup(root);
     char *dir = realpath(path, NULL);
-    char *slash = dir ? strrchr(dir, '/') : NULL;
+    const char *slash = dir ? wsap_last_path_sep(dir) : NULL;
     if (!slash) {
         free(dir);
         return NULL;
     }
-    if (slash == dir || (wsap_drive_path(dir) && slash == dir + 2)) ++slash;
-    *slash = '\0';
+    size_t cut = (size_t)(slash - dir);
+    if (cut == 0u || (wsap_drive_path(dir) && cut == 2u)) ++cut;
+    dir[cut] = '\0';
     return dir;
 }
 
@@ -80,7 +81,7 @@ bool wsap_ide_save_source(wsap_ide *ide, wsap_tab *tab)
 static bool run_file(wsap_ide *ide, const char *root, const char *python,
                      const char *path, const char *venv)
 {
-    const char *name = strrchr(path, '/');
+    const char *name = wsap_last_path_sep(path);
     char title[64];
     snprintf(title, sizeof(title), "Run  %.56s", name ? name + 1 : path);
     char *env[3];
