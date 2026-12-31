@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,7 +93,11 @@ char *wsap_words_join(char *const *words, size_t count)
 {
     size_t size = 1;
     /* A single quote becomes four bytes, and each word can get two quotes. */
-    for (size_t i = 0; i < count; ++i) size += 4 * strlen(words[i]) + 3;
+    for (size_t i = 0; i < count; ++i) {
+        size_t len = strlen(words[i]);
+        if (len > (SIZE_MAX - 3u) / 4u || 4u * len + 3u > SIZE_MAX - size) return NULL;
+        size += 4u * len + 3u;
+    }
     char *out = malloc(size);
     if (!out) return NULL;
     size_t used = 0;
@@ -171,6 +176,7 @@ const struct wsap_lsp_config *wsap_lsp_config_find(const struct wsap_lsp_configs
 
 bool wsap_lsp_configs_put(struct wsap_lsp_configs *configs, struct wsap_lsp_config *config)
 {
+    if (!configs || !config || !config->name) return false;
     struct wsap_lsp_config *old = (struct wsap_lsp_config *)wsap_lsp_config_find(configs, config->name);
     bool empty = !config->path && !config->has_args && !config->env_count;
     if (empty) {
@@ -184,6 +190,7 @@ bool wsap_lsp_configs_put(struct wsap_lsp_configs *configs, struct wsap_lsp_conf
     if (old) {
         wsap_lsp_config_clear(old);
     } else {
+        if (configs->count >= SIZE_MAX / sizeof(*configs->items) - 1u) return false;
         struct wsap_lsp_config *items = realloc(configs->items, (configs->count + 1) * sizeof(*items));
         if (!items) return false;
         configs->items = items;
@@ -308,7 +315,9 @@ char *wsap_lsp_program(const wsap_lsp_server_spec *spec, const struct wsap_lsp_c
     const char *path = config && config->path ? config->path : spec->command;
     const char *home = getenv("HOME");
     if (strncmp(path, "~/", 2) || !home) return strdup(path);
-    size_t size = strlen(home) + strlen(path);
+    size_t hlen = strlen(home), plen = strlen(path);
+    if (hlen > SIZE_MAX - plen) return NULL;
+    size_t size = hlen + plen;
     char *full = malloc(size);
     if (full) snprintf(full, size, "%s%s", home, path + 1);
     return full;
