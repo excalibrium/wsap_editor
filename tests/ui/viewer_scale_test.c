@@ -504,10 +504,23 @@ static void check_viewer_safety_regressions(wui_tk_surface *surface, wui_tk_font
     char dir[PATH_MAX];
     test_temp_dir_create(dir, sizeof(dir), "viewer_safety");
 
+    /* NULL img_view returns an empty canvas rectangle. */
+    wui_tk_rect2i empty = wsap_img_view_canvas_px(NULL);
+    assert(empty.x == 0 && empty.y == 0 && empty.width == 0 && empty.height == 0);
+
     /* Opening a directory as an SVG must fail cleanly without reading a directory stream. */
     wsap_img_view dir_img;
     assert(!wsap_img_view_init(&dir_img, dir, true, wsap_theme_at(0), fonts));
     wsap_img_view_destroy(&dir_img);
+
+    /* Invalid SVG replacement clears stale pixels, transparency flag, and generation. */
+    wsap_img_view svg;
+    (void)wsap_img_view_init(&svg, NULL, true, wsap_theme_at(0), fonts);
+    svg.has_transparency = true;
+    svg.generation = 42u;
+    assert(!wsap_img_view_set_svg(&svg, "<not-svg", 8));
+    assert(svg.argb == NULL && !svg.has_transparency && svg.generation == 0u);
+    wsap_img_view_destroy(&svg);
 
     /* Capture-lost clears img dragging and extreme pan stays clamped within safe range. */
     wsap_img_view img;
@@ -519,14 +532,130 @@ static void check_viewer_safety_regressions(wui_tk_surface *surface, wui_tk_font
     wui_tk_ui_event lost = { .kind = WUI_TK_EVENT_CAPTURE_LOST };
     assert(wui_tk_widget_event(&img.widget, &lost));
     assert(!img.dragging);
+    wui_tk_ui_event bad_scroll = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_SCROLL, .scroll_x = NAN, .scroll_y = INFINITY,
+    }, 0);
+    assert(!wui_tk_widget_event(&img.widget, &bad_scroll));
     wui_tk_ui_event left = wui_tk_ui_event_key((wui_tk_key_event){
         .key = WUI_TK_UI_KEY_LEFT, .pressed = true,
     }, 0);
     assert(wui_tk_widget_event(&img.widget, &left));
     assert(isfinite(img.pan_x) && fabsf(img.pan_x) <= (float)(INT32_MAX / 2));
     assert(isfinite(img.pan_y) && fabsf(img.pan_y) <= (float)(INT32_MAX / 2));
+
+    /* Long filename in the image status bar stays clipped left of right-side metadata. */
+    char long_path[PATH_MAX];
+    test_path_join(long_path, sizeof(long_path), dir,
+                   "very_long_image_filename_that_would_otherwise_collide_with_status_controls_abcdefghijklmnopqrstuvwxyz_0123456789.png");
+    free(img.source_path);
+    img.source_path = strdup(long_path);
+    uint8_t rgba[4] = { 40, 120, 220, 255 };
+    img.image = (struct wsap_image){ .rgba = malloc(4), .width = 1, .height = 1 };
+    assert(img.image.rgba != NULL);
+    memcpy(img.image.rgba, rgba, 4);
+    img.argb = malloc(sizeof(uint32_t));
+    assert(img.argb != NULL);
+    img.argb[0] = 0xFF2878DCu;
+    img.generation = 1u;
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = 1.0f });
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(1000, 200));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i right_box = text_bounds(
+        &scene, "100%   wheel or Ctrl+scroll zoom  |  drag pan  |  0 reset  |  F fit", 12.0f);
+    assert(right_box.width > 0);
+    bool saw_left = false;
+    wui_tk_rect2i clip_stack[16];
+    uint32_t clip_depth = 0u;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind == WUI_TK_OP_PUSH_CLIP) {
+            assert(clip_depth < 16u);
+            clip_stack[clip_depth++] = op->bounds_px;
+            continue;
+        }
+        if (op->kind == WUI_TK_OP_POP_CLIP) {
+            if (clip_depth > 0u) clip_depth--;
+            continue;
+        }
+        if (op->kind != WUI_TK_OP_TEXT_RUN) continue;
+        wui_tk_str txt = wui_tk_scene_op_text(&scene, op);
+        if (wui_tk_str_find(txt, WUI_TK_LIT("very_long_image_filename"), NULL)) {
+            saw_left = true;
+            assert(clip_depth > 0u);
+            assert(clip_stack[clip_depth - 1u].x + clip_stack[clip_depth - 1u].width <= right_box.x);
+            assert(op->bounds_px.x + op->bounds_px.width <= right_box.x);
+        }
+    }
+    assert(saw_left);
+    wui_tk_scene_destroy(&scene);
     assert(wui_tk_surface_set_root(surface, NULL));
     wsap_img_view_destroy(&img);
+
+    /* Non-finite font sizes fall back to WSAP_DEFAULT_BUFFER_FONT_SIZE. */
+    wsap_md_view md;
+    wsap_md_view_init(&md, NULL, "hello `code`\n", 13, wsap_theme_at(0), fonts, INFINITY);
+    assert(md.font_size_px == WSAP_DEFAULT_BUFFER_FONT_SIZE);
+    if (md.doc.block_count > 0 && md.doc.blocks[0].span_count > 0) {
+        md.doc.blocks[0].spans[0].start = 1u;
+        md.doc.blocks[0].spans[0].length = SIZE_MAX;
+    }
+    md.font_size_px = 0.5f;
+    assert(wui_tk_surface_set_root(surface, &md.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(320, 180));
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_md_view_destroy(&md);
+
+    /* Multi-cell table selection renders its bounding stroke cleanly. */
+    wsap_table_view table;
+    const char *csv = "a,b,c\n1,2,3\n4,5,6\n";
+    wsap_table_view_init(&table, NULL, csv, strlen(csv), wsap_theme_at(0), fonts, NAN);
+    assert(table.font_size_px == WSAP_DEFAULT_BUFFER_FONT_SIZE);
+    wsap_table_view_move(&table, 1, 1, true);
+    assert(table.doc.has_selection);
+    assert(wui_tk_surface_set_root(surface, &table.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(480, 240));
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_table_view_destroy(&table);
+
+    /* Empty notebook does not scroll on Page Down or End. */
+    wsap_notebook_view nb;
+    wsap_notebook_view_init(&nb, NULL, wsap_theme_at(0), fonts, INFINITY);
+    assert(nb.font_size_px == WSAP_DEFAULT_BUFFER_FONT_SIZE);
+    assert(wui_tk_surface_set_root(surface, &nb.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(320, 40));
+    wui_tk_ui_event end_key = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_END, .pressed = true,
+    }, 1);
+    (void)wui_tk_widget_event(&nb.widget, &end_key);
+    assert(nb.scroll_y_px == 0);
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_notebook_view_destroy(&nb);
+
+    /* Git graph rejects non-finite font size, tolerates NULL commits, and paints shortstat. */
+    wsap_git_graph_view graph;
+    wsap_git_graph_view_init(&graph, wsap_theme_at(0), fonts, NAN);
+    assert(graph.font_size_px == WSAP_DEFAULT_BUFFER_FONT_SIZE);
+    wsap_git_graph_view_set_commits(&graph, NULL, 5);
+    assert(graph.commit_count == 0u);
+    wsap_git_commit_info ci = {
+        .author = "Alice",
+        .summary = "Initial commit",
+        .shortstat = { .available = true, .additions = 12, .deletions = 3 },
+    };
+    snprintf(ci.hash, sizeof(ci.hash), "0123456789abcdef0123456789abcdef01234567");
+    snprintf(ci.short_hash, sizeof(ci.short_hash), "0123456");
+    wsap_git_graph_view_set_commits(&graph, &ci, 1);
+    assert(wui_tk_surface_set_root(surface, &graph.widget));
+    wui_tk_surface_resize(surface, wui_tk_vec2i_make(640, 200));
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    assert(wui_tk_surface_set_root(surface, NULL));
+    wsap_git_graph_view_destroy(&graph);
 
     test_temp_dir_remove(dir);
 }

@@ -2880,12 +2880,37 @@ static void test_font_controls(void)
     wui_tk_font_done_session(fonts);
 }
 
+static void test_panel_null_and_bounds_guards(void)
+{
+    assert(wsap_panels_project_tree(NULL) == NULL);
+    wsap_panels_reset_project_scroll(NULL);
+    wsap_panels_select_project_row(NULL, 0);
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    wsap_panels_rebuild_slot(&ide, -1);
+    wsap_panels_rebuild_slot(&ide, WSAP_DOCK_CAP);
+    wsap_panels_git_reveal_commit(&ide, "0123456789abcdef");
+
+    wui_tk_widget *welcome = wsap_panels_build_welcome_view(&ide);
+    assert(welcome != NULL);
+    wui_tk_widget_destroy(welcome);
+
+    wui_tk_widget *diag = wsap_panels_build_diagnostics_view(&ide);
+    assert(diag != NULL);
+    wui_tk_widget_destroy(diag);
+
+    wsap_ide_destroy(&ide);
+}
+
 int main(void)
 {
     char root[512];
     test_temp_dir_create(root, sizeof(root), "panels");
     test_env_isolate(root);
 
+    test_panel_null_and_bounds_guards();
     test_diagnostic_copy(root);
     test_search_list_direct_scroll();
     test_large_project_tree(root);
