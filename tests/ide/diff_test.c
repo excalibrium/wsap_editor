@@ -3,6 +3,7 @@
 #endif
 
 #include "ide/diff.h"
+#include "editor/syntax.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -186,6 +187,75 @@ static void test_large_blocks(void)
     free(text[1]);
 }
 
+static void test_edges(void)
+{
+    struct wsap_diff_file file = {0};
+    file.paths[0] = strdup("sample.c");
+    file.paths[1] = strdup("sample.c");
+    file.modes[0] = 0100644u;
+    file.modes[1] = 0100644u;
+    set_side(&file.sides[0], "int alpha(void) { return 1; }\n");
+    set_side(&file.sides[1], "int beta(void) { return 1; }\n");
+    assert(!wsap_diff_file_can_stage_lines(&file));
+    assert(wsap_diff_file_compare(&file));
+    assert(wsap_diff_file_can_stage_lines(&file));
+
+    size_t count = 99;
+    assert(wsap_diff_line_words(NULL, 0, 0, 0, &count) == NULL && count == 0);
+    assert(wsap_diff_line_words(&file, 0, 2, 0, &count) == NULL && count == 0);
+    assert(wsap_diff_line_words(&file, 99, 0, 0, &count) == NULL && count == 0);
+    const struct wsap_diff_span *spans = wsap_diff_line_words(&file, 0, 0, 0, &count);
+    assert(spans && count == 1);
+    assert(wsap_diff_line_words(&file, 0, 0, 5, &count) == NULL && count == 0);
+
+    struct wsap_syntax *syn = wsap_diff_file_parse(&file, 1);
+    assert(syn != NULL);
+    wsap_syntax_destroy(syn);
+
+    file.status = WSAP_DIFF_FILE_RENAMED;
+    assert(!wsap_diff_file_can_stage_lines(&file));
+    file.status = WSAP_DIFF_FILE_MODIFIED;
+    file.modes[0] = 0120000u;
+    assert(!wsap_diff_file_can_stage_lines(&file));
+    file.modes[0] = 0100644u;
+    file.omission = WSAP_DIFF_BINARY;
+    assert(!wsap_diff_file_can_stage_lines(&file));
+    file.omission = WSAP_DIFF_SHOWN;
+    assert(!wsap_diff_file_can_stage_lines(NULL));
+
+    /* Oversized side (>2 MiB) returns NULL from wsap_diff_file_parse. */
+    size_t big = 2u * 1024u * 1024u + 16u;
+    char *big_buf = malloc(big + 1u);
+    assert(big_buf);
+    memset(big_buf, 'a', big);
+    big_buf[big] = '\0';
+    struct wsap_diff_file huge = {0};
+    huge.paths[0] = strdup("huge.c");
+    assert(wsap_diff_side_set(&huge.sides[0], big_buf, big));
+    assert(wsap_diff_file_parse(&huge, 0) == NULL);
+    wsap_diff_file_clear(&huge);
+
+    /* Heading lookup past 4096 lines and clamped line > line_count. */
+    size_t lines = 4120u;
+    char *many = malloc(lines * 6u + 64u);
+    assert(many);
+    size_t pos = 0;
+    memcpy(many + pos, "int top(void)\n", 14u);
+    pos += 14u;
+    for (size_t i = 1; i < lines; i++) {
+        memcpy(many + pos, "  ;\n", 4u);
+        pos += 4u;
+    }
+    many[pos] = '\0';
+    struct wsap_diff_side side = {0};
+    assert(wsap_diff_side_set(&side, many, pos));
+    assert(wsap_diff_side_heading(&side, (uint32_t)lines + 10u) == WSAP_DIFF_NONE);
+    assert(wsap_diff_side_heading(&side, 100u) == 0u);
+    free(side.text);
+    free(side.starts);
+    wsap_diff_file_clear(&file);
+}
+
 int main(void)
 {
     test_lines();
@@ -193,6 +263,7 @@ int main(void)
     test_compare();
     test_hunks();
     test_large_blocks();
+    test_edges();
     struct wsap_diff diff = {0};
     wsap_diff_clear(&diff);
     wsap_diff_clear(NULL);

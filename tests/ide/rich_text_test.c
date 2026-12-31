@@ -148,6 +148,26 @@ static void test_links(void)
     check_link(&rt, "https://x.io/a", "https://x.io/a");
     check_link(&rt, "UP032", "https://x.io/b");
     wsap_rich_text_free(&rt);
+
+    /* Consecutive links with identical URL merge; different URLs remain separate. */
+    assert(wsap_rich_text_append_link(&rt, "ab", 2u, "https://same.test"));
+    assert(wsap_rich_text_append_link(&rt, "cd", 2u, "https://same.test"));
+    assert(rt.run_count == 1u && rt.runs[0].len == 4u);
+    assert(wsap_rich_text_append_link(&rt, "ef", 2u, "https://other.test"));
+    assert(rt.run_count == 2u);
+    wsap_rich_text_free(&rt);
+
+    /* NBSP (0xC2 0xA0) and tab inside link text expand cleanly, and empty/NULL calls are safe. */
+    assert(wsap_rich_text_append_link(&rt, "a\xC2\xA0\tb", 5u, "https://ws.test"));
+    assert(strcmp(rt.text, "a     b") == 0);
+    wsap_rich_text_free(&rt);
+    assert(!wsap_rich_text_append(NULL, "x", 1u, 0u));
+    assert(!wsap_rich_text_append_link(NULL, "x", 1u, "https://x"));
+    assert(!wsap_rich_text_append_markdown(NULL, "x", 1u));
+    assert(!wsap_rich_text_append_markdown(&rt, NULL, 0u));
+    assert(wsap_rich_text_append(&rt, "", 0u, WSAP_RICH_BOLD));
+    assert(wsap_rich_text_run_at(NULL, 0u) == NULL);
+    wsap_rich_text_free(&rt);
 }
 
 int main(void)
