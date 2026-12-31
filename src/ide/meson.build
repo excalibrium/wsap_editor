@@ -34,6 +34,9 @@ endif
 if system != 'windows'
     ide_src += files('process_posix.c')
 endif
+if system == 'darwin'
+    ide_src += files('login_env.c')
+endif
 
 default_keymap = {
     'darwin': 'default-macos.json',

@@ -2,6 +2,10 @@
 #ifdef _WIN32
 #include "platform/win32/utf.h"
 #include <stdlib.h>
+#elif defined(__APPLE__)
+#include "ide/login_env.h"
+#include <stdlib.h>
+#include <unistd.h>
 #endif
 
 #include <stdio.h>
@@ -10,12 +14,37 @@
 #include <wui_tk/platform.h>
 #include <wui_tk/ui.h>
 
+#ifdef __APPLE__
+enum { SHELL_TIMEOUT_MS = 3000 };
+
+/* Finder and the Dock start an app in "/" with a minimal PATH and no locale. Language servers,
+ * debuggers, and the integrated terminal need the values of a terminal session. */
+static void complete_environment(void)
+{
+    /* launchd is the parent of such an app. Terminals set TERM. */
+    if (getppid() != 1 || getenv("TERM")) return;
+
+    const char *home = getenv("HOME"), *shell = getenv("SHELL");
+    char cwd[2];
+    if (home && getcwd(cwd, sizeof(cwd))) (void)chdir(home);
+    if (!getenv("LC_ALL") && !getenv("LC_CTYPE") && !getenv("LANG")) {
+        char locale[64];
+        wui_tk_platform_locale_default(locale, sizeof(locale));
+        setenv("LANG", locale, 1);
+    }
+    wsap_login_env_read_path(shell && *shell ? shell : "/bin/zsh", SHELL_TIMEOUT_MS);
+}
+#endif
+
 static int run_editor(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--version")) {
         puts("wsap_editor " WSAP_EDITOR_VERSION);
         return 0;
     }
+#ifdef __APPLE__
+    complete_environment();
+#endif
 
     wui_tk_app_identity identity;
     if (wui_tk_app_identity_init(&identity, "wsap_editor")) {

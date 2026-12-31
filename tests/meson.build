@@ -61,6 +61,9 @@ ide_test_src = files(
     'ide/viewers_test.c',
     'ide/watcher_test.c',
 )
+if system == 'darwin'
+    ide_test_src += files('ide/login_env_test.c')
+endif
 
 foreach source : ide_test_src
     name = 'ide_' + fs.stem(source)
