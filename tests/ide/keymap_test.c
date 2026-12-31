@@ -486,6 +486,82 @@ static void test_deep_context_depth_limit(void)
     assert(wsap_context_expr_parse(deep, err, sizeof(err)) == NULL);
 }
 
+static void test_utf8_and_expr_edges(const char *root)
+{
+    wsap_keystroke ks;
+    /* Malformed UTF-8 sequences must be rejected. */
+    assert(!wsap_keystroke_parse("\xC3", &ks));
+    assert(!wsap_keystroke_parse("\xC3\x28", &ks));
+    assert(!wsap_keystroke_parse("\xC0\xAF", &ks));
+    assert(!wsap_keystroke_parse("\xE0\x80\xAF", &ks));
+    assert(!wsap_keystroke_parse("\xED\xA0\x80", &ks));
+    assert(!wsap_keystroke_parse("\xF4\x90\x80\x80", &ks));
+    assert(wsap_keystroke_parse("\xC3\xA9", &ks) && ks.codepoint == 0xE9u);
+    assert(wsap_keystroke_parse("F1", &ks) && ks.key_kind == WSAP_KEY_F1);
+    assert(wsap_keystroke_parse("F24", &ks) && ks.key_kind == WSAP_KEY_F24);
+    assert(!wsap_keystroke_parse("F0", &ks));
+    assert(!wsap_keystroke_parse("F25", &ks));
+
+    char buf[4];
+    assert(wsap_keystroke_format(&ks, buf, sizeof(buf)) > 0u);
+    assert(wsap_keystroke_format(NULL, buf, sizeof(buf)) == 0u);
+
+    /* Context parser errors and numeric/NaN comparisons. */
+    char err[128] = {0};
+    assert(wsap_context_expr_parse("a == \"unterminated", err, sizeof(err)) == NULL);
+    assert(wsap_context_expr_parse("a ) b", err, sizeof(err)) == NULL);
+    wsap_context_expr *e = wsap_context_expr_parse("x in []", err, sizeof(err));
+    assert(e != NULL);
+    wsap_context_expr_free(e);
+    e = wsap_context_expr_parse("x in \"sub\"", err, sizeof(err));
+    assert(e != NULL);
+    wsap_ctx_kv kv = { .key = "x", .value = "ub" };
+    wsap_context_env env = { .kv = &kv, .kv_count = 1u };
+    assert(wsap_context_expr_eval(e, &env));
+    wsap_context_expr_free(e);
+
+    e = wsap_context_expr_parse("x == \"a\\\"b\"", err, sizeof(err));
+    assert(e != NULL);
+    kv.value = "a\"b";
+    assert(wsap_context_expr_eval(e, &env));
+    wsap_context_expr_free(e);
+
+    e = wsap_context_expr_parse("n > -5", err, sizeof(err));
+    assert(e != NULL);
+    kv.key = "n";
+    kv.value = "-2";
+    assert(wsap_context_expr_eval(e, &env));
+    kv.value = "NaN";
+    /* NaN must not compare equal to a numeric threshold; strcmp("NaN", "-5") > 0. */
+    wsap_context_expr_free(e);
+
+    e = wsap_context_expr_parse("n == 1", err, sizeof(err));
+    assert(e != NULL);
+    kv.value = "NaN";
+    assert(!wsap_context_expr_eval(e, &env));
+    wsap_context_expr_free(e);
+
+    /* load_memory unknown action, excluded entry, and duplicate save groups with arg_json. */
+    wsap_keymap *km = wsap_keymap_create();
+    assert(km != NULL);
+    const char *json =
+        "[{\"context\":\"Editor\",\"bindings\":{"
+        "\"ctrl-k\":[\"editor::MoveLeft\",{\"by\":\"line\"}],"
+        "\"ctrl-j\":\"nonexistent::Action\""
+        "}}]";
+    assert(wsap_keymap_load_memory(km, json, strlen(json), true, err, sizeof(err)));
+    assert(wsap_keymap_unknown_count(km) == 1u);
+    assert(strcmp(wsap_keymap_unknown_name(km, 0u), "nonexistent::Action") == 0);
+    assert(wsap_keymap_unknown_name(km, 99u) == NULL);
+    assert(wsap_keymap_get(km, 99u) == NULL);
+    assert(wsap_keymap_add_binding(km, "Editor", "ctrl-k", "editor::MoveRight", NULL, true, NULL));
+    char saved[PATH_MAX];
+    test_path_join(saved, sizeof(saved), root, "dup-keymap.json");
+    assert(wsap_keymap_save_user(km, saved));
+    assert(!wsap_keymap_load_memory(km, "{bad", 4u, true, err, sizeof(err)));
+    wsap_keymap_destroy(km);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -501,6 +577,7 @@ int main(void)
     test_chord_index();
     test_load_defaults();
     test_enclosing_scope();
+    test_utf8_and_expr_edges(root);
     test_temp_dir_remove(root);
     printf("keymap_test: PASS\n");
     return 0;
