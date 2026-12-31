@@ -355,8 +355,11 @@ bool wsap_icon_cache_get(wsap_icon_cache *cache,
     return true;
 }
 
-static wui_tk_rect2i centered_icon(wui_tk_rect2i box, int32_t size)
+static wui_tk_rect2i centered_icon(const wui_tk_widget *widget, wsap_icon_id id, wui_tk_rect2i box)
 {
+    bool compact = id == WSAP_ICON_CHEVRON_DOWN_SMALL || id == WSAP_ICON_CHEVRON_RIGHT_SMALL ||
+                   id == WSAP_ICON_LIGHTBULB;
+    int32_t size = wui_tk_widget_px(widget, compact ? 12.0f : 16.0f);
     int32_t side = wui_tk_min_i32(size, wui_tk_min_i32(box.width, box.height));
     return (wui_tk_rect2i){
         box.x + (box.width - side + 1) / 2, box.y + (box.height - side + 1) / 2, side, side,
@@ -368,9 +371,7 @@ bool wsap_icon_paint(wsap_icon_cache *cache, wui_tk_paint_context *paint,
 {
     if (!paint || !cache || wui_tk_rect2i_is_empty(box)) return false;
     if (!color.a) return true;
-    bool compact = id == WSAP_ICON_CHEVRON_DOWN_SMALL || id == WSAP_ICON_CHEVRON_RIGHT_SMALL ||
-                   id == WSAP_ICON_LIGHTBULB;
-    wui_tk_rect2i dst = centered_icon(box, wui_tk_widget_px(paint->widget, compact ? 12.0f : 16.0f));
+    wui_tk_rect2i dst = centered_icon(paint->widget, id, box);
     wui_tk_image_ref mask;
     if (!wsap_icon_cache_get(cache, id, wui_tk_rgb(255, 255, 255), dst.width, &mask)) return false;
     wui_tk_cpu_image_options opt = { .tint = color };
@@ -381,7 +382,7 @@ static void paint_icon_button(const wui_tk_widget *widget, wui_tk_paint_context 
 {
     const icon_button *icon = WUI_TK_CONTAINER_OF(widget->ops, const icon_button, ops);
     wui_tk_rect2i box = wui_tk_paint_bounds(paint);
-    wui_tk_rect2i dst = centered_icon(box, wui_tk_widget_px(widget, 16));
+    wui_tk_rect2i dst = centered_icon(widget, icon->id, box);
     if (dst.width <= 0) return;
     wui_tk_image_ref mask;
     if (!wsap_icon_cache_get(icon->cache, icon->id, wui_tk_rgb(255, 255, 255), dst.width, &mask)) {

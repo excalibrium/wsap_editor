@@ -154,8 +154,9 @@ bool wsap_icon_cache_get(wsap_icon_cache *cache,
 bool wsap_icon_paint(wsap_icon_cache *cache, struct wui_tk_paint_context *paint,
                      wsap_icon_id id, wui_tk_rect2i box, wui_tk_color color);
 
-/* Sets a centered 16 logical pixel icon on a button. Keeps the button's text,
- * tooltip and input behavior. The button borrows cache until destruction.
+/* Sets a centered 16 logical pixel icon on a button, or 12 for a small
+ * chevron. Keeps the button's text, tooltip and input behavior. The button
+ * borrows cache until destruction.
  * Pass WSAP_ICON_NONE to restore the text, or NULL for cache to use the
  * toolkit's fallback icon. */
 void wsap_icon_set_button(wsap_icon_cache *cache, struct wui_tk_button *button, wsap_icon_id id);
