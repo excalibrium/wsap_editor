@@ -1253,7 +1253,7 @@ bool wsap_ide_poll_io(wsap_ide *ide);
 #define WSAP_IDE_POLL_MS 20u
 
 /* Largest number of descriptors that wsap_ide_poll_fds() reports. */
-#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 5u)
+#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 5u + WSAP_DAP_CHILD_FD_MAX)
 
 /* Writes the descriptors whose input wsap_ide_poll_io() reads to fds and returns
  * their number. The set can change with each event and each poll. */

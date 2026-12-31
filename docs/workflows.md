@@ -155,6 +155,33 @@ Install [pytest](https://docs.pytest.org/en/stable/how-to/usage.html) in the sel
 | Python → Stop Tests | Cancels the worker and keeps the results already reported |
 | Python → Show Tests | Opens the results without starting a run |
 
+### Debug configurations
+
+To debug a program that needs arguments, such as a web server, describe it in `.wsap/debug.json` or `.zed/debug.json` in the project root. This example starts a Django development server:
+
+```json
+[
+    {
+        "label": "Django",
+        "adapter": ".venv/bin/python",
+        "adapterArgs": ["-m", "debugpy.adapter"],
+        "request": "launch",
+        "program": "manage.py",
+        "args": ["runserver"],
+        "env": { "DJANGO_SETTINGS_MODULE": "mysite.settings.dev" }
+    }
+]
+```
+
+Press `F4` or select "Debug → Start Debugging" to start the first configuration. Save changed files first. The editor reads the configurations when it opens or trusts a project, so reopen the project after you edit them.
+
+| Key | Behavior |
+|---|---|
+| `cwd` | Sets the working directory. The default is the project root. |
+| `env` | Adds environment variables to those of the editor. `null` removes a variable. |
+
+On macOS and Linux, the debugger attaches to each Python process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one. On Windows, the debugger attaches only to the first process, so add `--noreload` to the arguments of `runserver`.
+
 ## Code intelligence and previews
 
 Markdown, SVG, and CSV previews follow unsaved edits from the source tab and move with the tab when saved under a new name. In image previews, pan with a touchpad or by dragging, and zoom with the scroll wheel or by holding `Ctrl` or `Cmd` while scrolling vertically on a touchpad.

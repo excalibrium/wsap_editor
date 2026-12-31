@@ -14,6 +14,12 @@ typedef enum wsap_dap_state {
     WSAP_DAP_EXITED,
 } wsap_dap_state;
 
+/* Environment variable of the debuggee. A NULL value removes an inherited variable. */
+typedef struct wsap_dap_env {
+    char *name;
+    char *value;
+} wsap_dap_env;
+
 /* Launch or attach configuration loaded from JSON or added interactively. */
 typedef struct wsap_dap_config {
     char *label;
@@ -24,6 +30,9 @@ typedef struct wsap_dap_config {
     char *program;
     char **args;
     size_t arg_count;
+    /* Sent with the launch request. The adapter applies them. */
+    wsap_dap_env *env;
+    size_t env_count;
     char *cwd;
     int attach_pid;
 } wsap_dap_config;
@@ -69,7 +78,8 @@ typedef void (*wsap_dap_output_cb)(const char *category, const char *text,
 typedef void (*wsap_dap_evaluate_cb)(const char *expr, const char *result,
                                      bool failed, void *user_data);
 
-/* Submit the current document breakpoints when the adapter accepts them. */
+/* Submits the current document breakpoints when the adapter accepts them. Runs for the
+ * launched program and again for each process that the program starts. */
 typedef void (*wsap_dap_configure_cb)(void *user_data);
 
 /* Receives the selected frame when the client starts loading its scopes.
@@ -86,7 +96,10 @@ typedef struct wsap_dap_callbacks {
     void *user_data;
 } wsap_dap_callbacks;
 
-/* Opaque handle for one DAP adapter subprocess and debug session. */
+/* Opaque handle for one DAP adapter subprocess and the program that it debugs. If the
+ * adapter reports processes that the program starts, the client attaches to them as well,
+ * except on Windows. The state, threads, frames, and variables belong to one process at a
+ * time. A process that stops while another one is shown waits until that one continues. */
 typedef struct wsap_dap_client wsap_dap_client;
 
 /* Allocates and initializes a DAP client in WSAP_DAP_IDLE state. Release with
@@ -136,9 +149,16 @@ int wsap_dap_poll_fd(const wsap_dap_client *client);
 /* Returns the adapter's diagnostic stream descriptor or -1 when closed. */
 int wsap_dap_error_fd(const wsap_dap_client *client);
 
-/* Returns true while client holds output that the adapter pipe did not take yet.
- * wsap_dap_poll() writes it. */
-bool wsap_dap_has_queued_output(const wsap_dap_client *client);
+/* Largest number of descriptors that wsap_dap_child_fds() returns. */
+#define WSAP_DAP_CHILD_FD_MAX 16u
+
+/* Writes the descriptors of the connections to processes that the program started to fds
+ * and returns their number. The set can change with each wsap_dap_poll() call. */
+size_t wsap_dap_child_fds(const wsap_dap_client *client, int fds[WSAP_DAP_CHILD_FD_MAX]);
+
+/* Returns true while client needs regular wsap_dap_poll() calls, because it holds output
+ * that the adapter did not take yet or has more connections than descriptors to report. */
+bool wsap_dap_needs_poll(const wsap_dap_client *client);
 
 /* Returns and clears the flag for changes to debugger controls and data.
  * Console output alone leaves the inspector untouched. */
@@ -170,7 +190,7 @@ const wsap_dap_config *wsap_dap_python_launch(const wsap_dap_client *client);
 /* Source breakpoints owned by an editor document. */
 struct wsap_breakpoints;
 
-/* Replaces the adapter's breakpoints for file with the enabled entries.
+/* Replaces the breakpoints for file with the enabled entries in all debugged processes.
  * Returns false until configuration starts or if queueing fails. */
 bool wsap_dap_set_breakpoints(wsap_dap_client *client, const char *file,
                               const struct wsap_breakpoints *points);
