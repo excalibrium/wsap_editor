@@ -9,6 +9,7 @@ ide_src = files(
     'lsp.c',
     'lsp_config.c',
     'problems.c',
+    'checker.c',
     'project.c',
     'rich_text.c',
     'search.c',

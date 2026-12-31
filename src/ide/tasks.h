@@ -20,6 +20,7 @@ typedef struct wsap_task {
     char *cwd;
     wsap_task_env *env;
     size_t env_count;
+    bool report_problems; /* Parse file, line and column records when the user runs this task. */
 } wsap_task;
 
 /* Collection of loaded tasks and the index of the most recently run task. */

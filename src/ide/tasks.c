@@ -247,6 +247,9 @@ static bool load_tasks_file(wsap_task_list *list, const char *path, const char *
         yyjson_val *label = yyjson_obj_get(val, "label");
         task.label = dup_str(yyjson_is_str(label) ? yyjson_get_str(label) : yyjson_get_str(cmd));
         task.command = dup_str(yyjson_get_str(cmd));
+        const char *matcher = yyjson_get_str(yyjson_obj_get(val, "problem_matcher"));
+        if (!matcher) matcher = yyjson_get_str(yyjson_obj_get(val, "problemMatcher"));
+        task.report_problems = matcher && (!strcmp(matcher, "file:line") || !strcmp(matcher, "$gcc"));
         const char *cwd = yyjson_get_str(yyjson_obj_get(val, "cwd"));
         if (cwd || workspace_root) {
             task.cwd = wsap_project_resolve_path(workspace_root, cwd);

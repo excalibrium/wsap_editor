@@ -42,6 +42,7 @@ static void test_tasks(const char *dir)
     assert(wsap_tasks_last_index(&list) == SIZE_MAX);
     assert(wsap_tasks_load_file(&list, tasks_path));
     assert(list.count == 1);
+    assert(!list.items[0].report_problems);
     assert(strcmp(list.items[0].label, "Greet") == 0);
     assert(strcmp(list.items[0].command, "echo") == 0);
     assert(list.items[0].arg_count == 2);
