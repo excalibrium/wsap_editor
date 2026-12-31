@@ -8200,6 +8200,13 @@ static void lsp_doc_highlight_cb(const wsap_lsp_response *resp, void *ud)
     free(hl);
 }
 
+static bool in_doc_highlight(const wsap_editor_view *ev, uint64_t offset)
+{
+    for (size_t i = 0u; i < ev->doc_highlight_count; i++)
+        if (offset >= ev->doc_highlights[i].start && offset <= ev->doc_highlights[i].end) return true;
+    return false;
+}
+
 static void poll_lsp_doc_highlight(wsap_ide *ide, uint64_t now_ms)
 {
     if (!ide || now_ms == 0u) return;
@@ -8222,6 +8229,12 @@ static void poll_lsp_doc_highlight(wsap_ide *ide, uint64_t now_ms)
     }
     uint64_t off = pc->head;
     uint64_t rev = editor_document_revision(ev->doc);
+    /* The answer is the same for each occurrence of a symbol. */
+    if (ev->doc_highlight_seen_valid && ev->doc_highlight_seen_off != off &&
+        ev->doc_highlight_seen_rev == rev && ev->doc_highlights_rev == rev &&
+        ev->doc_highlight_client_id == client_id && in_doc_highlight(ev, off)) {
+        ev->doc_highlight_seen_off = off;
+    }
     if (!ev->doc_highlight_seen_valid || ev->doc_highlight_seen_off != off ||
         ev->doc_highlight_seen_rev != rev ||
         ev->doc_highlight_client_id != client_id) {

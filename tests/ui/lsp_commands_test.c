@@ -70,7 +70,19 @@ static int fake_action_server(const char *name)
         char *body = calloc(1u, len + 1u);
         assert(body && fread(body, 1u, len, stdin) == len);
         const char *id = strstr(body, "\"id\":");
-        if (id && strstr(body, "\"textDocument/definition\"")) {
+        const char *plain = NULL;
+        if (id && strstr(body, "\"initialize\""))
+            plain = "{\"capabilities\":{\"documentHighlightProvider\":true}}";
+        else if (id && strstr(body, "\"textDocument/documentHighlight\""))
+            plain = "[{\"range\":" SPAN(AT(0,0), AT(0,4)) ",\"kind\":2}]";
+        if (plain) {
+            char reply[256];
+            int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":%s}",
+                             strtoll(id + 5, NULL, 10), plain);
+            assert(n > 0 && (size_t)n < sizeof(reply));
+            printf("Content-Length: %d\r\n\r\n%s", n, reply);
+            fflush(stdout);
+        } else if (id && strstr(body, "\"textDocument/definition\"")) {
             char reply[PATH_MAX + 256];
             int n = snprintf(reply, sizeof(reply),
                 "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"uri\":\"%s\","
@@ -720,6 +732,93 @@ static void send_hover(wsap_editor_view *ev)
     ev->hover_word_start = 0;
     ev->hover_word_end = 3;
     ev->on_hover_request(ev->cb_ud, ev, 0, 0, 0, 0, 3);
+}
+
+/* Returns the lines with a highlight of a four-letter word at column 0, as bits. */
+static unsigned highlighted_lines(wui_tk_surface *surface, const wsap_editor_view *view, wui_tk_color accent)
+{
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_rect2i body = wui_tk_widget_bounds(&view->widget);
+    unsigned lines = 0;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        wui_tk_color c = op->color0;
+        int line = (op->bounds_px.y - body.y - view->pad_y) / view->line_h;
+        if (c.r == accent.r && c.g == accent.g && c.b == accent.b && c.a >= 20 && c.a <= 70 &&
+            op->bounds_px.x + 1 >= body.x + view->gutter_w && op->bounds_px.height == view->line_h - 2 &&
+            op->bounds_px.width >= 2 * view->cell_w && line >= 0 && line < 32) lines |= 1u << line;
+    }
+    wui_tk_scene_destroy(&scene);
+    return lines;
+}
+
+static void on_highlight_init(const wsap_lsp_response *resp, void *data)
+{
+    assert(resp && !resp->has_error);
+    ++*(int *)data;
+}
+
+/* The server reports only the first of two equal words. Both stay highlighted. */
+static void test_word_highlights(const char *root, const char *self_exe)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){960, 540});
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "words.c");
+    test_write_string(path, "word\n\nword\n");
+    wsap_tab *tab = wsap_ide_open_file(&ide, path, 1, 1);
+    assert(tab && wsap_ide_active_editor(&ide) == tab->editor);
+    wsap_editor_view *view = tab->editor;
+    wui_tk_color accent = ide.theme->accent;
+    assert(highlighted_lines(&surface, view, accent) == 5);
+
+    wsap_lsp_client *client;
+    const char *args[] = {"--fake-actions", "none"};
+    assert(wsap_lsp_start(self_exe, args, 2, root, NULL, &client));
+    int initialized = 0;
+    assert(wsap_lsp_initialize(client, on_highlight_init, &initialized) > 0);
+    pump(client, 1);
+    assert(initialized == 1 && wsap_lsp_supports_document_highlight(client));
+    install_pool_client(&ide, client, ".");
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
+    ide.settings.lsp_enabled = true;
+    uint64_t now = 1000;
+    for (int i = 0; i < 400 && !view->doc_highlight_count; i++) {
+        wui_tk_surface_tick(&surface, now += 20);
+        wsap_ide_poll_io(&ide);
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+    }
+    assert(view->doc_highlight_count == 1);
+    assert(highlighted_lines(&surface, view, accent) == 5);
+
+    /* A move inside the word keeps the answer and sends no request. */
+    uint64_t generation = view->doc_hl_gen;
+    wsap_editor_view_set_caret(view, 0, 2);
+    for (int i = 0; i < 10; i++) {
+        wui_tk_surface_tick(&surface, now += 20);
+        wsap_ide_poll_io(&ide);
+    }
+    assert(view->doc_hl_gen == generation && !view->doc_highlight_due_valid);
+    assert(highlighted_lines(&surface, view, accent) == 5);
+
+    /* Off the word, both highlights end. */
+    wsap_editor_view_set_caret(view, 1, 0);
+    wui_tk_surface_tick(&surface, now += 20);
+    wsap_ide_poll_io(&ide);
+    assert(!view->doc_highlight_count && !highlighted_lines(&surface, view, accent));
+    wsap_ide_destroy(&ide);
+    wui_tk_surface_destroy(&surface);
+    wui_tk_css_sheet_destroy(&sheet);
 }
 
 static void test_doc_feature_delivery(const char *root, const char *self_exe)
@@ -1810,6 +1909,7 @@ int main(int argc, char **argv)
     test_restart_clears_pool(root, self_exe);
     test_edit_notifications(root, self_exe);
     test_outline_delivery(root, self_exe);
+    test_word_highlights(root, self_exe);
     test_doc_feature_delivery(root, self_exe);
     test_diagnostic_refresh(root, self_exe);
     test_closed_diagnostics(root, self_exe);

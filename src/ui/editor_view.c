@@ -5412,6 +5412,17 @@ static void visible_columns(float x, float advance, int left, int right,
     *after = b <= 0 ? 0 : b >= length ? length : (size_t)b;
 }
 
+#define CARET_WORD_ALPHA 0.19f
+
+static bool has_doc_highlight(const wsap_editor_view *view, uint64_t start, uint64_t end)
+{
+    for (size_t i = 0u; i < view->doc_highlight_count; i++)
+        if (view->doc_highlights[i].start == start && view->doc_highlights[i].end == end) return true;
+    return false;
+}
+
+/* Paints the words equal to the one at the caret. With skip_lsp, leaves out those
+ * that batch_lsp_doc_highlights_for_span paints. */
 static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
                                           const wsap_editor_view *view,
                                           const wsap_theme *th,
@@ -5419,7 +5430,7 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
                                           const struct wsap_tok *rtoks, size_t nrtoks,
                                           uint64_t r_start,
                                           const char *word, size_t wlen,
-                                          uint64_t self_s, uint64_t self_e,
+                                          uint64_t self_s, uint64_t self_e, bool skip_lsp,
                                           int text_x0, int py, int lh, uint32_t tab_sz,
                                           const struct span_inlay_hint *sh, size_t nsh)
 {
@@ -5455,6 +5466,10 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
         if (left_ok && right_ok && !token_skips_doc_highlight(rtoks, nrtoks, i)) {
             uint64_t abs_s = r_start + (uint64_t)i;
             uint64_t abs_e = abs_s + (uint64_t)wlen;
+            if (skip_lsp && has_doc_highlight(view, abs_s, abs_e)) {
+                i += wlen;
+                continue;
+            }
             bool is_self = (abs_s == self_s && abs_e == self_e);
             int origin = text_x0 - view->scroll_x_px;
             int hx = origin + (fixed ? (int)roundf((float)i * view->mono_ascii_adv_px[0]) :
@@ -5465,7 +5480,7 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
                                     tab_sz, sh, nsh, false));
             pc_push_rrect(&pc->layer2_rrects, &pc->layer2_rrect_count, &pc->layer2_rrect_cap,
                           (wui_tk_rect2i){ hx - 1, py + 1, (ex - hx > 2 ? ex - hx : 2) + 2, lh - 2 },
-                          2, wui_tk_color_scale_alpha(th->accent, is_self ? 0.19f : 0.11f));
+                          2, wui_tk_color_scale_alpha(th->accent, is_self ? CARET_WORD_ALPHA : 0.11f));
             i += wlen;
         } else {
             i++;
@@ -5478,7 +5493,7 @@ static void batch_lsp_doc_highlights_for_span(struct wsap_editor_paint_cache *pc
                                               const wsap_theme *th,
                                               const char *rbytes, uint64_t rlen,
                                               const struct wsap_tok *rtoks, size_t nrtoks,
-                                              uint64_t r_start,
+                                              uint64_t r_start, uint64_t self_s, uint64_t self_e,
                                               int text_x0, int py, int lh, uint32_t tab_sz,
                                               const struct span_inlay_hint *sh, size_t nsh)
 {
@@ -5500,6 +5515,7 @@ static void batch_lsp_doc_highlights_for_span(struct wsap_editor_paint_cache *pc
                  line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks,
                                      ce, tab_sz, sh, nsh, false);
         float alpha = h->kind == 3 ? 0.24f : (h->kind == 2 ? 0.17f : 0.14f);
+        if (h->start == self_s && h->end == self_e && alpha < CARET_WORD_ALPHA) alpha = CARET_WORD_ALPHA;
         pc_push_rrect(&pc->layer2_rrects, &pc->layer2_rrect_count, &pc->layer2_rrect_cap,
                       (wui_tk_rect2i){ hx - 1, py + 1, (ex - hx > 2 ? ex - hx : 2) + 2, lh - 2 },
                       2, wui_tk_color_scale_alpha(th->accent, alpha));
@@ -6667,7 +6683,7 @@ measure_viewport:
         const char *hl_word = NULL;
         size_t hl_word_len = 0u;
         uint64_t hl_self_s = 0u, hl_self_e = 0u;
-        if (!has_lsp_highlights && pc && active_line) {
+        if (pc && active_line) {
             if (!pcache->hl_valid ||
                 pcache->hl_rev != doc_rev ||
                 pcache->hl_head != pc->head ||
@@ -7093,12 +7109,14 @@ measure_viewport:
 
                 if (has_lsp_highlights) {
                     batch_lsp_doc_highlights_for_span(pcache, view, th, rbytes, rlen, use_toks,
-                                                      use_ntoks, r_start, text_x0, py, lh, tab_sz,
-                                                      span_hints, nsh);
-                } else if (has_hl_word && hl_word_len > 0u) {
+                                                      use_ntoks, r_start, hl_self_s, hl_self_e,
+                                                      text_x0, py, lh, tab_sz, span_hints, nsh);
+                }
+                /* A server can leave out equal words, for example undeclared names in C. */
+                if (has_hl_word && hl_word_len > 0u) {
                     batch_doc_highlights_for_span(pcache, view, th, rbytes, rlen, printable,
                                                   use_toks, use_ntoks, r_start, hl_word, hl_word_len, hl_self_s, hl_self_e,
-                                                  text_x0, py, lh, tab_sz, span_hints, nsh);
+                                                  has_lsp_highlights, text_x0, py, lh, tab_sz, span_hints, nsh);
                 }
 
                 if (view->flash_count && view->flash_revision == doc_rev) {
