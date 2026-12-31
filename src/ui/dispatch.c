@@ -2964,6 +2964,12 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
 
     /* --- Diagnostics (center pane tab, matching Zed) --- */
+    case WSAP_ACT_DIAGNOSTICS_CHECK_WORKSPACE:
+        wsap_ide_check_workspace(ide);
+        return true;
+    case WSAP_ACT_DIAGNOSTICS_STOP_WORKSPACE_CHECKS:
+        wsap_ide_stop_workspace_checks(ide);
+        return true;
     case WSAP_ACT_DIAGNOSTICS_DEPLOY: {
         wsap_pane *pane = ide->active_pane;
         for (size_t i = 0; pane && i < pane->tab_count; ++i) {

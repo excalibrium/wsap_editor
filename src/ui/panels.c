@@ -7776,6 +7776,12 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
                     "ide-icon-btn", "Open Search Results in Editor Tab",
                     dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_PROJECT_SEARCH_SEARCH_IN_NEW);
     } else if (active_panel == WSAP_PANEL_PROBLEMS) {
+        add_svg_btn(ide, hdr, "Check Workspace", WSAP_ICON_REFRESH, "ide-icon-btn",
+                    "Check Workspace", dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DIAGNOSTICS_CHECK_WORKSPACE);
+        if (ide->workspace_checks)
+            add_svg_btn(ide, hdr, "Stop Workspace Checks", WSAP_ICON_STOP, "ide-icon-btn",
+                        "Stop Workspace Checks", dispatch_btn_cb, ide,
+                        (uintptr_t)WSAP_ACT_DIAGNOSTICS_STOP_WORKSPACE_CHECKS);
         add_svg_btn(ide, hdr, "Open Problems in Editor Tab", WSAP_ICON_OPEN_IN_TAB,
                     "ide-icon-btn", "Open Problems in Editor Tab",
                     open_problems_tab_cb, ide, 0u);
@@ -9515,7 +9521,7 @@ failed:
 static void diag_tab_refresh_cb(wui_tk_button *btn, void *ud)
 {
     wsap_ide_record_pane_focus(ud, wui_tk_button_widget(btn));
-    wsap_ide_refresh_diagnostics(ud);
+    wsap_ide_check_workspace(ud);
 }
 
 typedef struct diagnostics_tab {
@@ -9578,8 +9584,8 @@ wui_tk_widget *wsap_panels_build_diagnostics_view(wsap_ide *ide)
     wui_tk_widget_set_destroy_observer(root, free_ud_cb, tab);
     wui_tk_widget_set_class(hdr, "ide-search-bar");
     wui_tk_widget_set_class(wui_tk_label_widget(title), "ide-tree-title");
-    add_svg_btn(ide, hdr, "Refresh", WSAP_ICON_REFRESH, "ide-icon-btn",
-                "Refresh", diag_tab_refresh_cb, ide, 0u);
+    add_svg_btn(ide, hdr, "Check Workspace", WSAP_ICON_REFRESH, "ide-icon-btn",
+                "Check Workspace", diag_tab_refresh_cb, ide, 0u);
     wui_tk_widget_set_class(list, "ide-scroll-list");
     size_t errors, warnings, other;
     count_all_diagnostics(ide, &errors, &warnings, &other);

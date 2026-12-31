@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 629,
-  "ide_count": 536,
+  "total_union": 631,
+  "ide_count": 538,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -747,6 +747,20 @@
       "contexts": []
     },
     {
+      "enum": "WSAP_ACT_DIAGNOSTICS_CHECK_WORKSPACE",
+      "name": "diagnostics::CheckWorkspace",
+      "label": "Diagnostics: Check Workspace",
+      "namespace": "diagnostics",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_DIAGNOSTICS_DEPLOY",
       "name": "diagnostics::Deploy",
       "label": "Diagnostics: Deploy",
@@ -765,6 +779,20 @@
       "contexts": [
         "Workspace"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_DIAGNOSTICS_STOP_WORKSPACE_CHECKS",
+      "name": "diagnostics::StopWorkspaceChecks",
+      "label": "Diagnostics: Stop Workspace Checks",
+      "namespace": "diagnostics",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH",
@@ -6736,6 +6764,7 @@
       "contexts": [
         "AcpThread",
         "Pane",
+        "Pane && !Terminal",
         "ThreadHistory"
       ]
     },
@@ -6751,12 +6780,13 @@
       ],
       "has_arg": false,
       "sample_bindings": {
-        "linux": "forward",
+        "linux": "alt-right",
         "macos": "ctrl-_",
         "windows": "forward"
       },
       "contexts": [
-        "Pane"
+        "Pane",
+        "Pane && !Terminal"
       ]
     },
     {

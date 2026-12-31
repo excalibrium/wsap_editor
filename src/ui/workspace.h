@@ -593,6 +593,8 @@ typedef struct wsap_ide {
     struct wsap_problems problems;
     bool diag_refresh_paused;
     bool collecting_diagnostics, diagnostics_changed;
+    bool workspace_checks;
+    uint64_t workspace_check_due_ms;
     bool dap_hover_pending;
     wsap_editor_view *dap_hover_ev;
     char dap_hover_expr[128];
@@ -817,6 +819,12 @@ void wsap_ide_sync_settings(wsap_ide *ide);
 /* Stops language servers and clears their results when disabled. When
  * enabled, starts the server for the active document if available. */
 void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled);
+/* Requests diagnostics from supporting servers across the project roots.
+ * Repeats after file notifications or an explicit server refresh. */
+void wsap_ide_check_workspace(wsap_ide *ide);
+/* Cancels outstanding workspace checks and drops their cached reports.
+ * Direct publications from language servers remain available. */
+void wsap_ide_stop_workspace_checks(wsap_ide *ide);
 /* Receives diagnostics from the primary or auxiliary server identified by a
  * wsap_lsp_slot_cb_ctx. Paused updates replace that server's pending report. */
 void wsap_ide_lsp_diagnostics_cb(const char *uri, const wsap_lsp_diagnostic *diags,

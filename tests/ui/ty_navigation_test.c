@@ -11,6 +11,7 @@
 
 #include "ide/watcher.h"
 #include "ui/dispatch.h"
+#include "ui/docking.h"
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -101,6 +102,43 @@ static void check_outside_changes(wsap_ide *ide, const char *root)
     assert(wait_for_errors(ide, true, 600));
 }
 
+static void check_workspace_reports(wsap_ide *ide, const char *root)
+{
+    char closed[PATH_MAX];
+    test_path_join(closed, sizeof(closed), root, "closed.py");
+    test_write_string(closed, "value: int = 'oops'\n");
+    const wsap_tab *before = wsap_ide_active_tab(ide);
+    assert(!ide->workspace_checks);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DIAGNOSTICS_CHECK_WORKSPACE, NULL));
+    assert(ide->workspace_checks);
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_PROBLEMS);
+    assert(dock >= 0 && wsap_dock_is_open(ide, dock));
+    assert(ide->dock_active_panel[dock] == WSAP_PANEL_PROBLEMS);
+    for (int i = 0; i < 1200 && !ide->problems.counts[EDITOR_SEVERITY_ERROR]; ++i) {
+        wsap_ide_poll_io(ide);
+        nanosleep(&(struct timespec){0, 5000000L}, NULL);
+    }
+    assert(ide->problems.counts[EDITOR_SEVERITY_ERROR] == 1);
+    assert(before == wsap_ide_active_tab(ide));
+    assert(!wsap_ide_find_editor_tab(ide, closed, NULL));
+    test_write_string(closed, "value: int = 1\n");
+    for (int i = 0; i < 600 && ide->problems.counts[EDITOR_SEVERITY_ERROR]; ++i) {
+        wsap_ide_poll_io(ide);
+        nanosleep(&(struct timespec){0, 5000000L}, NULL);
+    }
+    assert(!ide->problems.counts[EDITOR_SEVERITY_ERROR]);
+    test_write_string(closed, "value: int = 'again'\n");
+    for (int i = 0; i < 1200 && !ide->problems.counts[EDITOR_SEVERITY_ERROR]; ++i) {
+        wsap_ide_poll_io(ide);
+        nanosleep(&(struct timespec){0, 5000000L}, NULL);
+    }
+    assert(ide->problems.counts[EDITOR_SEVERITY_ERROR] == 1);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DIAGNOSTICS_STOP_WORKSPACE_CHECKS, NULL));
+    assert(!ide->workspace_checks && !ide->workspace_check_due_ms);
+    assert(!ide->problems.counts[EDITOR_SEVERITY_ERROR]);
+    assert(unlink(closed) == 0);
+}
+
 int main(void)
 {
     char root[PATH_MAX], base[PATH_MAX], child[PATH_MAX], main_py[PATH_MAX], ty_toml[PATH_MAX];
@@ -182,9 +220,22 @@ int main(void)
     }
     assert(definition && call);
     wsap_modals_close(&ide);
+    check_workspace_reports(&ide, root);
     check_outside_changes(&ide, root);
 
     assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+
+    /* A check from the project tree starts the server with no Python tabs. */
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = true;
+    wsap_ide_build_ui(&ide);
+    assert(unlink(child) == 0 && unlink(main_py) == 0);
+    char user[PATH_MAX];
+    test_path_join(user, sizeof(user), root, "user.py");
+    assert(unlink(user) == 0);
+    wsap_ide_open_folder(&ide, root);
+    check_workspace_reports(&ide, root);
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);
     puts("PASS: ty navigation");

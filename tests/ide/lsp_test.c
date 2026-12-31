@@ -115,7 +115,7 @@ static int fake_lsp_server(int argc, char **argv)
             char reply[512];
             if (workspace) {
                 assert(strstr(body, "\"configuration\":true"));
-                assert(strstr(body, "\"diagnostics\":{\"refreshSupport\":true}"));
+                assert(!strstr(body, "\"refreshSupport\":true"));
                 snprintf(reply, sizeof(reply),
                          "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
                          "{\"diagnosticProvider\":{\"identifier\":\"test\","

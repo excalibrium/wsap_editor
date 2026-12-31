@@ -4391,6 +4391,8 @@ static void lsp_send_did_open_for_client(wsap_lsp_client *client,
     free(uri);
 }
 
+static void schedule_workspace_check(wsap_ide *ide);
+
 static void lsp_send_did_close_for_tab(wsap_ide *ide, const wsap_tab *tab, const char *path)
 {
     if (!ide || !tab || !tab->editor || !tab->editor->doc) return;
@@ -4404,6 +4406,8 @@ static void lsp_send_did_close_for_tab(wsap_ide *ide, const wsap_tab *tab, const
     if (!uri) return;
     if (send_primary) (void)wsap_lsp_did_close(slot->primary, uri);
     if (send_aux) (void)wsap_lsp_did_close(slot->aux, uri);
+    if (wsap_lsp_supports_workspace_diagnostics(slot->primary) ||
+        wsap_lsp_supports_workspace_diagnostics(slot->aux)) schedule_workspace_check(ide);
     free(uri);
 }
 
@@ -6415,6 +6419,18 @@ static void lsp_handle_init(wsap_ide *ide, wsap_lsp_client *client,
     }
 }
 
+static void schedule_workspace_check(wsap_ide *ide)
+{
+    if (ide->workspace_checks)
+        ide->workspace_check_due_ms = workspace_now_ms(ide) + 350u;
+}
+
+static void workspace_refresh_cb(void *data)
+{
+    wsap_lsp_slot_cb_ctx *ctx = data;
+    schedule_workspace_check(ctx->ide);
+}
+
 static void lsp_slot_init_cb(const wsap_lsp_response *resp, void *ud)
 {
     wsap_lsp_slot_cb_ctx *ctx = ud;
@@ -6427,6 +6443,7 @@ static void lsp_slot_init_cb(const wsap_lsp_response *resp, void *ud)
     if (client && name && resp->has_error && resp->session_id == wsap_lsp_client_session_id(client))
         set_lsp_failure(ide, name, resp->error_message ? resp->error_message : "Did not initialize");
     lsp_handle_init(ide, client, s->lang, flag, resp);
+    if (*flag && wsap_lsp_supports_workspace_diagnostics(client)) schedule_workspace_check(ide);
     if (ctx->slot_idx == ide->lsp_pool_active) {
         lsp_pool_sync_mirrors(ide);
         wsap_panels_outline_changed(ide);
@@ -6572,9 +6589,15 @@ void wsap_ide_lsp_diagnostics_cb(const char *uri, const wsap_lsp_diagnostic *dia
         }
     }
     const char *owner = wsap_project_root_for_path(ide->project, match);
-    if (owner && slot->root && !strcmp(owner, slot->root) && !dirty)
-        updated |= wsap_problems_publish(&ide->problems, match, session, tag, diags, count,
-                                         open, ide->diag_refresh_paused, 0);
+    if (owner && slot->root && !strcmp(owner, slot->root)) {
+        /* A document publication replaces any project snapshot. A dependency
+         * can change after didClose without changing the file's fingerprint. */
+        uint64_t batch = wsap_lsp_diagnostic_batch(client);
+        size_t keep = !dirty && (!open || batch) ? count : 0;
+        if (keep || ide->problems.size)
+            updated |= wsap_problems_publish(&ide->problems, match, session, tag, diags, keep,
+                                              open, ide->diag_refresh_paused, batch);
+    }
     free(norm);
     free(path);
     if (updated) wsap_ide_refresh_diagnostics(ide);
@@ -6635,6 +6658,8 @@ void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled)
         wsap_ide_ensure_lsp_for_active(ide);
     } else {
         ide->lsp_features_due_ms = 0;
+        ide->workspace_checks = false;
+        ide->workspace_check_due_ms = 0;
         ide->hover_req_ev = NULL;
         lsp_pool_stop_all(ide);
         for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
@@ -6668,7 +6693,8 @@ static bool lsp_slot_start(wsap_ide *ide, size_t idx, bool aux, const wsap_lsp_s
     set_lsp_failure(ide, spec->command, NULL);
     wsap_lsp_slot_cb_ctx *ctx = &ide->lsp_pool_cb_ctx[idx][aux];
     wsap_lsp_callbacks callbacks = {
-        .on_diagnostics = wsap_ide_lsp_diagnostics_cb, .on_message = lsp_on_message_cb, .user_data = ctx,
+        .on_diagnostics = wsap_ide_lsp_diagnostics_cb, .on_message = lsp_on_message_cb,
+        .on_workspace_refresh = workspace_refresh_cb, .user_data = ctx,
     };
     wsap_lsp_client **client = aux ? &slot->aux : &slot->primary;
     if (!wsap_lsp_start_server(spec, wsap_lsp_config_find(&ide->settings.lsp, spec->command), slot->root,
@@ -6728,6 +6754,100 @@ static size_t lsp_pool_acquire(wsap_ide *ide, const char *lang, const char *path
     spec = wsap_lsp_find_secondary_server(lang, spec->command, &ide->settings.lsp);
     if (spec) lsp_slot_start(ide, chosen, true, spec);
     return chosen;
+}
+
+static void workspace_check_done(const wsap_lsp_response *resp, void *data)
+{
+    wsap_lsp_slot_cb_ctx *ctx = data;
+    wsap_ide *ide = ctx->ide;
+    const wsap_lsp_pool_slot *slot = &ide->lsp_pool[ctx->slot_idx];
+    wsap_lsp_client *client = ctx->is_aux ? slot->aux : slot->primary;
+    if (!ide->workspace_checks || resp->session_id != wsap_lsp_client_session_id(client)) return;
+    if (resp->has_error) {
+        wsap_ide_show_toast(ide, resp->error_message ? resp->error_message : "Workspace check failed", NULL);
+        return;
+    }
+    if (wsap_problems_finish(&ide->problems, resp->session_id, (uint64_t)resp->id, ide->diag_refresh_paused))
+        wsap_ide_refresh_diagnostics(ide);
+}
+
+static bool request_workspace_checks(wsap_ide *ide)
+{
+    ide->workspace_check_due_ms = 0;
+    bool pending = false;
+    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i) {
+        const wsap_lsp_pool_slot *s = &ide->lsp_pool[i];
+        if (!s->root || !wsap_project_root_for_path(ide->project, s->root)) continue;
+        for (size_t j = 0; j < 2; ++j) {
+            wsap_lsp_client *client = j ? s->aux : s->primary;
+            if (!client) continue;
+            if (!(j ? s->aux_initialized : s->initialized)) {
+                pending = true;
+                continue;
+            }
+            if (!wsap_lsp_supports_workspace_diagnostics(client)) continue;
+            wsap_lsp_cancel_workspace(client);
+            if (wsap_lsp_check_workspace(client, workspace_check_done, &ide->lsp_pool_cb_ctx[i][j]) > 0)
+                pending = true;
+        }
+    }
+    return pending;
+}
+
+static void start_project_python(wsap_ide *ide)
+{
+    /* Reuse the Files tree. A project check must not walk the disk on the UI thread. */
+    size_t last_root = SIZE_MAX;
+    for (size_t i = 0; i < wsap_project_entry_count(ide->project); ++i) {
+        const wsap_project_entry *entry = wsap_project_entry_get(ide->project, i);
+        if (entry->is_dir || entry->root_index == last_root) continue;
+        if (has_ext_ci(entry->name, ".py") || has_ext_ci(entry->name, ".pyi") ||
+            !strcmp(entry->name, "pyproject.toml") || !strcmp(entry->name, "ty.toml")) {
+            lsp_pool_acquire(ide, "python", entry->path, false);
+            last_root = entry->root_index;
+        }
+    }
+}
+
+void wsap_ide_check_workspace(wsap_ide *ide)
+{
+    if (!ide) return;
+    if (!ide->settings.lsp_enabled || !wsap_project_root_count(ide->project)) {
+        wsap_ide_show_toast(ide, ide->settings.lsp_enabled ? "Open a project folder first"
+                                                            : "Language servers are off", NULL);
+        return;
+    }
+    start_project_python(ide);
+    ide->workspace_checks = true;
+    bool pending = request_workspace_checks(ide);
+    if (!pending) ide->workspace_checks = false;
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_PROBLEMS);
+    if (pending && (!tab || tab->kind != WSAP_ITEM_DIAGNOSTICS) && dock >= 0 &&
+        (!wsap_dock_is_open(ide, dock) || ide->dock_active_panel[dock] != WSAP_PANEL_PROBLEMS))
+        wsap_ide_activate_dock_panel(ide, WSAP_PANEL_PROBLEMS);
+    wsap_ide_refresh_diagnostics(ide);
+    wsap_ide_show_toast(ide, pending ? "Checking workspace" :
+                        "No active server supports workspace checks. Published problems remain visible.", NULL);
+}
+
+void wsap_ide_stop_workspace_checks(wsap_ide *ide)
+{
+    if (!ide) return;
+    ide->workspace_checks = false;
+    ide->workspace_check_due_ms = 0;
+    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i) {
+        wsap_lsp_pool_slot *slot = &ide->lsp_pool[i];
+        for (size_t j = 0; j < 2; ++j) {
+            wsap_lsp_client *client = j ? slot->aux : slot->primary;
+            if (!client) continue;
+            wsap_lsp_cancel_workspace(client);
+            /* Valid request IDs are positive signed integers. */
+            wsap_problems_finish(&ide->problems, wsap_lsp_client_session_id(client), UINT64_MAX, false);
+        }
+    }
+    wsap_ide_refresh_diagnostics(ide);
+    wsap_ide_show_toast(ide, "Workspace checks stopped", NULL);
 }
 
 void wsap_ide_ensure_lsp_for_active(wsap_ide *ide)
@@ -7827,8 +7947,15 @@ static void report_files_to_servers(wsap_ide *ide, const struct wsap_watch_event
     }
     for (size_t i = 0; n && i < WSAP_LSP_POOL_MAX; ++i) {
         const wsap_lsp_pool_slot *slot = &ide->lsp_pool[i];
-        if (slot->primary && slot->initialized) wsap_lsp_did_change_files(slot->primary, changes, n);
-        if (slot->aux && slot->aux_initialized) wsap_lsp_did_change_files(slot->aux, changes, n);
+        for (size_t j = 0; j < 2; ++j) {
+            wsap_lsp_client *client = j ? slot->aux : slot->primary;
+            if (!(j ? slot->aux_initialized : slot->initialized) || !client) continue;
+            if (wsap_lsp_did_change_files(client, changes, n) && ide->workspace_checks &&
+                wsap_lsp_supports_workspace_diagnostics(client)) {
+                wsap_lsp_cancel_workspace(client);
+                schedule_workspace_check(ide);
+            }
+        }
     }
 }
 
@@ -8596,6 +8723,8 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     if (ide->dap && wsap_dap_poll(ide->dap) > 0) changed = true;
     uint64_t now_ms = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
     if (poll_watcher(ide, now_ms)) changed = true;
+    if (ide->workspace_check_due_ms && workspace_now_ms(ide) >= ide->workspace_check_due_ms)
+        request_workspace_checks(ide);
     ide->collecting_diagnostics = false;
     if (ide->diagnostics_changed) {
         wsap_ide_refresh_diagnostics(ide);
@@ -8725,6 +8854,7 @@ uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
     } deadlines[] = {
         { ide->settings.lsp_enabled && ide->lsp_features_due_ms > 0u, ide->lsp_features_due_ms },
         { ide->watch_refresh_pending || ide->watch_refresh_git, ide->watch_refresh_due_ms },
+        { ide->workspace_check_due_ms > 0, ide->workspace_check_due_ms },
         { session_save_pending(ide), ide->session_save_due_ms },
         { ide->fmt_save_pending, ide->fmt_save_deadline_ms },
         { ide->preview_due_ms != 0, ide->preview_due_ms },

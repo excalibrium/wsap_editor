@@ -2265,11 +2265,11 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_obj_add_bool(mdoc, files, "dynamicRegistration", true);
     yyjson_mut_val *workspace = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_val(mdoc, workspace, "didChangeWatchedFiles", files);
-    if (client->callbacks.on_workspace_refresh) {
+    /* Advertising diagnostics.refreshSupport suppresses ty publications after
+     * a dependency changes. Open documents use publications even when the user
+     * has disabled project checks. */
+    if (client->callbacks.on_workspace_refresh)
         yyjson_mut_obj_add_bool(mdoc, workspace, "configuration", true);
-        yyjson_mut_val *diags = yyjson_mut_obj_add_obj(mdoc, workspace, "diagnostics");
-        yyjson_mut_obj_add_bool(mdoc, diags, "refreshSupport", true);
-    }
     yyjson_mut_obj_add_val(mdoc, caps, "workspace", workspace);
     yyjson_mut_obj_add_val(mdoc, params, "capabilities", caps);
 
