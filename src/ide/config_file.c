@@ -28,6 +28,12 @@ bool wsap_config_key_changed(const yyjson_val *before, const yyjson_val *after, 
     yyjson_val *a = yyjson_obj_get(before, key);
     yyjson_val *b = yyjson_obj_get(after, key);
     if (!a || !b) return a != b;
+    if (yyjson_is_int(a) && yyjson_is_int(b)) {
+        if (yyjson_is_sint(a) && yyjson_is_sint(b)) return yyjson_get_sint(a) != yyjson_get_sint(b);
+        if (yyjson_is_uint(a) && yyjson_is_uint(b)) return yyjson_get_uint(a) != yyjson_get_uint(b);
+        if (yyjson_is_sint(a)) return yyjson_get_sint(a) < 0 || (uint64_t)yyjson_get_sint(a) != yyjson_get_uint(b);
+        return yyjson_get_sint(b) < 0 || yyjson_get_uint(a) != (uint64_t)yyjson_get_sint(b);
+    }
     if (yyjson_is_num(a) && yyjson_is_num(b)) return yyjson_get_num(a) != yyjson_get_num(b);
     return !yyjson_equals(a, b);
 }
@@ -78,8 +84,15 @@ static bool write_json(const char *path, const char *json, size_t length)
         FILE *file = fdopen(fd, "wb");
         if (file) {
             bool written = fwrite(json, 1, length, file) == length;
+            if (written) written = fflush(file) == 0;
 #ifndef _WIN32
             if (written && exists) written = fchmod(fd, st.st_mode & 0777) == 0;
+            while (written && fsync(fd) != 0) {
+                if (errno != EINTR) {
+                    written = false;
+                    break;
+                }
+            }
 #endif
             saved = fclose(file) == 0 && written &&
                     editor_file_check(&before, path) == EDITOR_FILE_UNCHANGED &&

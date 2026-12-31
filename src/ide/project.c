@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -611,18 +612,30 @@ static char *unique_copy_path(const char *src_path, const char *dest_dir)
     bool is_dir = path_is_dir(src_path);
     const char *dot = is_dir ? NULL : strrchr(base, '.');
     size_t stem_len = (dot && dot != base) ? (size_t)(dot - base) : strlen(base);
+    if (stem_len > (size_t)INT_MAX) {
+        return NULL;
+    }
     const char *ext = (dot && dot != base) ? dot : "";
 
     for (unsigned n = 1u; n < 10000u; n++) {
-        char candidate_name[1024];
+        int need = (n == 1u)
+            ? snprintf(NULL, 0, "%.*s copy%s", (int)stem_len, base, ext)
+            : snprintf(NULL, 0, "%.*s copy %u%s", (int)stem_len, base, n, ext);
+        if (need < 0) {
+            return NULL;
+        }
+        size_t cap = (size_t)need + 1u;
+        char *candidate_name = malloc(cap);
+        if (!candidate_name) {
+            return NULL;
+        }
         if (n == 1u) {
-            snprintf(candidate_name, sizeof(candidate_name), "%.*s copy%s",
-                     (int)stem_len, base, ext);
+            snprintf(candidate_name, cap, "%.*s copy%s", (int)stem_len, base, ext);
         } else {
-            snprintf(candidate_name, sizeof(candidate_name), "%.*s copy %u%s",
-                     (int)stem_len, base, n, ext);
+            snprintf(candidate_name, cap, "%.*s copy %u%s", (int)stem_len, base, n, ext);
         }
         char *full = path_join(dest_dir, candidate_name);
+        free(candidate_name);
         if (!full) {
             return NULL;
         }
@@ -1036,8 +1049,13 @@ bool wsap_project_toggle_expanded(wsap_project *proj, size_t entry_index)
                                      !proj->entries[entry_index].is_expanded);
 }
 
-static void expand_recursive(wsap_project *proj, const char *dir_path)
+#define WSAP_PROJECT_MAX_WALK_DEPTH 128
+
+static void expand_recursive(wsap_project *proj, const char *dir_path, int depth)
 {
+    if (depth > WSAP_PROJECT_MAX_WALK_DEPTH) {
+        return;
+    }
     set_add(&proj->expanded, dir_path);
     DIR *dir = opendir(dir_path);
     if (!dir) {
@@ -1055,7 +1073,7 @@ static void expand_recursive(wsap_project *proj, const char *dir_path)
         }
         struct stat st;
         if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-            expand_recursive(proj, child);
+            expand_recursive(proj, child, depth + 1);
         }
         free(child);
     }
@@ -1068,7 +1086,7 @@ bool wsap_project_expand_all(wsap_project *proj)
         return false;
     }
     for (size_t i = 0u; i < proj->root_count; i++) {
-        expand_recursive(proj, proj->roots[i]);
+        expand_recursive(proj, proj->roots[i], 0);
     }
     return wsap_project_refresh(proj);
 }
@@ -1179,7 +1197,8 @@ bool wsap_project_rename(wsap_project *proj,
     /* Either argument can point into the project rows that a move replaces. */
     char *src = dup_str(old_path);
     char *dst = dup_str(new_path);
-    bool is_dir = path_is_dir(old_path);
+    struct stat st;
+    bool is_dir = lstat(old_path, &st) == 0 && S_ISDIR(st.st_mode);
     if (!src || !dst || rename(src, dst) != 0) {
         free(src);
         free(dst);
@@ -1208,7 +1227,8 @@ bool wsap_project_duplicate(wsap_project *proj,
     if (!dst) {
         return false;
     }
-    bool is_dir = path_is_dir(src_path);
+    struct stat st;
+    bool is_dir = lstat(src_path, &st) == 0 && S_ISDIR(st.st_mode);
     copy_list copied = {0};
     if (!copy_recursive(src_path, dst, &copied)) {
         free(dst);
@@ -1602,6 +1622,12 @@ static void gi_load(gi_list *list, const char *dir_path, size_t root_len)
     char line[1024];
     while (fgets(line, sizeof(line), fp)) {
         size_t len = strlen(line);
+        if (len == sizeof(line) - 1u && line[len - 1u] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+            }
+            continue;
+        }
         while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
             line[--len] = '\0';
         }
@@ -1693,9 +1719,9 @@ typedef struct list_ctx {
     size_t cap;
 } list_ctx;
 
-static void list_walk(list_ctx *ctx, const char *dir_path)
+static void list_walk(list_ctx *ctx, const char *dir_path, int depth)
 {
-    if (ctx->count >= ctx->max_files) {
+    if (ctx->count >= ctx->max_files || depth > WSAP_PROJECT_MAX_WALK_DEPTH) {
         return;
     }
     size_t saved = ctx->gi.count;
@@ -1740,7 +1766,7 @@ static void list_walk(list_ctx *ctx, const char *dir_path)
             continue;
         }
         if (is_dir) {
-            list_walk(ctx, full);
+            list_walk(ctx, full, depth + 1);
             free(full);
         } else {
             if (ctx->count == ctx->cap) {
@@ -1780,7 +1806,7 @@ bool wsap_project_list_files(const wsap_project *proj,
 
     for (size_t i = 0u; i < proj->root_count && ctx.count < ctx.max_files; i++) {
         ctx.root_len = strlen(proj->roots[i]);
-        list_walk(&ctx, proj->roots[i]);
+        list_walk(&ctx, proj->roots[i], 0);
         for (size_t g = 0u; g < ctx.gi.count; g++) {
             free(ctx.gi.rules[g].pattern);
         }
@@ -1879,12 +1905,23 @@ static bool open_with_system(const char *target)
 #ifdef _WIN32
     return wsap_win_open(target);
 #else
+    char *prefixed = NULL;
+    const char *safe = target;
+    if (target[0] == '-') {
+        prefixed = path_join(".", target);
+        if (!prefixed) {
+            return false;
+        }
+        safe = prefixed;
+    }
 #if defined(__APPLE__)
-    char *argv[] = { "open", (char *)(uintptr_t)target, NULL };
+    char *argv[] = { "open", (char *)(uintptr_t)safe, NULL };
 #else
-    char *argv[] = { "xdg-open", (char *)(uintptr_t)target, NULL };
+    char *argv[] = { "xdg-open", (char *)(uintptr_t)safe, NULL };
 #endif
-    return spawn_detached_exec(argv);
+    bool ok = spawn_detached_exec(argv);
+    free(prefixed);
+    return ok;
 #endif
 
 }
@@ -1915,15 +1952,29 @@ bool wsap_project_reveal_in_file_manager(const char *path)
 #if defined(_WIN32)
     return wsap_win_reveal(path);
 #elif defined(__APPLE__)
-    char *argv[] = { "open", "-R", (char *)(uintptr_t)path, NULL };
-    return spawn_detached_exec(argv);
+    char *prefixed = path[0] == '-' ? path_join(".", path) : NULL;
+    if (path[0] == '-' && !prefixed) {
+        return false;
+    }
+    const char *safe = prefixed ? prefixed : path;
+    char *argv[] = { "open", "-R", (char *)(uintptr_t)safe, NULL };
+    bool ok = spawn_detached_exec(argv);
+    free(prefixed);
+    return ok;
 #else
     char *target = path_is_dir(path) ? dup_str(path) : path_dirname(path);
     if (!target) {
         return false;
     }
-    char *argv[] = { "xdg-open", target, NULL };
+    char *prefixed = target[0] == '-' ? path_join(".", target) : NULL;
+    if (target[0] == '-' && !prefixed) {
+        free(target);
+        return false;
+    }
+    const char *safe = prefixed ? prefixed : target;
+    char *argv[] = { "xdg-open", (char *)(uintptr_t)safe, NULL };
     bool ok = spawn_detached_exec(argv);
+    free(prefixed);
     free(target);
     return ok;
 #endif

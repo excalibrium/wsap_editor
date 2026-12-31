@@ -206,8 +206,9 @@ void wsap_settings_clear(wsap_settings *s)
 static void load_str_field(yyjson_val *obj, const char *key, char **slot)
 {
     yyjson_val *v = yyjson_obj_get(obj, key);
-    if (v && yyjson_is_str(v)) {
-        set_str(slot, yyjson_get_str(v));
+    const char *text = wsap_config_string(v);
+    if (text) {
+        set_str(slot, text);
     }
 }
 
@@ -318,7 +319,7 @@ static const char *const VIM_STYLE_NAMES[] = { "modern", "traditional" };
 static unsigned load_choice(yyjson_val *obj, const char *key, const char *const *names,
                             size_t count, unsigned fallback)
 {
-    const char *name = yyjson_get_str(yyjson_obj_get(obj, key));
+    const char *name = wsap_config_string(yyjson_obj_get(obj, key));
     for (size_t i = 0u; name && i < count; i++) {
         if (strcmp(name, names[i]) == 0) return (unsigned)i;
     }
@@ -346,6 +347,7 @@ static void load_lsp_servers(yyjson_val *root, struct wsap_lsp_configs *configs)
     wsap_lsp_configs_clear(configs);
     size_t i, count;
     yyjson_obj_foreach(servers, i, count, key, server) {
+        if (!yyjson_is_obj(server)) continue;
         yyjson_val *binary = yyjson_obj_get(server, "binary"), *args = yyjson_obj_get(binary, "arguments");
         yyjson_val *env = yyjson_obj_get(binary, "env"), *name, *value;
         const char *path = wsap_config_string(yyjson_obj_get(binary, "path"));
@@ -395,7 +397,9 @@ static void save_lsp_servers(yyjson_mut_doc *doc, yyjson_mut_val *root, const st
         if (config->env_count) {
             yyjson_mut_val *env = yyjson_mut_obj_add_obj(doc, binary, "env");
             for (size_t j = 0; j < config->env_count; ++j) {
-                const char *entry = config->env[j], *equals = strchr(entry, '=');
+                const char *entry = config->env[j];
+                const char *equals = entry ? strchr(entry, '=') : NULL;
+                if (!equals) continue;
                 yyjson_mut_obj_add(env, yyjson_mut_strncpy(doc, entry, (size_t)(equals - entry)),
                                    yyjson_mut_strcpy(doc, equals + 1));
             }
@@ -457,14 +461,16 @@ static bool load_profiles(yyjson_val *root, wsap_settings *s)
     if (count && (!profiles || !names)) goto done;
     size_t i, max;
     yyjson_val *item;
-    yyjson_arr_foreach(list, i, max, item) {
-        const char *name = wsap_config_string(yyjson_obj_get(item, "name"));
-        if (!name || !name[0] || !strcasecmp(name, "Default")) goto done;
-        names[i] = name;
-        profiles[i] = base;
-        profiles[i].name = dup_str(name);
-        read_profile_fields(item, &profiles[i]);
-        if (!profiles[i].name || !profiles[i].theme_name) goto done;
+    if (list) {
+        yyjson_arr_foreach(list, i, max, item) {
+            const char *name = wsap_config_string(yyjson_obj_get(item, "name"));
+            if (!name || !name[0] || !strcasecmp(name, "Default")) goto done;
+            names[i] = name;
+            profiles[i] = base;
+            profiles[i].name = dup_str(name);
+            read_profile_fields(item, &profiles[i]);
+            if (!profiles[i].name || !profiles[i].theme_name) goto done;
+        }
     }
     /* The picker and cycle command use names as identities. Preserve the JSON order. */
     if (count > 1) {
@@ -514,6 +520,7 @@ const char *wsap_settings_python_venv(const wsap_settings *s, const char *root)
 
 bool wsap_settings_set_python_venv(wsap_settings *s, const char *root, const char *venv)
 {
+    if (!s) return false;
     char *copy = venv && *venv ? dup_str(venv) : NULL;
     if (venv && *venv && !copy) return false;
     if (!root || !*root) {
@@ -962,15 +969,16 @@ bool wsap_settings_add_trusted_path(wsap_settings *s, const char *path)
             return true;
         }
     }
-    char **narr = realloc(s->trusted_paths, (s->trusted_path_count + 1u) * sizeof(char *));
-    if (!narr) {
-        return false;
-    }
-    s->trusted_paths = narr;
     char *copy = dup_str(path);
     if (!copy) {
         return false;
     }
+    char **narr = realloc(s->trusted_paths, (s->trusted_path_count + 1u) * sizeof(char *));
+    if (!narr) {
+        free(copy);
+        return false;
+    }
+    s->trusted_paths = narr;
     s->trusted_paths[s->trusted_path_count++] = copy;
     return true;
 }
