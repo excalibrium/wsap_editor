@@ -1320,6 +1320,7 @@ static void lsp_completion_cb(const wsap_lsp_response *resp, void *ud)
         wsap_lsp_completion_item entry;
         if (!wsap_lsp_completion_at(resp->completions, i, &entry)) continue;
         const char *detail = entry.detail;
+        if (detail) detail += strspn(detail, " \t");
         if ((!detail || !*detail) && entry.has_additional_edits) detail = "Additional edits";
         items[shown++] = (struct wsap_popup_item){
             .label = entry.label, .detail = detail, .filter_text = entry.filter_text,

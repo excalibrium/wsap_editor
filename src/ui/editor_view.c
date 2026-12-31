@@ -4185,7 +4185,10 @@ static bool point_in_popup_or_bridge(const wsap_editor_view *view, wui_tk_vec2i 
 
 #define WSAP_POPUP_LIST_MAX_VIS 10u
 #define WSAP_POPUP_LIST_MIN_W 240
-#define WSAP_POPUP_LIST_MAX_W 460
+#define WSAP_POPUP_LIST_MAX_W 540
+#define WSAP_POPUP_LABEL_X 36
+#define WSAP_POPUP_RIGHT_PAD 12
+#define WSAP_POPUP_COLUMN_GAP 16
 #define WSAP_ITEM_PREVIEW_MIN_W 240
 /* Width and rows that make the space to the right of the list good enough. */
 #define WSAP_ITEM_PREVIEW_SIDE_W 360
@@ -4692,9 +4695,11 @@ static size_t compute_interactive_popup_rect(wsap_editor_view *view,
         const struct wsap_popup_item *it = &view->popup_items[view->popup_filtered[i]];
         float lw = measure_segment_px(view, it->label, strlen(it->label), true, false);
         float dw = it->detail[0]
-            ? measure_segment_px(view, it->detail, strlen(it->detail), false, false) + editor_px(view, 20)
+            ? measure_segment_px(view, it->detail, strlen(it->detail), false, false) +
+              editor_px(view, WSAP_POPUP_COLUMN_GAP)
             : 0.0f;
-        float tw = lw + dw + editor_px(view, 46);
+        float tw = ceilf(lw) + ceilf(dw) + editor_px(view, WSAP_POPUP_LABEL_X) +
+                   editor_px(view, WSAP_POPUP_RIGHT_PAD) + (count > vis ? editor_px(view, 8) : 0);
         if (tw > max_row_w) max_row_w = tw;
     }
     int pw = (int)(max_row_w + 0.5f);
@@ -4743,53 +4748,54 @@ static bool interactive_popup_row_at(const wsap_editor_view *view,
     return true;
 }
 
-static void popup_kind_badge(enum wsap_popup_mode mode, int32_t kind,
-                             const wsap_theme *th, const char **out_ch,
-                             wui_tk_color *out_col)
+/* Indices follow CompletionItemKind in the Language Server Protocol. */
+static const struct {
+    wsap_icon_id icon;
+    enum wsap_tok_kind token;
+} completion_icons[] = {
+    {WSAP_ICON_FILE_TEXT,          WSAP_TOK_DEFAULT},
+    {WSAP_ICON_FILE_TEXT,          WSAP_TOK_DEFAULT},
+    {WSAP_ICON_SYMBOL_METHOD,      WSAP_TOK_FUNCTION},
+    {WSAP_ICON_SYMBOL_METHOD,      WSAP_TOK_FUNCTION},
+    {WSAP_ICON_SYMBOL_METHOD,      WSAP_TOK_FUNCTION},
+    {WSAP_ICON_SYMBOL_FIELD,       WSAP_TOK_FIELD},
+    {WSAP_ICON_SYMBOL_VARIABLE,    WSAP_TOK_VARIABLE},
+    {WSAP_ICON_SYMBOL_CLASS,       WSAP_TOK_TYPE},
+    {WSAP_ICON_SYMBOL_INTERFACE,   WSAP_TOK_TYPE},
+    {WSAP_ICON_SYMBOL_NAMESPACE,   WSAP_TOK_PREPROC},
+    {WSAP_ICON_SYMBOL_PROPERTY,    WSAP_TOK_PROPERTY},
+    {WSAP_ICON_FILE_HASH,          WSAP_TOK_NUMBER},
+    {WSAP_ICON_SYMBOL_STRING,      WSAP_TOK_STRING},
+    {WSAP_ICON_SYMBOL_ENUM,        WSAP_TOK_TYPE},
+    {WSAP_ICON_SYMBOL_KEYWORD,     WSAP_TOK_KEYWORD},
+    {WSAP_ICON_FILE_BRACES,        WSAP_TOK_DEFAULT},
+    {WSAP_ICON_PALETTE,            WSAP_TOK_DEFAULT},
+    {WSAP_ICON_FILE,               WSAP_TOK_DEFAULT},
+    {WSAP_ICON_OPEN_FILE,          WSAP_TOK_LINK},
+    {WSAP_ICON_FOLDER,             WSAP_TOK_DEFAULT},
+    {WSAP_ICON_SYMBOL_ENUM_MEMBER, WSAP_TOK_CONSTANT},
+    {WSAP_ICON_SYMBOL_CONSTANT,    WSAP_TOK_CONSTANT},
+    {WSAP_ICON_SYMBOL_STRUCTURE,   WSAP_TOK_TYPE},
+    {WSAP_ICON_SYMBOL_EVENT,       WSAP_TOK_FUNCTION},
+    {WSAP_ICON_SYMBOL_OPERATOR,    WSAP_TOK_OPERATOR},
+    {WSAP_ICON_SYMBOL_PARAMETER,   WSAP_TOK_TYPE},
+};
+
+static void paint_item_icon(wui_tk_paint_context *paint, const wsap_editor_view *view,
+                            const wsap_theme *th, int32_t kind, int x, int y, int height)
 {
-    if (mode == WSAP_POPUP_CODE_ACTIONS) {
-        *out_ch = "*";
-        *out_col = th->warning;
-        return;
-    }
-    switch (kind) {
-    case 2: /* Method */
-    case 3: /* Function */
-    case 4: /* Constructor */
-        *out_ch = "f";
-        *out_col = th->tok[WSAP_TOK_FUNCTION];
-        break;
-    case 5: /* Field */
-    case 6: /* Variable */
-    case 10: /* Property */
-        *out_ch = "v";
-        *out_col = th->tok[WSAP_TOK_VARIABLE];
-        break;
-    case 7: /* Class */
-    case 8: /* Interface */
-    case 22: /* Struct */
-    case 13: /* Enum */
-        *out_ch = "t";
-        *out_col = th->tok[WSAP_TOK_TYPE];
-        break;
-    case 9: /* Module */
-        *out_ch = "m";
-        *out_col = th->tok[WSAP_TOK_PREPROC];
-        break;
-    case 14: /* Keyword */
-        *out_ch = "k";
-        *out_col = th->tok[WSAP_TOK_KEYWORD];
-        break;
-    case 21: /* Constant */
-    case 20: /* EnumMember */
-        *out_ch = "c";
-        *out_col = th->tok[WSAP_TOK_CONSTANT];
-        break;
-    default:
-        *out_ch = "\xC2\xB7";
-        *out_col = th->fg_muted;
-        break;
-    }
+    bool action = view->popup_mode == WSAP_POPUP_CODE_ACTIONS;
+    size_t idx = (size_t)kind;
+    if (idx >= sizeof(completion_icons) / sizeof(completion_icons[0])) idx = 0;
+    wsap_icon_id icon = action ? WSAP_ICON_LIGHTBULB : completion_icons[idx].icon;
+    wui_tk_color color = action ? th->warning : th->tok[completion_icons[idx].token];
+    int size = wui_tk_min_i32(height, editor_px(view, action ? 12 : 16));
+    int cx = x + editor_px(view, 18), cy = y + height / 2;
+    wui_tk_rect2i box = {cx - size / 2, cy - size / 2, size, size};
+    if (wsap_icon_paint(view->icon_cache, paint, icon, box, color)) return;
+    int radius = editor_px(view, 3);
+    wui_tk_paint_rounded_rect(paint, (wui_tk_rect2i){cx - radius, cy - radius, radius * 2, radius * 2},
+                              radius, color);
 }
 
 /* Returns the end of the characters that fit in max_w from pos, at least one. */
@@ -5064,7 +5070,9 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
     view->popup_rect_valid = true;
 
     int bar_pad = (view->popup_filtered_count > vis) ? editor_px(view, 8) : 0;
-    layout_item_preview(view, bounds, pr, anchor_y, pr.width - editor_px(view, 36) - bar_pad);
+    int lx = pr.x + editor_px(view, WSAP_POPUP_LABEL_X);
+    int right = pr.x + pr.width - editor_px(view, WSAP_POPUP_RIGHT_PAD) - bar_pad;
+    layout_item_preview(view, bounds, pr, anchor_y, right - lx);
 
     /* Paint both shadows first. A shadow would otherwise darken the other box. */
     paint_list_shadow(paint, view, pr);
@@ -5089,30 +5097,25 @@ static void paint_interactive_popup(wui_tk_paint_context *paint,
             wui_tk_paint_rect(paint, (wui_tk_rect2i){ pr.x + 1, ry, pr.width - 2, row_h }, th->hover);
         }
 
-        const char *badge = "*";
-        wui_tk_color bcol = th->accent;
-        popup_kind_badge(view->popup_mode, it->kind, th, &badge, &bcol);
+        paint_item_icon(paint, view, th, it->kind, pr.x, ry, row_h);
         int text_y = ry + (row_h - lh) / 2;
-        draw_line_text(paint, view, pr.x + editor_px(view, 10), text_y, lh, badge, strlen(badge), bcol, false, true);
-
-        int lx = pr.x + editor_px(view, 26);
-        int avail_w = pr.x + pr.width - editor_px(view, 10) - bar_pad - lx;
-        int dw = 0;
-        size_t dlen = strlen(it->detail);
-        if (dlen > 0u && avail_w > 120) {
-            dw = (int)(measure_segment_px(view, it->detail, dlen, false, false) + 0.5f);
-            int max_dw = avail_w / 2;
-            if (dw > max_dw) dw = max_dw;
-            int dx = pr.x + pr.width - editor_px(view, 10) - bar_pad - dw;
+        int available = right - lx, label_w = available;
+        size_t length = strlen(it->label);
+        float width = measure_segment_px(view, it->label, length, is_sel, false);
+        if (it->detail[0] && available > editor_px(view, 120)) {
+            int gap = editor_px(view, WSAP_POPUP_COLUMN_GAP);
+            size_t dlen = strlen(it->detail);
+            int dw = (int)ceilf(measure_segment_px(view, it->detail, dlen, false, false));
+            int limit = available - gap - wui_tk_min_i32((int)ceilf(width), (available - gap) / 2);
+            if (dw > limit) dw = limit;
+            int dx = right - dw;
             wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ dx, ry, dw, row_h });
             draw_line_text(paint, view, dx, text_y, lh, it->detail, dlen, th->fg_muted, false, false);
             wui_tk_paint_pop_clip(paint);
+            label_w -= dw + gap;
         }
-        int label_w = avail_w - (dw > 0 ? dw + editor_px(view, 12) : 0);
         if (label_w > 8) {
             wui_tk_paint_push_clip(paint, (wui_tk_rect2i){ lx, ry, label_w, row_h });
-            size_t length = strlen(it->label);
-            float width = measure_segment_px(view, it->label, length, is_sel, false);
             if (width > (float)label_w) {
                 float dots = measure_segment_px(view, "\u2026", 3u, is_sel, false);
                 length = fit_text(view, it->label, 0u, length, (float)label_w - dots, is_sel);

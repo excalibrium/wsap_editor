@@ -18,6 +18,10 @@ codicon_files = files(
     'refresh.svg', 'regex.svg', 'remove.svg', 'replace-all.svg', 'repo-pull.svg',
     'repo-push.svg', 'root-folder.svg', 'search-stop.svg', 'search.svg', 'settings.svg',
     'source-control.svg', 'split-horizontal.svg', 'symbol-array.svg', 'symbol-numeric.svg',
+    'symbol-class.svg', 'symbol-constant.svg', 'symbol-enum.svg', 'symbol-enum-member.svg',
+    'symbol-event.svg', 'symbol-field.svg', 'symbol-interface.svg', 'symbol-keyword.svg',
+    'symbol-method.svg', 'symbol-namespace.svg', 'symbol-operator.svg', 'symbol-parameter.svg',
+    'symbol-property.svg', 'symbol-string.svg', 'symbol-structure.svg', 'symbol-variable.svg',
     'table.svg', 'terminal.svg', 'trash.svg', 'type-hierarchy.svg', 'warning.svg',
     'whole-word.svg',
 )
