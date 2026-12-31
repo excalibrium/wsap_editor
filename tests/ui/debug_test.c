@@ -448,6 +448,58 @@ int main(int argc, char **argv)
     test_build(&ide);
     put_program();
     test_edit(&ide, ".zed/debug.json");
+
+    /* Suggestion with NULL cwd must fail cleanly without calling strdup(NULL). */
+    assert(!ide.debug_suggestion_count);
+    free(ide.debug_suggestions);
+    ide.debug_suggestions = calloc(1, sizeof(*ide.debug_suggestions));
+    assert(ide.debug_suggestions);
+    ide.debug_suggestion_count = 1;
+    ide.debug_suggestions[0].label = strdup("NoCwd");
+    assert(!wsap_debug_start_item(&ide, wsap_dap_config_count(ide.dap)));
+    assert(!wsap_debug_edit_item(&ide, wsap_dap_config_count(ide.dap)));
+    wsap_dap_configs_free(ide.debug_suggestions, ide.debug_suggestion_count);
+    ide.debug_suggestions = NULL;
+    ide.debug_suggestion_count = 0;
+
+    /* Editing a read-only debug.json buffer must report failure rather than success. */
+    put(".wsap/debug.json", "[]\n");
+    char dj[2 * PATH_MAX];
+    test_path_join(dj, sizeof(dj), root, ".wsap/debug.json");
+    wsap_tab *dtab = wsap_ide_open_file(&ide, dj, 1, 1);
+    assert(dtab && dtab->editor);
+    dtab->editor->read_only = true;
+    ide.debug_suggestions = calloc(1, sizeof(*ide.debug_suggestions));
+    assert(ide.debug_suggestions);
+    ide.debug_suggestion_count = 1;
+    ide.debug_suggestions[0].label = strdup("program");
+    ide.debug_suggestions[0].adapter = strdup("GDB");
+    ide.debug_suggestions[0].program = strdup("app");
+    ide.debug_suggestions[0].cwd = strdup(root);
+    assert(!wsap_debug_edit_item(&ide, wsap_dap_config_count(ide.dap)));
+    assert(strstr(ide.toast_text, "read-only"));
+    /* Making it writable inserts the entry and jumps to the label value, not the "program" key. */
+    dtab->editor->read_only = false;
+    assert(wsap_debug_edit_item(&ide, wsap_dap_config_count(ide.dap)));
+    char *updated = document(dtab);
+    assert(strstr(updated, "\"label\": \"program\""));
+    uint32_t label_line = wsap_editor_view_cursor_line(dtab->editor);
+    uint32_t prog_key_line = 0, cur_line = 0;
+    bool found_prog = false;
+    for (const char *p = updated; *p; p++) {
+        if (!found_prog && !strncmp(p, "\"program\":", 10)) {
+            prog_key_line = cur_line;
+            found_prog = true;
+        }
+        if (*p == '\n') cur_line++;
+    }
+    assert(found_prog && prog_key_line != label_line);
+    free(updated);
+    wsap_dap_configs_free(ide.debug_suggestions, ide.debug_suggestion_count);
+    ide.debug_suggestions = NULL;
+    ide.debug_suggestion_count = 0;
+    remove_file(".wsap/debug.json");
+
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(base);
     return 0;

@@ -90,11 +90,15 @@ static bool run_file(wsap_ide *ide, const char *root, const char *python,
     free(env[0]);
     free(env[1]);
     if (!term) return false;
-    uint64_t tab = wsap_ide_active_tab(ide)->id;
-    ide->dock_terms[ide->dock_term_active].run_source_tab = tab;
-    for (size_t i = 0; i + 1 < ide->dock_term_count; ++i) {
+    wsap_tab *active = wsap_ide_active_tab(ide);
+    uint64_t tab = active ? active->id : 0;
+    if (ide->dock_term_active < ide->dock_term_count) {
+        ide->dock_terms[ide->dock_term_active].run_source_tab = tab;
+    }
+    for (size_t i = 0; tab && i < ide->dock_term_count; ++i) {
         wsap_dock_terminal *old = &ide->dock_terms[i];
-        if (old->run_source_tab == tab && !old->split_term && old->term->exited) {
+        if (old->term != term && old->run_source_tab == tab && !old->split_term &&
+            old->term && old->term->exited) {
             wsap_ide_close_dock_terminal(ide, i);
             break;
         }
