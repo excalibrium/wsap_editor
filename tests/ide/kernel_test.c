@@ -47,7 +47,10 @@ static void execute(wsap_notebook_kernel *k, const char *source, int code, const
     assert(wsap_kernel_submit(k, source, "harvest.py", 17));
     assert(wsap_kernel_busy(k) && wsap_kernel_fd(k) >= 0 && wsap_kernel_needs_poll(k));
     assert(!wsap_kernel_submit(k, "raise AssertionError", "other.py", 1));
-    assert(pump(k, &log, false) == code);
+    int status = pump(k, &log, false);
+    if (status != code)
+        fprintf(stderr, "Expected status %d, got %d for %.100s\n%s", code, status, source, log.text);
+    assert(status == code);
     assert(strstr(log.text, expected));
 }
 
@@ -63,6 +66,7 @@ int main(void)
     assert(!wsap_kernel_submit(k, "1", NULL, 1));
     execute(k, "    def price(x):\r\n        return x * 7\r\n\r\n    price(6)", 0, "42\n");
     execute(k, "(_, __file__, price(3))", 0, "(42, 'harvest.py', 21)");
+    execute(k, "    amount = 6\r\r    price(amount)", 0, "42\n");
     execute(k, "print('café: 世界', end='')", 0, "café: 世界\n");
     execute(k, "x = 3\nraise ValueError('bad')", 1, "harvest.py\", line 18");
     execute(k, "elif:", 1, "SyntaxError");

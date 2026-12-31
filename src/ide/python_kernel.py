@@ -49,6 +49,9 @@ class _ConsoleInput(io.TextIOBase):
 
 
 def _selection(source, path, first):
+    # Before Python 3.14, dedent treats a blank CRLF line as unindented text.
+    if "\r" in source:
+        source = source.replace("\r\n", "\n").replace("\r", "\n")
     source = textwrap.dedent(source)
     if path != "<console>":
         _namespace["__file__"] = path
