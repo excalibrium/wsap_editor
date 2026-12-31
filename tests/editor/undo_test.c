@@ -380,6 +380,13 @@ static void test_replace_and_undo(void)
     for (size_t i = 0; info.label[i] != '\0'; i++) {
         assert((unsigned char)info.label[i] < 0x80u);
     }
+    const char *fit = "123456789012345678901€";
+    replace(undo, text, EDITOR_EDIT_COMMAND, 0, 0, fit);
+    assert(editor_undo_get_node(undo, editor_undo_current_node(undo), &info));
+    assert(strstr(info.label, fit));
+    replace(undo, text, EDITOR_EDIT_TYPING, 0, 0, "菜单");
+    assert(editor_undo_get_node(undo, editor_undo_current_node(undo), &info));
+    assert(!strcmp(info.label, "Type \"菜单\""));
     editor_undo_destroy(undo);
     editor_text_destroy(text);
 }

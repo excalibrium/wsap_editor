@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "editor/undo.h"
+#include "editor/utf8.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -90,16 +91,19 @@ static void format_preview(const char *src, size_t len, char out[28])
         } else if (c >= 0x20u && c < 0x7Fu) {
             out[w++] = (char)c;
         } else if (c >= 0x80u) {
-            out[w++] = (char)c;
+            uint32_t scalar;
+            size_t size = editor_utf8_decode(src + i, len - i, &scalar);
+            if (!size) {
+                out[w++] = '?';
+                continue;
+            }
+            if (size > 24u - w) break;
+            memcpy(out + w, src + i, size);
+            w += size;
+            i += size - 1;
         } else {
             out[w++] = '?';
         }
-    }
-    while (w > 0u && ((unsigned char)out[w - 1u] & 0xC0u) == 0x80u) {
-        w--;
-    }
-    if (w > 0u && (unsigned char)out[w - 1u] >= 0xC0u) {
-        w--;
     }
     out[w] = '\0';
 }
