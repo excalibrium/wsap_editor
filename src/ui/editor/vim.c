@@ -24,6 +24,10 @@ void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled)
         wsap_vim_set_enabled(ev->vim, true);
         wsap_editor_view_normalize_carets(ev);
     } else if (ev->vim) {
+        if (ev->vim_wait.cp) {
+            wui_tk_widget_cancel_paste(&ev->widget);
+            wsap_editor_vim_wait_clear(&ev->vim_wait);
+        }
         wsap_vim_set_enabled(ev->vim, false);
     }
     wsap_caret_reset(&ev->caret);
@@ -68,7 +72,7 @@ void wsap_editor_view_normalize_carets(wsap_editor_view *view)
 
 uint64_t wsap_editor_view_caret_offset(const wsap_editor_view *view)
 {
-    if (!view || !view->cursors.count) return 0u;
+    if (!view || !view->doc || !view->cursors.count) return 0u;
     return wsap_vim_caret_offset(view->vim, editor_document_text(view->doc),
                                  wsap_cursors_primary_const(&view->cursors));
 }
@@ -89,10 +93,19 @@ void wsap_editor_vim_follow(wsap_editor_view *view, bool edited)
 
 void wsap_editor_vim_moved(wsap_editor_view *view, uint64_t from)
 {
-    if (!wsap_vim_is_visual(view->vim)) return;
-    uint64_t by = wsap_cursor_start(*wsap_cursors_primary(&view->cursors)) - from;
-    view->vim->visual_anchor += by;
-    view->vim->visual_head += by;
+    if (!view || !wsap_vim_is_visual(view->vim)) return;
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
+    if (!pc) return;
+    uint64_t to = wsap_cursor_start(*pc);
+    if (to >= from) {
+        uint64_t by = to - from;
+        view->vim->visual_anchor += by;
+        view->vim->visual_head += by;
+    } else {
+        uint64_t by = from - to;
+        view->vim->visual_anchor = view->vim->visual_anchor > by ? view->vim->visual_anchor - by : 0u;
+        view->vim->visual_head = view->vim->visual_head > by ? view->vim->visual_head - by : 0u;
+    }
 }
 
 bool wsap_editor_vim_open(wsap_editor_view *view, bool past)

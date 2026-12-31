@@ -9,6 +9,7 @@
 static inline size_t wsap_fit_text(const wui_tk_widget *widget, wui_tk_text_spec spec,
                                    wui_tk_str text, float available, float *advance)
 {
+    if (advance) *advance = 0.0f;
     wui_tk_font_session *fonts = wui_tk_surface_fonts(wui_tk_widget_surface(widget));
     if (!fonts) return text.len;
     wui_tk_font_text_style font = wui_tk_widget_text_font(widget, spec);
