@@ -10,6 +10,9 @@
 #include <wui_tk/scene.h>
 
 #include "ui/editor/view.h"
+#include "ui/editor/vim.h"
+#include "ui/text_fit.h"
+#include <limits.h>
 
 static void check_scale(wsap_editor_view *view, wui_tk_surface *surface,
                         float scale, float logical_size)
@@ -1398,6 +1401,68 @@ static void check_paint_optimizations(wui_tk_font_session *fonts)
     wsap_editor_view_destroy(&view);
 }
 
+static void check_edge_cases(wui_tk_font_session *fonts)
+{
+    wui_tk_surface surface;
+    wui_tk_scene scene = { 0 };
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, NULL, false, wsap_theme_at(0), fonts, 14));
+    wsap_editor_view_insert_text(&view, "line one\nline two\nline three\n", 29);
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(400, 110));
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+
+    /* Extreme scroll_columns counts must clamp without float-to-int UB. */
+    wsap_editor_view_scroll_columns(&view, INT_MAX, false);
+    wsap_editor_view_scroll_columns(&view, INT_MIN, true);
+    assert(view.scroll_x_px >= 0);
+
+    /* Overflowing counts and NULL pointers are safely ignored. */
+    wsap_editor_view_set_doc_highlights(&view, NULL, SIZE_MAX, 0);
+    wsap_editor_view_flash(&view, NULL, SIZE_MAX);
+    uint64_t ws = 99u, we = 99u;
+    wsap_editor_view_caret_word(NULL, &ws, &we);
+    assert(ws == 0u && we == 0u);
+
+    /* Moving Visual selection upward must adjust offsets without wrapping. */
+    wsap_editor_view_set_vim_enabled(&view, true);
+    wsap_editor_view_set_caret(&view, 2, 0);
+    view.vim->mode = WSAP_VIM_VISUAL;
+    view.vim->visual_anchor = 18;
+    view.vim->visual_head = 22;
+    wsap_cursors_set(&view.cursors, 9, 13);
+    wsap_editor_vim_moved(&view, 18);
+    assert(view.vim->visual_anchor == 9 && view.vim->visual_head == 13);
+    view.vim_wait.cp = 'p';
+    wsap_editor_view_set_vim_enabled(&view, false);
+    assert(view.vim_wait.cp == 0u);
+
+    /* caret_offset returns 0 when doc is temporarily NULL. */
+    struct editor_document *saved_doc = view.doc;
+    view.doc = NULL;
+    assert(wsap_editor_view_caret_offset(&view) == 0u);
+    view.doc = saved_doc;
+
+    /* Clamped debug hover popup clips to the painted card height. */
+    wsap_editor_view_show_debug_hover(&view, "obj", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", true);
+    wsap_editor_view_debug_hover_expand(&view, true);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(view.popup_rect_valid && view.popup_rect.height <= 110);
+
+    /* wsap_fit_text initializes *advance even when no font session is attached. */
+    wui_tk_surface_set_fonts(&surface, NULL);
+    float advance = -1.0f;
+    wui_tk_text_spec spec = { .family = "monospace", .role = WUI_TK_FONT_MONO, .size = 14 };
+    assert(wsap_fit_text(&view.widget, spec, WUI_TK_LIT("abc"), 10.0f, &advance) == 3u);
+    assert(advance == 0.0f);
+
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 int main(void)
 {
     wui_tk_font_session *fonts = NULL;
@@ -1444,6 +1509,7 @@ int main(void)
     check_single_row_edits(fonts);
     check_minimap_columns(fonts);
     check_paint_optimizations(fonts);
+    check_edge_cases(fonts);
 #if defined(WSAP_HAS_TS_PROGRESS) && defined(WSAP_HAS_TS_C)
     check_syntax_recovery(fonts);
 #endif

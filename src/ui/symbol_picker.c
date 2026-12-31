@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "ui/symbol_picker.h"
 #include "ui/scrollbar.h"
 
@@ -475,10 +477,12 @@ static void preview_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
                 x += width(widget, font, line + pos, end - pos);
                 pos = end;
             }
-            if (t == n) break;
-            end = tokens[t].start + tokens[t].len;
+            if (t == n || tokens[t].start >= len) break;
+            end = tokens[t].len > len - tokens[t].start ? len : tokens[t].start + tokens[t].len;
             if (end <= pos) continue;
-            draw(canvas, font, wui_tk_color_opacity(th->tok[tokens[t].kind], opacity),
+            size_t kind = tokens[t].kind < sizeof(th->tok) / sizeof(th->tok[0])
+                ? tokens[t].kind : WSAP_TOK_DEFAULT;
+            draw(canvas, font, wui_tk_color_opacity(th->tok[kind], opacity),
                  x, y, h, wui_tk_str_from(line + pos, end - pos));
             x += width(widget, font, line + pos, end - pos);
             pos = end;

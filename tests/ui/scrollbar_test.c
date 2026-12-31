@@ -197,6 +197,11 @@ static void check_preview(wui_tk_surface *surface, const wsap_theme *theme,
     assert(bad_bar.travel == 0);
     wsap_scrollbar_paint(&bad_bar, &dummy_paint, theme, vp, false, 10.0f, 100.0f, NAN);
     assert(bad_bar.travel == 0);
+    wsap_scrollbar_paint_thumb(NULL, &dummy_paint, theme);
+    wsap_scrollbar_paint_thumb(&bad_bar, NULL, theme);
+    wsap_scrollbar_paint_thumb(&bad_bar, &dummy_paint, NULL);
+    bad_bar.thumb = (wui_tk_rect2i){ 0, 0, 10, 0 };
+    wsap_scrollbar_paint_thumb(&bad_bar, &dummy_paint, theme);
     wsap_md_view_destroy(&md);
 }
 

@@ -22,8 +22,9 @@ static void free_items(struct wsap_inline_change *items, size_t count)
 
 static bool has_crlf(const struct wsap_diff_side *side)
 {
+    if (!side || !side->text || !side->length) return false;
     for (const char *at = side->text, *end = at + side->length;
-         at && at < end && (at = memchr(at, '\n', (size_t)(end - at))); ++at)
+         at < end && (at = memchr(at, '\n', (size_t)(end - at))); ++at)
         if (at > side->text && at[-1] == '\r') return true;
     return false;
 }
@@ -77,8 +78,8 @@ void wsap_inline_changes_set_base(struct wsap_inline_changes *changes, struct ws
  * between two lines and shares it with a change on either side. */
 static bool touches(const struct wsap_diff_block *a, const struct wsap_diff_block *b, int side)
 {
-    return a->start[side] <= b->start[side] + b->count[side] &&
-           b->start[side] <= a->start[side] + a->count[side];
+    return (uint64_t)a->start[side] <= (uint64_t)b->start[side] + b->count[side] &&
+           (uint64_t)b->start[side] <= (uint64_t)a->start[side] + a->count[side];
 }
 
 bool wsap_inline_changes_update(struct wsap_inline_changes *changes, const struct editor_text *text,
@@ -107,13 +108,17 @@ bool wsap_inline_changes_update(struct wsap_inline_changes *changes, const struc
     }
     for (size_t i = 0, first = 0; ok && i < changes->file.block_count; ++i) {
         const struct wsap_diff_block *block = &changes->file.blocks[i];
-        while (first < count && before[first].start[fixed] + before[first].count[fixed] < block->start[fixed])
+        while (first < count &&
+               (uint64_t)before[first].start[fixed] + before[first].count[fixed] < block->start[fixed])
             ++first;
         for (size_t j = first; j < count && touches(block, &before[j], fixed); ++j)
             if (items && items[j].open) changes->items[i].open = true;
         changes->open_count += changes->items[i].open;
     }
-    if (!ok) wsap_diff_file_reset(&changes->file);
+    if (!ok) {
+        wsap_diff_file_reset(&changes->file);
+        changes->revision = UINT64_MAX;
+    }
     free_items(items, count);
     wsap_diff_blocks_free(before, count);
     return ok;

@@ -132,10 +132,11 @@ static void finish_mapping(wsap_tab *tab)
     wsap_editor_view *ev = tab->editor;
     free(job->snapshot);
     job->snapshot = NULL;
+    if (!ev) return;
     wsap_blame_free(&ev->blame);
     ev->blame = job->mapped;
     wsap_blame_init(&job->mapped);
-    if (job->revision != editor_document_revision(ev->doc) || !matches_tab(job, tab)) {
+    if (!ev->doc || job->revision != editor_document_revision(ev->doc) || !matches_tab(job, tab)) {
         wsap_editor_view_clear_blame(ev);
         if (!job->due_ms) wsap_tab_refresh_blame(tab, 0);
         return;

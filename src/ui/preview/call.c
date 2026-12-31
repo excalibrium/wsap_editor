@@ -59,7 +59,9 @@ static void preview_lines(struct wsap_call_preview *p, const struct editor_text 
     uint32_t lines = editor_text_line_count(text);
     if (p->line >= lines) return;
     size_t used = 0;
-    for (uint32_t i = p->line ? p->line - 1 : 0; i < lines && i <= p->line + 1; ++i) {
+    uint32_t first = p->line ? p->line - 1u : 0u;
+    uint32_t last = p->line < lines - 1u ? p->line + 1u : p->line;
+    for (uint32_t i = first; i <= last; ++i) {
         struct editor_line line;
         if (!editor_text_line(text, i, &line)) break;
         char buf[384];
@@ -105,7 +107,7 @@ bool wsap_call_preview_poll(wsap_ide *ide, uint64_t now_ms)
     /* Debounce pointer travel over a long list before doing any file I/O. */
     if (!p->due) p->due = now_ms + 90;
     if (now_ms < p->due || atomic_load(&p->refs) > 1u) return false;
-    const struct editor_document *doc = wsap_ide_find_open_document(ide, p->path);
+    const struct editor_document *doc = p->started ? NULL : wsap_ide_find_open_document(ide, p->path);
     if (doc) {
         preview_lines(p, editor_document_text(doc));
     } else if (!p->started) {

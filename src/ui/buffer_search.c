@@ -51,6 +51,7 @@ bool wsap_ide_set_buffer_query(wsap_ide *ide, const char *text)
 
 void wsap_buffer_search_dispose(wsap_pane *pane)
 {
+    if (!pane) return;
     if (pane->search_bar) wui_tk_widget_destroy(pane->search_bar);
     free(pane->buffer_search_query);
     free(pane->buffer_replace_query);
@@ -76,7 +77,9 @@ static void sync_controls(wsap_ide *ide, wsap_pane *pane)
     sync_button(pane->search_word_btn, pane->search_opts.whole_word);
     sync_button(pane->search_regex_btn, pane->search_opts.regex);
     sync_button(pane->search_preserve_btn, pane->search_opts.preserve_case && !pane->search_opts.regex);
-    wui_tk_widget_set_disabled(wui_tk_button_widget(pane->search_preserve_btn), pane->search_opts.regex);
+    if (pane->search_preserve_btn)
+        wui_tk_widget_set_disabled(wui_tk_button_widget(pane->search_preserve_btn),
+                                   pane->search_opts.regex);
     if (pane->search_replace_toggle_btn) {
         wsap_icon_set_button(ide->icon_cache, pane->search_replace_toggle_btn,
                              pane->buffer_replace_open ? WSAP_ICON_CHEVRON_DOWN : WSAP_ICON_CHEVRON_RIGHT);
@@ -199,6 +202,7 @@ void wsap_ide_pane_search_step(wsap_ide *ide, wsap_pane *pane, int delta)
 {
     if (!ide) return;
     if (!pane) pane = ide->active_pane;
+    if (!pane) return;
     wsap_editor_view *ev = pane_editor(pane);
     if (!ev || !ev->doc || !query(pane)[0]) return;
     if (ev != pane->search_editor || ev->search_revision != editor_document_revision(ev->doc))
@@ -212,7 +216,8 @@ void wsap_ide_pane_search_step(wsap_ide *ide, wsap_pane *pane, int delta)
 
 void wsap_buffer_search_toggle_selection(wsap_ide *ide)
 {
-    wsap_pane *pane = ide->active_pane;
+    wsap_pane *pane = ide ? ide->active_pane : NULL;
+    if (!pane) return;
     wsap_editor_view *ev = pane_editor(pane);
     if (!ev || !ev->doc) return;
     if (!pane->search_opts.selection_only) {
@@ -232,6 +237,7 @@ void wsap_buffer_search_toggle_selection(wsap_ide *ide)
 
 void wsap_buffer_search_replace(wsap_ide *ide, wsap_pane *pane, bool all)
 {
+    if (!ide || !pane) return;
     wsap_editor_view *ev = pane_editor(pane);
     if (!ev || !ev->doc || !query(pane)[0]) return;
     if (ev->read_only) {
@@ -239,13 +245,14 @@ void wsap_buffer_search_replace(wsap_ide *ide, wsap_pane *pane, bool all)
         return;
     }
     wsap_ide_pane_update_search(ide, pane);
-    if (!ev->search_match_count) return;
+    if (!ev->search_match_count || ev->search_active_index >= ev->search_match_count) return;
     size_t start, end;
     if (!search_range(pane, &start, &end)) return;
     size_t length = end - start;
     size_t count = 1;
     char message[128] = {0};
     wsap_search_match match = ev->search_matches[ev->search_active_index];
+    if (!all && (match.start < start || match.end < match.start || match.end > end)) return;
     size_t offset = all ? 0 : match.start - start;
     size_t removed = all ? length : match.end - match.start;
     const char *replacement = pane->buffer_replace_query ? pane->buffer_replace_query : "";
@@ -326,9 +333,10 @@ void wsap_buffer_search_replace(wsap_ide *ide, wsap_pane *pane, bool all)
 
 void wsap_buffer_search_sync_vim(wsap_ide *ide, enum wsap_vim_action_kind action)
 {
-    wsap_pane *pane = ide->active_pane;
+    wsap_pane *pane = ide ? ide->active_pane : NULL;
+    if (!pane) return;
     wsap_editor_view *ev = pane_editor(pane);
-    if (!ev || !ev->vim || !ev->vim->last_search) return;
+    if (!ev || !ev->doc || !ev->vim || !ev->vim->last_search) return;
     const char *text = ev->vim->last_search;
     bool whole = ev->vim->last_search_whole_word;
     if (action == WSAP_VIM_ACT_REPEAT_SEARCH && ev->search_match_count &&
@@ -477,9 +485,11 @@ static void build_bar(wsap_ide *ide, wsap_pane *pane, wui_tk_widget *parent)
     pane->search_regex_btn = add_button(ctx, find, ".*", "Use Regular Expression",
         WSAP_ACT_SEARCH_TOGGLE_REGEX, WSAP_ICON_REGEX);
 #ifndef WSAP_HAS_PCRE2
-    wui_tk_widget *regex = wui_tk_button_widget(pane->search_regex_btn);
-    wui_tk_widget_set_disabled(regex, true);
-    wui_tk_widget_set_tooltip(regex, "Regular expressions require PCRE2 support");
+    if (pane->search_regex_btn) {
+        wui_tk_widget *regex = wui_tk_button_widget(pane->search_regex_btn);
+        wui_tk_widget_set_disabled(regex, true);
+        wui_tk_widget_set_tooltip(regex, "Regular expressions require PCRE2 support");
+    }
 #endif
     pane->search_count_lbl = wui_tk_label_new(find, "");
     if (pane->search_count_lbl)

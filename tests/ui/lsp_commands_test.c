@@ -21,6 +21,7 @@
 #include "ide/actions.h"
 #include "ide/lsp/lsp.h"
 #include "ui/preview/call.h"
+#include "ui/lsp/edits.h"
 #include "ui/dispatch.h"
 #include "ui/docking/docking.h"
 #include "ui/panels.h"
@@ -1897,6 +1898,31 @@ static void test_workspace_edits(const char *root, const char *self_exe)
     wsap_ide_destroy(&ide);
 }
 
+static void test_edit_edges(void)
+{
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_insert(doc, 0, "abc", 3));
+    wsap_lsp_text_edit edit = { .new_text = "x" };
+    assert(!wsap_lsp_plan_edits(editor_document_text(doc), &edit, 1, NULL, NULL));
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_editor_view *ev = wsap_ide_open_new_file(&ide)->editor;
+    wsap_lsp_workspace_edit bad = {
+        .entries = &(wsap_lsp_workspace_edit_entry){
+            .uri = "http://invalid-scheme/file.c", .edits = &edit, .edit_count = 1,
+        },
+        .entry_count = 1,
+    };
+    struct wsap_change_preview preview = {0};
+    wsap_preview_code_action(&ide, ev, &bad, &preview);
+    assert(preview.count == 1 && strstr(preview.rows[0].text, "Cannot preview"));
+    wsap_change_preview_clear(&preview);
+    wsap_review_rename(&ide, ev, NULL);
+    wsap_ide_destroy(&ide);
+    editor_document_destroy(doc);
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -1933,6 +1959,7 @@ int main(int argc, char **argv)
     test_workspace_symbols_uses_typed_args(root);
     test_vim_definition(root, self_exe);
     test_edit_group();
+    test_edit_edges();
     test_language_and_root(root, self_exe);
     test_command_origin(root, self_exe);
     test_completion_frames(root, self_exe);

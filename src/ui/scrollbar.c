@@ -12,7 +12,7 @@ void wsap_scrollbar_reset(wsap_scrollbar *bar, wui_tk_widget *widget)
 void wsap_scrollbar_paint_thumb(const wsap_scrollbar *bar, wui_tk_paint_context *paint,
                                 const wsap_theme *theme)
 {
-    if (!bar->thumb.width) return;
+    if (!bar || !paint || !theme || !bar->thumb.width || !bar->thumb.height) return;
     /* The same sizes and opacities as the scrollbar parts in editor.css. */
     wui_tk_rect2i thumb = bar->thumb;
     bool hot = bar->hover || bar->dragging;
