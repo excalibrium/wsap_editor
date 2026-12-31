@@ -16,7 +16,10 @@
 #include <time.h>
 #include <yyjson.h>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -49,6 +52,10 @@ static void answer(int seq, const char *command)
 
 static int fake_debugger(void)
 {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     answer(next_request("initialize", NULL), "initialize");
     const char *start = getenv("WSAP_TEST_START");
     if (!start) start = "launch";

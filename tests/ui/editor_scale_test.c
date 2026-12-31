@@ -455,6 +455,8 @@ static void check_hint_caret(wui_tk_font_session *fonts, float scale, bool vim)
     wui_tk_rect2i caret = caret_bounds(&surface, &view, &scene);
     wui_tk_rect2i type = text_bounds(&scene, ": list[Any]"), argument = text_bounds(&scene, "user_id=");
     assert(vim ? caret.x >= type.x + type.width : caret.x <= type.x && caret.x > type.x - view.cell_w);
+    wsap_cursors_set(&view.cursors, vim ? NAME_END - 1 : NAME_END + 1, vim ? NAME_END - 1 : NAME_END + 1);
+    int hint_span = abs(caret_bounds(&surface, &view, &scene).x - caret.x);
     wsap_cursors_set(&view.cursors, ARGUMENT, ARGUMENT);
     caret = caret_bounds(&surface, &view, &scene);
     assert(caret.x >= argument.x + argument.width && caret.x < argument.x + argument.width + view.cell_w);
@@ -469,7 +471,7 @@ static void check_hint_caret(wui_tk_font_session *fonts, float scale, bool vim)
         int above = caret_bounds(&surface, &view, &scene).x;
         bool in_hint = (x > type.x - view.cell_w && x < type.x + type.width + view.cell_w) ||
                        (x > argument.x - view.cell_w && x < argument.x + argument.width + view.cell_w);
-        assert(abs(above - x) <= (in_hint ? type.width / 2 + view.cell_w : view.cell_w));
+        assert(abs(above - x) <= (in_hint ? (hint_span + 1) / 2 + view.cell_w : view.cell_w));
         if (vim) wui_tk_surface_dispatch(&surface, &down);
         else wsap_cursors_move_down(&view.cursors, doc, false);
         assert(pc->head == at);

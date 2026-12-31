@@ -1839,7 +1839,7 @@ static bool query_file_name(const char *query, char *out, size_t cap)
 }
 
 /* Copies the query of a file list without the line number at its end. */
-static void file_query(const wsap_ide *ide, char out[static sizeof(ide->modal_query)])
+static void file_query(const wsap_ide *ide, char out[sizeof(ide->modal_query)])
 {
     size_t len = wsap_split_location(ide->modal_query, NULL, NULL);
     memcpy(out, ide->modal_query, len);
@@ -2463,7 +2463,7 @@ static void merge_active_editor_symbols(const wsap_ide *ide,
 }
 
 /* Names of symbols have no spaces, so words of a query match in sequence. */
-static void symbol_query(const wsap_ide *ide, char out[static sizeof(ide->modal_query)])
+static void symbol_query(const wsap_ide *ide, char out[sizeof(ide->modal_query)])
 {
     size_t n = 0;
     for (const char *c = ide->modal_query; *c; ++c)

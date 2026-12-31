@@ -256,9 +256,9 @@ bool wsap_debug_start(wsap_ide *ide, const wsap_dap_config *config)
     bool ready = true, javascript = !copy.adapter_arg_count && !strcasecmp(copy.adapter, "JavaScript");
     if (!copy.adapter_arg_count && !strcasecmp(copy.adapter, "Debugpy")) {
         const char *root = wsap_project_root_for_path(ide->project, copy.cwd);
-        char near[PATH_MAX];
-        snprintf(near, sizeof(near), "%s/program.py", copy.cwd ? copy.cwd : ".");
-        python = wsap_ide_python_interpreter(ide, root ? root : copy.cwd, near, NULL);
+        char probe[PATH_MAX];
+        snprintf(probe, sizeof(probe), "%s/program.py", copy.cwd ? copy.cwd : ".");
+        python = wsap_ide_python_interpreter(ide, root ? root : copy.cwd, probe, NULL);
         ready = python != NULL;
         if (!ready) wsap_ide_show_toast(ide, "Python not found. Select a Python interpreter.", NULL);
     }

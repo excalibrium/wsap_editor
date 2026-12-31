@@ -879,10 +879,20 @@ static void close_completions(void *data)
     free(popup);
 }
 
-static bool use_crlf(wsap_lsp_text_edit *edits, size_t count)
+static bool normalize_line_endings(wsap_lsp_text_edit *edits, size_t count, bool crlf)
 {
     for (size_t i = 0; i < count; ++i) {
-        const char *s = edits[i].new_text;
+        char *s = edits[i].new_text;
+        if (!s) continue;
+        if (!crlf) {
+            size_t r = 0, w = 0;
+            for (; s[r]; ++r) {
+                if (s[r] == '\r' && s[r + 1] == '\n') continue;
+                s[w++] = s[r];
+            }
+            s[w] = '\0';
+            continue;
+        }
         size_t extra = 0;
         for (size_t j = 0; s[j]; ++j)
             if (s[j] == '\n' && (!j || s[j - 1] != '\r')) ++extra;
@@ -959,7 +969,7 @@ static void accept_completion(void *data, enum wsap_popup_mode mode,
         }
     }
     struct editor_replacement *items = NULL;
-    if (edits && (editor_text_line_ending(text) != EDITOR_LINE_CRLF || use_crlf(edits, count)))
+    if (edits && normalize_line_endings(edits, count, editor_text_line_ending(text) == EDITOR_LINE_CRLF))
         items = wsap_lsp_plan_edits(text, edits, count, &used, &caret);
     if (items && (!used || editor_document_replace_many(ev->doc, items, used))) {
         wsap_cursors_set(&ev->cursors, caret, caret);
