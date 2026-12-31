@@ -612,6 +612,78 @@ static void test_jsonc_and_prefix_aliases(const char *root)
 
 #endif /* WSAP_HAS_LIBARCHIVE */
 
+static void test_audit_edges(const char *root)
+{
+    assert(wsap_snippet_vscode_language(WSAP_LANG_C) != NULL);
+    assert(wsap_snippet_vscode_language(WSAP_LANG_PLAIN) == NULL);
+    wsap_snippet any = { .language = "*", .scope = "" };
+    assert(wsap_snippet_matches_language(&any, WSAP_LANG_C));
+    assert(!wsap_snippet_matches_language(NULL, WSAP_LANG_C));
+
+    wsap_snippet_expansion exp = {0};
+    char err[128] = {0};
+    assert(!wsap_snippet_expand(NULL, NULL, NULL, &exp, err, sizeof(err)));
+    assert(!wsap_snippet_expand("${1:a${2:b${3:c${4:d${5:e${6:f${7:g${8:h"
+                                "${9:i${10:j${11:k${12:l${13:m${14:n${15:o"
+                                "${16:p${17:q}}}}}}}}}}}}}}}}}",
+                                NULL, NULL, &exp, err, sizeof(err)));
+    assert(!wsap_snippet_expand("${10000:x}", NULL, NULL, &exp, err, sizeof(err)));
+    assert(!wsap_snippet_expand("${1|a,b}", NULL, NULL, &exp, err, sizeof(err)));
+    assert(wsap_snippet_expand("${1|a\\,b,c\\|d|}", NULL, NULL, &exp, err, sizeof(err)));
+    wsap_snippet_expansion_free(&exp);
+
+    wsap_snippet_context ctx = {
+        .filename = "a.c",
+        .filepath = "/dir/a.c",
+        .directory = "/dir",
+        .current_line = "hello",
+    };
+    assert(wsap_snippet_expand("$TM_DIRECTORY $TM_FILEPATH $TM_CURRENT_LINE ${FOO:def}",
+                               NULL, &ctx, &exp, err, sizeof(err)));
+    assert(strstr(exp.text, "/dir /dir/a.c hello def") != NULL);
+    wsap_snippet_expansion_free(&exp);
+
+    /* Embedded NUL in persisted snippet store must be rejected. */
+    char bad_store[PATH_MAX];
+    test_path_join(bad_store, sizeof(bad_store), root, "nul-store.json");
+    test_write_string(
+        bad_store,
+        "{\"version\":1,\"snippets\":[{\"extension_id\":\"a\",\"language\":\"c\","
+        "\"name\":\"n\\u0000x\",\"prefix\":\"p\",\"body\":\"b\"}]}");
+    wsap_snippet_list list = {0};
+    assert(!wsap_snippets_load_file(bad_store, &list, err, sizeof(err)));
+    wsap_snippet_list_free(&list);
+
+#ifdef WSAP_HAS_LIBARCHIVE
+    /* Drive-prefix path, duplicate snippet entry, and invalid snippet JSON. */
+    char vsix[PATH_MAX];
+    test_path_join(vsix, sizeof(vsix), root, "edges.vsix");
+    const char *names[] = {
+        "extension/package.json",
+        "extension/snippets/good.json",
+        "extension/snippets/good.json",
+        "extension/snippets/bad.json",
+    };
+    const char *contents[] = {
+        "{\"publisher\":\"p\",\"name\":\"e\",\"contributes\":{\"snippets\":["
+        "{\"language\":\"c\",\"path\":\"C:evil.json\"},"
+        "{\"language\":\"c\",\"path\":\"snippets/good.json\"},"
+        "{\"language\":\"c\",\"path\":\"snippets/bad.json\"},"
+        "{\"language\":\"c\",\"path\":\"snippets/missing.json\"}"
+        "]}}",
+        "{\"Ok\":{\"prefix\":\"okp\",\"body\":\"ok()\"}}",
+        "{\"Dup\":{\"prefix\":\"dupp\",\"body\":\"dup()\"}}",
+        "{invalid",
+    };
+    write_zip(vsix, names, contents, 4u);
+    char dest[PATH_MAX];
+    test_path_join(dest, sizeof(dest), root, "edge-store");
+    wsap_vsix_report report = {0};
+    assert(wsap_vsix_install_local(vsix, dest, &report));
+    assert(report.ok && report.snippet_count == 1u && report.diagnostic_count >= 2u);
+#endif
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -620,6 +692,7 @@ int main(void)
 
     test_missing_store(root);
     test_expansion();
+    test_audit_edges(root);
 #ifdef WSAP_HAS_LIBARCHIVE
     test_install_and_load(root);
     test_xdg_default_store(root);

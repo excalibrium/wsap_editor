@@ -357,6 +357,14 @@ static bool read_regular_file(const char *path, size_t max_bytes,
     return true;
 }
 
+static const char *json_cstr(yyjson_val *v)
+{
+    if (!yyjson_is_str(v)) return NULL;
+    const char *s = yyjson_get_str(v);
+    if (!s || strlen(s) != yyjson_get_len(v)) return NULL;
+    return s;
+}
+
 static bool store_load_internal(const char *path, wsap_snippet_list *out,
                                 char *err, size_t err_cap)
 {
@@ -415,23 +423,32 @@ static bool store_load_internal(const char *path, wsap_snippet_list *out,
         yyjson_val *v_prefix = yyjson_obj_get(item, "prefix");
         yyjson_val *v_desc = yyjson_obj_get(item, "description");
         yyjson_val *v_body = yyjson_obj_get(item, "body");
-        if (!yyjson_is_str(v_ext) || !yyjson_is_str(v_lang) ||
-            !yyjson_is_str(v_name) || !yyjson_is_str(v_prefix) ||
-            !yyjson_is_str(v_body)) {
+        const char *ext = json_cstr(v_ext);
+        const char *ext_name = json_cstr(v_ext_name);
+        const char *lang = json_cstr(v_lang);
+        const char *scope = json_cstr(v_scope);
+        const char *name = json_cstr(v_name);
+        const char *prefix = json_cstr(v_prefix);
+        const char *desc = json_cstr(v_desc);
+        const char *body = json_cstr(v_body);
+        if (!ext || !lang || !name || !prefix || !body ||
+            (v_ext_name && !yyjson_is_null(v_ext_name) && !ext_name) ||
+            (v_scope && !yyjson_is_null(v_scope) && !scope) ||
+            (v_desc && !yyjson_is_null(v_desc) && !desc)) {
             if (err && err_cap) snprintf(err, err_cap, "Snippet store entry is missing a required string");
             wsap_snippet_list_free(out);
             yyjson_doc_free(doc);
             return false;
         }
         wsap_snippet s = {
-            .extension_id = (char *)(yyjson_is_str(v_ext) ? yyjson_get_str(v_ext) : ""),
-            .extension_name = (char *)(yyjson_is_str(v_ext_name) ? yyjson_get_str(v_ext_name) : ""),
-            .language = (char *)yyjson_get_str(v_lang),
-            .scope = (char *)(yyjson_is_str(v_scope) ? yyjson_get_str(v_scope) : ""),
-            .name = (char *)yyjson_get_str(v_name),
-            .prefix = (char *)yyjson_get_str(v_prefix),
-            .description = (char *)(yyjson_is_str(v_desc) ? yyjson_get_str(v_desc) : ""),
-            .body = (char *)yyjson_get_str(v_body),
+            .extension_id = (char *)ext,
+            .extension_name = (char *)(ext_name ? ext_name : ""),
+            .language = (char *)lang,
+            .scope = (char *)(scope ? scope : ""),
+            .name = (char *)name,
+            .prefix = (char *)prefix,
+            .description = (char *)(desc ? desc : ""),
+            .body = (char *)body,
         };
         if (strlen(s.body) > WSAP_SNIPPET_MAX_BODY || !snippet_list_push(out, &s)) {
             if (err && err_cap) snprintf(err, err_cap, "Snippet store entry is invalid or too large");
@@ -547,9 +564,13 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
     char *final_path = path_join(dir, "installed.json");
     char *tmp_path = NULL;
     if (final_path) {
+#ifdef _WIN32
         char tmp_name[96];
         snprintf(tmp_name, sizeof(tmp_name), "installed.json.tmp.%ld", (long)getpid());
         tmp_path = path_join(dir, tmp_name);
+#else
+        tmp_path = path_join(dir, "installed.json.tmp.XXXXXX");
+#endif
     }
     if (!final_path || !tmp_path) {
         free(json);
@@ -558,7 +579,18 @@ static bool store_write_internal(const char *dir, const wsap_snippet_list *list,
         if (err && err_cap) snprintf(err, err_cap, "Out of memory");
         return false;
     }
+#ifdef _WIN32
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#else
+    int fd = mkstemp(tmp_path);
+    if (fd >= 0) {
+        (void)fchmod(fd, 0644);
+        int fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) {
+            (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+        }
+    }
+#endif
     if (fd < 0) {
         if (err && err_cap) snprintf(err, err_cap, "Cannot create snippet store file: %s", strerror(errno));
         free(json);
@@ -1083,6 +1115,7 @@ static bool normalize_archive_path(const char *in, char *out, size_t cap)
 {
     if (!in || !in[0] || !out || cap == 0u) return false;
     if (in[0] == '/' || in[0] == '\\') return false;
+    if (isalpha((unsigned char)in[0]) && in[1] == ':') return false;
     size_t olen = 0u;
     const char *p = in;
     while (*p) {
@@ -1284,12 +1317,14 @@ static bool parse_contributes(yyjson_val *root, const char *package_dir,
         }
         yyjson_val *v_lang = yyjson_obj_get(item, "language");
         yyjson_val *v_path = yyjson_obj_get(item, "path");
-        if (!yyjson_is_str(v_lang) || !yyjson_is_str(v_path)) {
+        const char *lang_str = json_cstr(v_lang);
+        const char *path_str = json_cstr(v_path);
+        if (!lang_str || !path_str) {
             report_diag(report, "Ignored contributes.snippets entry %zu: missing language or path", idx);
             continue;
         }
         char rel[WSAP_VSIX_MAX_PATH];
-        if (!normalize_archive_path(yyjson_get_str(v_path), rel, sizeof(rel))) {
+        if (!normalize_archive_path(path_str, rel, sizeof(rel))) {
             report_diag(report, "Ignored unsafe snippet path in entry %zu", idx);
             continue;
         }
@@ -1311,7 +1346,7 @@ static bool parse_contributes(yyjson_val *root, const char *package_dir,
         }
         contrib_file *cf = &files[(*file_count)++];
         snprintf(cf->archive_path, sizeof(cf->archive_path), "%s", full);
-        copy_lower_trimmed(cf->language, sizeof(cf->language), yyjson_get_str(v_lang));
+        copy_lower_trimmed(cf->language, sizeof(cf->language), lang_str);
         cf->loaded = false;
         if (!cf->language[0]) {
             report_diag(report, "Ignored contributes.snippets entry %zu: empty language", idx);
@@ -1329,7 +1364,7 @@ static bool json_text_or_lines(yyjson_val *v, char **out, size_t max_len)
 {
     *out = NULL;
     if (yyjson_is_str(v)) {
-        const char *s = yyjson_get_str(v);
+        const char *s = json_cstr(v);
         if (!s || strlen(s) > max_len) return false;
         *out = strdup(s);
         return *out != NULL;
@@ -1340,8 +1375,9 @@ static bool json_text_or_lines(yyjson_val *v, char **out, size_t max_len)
     size_t max = 0u;
     yyjson_val *line = NULL;
     yyjson_arr_foreach(v, idx, max, line) {
-        if (!yyjson_is_str(line)) return false;
-        size_t len = strlen(yyjson_get_str(line));
+        const char *s = json_cstr(line);
+        if (!s) return false;
+        size_t len = strlen(s);
         size_t sep = (idx + 1u < max) ? 1u : 0u;
         if (len > max_len || sep > max_len - len || total > max_len - len - sep) return false;
         total += len + sep;
@@ -1373,7 +1409,7 @@ static bool json_collect_prefixes(yyjson_val *v, char ***out_prefixes, size_t *o
     *out_prefixes = NULL;
     *out_count = 0u;
     if (yyjson_is_str(v)) {
-        const char *s = yyjson_get_str(v);
+        const char *s = json_cstr(v);
         if (!s || !s[0]) return false;
         char **list = malloc(sizeof(*list));
         if (!list) return false;
@@ -1396,8 +1432,7 @@ static bool json_collect_prefixes(yyjson_val *v, char ***out_prefixes, size_t *o
     size_t max = 0u;
     yyjson_val *item = NULL;
     yyjson_arr_foreach(v, idx, max, item) {
-        if (!yyjson_is_str(item)) continue;
-        const char *s = yyjson_get_str(item);
+        const char *s = json_cstr(item);
         if (!s || !s[0]) continue;
         bool dup = false;
         for (size_t k = 0u; k < count; k++) {
@@ -1428,7 +1463,9 @@ static bool json_scope_string(yyjson_val *v, char *out, size_t cap)
     out[0] = '\0';
     if (!v || yyjson_is_null(v)) return true;
     if (yyjson_is_str(v)) {
-        copy_trimmed(out, cap, yyjson_get_str(v));
+        const char *s = json_cstr(v);
+        if (!s) return false;
+        copy_trimmed(out, cap, s);
         return true;
     }
     if (!yyjson_is_arr(v)) return false;
@@ -1437,9 +1474,10 @@ static bool json_scope_string(yyjson_val *v, char *out, size_t cap)
     yyjson_val *item = NULL;
     size_t off = 0u;
     yyjson_arr_foreach(v, idx, max, item) {
-        if (!yyjson_is_str(item)) continue;
+        const char *s = json_cstr(item);
+        if (!s) continue;
         if (off > 0u && off + 1u < cap) out[off++] = ',';
-        int n = snprintf(out + off, cap - off, "%s", yyjson_get_str(item));
+        int n = snprintf(out + off, cap - off, "%s", s);
         if (n <= 0 || (size_t)n >= cap - off) {
             out[cap - 1u] = '\0';
             break;
@@ -1475,7 +1513,7 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
     bool limit_hit = false;
     while (!limit_hit && (key = yyjson_obj_iter_next(&iter))) {
         yyjson_val *val = yyjson_obj_iter_get_val(key);
-        const char *key_name = yyjson_get_str(key);
+        const char *key_name = json_cstr(key);
         if (!key_name || !yyjson_is_obj(val)) {
             report_diag(report, "Skipped malformed snippet in %s", cf->archive_path);
             continue;
@@ -1507,7 +1545,15 @@ static bool parse_snippet_file(const unsigned char *data, size_t len,
             continue;
         }
         if (yyjson_is_str(v_desc)) {
-            description = strdup(yyjson_get_str(v_desc));
+            const char *desc_str = json_cstr(v_desc);
+            if (!desc_str) {
+                report_diag(report, "Skipped snippet '%s' in %s: invalid description",
+                            key_name, cf->archive_path);
+                free_prefix_list(prefixes, prefix_count);
+                free(body);
+                continue;
+            }
+            description = strdup(desc_str);
         } else {
             description = strdup("");
         }
@@ -1684,12 +1730,9 @@ bool wsap_vsix_install_local(const char *vsix_path, const char *dest_dir,
     }
     char ext_id[WSAP_VSIX_MAX_TEXT];
     char ext_name[WSAP_VSIX_MAX_TEXT];
-    const char *publisher = yyjson_is_str(yyjson_obj_get(pkg_root, "publisher"))
-        ? yyjson_get_str(yyjson_obj_get(pkg_root, "publisher")) : NULL;
-    const char *name = yyjson_is_str(yyjson_obj_get(pkg_root, "name"))
-        ? yyjson_get_str(yyjson_obj_get(pkg_root, "name")) : NULL;
-    const char *display = yyjson_is_str(yyjson_obj_get(pkg_root, "displayName"))
-        ? yyjson_get_str(yyjson_obj_get(pkg_root, "displayName")) : NULL;
+    const char *publisher = json_cstr(yyjson_obj_get(pkg_root, "publisher"));
+    const char *name = json_cstr(yyjson_obj_get(pkg_root, "name"));
+    const char *display = json_cstr(yyjson_obj_get(pkg_root, "displayName"));
     if (publisher && publisher[0] && name && name[0]) {
         snprintf(ext_id, sizeof(ext_id), "%s.%s", publisher, name);
     } else if (name && name[0]) {
@@ -1769,6 +1812,13 @@ bool wsap_vsix_install_local(const char *vsix_path, const char *dest_dir,
 
     size_t fresh_count = fresh.count;
     if (fresh_count > 0u) {
+        if (fresh_count > SIZE_MAX / sizeof(wsap_snippet) - existing.count) {
+            free(owned_dir);
+            wsap_snippet_list_free(&fresh);
+            wsap_snippet_list_free(&existing);
+            report_fail(report, "Out of memory");
+            return false;
+        }
         wsap_snippet *grown = realloc(existing.items,
                                       (existing.count + fresh_count) * sizeof(*grown));
         if (!grown) {

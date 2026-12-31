@@ -231,7 +231,11 @@ static char *path_join(const char *a, const char *b)
     }
     size_t blen = strlen(b);
     bool need_slash = (alen > 0u && a[alen - 1u] != '/');
-    size_t total = alen + (need_slash ? 1u : 0u) + blen + 1u;
+    size_t extra = (need_slash ? 1u : 0u) + 1u;
+    if (alen > SIZE_MAX - extra || blen > SIZE_MAX - alen - extra) {
+        return NULL;
+    }
+    size_t total = alen + blen + extra;
     char *out = malloc(total);
     if (!out) {
         return NULL;
@@ -657,13 +661,25 @@ static bool validate_extracted_tree(const char *dir, char *err, size_t err_cap)
 
 static char *read_file_all(const char *path, size_t max_bytes, size_t *out_len)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    int flags = O_RDONLY;
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) {
         return NULL;
     }
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        close(fd);
         return NULL;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
@@ -1286,6 +1302,10 @@ static bool load_vscode_pack(wsap_icon_pack *pack,
         }
         pack->name = n ? dup_str(n) : path_stem_dup(theme_real);
     }
+    if (!pack->name) {
+        free(pack_root_real);
+        return false;
+    }
 
     map_builder defs = { 0 };
     map_builder file_names = { 0 };
@@ -1391,6 +1411,9 @@ static bool load_zed_pack(wsap_icon_pack *pack,
         pname = json_str(chosen, "name");
     }
     pack->name = pname ? dup_str(pname) : path_stem_dup(theme_real);
+    if (!pack->name) {
+        return false;
+    }
 
     char *theme_dir_real = realpath(theme_dir, NULL);
     if (!theme_dir_real) {
@@ -2160,25 +2183,40 @@ static bool validate_archive_listing(char *const argv[], char *err, size_t err_c
 static bool extract_archive_safe(const char *archive, const char *dir, bool zip,
                                  char *err, size_t err_cap)
 {
+    char *prefixed = NULL;
+    const char *safe_archive = archive;
+    /* Prefix leading '-' so tar/unzip never parse the filename as an option. */
+    if (archive && archive[0] == '-') {
+        prefixed = path_join(".", archive);
+        if (!prefixed) {
+            snprintf(err, err_cap, "Out of memory");
+            return false;
+        }
+        safe_archive = prefixed;
+    }
     /* Windows ships bsdtar, which handles ZIP and gzip streams directly. */
-    char *tar_list[] = {"tar", "-tf", (char *)archive, NULL};
-    char *tar_extract[] = {"tar", "-xf", (char *)archive, "-C", (char *)dir, "--no-same-owner", NULL};
+    char *tar_list[] = {"tar", "-tf", (char *)safe_archive, NULL};
+    char *tar_extract[] = {"tar", "-xf", (char *)safe_archive, "-C", (char *)dir, "--no-same-owner", NULL};
     char **list = tar_list, **extract = tar_extract;
 #ifndef _WIN32
-    char *zip_list[] = {"unzip", "-Z1", (char *)archive, NULL};
-    char *zip_extract[] = {"unzip", "-q", "-o", (char *)archive, "-d", (char *)dir, NULL};
+    char *zip_list[] = {"unzip", "-Z1", (char *)safe_archive, NULL};
+    char *zip_extract[] = {"unzip", "-q", "-o", (char *)safe_archive, "-d", (char *)dir, NULL};
     if (zip) {
         list = zip_list;
         extract = zip_extract;
     }
 #endif
-    if (!validate_archive_listing(list, err, err_cap)) return false;
-    int code = -1;
-    if (!wsap_run_cmd(extract, NULL, NULL, 0u, &code) || code != 0) {
-        snprintf(err, err_cap, "Failed to extract %s archive", zip ? "zip" : "tar.gz");
-        return false;
+    bool ok = false;
+    if (validate_archive_listing(list, err, err_cap)) {
+        int code = -1;
+        if (!wsap_run_cmd(extract, NULL, NULL, 0u, &code) || code != 0) {
+            snprintf(err, err_cap, "Failed to extract %s archive", zip ? "zip" : "tar.gz");
+        } else {
+            ok = validate_extracted_tree(dir, err, err_cap);
+        }
     }
-    return validate_extracted_tree(dir, err, err_cap);
+    free(prefixed);
+    return ok;
 }
 
 static char *unwrap_single_top_dir(const char *extract_dir)
@@ -2220,6 +2258,12 @@ static bool curl_download(const char *url, const char *dest_file, char *err, siz
     if (strncmp(url, "https://", 8u) != 0) {
         snprintf(err, err_cap, "Only HTTPS URLs are supported");
         return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p < 0x20u || *p == 0x7Fu) {
+            snprintf(err, err_cap, "URL contains invalid control characters");
+            return false;
+        }
     }
     char *argv[] = {
         "curl", "-fsSL", "--max-time", "60", "-o", (char *)dest_file, "--", (char *)url, NULL
@@ -2672,14 +2716,19 @@ static bool install_execute(wsap_icon_install_job *job,
         snprintf(err, err_cap, "Failed to move icon pack into destination");
         goto cleanup;
     }
-    free(backup_dir);
-
     char *final_theme = find_theme_in_dir(final_dir);
-    free(final_dir);
     if (!final_theme) {
+        if (backup_dir) {
+            (void)rename(final_dir, content_root);
+            (void)rename(backup_dir, final_dir);
+        }
+        free(backup_dir);
+        free(final_dir);
         snprintf(err, err_cap, "Installed icon pack is missing its theme file");
         goto cleanup;
     }
+    free(backup_dir);
+    free(final_dir);
     snprintf(out_theme, theme_cap, "%s", final_theme);
     free(final_theme);
     ok = true;
