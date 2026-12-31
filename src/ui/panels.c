@@ -5871,9 +5871,21 @@ typedef struct diag_jump_ctx {
     wsap_ide *ide;
     wui_tk_label *message;
     uint32_t line, col;
-    bool local, pressed, started_dnd;
+    bool local, pressed, started_dnd, utf16;
     char path[];
 } diag_jump_ctx;
+
+static void open_problem(wsap_ide *ide, const char *path, uint32_t line, uint32_t column, bool utf16)
+{
+    /* Opening the document can rebuild the panel that owns path. */
+    char *target = strdup(path);
+    if (!target) return;
+    if (utf16)
+        wsap_ide_open_lsp_location(ide, target, (wsap_lsp_position){line - 1u, column - 1u});
+    else
+        wsap_ide_open_file(ide, target, line, column);
+    free(target);
+}
 
 static bool diag_jump_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
 {
@@ -5905,14 +5917,14 @@ static bool diag_jump_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev,
     if (!finish_dnd_candidate_event(ide, widget, ev, &ctx->pressed, &ctx->started_dnd, &clicked)) {
         return false;
     }
-    if (clicked && ctx->path[0]) wsap_ide_open_file(ide, ctx->path, ctx->line, ctx->col);
+    if (clicked && ctx->path[0]) open_problem(ide, ctx->path, ctx->line, ctx->col, ctx->utf16);
     return true;
 }
 
 static wui_tk_widget *add_diagnostic_card(wsap_ide *ide, wui_tk_widget *list,
                                           const struct editor_diagnostic *d,
                                           const char *location, const char *file,
-                                          const char *path, uint32_t line, uint32_t col)
+                                          const char *path, uint32_t line, uint32_t col, bool utf16)
 {
     static const struct {
         const char *card, *label, *name;
@@ -5953,6 +5965,7 @@ static wui_tk_widget *add_diagnostic_card(wsap_ide *ide, wui_tk_widget *list,
             ctx->line = line;
             ctx->col = col;
             ctx->local = !file;
+            ctx->utf16 = utf16;
             if (len) memcpy(ctx->path, path, len);
             wui_tk_widget_set_event_handler(card, diag_jump_event_cb, ctx);
             wui_tk_widget_set_destroy_observer(card, free_ud_cb, ctx);
@@ -5997,7 +6010,7 @@ static void build_panel_diagnostics(wsap_ide *ide, wui_tk_widget *parent)
         editor_text_locate(text, d.range.start, &line, &col);
         char loc[48];
         snprintf(loc, sizeof(loc), "%u:%llu", line + 1u, (unsigned long long)(col + 1u));
-        add_diagnostic_card(ide, list, &d, loc, NULL, NULL, line + 1, (uint32_t)col + 1);
+        add_diagnostic_card(ide, list, &d, loc, NULL, NULL, line + 1, (uint32_t)col + 1, false);
     }
     if (count > show_count) {
         char mbuf[96];
@@ -6084,9 +6097,10 @@ typedef struct dock_term_tab_ctx {
 static void count_all_diagnostics(const wsap_ide *ide, size_t *out_err,
                                   size_t *out_wrn, size_t *out_other)
 {
-    size_t err_total = 0u;
-    size_t wrn_total = 0u;
-    size_t other_total = 0u;
+    const size_t *counts = ide ? ide->problems.counts : NULL;
+    size_t err_total = counts ? counts[EDITOR_SEVERITY_ERROR] : 0;
+    size_t wrn_total = counts ? counts[EDITOR_SEVERITY_WARNING] : 0;
+    size_t other_total = counts ? counts[EDITOR_SEVERITY_INFO] + counts[EDITOR_SEVERITY_HINT] : 0;
     for (wsap_pane_node *n = wsap_pane_first_leaf(ide ? ide->pane_root : NULL);
          n; n = wsap_pane_next_leaf(n)) {
         for (size_t ti = 0u; ti < n->pane->tab_count; ti++) {
@@ -6253,6 +6267,7 @@ typedef struct problem_row_item {
     uint32_t line;
     uint32_t col;
     uint8_t severity;
+    bool utf16;
 } problem_row_item;
 
 typedef struct problems_list_view {
@@ -6508,7 +6523,7 @@ static bool problems_view_event(wui_tk_widget *widget, const wui_tk_custom_event
         const problem_row_item *it = &v->items[ridx];
         const char *fpath = (it->path_off != UINT32_MAX && v->pool) ? v->pool + it->path_off : NULL;
         if (fpath && fpath[0]) {
-            wsap_ide_open_file(ide, fpath, it->line, it->col);
+            open_problem(ide, fpath, it->line, it->col, it->utf16);
         }
     }
     return true;
@@ -6558,6 +6573,92 @@ static const wui_tk_widget_ops WSAP_PROBLEMS_LIST_OPS = {
     .destroy = problems_view_destroy,
 };
 
+typedef struct problem_list_builder {
+    wsap_ide *ide;
+    problems_list_view *rows;
+    wui_tk_widget *cards;
+    size_t limit, count;
+} problem_list_builder;
+
+static void add_problem_file(problem_list_builder *b, const char *path, const char *title,
+                             const struct editor_text *text, const struct editor_diagnostics *live,
+                             const struct wsap_problem_report *disk)
+{
+    size_t count = disk ? disk->count : editor_diagnostics_count(live);
+    if (!count) return;
+    const char *display = path ? wsap_project_relative_path(b->ide->project, path, path)
+                               : title ? title : "Untitled";
+    problems_list_view *v = b->rows;
+    uint32_t full_off = v && path ? problems_pool_push(v, path) : UINT32_MAX;
+    uint32_t display_off = v ? problems_pool_push(v, display) : UINT32_MAX;
+    for (size_t i = 0; i < count && b->count < b->limit; ++i) {
+        struct editor_diagnostic d = {0};
+        uint32_t line = 0, col = 0;
+        if (disk) {
+            const wsap_lsp_diagnostic *item = &disk->items[i];
+            line = item->range.start.line;
+            col = item->range.start.character;
+            d.severity = wsap_problem_severity(item->severity);
+            d.message = item->message;
+            d.source = item->source;
+        } else {
+            uint64_t byte_col = 0;
+            if (!editor_diagnostics_get(live, i, &d)) continue;
+            editor_text_locate(text, d.range.start, &line, &byte_col);
+            col = (uint32_t)byte_col;
+        }
+        if (line == UINT32_MAX || col == UINT32_MAX) continue;
+        b->count++;
+        if (v) {
+            v->items[v->count++] = (problem_row_item){
+                .path_off = full_off, .display_path_off = display_off,
+                .msg_off = problems_pool_push(v, d.message ? d.message : ""),
+                .line = line + 1, .col = col + 1, .severity = (uint8_t)d.severity,
+                .utf16 = disk != NULL,
+            };
+            continue;
+        }
+        char loc[320];
+        snprintf(loc, sizeof(loc), "%s:%u:%u", display, line + 1, col + 1);
+        wui_tk_widget *card = add_diagnostic_card(b->ide, b->cards, &d, loc, path ? path : display,
+                                                   path, line + 1, col + 1, disk != NULL);
+        struct editor_line li;
+        if (!card || !text || !editor_text_line(text, line, &li)) continue;
+        size_t take = li.length < 240u ? (size_t)li.length : 240u;
+        char snippet[272], line_buf[241];
+        editor_text_copy(text, li.start, take, line_buf);
+        line_buf[take] = '\0';
+        snprintf(snippet, sizeof(snippet), "%4u | %s", line + 1u, line_buf);
+        wui_tk_label *cl = wui_tk_label_new(card, snippet);
+        if (cl) wui_tk_widget_set_class(wui_tk_label_widget(cl), "ide-diag-code");
+    }
+}
+
+static bool add_closed_problems(const struct wsap_problem_report *report, void *data)
+{
+    problem_list_builder *b = data;
+    add_problem_file(b, report->path, NULL, NULL, NULL, report);
+    return b->count < b->limit;
+}
+
+static size_t build_problem_list(wsap_ide *ide, problems_list_view *rows,
+                                 wui_tk_widget *cards, size_t limit)
+{
+    problem_list_builder b = {.ide = ide, .rows = rows, .cards = cards, .limit = limit};
+    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root);
+         n && b.count < limit; n = wsap_pane_next_leaf(n)) {
+        for (size_t i = 0; i < n->pane->tab_count && b.count < limit; ++i) {
+            const wsap_tab *t = n->pane->tabs[i];
+            const wsap_editor_view *ev = t ? t->editor : NULL;
+            if (!ev || !ev->doc) continue;
+            add_problem_file(&b, editor_document_path(ev->doc), t->title, editor_document_text(ev->doc),
+                             ev->diagnostics, NULL);
+        }
+    }
+    if (b.count < limit) wsap_problems_visit(&ide->problems, add_closed_problems, &b);
+    return b.count;
+}
+
 static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
 {
     size_t err_n = 0u, wrn_n = 0u, other_n = 0u;
@@ -6569,7 +6670,7 @@ static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
             return;
         }
         wui_tk_widget_set_class(list, "ide-scroll-list");
-        add_empty_state(list, "No problems detected in open files");
+        add_empty_state(list, "No problems reported");
         return;
     }
 
@@ -6585,38 +6686,7 @@ static void build_bottom_problems(wsap_ide *ide, wui_tk_widget *parent)
     v->ide = ide;
     v->hovered_row = SIZE_MAX;
     v->pressed_row = SIZE_MAX;
-
-
-    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root);
-         n && v->count < total; n = wsap_pane_next_leaf(n)) {
-        for (size_t ti = 0u; ti < n->pane->tab_count && v->count < total; ti++) {
-            wsap_tab *t = n->pane->tabs[ti];
-            if (!t || !t->editor || !t->editor->doc || !t->editor->diagnostics) continue;
-            size_t dc = editor_diagnostics_count(t->editor->diagnostics);
-            if (dc == 0u) continue;
-            const struct editor_text *text = editor_document_text(t->editor->doc);
-            const char *fpath = editor_document_path(t->editor->doc);
-            const char *display_path = fpath ? wsap_project_relative_path(ide->project, fpath, fpath) :
-                                       t->title ? t->title : "Untitled";
-            uint32_t fpath_off = (fpath && fpath[0]) ? problems_pool_push(v, fpath) : UINT32_MAX;
-            uint32_t dpath_off = problems_pool_push(v, display_path);
-            for (size_t i = 0u; i < dc && v->count < total; i++) {
-                struct editor_diagnostic d = { 0 };
-                if (!editor_diagnostics_get(t->editor->diagnostics, i, &d)) continue;
-                uint32_t line = 0u;
-                uint64_t col = 0u;
-                editor_text_locate(text, d.range.start, &line, &col);
-                v->items[v->count++] = (problem_row_item){
-                    .path_off = fpath_off,
-                    .display_path_off = dpath_off,
-                    .msg_off = problems_pool_push(v, d.message ? d.message : ""),
-                    .line = line + 1u,
-                    .col = (uint32_t)(col + 1u),
-                    .severity = (uint8_t)d.severity,
-                };
-            }
-        }
-    }
+    build_problem_list(ide, v, NULL, total);
 
     wui_tk_widget_init(&v->widget, &WSAP_PROBLEMS_LIST_OPS, v);
     v->widget.impl.owns_storage = true;
@@ -9473,53 +9543,12 @@ static void refresh_diagnostics_tab(wsap_ide *ide, wui_tk_widget *root,
                            ide->diag_refresh_paused ? "  —  Paused" : "");
 
     if (err_total + wrn_total + other_total == 0u) {
-        add_empty_state(list, "No problems in open files");
+        add_empty_state(list, "No problems reported");
         return;
     }
 
     size_t total_all = err_total + wrn_total + other_total;
-    size_t emitted = 0u;
-
-    for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root);
-         n && emitted < WSAP_MAX_DIAG_TAB_CARDS; n = wsap_pane_next_leaf(n)) {
-        for (size_t ti = 0u; ti < n->pane->tab_count && emitted < WSAP_MAX_DIAG_TAB_CARDS; ti++) {
-            wsap_tab *t = n->pane->tabs[ti];
-            if (!t || !t->editor || !t->editor->doc || !t->editor->diagnostics) continue;
-            size_t dc = editor_diagnostics_count(t->editor->diagnostics);
-            if (dc == 0u) continue;
-            const struct editor_text *text = editor_document_text(t->editor->doc);
-            const char *fpath = editor_document_path(t->editor->doc);
-            const char *display_path = fpath ? wsap_project_relative_path(ide->project, fpath, fpath) :
-                                       t->title ? t->title : "Untitled";
-            for (size_t i = 0u; i < dc && emitted < WSAP_MAX_DIAG_TAB_CARDS; i++) {
-                struct editor_diagnostic d = { 0 };
-                if (!editor_diagnostics_get(t->editor->diagnostics, i, &d)) continue;
-                emitted++;
-                uint32_t line = 0u;
-                uint64_t col = 0u;
-                editor_text_locate(text, d.range.start, &line, &col);
-
-                char loc[320];
-                snprintf(loc, sizeof(loc), "%s:%u:%llu",
-                         display_path, line + 1u, (unsigned long long)(col + 1u));
-                wui_tk_widget *card = add_diagnostic_card(
-                    ide, list, &d, loc, fpath ? fpath : display_path, fpath, line + 1, (uint32_t)col + 1);
-                if (!card) continue;
-
-                struct editor_line li;
-                if (editor_text_line(text, line, &li)) {
-                    char snippet[320];
-                    size_t take = li.length < 240u ? (size_t)li.length : 240u;
-                    char line_buf[256];
-                    editor_text_copy(text, li.start, take, line_buf);
-                    line_buf[take] = '\0';
-                    snprintf(snippet, sizeof(snippet), "%4u | %s", line + 1u, line_buf);
-                    wui_tk_label *cl = wui_tk_label_new(card, snippet);
-                    if (cl) wui_tk_widget_set_class(wui_tk_label_widget(cl), "ide-diag-code");
-                }
-            }
-        }
-    }
+    size_t emitted = build_problem_list(ide, NULL, list, WSAP_MAX_DIAG_TAB_CARDS);
     if (total_all > emitted) {
         char trunc_msg[96];
         snprintf(trunc_msg, sizeof(trunc_msg),

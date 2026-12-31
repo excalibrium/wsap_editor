@@ -127,6 +127,7 @@ static void tab_destroy(wsap_tab *tab)
 {
     if (!tab) return;
     free(tab->outline);
+    free(tab->diagnostic_alias);
     discard_pending_diagnostics(tab, 0);
     wsap_blame_job_release(tab->blame_cache);
     if (tab->diff_view) {
@@ -407,7 +408,7 @@ static void disconnect_lsp_client(wsap_ide *ide, wsap_lsp_pool_slot *slot, bool 
         ide->hover_req_ev = NULL;
         ide->hover_request = (wsap_lsp_doc_request){0};
     }
-    bool reports_changed = false;
+    bool reports_changed = wsap_problems_finish(&ide->problems, session, 0, false);
     for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
         for (size_t i = 0; i < leaf->pane->tab_count; i++) {
             wsap_tab *tab = leaf->pane->tabs[i];
@@ -749,6 +750,7 @@ void wsap_ide_destroy(wsap_ide *ide)
     free(ide->pending_close_root);
     ide->settings.lsp_enabled = false;
     lsp_pool_stop_all(ide);
+    wsap_problems_clear(&ide->problems);
     wsap_dispatch_cleanup_ide(ide);
     wsap_panels_cleanup(ide);
     if (ide->dnd) {
@@ -2108,7 +2110,8 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
     if (ide->git && wsap_git_current_branch(ide->git, branch, sizeof(branch)) != WSAP_GIT_OK)
         snprintf(branch, sizeof(branch), "Switch Branch");
     wui_tk_widget_set_hidden(ide->status_branch_btn->parent, !ide->git);
-    size_t errs = 0u, warns = 0u;
+    size_t errs = ide->problems.counts[EDITOR_SEVERITY_ERROR];
+    size_t warns = ide->problems.counts[EDITOR_SEVERITY_WARNING];
     for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
         for (size_t ti = 0u; ti < leaf->pane->tab_count; ti++) {
             wsap_tab *t = leaf->pane->tabs[ti];
@@ -2818,6 +2821,23 @@ static bool is_file_tab(wsap_item_kind kind)
 }
 
 /* Session restore builds a detached pane tree. Only an interactive open changes focus. */
+static void set_diagnostic_alias(wsap_tab *tab)
+{
+    free(tab->diagnostic_alias);
+    tab->diagnostic_alias = NULL;
+    if (!tab->path) return;
+    char *resolved = realpath(tab->path, NULL);
+    if (resolved && strcmp(tab->path, resolved)) tab->diagnostic_alias = resolved;
+    else free(resolved);
+}
+
+static const char *diagnostic_path(const wsap_tab *tab)
+{
+    return tab->diagnostic_alias ? tab->diagnostic_alias : tab->path;
+}
+
+static bool restore_file_report(const struct wsap_problem_report *report, void *data);
+
 static wsap_tab *create_file_tab(wsap_ide *ide, const char *path)
 {
     wsap_tab *tab = new_tab(ide);
@@ -2864,6 +2884,7 @@ static wsap_tab *create_file_tab(wsap_ide *ide, const char *path)
             return NULL;
         }
         tab->editor = view;
+        set_diagnostic_alias(tab);
         attach_editor_callbacks(ide, tab->editor);
     }
 
@@ -2986,6 +3007,9 @@ static wsap_tab *show_new_tab(wsap_ide *ide, wsap_tab *tab)
         return NULL;
     }
     connect_previews(ide, tab);
+    if (tab->kind == WSAP_ITEM_EDITOR &&
+        wsap_problems_set_open(&ide->problems, diagnostic_path(tab), true, restore_file_report, tab))
+        wsap_ide_refresh_diagnostics(ide);
     wsap_ide_activate_tab(ide, ide->active_pane, ide->active_pane->active_index);
     return tab;
 }
@@ -4917,6 +4941,13 @@ bool wsap_ide_save_all(wsap_ide *ide)
     return save_all_continue(ide);
 }
 
+static bool restore_closed_reports(wsap_ide *ide, const wsap_tab *tab)
+{
+    const char *path = diagnostic_path(tab);
+    if (!ide->problems.size || !path || find_editor_tab(ide, path, tab, NULL)) return false;
+    return wsap_problems_set_open(&ide->problems, path, false, NULL, NULL);
+}
+
 static bool unbind_language_server(wsap_ide *ide, wsap_tab *target)
 {
     cancel_format_save(ide, target);
@@ -4957,6 +4988,7 @@ static void clear_editor_git_state(wsap_tab *tab)
 static bool bind_editor_path(wsap_ide *ide, wsap_tab *target, char *new_path, char *new_title)
 {
     bool had_reports = unbind_language_server(ide, target);
+    had_reports |= restore_closed_reports(ide, target);
     clear_editor_git_state(target);
     wsap_editor_view_set_change_base(target->editor, NULL);
     target->disk_conflict = editor_document_disk_changed(target->editor->doc);
@@ -4965,6 +4997,8 @@ static bool bind_editor_path(wsap_ide *ide, wsap_tab *target, char *new_path, ch
     free(target->path);
     free(target->title);
     target->path = new_path;
+    set_diagnostic_alias(target);
+    had_reports |= wsap_problems_set_open(&ide->problems, diagnostic_path(target), true, NULL, NULL);
     target->title = new_title;
     if (target->preview_count) {
         for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
@@ -5198,7 +5232,10 @@ static void remove_tab(wsap_ide *ide, wsap_pane *pane, size_t index, close_chang
     }
     wsap_dispatch_invalidate_tab(ide, t);
     disconnect_previews(ide, t);
-    if (t->editor) lsp_send_did_close_for_tab(ide, t, editor_document_path(t->editor->doc));
+    if (t->editor) {
+        lsp_send_did_close_for_tab(ide, t, editor_document_path(t->editor->doc));
+        changes->diagnostics |= restore_closed_reports(ide, t);
+    }
     if (t->kind == WSAP_ITEM_TERMINAL)
         remember_closed_item(ide, t->kind, wsap_term_cwd(t->term), NULL);
     else if (t->path)
@@ -6408,13 +6445,9 @@ static struct editor_diagnostics *diagnostic_report(const struct editor_text *te
         uint64_t start = wsap_lsp_byte_offset(text, diags[i].range.start);
         uint64_t end = wsap_lsp_byte_offset(text, diags[i].range.end);
         if (end < start) end = start;
-        enum editor_severity sev = diags[i].severity == 1 ? EDITOR_SEVERITY_ERROR
-                                 : diags[i].severity == 2 ? EDITOR_SEVERITY_WARNING
-                                 : diags[i].severity == 3 ? EDITOR_SEVERITY_INFO
-                                 : EDITOR_SEVERITY_HINT;
         struct editor_diagnostic d = {
             .range = { start, end - start },
-            .severity = sev,
+            .severity = wsap_problem_severity(diags[i].severity),
             .source = (diags[i].source && diags[i].source[0]) ? diags[i].source : tag,
             .message = diags[i].message,
             .code = diags[i].code,
@@ -6436,6 +6469,35 @@ static bool apply_diagnostics(wsap_editor_view *ev, uint64_t session,
     return true;
 }
 
+static bool deliver_diagnostics(wsap_tab *tab, uint64_t session, const char *source,
+                                const wsap_lsp_diagnostic *items, size_t count, bool paused)
+{
+    struct editor_diagnostics *report =
+        diagnostic_report(editor_document_text(tab->editor->doc), source, items, count);
+    if (!report) return false;
+    if (paused) {
+        wsap_pending_diagnostics *pending = malloc(sizeof(*pending));
+        if (pending) {
+            discard_pending_diagnostics(tab, session);
+            *pending = (wsap_pending_diagnostics){
+                .next = tab->pending_diagnostics, .report = report,
+                .session_id = session, .revision = editor_document_revision(tab->editor->doc),
+            };
+            tab->pending_diagnostics = pending;
+            return false;
+        }
+    }
+    bool updated = !paused && apply_diagnostics(tab->editor, session, report);
+    editor_diagnostics_destroy(report);
+    return updated;
+}
+
+static bool restore_file_report(const struct wsap_problem_report *r, void *data)
+{
+    deliver_diagnostics(data, r->provider, NULL, r->items, r->count, r->pending);
+    return true;
+}
+
 void wsap_ide_refresh_active_diagnostics(wsap_ide *ide)
 {
     if (!ide) return;
@@ -6449,7 +6511,13 @@ void wsap_ide_refresh_active_diagnostics(wsap_ide *ide)
 void wsap_ide_refresh_diagnostics(wsap_ide *ide)
 {
     if (!ide) return;
+    if (ide->collecting_diagnostics) {
+        ide->diagnostics_changed = true;
+        return;
+    }
+    ide->diagnostics_changed = false;
     if (!ide->diag_refresh_paused) {
+        wsap_problems_resume(&ide->problems);
         for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
             for (size_t i = 0; i < n->pane->tab_count; ++i) {
                 wsap_tab *tab = n->pane->tabs[i];
@@ -6489,42 +6557,24 @@ void wsap_ide_lsp_diagnostics_cb(const char *uri, const wsap_lsp_diagnostic *dia
         free(path);
         return;
     }
-    bool updated = false;
+    bool updated = false, open = false, dirty = false;
     for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
         for (size_t i = 0; i < n->pane->tab_count; ++i) {
             wsap_tab *tab = n->pane->tabs[i];
             wsap_editor_view *ev = tab->editor;
-            if (!ev || !ev->doc || !ev->diagnostics) continue;
+            if (!ev || !ev->doc || !ev->diagnostics || !diagnostic_path(tab) ||
+                strcmp(diagnostic_path(tab), match)) continue;
+            open = true;
+            dirty |= tab_is_dirty(tab);
             const char *language = ev->syntax ? lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
             if (slot->lang && (!language || strcmp(language, slot->lang))) continue;
-            const char *tpath = editor_document_path(ev->doc);
-            if (!tpath) continue;
-            if (strcmp(tpath, match)) {
-                char *tnorm = realpath(tpath, NULL);
-                bool same = tnorm && !strcmp(tnorm, match);
-                free(tnorm);
-                if (!same) continue;
-            }
-            struct editor_diagnostics *report =
-                diagnostic_report(editor_document_text(ev->doc), tag, diags, count);
-            if (!report) continue;
-            if (ide->diag_refresh_paused) {
-                wsap_pending_diagnostics *pending = malloc(sizeof(*pending));
-                if (pending) {
-                    discard_pending_diagnostics(tab, session);
-                    *pending = (wsap_pending_diagnostics){
-                        .next = tab->pending_diagnostics, .report = report,
-                        .session_id = session, .revision = editor_document_revision(ev->doc),
-                    };
-                    tab->pending_diagnostics = pending;
-                    continue;
-                }
-            } else if (apply_diagnostics(ev, session, report)) {
-                updated = true;
-            }
-            editor_diagnostics_destroy(report);
+            updated |= deliver_diagnostics(tab, session, tag, diags, count, ide->diag_refresh_paused);
         }
     }
+    const char *owner = wsap_project_root_for_path(ide->project, match);
+    if (owner && slot->root && !strcmp(owner, slot->root) && !dirty)
+        updated |= wsap_problems_publish(&ide->problems, match, session, tag, diags, count,
+                                         open, ide->diag_refresh_paused, 0);
     free(norm);
     free(path);
     if (updated) wsap_ide_refresh_diagnostics(ide);
@@ -7790,8 +7840,12 @@ static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
     size_t n = wsap_watcher_poll(ide->watcher, evs, 64u);
     ide->watch_more = n == 64u;
     if (n) report_files_to_servers(ide, evs, n);
+    bool reports_changed = false;
     for (size_t i = 0; i < n; i++) {
         const struct wsap_watch_event *ev = &evs[i];
+        if (ide->problems.size)
+            reports_changed |= wsap_problems_recheck(&ide->problems,
+                ev->kind & WSAP_WATCH_RESCAN ? NULL : ev->path);
         if (ev->kind & (WSAP_WATCH_CREATED | WSAP_WATCH_DELETED |
                         WSAP_WATCH_MOVED | WSAP_WATCH_RESCAN)) {
             structural = true;
@@ -7799,6 +7853,7 @@ static bool poll_watcher(wsap_ide *ide, uint64_t now_ms)
             wsap_symbol_index_invalidate_path(ide->sym_index, ev->path);
         }
     }
+    if (reports_changed) wsap_ide_refresh_diagnostics(ide);
     if (structural) {
         wsap_modals_invalidate_file_cache(ide);
         if (ide->sym_index) wsap_symbol_index_invalidate_files(ide->sym_index);
@@ -8515,6 +8570,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     bool changed = wsap_ide_poll_terminals(ide), server_ended = false;
     if (wsap_ide_poll_blame(ide)) changed = true;
     if (wsap_history_poll(ide)) changed = true;
+    ide->collecting_diagnostics = true;
     if (ide->call_preview && wsap_call_preview_poll(ide, wsap_clock_ns() / 1000000u))
         changed = true;
     for (size_t i = 0; i < 2 * WSAP_LSP_POOL_MAX; ++i) {
@@ -8540,6 +8596,11 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     if (ide->dap && wsap_dap_poll(ide->dap) > 0) changed = true;
     uint64_t now_ms = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
     if (poll_watcher(ide, now_ms)) changed = true;
+    ide->collecting_diagnostics = false;
+    if (ide->diagnostics_changed) {
+        wsap_ide_refresh_diagnostics(ide);
+        changed = true;
+    }
     if (ide->preview_due_ms && (!now_ms || now_ms >= ide->preview_due_ms)) {
         ide->preview_due_ms = 0;
         for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
@@ -9072,7 +9133,7 @@ static void project_path_moved(void *user, const char *src, const char *dst,
                                bool directory, bool roots_changed)
 {
     wsap_ide *ide = user;
-    bool reports = false;
+    bool reports = wsap_problems_recheck(&ide->problems, src);
     if (roots_changed) move_project_roots(ide, src, dst);
     for (wsap_pane_node *n = wsap_pane_first_leaf(ide->pane_root); n; n = wsap_pane_next_leaf(n)) {
         for (size_t i = 0; i < n->pane->tab_count; i++) {

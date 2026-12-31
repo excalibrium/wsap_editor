@@ -21,6 +21,7 @@
 #include "ide/keymap.h"
 #include "ide/lsp.h"
 #include "ide/project.h"
+#include "ide/problems.h"
 #include "ide/search.h"
 #include "ide/settings.h"
 #include "ide/symbol_index.h"
@@ -239,6 +240,7 @@ typedef struct wsap_tab {
     uint32_t inlay_first_line, inlay_last_line; /* Inclusive prefetched interval. */
     wsap_lsp_doc_request fold_request;
     wsap_lsp_doc_request edit_request;
+    char *diagnostic_alias; /* Resolved path when the tab follows a symlink. */
     struct wsap_pending_diagnostics *pending_diagnostics; /* One paused report per server. */
 } wsap_tab;
 
@@ -588,7 +590,9 @@ typedef struct wsap_ide {
     bool save_as_target_lost;
     bool save_as_from_save_all;
     uint64_t autosave_last_ms;
+    struct wsap_problems problems;
     bool diag_refresh_paused;
+    bool collecting_diagnostics, diagnostics_changed;
     bool dap_hover_pending;
     wsap_editor_view *dap_hover_ev;
     char dap_hover_expr[128];

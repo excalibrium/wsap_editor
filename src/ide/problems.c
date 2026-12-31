@@ -226,10 +226,13 @@ bool wsap_problems_publish(struct wsap_problems *p, const char *path, uint64_t p
     return replace_report(p, e, copy, paused) || changed;
 }
 
-static bool visit_entry(const struct wsap_problem_entry *e, wsap_problem_visitor visit, void *data)
+static bool visit_entry(const struct wsap_problem_entry *e, bool pending,
+                        wsap_problem_visitor visit, void *data)
 {
+    const struct report_data *items = pending ? e->pending : e->current;
     struct wsap_problem_report report = {
-        .provider = e->provider, .path = e->path, .count = e->current->count, .items = e->current->items,
+        .provider = e->provider, .path = e->path, .pending = pending,
+        .count = items ? items->count : 0, .items = items ? items->items : NULL,
     };
     return visit(&report, data);
 }
@@ -237,7 +240,7 @@ static bool visit_entry(const struct wsap_problem_entry *e, wsap_problem_visitor
 void wsap_problems_visit(const struct wsap_problems *p, wsap_problem_visitor visit, void *data)
 {
     for (const struct wsap_problem_entry *e = p->first; e; e = e->next)
-        if (!e->open && e->current && !visit_entry(e, visit, data)) break;
+        if (!e->open && e->current && !visit_entry(e, false, visit, data)) break;
 }
 
 bool wsap_problems_set_open(struct wsap_problems *p, const char *path, bool open,
@@ -254,7 +257,10 @@ bool wsap_problems_set_open(struct wsap_problems *p, const char *path, bool open
             continue;
         }
         changed |= set_visibility(p, e, open);
-        if (open && visit && e->current && !visit_entry(e, visit, data)) break;
+        if (open && visit) {
+            if (e->current && !visit_entry(e, false, visit, data)) break;
+            if (e->deferred && !visit_entry(e, true, visit, data)) break;
+        }
     }
     return changed;
 }

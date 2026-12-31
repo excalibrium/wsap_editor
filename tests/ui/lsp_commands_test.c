@@ -795,6 +795,98 @@ static const char *problems_tooltip(wsap_ide *ide)
     return NULL;
 }
 
+static void test_closed_diagnostics(const char *root, const char *self_exe)
+{
+    char project[PATH_MAX], path[PATH_MAX], other[PATH_MAX], moved[PATH_MAX];
+    test_path_join(project, sizeof(project), root, "check-workspace");
+    test_mkdir_p(project);
+    test_path_join(path, sizeof(path), project, "not open.c");
+    test_path_join(other, sizeof(other), root, "unrelated.c");
+    test_path_join(moved, sizeof(moved), project, "moved.c");
+    test_write_string(path, "/* \xF0\x9F\x8C\x90 */ y\n");
+    test_write_string(other, "int y;\n");
+    char *uri = wsap_lsp_path_to_uri(path);
+    char *outside = wsap_lsp_path_to_uri(other);
+    wsap_ide ide;
+    assert(uri && outside && wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    wsap_ide_open_folder(&ide, project);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_DEPLOY, NULL));
+    wui_tk_widget *view = wsap_ide_active_tab(&ide)->custom_root;
+    size_t tabs = ide.active_pane->tab_count;
+    wsap_lsp_client *client = NULL;
+    const char *args[] = {"--fake-actions", "none"};
+    assert(wsap_lsp_start(self_exe, args, 2, project, NULL, &client));
+    install_pool_client(&ide, client, project);
+    ide.lsp_pool[0].initialized = ide.lsp_initialized = ide.settings.lsp_enabled = true;
+    wsap_lsp_slot_cb_ctx *ctx = &ide.lsp_pool_cb_ctx[0][0];
+    wsap_lsp_diagnostic d = {.range = {{0, 9}, {0, 10}}, .severity = 1, .message = "unresolved y"};
+    wsap_ide_lsp_diagnostics_cb(outside, &d, 1, ctx);
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    wsap_ide_lsp_diagnostics_cb(uri, &d, 1, ctx);
+    wsap_ide_lsp_diagnostics_cb(uri, &d, 1, ctx);
+    assert(ide.active_pane->tab_count == tabs);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
+    assert(!strcmp(wui_tk_label_text(ide.status_errors), "1"));
+    assert(diagnostic_title_contains(view, "1 error, 0 warnings"));
+    wui_tk_widget *card = view->last_child->first_child;
+    assert(card && card == view->last_child->last_child);
+    card->bounds = wui_tk_rect2i_make(0, 0, 240, 100);
+    wui_tk_ui_event press = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS, .button = WUI_TK_POINTER_BUTTON_SECONDARY,
+    }, 1);
+    press.data.pointer.pos = wui_tk_vec2i_make(5, 5);
+    assert(wui_tk_widget_event(card, &press));
+    assert(wsap_panels_invoke_menu(&ide, WSAP_ACT_EDITOR_COPY_DIAGNOSTIC_LOCATION));
+    assert(!strcmp(ide.toast_text, "not open.c:1:10"));
+    assert(ide.active_pane->tab_count == tabs);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    wsap_ide_lsp_diagnostics_cb(uri, NULL, 0, ctx);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    wsap_ide_lsp_diagnostics_cb(uri, &d, 1, ctx);
+    card = view->last_child->first_child;
+    card->bounds = wui_tk_rect2i_make(0, 0, 240, 100);
+    press.data.pointer.button = WUI_TK_POINTER_BUTTON_PRIMARY;
+    assert(wui_tk_widget_event(card, &press));
+    press.data.pointer.kind = WUI_TK_POINTER_RELEASE;
+    assert(wui_tk_widget_event(card, &press));
+    wsap_editor_view *ev = wsap_ide_active_editor(&ide);
+    assert(ev && editor_diagnostics_count(ev->diagnostics) == 1);
+    struct editor_diagnostic shown;
+    assert(editor_diagnostics_get(ev->diagnostics, 0, &shown));
+    assert(shown.range.start == 11 && shown.range.length == 1);
+    assert(wsap_cursors_primary(&ev->cursors)->head == 11);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
+    wsap_ide_close_tab(&ide, ide.active_pane, ide.active_pane->active_index, true);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    d.severity = 2;
+    wsap_ide_lsp_diagnostics_cb(uri, &d, 1, ctx);
+    wsap_ide_open_lsp_location(&ide, path, d.range.start);
+    assert(diagnostic_title_contains(view, "1 error, 0 warnings"));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DIAGNOSTICS_TOGGLE_DIAGNOSTICS_REFRESH, NULL));
+    assert(diagnostic_title_contains(view, "0 errors, 1 warning"));
+    wsap_ide_close_tab(&ide, ide.active_pane, ide.active_pane->active_index, true);
+    assert(wsap_project_rename(ide.project, path, moved));
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    wsap_ide_lsp_diagnostics_cb(uri, &d, 1, ctx);
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    free(uri);
+    uri = wsap_lsp_path_to_uri(moved);
+    assert(uri);
+    wsap_ide_lsp_diagnostics_cb(uri, &d, 1, ctx);
+    assert(!strcmp(problems_tooltip(&ide), "Problems (1)"));
+    wsap_ide_set_lsp_enabled(&ide, false);
+    assert(!strcmp(problems_tooltip(&ide), "Problems"));
+    assert(!ide.problems.size);
+    free(uri);
+    free(outside);
+    wsap_ide_destroy(&ide);
+}
+
 static void test_diagnostic_refresh(const char *root, const char *self_exe)
 {
     wsap_ide ide;
@@ -1398,6 +1490,7 @@ int main(int argc, char **argv)
     test_outline_delivery(root, self_exe);
     test_doc_feature_delivery(root, self_exe);
     test_diagnostic_refresh(root, self_exe);
+    test_closed_diagnostics(root, self_exe);
     test_rename_uses_typed_args(root, self_exe);
     test_code_actions_of_both_servers(root, self_exe, "Organize", "Fix");
     test_code_actions_of_both_servers(root, self_exe, "none", "Fix");

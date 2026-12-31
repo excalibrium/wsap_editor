@@ -8,6 +8,7 @@
 struct wsap_problem_report {
     const char *path;
     uint64_t provider;
+    bool pending; /* Apply on resume if the document stays unchanged. */
     size_t count;
     const wsap_lsp_diagnostic *items;
 };
@@ -40,7 +41,7 @@ bool wsap_problems_publish(struct wsap_problems *problems, const char *path, uin
 void wsap_problems_visit(const struct wsap_problems *problems, wsap_problem_visitor visit, void *data);
 
 /* Hides the reports for a newly opened file or restores them on its last close.
- * Visits each matching current report when opening. Returns true on a change. */
+ * Visits the current and then the pending report when opening. Returns true on a change. */
 bool wsap_problems_set_open(struct wsap_problems *problems, const char *path, bool open,
                             wsap_problem_visitor visit, void *data);
 
