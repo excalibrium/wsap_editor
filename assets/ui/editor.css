@@ -175,10 +175,6 @@
 .ide-debug-columns .ide-scroll-list { min-width: 190px; min-height: 0; overflow-x: clip; }
 .ide-scroll-list.debug-column { border-color: var(--border); border-left-width: 1px; padding: 2px 6px; }
 .ide-scroll-list { flex-direction: column; width: grow; height: grow; overflow-y: auto; align-items: stretch; padding: 2px 0; }
-/* Rows keep their full width, and the list scrolls to reach it. The padding keeps the last
-   row and the ends of the rows clear of the overlay scrollbars. */
-.ide-wide-list { padding-bottom: 12px; }
-.ide-wide-list .ide-tree-row, .ide-wide-list .ide-row, .ide-wide-list .ide-diag-code { min-width: max-content; padding-right: 12px; }
 .ide-row { flex-direction: row; align-items: center; justify-content: flex-start; width: grow; padding: 3px 10px; gap: 8px; background: transparent; color: var(--fg); border-left-width: 2px; border-color: transparent; transition-duration: 120ms; }
 .ide-row:hover { background: var(--control-hover-bg); }
 .ide-row:active { background: var(--control-active-bg); }
@@ -190,6 +186,11 @@
 .ide-file-tree .ide-tree-row { transition-duration: 0ms; }
 .ide-file-tree .ide-tree-row:checked, .ide-tree-row.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--fg); }
 .ide-tree-row.active:hover { background: var(--control-active-bg); border-color: var(--accent); }
+/* Rows keep their full width, and the list scrolls to reach it. The padding keeps the last
+   row and the ends of the rows clear of the overlay scrollbars. Later rules win, so this
+   comes after the padding of the rows. */
+.ide-wide-list { padding-bottom: 12px; }
+.ide-wide-list .ide-tree-row, .ide-wide-list .ide-row, .ide-wide-list .ide-diag-code { min-width: max-content; padding-right: 12px; }
 .ide-call-row { gap: 8px; }
 .ide-call-location { color: var(--muted); font-family: var(--buffer-family); font-size: 12px; min-width: 0; max-width: 48%; }
 .ide-tree-hdr { flex-direction: row; align-items: center; width: grow; min-height: 28px; flex-shrink: 0; overflow-x: auto; overflow-y: hidden; padding: 0 6px 0 10px; gap: 2px; background: var(--panel); border-color: var(--border); border-bottom-width: 1px; }

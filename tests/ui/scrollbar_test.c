@@ -73,7 +73,7 @@ static void check_files(wsap_ide *ide, wui_tk_surface *surface, int scale)
         if (r->bounds.width > widest->bounds.width) widest = r;
     }
     assert(widest->bounds.width >= 420 * scale);
-    assert(tree->last_child->bounds.width == box.width);
+    assert(tree->last_child->bounds.width == widest->bounds.width);
     check_thumb(surface, ide->theme, scale, box, true, REST);
     check_thumb(surface, ide->theme, scale, box, false, REST);
     int x = box.x + 20 * scale, y = box.y + 10 * scale;

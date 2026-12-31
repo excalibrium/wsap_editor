@@ -13,6 +13,7 @@
 #include "../test_tool.h"
 #include <unistd.h>
 
+#include <wui_tk/dpi.h>
 #include <wui_tk/font.h>
 #include <wui_tk/view.h>
 #include <wui_tk/widgets.h>
@@ -26,6 +27,7 @@
 #include "ui/git_history.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
+#include "ui/scrollbar.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 
@@ -1348,6 +1350,21 @@ static void check_project_scroll(wsap_ide *ide, wui_tk_surface *surface, wui_tk_
     }
 }
 
+#ifdef WSAP_HAS_LIBGIT2
+/* The status is at the visible end of the row, and the name ends before it. */
+static void check_row_status(const wui_tk_widget *tree, const wui_tk_widget *row, bool whole_name)
+{
+    const wui_tk_widget *status = row->last_child, *name = status->prev_sibling;
+    wui_tk_str text = wui_tk_widget_text(status);
+    assert(text.len == 1 && text.data[0] == 'M');
+    int gap = wui_tk_rect2i_end(tree->bounds).x - wui_tk_rect2i_end(status->bounds).x;
+    assert(gap >= wui_tk_widget_px(tree, WSAP_SCROLLBAR_LANE) && gap <= wui_tk_widget_px(tree, 14));
+    assert(wui_tk_rect2i_end(name->bounds).x == status->bounds.x);
+    int length = wui_tk_widget_measure((wui_tk_widget *)name, wui_tk_constraints_unbounded()).x;
+    assert((name->bounds.width >= length) == whole_name);
+}
+#endif
+
 static void test_large_project_tree(const char *root)
 {
     char dir[PATH_MAX], src[PATH_MAX], dest[PATH_MAX], path[PATH_MAX], last[PATH_MAX];
@@ -1387,9 +1404,22 @@ static void test_large_project_tree(const char *root)
     wui_tk_widget *row = selected_project_row(&ide, tree);
     assert(find_widget_containing(row, "very_long_name"));
 #ifdef WSAP_HAS_LIBGIT2
-    assert(find_widget_containing(row, "M"));
+    check_row_status(tree, row, false);
+    /* The first frame after a scroll moves the status back to the edge. */
+    assert(wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){40, wui_tk_widget_scroll_offset(tree).y}) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    assert(wui_tk_widget_scroll_offset(tree).x == 40);
+    check_row_status(tree, row, false);
+    assert(wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){INT32_MAX, wui_tk_widget_scroll_offset(tree).y}) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    check_row_status(tree, row, true);
+    assert(wui_tk_widget_set_scroll_offset(tree, (wui_tk_vec2i){0, wui_tk_widget_scroll_offset(tree).y}) == WUI_TK_OK);
+    wui_tk_surface_prepare(&surface);
+    check_row_status(tree, row, false);
 #endif
     assert(row->bounds.width > tree->bounds.width);
+    for (const wui_tk_widget *r = tree->first_child; r; r = r->next_sibling)
+        assert(r->bounds.width == row->bounds.width);
     wui_tk_widget *folder = find_widget_containing(tree, "target")->parent;
     wui_tk_vec2i point = wui_tk_vec2i_make(folder->bounds.x + 32, folder->bounds.y + 12);
     wsap_dnd_payload payload = { .kind = WSAP_DND_FILE };

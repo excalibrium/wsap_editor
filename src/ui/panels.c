@@ -2132,6 +2132,7 @@ typedef struct project_rows {
     wsap_ide *ide;
     size_t count, first, end;
     int pitch, width;
+    int layout_x; /* The horizontal scroll offset at the last layout. */
     float scale;
     bool reveal_on_layout;
     uint8_t flags[];
@@ -2146,6 +2147,9 @@ static bool add_visible_row(project_rows *rows, wui_tk_widget *before, size_t in
 static void prepare_project_rows(wui_tk_widget *widget)
 {
     project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
+    /* A scroll moves all children, but the status stays at the edge of the panel. */
+    if (wui_tk_widget_scroll_offset(widget).x != rows->layout_x)
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
     if (rows->count <= PROJECT_SMALL_TREE) return;
     wui_tk_surface *surface = wui_tk_widget_surface(widget);
     float scale = wui_tk_surface_scale(surface).dpi_scale;
@@ -2203,7 +2207,7 @@ static void reveal_project_row(wsap_ide *ide, wui_tk_widget *tree, int pitch, in
     else if (top - offset.y > usable - pitch) offset.y = top - (usable - pitch);
     if (offset.x > 0) {
         wui_tk_widget *row = project_row_at(tree, index);
-        if (!row || offset.x >= row->bounds.width) offset.x = 0;
+        if (!row || offset.x >= row->measured_size.x) offset.x = 0;
     }
     ide->dock_scroll[WSAP_PANEL_FILES] = offset;
     if (!wui_tk_vec2i_eq(wui_tk_widget_scroll_offset(tree), offset))
@@ -2215,6 +2219,24 @@ static wui_tk_vec2i project_rows_extent(const wui_tk_widget *widget)
     const project_rows *rows = WUI_TK_CONTAINER_OF(widget, project_rows, widget);
     int height = project_row_top(widget, rows->count, rows->pitch);
     return wui_tk_vec2i_make(rows->width, wui_tk_sat_i32((int64_t)height + wui_tk_widget_px(widget, 12)));
+}
+
+/* Puts the marks after the name at the visible end of the row, and ends the name there. */
+static void pin_row_marks(wui_tk_widget *row, int right)
+{
+    wui_tk_widget *child = row->last_child;
+    const wui_tk_css_style *style = wui_tk_widget_resolved_style(row);
+    int x = right - (style ? wui_tk_css_ctx_insets(&row->style_scale, style->padding, 0).right : 0);
+    for (; child && strstr(child->impl.style_class, "ide-tree-badge"); child = child->prev_sibling) {
+        wui_tk_rect2i rect = child->bounds;
+        x -= rect.width;
+        rect.x = x;
+        wui_tk_widget_place(child, rect);
+    }
+    if (!child || child == row->last_child) return;
+    wui_tk_rect2i name = child->bounds;
+    name.width = wui_tk_max_i32(0, x - name.x);
+    wui_tk_widget_place(child, name);
 }
 
 static void layout_project_rows(wui_tk_widget *widget, wui_tk_rect2i bounds)
@@ -2241,10 +2263,14 @@ static void layout_project_rows(wui_tk_widget *widget, wui_tk_rect2i bounds)
     rows->pitch = pitch;
     rows->scale = scale;
     size_t index = rows->first;
+    int width = wui_tk_max_i32(bounds.width, rows->width);
+    rows->layout_x = wui_tk_widget_scroll_offset(widget).x;
+    /* The toolkit clamps the offset after this layout. */
+    int right = bounds.x + bounds.width + wui_tk_min_i32(rows->layout_x, width - bounds.width);
     for (wui_tk_widget *row = widget->first_child; row; row = row->next_sibling, ++index) {
         int y = wui_tk_sat_i32((int64_t)bounds.y + project_row_top(widget, index, pitch));
-        int width = wui_tk_max_i32(bounds.width, row->measured_size.x);
         wui_tk_widget_place(row, wui_tk_rect2i_make(bounds.x, y, width, pitch));
+        pin_row_marks(row, right);
     }
     if (rows->reveal_on_layout) {
         rows->reveal_on_layout = false;
