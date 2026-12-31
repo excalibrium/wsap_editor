@@ -436,6 +436,198 @@ static void test_multicursor_select_and_edit(void)
     editor_document_destroy(doc);
 }
 
+static void test_insert_batches_and_read_only(void)
+{
+    struct editor_document *doc;
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* Mixed empty carets and selections replace or delete only selected text. */
+    doc = doc_with("abcdef");
+    wsap_cursors_set(&cs, 1, 1);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 4, 0, false}, doc));
+    assert(cs.count == 2);
+    assert(wsap_edit_insert(&cs, doc, "XY", 2));
+    assert_doc_eq(doc, "aXYbXYef");
+    assert(cs.count == 2);
+    assert(cs.items[0].anchor == 3 && cs.items[0].head == 3);
+    assert(cs.items[1].anchor == 6 && cs.items[1].head == 6);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcdef");
+    wsap_cursors_set(&cs, 1, 1);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 4, 0, false}, doc));
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){4, 4, 0, false}, doc));
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){5, 5, 0, false}, doc));
+    assert(cs.count == 4);
+    assert(wsap_edit_insert(&cs, doc, NULL, 0));
+    assert_doc_eq(doc, "abef");
+    assert(cs.count == 3);
+    assert(cs.items[0].head == 1 && cs.items[1].head == 2 && cs.items[2].head == 3);
+    editor_document_destroy(doc);
+
+    /* An all-empty no-op keeps the typing undo group and revision intact. */
+    doc = editor_document_create();
+    assert(doc && editor_document_insert(doc, 0, "ab", 2));
+    uint64_t rev = editor_document_revision(doc);
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    cs.items[0].preferred_col = 3;
+    cs.items[0].has_preferred_col = true;
+    assert(wsap_edit_insert(&cs, doc, "", 0));
+    assert(editor_document_revision(doc) == rev);
+    assert(!cs.items[0].has_preferred_col);
+    assert(editor_document_insert(doc, 2, "cd", 2));
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "");
+    editor_document_destroy(doc);
+
+    /* Duplicate, unsorted, and inverted cursors normalize before inserting. */
+    doc = doc_with("abc");
+    wsap_cursors_set(&cs, 2, 2);
+    cs.items[1] = (struct wsap_cursor){0, 0, 0, false};
+    cs.items[2] = (struct wsap_cursor){2, 2, 0, false};
+    cs.count = 3;
+    cs.primary = 0;
+    assert(wsap_edit_insert(&cs, doc, "X", 1));
+    assert_doc_eq(doc, "XabXc");
+    assert(cs.count == 2 && cs.primary == 1);
+    assert(cs.items[0].head == 1 && cs.items[1].head == 4);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd");
+    wsap_cursors_set(&cs, 3, 1);
+    cs.items[1] = (struct wsap_cursor){0, 0, 0, false};
+    cs.items[2] = (struct wsap_cursor){4, 4, 0, false};
+    cs.count = 3;
+    cs.primary = 0;
+    assert(wsap_edit_insert(&cs, doc, "Z", 1));
+    assert_doc_eq(doc, "ZaZdZ");
+    assert(cs.count == 3);
+    assert(cs.items[0].head == 1 && cs.items[1].head == 3 && cs.items[2].head == 5);
+    editor_document_destroy(doc);
+
+    /* Single-cursor typing still coalesces into one undo step. */
+    doc = doc_with("");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_insert(&cs, doc, "a", 1));
+    assert(wsap_edit_insert(&cs, doc, "b", 1));
+    assert(wsap_edit_insert(&cs, doc, "c", 1));
+    assert_doc_eq(doc, "abc");
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "");
+    assert(!editor_document_undo(doc, NULL));
+    assert(editor_document_redo(doc, NULL));
+    assert_doc_eq(doc, "abc");
+    editor_document_destroy(doc);
+
+    /* More than eight cursors use the heap batch path with one undo step. */
+    enum { BATCH = 200 };
+    char *original = malloc(2 * BATCH + 1);
+    char *expected = malloc(4 * BATCH + 1);
+    assert(original && expected);
+    for (size_t i = 0; i < BATCH; ++i) {
+        original[2 * i] = 'a';
+        original[2 * i + 1] = '\n';
+        memcpy(expected + 4 * i, "XYa\n", 4);
+    }
+    original[2 * BATCH] = '\0';
+    expected[4 * BATCH] = '\0';
+    doc = doc_with(original);
+    wsap_cursors_set(&cs, 0, 0);
+    for (size_t i = 1; i < BATCH; ++i)
+        assert(wsap_cursors_add(&cs, (struct wsap_cursor){2 * i, 2 * i, 0, false}, doc));
+    cs.items[0].preferred_col = 7;
+    cs.items[0].has_preferred_col = true;
+    rev = editor_document_revision(doc);
+    assert(wsap_edit_insert(&cs, doc, "XY", 2));
+    assert(editor_document_revision(doc) == rev + 1);
+    assert_doc_eq(doc, expected);
+    assert(cs.count == BATCH);
+    for (size_t i = 0; i < BATCH; ++i) {
+        assert(cs.items[i].anchor == 4 * i + 2 && cs.items[i].head == 4 * i + 2);
+        assert(!cs.items[i].has_preferred_col);
+    }
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, original);
+    assert(editor_document_redo(doc, NULL));
+    assert_doc_eq(doc, expected);
+    editor_document_destroy(doc);
+    free(original);
+    free(expected);
+
+    /* Read-only documents reject multi-cursor inserts without touching state. */
+    doc = doc_with("abcd");
+    editor_document_set_read_only(doc, true);
+    wsap_cursors_set(&cs, 3, 1);
+    cs.items[0].preferred_col = 4;
+    cs.items[0].has_preferred_col = true;
+    cs.items[1] = (struct wsap_cursor){0, 0, 6, true};
+    cs.count = 2;
+    cs.primary = 0;
+    rev = editor_document_revision(doc);
+    assert(!wsap_edit_insert(&cs, doc, "x", 1));
+    assert(!wsap_edit_insert(&cs, doc, "", 0));
+    assert(editor_document_revision(doc) == rev);
+    assert_doc_eq(doc, "abcd");
+    assert(cs.count == 2 && cs.primary == 0);
+    assert(cs.items[0].anchor == 3 && cs.items[0].head == 1);
+    assert(cs.items[0].preferred_col == 4 && cs.items[0].has_preferred_col);
+    assert(cs.items[1].anchor == 0 && cs.items[1].head == 0);
+    assert(cs.items[1].preferred_col == 6 && cs.items[1].has_preferred_col);
+    editor_document_destroy(doc);
+
+    /* Multi-byte UTF-8 and CRLF text inserts at every cursor. */
+    doc = doc_with("a\xC3\xA9\r\nb");
+    wsap_cursors_set(&cs, 3, 3);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){1, 3, 0, false}, doc));
+    assert(cs.count == 2);
+    assert(wsap_edit_insert(&cs, doc, "\xC3\xA9\r\n", 4));
+    assert_doc_eq(doc, "a\xC3\xA9\r\n\xC3\xA9\r\n\r\nb");
+    assert(cs.count == 2);
+    assert(cs.items[0].head == 5 && cs.items[1].head == 9);
+    editor_document_destroy(doc);
+
+    /* Mid-UTF-8 carets align down before inserting at every cursor. */
+    doc = doc_with("\xC3\xA9x");
+    wsap_cursors_set(&cs, 1, 1);
+    cs.items[1] = (struct wsap_cursor){3, 3, 0, false};
+    cs.count = 2;
+    cs.primary = 0;
+    assert(wsap_edit_insert(&cs, doc, "\xC3\xA9", 2));
+    assert_doc_eq(doc, "\xC3\xA9\xC3\xA9x\xC3\xA9");
+    assert(cs.count == 2);
+    assert(cs.items[0].head == 2 && cs.items[1].head == 7);
+    editor_document_destroy(doc);
+
+    /* One thousand cursors verify exact bytes and offsets. */
+    enum { LARGE = 1000 };
+    original = malloc(2 * LARGE + 1);
+    expected = malloc(4 * LARGE + 1);
+    assert(original && expected);
+    for (size_t i = 0; i < LARGE; ++i) {
+        original[2 * i] = 'a';
+        original[2 * i + 1] = '\n';
+        memcpy(expected + 4 * i, "xya\n", 4);
+    }
+    original[2 * LARGE] = '\0';
+    expected[4 * LARGE] = '\0';
+    doc = doc_with(original);
+    wsap_cursors_set(&cs, 0, 0);
+    for (size_t i = 1; i < LARGE; ++i)
+        assert(wsap_cursors_add(&cs, (struct wsap_cursor){2 * i, 2 * i, 0, false}, doc));
+    assert(wsap_edit_insert(&cs, doc, "xy", 2));
+    assert_doc_eq(doc, expected);
+    assert(cs.count == LARGE);
+    for (size_t i = 0; i < LARGE; ++i)
+        assert(cs.items[i].anchor == 4 * i + 2 && cs.items[i].head == 4 * i + 2);
+    editor_document_destroy(doc);
+    free(original);
+    free(expected);
+
+    wsap_cursors_free(&cs);
+}
+
 static void test_line_edits_comments_and_kill_ring(void)
 {
     struct editor_document *doc = doc_with("    one\n    two\nthree\n");
@@ -1525,6 +1717,7 @@ int main(void)
     test_word_and_enclosing_bracket();
     test_skip_match();
     test_multicursor_select_and_edit();
+    test_insert_batches_and_read_only();
     test_line_edits_comments_and_kill_ring();
     test_delete_word_overlaps();
     test_delete_overlaps_and_read_only();
