@@ -77,10 +77,22 @@ static int fake_lsp_server(int argc, char **argv)
     bool workspace = argc > 3 && !strcmp(argv[3], "workspace");
     bool no_highlight = argc > 3 && strcmp(argv[3], "no-highlight") == 0;
     bool extra = argc > 3 && strcmp(argv[3], "extra") == 0;
+    bool oversize_hdr = argc > 3 && strcmp(argv[3], "oversize-hdr") == 0;
     char *body = NULL;
     size_t len = 0u;
     while (read_frame(stdin, &body, &len)) {
         if (json_method_is(body, "initialize")) {
+            if (oversize_hdr) {
+                char pad[70000];
+                memset(pad, 'x', sizeof(pad));
+                fputs("X-Pad: ", stdout);
+                fwrite(pad, 1u, sizeof(pad), stdout);
+                fputs("\r\n\r\n", stdout);
+                fflush(stdout);
+                free(body);
+                body = NULL;
+                continue;
+            }
             long long id = json_request_id(body);
             char reply[512];
             assert(strstr(body, "\"documentChanges\":true"));
@@ -1203,6 +1215,23 @@ static void test_extra_requests(const char *self_exe, const char *root)
     f.done = 0;
     assert(wsap_lsp_shutdown(f.client, on_extra_resp, &f) > 0);
     pump_until(f.client, &f.done);
+
+    /* An oversized header arriving with its separator must close the client. */
+    struct extra_fixture hdr = {0};
+    const char *hdr_args[] = {"--fake-lsp", "none", "oversize-hdr"};
+    assert(wsap_lsp_start(self_exe, hdr_args, 3, root, NULL, &hdr.client));
+    assert(wsap_lsp_initialize(hdr.client, on_init, &hdr.done) > 0);
+    bool rejected = false;
+    for (int i = 0; i < 400; i++) {
+        if (wsap_lsp_poll(hdr.client) < 0) {
+            rejected = true;
+            break;
+        }
+        struct pollfd server = { .fd = wsap_lsp_poll_fd(hdr.client), .events = POLLIN };
+        poll(&server, 1, 5);
+    }
+    assert(rejected && !wsap_lsp_is_alive(hdr.client));
+    wsap_lsp_destroy(hdr.client);
 
     struct wsap_lsp_configs configs = {0};
     struct wsap_lsp_config bad_cfg = {0};

@@ -417,7 +417,7 @@ static bool json_int_in_range(yyjson_val *v, int min_val, int max_val, int *out)
         return false;
     if (yyjson_is_uint(v)) {
         uint64_t u = yyjson_get_uint(v);
-        if (max_val < 0 || u > (uint64_t)max_val)
+        if (max_val < 0 || u > (uint64_t)max_val || (min_val > 0 && u < (uint64_t)min_val))
             return false;
         *out = (int)u;
         return true;
@@ -1895,10 +1895,8 @@ int wsap_lsp_poll(wsap_lsp_client *client)
     char tmp[8192];
     bool hit_eof = false;
     for (;;) {
-        if (client->in_buf.len > WSAP_LSP_MAX_MSG_BYTES + 65536u) {
-            client->alive = false;
-            return -1;
-        }
+        if (client->in_buf.len > WSAP_LSP_MAX_MSG_BYTES + 65536u)
+            break;
         ssize_t nr = wsap_pipe_read(client->child.out, tmp, sizeof(tmp));
         if (nr > 0) {
             if (!bb_append(&client->in_buf, tmp, (size_t)nr)) {
@@ -1929,6 +1927,10 @@ int wsap_lsp_poll(wsap_lsp_client *client)
             break;
         }
         size_t hdr_len = (size_t)(sep - client->in_buf.data);
+        if (hdr_len > 65536u) {
+            client->alive = false;
+            return dispatched > 0 ? dispatched : -1;
+        }
         size_t content_len = 0;
         if (!parse_content_length(client->in_buf.data, hdr_len, &content_len)) {
             bb_consume(&client->in_buf, hdr_len + 4u);
