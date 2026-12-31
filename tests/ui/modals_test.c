@@ -529,9 +529,9 @@ static void test_file_finder_cache_freshness(const char *root)
     char f1[PATH_MAX], f2[PATH_MAX], f3[PATH_MAX];
     test_path_join(f1, sizeof(f1), proj_dir, "alpha.c");
     test_path_join(f2, sizeof(f2), proj_dir, "beta.c");
-    test_path_join(f3, sizeof(f3), proj_dir, "gamma.c");
-    test_write_string(f1, "int a;\n");
+    test_path_join(f3, sizeof(f3), proj_dir, "aardvark.c");
     test_write_string(f2, "int b;\n");
+    test_write_string(f1, "int a;\n");
 
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
@@ -539,28 +539,28 @@ static void test_file_finder_cache_freshness(const char *root)
     wsap_ide_open_folder(&ide, proj_dir);
     assert(wsap_project_root_count(ide.project) == 1);
 
-    /* First open walks the directory -> 2 files. */
-    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
-    assert(ide.picker_count == 2u);
-    wsap_modals_close(&ide);
+    for (int pass = 0; pass < 2; ++pass) {
+        wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+        assert(ide.picker_count == 2u);
+        assert(!strcmp(ide.picker_items[0].payload, f1));
+        assert(!strcmp(ide.picker_items[1].payload, f2));
+        wsap_modals_close(&ide);
+    }
 
-    /* Reopen immediately -> cache hit -> still 2 files. */
-    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
-    assert(ide.picker_count == 2u);
-    wsap_modals_close(&ide);
-
-    /* Create a 3rd file in root -> mtime/size/nlink changes -> cache invalidates -> 3 files! */
     test_write_string(f3, "int c;\n");
     wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
     assert(ide.picker_count == 3u);
+    assert(!strcmp(ide.picker_items[0].payload, f3));
+    assert(!strcmp(ide.picker_items[1].payload, f1));
+    assert(!strcmp(ide.picker_items[2].payload, f2));
     wsap_modals_close(&ide);
 
-    /* Delete 1 file -> cache invalidates -> 2 files! */
-    assert(unlink(f2) == 0);
+    assert(unlink(f1) == 0);
     wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
     assert(ide.picker_count == 2u);
+    assert(!strcmp(ide.picker_items[0].payload, f3));
+    assert(!strcmp(ide.picker_items[1].payload, f2));
     wsap_modals_close(&ide);
-
     wsap_ide_destroy(&ide);
 }
 

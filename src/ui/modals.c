@@ -1350,6 +1350,11 @@ static uint64_t fnv1a_stat_dir(uint64_t h, const char *path)
 
 #endif
 
+static int compare_file_paths(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
 static uint64_t file_cache_compute_sig(const wsap_ide *ide, bool *clean)
 {
     const wsap_project *proj = ide->project;
@@ -2585,49 +2590,36 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
                              ex->cached_root_sig == sig &&
                              now_ms >= ex->cached_time_ms &&
                              (now_ms - ex->cached_time_ms) < WSAP_FILE_CACHE_TTL_MS;
-            if (!cache_hit) {
-                char **paths = NULL;
-                size_t nfiles = 0u;
-                if (wsap_project_list_files(ide->project, inc_ign,
-                                            WSAP_MODAL_MAX_FILES, &paths, &nfiles)) {
-                    if (ex) {
-                        if (ex->cached_files) {
-                            wsap_project_free_file_list(ex->cached_files, ex->cached_file_count);
-                        }
-                        ex->cached_files = paths;
-                        ex->cached_file_count = nfiles;
-                        ex->cached_root_sig = sig;
-                        ex->cached_include_ignored = inc_ign;
-                        ex->cached_time_ms = now_ms;
-                        ex->cached_files_valid = true;
-                        cache_hit = true;
-                    } else {
-                        if (nfiles > 0u) {
-                            items = malloc(nfiles * sizeof(*items));
-                            if (items) cap = nfiles;
-                        }
-                        for (size_t i = 0u; i < nfiles; i++) {
-                            picker_push(&items, &count, &cap,
-                                        basename_of(paths[i]),
-                                        relative_to_root(ide, paths[i]),
-                                        paths[i], (int)i);
-                        }
-                        wsap_project_free_file_list(paths, nfiles);
-                    }
+            char **paths = NULL;
+            size_t nfiles = 0u;
+            if (cache_hit) {
+                paths = ex->cached_files;
+                nfiles = ex->cached_file_count;
+            } else if (wsap_project_list_files(ide->project, inc_ign,
+                                               WSAP_MODAL_MAX_FILES, &paths, &nfiles)) {
+                /* The initial index breaks fuzzy-score ties. Directory order
+                 * differs across filesystems, so assign it once per scan. */
+                if (nfiles > 1) qsort(paths, nfiles, sizeof(*paths), compare_file_paths);
+                if (ex) {
+                    wsap_project_free_file_list(ex->cached_files, ex->cached_file_count);
+                    ex->cached_files = paths;
+                    ex->cached_file_count = nfiles;
+                    ex->cached_root_sig = sig;
+                    ex->cached_include_ignored = inc_ign;
+                    ex->cached_time_ms = now_ms;
+                    ex->cached_files_valid = true;
                 }
             }
-            if (cache_hit && ex && ex->cached_file_count > 0u) {
-                size_t nfiles = ex->cached_file_count;
+            if (nfiles) {
                 items = malloc(nfiles * sizeof(*items));
                 if (items) cap = nfiles;
-                for (size_t i = 0u; i < nfiles; i++) {
-                    const char *p = ex->cached_files[i];
-                    picker_push(&items, &count, &cap,
-                                basename_of(p),
-                                relative_to_root(ide, p),
-                                p, (int)i);
+                for (size_t i = 0u; i < nfiles; ++i) {
+                    const char *p = paths[i];
+                    if (!picker_push(&items, &count, &cap, basename_of(p),
+                                     relative_to_root(ide, p), p, (int)i)) break;
                 }
             }
+            if (!ex) wsap_project_free_file_list(paths, nfiles);
         } else if (ide->active_pane) {
             for (size_t i = 0u; i < ide->active_pane->tab_count; i++) {
                 const wsap_tab *t = ide->active_pane->tabs[i];
