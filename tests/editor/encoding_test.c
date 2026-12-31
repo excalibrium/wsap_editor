@@ -329,6 +329,49 @@ static void test_utf8_validity(void)
     assert(!editor_encoding_utf8_valid("\xFF", 1));
     assert(!editor_encoding_utf8_valid("\xE2\x82", 2));
     assert(!editor_encoding_utf8_valid("\xC0\xAF", 2));
+    assert(editor_encoding_utf8_valid(NULL, 0));
+    assert(!editor_encoding_utf8_valid(NULL, 1));
+}
+
+static void test_names_and_errors(void)
+{
+    assert(!strcmp(editor_encoding_name(EDITOR_ENCODING_UTF8), "UTF-8"));
+    assert(!strcmp(editor_encoding_name(EDITOR_ENCODING_UTF16_LE), "UTF-16LE"));
+    assert(!strcmp(editor_encoding_name(EDITOR_ENCODING_UTF16_BE), "UTF-16BE"));
+    assert(!strcmp(editor_encoding_name(EDITOR_ENCODING_LATIN1), "ISO-8859-1"));
+    assert(!strcmp(editor_encoding_name(EDITOR_ENCODING_WINDOWS_1252), "Windows-1252"));
+
+    struct editor_encoding_info utf16le = {EDITOR_ENCODING_UTF16_LE, true};
+    struct editor_encoding_info utf16be = {EDITOR_ENCODING_UTF16_BE, true};
+    struct editor_encoding_info utf8 = {EDITOR_ENCODING_UTF8, false};
+    size_t len = 0;
+    errno = 0;
+    assert(!editor_encoding_decode(NULL, 1, utf8, &len, NULL) && errno == EINVAL);
+    errno = 0;
+    assert(!editor_encoding_encode(NULL, 1, utf8, &len) && errno == EINVAL);
+    errno = 0;
+    assert(!editor_encoding_decode("\xFF\xFE" "a", 3, utf16le, &len, NULL) && errno == EINVAL);
+
+    /* Invalid UTF-8 bytes decode to U+FFFD with lossy reported. */
+    bool lossy = false;
+    char *decoded = editor_encoding_decode("a\xFF" "b", 3, utf8, &len, &lossy);
+    assert(decoded && lossy && len == 5 && !memcmp(decoded, "a\xEF\xBF\xBD" "b", 5));
+    free(decoded);
+
+    /* Non-BMP surrogate pair round-trips in both UTF-16 byte orders. */
+    const char emoji[] = "\xF0\x9F\x98\x80";
+    char *le = editor_encoding_encode(emoji, 4, utf16le, &len);
+    assert(le && len == 6);
+    decoded = editor_encoding_decode(le, len, utf16le, &len, &lossy);
+    assert(decoded && !lossy && len == 4 && !memcmp(decoded, emoji, 4));
+    free(decoded);
+    free(le);
+    char *be = editor_encoding_encode(emoji, 4, utf16be, &len);
+    assert(be && len == 6);
+    decoded = editor_encoding_decode(be, len, utf16be, &len, &lossy);
+    assert(decoded && !lossy && len == 4 && !memcmp(decoded, emoji, 4));
+    free(decoded);
+    free(be);
 }
 
 int main(void)
@@ -350,6 +393,7 @@ int main(void)
     test_windows_1252_save_keeps_byte(directory);
     test_utf16_detection();
     test_utf8_validity();
+    test_names_and_errors();
     test_temp_dir_remove(directory);
     printf("editor encoding tests passed\n");
     return 0;

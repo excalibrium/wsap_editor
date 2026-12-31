@@ -503,7 +503,11 @@ bool wsap_cursors_set_line_ends(struct wsap_cursors *cursors, const struct edito
     if (!editor_text_locate(text, anchor, &a, NULL) ||
         !editor_text_locate(text, head, &h, NULL)) return false;
     uint32_t first = a < h ? a : h;
-    size_t count = (size_t)(a < h ? h : a) - first + 1u;
+    uint32_t last = a < h ? h : a;
+#if UINT32_MAX >= SIZE_MAX
+    if ((size_t)(last - first) >= SIZE_MAX) return false;
+#endif
+    size_t count = (size_t)(last - first) + 1u;
     /* These carets are already sorted and distinct. Build them in one pass
      * to avoid sorting the entire set after adding each line. */
     if (!grow_array((void **)&cursors->items, &cursors->capacity, count,
@@ -595,21 +599,24 @@ void wsap_cursors_normalize(struct wsap_cursors *cursors,
         if (next < last || (next == last && wsap_cursor_empty(a) && wsap_cursor_empty(b))) break;
     }
     if (i == cursors->count) return;
+    if (cursors->count > SIZE_MAX / sizeof(struct sort_cursor)) {
+        return;
+    }
     struct sort_cursor *tmp = malloc(cursors->count * sizeof(*tmp));
     if (!tmp) {
         return;
     }
-    for (size_t i = 0; i < cursors->count; i++) {
-        tmp[i].c = cursors->items[i];
-        tmp[i].primary = (i == cursors->primary);
+    for (size_t k = 0; k < cursors->count; k++) {
+        tmp[k].c = cursors->items[k];
+        tmp[k].primary = (k == cursors->primary);
     }
     qsort(tmp, cursors->count, sizeof(*tmp), cmp_sort_cursor);
 
     size_t out = 0;
     size_t primary_idx = 0;
-    for (size_t i = 0; i < cursors->count; i++) {
-        struct wsap_cursor cur = tmp[i].c;
-        bool cur_primary = tmp[i].primary;
+    for (size_t k = 0; k < cursors->count; k++) {
+        struct wsap_cursor cur = tmp[k].c;
+        bool cur_primary = tmp[k].primary;
         if (out == 0) {
             cursors->items[out] = cur;
             if (cur_primary) {
@@ -1834,11 +1841,27 @@ bool wsap_edit_insert(struct wsap_cursors *cursors,
                       struct editor_document *doc, const char *utf8,
                       size_t len)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     if (!utf8 && len > 0) {
         return false;
+    }
+    if (len == 0) {
+        bool any = false;
+        for (size_t i = 0; i < cursors->count; i++) {
+            if (!wsap_cursor_empty(cursors->items[i])) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            for (size_t i = 0; i < cursors->count; i++) {
+                cursors->items[i].has_preferred_col = false;
+            }
+            wsap_cursors_normalize(cursors, doc);
+            return true;
+        }
     }
     size_t undo = cursors->count > 1 ? editor_document_mark_undo(doc) : 0;
     bool ok = true;
@@ -1857,58 +1880,6 @@ bool wsap_edit_insert(struct wsap_cursors *cursors,
     return ok;
 }
 
-bool wsap_edit_backspace(struct wsap_cursors *cursors,
-                         struct editor_document *doc)
-{
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t undo = cursors->count > 1 ? editor_document_mark_undo(doc) : 0;
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        if (s == e) {
-            s = text_utf8_prev(text, s);
-        }
-        if (!apply_cursor_replace(cursors, doc, idx, s, e, "", 0, s, s)) {
-            ok = false;
-            break;
-        }
-    }
-    if (cursors->count > 1) editor_document_join_undo(doc, undo);
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
-}
-
-bool wsap_edit_delete(struct wsap_cursors *cursors,
-                      struct editor_document *doc)
-{
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t undo = cursors->count > 1 ? editor_document_mark_undo(doc) : 0;
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        if (s == e) {
-            e = text_utf8_next(text, e);
-        }
-        if (!apply_cursor_replace(cursors, doc, idx, s, e, "", 0, s, s)) {
-            ok = false;
-            break;
-        }
-    }
-    if (cursors->count > 1) editor_document_join_undo(doc, undo);
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
-}
-
 static int cmp_replacement(const void *pa, const void *pb)
 {
     const struct editor_replacement *a = pa;
@@ -1918,8 +1889,18 @@ static int cmp_replacement(const void *pa, const void *pb)
     return 0;
 }
 
-static bool edit_delete_motion(struct wsap_cursors *cursors,
-                               struct editor_document *doc, unsigned motion)
+enum delete_mode {
+    DELETE_MOTION = 0,
+    DELETE_BACKSPACE,
+    DELETE_FORWARD,
+    DELETE_LINE_START,
+    DELETE_LINE_END,
+};
+
+static bool edit_delete_ranges(struct wsap_cursors *cursors,
+                               struct editor_document *doc,
+                               enum delete_mode mode, unsigned motion,
+                               struct wsap_kill_ring *ring)
 {
     if (!cursors || !doc || editor_document_read_only(doc)) return false;
     if (cursors->count == 0) {
@@ -1927,8 +1908,8 @@ static bool edit_delete_motion(struct wsap_cursors *cursors,
         return true;
     }
     wsap_cursors_normalize(cursors, doc);
-    /* Resolve every target before deleting anything. Later cursors can
-     * remove the separator that defines an earlier cursor's target. */
+    /* Resolve every target against the original text and merge overlapping or
+     * touching ranges before mutating the document. */
     size_t n = cursors->count;
     struct editor_replacement local_edits[8];
     if (n > SIZE_MAX / sizeof(*local_edits)) return false;
@@ -1936,15 +1917,53 @@ static bool edit_delete_motion(struct wsap_cursors *cursors,
         n <= 8 ? local_edits : malloc(n * sizeof(*edits));
     if (!edits) return false;
     const struct editor_text *text = editor_document_text(doc);
+    char *killed = NULL;
+    size_t killed_len = 0;
     size_t raw_count = 0;
     for (size_t i = 0; i < n; ++i) {
         struct wsap_cursor c = cursors->items[i];
         uint64_t start = wsap_cursor_start(c);
         uint64_t end = wsap_cursor_end(c);
         if (start == end) {
-            uint64_t target = word_target(text, c.head, motion);
-            if (motion & WORD_BACKWARD) start = u64_min(start, target);
-            else end = u64_max(end, target);
+            if (mode == DELETE_MOTION) {
+                uint64_t target = word_target(text, c.head, motion);
+                if (motion & WORD_BACKWARD) start = u64_min(start, target);
+                else end = u64_max(end, target);
+            } else if (mode == DELETE_BACKSPACE) {
+                start = text_utf8_prev(text, start);
+            } else if (mode == DELETE_FORWARD) {
+                end = text_utf8_next(text, end);
+            } else if (mode == DELETE_LINE_START) {
+                uint32_t l = 0;
+                struct editor_line line;
+                if (editor_text_locate(text, start, &l, NULL) &&
+                    editor_text_line(text, l, &line)) {
+                    start = line.start;
+                }
+            } else if (mode == DELETE_LINE_END) {
+                uint32_t l = 0;
+                struct editor_line line;
+                if (editor_text_locate(text, start, &l, NULL) &&
+                    editor_text_line(text, l, &line)) {
+                    uint64_t line_content_end = line.start + line.length;
+                    end = (start < line_content_end) ? line_content_end : line.end;
+                }
+            }
+        }
+        if (ring && i == cursors->primary && end > start) {
+            uint64_t span = end - start;
+            if (span >= SIZE_MAX) {
+                if (edits != local_edits) free(edits);
+                return false;
+            }
+            killed_len = (size_t)span;
+            killed = malloc(killed_len + 1);
+            if (!killed) {
+                if (edits != local_edits) free(edits);
+                return false;
+            }
+            editor_text_copy(text, start, span, killed);
+            killed[killed_len] = '\0';
         }
         if (end > start) {
             edits[raw_count++] = (struct editor_replacement){
@@ -1993,113 +2012,62 @@ static bool edit_delete_motion(struct wsap_cursors *cursors,
             cursors->items[i].has_preferred_col = false;
         }
         wsap_cursors_normalize(cursors, doc);
+        if (ring && killed && killed_len > 0) {
+            ok = wsap_kill_ring_push(ring, killed, killed_len);
+        }
     }
+    free(killed);
     if (edits != local_edits) free(edits);
     return ok;
+}
+
+bool wsap_edit_backspace(struct wsap_cursors *cursors,
+                         struct editor_document *doc)
+{
+    return edit_delete_ranges(cursors, doc, DELETE_BACKSPACE, 0, NULL);
+}
+
+bool wsap_edit_delete(struct wsap_cursors *cursors,
+                      struct editor_document *doc)
+{
+    return edit_delete_ranges(cursors, doc, DELETE_FORWARD, 0, NULL);
 }
 
 bool wsap_edit_delete_word_prev(struct wsap_cursors *cursors,
                                 struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, WORD_BACKWARD);
+    return edit_delete_ranges(cursors, doc, DELETE_MOTION, WORD_BACKWARD, NULL);
 }
 
 bool wsap_edit_delete_word_next(struct wsap_cursors *cursors,
                                 struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, WORD_FORWARD | WORD_END);
+    return edit_delete_ranges(cursors, doc, DELETE_MOTION, WORD_FORWARD | WORD_END, NULL);
 }
 
 bool wsap_edit_delete_subword_prev(struct wsap_cursors *cursors,
                                    struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, WORD_SUB | WORD_BACKWARD);
+    return edit_delete_ranges(cursors, doc, DELETE_MOTION, WORD_SUB | WORD_BACKWARD, NULL);
 }
 
 bool wsap_edit_delete_subword_next(struct wsap_cursors *cursors,
                                    struct editor_document *doc)
 {
-    return edit_delete_motion(cursors, doc, WORD_SUB | WORD_FORWARD | WORD_END);
+    return edit_delete_ranges(cursors, doc, DELETE_MOTION, WORD_SUB | WORD_FORWARD | WORD_END, NULL);
 }
 
 bool wsap_edit_delete_to_line_start(struct wsap_cursors *cursors,
                                     struct editor_document *doc)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t undo = editor_document_mark_undo(doc);
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        if (s == e) {
-            uint32_t l = 0;
-            struct editor_line line;
-            if (editor_text_locate(text, s, &l, NULL) &&
-                editor_text_line(text, l, &line)) {
-                s = line.start;
-            }
-        }
-        if (!apply_cursor_replace(cursors, doc, idx, s, e, "", 0, s, s)) {
-            ok = false;
-            break;
-        }
-    }
-    editor_document_join_undo(doc, undo);
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
+    return edit_delete_ranges(cursors, doc, DELETE_LINE_START, 0, NULL);
 }
 
 static bool delete_to_line_end_impl(struct wsap_cursors *cursors,
                                     struct editor_document *doc,
                                     struct wsap_kill_ring *ring)
 {
-    if (!cursors || !doc) {
-        return false;
-    }
-    const struct editor_text *text = editor_document_text(doc);
-    size_t undo = editor_document_mark_undo(doc);
-    char *killed = NULL;
-    size_t killed_len = 0;
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        if (s == e) {
-            uint32_t l = 0;
-            struct editor_line line;
-            if (editor_text_locate(text, s, &l, NULL) &&
-                editor_text_line(text, l, &line)) {
-                uint64_t line_content_end = line.start + line.length;
-                e = (s < line_content_end) ? line_content_end : line.end;
-            }
-        }
-        if (ring && idx == cursors->primary && e > s) {
-            killed_len = (size_t)(e - s);
-            killed = malloc(killed_len + 1);
-            if (!killed) {
-                ok = false;
-                break;
-            }
-            editor_text_copy(text, s, e - s, killed);
-            killed[killed_len] = '\0';
-        }
-        if (!apply_cursor_replace(cursors, doc, idx, s, e, "", 0, s, s)) {
-            ok = false;
-            break;
-        }
-    }
-    if (ok && ring && killed && killed_len > 0) {
-        ok = wsap_kill_ring_push(ring, killed, killed_len);
-    }
-    free(killed);
-    editor_document_join_undo(doc, undo);
-    wsap_cursors_normalize(cursors, doc);
-    return ok;
+    return edit_delete_ranges(cursors, doc, DELETE_LINE_END, 0, ring);
 }
 
 bool wsap_edit_delete_to_line_end(struct wsap_cursors *cursors,
@@ -2233,8 +2201,11 @@ static void restore_cursor_lc(struct wsap_cursors *cursors,
 bool wsap_edit_delete_line(struct wsap_cursors *cursors,
                            struct editor_document *doc)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
+    }
+    if (cursors->count == 0) {
+        return true;
     }
     const struct editor_text *text = editor_document_text(doc);
     size_t span_count = 0;
@@ -2365,7 +2336,8 @@ static bool insert_newline(struct wsap_cursors *cursors, struct editor_document 
         if (!before) return false;
         if (above) {
             /* A line above the end of a block belongs to the block. */
-            deeper = strchr(")]}", before[base]) || editor_ends_block(before, column, language);
+            deeper = (before[base] != '\0' && strchr(")]}", before[base]) != NULL) ||
+                     editor_ends_block(before, column, language);
         } else {
             enum editor_indent_step step = editor_indent_step(before, column, language);
             deeper = step == EDITOR_INDENT_MORE;
@@ -2376,7 +2348,8 @@ static bool insert_newline(struct wsap_cursors *cursors, struct editor_document 
                     size_t opening = column;
                     while (opening > base && is_blank(before[opening - 1])) --opening;
                     char next;
-                    split = opening && strchr("([{", before[opening - 1]) &&
+                    split = opening && before[opening - 1] != '\0' &&
+                            strchr("([{", before[opening - 1]) != NULL &&
                             editor_text_copy(text, end, 1, &next) &&
                             editor_bracket_closes(editor_bracket_kind(before[opening - 1]), next);
                     if (split) start = line.start + opening;
@@ -2424,7 +2397,7 @@ static bool insert_newline(struct wsap_cursors *cursors, struct editor_document 
 bool wsap_edit_newline(struct wsap_cursors *cursors, struct editor_document *doc,
                        const struct editor_language *language, enum wsap_newline where)
 {
-    if (!cursors || !doc) return false;
+    if (!cursors || !doc || editor_document_read_only(doc)) return false;
     size_t undo = editor_document_mark_undo(doc);
     bool ok = true;
     for (size_t i = cursors->count; ok && i > 0; i--)
@@ -2485,7 +2458,7 @@ bool wsap_edit_type(struct wsap_cursors *cursors, struct editor_document *doc,
                     const struct editor_language *language, const char *utf8, size_t len,
                     struct wsap_block_move *move)
 {
-    if (!cursors || !doc || !move || (!utf8 && len)) return false;
+    if (!cursors || !doc || editor_document_read_only(doc) || !move || (!utf8 && len)) return false;
     const struct editor_text *text = editor_document_text(doc);
     struct editor_line line;
     uint32_t row;
@@ -2520,10 +2493,10 @@ bool wsap_edit_type(struct wsap_cursors *cursors, struct editor_document *doc,
         }
         ok = ok && wsap_edit_insert(cursors, doc, utf8, len);
         editor_document_join_undo(doc, mark);
-    } else if (word == EDITOR_BLOCK_WORD_NONE && move->length) {
+    } else if (word == EDITOR_BLOCK_WORD_NONE && move->length && blanks <= sizeof(move->indentation)) {
         size_t mark = editor_document_mark_undo(doc);
         char indent[sizeof(move->indentation)];
-        editor_text_copy(text, line.start, u64_min(blanks, move->length), indent);
+        editor_text_copy(text, line.start, blanks, indent);
         ok = replace_indentation(cursors, doc, line.start, indent, blanks, move->indentation, move->length) &&
              wsap_edit_insert(cursors, doc, utf8, len);
         editor_document_join_undo(doc, mark);
@@ -2540,7 +2513,7 @@ bool wsap_edit_indent(struct wsap_cursors *cursors,
                       struct editor_document *doc, uint32_t tab_size,
                       bool soft_tabs)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     if (tab_size == 0) {
@@ -2556,6 +2529,11 @@ bool wsap_edit_indent(struct wsap_cursors *cursors,
         return false;
     }
     size_t pad_len = soft_tabs ? tab_size : 1;
+    if (pad_len == SIZE_MAX) {
+        free(spans);
+        free(saved);
+        return false;
+    }
     char *pad = malloc(pad_len + 1);
     if (!pad) {
         free(spans);
@@ -2608,7 +2586,7 @@ bool wsap_edit_outdent(struct wsap_cursors *cursors,
                        bool soft_tabs)
 {
     (void)soft_tabs;
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     if (tab_size == 0) {
@@ -2632,7 +2610,8 @@ bool wsap_edit_outdent(struct wsap_cursors *cursors,
             struct editor_line line;
             char *buf = copy_line_bytes(text, line_idx, &line);
             if (!buf) {
-                continue;
+                ok = false;
+                break;
             }
             size_t rm = 0;
             if (line.length > 0 && buf[0] == '\t') {
@@ -2680,7 +2659,7 @@ bool wsap_edit_outdent(struct wsap_cursors *cursors,
 bool wsap_edit_tab(struct wsap_cursors *cursors, struct editor_document *doc,
                    uint32_t tab_size, bool soft_tabs)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     if (tab_size == 0) {
@@ -2702,6 +2681,10 @@ bool wsap_edit_tab(struct wsap_cursors *cursors, struct editor_document *doc,
         uint64_t pos = cursors->items[idx].head;
         uint64_t col = offset_display_col(text, pos, tab_size);
         size_t spaces = (size_t)(tab_size - (col % tab_size));
+        if (spaces == SIZE_MAX) {
+            ok = false;
+            break;
+        }
         char *pad = malloc(spaces + 1);
         if (!pad) {
             ok = false;
@@ -2768,7 +2751,7 @@ static bool swap_lines(struct editor_document *doc, struct editor_folds *folds, 
 
 static bool move_lines(struct wsap_cursors *cursors, struct editor_document *doc, bool down)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     const struct editor_text *text = editor_document_text(doc);
@@ -2826,7 +2809,7 @@ bool wsap_edit_move_line_down(struct wsap_cursors *cursors,
 static bool duplicate_lines(struct wsap_cursors *cursors,
                             struct editor_document *doc, bool below)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     const struct editor_text *text = editor_document_text(doc);
@@ -3061,7 +3044,7 @@ bool wsap_edit_transform_lines(struct wsap_cursors *cursors, struct editor_docum
 bool wsap_edit_join_lines(struct wsap_cursors *cursors,
                           struct editor_document *doc)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     const struct editor_text *text = editor_document_text(doc);
@@ -3309,7 +3292,7 @@ static bool rewrap_line_span(struct editor_document *doc,
 bool wsap_edit_rewrap(struct wsap_cursors *cursors,
                       struct editor_document *doc, uint32_t target_width)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     if (target_width == 0) {
@@ -3365,7 +3348,7 @@ bool wsap_edit_rewrap(struct wsap_cursors *cursors,
 bool wsap_edit_transpose(struct wsap_cursors *cursors,
                          struct editor_document *doc)
 {
-    if (!cursors || !doc) {
+    if (!cursors || !doc || editor_document_read_only(doc)) {
         return false;
     }
     const struct editor_text *text = editor_document_text(doc);
@@ -3435,7 +3418,7 @@ bool wsap_edit_toggle_line_comment(struct wsap_cursors *cursors,
                                    struct editor_document *doc,
                                    const char *prefix)
 {
-    if (!cursors || !doc || !prefix || prefix[0] == '\0') {
+    if (!cursors || !doc || editor_document_read_only(doc) || !prefix || prefix[0] == '\0') {
         return false;
     }
     const struct editor_text *text = editor_document_text(doc);
@@ -3501,7 +3484,8 @@ bool wsap_edit_toggle_line_comment(struct wsap_cursors *cursors,
             struct editor_line line;
             char *buf = copy_line_bytes(text, line_idx, &line);
             if (!buf) {
-                continue;
+                ok = false;
+                break;
             }
             size_t ws = 0;
             while (ws < line.length && (buf[ws] == ' ' || buf[ws] == '\t')) {
@@ -3580,8 +3564,8 @@ bool wsap_edit_toggle_block_comment(struct wsap_cursors *cursors,
                                     struct editor_document *doc,
                                     const char *open, const char *close)
 {
-    if (!cursors || !doc || !open || !close || open[0] == '\0' ||
-        close[0] == '\0') {
+    if (!cursors || !doc || editor_document_read_only(doc) || !open || !close ||
+        open[0] == '\0' || close[0] == '\0') {
         return false;
     }
     const struct editor_text *text = editor_document_text(doc);

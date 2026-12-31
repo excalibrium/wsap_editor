@@ -22,7 +22,7 @@ static inline const char *editor_literal_window(const struct editor_text *text,
         *length = left;
         return bytes;
     }
-    if (*length >= n + 128) return bytes;
+    if (n <= SIZE_MAX - 128 && *length >= n + 128) return bytes;
     size_t take = left < cap ? left : cap;
     *length = (size_t)editor_text_copy(text, start, take, local);
     return local;

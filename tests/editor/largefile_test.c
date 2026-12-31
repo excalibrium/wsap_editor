@@ -4,6 +4,7 @@
 #endif
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -162,7 +163,29 @@ static void test_slice_long_line(const char *directory)
     next = editor_largefile_slice_line(file, &line, 2000, 400, slices, 3, &count);
     assert(count == 0);
     assert(next == 1000);
+
+    /* Nonzero line start still returns a byte column, not a file offset. */
+    struct editor_largefile_line offset_line = {.start = 100, .length = 900};
+    next = editor_largefile_slice_line(file, &offset_line, 0, 400, slices, 1, &count);
+    assert(count == 1 && slices[0].start == 100 && slices[0].length == 400);
+    assert(next == 400);
+    assert(editor_largefile_slice_line(file, &offset_line, 0, 0, slices, 1, &count) == 0);
+    assert(count == 0);
+    assert(editor_largefile_slice_line(file, &offset_line, 100, 400, NULL, 0, &count) == 900);
+    assert(count == 0);
     editor_largefile_close(file);
+}
+
+static void test_open_errors(const char *directory)
+{
+    assert(editor_largefile_open(NULL) == NULL);
+    editor_largefile_close(NULL);
+    assert(editor_largefile_size(NULL) == 0);
+    assert(!editor_largefile_binary(NULL, 0));
+    assert(strcmp(editor_largefile_bytes(NULL), "") == 0);
+    errno = ENOENT;
+    assert(editor_largefile_open(directory) == NULL);
+    assert(errno == EINVAL);
 }
 
 /* A CRLF pair is one line break. */
@@ -208,6 +231,7 @@ int main(void)
     test_slice_long_line(directory);
     test_crlf_lines(directory);
     test_empty_file(directory);
+    test_open_errors(directory);
     test_temp_dir_remove(directory);
     printf("editor largefile tests passed\n");
     return 0;

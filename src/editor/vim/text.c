@@ -7,6 +7,13 @@
 #include <string.h>
 
 #include "editor/edit.h"
+#include "editor/utf8.h"
+
+/* Rejects embedded NUL bytes, which strchr() otherwise treats as matching. */
+static bool is_any(char c, const char *set)
+{
+    return c != '\0' && strchr(set, c) != NULL;
+}
 
 /* Bytes that a search for an enclosing pair reads on each side. */
 #define PAIR_WINDOW 65536u
@@ -250,8 +257,8 @@ static bool starts_sentence(const struct editor_text *text, uint64_t off)
     while (at && vim_is_space(vim_byte(text, at - 1u))) breaks += vim_byte(text, --at) == '\n';
     if (at == off) return false;
     if (!at || breaks > 1u) return true;
-    while (at && strchr(")]\"'", vim_byte(text, at - 1u))) at--;
-    return at && strchr(".!?", vim_byte(text, at - 1u));
+    while (at && is_any((char)vim_byte(text, at - 1u), ")]\"'")) at--;
+    return at && is_any((char)vim_byte(text, at - 1u), ".!?");
 }
 
 uint64_t vim_sentence(const struct editor_text *text, uint64_t off, bool forward)
@@ -301,6 +308,7 @@ bool vim_find_char(const struct editor_text *text, uint64_t off, char target, bo
 static char *copy_window(const struct editor_text *text, uint64_t off, uint64_t *start, size_t *length)
 {
     uint64_t total = editor_text_length(text);
+    if (off > total) off = total;
     *start = off > PAIR_WINDOW ? off - PAIR_WINDOW : 0u;
     return vim_copy(text, *start, total - off > PAIR_WINDOW ? off + PAIR_WINDOW : total, length);
 }
@@ -312,7 +320,7 @@ bool vim_match_bracket(const struct editor_text *text, uint64_t off, uint64_t *o
     char *bytes = copy_window(text, off, &start, &length);
     if (!bytes) return false;
     size_t at = (size_t)(off - start);
-    while (at < length && bytes[at] != '\n' && !strchr("()[]{}", bytes[at])) at++;
+    while (at < length && bytes[at] != '\n' && !is_any(bytes[at], "()[]{}")) at++;
     bool ok = at < length && bytes[at] != '\n' &&
               editor_bracket_match(bytes, length, &BRACKET_LANG, at, &match);
     free(bytes);
@@ -326,7 +334,7 @@ bool vim_unmatched(const struct editor_text *text, uint64_t off, char bracket, u
     char open, close;
     uint64_t start;
     size_t length;
-    if (!editor_delimiter_pair(bracket, &open, &close) || open == close) return false;
+    if (!count || !editor_delimiter_pair(bracket, &open, &close) || open == close) return false;
     char *bytes = copy_window(text, off, &start, &length);
     if (!bytes) return false;
     size_t at = (size_t)(off - start), depth = 0u;
@@ -365,7 +373,8 @@ bool vim_indent_line(const struct editor_text *text, uint32_t line, bool forward
 static struct wsap_symbol *copy_symbols(struct wsap_syntax *syntax, size_t *count)
 {
     *count = syntax ? wsap_syntax_symbols(syntax, NULL, 0u) : 0u;
-    struct wsap_symbol *symbols = *count ? malloc(*count * sizeof(*symbols)) : NULL;
+    struct wsap_symbol *symbols =
+        *count && *count <= SIZE_MAX / sizeof(*symbols) ? malloc(*count * sizeof(*symbols)) : NULL;
     if (symbols) wsap_syntax_symbols(syntax, symbols, *count);
     else *count = 0u;
     return symbols;
@@ -651,13 +660,13 @@ static bool argument_object(const struct editor_text *text, uint64_t off, bool a
     bool found = false;
     while (!found && open) {
         char c = bytes[--open];
-        if (strchr(")]}", c)) depth++;
-        else if (strchr("([{", c) && depth) depth--;
-        else found = strchr("([{", c) != NULL;
+        if (is_any(c, ")]}")) depth++;
+        else if (is_any(c, "([{") && depth) depth--;
+        else found = is_any(c, "([{");
     }
     if (!found) {
         open = cursor;
-        found = cursor < length && bytes[cursor] && strchr("([{", bytes[cursor]);
+        found = cursor < length && is_any(bytes[cursor], "([{");
     }
     size_t first = open + 1u, last = 0u, comma = 0u;
     char quote = 0;
@@ -667,10 +676,10 @@ static bool argument_object(const struct editor_text *text, uint64_t off, bool a
         if (quote) {
             if (c == '\\') i++;
             else if (c == quote || c == '\n') quote = 0;
-        } else if (strchr("\"'`", c)) quote = c;
-        else if (strchr("([{", c)) depth++;
-        else if (strchr(")]}", c) && depth) depth--;
-        else if (strchr(")]}", c) || (c == ',' && !depth)) {
+        } else if (is_any(c, "\"'`")) quote = c;
+        else if (is_any(c, "([{")) depth++;
+        else if (is_any(c, ")]}") && depth) depth--;
+        else if (is_any(c, ")]}") || (c == ',' && !depth)) {
             if (i < cursor && c == ',') {
                 comma = i;
                 first = i + 1u;
@@ -695,7 +704,7 @@ static bool argument_object(const struct editor_text *text, uint64_t off, bool a
 static size_t tag_name(const char *bytes, size_t length)
 {
     size_t n = 0u;
-    while (n < length && (isalnum((unsigned char)bytes[n]) || strchr("_-.:", bytes[n]))) n++;
+    while (n < length && (isalnum((unsigned char)bytes[n]) || is_any(bytes[n], "_-.:"))) n++;
     return n;
 }
 
@@ -716,7 +725,7 @@ static bool tag_object(const struct editor_text *text, uint64_t off, bool around
         if (!name_length) continue;
         size_t end = name + name_length;
         for (char quote = 0; end < length && (quote || bytes[end] != '>'); ++end) {
-            if (quote ? bytes[end] == quote : strchr("\"'", bytes[end]) != NULL) quote = quote ? 0 : bytes[end];
+            if (quote ? bytes[end] == quote : is_any(bytes[end], "\"'")) quote = quote ? 0 : bytes[end];
         }
         if (end >= length) break;
         if (!closing) {
@@ -828,7 +837,8 @@ bool vim_add_to_number(const struct editor_text *text, uint64_t off, int64_t del
         bool starts = !i || !vim_is_word((unsigned char)bytes[i - 1u]);
         char mark = i + 2u < length ? (char)tolower((unsigned char)bytes[i + 1u]) : 0;
         if (starts && bytes[i] == '0' && mark == 'x' && isxdigit((unsigned char)bytes[i + 2u])) base = 16u;
-        if (starts && bytes[i] == '0' && mark == 'b' && strchr("01", bytes[i + 2u])) base = 2u;
+        if (starts && bytes[i] == '0' && mark == 'b' &&
+            (bytes[i + 2u] == '0' || bytes[i + 2u] == '1')) base = 2u;
         last = base == 10u ? i : i + 2u;
         if (base != 10u) first = last;
         while (last < length && (base == 16u ? isxdigit((unsigned char)bytes[last])
@@ -853,11 +863,19 @@ bool vim_add_to_number(const struct editor_text *text, uint64_t off, int64_t del
         /* A minus sign after a word is a hyphen or a subtraction. */
         bool negative = first && bytes[first - 1u] == '-' &&
                         (first < 2u || !vim_is_word((unsigned char)bytes[first - 2u]));
-        int64_t value = strtoll(bytes + first, NULL, 10) * (negative ? -1 : 1) + delta;
-        bool padded = digits > 1u && bytes[first] == '0';
-        first -= negative;
-        snprintf(out, 80u, "%s%0*lld", value < 0 ? "-" : "", padded ? (int)digits : 0,
-                 value < 0 ? -(long long)value : (long long)value);
+        int64_t base_value = (int64_t)strtoull(bytes + first, NULL, 10);
+        if (negative) base_value = -base_value;
+        if ((delta > 0 && base_value > INT64_MAX - delta) ||
+            (delta < 0 && base_value < INT64_MIN - delta)) {
+            ok = false;
+        } else {
+            int64_t value = base_value + delta;
+            uint64_t mag = value < 0 ? UINT64_C(0) - (uint64_t)value : (uint64_t)value;
+            bool padded = digits > 1u && bytes[first] == '0';
+            first -= negative;
+            snprintf(out, 80u, "%s%0*llu", value < 0 ? "-" : "", padded ? (int)digits : 0,
+                     (unsigned long long)mag);
+        }
     }
     free(bytes);
     if (ok) *range = (struct vim_range){ln.start + first, ln.start + last, false};
@@ -897,14 +915,12 @@ char *vim_change_case(const char *bytes, size_t length, char mode, size_t *out_l
     char *out = length < SIZE_MAX ? malloc(length + 1u) : NULL;
     size_t n = 0u;
     for (size_t i = 0u; out && i < length;) {
-        unsigned char c = (unsigned char)bytes[i];
-        size_t width = c < 0x80u ? 1u : c >= 0xF0u ? 4u : c >= 0xE0u ? 3u : 2u;
-        if (c >= 0x80u && (c < 0xC2u || width > length - i || width > 3u)) {
+        uint32_t cp = 0u;
+        size_t width = editor_utf8_decode(bytes + i, length - i, &cp);
+        if (!width) {
             out[n++] = bytes[i++];
             continue;
         }
-        uint32_t cp = width == 1u ? c : width == 2u ? (c & 0x1Fu) : (c & 0x0Fu);
-        for (size_t k = 1u; k < width; ++k) cp = cp << 6 | ((unsigned char)bytes[i + k] & 0x3Fu);
         uint32_t upper = other_case(cp, true);
         n += vim_encode(mode == 'u' ? other_case(cp, false) : mode == 'U' || upper != cp ? upper
                                                                                     : other_case(cp, false),
@@ -912,6 +928,6 @@ char *vim_change_case(const char *bytes, size_t length, char mode, size_t *out_l
         i += width;
     }
     if (out) out[n] = '\0';
-    *out_length = n;
+    if (out_length) *out_length = n;
     return out;
 }

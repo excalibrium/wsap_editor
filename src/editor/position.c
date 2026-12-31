@@ -30,14 +30,18 @@ uint64_t editor_column_units(const char *bytes, uint64_t length,
     if (column == EDITOR_COLUMN_UTF8)
         return length;
     while (index < length) {
+        uint64_t rem = length - index;
+        size_t chunk = rem > SIZE_MAX ? SIZE_MAX : (size_t)rem;
         if ((unsigned char)bytes[index] < 128) {
-            size_t n = editor_ascii_prefix(bytes + index, (size_t)(length - index));
+            size_t n = editor_ascii_prefix(bytes + index, chunk);
             index += n;
             units += n;
             if (index == length) break;
+            rem = length - index;
+            chunk = rem > SIZE_MAX ? SIZE_MAX : (size_t)rem;
         }
         size_t width;
-        uint32_t code_point = decode_column(bytes + index, (size_t)(length - index), &width);
+        uint32_t code_point = decode_column(bytes + index, chunk, &width);
         units += code_point_units(code_point, column);
         index += width;
     }

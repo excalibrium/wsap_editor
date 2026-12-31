@@ -815,7 +815,9 @@ static void compact_added(struct editor_text *text)
     struct editor_buffer *added = &text->added;
     uint64_t live = added->length - added->discarded;
     if (added->discarded < live) return;
-    struct editor_buffer next = { .capacity = live * 2 };
+    uint64_t cap = live > SIZE_MAX / 2 ? live : live * 2;
+    if (cap > SIZE_MAX) return;
+    struct editor_buffer next = { .capacity = cap };
     if (live) {
         next.bytes = malloc((size_t)next.capacity);
         if (!next.bytes) return;

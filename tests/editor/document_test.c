@@ -745,6 +745,59 @@ static void test_lossy_load_refuses_save(const char *directory)
     unlink(path);
 }
 
+static void test_save_as_moved_and_detach(const char *directory)
+{
+    char src[PATH_MAX], dst[PATH_MAX], moved[PATH_MAX], journal[PATH_MAX];
+    test_path_join(src, sizeof(src), directory, "orig.txt");
+    test_path_join(dst, sizeof(dst), directory, "copy.txt");
+    test_path_join(moved, sizeof(moved), directory, "moved.txt");
+    test_path_join(journal, sizeof(journal), directory, "detach.journal");
+    test_write_string(src, "alpha");
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_open(doc, src));
+    assert(editor_document_journal_attach(doc, journal));
+    assert(editor_document_insert(doc, 5, "!", 1));
+    assert(editor_document_save_as(doc, dst));
+    assert(!strcmp(editor_document_path(doc), dst));
+    expect_file(dst, "alpha!");
+    assert(!editor_document_modified(doc));
+
+    /* Save As Checked rejects NULL expected and stale versions without switching path. */
+    errno = 0;
+    assert(!editor_document_save_as_checked(doc, src, NULL) && errno == EINVAL);
+    struct editor_file_state absent = {0};
+    errno = 0;
+    assert(!editor_document_save_as_checked(doc, src, &absent) && errno == ESTALE);
+    assert(!strcmp(editor_document_path(doc), dst));
+    struct editor_file_state current;
+    assert(editor_file_state_get(src, &current));
+    assert(editor_document_save_as_checked(doc, src, &current));
+    assert(!strcmp(editor_document_path(doc), src));
+    expect_file(src, "alpha!");
+
+    assert(rename(src, moved) == 0);
+    assert(editor_document_moved(doc, moved));
+    assert(!strcmp(editor_document_path(doc), moved));
+    assert(editor_document_save(doc));
+
+    /* Detaching and opening a NULL document drops the journal path so a later
+     * open does not recreate the old journal file. */
+    editor_document_journal_detach(doc);
+    assert(unlink(journal) == 0);
+    assert(editor_document_open(doc, NULL));
+    assert(editor_document_open(doc, dst));
+    assert(access(journal, F_OK) != 0);
+
+    /* Ignored UTF-8 BOM reports true for invalid bytes after the mark. */
+    test_write_file(dst, "\xEF\xBB\xBF\xE9", 4);
+    assert(editor_document_open(doc, dst));
+    assert(editor_document_mark_ignored(doc));
+
+    editor_document_destroy(doc);
+    unlink(dst);
+    unlink(moved);
+}
+
 static void test_marks(void)
 {
     struct editor_document *document = editor_document_create();
@@ -797,6 +850,7 @@ int main(void)
     test_journal_after_undo(directory);
     test_bad_bom_keeps_bytes(directory);
     test_lossy_load_refuses_save(directory);
+    test_save_as_moved_and_detach(directory);
     test_temp_dir_remove(directory);
     printf("PASS: editor document tests\n");
     return 0;

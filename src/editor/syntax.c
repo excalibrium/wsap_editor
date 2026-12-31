@@ -926,7 +926,7 @@ static bool scan_lua_long_close(const char *line, uint32_t len,
 {
     uint32_t i = *io_pos;
     uint32_t need = (uint32_t)eq_count + 2u;
-    while (i + need <= len) {
+    while (len >= need && i <= len - need) {
         if (line[i] == ']') {
             uint32_t j = i + 1;
             uint32_t eq = 0;
@@ -3743,10 +3743,10 @@ static uint8_t ts_classify_node(struct wsap_syntax *syn, TSNode node, TSNode par
         if (isalpha((unsigned char)text[0]) || text[0] == '_') {
             return WSAP_TOK_KEYWORD;
         }
-        if (strchr("()[]{};,.", text[0]) != NULL && tlen == 1) {
+        if (text[0] != '\0' && strchr("()[]{};,.", text[0]) != NULL && tlen == 1) {
             return WSAP_TOK_PUNCTUATION;
         }
-        if (strchr("+-*/%=<>!&|^~?:", text[0]) != NULL) {
+        if (text[0] != '\0' && strchr("+-*/%=<>!&|^~?:", text[0]) != NULL) {
             return WSAP_TOK_OPERATOR;
         }
     }
@@ -4259,7 +4259,8 @@ static void collect_outline(struct wsap_syntax *syn, uint32_t first, uint32_t af
         TSTreeCursor cur = ts_tree_cursor_new(root);
         /* An end at column zero still covers that line. Seek to the
          * preceding newline to include its enclosing nodes. */
-        uint32_t begin = first ? syntax_line_start(syn, first) - 1 : 0;
+        uint32_t line_start = first ? syntax_line_start(syn, first) : 0;
+        uint32_t begin = line_start ? line_start - 1 : 0;
         uint32_t end = after < syn->line_count ? syntax_line_start(syn, after) : 0;
         syn->structure_valid = !preview && !begin && !end && !syn->pending;
         ts_collect_folds_and_symbols(syn, &cur, root, 0, 0, begin, end, preview);
@@ -4657,11 +4658,13 @@ static bool parse_source(struct wsap_syntax *syn, const struct editor_text_chang
 #ifdef WSAP_HAS_TS_PROGRESS
             if (syn->job) {
                 ts_interrupt(syn->job, edit);
+                ts_tree_delete(previous);
                 goto lexer;
             }
 #endif
             if (syn->pending) {
                 ts_tree_edit(syn->pending, &edit);
+                ts_tree_delete(previous);
                 goto lexer;
             }
             enum ts_edit_kind kind = ts_classify_edit(syn, &edit);

@@ -522,6 +522,7 @@ bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text,
 bool editor_undo_applied(const struct editor_undo *undo, bool redo, size_t index,
                          struct editor_undo_change *change)
 {
+    if (!undo || !change) return false;
     int32_t id = redo ? undo->current : undo->nodes[undo->current].active_child;
     if (id < 0 || (size_t)id >= undo->count) return false;
     const struct editor_group *group = &undo->nodes[id].group;

@@ -45,10 +45,15 @@ struct editor_largefile *editor_largefile_open(const char *path)
     if (fd < 0)
         return NULL;
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) < 0) {
         int error = errno ? errno : EINVAL;
         close(fd);
         errno = error;
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        errno = EINVAL;
         return NULL;
     }
     struct editor_largefile *file = calloc(1, sizeof(*file));
@@ -181,6 +186,8 @@ uint64_t editor_largefile_slice_line(const struct editor_largefile *file,
         return column;
     if (column > line->length)
         column = line->length;
+    if (line->start > UINT64_MAX - column)
+        return column;
     uint64_t remaining = line->length - column;
     uint64_t next = line->start + column;
     size_t used = 0;
@@ -198,5 +205,5 @@ uint64_t editor_largefile_slice_line(const struct editor_largefile *file,
     }
     if (count)
         *count = used;
-    return next;
+    return next - line->start;
 }

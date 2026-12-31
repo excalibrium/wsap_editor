@@ -190,6 +190,8 @@ static bool open_document(struct editor_document *document, const char *path, bo
         document->utf8_prefix = document->utf8_suffix = 0;
         editor_undo_clear(document->undo);
         journal_close(document, false);
+        free(document->journal_path);
+        document->journal_path = NULL;
         return true;
     }
     size_t length = 0;
@@ -331,8 +333,7 @@ void editor_document_set_encoding(struct editor_document *document,
 {
     if (!document)
         return;
-    if (encoding.encoding < EDITOR_ENCODING_UTF8 ||
-        encoding.encoding > EDITOR_ENCODING_WINDOWS_1252)
+    if ((unsigned)encoding.encoding > EDITOR_ENCODING_WINDOWS_1252)
         return;
     if (encoding.encoding == EDITOR_ENCODING_LATIN1 || encoding.encoding == EDITOR_ENCODING_WINDOWS_1252)
         encoding.bom = false;
