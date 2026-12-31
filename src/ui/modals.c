@@ -46,6 +46,7 @@
 #include "ui/dispatch.h"
 #include "ui/docking.h"
 #include "ui/panels.h"
+#include "ui/review.h"
 #include "ui/symbol_picker.h"
 #include "ui/theme.h"
 #include "ui/theme_catalog.h"
@@ -102,6 +103,7 @@ typedef struct wsap_modal_extra {
 
     /* Per-modal-session mode state (cleared on close/open). */
     bool confirm_active;
+    struct wsap_review *review;
     bool confirm_is_dirty;
     char confirm_title[128];
     char confirm_msg[512];
@@ -246,6 +248,8 @@ static void modal_extra_reset_state(wsap_modal_extra *ex)
     ex->theme_job = NULL;
     ex->theme_response = NULL;
     wsap_snippet_list_free(&ex->snippet_items);
+    wsap_review_finish(ex->review, false);
+    ex->review = NULL;
     ex->confirm_active = false;
     ex->confirm_is_dirty = false;
     ex->confirm_title[0] = '\0';
@@ -660,12 +664,17 @@ static void confirm_resolve(wsap_ide *ide, enum wsap_dirty_choice choice)
     void *dud = ex->dirty_ud;
     void (*acb)(void *) = ex->action_cb;
     void *aud = ex->action_ud;
+    struct wsap_review *review = ex->review;
+    wsap_review_detach(review);
+    ex->review = NULL;
 
     /* Clear state before closing and invoking callbacks so re-entrant dialogs work cleanly. */
     modal_extra_reset_state(ex);
     wsap_modals_close(ide);
 
-    if (dcb) {
+    if (review) {
+        wsap_review_finish(review, choice == WSAP_DIRTY_SAVE);
+    } else if (dcb) {
         dcb(choice, dud);
     } else if (choice == WSAP_DIRTY_SAVE && acb) {
         acb(aud);
@@ -690,6 +699,21 @@ static void confirm_cancel_click(wui_tk_button *btn, void *ud)
     confirm_resolve(ud, WSAP_DIRTY_CANCEL);
 }
 
+static bool review_key(wsap_modal_extra *ex, wui_tk_ui_key key)
+{
+    if (!ex->review) return false;
+    switch (key) {
+    case WUI_TK_UI_KEY_UP:       wsap_review_move(ex->review, -1, 0); break;
+    case WUI_TK_UI_KEY_DOWN:     wsap_review_move(ex->review, 1, 0); break;
+    case WUI_TK_UI_KEY_PAGE_UP:  wsap_review_move(ex->review, -10, 0); break;
+    case WUI_TK_UI_KEY_PAGE_DOWN:wsap_review_move(ex->review, 10, 0); break;
+    case WUI_TK_UI_KEY_HOME:     wsap_review_move(ex->review, 0, -1); break;
+    case WUI_TK_UI_KEY_END:      wsap_review_move(ex->review, 0, 1); break;
+    default: return false;
+    }
+    return true;
+}
+
 static bool confirm_button_key_capture(wui_tk_widget *w, const wui_tk_ui_event *ev, void *ud)
 {
     wsap_ide *ide = ud;
@@ -697,6 +721,7 @@ static bool confirm_button_key_capture(wui_tk_widget *w, const wui_tk_ui_event *
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (!ex || !ex->confirm_active) return false;
     wui_tk_ui_key key = (wui_tk_ui_key)ev->data.key.key;
+    if (review_key(ex, key)) return true;
     if (key == WUI_TK_UI_KEY_ESCAPE) {
         confirm_resolve(ide, WSAP_DIRTY_CANCEL);
         return true;
@@ -1022,21 +1047,24 @@ static const wsap_char_entry WSAP_CHAR_PALETTE_ITEMS[] = {
     { "⚡", "High voltage lightning fast", "Emoji", "U+26A1" },
 };
 
-static void open_confirm_dialog(wsap_ide *ide, bool is_dirty,
+static bool open_confirm_dialog(wsap_ide *ide, bool is_dirty,
                                 const char *title, const char *message,
                                 const char *confirm_label,
                                 wsap_dirty_cb dirty_cb, void *dirty_ud,
-                                void (*action_cb)(void *ud), void *action_ud)
+                                void (*action_cb)(void *ud), void *action_ud,
+                                struct wsap_review *review)
 {
     wsap_modal_extra *ex = modal_extra_ensure(ide);
     if (!ex) {
         if (dirty_cb) dirty_cb(WSAP_DIRTY_CANCEL, dirty_ud);
-        return;
+        wsap_review_finish(review, false);
+        return false;
     }
     cancel_symbol_scan_if_active(ide);
     picker_clear(ide);
     modal_prepare_open(ide, ex);
     ex->confirm_active = true;
+    ex->review = review;
     ex->confirm_is_dirty = is_dirty;
     snprintf(ex->confirm_title, sizeof(ex->confirm_title), "%s",
              (title && title[0]) ? title : (is_dirty ? "Unsaved Changes" : "Confirm"));
@@ -1058,6 +1086,13 @@ static void open_confirm_dialog(wsap_ide *ide, bool is_dirty,
     if (ex->confirm_primary_btn) {
         wui_tk_widget_focus(ex->confirm_primary_btn);
     }
+    return true;
+}
+
+bool wsap_modals_open_review(wsap_ide *ide, const char *title, const char *message,
+                             const char *accept, struct wsap_review *review)
+{
+    return open_confirm_dialog(ide, false, title, message, accept, NULL, NULL, NULL, NULL, review);
 }
 
 typedef struct wsap_encoding_item {
@@ -3801,7 +3836,7 @@ void wsap_modals_confirm_dirty(wsap_ide *ide, const char *title,
                                const char *message, wsap_dirty_cb cb, void *ud)
 {
     if (!ide || !cb) return;
-    open_confirm_dialog(ide, true, title, message, "Save", cb, ud, NULL, NULL);
+    open_confirm_dialog(ide, true, title, message, "Save", cb, ud, NULL, NULL, NULL);
 }
 
 void wsap_modals_confirm_overwrite(wsap_ide *ide, const char *title,
@@ -3809,7 +3844,7 @@ void wsap_modals_confirm_overwrite(wsap_ide *ide, const char *title,
                                    wsap_dirty_cb cb, void *ud)
 {
     if (!ide || !cb) return;
-    open_confirm_dialog(ide, false, title, message, confirm_label, cb, ud, NULL, NULL);
+    open_confirm_dialog(ide, false, title, message, confirm_label, cb, ud, NULL, NULL, NULL);
 }
 
 void wsap_modals_confirm_action(wsap_ide *ide, const char *title,
@@ -3817,7 +3852,7 @@ void wsap_modals_confirm_action(wsap_ide *ide, const char *title,
                                 void (*on_confirm)(void *ud), void *ud)
 {
     if (!ide) return;
-    open_confirm_dialog(ide, false, title, message, confirm_label, NULL, NULL, on_confirm, ud);
+    open_confirm_dialog(ide, false, title, message, confirm_label, NULL, NULL, on_confirm, ud, NULL);
 }
 
 void wsap_modals_prompt_text(wsap_ide *ide,
@@ -4344,6 +4379,7 @@ static bool modal_backdrop_event(wui_tk_widget *widget, const wui_tk_ui_event *e
         }
         wsap_modal_extra *ex = modal_extra_get(ide);
         if (ex && ex->confirm_active) {
+            if (review_key(ex, key)) return true;
             if (key == WUI_TK_UI_KEY_TAB) {
                 bool back = (event->data.key.mods & WUI_TK_UI_MOD_SHIFT) != 0u;
                 return confirm_cycle_focus(ex, back);
@@ -4487,6 +4523,8 @@ void wsap_modals_build_overlays(wsap_ide *ide)
 void wsap_modals_destroy_overlays(wsap_ide *ide)
 {
     if (!ide) return;
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex) wsap_review_detach(ex->review);
     if (ide->window) {
         wui_tk_surface *surf = wui_tk_yasl_ui_surface(ide->window);
         if (surf) {
@@ -4572,6 +4610,11 @@ static void picker_list_scroll_to_selected(wsap_picker_list *pl);
 void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
 {
     if (!ide) return;
+    wsap_modal_extra *extra = modal_extra_get(ide);
+    if (extra && extra->review) {
+        wsap_review_move(extra->review, delta, edge);
+        return;
+    }
     size_t visible = modal_visible_count(ide);
     if (visible == 0u) {
         ide->picker_selected = 0u;
@@ -6207,7 +6250,7 @@ void wsap_modals_refresh(wsap_ide *ide)
     wsap_modal_extra *ex = modal_extra_get(ide);
     bool picker = modal_uses_picker_view(ide);
     bool preview = picker && picker_has_preview(ide->modal_kind) && ex && ex->preview_open;
-    const char *style = "ide-overlay";
+    const char *style = ex && ex->review ? "ide-overlay ide-review" : "ide-overlay";
     if (picker) {
         if (preview) style = "ide-overlay ide-search-picker preview";
         else if (visible <= 1 && !modal_uses_fuzzy_filter(ide))
@@ -6257,9 +6300,12 @@ void wsap_modals_refresh(wsap_ide *ide)
         return;
     }
 
-    if (ex) modal_extra_clear_widgets(ex);
+    if (ex) {
+        wsap_review_detach(ex->review);
+        modal_extra_clear_widgets(ex);
+    }
     wsap_ui_clear_children(ide->modal_list);
-    wui_tk_widget_set_class(ide->modal_list, "ide-scroll-list");
+    wui_tk_widget_set_class(ide->modal_list, ex && ex->review ? "ide-review-dialog" : "ide-scroll-list");
 
     if (ex && ex->confirm_active) {
         set_modal_input_hidden(ide, true);
@@ -6269,6 +6315,7 @@ void wsap_modals_refresh(wsap_ide *ide)
             wui_tk_label *msg = wui_tk_label_new(ide->modal_list, ex->confirm_msg);
             if (msg) wui_tk_widget_set_class(wui_tk_label_widget(msg), "ide-picker-label");
         }
+        if (ex->review) wsap_review_mount(ex->review, ide->modal_list);
         wui_tk_widget *actions = wui_tk_row_new(ide->modal_list);
         if (actions) {
             wui_tk_widget_set_class(actions, "ide-confirm-actions");

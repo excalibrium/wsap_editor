@@ -162,9 +162,9 @@
 .ide-test-count.passed { color: var(--git-added); }
 .ide-test-count.failed { color: var(--danger); }
 .ide-test-result { width: grow; min-width: 0; height: 26px; flex-shrink: 0; overflow: clip; }
-.ide-test-result .ide-row { height: grow; padding: 0; }
-.ide-test-result .ide-action-content { justify-content: flex-start; padding: 0 10px; }
-.ide-test-name { width: grow; min-width: 0; color: var(--fg); }
+.ide-test-result .ide-row, .ide-review-row .ide-row { height: grow; padding: 0; }
+.ide-test-result .ide-action-content, .ide-review-row .ide-action-content { justify-content: flex-start; padding: 0 10px; }
+.ide-test-name, .ide-review-name { width: grow; min-width: 0; color: var(--fg); }
 .ide-test-message { width: grow; min-width: 0; flex-shrink: 0; padding: 8px; color: var(--fg); font-family: var(--buffer-family); font-size: 13px; }
 .ide-debug-columns { flex-direction: row; width: grow; height: grow; min-height: 0; align-items: stretch; overflow-x: auto; }
 .ide-debug-columns .ide-scroll-list { min-width: 190px; min-height: 0; overflow-x: clip; }
@@ -247,6 +247,14 @@
 .ide-status-item.active { color: var(--accent); background: var(--control-active-bg); }
 .ide-modal-backdrop, .ide-overlay-host { background: transparent; border-width: 0; padding: 0; }
 .ide-overlay { width: 700px; max-height: 460px; background: var(--elevated); border-color: var(--border); border-width: 1px; border-radius: 8px; padding: 10px; gap: 6px; flex-direction: column; align-items: stretch; box-shadow: 0 10px 18px #000000aa; }
+.ide-overlay.ide-review { width: 1100px; height: 554px; max-height: 554px; padding: 12px; }
+.ide-review-dialog { flex-direction: column; align-items: stretch; width: grow; height: grow; min-height: 0; gap: 6px; }
+.ide-review-dialog .ide-section-title { color: var(--fg); font-size: 16px; padding: 2px 0; }
+.ide-review-dialog .ide-picker-label { color: var(--muted); padding-bottom: 4px; }
+.ide-review-body { flex-direction: row; align-items: stretch; width: grow; height: grow; min-height: 0; border-width: 1px; border-color: var(--border); background: var(--panel); overflow: clip; }
+.ide-review-body .ide-diff { min-width: 0; }
+.ide-review-list { width: 250px; min-width: 118px; flex-shrink: 1; padding: 4px 0; border-right-width: 1px; border-color: var(--border); }
+.ide-review-row { width: grow; min-width: 0; height: 32px; flex-shrink: 0; overflow: clip; }
 .ide-overlay.ide-search-picker { width: 546px; height: 458px; border-color: var(--picker-border); gap: 0; padding: 0; overflow: hidden; box-shadow: 0 4px 12px #00000055; }
 .ide-overlay.ide-search-picker.preview { width: 1050px; }
 .ide-overlay.ide-search-picker.compact { height: 172px; }

@@ -105,6 +105,13 @@ void wsap_modals_confirm_action(struct wsap_ide *ide, const char *title,
 /* Closes the active modal overlay and returns focus to the active pane. */
 void wsap_modals_close(wsap_ide *ide);
 
+struct wsap_review;
+
+/* Takes ownership of review and mounts it in a confirmation dialog. Returns
+ * false if the modal state cannot be allocated. */
+bool wsap_modals_open_review(wsap_ide *ide, const char *title, const char *message,
+                             const char *accept, struct wsap_review *review);
+
 /* Moves modal list selection by delta (or jumps to first/last when edge != 0). */
 void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge);
 

@@ -27,6 +27,7 @@
 #include "ide/project.h"
 #include "ide/search.h"
 #include "ui/modals.h"
+#include "ui/review.h"
 #include "ui/symbol_picker.h"
 #include "ui/theme.h"
 #include "ui/workspace.h"
@@ -1032,6 +1033,71 @@ static void test_modal_input_and_rename_regressions(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+struct review_log {
+    size_t preview, applied;
+    int destroyed;
+};
+
+static void describe_entry(void *data, size_t index, char *label, size_t capacity)
+{
+    (void)data;
+    snprintf(label, capacity, "entry%zu.py", index);
+}
+
+static bool preview_entry(void *data, size_t index, struct wsap_diff_file *file)
+{
+    if (index == 17) return false;
+    ((struct review_log *)data)->preview = index;
+    return wsap_review_compare(file, "entry.py", strdup("one\n"), 4, strdup("two\n"), 4);
+}
+
+static void apply_entry(void *data, size_t index)
+{
+    ((struct review_log *)data)->applied = index;
+}
+
+static void destroy_review(void *data)
+{
+    ++((struct review_log *)data)->destroyed;
+}
+
+static void test_review(wui_tk_font_session *fonts)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.fonts = fonts;
+    wsap_modals_build_overlays(&ide);
+    struct review_log log = {0};
+    struct wsap_review_source source = {
+        .data = &log, .count = 240, .selected = 14, .icon = WSAP_ICON_HISTORY,
+        .describe = describe_entry, .preview = preview_entry, .apply = apply_entry,
+        .destroy = destroy_review,
+    };
+    assert(wsap_review_open(&ide, "Review", "Choose a file", "Apply", source));
+    assert(log.preview == 14);
+    wsap_modals_move_selection(&ide, 3, 0);
+    assert(log.preview == 14);
+    wsap_modals_move_selection(&ide, 1, 0);
+    assert(log.preview == 15);
+    wsap_modals_refresh(&ide);
+    wsap_modals_move_selection(&ide, 0, 1);
+    assert(log.preview == 239 && !log.destroyed);
+    wsap_modals_close(&ide);
+    assert(log.destroyed == 1 && !log.applied);
+
+    assert(wsap_review_open(&ide, "Review", "Choose a file", "Apply", source));
+    wsap_modals_move_selection(&ide, 20, 0);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(log.destroyed == 2 && log.applied == 34 && ide.modal_kind == WSAP_MODAL_NONE);
+    source.selected = 17;
+    assert(!wsap_review_open(&ide, "Review", "Choose a file", "Apply", source));
+    assert(log.destroyed == 3 && ide.modal_kind == WSAP_MODAL_NONE);
+    source.selected = 0;
+    assert(wsap_review_open(&ide, "Review", "Choose a file", "Apply", source));
+    wsap_ide_destroy(&ide);
+    assert(log.destroyed == 4 && log.applied == 34);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1045,6 +1111,7 @@ int main(void)
     test_mouse_scroll_and_click_hidpi(fonts);
     test_file_finder_cache_freshness(root);
     test_picker_and_non_picker_transitions(fonts);
+    test_review(fonts);
     test_project_symbols(fonts, root);
     test_modal_input_and_rename_regressions(root);
     bench_16k_picker(fonts);

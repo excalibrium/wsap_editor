@@ -17,6 +17,7 @@ enum wsap_diff_origin {
     WSAP_DIFF_FROM_WORKTREE = 0, /* Not staged. Offers stage and discard. */
     WSAP_DIFF_FROM_INDEX,        /* Staged. Offers unstage. */
     WSAP_DIFF_FROM_COMMIT,       /* Shows the commit message. Offers no changes. */
+    WSAP_DIFF_PREVIEW,           /* A proposed change, with no Git or file actions. */
 };
 
 enum wsap_diff_command {
@@ -42,7 +43,7 @@ struct wsap_diff_view_host {
 };
 
 /* Maps a single selection or caret to changed source lines. Skips context,
- * headers and gaps. Returns false on a commit or if there are no changed rows. */
+ * headers and gaps. Returns false outside an editable Git diff or without changes. */
 bool wsap_diff_view_selected_lines(const struct wsap_diff_view *view, struct wsap_diff_lines *lines);
 
 /* Creates an empty view without a parent. Borrows theme, fonts, and icons.

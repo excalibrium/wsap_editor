@@ -451,9 +451,14 @@ static void set_button(wui_tk_button *button, const char *text, const char *tool
     wui_tk_widget_set_tooltip(wui_tk_button_widget(button), tooltip);
 }
 
+static bool editable(const struct wsap_diff_view *view)
+{
+    return view->origin == WSAP_DIFF_FROM_INDEX || view->origin == WSAP_DIFF_FROM_WORKTREE;
+}
+
 bool wsap_diff_view_selected_lines(const struct wsap_diff_view *view, struct wsap_diff_lines *lines)
 {
-    if (!view || !lines || view->origin == WSAP_DIFF_FROM_COMMIT || view->diff.file_count != 1 ||
+    if (!view || !lines || !editable(view) || view->diff.file_count != 1 ||
         !wsap_diff_file_can_stage_lines(view->diff.files)) return false;
     const wsap_editor_view *editor = view->editors[view->active];
     const struct wsap_cursor *cursor = wsap_cursors_primary_const(&editor->cursors);
@@ -476,7 +481,7 @@ bool wsap_diff_view_selected_lines(const struct wsap_diff_view *view, struct wsa
 
 static void sync_line_button(struct wsap_diff_view *view, uint32_t row)
 {
-    if (view->origin == WSAP_DIFF_FROM_COMMIT || !view->rows.count) return;
+    if (!editable(view) || !view->rows.count) return;
     const struct wsap_cursors *cursors = &view->editors[view->active]->cursors;
     const struct wsap_cursor *c = wsap_cursors_primary_const(cursors);
     /* Only the command needs to inspect the full selection during a drag. */
@@ -509,10 +514,10 @@ static void sync_toolbar(struct wsap_diff_view *view)
     wui_tk_label_set_textf(view->additions, "+%zu", view->diff.additions);
 
     bool whole = target && hunk == WSAP_DIFF_NONE;
-    bool commit = view->origin == WSAP_DIFF_FROM_COMMIT, staged = view->origin == WSAP_DIFF_FROM_INDEX;
-    wui_tk_widget_set_hidden(wui_tk_button_widget(view->stage), commit || !target);
-    wui_tk_widget_set_hidden(wui_tk_button_widget(view->discard), commit || staged || !target);
-    wui_tk_widget_set_hidden(wui_tk_button_widget(view->lines), commit || !wsap_diff_file_can_stage_lines(target));
+    bool read_only = !editable(view), staged = view->origin == WSAP_DIFF_FROM_INDEX;
+    wui_tk_widget_set_hidden(wui_tk_button_widget(view->stage), read_only || !target);
+    wui_tk_widget_set_hidden(wui_tk_button_widget(view->discard), read_only || staged || !target);
+    wui_tk_widget_set_hidden(wui_tk_button_widget(view->lines), read_only || !wsap_diff_file_can_stage_lines(target));
     sync_line_button(view, caret_row(view, NULL));
     set_button(view->lines, staged ? "Unstage Lines" : "Stage Lines",
                staged ? "Unstage the selected lines or the line at the caret"
@@ -523,6 +528,7 @@ static void sync_toolbar(struct wsap_diff_view *view)
     set_button(view->discard, whole ? "Discard File" : "Discard Hunk",
                target && target->untracked ? "Move the untracked file to the trash"
                : whole ? "Discard the changes in the file" : "Discard the marked change");
+    wui_tk_widget_set_hidden(wui_tk_button_widget(view->open), view->origin == WSAP_DIFF_PREVIEW);
     wui_tk_widget_set_disabled(wui_tk_button_widget(view->open), !file);
 
     bool expandable = view->gaps || view->show_all || view->shown_count;
@@ -693,7 +699,7 @@ bool wsap_diff_view_set_diff(struct wsap_diff_view *view, struct wsap_diff *diff
     struct row_anchor caret = {0}, top = {0};
     /* An empty diff has only a placeholder. New changes start at the first
      * changed row so line commands never point at its preceding context. */
-    bool anchored = view->loaded && view->diff.file_count;
+    bool anchored = view->loaded && view->diff.file_count && view->origin != WSAP_DIFF_PREVIEW;
     if (anchored) {
         caret = make_anchor(view, caret_row(view, &column));
         caret.column = column;
@@ -852,7 +858,7 @@ static uint32_t line_to_open(const struct wsap_diff_view *view, uint32_t index)
 static void open_row(struct wsap_diff_view *view, uint32_t index)
 {
     const struct wsap_diff_file *file = file_at(view, index);
-    if (file && view->host.open_file)
+    if (view->origin != WSAP_DIFF_PREVIEW && file && view->host.open_file)
         view->host.open_file(view->host.ud, file->paths[1], line_to_open(view, index));
 }
 
@@ -912,7 +918,7 @@ static void command_cb(wui_tk_button *button, void *ud)
     wui_tk_widget_focus(&view->editors[view->active]->widget);
     enum wsap_diff_command command = button == view->lines ? WSAP_DIFF_COMMAND_LINES :
         button == view->stage ? WSAP_DIFF_COMMAND_STAGE : WSAP_DIFF_COMMAND_DISCARD;
-    view->host.command(view->host.ud, view, command);
+    if (view->host.command) view->host.command(view->host.ud, view, command);
 }
 
 static void open_cb(wui_tk_button *button, void *ud)

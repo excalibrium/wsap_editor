@@ -389,6 +389,27 @@ static void test_hidden_lines(wui_tk_font_session *fonts)
     finish(&f);
 }
 
+static void test_preview(wui_tk_font_session *fonts)
+{
+    struct wsap_diff diff = {0};
+    add_file(&diff, "abc.py", "abc.py", "one\n", "two\n");
+    struct fixture f;
+    start(&f, fonts, WSAP_DIFF_PREVIEW, false, &diff);
+    wui_tk_widget *root = wsap_diff_view_widget(f.view);
+    assert(!find_button(root, "Stage Hunk"));
+    assert(!find_button(root, "Stage Lines"));
+    assert(!find_button(root, "Discard Hunk"));
+    assert(!find_button(root, "Open File"));
+    struct wsap_diff_lines selected;
+    assert(!wsap_diff_view_selected_lines(f.view, &selected));
+    press_row(&f.surface, wsap_diff_view_editor(f.view), 1, false, WUI_TK_UI_MOD_SUPER);
+    assert(!f.calls.line && !f.calls.commands);
+    press_widget(&f.surface, find_button(root, "Split"));
+    render(&f);
+    assert(f.calls.layout);
+    finish(&f);
+}
+
 static void test_commit(wui_tk_font_session *fonts)
 {
     struct wsap_diff diff = { .omitted_files = 2 };
@@ -637,6 +658,7 @@ int main(void)
     test_layouts(fonts);
     test_hidden_lines(fonts);
     test_commit(fonts);
+    test_preview(fonts);
 #ifdef WSAP_HAS_LIBGIT2
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "wsap-diff-view");
