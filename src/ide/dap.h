@@ -97,9 +97,9 @@ typedef struct wsap_dap_callbacks {
 } wsap_dap_callbacks;
 
 /* Opaque handle for one DAP adapter subprocess and the program that it debugs. If the
- * adapter reports processes that the program starts, the client attaches to them as well,
- * except on Windows. The state, threads, frames, and variables belong to one process at a
- * time. A process that stops while another one is shown waits until that one continues. */
+ * adapter reports processes that the program starts, the client attaches to them as well.
+ * The state, threads, frames, and variables belong to one process at a time. A process
+ * that stops while another one is shown waits until that one continues. */
 typedef struct wsap_dap_client wsap_dap_client;
 
 /* Allocates and initializes a DAP client in WSAP_DAP_IDLE state. Release with

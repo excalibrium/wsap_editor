@@ -22,11 +22,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifndef _WIN32
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#endif
 #include <yyjson.h>
 
 #define WSAP_DAP_CONSOLE_CAP 512u
@@ -55,8 +50,8 @@ typedef struct watch {
 typedef struct session {
     struct session *next;
     wsap_pipe *in, *out;
-    /* The connection of a child session. in and out of the main session point to pipes. */
-    wsap_pipe socket;
+    /* The connection of a child session. in and out of the main session point to its pipes. */
+    wsap_pipe streams[2];
     /* JSON arguments of the attach request, or NULL for the main session. */
     char *attach;
     int64_t next_seq;
@@ -435,7 +430,8 @@ static int64_t send_request(session *s, const char *command,
 
 static void free_session(session *s)
 {
-    wsap_pipe_close(&s->socket);
+    wsap_pipe_close(&s->streams[0]);
+    wsap_pipe_close(&s->streams[1]);
     free(s->attach);
     free(s->in_buf.data);
     free(s->out_buf.data);
@@ -466,7 +462,7 @@ wsap_dap_client *wsap_dap_create(const wsap_dap_callbacks *callbacks)
         return NULL;
     c->state = WSAP_DAP_IDLE;
     c->child.in = c->child.out = c->child.err = WSAP_NO_PIPE;
-    c->main = (session){.in = &c->child.in, .out = &c->child.out, .socket = WSAP_NO_PIPE, .next_seq = 1};
+    c->main = (session){.in = &c->child.in, .out = &c->child.out, .next_seq = 1};
     c->focus = &c->main;
     c->frame_id = -1;
     if (callbacks)
@@ -709,7 +705,7 @@ size_t wsap_dap_child_fds(const wsap_dap_client *c, int fds[WSAP_DAP_CHILD_FD_MA
 {
     size_t n = 0;
     for (const session *s = c ? c->children : NULL; s && n < WSAP_DAP_CHILD_FD_MAX; s = s->next)
-        fds[n++] = wsap_pipe_fd(s->socket);
+        fds[n++] = wsap_pipe_fd(*s->out);
     return n;
 }
 
@@ -751,9 +747,7 @@ static bool send_initialize(wsap_dap_client *c, session *s)
     yyjson_mut_obj_add_bool(doc, args, "linesStartAt1", true);
     yyjson_mut_obj_add_bool(doc, args, "columnsStartAt1", true);
     yyjson_mut_obj_add_bool(doc, args, "supportsVariableType", true);
-#ifndef _WIN32
     yyjson_mut_obj_add_bool(doc, args, "supportsStartDebuggingRequest", true);
-#endif
     s->initialize_seq = send_request(s, "initialize", doc, args);
     return s->initialize_seq > 0;
 }
@@ -787,10 +781,6 @@ static bool send_launch(wsap_dap_client *c, session *s)
                                e->value ? yyjson_mut_str(doc, e->value) : yyjson_mut_null(doc));
         }
     }
-#ifdef _WIN32
-    /* debugpy holds each new process until a client attaches to it, which needs sockets. */
-    yyjson_mut_obj_add_bool(doc, args, "subProcess", false);
-#endif
     if (c->python) {
         yyjson_mut_obj_add_str(doc, args, "type", "python");
         yyjson_mut_obj_add_str(doc, args, "name", "Python File");
@@ -866,39 +856,6 @@ static void resumed(wsap_dap_client *c, session *s)
     if (!c->stepping) show_waiting_stop(c);
 }
 
-/* Connects to an adapter on this computer. Returns WSAP_NO_PIPE on failure. */
-static wsap_pipe connect_local(const char *host, int64_t port)
-{
-#ifndef _WIN32
-    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
-    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port)};
-    if (!host || port <= 0 || port > UINT16_MAX) return WSAP_NO_PIPE;
-    if (!strcmp(host, "localhost")) host = "127.0.0.1";
-    bool is_v4 = inet_pton(AF_INET, host, &v4.sin_addr) == 1 && ntohl(v4.sin_addr.s_addr) >> 24 == 127;
-    bool is_v6 = inet_pton(AF_INET6, host, &v6.sin6_addr) == 1 && IN6_IS_ADDR_LOOPBACK(&v6.sin6_addr);
-    if (!is_v4 && !is_v6) return WSAP_NO_PIPE;
-    int fd = socket(is_v4 ? AF_INET : AF_INET6, SOCK_STREAM, 0);
-    if (fd < 0) return WSAP_NO_PIPE;
-#ifdef SO_NOSIGPIPE
-    /* wsap_ide_write_pipe() suppresses the signal of a socket only on other systems. */
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
-#endif
-    struct pollfd wait = {.fd = fd, .events = POLLOUT};
-    int flags = fcntl(fd, F_GETFL), error = 0;
-    socklen_t size = sizeof(error);
-    if (flags >= 0 && !fcntl(fd, F_SETFD, FD_CLOEXEC) && !fcntl(fd, F_SETFL, flags | O_NONBLOCK) &&
-        (!connect(fd, is_v4 ? (struct sockaddr *)&v4 : (struct sockaddr *)&v6,
-                  is_v4 ? sizeof(v4) : sizeof(v6)) || errno == EINPROGRESS) &&
-        poll(&wait, 1, 1000) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && !error)
-        return fd;
-    close(fd);
-#else
-    (void)host;
-    (void)port;
-#endif
-    return WSAP_NO_PIPE;
-}
-
 /* Opens the session that a startDebugging request describes. debugpy requests one for each
  * Python process that the debuggee starts, and that process waits until it is attached. */
 static bool start_child(wsap_dap_client *c, yyjson_val *request)
@@ -906,14 +863,19 @@ static bool start_child(wsap_dap_client *c, yyjson_val *request)
     yyjson_val *config = yyjson_obj_get(request, "configuration");
     yyjson_val *address = yyjson_obj_get(config, "connect");
     if (!yyjson_equals_str(yyjson_obj_get(request, "request"), "attach")) return false;
+    /* An adapter on another computer is not supported. */
+    const char *host = yyjson_get_str(yyjson_obj_get(address, "host"));
+    bool ipv6 = host && !strcmp(host, "::1");
+    if (!host || (!ipv6 && strcmp(host, "127.0.0.1") && strcmp(host, "localhost"))) return false;
     session *s = calloc(1, sizeof(*s));
     if (!s) return false;
-    s->in = s->out = &s->socket;
+    s->streams[0] = s->streams[1] = WSAP_NO_PIPE;
+    s->in = &s->streams[0];
+    s->out = &s->streams[1];
     s->next_seq = 1;
     s->attach = yyjson_val_write(config, 0, NULL);
-    s->socket = connect_local(yyjson_get_str(yyjson_obj_get(address, "host")),
-                              yyjson_get_sint(yyjson_obj_get(address, "port")));
-    if (!s->attach || s->socket == WSAP_NO_PIPE || !send_initialize(c, s)) {
+    if (!s->attach || !wsap_connect_loopback(yyjson_get_int(yyjson_obj_get(address, "port")), ipv6,
+                                             s->in, s->out) || !send_initialize(c, s)) {
         free_session(s);
         return false;
     }

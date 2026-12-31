@@ -15,6 +15,8 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <winsock2.h>
+typedef int socklen_t;
 #else
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -59,11 +61,28 @@ static void event(const char *name, const char *body)
     write_frame(to, buf);
 }
 
-#ifndef _WIN32
 /* Connection of the client to one debugged process. */
 struct link {
     FILE *from, *to;
 };
+
+#ifdef _WIN32
+/* Accepted sockets inherit the synchronous mode that C streams need. */
+static intptr_t new_listener(void)
+{
+    WSADATA data;
+    assert(!WSAStartup(MAKEWORD(2, 2), &data));
+    return (intptr_t)WSASocketW(AF_INET, SOCK_STREAM, 0, NULL, 0, 0);
+}
+
+static int accept_fd(intptr_t listener)
+{
+    return _open_osfhandle((intptr_t)accept((SOCKET)listener, NULL, NULL), _O_BINARY);
+}
+#else
+static intptr_t new_listener(void) { return socket(AF_INET, SOCK_STREAM, 0); }
+static int accept_fd(intptr_t listener) { return accept((int)listener, NULL, NULL); }
+#endif
 
 static void use(struct link l)
 {
@@ -84,7 +103,7 @@ static void serve_setup(const char *start, const char *expected)
 }
 
 /* Asks the client on link main to attach to a process, and returns the new link. */
-static struct link announce(struct link main, int listener, int pid)
+static struct link announce(struct link main, intptr_t listener, int pid)
 {
     struct sockaddr_in address;
     socklen_t size = sizeof(address);
@@ -94,9 +113,9 @@ static struct link announce(struct link main, int listener, int pid)
              "\"arguments\":{\"request\":\"attach\",\"configuration\":{\"subProcessId\":%d,"
              "\"connect\":{\"host\":\"127.0.0.1\",\"port\":%d}}}}", pid, pid, ntohs(address.sin_port));
     write_frame(main.to, buf);
-    int fd = accept(listener, NULL, NULL);
+    int fd = accept_fd(listener);
     assert(fd >= 0);
-    struct link child = {fdopen(fd, "r"), fdopen(dup(fd), "w")};
+    struct link child = {fdopen(fd, "rb"), fdopen(dup(fd), "wb")};
     assert(child.from && child.to);
     char *body, expected[64];
     assert(read_frame(main.from, &body, NULL));
@@ -133,7 +152,7 @@ static void refuse(struct link main, const char *text)
 /* A server with a reloader: the main process starts a second one and replaces it. */
 static int reloader(void)
 {
-    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    intptr_t listener = new_listener();
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     assert(listener >= 0 && !bind(listener, (struct sockaddr *)&address, sizeof(address)) && !listen(listener, 4));
     struct link main = {stdin, stdout};
@@ -181,14 +200,9 @@ static int reloader(void)
     assert(!fread(&byte, 1, 1, second.from) && feof(second.from));
     return 0;
 }
-#endif
 
 static int adapter(bool fail)
 {
-#ifdef _WIN32
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
-#endif
     from = stdin;
     to = stdout;
     int init = request("initialize", "\"linesStartAt1\":true");
@@ -324,7 +338,6 @@ static void real_session(const char *python, const char *root, struct session *s
     fprintf(stderr, "debugpy verified\n");
 }
 
-#ifndef _WIN32
 static bool shows(const wsap_dap_client *c, const char *reason)
 {
     size_t n;
@@ -367,13 +380,16 @@ static void child_sessions(const char *self, const char *root, struct session *s
     WAIT(!wsap_dap_child_fds(c, fds));
     assert(!wsap_dap_exit_code(c) && wsap_dap_stop(c));
 }
-#endif
 
 int main(int argc, char **argv)
 {
-#ifndef _WIN32
-    if (argc > 1 && !strcmp(argv[1], "--reloader")) return reloader();
+#ifdef _WIN32
+    if (argc > 1) {
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+    }
 #endif
+    if (argc > 1 && !strcmp(argv[1], "--reloader")) return reloader();
     if (argc > 1) return adapter(!strcmp(argv[1], "--fail"));
     char root[PATH_MAX], sub[PATH_MAX], path[PATH_MAX], self[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "dap");
@@ -404,9 +420,7 @@ int main(int argc, char **argv)
     assert(wsap_dap_start(c, self, &arg, 1, path, NULL, 0, sub, 0));
     WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
     assert(wsap_dap_exit_code(c) != 0 && console_has(c, "launch error"));
-#ifndef _WIN32
     child_sessions(self, sub, &s);
-#endif
     const char *python = getenv("WSAP_TEST_PYTHON");
     if (python && *python) real_session(python, sub, &s);
     wsap_dap_destroy(c);

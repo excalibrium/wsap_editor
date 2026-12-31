@@ -8,6 +8,10 @@
  * Only the child end is inheritable. The caller owns both on success. */
 bool wsap_win_pipe_create(wsap_pipe *stream, HANDLE *child, bool input);
 
+/* Opens an asynchronous connection to a TCP port of this computer, or returns NULL. */
+HANDLE wsap_win_socket_open(int port, bool ipv6);
+void wsap_win_socket_close(HANDLE socket);
+
 /* Starts a process attached to a pseudoconsole or to the three borrowed
  * standard handles. An optional mutable command line supplies shell syntax. */
 bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,

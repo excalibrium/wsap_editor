@@ -180,7 +180,7 @@ Press `F4` or select "Debug → Start Debugging" to start the first configuratio
 | `cwd` | Sets the working directory. The default is the project root. |
 | `env` | Adds environment variables to those of the editor. `null` removes a variable. |
 
-On macOS and Linux, the debugger attaches to each Python process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one. On Windows, the debugger attaches only to the first process, so add `--noreload` to the arguments of `runserver`.
+The debugger attaches to each Python process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one.
 
 ## Code intelligence and previews
 
