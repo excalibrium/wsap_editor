@@ -324,6 +324,9 @@ typedef struct wsap_editor_view {
     uint64_t doc_highlight_client_id;
     uint64_t doc_highlight_seen_off;
     uint64_t doc_highlight_seen_rev;
+    /* The word at doc_highlight_seen_off, or an empty range there. */
+    uint64_t doc_highlight_word_start;
+    uint64_t doc_highlight_word_end;
     uint64_t doc_highlight_due_ms;
     bool doc_highlight_seen_valid;
     bool doc_highlight_due_valid;
@@ -571,6 +574,13 @@ void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
  * late response is ignored and the next poll requests highlights again. No-op
  * if view is NULL. */
 void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view);
+
+/* Returns true if offset is in a semantic document highlight or at its end. */
+bool wsap_editor_view_in_doc_highlight(const wsap_editor_view *view, uint64_t offset);
+
+/* Sets start and end to the word at the primary caret. Without a word, or for one of
+ * 128 bytes or more, sets both to the caret. */
+void wsap_editor_view_caret_word(const wsap_editor_view *view, uint64_t *start, uint64_t *end);
 
 /* Highlights copies of ranges for a moment, in place of an earlier highlight.
  * An edit ends the highlight. Count 0 only removes the earlier highlight. */

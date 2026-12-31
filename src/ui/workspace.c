@@ -8173,6 +8173,7 @@ static void lsp_doc_highlight_cb(const wsap_lsp_response *resp, void *ud)
                       pc->head == ev->doc_highlight_req_off;
     if (!current_ok) {
         wsap_editor_view_clear_doc_highlights(ev);
+        ev->doc_highlight_client_id = client_id;
         return;
     }
     ev->doc_highlight_req_id = 0;
@@ -8198,13 +8199,9 @@ static void lsp_doc_highlight_cb(const wsap_lsp_response *resp, void *ud)
     }
     wsap_editor_view_set_doc_highlights(ev, hl, n, rev);
     free(hl);
-}
-
-static bool in_doc_highlight(const wsap_editor_view *ev, uint64_t offset)
-{
-    for (size_t i = 0u; i < ev->doc_highlight_count; i++)
-        if (offset >= ev->doc_highlights[i].start && offset <= ev->doc_highlights[i].end) return true;
-    return false;
+    /* For an unknown type name, clangd answers with the name declared after it. */
+    if (!wsap_editor_view_in_doc_highlight(ev, pc->head))
+        wsap_editor_view_set_doc_highlights(ev, NULL, 0u, rev);
 }
 
 static void poll_lsp_doc_highlight(wsap_ide *ide, uint64_t now_ms)
@@ -8229,20 +8226,23 @@ static void poll_lsp_doc_highlight(wsap_ide *ide, uint64_t now_ms)
     }
     uint64_t off = pc->head;
     uint64_t rev = editor_document_revision(ev->doc);
-    /* The answer is the same for each occurrence of a symbol. */
-    if (ev->doc_highlight_seen_valid && ev->doc_highlight_seen_off != off &&
-        ev->doc_highlight_seen_rev == rev && ev->doc_highlights_rev == rev &&
-        ev->doc_highlight_client_id == client_id && in_doc_highlight(ev, off)) {
-        ev->doc_highlight_seen_off = off;
-    }
-    if (!ev->doc_highlight_seen_valid || ev->doc_highlight_seen_off != off ||
-        ev->doc_highlight_seen_rev != rev ||
-        ev->doc_highlight_client_id != client_id) {
-        if (ev->doc_highlights || ev->doc_highlight_req_id != 0 ||
-            ev->doc_highlight_client_id != 0u || ev->doc_highlight_seen_valid ||
-            ev->doc_highlight_due_valid) {
-            wsap_editor_view_clear_doc_highlights(ev);
+    bool same_text = ev->doc_highlight_seen_valid && ev->doc_highlight_seen_rev == rev &&
+                     ev->doc_highlight_client_id == client_id;
+    if (!same_text || ev->doc_highlight_seen_off != off) {
+        uint64_t start, end;
+        wsap_editor_view_caret_word(ev, &start, &end);
+        if (same_text && !ev->doc_highlight_due_valid && !ev->doc_highlight_req_id && start < end &&
+            start == ev->doc_highlight_word_start && end == ev->doc_highlight_word_end) {
+            /* The answer is the same in the whole word. */
+            ev->doc_highlight_seen_off = off;
+            return;
         }
+        /* On another occurrence of the symbol, keep the highlights until the next answer. */
+        if (!same_text || !wsap_editor_view_in_doc_highlight(ev, off))
+            wsap_editor_view_clear_doc_highlights(ev);
+        ev->doc_highlight_req_id = 0;
+        ev->doc_highlight_word_start = start;
+        ev->doc_highlight_word_end = end;
         ev->doc_highlight_seen_valid = true;
         ev->doc_highlight_seen_off = off;
         ev->doc_highlight_seen_rev = rev;
@@ -8254,12 +8254,13 @@ static void poll_lsp_doc_highlight(wsap_ide *ide, uint64_t now_ms)
     if (!ev->doc_highlight_due_valid || now_ms < ev->doc_highlight_due_ms) return;
     ev->doc_highlight_due_valid = false;
     wsap_lsp_position pos = { 0 };
-    if (!lsp_pos_from_offset(editor_document_text(ev->doc), off, &pos)) return;
     char *uri = wsap_lsp_path_to_uri(path);
-    if (!uri) return;
-    int64_t req_id = wsap_lsp_document_highlight(client, uri, pos, lsp_doc_highlight_cb, ide);
+    int64_t req_id = uri && lsp_pos_from_offset(editor_document_text(ev->doc), off, &pos) ?
+        wsap_lsp_document_highlight(client, uri, pos, lsp_doc_highlight_cb, ide) : 0;
     free(uri);
-    if (req_id > 0) {
+    if (req_id <= 0) {
+        wsap_editor_view_set_doc_highlights(ev, NULL, 0u, rev);
+    } else {
         ev->doc_highlight_req_id = req_id;
         ev->doc_highlight_req_rev = rev;
         ev->doc_highlight_req_off = off;

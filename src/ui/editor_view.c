@@ -5421,8 +5421,24 @@ static bool has_doc_highlight(const wsap_editor_view *view, uint64_t start, uint
     return false;
 }
 
-/* Paints the words equal to the one at the caret. With skip_lsp, leaves out those
- * that batch_lsp_doc_highlights_for_span paints. */
+/* A server reports the name itself as an error if it cannot resolve the name. */
+static bool is_unresolved_word(const struct wsap_editor_paint_cache *pc, uint64_t start, uint64_t end)
+{
+    size_t lo = 0u, hi = pc->sorted_diag_valid ? pc->sorted_diag_count : 0u;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        if (pc->sorted_diags[mid].start < start) lo = mid + 1u;
+        else hi = mid;
+    }
+    for (; lo < pc->sorted_diag_count && pc->sorted_diags[lo].start == start; lo++)
+        if (pc->sorted_diags[lo].end == end && pc->sorted_diags[lo].severity == EDITOR_SEVERITY_ERROR)
+            return true;
+    return false;
+}
+
+/* Paints the word at the caret and the words equal to it. Without all, an equal word
+ * can be another symbol, so paints only those that the server cannot resolve. With lsp,
+ * leaves out the words that batch_lsp_doc_highlights_for_span paints. */
 static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
                                           const wsap_editor_view *view,
                                           const wsap_theme *th,
@@ -5430,7 +5446,7 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
                                           const struct wsap_tok *rtoks, size_t nrtoks,
                                           uint64_t r_start,
                                           const char *word, size_t wlen,
-                                          uint64_t self_s, uint64_t self_e, bool skip_lsp,
+                                          uint64_t self_s, uint64_t self_e, bool all, bool lsp,
                                           int text_x0, int py, int lh, uint32_t tab_sz,
                                           const struct span_inlay_hint *sh, size_t nsh)
 {
@@ -5466,11 +5482,12 @@ static void batch_doc_highlights_for_span(struct wsap_editor_paint_cache *pc,
         if (left_ok && right_ok && !token_skips_doc_highlight(rtoks, nrtoks, i)) {
             uint64_t abs_s = r_start + (uint64_t)i;
             uint64_t abs_e = abs_s + (uint64_t)wlen;
-            if (skip_lsp && has_doc_highlight(view, abs_s, abs_e)) {
+            bool is_self = (abs_s == self_s && abs_e == self_e);
+            if ((lsp && has_doc_highlight(view, abs_s, abs_e)) ||
+                (!all && !is_self && !is_unresolved_word(pc, abs_s, abs_e))) {
                 i += wlen;
                 continue;
             }
-            bool is_self = (abs_s == self_s && abs_e == self_e);
             int origin = text_x0 - view->scroll_x_px;
             int hx = origin + (fixed ? (int)roundf((float)i * view->mono_ascii_adv_px[0]) :
                 line_byte_to_x_px_h(view, rbytes, rlen, rtoks, nrtoks, i,
@@ -6609,7 +6626,8 @@ static void editor_paint(const wui_tk_widget *widget, wui_tk_paint_context *pain
 
     bool has_lsp_highlights = pc && pc->anchor == pc->head &&
                               view->doc_highlights && view->doc_highlight_count > 0u &&
-                              view->doc_highlights_rev == doc_rev;
+                              view->doc_highlights_rev == doc_rev &&
+                              wsap_editor_view_in_doc_highlight(view, pc->head);
     bool vim_block = editor_block_caret(view);
     bool show_caret = wsap_caret_active(&view->caret, widget) && !view->caret.off;
     uint64_t folds_rev = rows->folds_rev;
@@ -6703,6 +6721,11 @@ measure_viewport:
             hl_self_s = pcache->hl_self_s;
             hl_self_e = pcache->hl_self_e;
         }
+        /* All equal words match without a server, or if it does not know the word. */
+        bool match_all = !view->doc_highlight_client_id ||
+            (view->doc_highlight_seen_valid && view->doc_highlight_seen_rev == doc_rev &&
+             !view->doc_highlight_due_valid && !view->doc_highlight_req_id && !view->doc_highlights &&
+             view->doc_highlight_word_start == hl_self_s && view->doc_highlight_word_end == hl_self_e);
 
         view->lightbulb_visible = false;
         view->lightbulb_rect = (wui_tk_rect2i){ 0 };
@@ -7112,11 +7135,10 @@ measure_viewport:
                                                       use_ntoks, r_start, hl_self_s, hl_self_e,
                                                       text_x0, py, lh, tab_sz, span_hints, nsh);
                 }
-                /* A server can leave out equal words, for example undeclared names in C. */
                 if (has_hl_word && hl_word_len > 0u) {
                     batch_doc_highlights_for_span(pcache, view, th, rbytes, rlen, printable,
                                                   use_toks, use_ntoks, r_start, hl_word, hl_word_len, hl_self_s, hl_self_e,
-                                                  has_lsp_highlights, text_x0, py, lh, tab_sz, span_hints, nsh);
+                                                  match_all, has_lsp_highlights, text_x0, py, lh, tab_sz, span_hints, nsh);
                 }
 
                 if (view->flash_count && view->flash_revision == doc_rev) {
@@ -9371,6 +9393,20 @@ void wsap_editor_view_set_doc_highlights(wsap_editor_view *view,
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+bool wsap_editor_view_in_doc_highlight(const wsap_editor_view *view, uint64_t offset)
+{
+    for (size_t i = 0u; i < view->doc_highlight_count; i++)
+        if (offset >= view->doc_highlights[i].start && offset <= view->doc_highlights[i].end) return true;
+    return false;
+}
+
+void wsap_editor_view_caret_word(const wsap_editor_view *view, uint64_t *start, uint64_t *end)
+{
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
+    char word[128];
+    if (!find_caret_highlight_word(view, pc, word, NULL, start, end)) *start = *end = pc ? pc->head : 0u;
+}
+
 void wsap_editor_view_flash(wsap_editor_view *view, const struct editor_edit_range *ranges,
                             size_t count)
 {
@@ -9399,6 +9435,8 @@ void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view)
     view->doc_highlight_client_id = 0u;
     view->doc_highlight_seen_off = 0u;
     view->doc_highlight_seen_rev = 0u;
+    view->doc_highlight_word_start = 0u;
+    view->doc_highlight_word_end = 0u;
     view->doc_highlight_due_ms = 0u;
     view->doc_highlight_seen_valid = false;
     view->doc_highlight_due_valid = false;

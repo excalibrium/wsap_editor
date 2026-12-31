@@ -759,7 +759,22 @@ static void on_highlight_init(const wsap_lsp_response *resp, void *data)
     ++*(int *)data;
 }
 
-/* The server reports only the first of two equal words. Both stay highlighted. */
+/* Polls until the server answers. Until then, only the word at the caret is highlighted. */
+static void await_highlights(wsap_ide *ide, wui_tk_surface *surface, wsap_editor_view *view,
+                             uint64_t *now, unsigned caret_line)
+{
+    for (int i = 0; i < 400; i++) {
+        wui_tk_surface_tick(surface, *now += 20);
+        wsap_ide_poll_io(ide);
+        if (view->doc_highlight_seen_valid && !view->doc_highlight_due_valid &&
+            !view->doc_highlight_req_id) return;
+        assert(highlighted_lines(surface, view, ide->theme->accent) == caret_line);
+        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
+    }
+    assert(0 && "Timed out waiting for highlights");
+}
+
+/* The server always answers with the first word only. */
 static void test_word_highlights(const char *root, const char *self_exe)
 {
     wsap_ide ide;
@@ -793,22 +808,38 @@ static void test_word_highlights(const char *root, const char *self_exe)
     ide.lsp_pool[0].initialized = ide.lsp_initialized = true;
     ide.settings.lsp_enabled = true;
     uint64_t now = 1000;
-    for (int i = 0; i < 400 && !view->doc_highlight_count; i++) {
-        wui_tk_surface_tick(&surface, now += 20);
-        wsap_ide_poll_io(&ide);
-        nanosleep(&(struct timespec){ 0, 5000000L }, NULL);
-    }
+    /* The server knows the word at the caret, so the other word is another symbol. */
+    await_highlights(&ide, &surface, view, &now, 1);
     assert(view->doc_highlight_count == 1);
-    assert(highlighted_lines(&surface, view, accent) == 5);
+    assert(highlighted_lines(&surface, view, accent) == 1);
 
     /* A move inside the word keeps the answer and sends no request. */
     uint64_t generation = view->doc_hl_gen;
     wsap_editor_view_set_caret(view, 0, 2);
     for (int i = 0; i < 10; i++) {
+        assert(highlighted_lines(&surface, view, accent) == 1);
         wui_tk_surface_tick(&surface, now += 20);
         wsap_ide_poll_io(&ide);
     }
     assert(view->doc_hl_gen == generation && !view->doc_highlight_due_valid);
+
+    /* The answer does not contain the word at the caret, so all equal words match. */
+    wsap_editor_view_set_caret(view, 2, 0);
+    await_highlights(&ide, &surface, view, &now, 4);
+    assert(!view->doc_highlight_count && highlighted_lines(&surface, view, accent) == 5);
+    wsap_editor_view_set_caret(view, 2, 3);
+    for (int i = 0; i < 10; i++) {
+        assert(highlighted_lines(&surface, view, accent) == 5);
+        wui_tk_surface_tick(&surface, now += 20);
+        wsap_ide_poll_io(&ide);
+    }
+
+    /* An error on the other word means that the server does not know it. */
+    wsap_editor_view_set_caret(view, 0, 0);
+    await_highlights(&ide, &surface, view, &now, 1);
+    assert(highlighted_lines(&surface, view, accent) == 1);
+    assert(editor_diagnostics_add(view->diagnostics, &(struct editor_diagnostic){
+        .range = {6, 4}, .severity = EDITOR_SEVERITY_ERROR, .message = "unknown type name 'word'"}));
     assert(highlighted_lines(&surface, view, accent) == 5);
 
     /* Off the word, both highlights end. */
