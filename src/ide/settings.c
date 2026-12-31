@@ -170,6 +170,17 @@ static void free_profiles(wsap_settings_profile *profiles, size_t count)
     free(profiles);
 }
 
+static void clear_python_projects(wsap_settings *s)
+{
+    for (size_t i = 0; i < s->python_environment_count; ++i) {
+        free(s->python_environments[i].root);
+        free(s->python_environments[i].venv);
+    }
+    free(s->python_environments);
+    s->python_environments = NULL;
+    s->python_environment_count = 0;
+}
+
 void wsap_settings_clear(wsap_settings *s)
 {
     if (!s) {
@@ -182,6 +193,7 @@ void wsap_settings_clear(wsap_settings *s)
     free(s->left_dock_panel);
     free(s->profile_name);
     free(s->python_venv);
+    clear_python_projects(s);
     free(s->icon_pack);
     free_string_array(s->recent_projects, s->recent_project_count);
     free_string_array(s->trusted_paths, s->trusted_path_count);
@@ -486,6 +498,59 @@ done:
     return ok;
 }
 
+static size_t interpreter_index(const wsap_settings *s, const char *root)
+{
+    if (!root || !*root) return SIZE_MAX;
+    for (size_t i = 0; i < s->python_environment_count; ++i)
+        if (!strcmp(s->python_environments[i].root, root)) return i;
+    return SIZE_MAX;
+}
+
+const char *wsap_settings_python_venv(const wsap_settings *s, const char *root)
+{
+    size_t i = interpreter_index(s, root);
+    return i == SIZE_MAX ? s->python_venv : s->python_environments[i].venv;
+}
+
+bool wsap_settings_set_python_venv(wsap_settings *s, const char *root, const char *venv)
+{
+    char *copy = venv && *venv ? dup_str(venv) : NULL;
+    if (venv && *venv && !copy) return false;
+    if (!root || !*root) {
+        free(s->python_venv);
+        s->python_venv = copy;
+        return true;
+    }
+    size_t i = interpreter_index(s, root);
+    if (!copy && !s->python_venv) {
+        if (i != SIZE_MAX) {
+            free(s->python_environments[i].root);
+            free(s->python_environments[i].venv);
+            s->python_environments[i] = s->python_environments[--s->python_environment_count];
+        }
+        return true;
+    }
+    if (i != SIZE_MAX) {
+        free(s->python_environments[i].venv);
+        s->python_environments[i].venv = copy;
+        return true;
+    }
+    char *key = dup_str(root);
+    size_t n = s->python_environment_count;
+    struct wsap_project_interpreter *next = key && n < 1024
+        ? realloc(s->python_environments, (n + 1) * sizeof(*next)) : NULL;
+    if (!next) {
+        free(copy);
+        free(key);
+        return false;
+    }
+    next[n].root = key;
+    next[n].venv = copy;
+    s->python_environments = next;
+    s->python_environment_count++;
+    return true;
+}
+
 bool wsap_settings_load_file(wsap_settings *s, const char *path)
 {
     if (!s || !path || !path[0]) {
@@ -541,6 +606,15 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     if (s->python_venv && !s->python_venv[0]) {
         free(s->python_venv);
         s->python_venv = NULL;
+    }
+    yyjson_val *projects = yyjson_obj_get(root, "python_environments");
+    if (yyjson_is_obj(projects)) clear_python_projects(s);
+    size_t pi, pn;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(projects, pi, pn, key, value) {
+        if (pi == 1024) break;
+        if (yyjson_get_len(key) && yyjson_is_str(value))
+            wsap_settings_set_python_venv(s, yyjson_get_str(key), yyjson_get_str(value));
     }
     load_str_field(root, "icon_pack", &s->icon_pack);
     if (s->icon_pack && !s->icon_pack[0]) {
@@ -649,6 +723,13 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
     yyjson_mut_obj_add_strcpy(mdoc, root, "profile_name", s->profile_name ? s->profile_name : "Default");
     if (s->python_venv && s->python_venv[0]) {
         yyjson_mut_obj_add_strcpy(mdoc, root, "python_venv", s->python_venv);
+    }
+    if (s->python_environment_count) {
+        yyjson_mut_val *projects = yyjson_mut_obj_add_obj(mdoc, root, "python_environments");
+        for (size_t i = 0; i < s->python_environment_count; ++i) {
+            const struct wsap_project_interpreter *entry = &s->python_environments[i];
+            yyjson_mut_obj_add_str(mdoc, projects, entry->root, entry->venv ? entry->venv : "");
+        }
     }
     if (s->icon_pack && s->icon_pack[0]) {
         yyjson_mut_obj_add_strcpy(mdoc, root, "icon_pack", s->icon_pack);

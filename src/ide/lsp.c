@@ -6,6 +6,7 @@
 #endif
 
 #include "ide/lsp.h"
+#include "ide/python.h"
 #include "editor/position.h"
 #include "ide/glob_internal.h"
 #include "ide/subprocess.h"
@@ -16,7 +17,6 @@
 #endif
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1488,282 +1488,6 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
     yyjson_doc_free(doc);
 }
 
-static bool path_is_dir(const char *path)
-{
-    struct stat st;
-    return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-static bool path_exists_file(const char *path)
-{
-    struct stat st;
-    return path && path[0] && stat(path, &st) == 0 && !S_ISDIR(st.st_mode);
-}
-
-bool wsap_python_venv_is_valid(const char *path)
-{
-    if (!path_is_dir(path))
-        return false;
-    size_t len = strlen(path);
-    char *buf = malloc(len + 32u);
-    if (!buf)
-        return false;
-#ifdef _WIN32
-    snprintf(buf, len + 32u, "%s/Scripts/python.exe", path);
-    bool has_py = wsap_program_file(buf);
-    if (!has_py) {
-        snprintf(buf, len + 32u, "%s/python.exe", path);
-        has_py = wsap_program_file(buf);
-    }
-#else
-    snprintf(buf, len + 32u, "%s/bin/python", path);
-    bool has_py = wsap_program_file(buf);
-    if (!has_py) {
-        snprintf(buf, len + 32u, "%s/bin/python3", path);
-        has_py = wsap_program_file(buf);
-    }
-#endif
-    bool has_marker = false;
-    if (has_py) {
-        snprintf(buf, len + 32u, "%s/pyvenv.cfg", path);
-        has_marker = path_exists_file(buf);
-        if (!has_marker) {
-            snprintf(buf, len + 32u, "%s/" WSAP_PYTHON_BIN "/activate", path);
-            has_marker = path_exists_file(buf);
-        }
-        if (!has_marker) {
-            snprintf(buf, len + 32u, "%s/conda-meta", path);
-            has_marker = path_is_dir(buf);
-        }
-    }
-    free(buf);
-    return has_py && has_marker;
-}
-
-char *wsap_python_normalize_venv(const char *path)
-{
-    if (!path || !path[0])
-        return NULL;
-    char *copy = dup_str(path);
-    if (!copy)
-        return NULL;
-#ifdef _WIN32
-    wsap_forward_slashes(copy);
-#endif
-    size_t len = strlen(copy);
-    size_t min_len = wsap_drive_path(copy) ? 3u : 1u;
-    while (len > min_len && copy[len - 1u] == '/')
-        copy[--len] = '\0';
-
-    /* A selected interpreter and its environment directory name the same venv. */
-    if (!path_is_dir(copy)) {
-        char *slash = strrchr(copy, '/');
-        if (slash && strncasecmp(slash + 1, "python", 6) == 0) {
-            *slash = '\0';
-            char *bin_slash = strrchr(copy, '/');
-            if (bin_slash && strcasecmp(bin_slash + 1, WSAP_PYTHON_BIN) == 0) {
-                *bin_slash = '\0';
-            }
-        }
-    }
-    if (!wsap_python_venv_is_valid(copy)) {
-        free(copy);
-        return NULL;
-    }
-    char *rp = realpath(copy, NULL);
-    if (rp) {
-        free(copy);
-        return rp;
-    }
-    return copy;
-}
-
-static void push_unique_venv(char ***arr, size_t *count, size_t *cap, const char *cand)
-{
-    if (*count >= 32u)
-        return;
-    char *norm = wsap_python_normalize_venv(cand);
-    if (!norm)
-        return;
-    for (size_t i = 0u; i < *count; i++) {
-        if (strcmp((*arr)[i], norm) == 0) {
-            free(norm);
-            return;
-        }
-    }
-    if (*count == *cap) {
-        size_t ncap = *cap ? (*cap * 2u) : 8u;
-        char **next = realloc(*arr, ncap * sizeof(*next));
-        if (!next) {
-            free(norm);
-            return;
-        }
-        *arr = next;
-        *cap = ncap;
-    }
-    (*arr)[(*count)++] = norm;
-}
-
-static void probe_dir_venvs(const char *dir, char ***arr, size_t *count, size_t *cap)
-{
-    static const char *const k_names[] = { ".venv", "venv", ".env", "env" };
-    if (!dir || !dir[0])
-        return;
-    size_t dlen = strlen(dir);
-    for (size_t i = 0u; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
-        size_t need = dlen + 1u + strlen(k_names[i]) + 1u;
-        char *cand = malloc(need);
-        if (!cand)
-            return;
-        snprintf(cand, need, "%s/%s",
-                 (dlen == 1u && dir[0] == '/') ? "" : dir, k_names[i]);
-        push_unique_venv(arr, count, cap, cand);
-        free(cand);
-    }
-}
-
-static void scan_venv_container(const char *dir, char ***arr, size_t *count, size_t *cap)
-{
-    if (!path_is_dir(dir) || *count >= 32u)
-        return;
-    DIR *dp = opendir(dir);
-    if (!dp)
-        return;
-    struct dirent *ent;
-    while ((ent = readdir(dp)) != NULL && *count < 32u) {
-        if (ent->d_name[0] == '.')
-            continue;
-        size_t need = strlen(dir) + 1u + strlen(ent->d_name) + 1u;
-        char *cand = malloc(need);
-        if (!cand)
-            break;
-        snprintf(cand, need, "%s/%s", dir, ent->d_name);
-        push_unique_venv(arr, count, cap, cand);
-        free(cand);
-    }
-    closedir(dp);
-}
-
-static void strip_parent_dir(char *path)
-{
-    size_t len = strlen(path);
-    while (len > 1u && path[len - 1u] == '/')
-        path[--len] = '\0';
-    char *slash = strrchr(path, '/');
-    if (!slash) {
-        path[0] = '\0';
-    } else if (slash == path) {
-        path[1] = '\0';
-    } else {
-        *slash = '\0';
-    }
-}
-
-size_t wsap_python_list_venvs(const char *project_root, const char *file_path,
-                              char ***out_paths)
-{
-    if (!out_paths)
-        return 0u;
-    *out_paths = NULL;
-    char **arr = NULL;
-    size_t count = 0u;
-    size_t cap = 0u;
-
-    /* Walk from active file directory up to project_root (if inside). */
-    char *root_norm = (project_root && project_root[0]) ? realpath(project_root, NULL) : NULL;
-    const char *eff_root = root_norm ? root_norm : project_root;
-    if (file_path && file_path[0]) {
-        char *dir = realpath(file_path, NULL);
-        if (!dir)
-            dir = dup_str(file_path);
-        if (dir) {
-            if (!path_is_dir(dir))
-                strip_parent_dir(dir);
-            for (int depth = 0; depth < 12 && dir[0]; depth++) {
-                probe_dir_venvs(dir, &arr, &count, &cap);
-                if (eff_root && strcmp(dir, eff_root) == 0)
-                    break;
-                if (strcmp(dir, "/") == 0)
-                    break;
-                strip_parent_dir(dir);
-            }
-            free(dir);
-        }
-    }
-
-    /* Probe project_root and up to two parents for monorepo backend/ layouts. */
-    if (eff_root && eff_root[0]) {
-        char *cur = dup_str(eff_root);
-        if (cur) {
-            for (int up = 0; up < 3 && cur[0]; up++) {
-                probe_dir_venvs(cur, &arr, &count, &cap);
-                if (strcmp(cur, "/") == 0)
-                    break;
-                strip_parent_dir(cur);
-            }
-            free(cur);
-        }
-    }
-    free(root_norm);
-
-    const char *venv_env = getenv("VIRTUAL_ENV");
-    if (venv_env && venv_env[0])
-        push_unique_venv(&arr, &count, &cap, venv_env);
-    const char *conda_env = getenv("CONDA_PREFIX");
-    if (conda_env && conda_env[0])
-        push_unique_venv(&arr, &count, &cap, conda_env);
-
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        static const char *const k_dirs[] = {
-            ".virtualenvs",
-            ".local/share/virtualenvs",
-            "miniconda3/envs",
-            "anaconda3/envs",
-            "miniforge3/envs",
-        };
-        for (size_t i = 0u; i < sizeof(k_dirs) / sizeof(k_dirs[0]); i++) {
-            size_t need = strlen(home) + 1u + strlen(k_dirs[i]) + 1u;
-            char *p = malloc(need);
-            if (!p)
-                break;
-            snprintf(p, need, "%s/%s", home, k_dirs[i]);
-            scan_venv_container(p, &arr, &count, &cap);
-            free(p);
-        }
-    }
-
-    *out_paths = arr;
-    return count;
-}
-
-void wsap_python_free_venvs(char **paths, size_t count)
-{
-    if (!paths)
-        return;
-    for (size_t i = 0u; i < count; i++)
-        free(paths[i]);
-    free(paths);
-}
-
-char *wsap_python_detect_venv(const char *project_root, const char *file_path,
-                              const char *configured_venv)
-{
-    if (configured_venv && configured_venv[0]) {
-        char *norm = wsap_python_normalize_venv(configured_venv);
-        if (norm)
-            return norm;
-    }
-    char **list = NULL;
-    size_t count = wsap_python_list_venvs(project_root, file_path, &list);
-    char *best = NULL;
-    if (count > 0u) {
-        best = dup_str(list[0]);
-    }
-    wsap_python_free_venvs(list, count);
-    return best;
-}
-
 /* Starts a server in root_path. Each NAME=value entry of env replaces a
  * variable of the editor. */
 static bool start_process(const char *command, const char *const *args, size_t arg_count,
@@ -1822,28 +1546,20 @@ bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_l
     char *command = wsap_lsp_program(spec, config);
     size_t set = config ? config->env_count : 0, count = 0;
     const char **env = calloc(set + 2, sizeof(*env));
-    char *venv = NULL, *path = NULL;
-    if (python_venv && *python_venv && !strcasecmp(spec->language, "python")) {
-        const char *old = getenv("PATH");
-        size_t size = strlen(python_venv) + (old ? strlen(old) : 0) + sizeof("VIRTUAL_ENV=PATH=/" WSAP_PYTHON_BIN WSAP_PATH_SEPARATOR);
-        venv = malloc(size);
-        path = malloc(size);
-        if (venv) snprintf(venv, size, "VIRTUAL_ENV=%s", python_venv);
-        if (path) snprintf(path, size, "PATH=%s/" WSAP_PYTHON_BIN "%s%s", python_venv,
-                           old && *old ? WSAP_PATH_SEPARATOR : "", old ? old : "");
-    }
-    bool ok = command && env;
+    char *python[3];
+    const char *venv = !strcasecmp(spec->language, "python") ? python_venv : NULL;
+    bool ok = wsap_python_environment(venv, python) && command && env;
     if (ok) {
-        if (venv && !sets_variable(config, venv)) env[count++] = venv;
-        if (path && !sets_variable(config, path)) env[count++] = path;
+        for (size_t i = 0; python[i]; ++i)
+            if (!sets_variable(config, python[i])) env[count++] = python[i];
         for (size_t i = 0; i < set; ++i) env[count++] = config->env[i];
         bool own_args = config && config->has_args;
         ok = start_process(command, own_args ? (const char *const *)config->args : spec->args,
                            own_args ? config->arg_count : spec->arg_count, root_dir, env, count,
                            cbs, out_client);
     }
-    free(path);
-    free(venv);
+    free(python[0]);
+    free(python[1]);
     free(env);
     free(command);
     return ok;

@@ -282,28 +282,6 @@ bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_l
                            const char *root_dir, const char *python_venv,
                            const wsap_lsp_callbacks *cbs, wsap_lsp_client **out_client);
 
-/* Returns true when path looks like a valid Python virtualenv or conda prefix. */
-bool wsap_python_venv_is_valid(const char *path);
-
-/* Normalizes a venv directory or bin/python* interpreter path to the venv root
- * directory. Returns a heap-allocated path owned by the caller, or NULL. */
-char *wsap_python_normalize_venv(const char *path);
-
-/* Detects the Python venv to use: configured_venv first, then .venv/venv/.env/env
- * walking up from file_path through project_root and two parent directories,
- * then $VIRTUAL_ENV and $CONDA_PREFIX. Returns a heap-allocated path or NULL. */
-char *wsap_python_detect_venv(const char *project_root, const char *file_path,
-                              const char *configured_venv);
-
-/* Enumerates unique discovered Python venvs near file_path/project_root, in the
- * environment, and under standard virtualenv/conda home directories. Release
- * with wsap_python_free_venvs(). */
-size_t wsap_python_list_venvs(const char *project_root, const char *file_path,
-                              char ***out_paths);
-
-/* Frees the array returned by wsap_python_list_venvs(). Safe with NULL. */
-void wsap_python_free_venvs(char **paths, size_t count);
-
 /* Stops the server and releases client. Accepts NULL. Calling from a client's
  * callback cancels subsequent callbacks and defers release until the callback
  * returns. Do not use client again after requesting destruction. */

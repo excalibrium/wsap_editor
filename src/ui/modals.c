@@ -35,6 +35,7 @@
 #include "ide/dap.h"
 #include "ide/git.h"
 #include "ide/keymap.h"
+#include "ide/python.h"
 #include "ide/lsp.h"
 #include "ide/project.h"
 #include "ide/search.h"

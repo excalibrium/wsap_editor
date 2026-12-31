@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include "platform/clock.h"
 #include "platform/path.h"
+#include "ide/python.h"
 #include "ide/lsp.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"

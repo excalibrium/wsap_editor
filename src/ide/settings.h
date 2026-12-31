@@ -109,6 +109,12 @@ typedef struct wsap_indent_guides {
 /* Initial height of the top and bottom docks in logical pixels. */
 #define WSAP_BOTTOM_DOCK_DEFAULT_HEIGHT 220.0f
 
+/* A project override for interpreter discovery. A NULL venv requests automatic detection. */
+struct wsap_project_interpreter {
+    char *root;
+    char *venv;
+};
+
 /* Persisted IDE configuration loaded from and saved to settings.json. */
 typedef struct wsap_settings {
     char *theme_name;
@@ -141,6 +147,8 @@ typedef struct wsap_settings {
     char *left_dock_panel;
     char *profile_name;
     char *python_venv;
+    struct wsap_project_interpreter *python_environments;
+    size_t python_environment_count;
     char *icon_pack;
     bool lsp_enabled;
     struct wsap_lsp_configs lsp; /* Settings of single servers. */
@@ -164,6 +172,14 @@ typedef struct wsap_settings {
 /* Initializes s with default configuration values. Call wsap_settings_clear to
  * release owned memory. */
 void wsap_settings_init_defaults(wsap_settings *s);
+
+/* Returns the borrowed project preference, falling back to python_venv.
+ * A NULL or empty preference requests automatic discovery. */
+const char *wsap_settings_python_venv(const wsap_settings *s, const char *root);
+
+/* Saves a copy of the environment path for a canonical project root. With
+ * no root, sets the global preference. A NULL venv enables auto-detection. */
+bool wsap_settings_set_python_venv(wsap_settings *s, const char *root, const char *venv);
 
 /* Releases all heap allocations owned by s and resets s to zero. Accepts NULL. */
 void wsap_settings_clear(wsap_settings *s);

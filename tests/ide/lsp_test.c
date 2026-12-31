@@ -21,6 +21,7 @@
 #include <yyjson.h>
 
 #include "editor/position.h"
+#include "ide/python.h"
 #include "ide/lsp.h"
 #ifdef _WIN32
 #include "platform/win32/child.h"

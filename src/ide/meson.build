@@ -11,6 +11,7 @@ ide_src = files(
     'problems.c',
     'checker.c',
     'project.c',
+    'python.c',
     'rich_text.c',
     'search.c',
     'settings.c',

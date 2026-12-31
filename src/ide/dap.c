@@ -6,6 +6,7 @@
 #endif
 
 #include "ide/dap.h"
+#include "ide/python.h"
 #include "editor/multicursor.h"
 #include "ide/subprocess.h"
 #include "ide/project.h"
@@ -1037,8 +1038,18 @@ static bool start(wsap_dap_client *c, const wsap_dap_config *config, bool python
     free_config_fields(&c->last_launch);
     c->last_launch = cloned;
     struct wsap_spawn spec = { .cwd = cloned.cwd, .errors = WSAP_CAPTURE };
-    if (!wsap_start_tool(&c->child, spec, cloned.adapter,
-                         (const char *const *)cloned.adapter_args, cloned.adapter_arg_count)) {
+    char *venv = python ? wsap_python_normalize_venv(cloned.adapter) : NULL;
+    char *env[3];
+    bool ready = wsap_python_environment(venv, env);
+    spec.env = (const char *const *)env;
+    spec.env_count = env[0] ? 2 : 0;
+    bool started = ready && wsap_start_tool(&c->child, spec, cloned.adapter,
+                                              (const char *const *)cloned.adapter_args,
+                                              cloned.adapter_arg_count);
+    free(venv);
+    free(env[0]);
+    free(env[1]);
+    if (!started) {
         launch_failed(c, "Could not start the debug adapter");
         return false;
     }
