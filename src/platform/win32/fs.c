@@ -189,6 +189,10 @@ int mkstemp(char *path)
 
 ssize_t pread(int fd, void *buf, size_t len, int64_t offset)
 {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     OVERLAPPED at = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)((uint64_t)offset >> 32)};
     DWORD count;
     if (ReadFile((HANDLE)_get_osfhandle(fd), buf, wsap_io_size(len), &count, &at)) return count;
@@ -198,6 +202,10 @@ ssize_t pread(int fd, void *buf, size_t len, int64_t offset)
 
 ssize_t pwrite(int fd, const void *buf, size_t len, int64_t offset)
 {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     OVERLAPPED at = {.Offset = (DWORD)offset, .OffsetHigh = (DWORD)((uint64_t)offset >> 32)};
     DWORD count;
     if (WriteFile((HANDLE)_get_osfhandle(fd), buf, wsap_io_size(len), &count, &at)) return count;
@@ -213,6 +221,10 @@ struct wsap_dir {
 
 DIR *opendir(const char *path)
 {
+    if (!path) {
+        errno = EINVAL;
+        return NULL;
+    }
     size_t n = strlen(path);
     if (!n || n >= PATH_MAX) {
         errno = n ? ENAMETOOLONG : ENOENT;
@@ -244,7 +256,7 @@ DIR *opendir(const char *path)
 
 struct dirent *readdir(DIR *dir)
 {
-    if (dir->search == INVALID_HANDLE_VALUE) return NULL;
+    if (!dir || dir->search == INVALID_HANDLE_VALUE) return NULL;
     for (;;) {
         if (!dir->first && !FindNextFileW(dir->search, &dir->data)) {
             DWORD error = GetLastError();
@@ -267,6 +279,10 @@ int closedir(DIR *dir)
 
 ssize_t readlink(const char *path, char *out, size_t cap)
 {
+    if (!path || !out) {
+        errno = EINVAL;
+        return -1;
+    }
     HANDLE file = file_handle(path, 0, OPEN_EXISTING,
                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     if (file == INVALID_HANDLE_VALUE) return -1;
@@ -281,21 +297,36 @@ ssize_t readlink(const char *path, char *out, size_t cap)
     } link;
     DWORD size;
     BOOL ok = DeviceIoControl(file, FSCTL_GET_REPARSE_POINT, NULL, 0, &link,
-                              MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &size, NULL);
+                              sizeof(link), &size, NULL);
     DWORD error = GetLastError();
     CloseHandle(file);
     if (!ok) return wsap_file_error(error);
-    if (size < offsetof(struct link_data, name) || link.tag != IO_REPARSE_TAG_SYMLINK ||
+    size_t header = offsetof(struct link_data, name);
+    if (size < header || link.tag != IO_REPARSE_TAG_SYMLINK ||
         !link.print_len || (link.print_len | link.print_offset) % sizeof(WCHAR) ||
-        offsetof(struct link_data, name) + link.print_offset + link.print_len > size) {
+        link.print_offset > size - header || link.print_len > size - header - link.print_offset ||
+        link.print_len > sizeof(link.name) || link.print_offset > sizeof(link.name) - link.print_len) {
         errno = EINVAL;
         return -1;
     }
-    wchar_t *target = link.name + link.print_offset / sizeof(WCHAR);
-    target[link.print_len / sizeof(WCHAR)] = 0;
-    char *text = wsap_forward_slashes(wsap_utf8(target));
+    const wchar_t *target = link.name + link.print_offset / sizeof(WCHAR);
+    int units = (int)(link.print_len / sizeof(WCHAR));
+    int needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, target, units, NULL, 0, NULL, NULL);
+    if (needed <= 0) {
+        errno = EILSEQ;
+        return -1;
+    }
+    char *text = malloc((size_t)needed + 1u);
     if (!text) return -1;
-    size_t n = strlen(text);
+    int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, target, units, text, needed, NULL, NULL);
+    if (converted <= 0) {
+        free(text);
+        errno = EILSEQ;
+        return -1;
+    }
+    text[converted] = '\0';
+    wsap_forward_slashes(text);
+    size_t n = (size_t)converted;
     if (n > cap) n = cap;
     memcpy(out, text, n);
     free(text);

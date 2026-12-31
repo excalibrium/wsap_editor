@@ -81,7 +81,9 @@ void wsap_socket_acknowledge(wsap_pipe stream);
 int wsap_pipe_fd(wsap_pipe stream);
 /* Returns bytes read, zero at EOF, or -1 with errno, including EAGAIN. */
 ssize_t wsap_pipe_read(wsap_pipe stream, void *data, size_t size);
-/* Returns bytes accepted, or -1 with errno. Retry the same prefix on EAGAIN. */
+/* Returns bytes accepted, or -1 with errno. After EAGAIN, retry with the same
+ * prefix bytes and at least the same length so a pending Windows write can
+ * report its completed byte count. */
 ssize_t wsap_pipe_write(wsap_pipe stream, const void *data, size_t size);
 /* Closes the stream and sets it to WSAP_NO_PIPE. */
 void wsap_pipe_close(wsap_pipe *stream);
