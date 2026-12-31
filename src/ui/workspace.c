@@ -8940,6 +8940,7 @@ size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX])
         all[n++] = wsap_lsp_error_fd(ide->lsp_pool[i].aux);
     }
     all[n++] = wsap_dap_poll_fd(ide->dap);
+    all[n++] = wsap_dap_error_fd(ide->dap);
     all[n++] = wsap_checker_fd(ide->checker);
     all[n++] = wsap_watcher_fd(ide->watcher);
     size_t count = 0u;

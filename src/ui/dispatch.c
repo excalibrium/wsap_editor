@@ -1967,21 +1967,7 @@ static void sync_dap_breakpoints(wsap_ide *ide, wsap_editor_view *ev)
     if (!path || !path[0]) {
         return;
     }
-    if (wsap_dap_get_state(ide->dap) == WSAP_DAP_IDLE) {
-        return;
-    }
-    size_t count = ev->breakpoints.count;
-    uint32_t *lines = count > 0u ? malloc(count * sizeof(*lines)) : NULL;
-    size_t n = 0u;
-    if (lines) {
-        for (size_t i = 0u; i < count; i++) {
-            if (ev->breakpoints.items[i].enabled) {
-                lines[n++] = ev->breakpoints.items[i].line + 1u;
-            }
-        }
-    }
-    wsap_dap_set_breakpoints(ide->dap, path, lines, n);
-    free(lines);
+    wsap_dap_set_breakpoints(ide->dap, path, &ev->breakpoints);
 }
 
 static void toggle_editor_breakpoint(wsap_ide *ide, wsap_editor_view *ev)

@@ -3837,6 +3837,18 @@ bool wsap_breakpoints_set_log(struct wsap_breakpoints *bp, uint32_t line,
     return true;
 }
 
+bool wsap_breakpoints_set_condition(struct wsap_breakpoints *bp, uint32_t line,
+                                    const char *condition)
+{
+    if (!bp) return false;
+    size_t idx = bp_lower_bound(bp, line);
+    if (idx >= bp->count || bp->items[idx].line != line ||
+        (condition && strlen(condition) >= sizeof(bp->items[idx].condition))) return false;
+    copy_bounded(bp->items[idx].condition, sizeof(bp->items[idx].condition), condition);
+    bp->generation++;
+    return true;
+}
+
 const struct wsap_breakpoint *wsap_breakpoints_find(
     const struct wsap_breakpoints *bp, uint32_t line)
 {

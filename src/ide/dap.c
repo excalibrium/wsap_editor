@@ -6,6 +6,7 @@
 #endif
 
 #include "ide/dap.h"
+#include "editor/multicursor.h"
 #include "ide/subprocess.h"
 #include "ide/project.h"
 
@@ -37,6 +38,12 @@ typedef struct pending_eval {
     char *expr;
 } pending_eval;
 
+typedef struct watch {
+    char *expr;
+    char *result;
+    int64_t seq;
+} watch;
+
 struct wsap_dap_client {
     wsap_dap_state state;
     wsap_dap_callbacks callbacks;
@@ -46,17 +53,31 @@ struct wsap_dap_client {
     bytebuf out_buf;
     size_t out_pos;
 
-    /* Saved parameters for initialized-event launch/attach and rerun. */
     wsap_dap_config last_launch;
     bool has_last_launch;
     bool launched_from_config;
-    bool pending_launch;
+    bool python;
+    bool inspector_changed;
+    bool initialized;
+    bool configuring;
+    bool supports_done;
+    bool configured;
+    size_t pending_breakpoints;
+    int64_t initialize_seq;
+    int64_t resume_seq;
+    int64_t threads_seq;
+    int64_t stack_seq;
+    int64_t scopes_seq;
+    int64_t variables_seq;
+    int64_t set_variable_seq;
+    int64_t frame_id;
+    int64_t variables_ref;
 
     wsap_dap_config *configs;
     size_t config_count;
     size_t config_cap;
 
-    char **watches;
+    watch *watches;
     size_t watch_count;
     size_t watch_cap;
 
@@ -238,10 +259,42 @@ static void free_variables(wsap_dap_client *c)
     c->variable_count = 0;
 }
 
+static void clear_scope(wsap_dap_client *c)
+{
+    c->variables_seq = c->set_variable_seq = c->variables_ref = 0;
+    free_variables(c);
+}
+
+static void clear_frame(wsap_dap_client *c)
+{
+    c->frame_id = -1;
+    c->scopes_seq = 0;
+    free_scopes(c);
+    clear_scope(c);
+    for (size_t i = 0; i < c->eval_count; i++) free(c->evals[i].expr);
+    c->eval_count = 0;
+    for (size_t i = 0; i < c->watch_count; i++) {
+        free(c->watches[i].result);
+        c->watches[i].result = NULL;
+        c->watches[i].seq = 0;
+    }
+}
+
+static void clear_stop(wsap_dap_client *c)
+{
+    c->threads_seq = c->stack_seq = c->resume_seq = 0;
+    free_threads(c);
+    free_frames(c);
+    clear_frame(c);
+    c->stop_reason[0] = '\0';
+}
+
 static void set_state(wsap_dap_client *c, wsap_dap_state st)
 {
     if (c->state == st)
         return;
+    if (st == WSAP_DAP_RUNNING || st == WSAP_DAP_EXITED) clear_stop(c);
+    c->inspector_changed = true;
     c->state = st;
     if (c->callbacks.on_state_change)
         c->callbacks.on_state_change(st, c->callbacks.user_data);
@@ -330,7 +383,9 @@ static void close_process(wsap_dap_client *c)
     c->in_buf.len = 0;
     c->out_buf.len = 0;
     c->out_pos = 0;
-    c->pending_launch = false;
+    c->initialize_seq = 0;
+    c->initialized = c->configuring = c->configured = false;
+    c->pending_breakpoints = 0;
 }
 
 wsap_dap_client *wsap_dap_create(const wsap_dap_callbacks *callbacks)
@@ -341,6 +396,7 @@ wsap_dap_client *wsap_dap_create(const wsap_dap_callbacks *callbacks)
     c->state = WSAP_DAP_IDLE;
     c->child.in = c->child.out = c->child.err = WSAP_NO_PIPE;
     c->next_seq = 1;
+    c->frame_id = -1;
     if (callbacks)
         c->callbacks = *callbacks;
     return c;
@@ -350,20 +406,15 @@ void wsap_dap_destroy(wsap_dap_client *c)
 {
     if (!c)
         return;
-    close_process(c);
+    wsap_dap_stop(c);
     free_config_fields(&c->last_launch);
     wsap_dap_configs_free(c->configs, c->config_count);
+    clear_stop(c);
     for (size_t i = 0; i < c->watch_count; i++)
-        free(c->watches[i]);
+        free(c->watches[i].expr);
     free(c->watches);
     for (size_t i = 0; i < WSAP_DAP_CONSOLE_CAP; i++)
         free(c->console[i]);
-    free_threads(c);
-    free_frames(c);
-    free_scopes(c);
-    free_variables(c);
-    for (size_t i = 0; i < c->eval_count; i++)
-        free(c->evals[i].expr);
     free(c->evals);
     free(c->in_buf.data);
     free(c->out_buf.data);
@@ -556,40 +607,234 @@ int wsap_dap_poll_fd(const wsap_dap_client *c)
     return c ? wsap_pipe_fd(c->child.out) : -1;
 }
 
+int wsap_dap_error_fd(const wsap_dap_client *c)
+{
+    return c ? wsap_pipe_fd(c->child.err) : -1;
+}
+
 bool wsap_dap_has_queued_output(const wsap_dap_client *c)
 {
     return c && c->child.in != WSAP_NO_PIPE && c->out_pos < c->out_buf.len;
 }
 
-static void send_pending_launch(wsap_dap_client *c)
+static void launch_failed(wsap_dap_client *c, const char *message)
 {
-    if (!c->pending_launch || !c->has_last_launch)
-        return;
-    c->pending_launch = false;
+    push_console(c, "stderr", message);
+    c->exit_code = -1;
+    set_state(c, WSAP_DAP_EXITED);
+}
+
+static bool send_launch(wsap_dap_client *c)
+{
     const wsap_dap_config *lc = &c->last_launch;
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return;
-    yyjson_mut_val *args = yyjson_mut_obj(mdoc);
-    bool is_attach = (lc->attach_pid > 0);
-    if (is_attach) {
-        yyjson_mut_obj_add_int(mdoc, args, "pid", lc->attach_pid);
-        (void)send_request(c, "attach", mdoc, args);
-    } else {
-        if (lc->program)
-            yyjson_mut_obj_add_strcpy(mdoc, args, "program", lc->program);
-        if (lc->cwd)
-            yyjson_mut_obj_add_strcpy(mdoc, args, "cwd", lc->cwd);
-        yyjson_mut_val *arr = yyjson_mut_arr(mdoc);
-        for (size_t i = 0; i < lc->arg_count; i++)
-            yyjson_mut_arr_add_strcpy(mdoc, arr, lc->args[i]);
-        yyjson_mut_obj_add_val(mdoc, args, "args", arr);
-        (void)send_request(c, "launch", mdoc, args);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    yyjson_mut_val *args = yyjson_mut_obj(doc);
+    if (lc->attach_pid > 0) {
+        yyjson_mut_obj_add_int(doc, args, "pid", lc->attach_pid);
+        return send_request(c, "attach", doc, args) > 0;
     }
-    yyjson_mut_doc *done_doc = yyjson_mut_doc_new(NULL);
-    if (done_doc)
-        (void)send_request(c, "configurationDone", done_doc, yyjson_mut_obj(done_doc));
-    set_state(c, WSAP_DAP_RUNNING);
+    yyjson_mut_obj_add_str(doc, args, "program", lc->program);
+    if (lc->cwd) yyjson_mut_obj_add_str(doc, args, "cwd", lc->cwd);
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    for (size_t i = 0; i < lc->arg_count; i++) yyjson_mut_arr_add_str(doc, arr, lc->args[i]);
+    yyjson_mut_obj_add_val(doc, args, "args", arr);
+    if (c->python) {
+        yyjson_mut_obj_add_str(doc, args, "type", "python");
+        yyjson_mut_obj_add_str(doc, args, "name", "Python File");
+        yyjson_mut_obj_add_str(doc, args, "request", "launch");
+        yyjson_mut_obj_add_str(doc, args, "console", "internalConsole");
+        yyjson_mut_obj_add_bool(doc, args, "redirectOutput", true);
+        yyjson_mut_obj_add_bool(doc, args, "subProcess", false);
+        yyjson_mut_val *python = yyjson_mut_arr(doc);
+        yyjson_mut_arr_add_str(doc, python, lc->adapter);
+        yyjson_mut_obj_add_val(doc, args, "python", python);
+    }
+    return send_request(c, "launch", doc, args) > 0;
+}
+
+/* An initialized event can arrive before or after the initialize response.
+ * Some adapters withhold the launch response until configuration completes. */
+static void configure(wsap_dap_client *c)
+{
+    if (c->initialize_seq || !c->initialized || c->configured || c->state == WSAP_DAP_EXITED)
+        return;
+    if (!c->configuring) {
+        c->configuring = true;
+        if (c->callbacks.on_configure) c->callbacks.on_configure(c->callbacks.user_data);
+    }
+    if (c->pending_breakpoints) return;
+    c->configured = true;
+    if (c->supports_done) {
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        if (!doc || send_request(c, "configurationDone", doc, yyjson_mut_obj(doc)) < 0)
+            launch_failed(c, "Could not finish debugger configuration");
+    }
+}
+
+static void stopped(wsap_dap_client *c, yyjson_val *body)
+{
+    clear_stop(c);
+    c->stopped_thread_id = yyjson_get_sint(yyjson_obj_get(body, "threadId"));
+    const char *reason = yyjson_get_str(yyjson_obj_get(body, "reason"));
+    snprintf(c->stop_reason, sizeof(c->stop_reason), "%s", reason ? reason : "stopped");
+    set_state(c, WSAP_DAP_STOPPED);
+    wsap_dap_request_threads(c);
+    if (c->stopped_thread_id > 0) wsap_dap_request_stack(c, c->stopped_thread_id);
+}
+
+static void evaluate_reply(wsap_dap_client *c, int64_t seq, const char *result, bool success)
+{
+    if (seq <= 0) return;
+    for (size_t i = 0; i < c->watch_count; i++) {
+        watch *w = &c->watches[i];
+        if (w->seq != seq) continue;
+        w->seq = 0;
+        free(w->result);
+        w->result = dup_str(result);
+        c->inspector_changed = true;
+        return;
+    }
+    for (size_t i = 0; i < c->eval_count; i++) {
+        if (c->evals[i].seq != seq) continue;
+        char *expr = c->evals[i].expr;
+        c->evals[i] = c->evals[--c->eval_count];
+        push_console(c, success ? "eval" : "stderr", result);
+        if (c->callbacks.on_evaluate)
+            c->callbacks.on_evaluate(expr, result, !success, c->callbacks.user_data);
+        free(expr);
+        break;
+    }
+}
+
+static void read_threads(wsap_dap_client *c, yyjson_val *arr)
+{
+    free_threads(c);
+    size_t i, n = yyjson_arr_size(arr);
+    if (!n || !(c->threads = calloc(n, sizeof(*c->threads)))) return;
+    yyjson_val *item;
+    yyjson_arr_foreach(arr, i, n, item) {
+        yyjson_val *id = yyjson_obj_get(item, "id");
+        if (!yyjson_is_int(id)) continue;
+        wsap_dap_thread *t = &c->threads[c->thread_count++];
+        t->id = yyjson_get_sint(id);
+        t->name = dup_json_str(yyjson_obj_get(item, "name"));
+    }
+    if (c->thread_count && !c->stopped_thread_id && c->state == WSAP_DAP_STOPPED)
+        wsap_dap_request_stack(c, c->threads[0].id);
+}
+
+static void read_frames(wsap_dap_client *c, yyjson_val *arr)
+{
+    size_t i, n = yyjson_arr_size(arr);
+    if (!n || !(c->frames = calloc(n, sizeof(*c->frames)))) return;
+    yyjson_val *item;
+    yyjson_arr_foreach(arr, i, n, item) {
+        yyjson_val *id = yyjson_obj_get(item, "id");
+        if (!yyjson_is_int(id)) continue;
+        wsap_dap_frame *f = &c->frames[c->frame_count++];
+        f->id = yyjson_get_sint(id);
+        f->name = dup_json_str(yyjson_obj_get(item, "name"));
+        f->source_path = dup_json_str(yyjson_obj_get(yyjson_obj_get(item, "source"), "path"));
+        f->line = (uint32_t)yyjson_get_uint(yyjson_obj_get(item, "line"));
+        f->column = (uint32_t)yyjson_get_uint(yyjson_obj_get(item, "column"));
+    }
+    if (c->frame_count) wsap_dap_request_scopes(c, c->frames[0].id);
+}
+
+static void read_scopes(wsap_dap_client *c, yyjson_val *arr)
+{
+    size_t i, n = yyjson_arr_size(arr);
+    if (!n || !(c->scopes = calloc(n, sizeof(*c->scopes)))) return;
+    yyjson_val *item;
+    int64_t ref = 0;
+    yyjson_arr_foreach(arr, i, n, item) {
+        if (!yyjson_is_obj(item)) continue;
+        wsap_dap_scope *s = &c->scopes[c->scope_count++];
+        s->name = dup_json_str(yyjson_obj_get(item, "name"));
+        s->variables_ref = yyjson_get_sint(yyjson_obj_get(item, "variablesReference"));
+        s->expensive = yyjson_is_true(yyjson_obj_get(item, "expensive"));
+        if (s->expensive || s->variables_ref <= 0) continue;
+        if (!ref || yyjson_equals_str(yyjson_obj_get(item, "presentationHint"), "locals") ||
+            (s->name && strcasecmp(s->name, "locals") == 0)) ref = s->variables_ref;
+    }
+    if (ref) wsap_dap_request_variables(c, ref);
+}
+
+static void read_variables(wsap_dap_client *c, yyjson_val *arr)
+{
+    size_t i, n = yyjson_arr_size(arr);
+    if (!n || !(c->variables = calloc(n, sizeof(*c->variables)))) return;
+    yyjson_val *item;
+    yyjson_arr_foreach(arr, i, n, item) {
+        if (!yyjson_is_obj(item)) continue;
+        wsap_dap_variable *v = &c->variables[c->variable_count++];
+        v->name = dup_json_str(yyjson_obj_get(item, "name"));
+        v->value = dup_json_str(yyjson_obj_get(item, "value"));
+        v->type = dup_json_str(yyjson_obj_get(item, "type"));
+        v->variables_ref = yyjson_get_sint(yyjson_obj_get(item, "variablesReference"));
+    }
+}
+
+static void handle_response(wsap_dap_client *c, yyjson_val *root)
+{
+    const char *cmd = yyjson_get_str(yyjson_obj_get(root, "command"));
+    int64_t seq = yyjson_get_sint(yyjson_obj_get(root, "request_seq"));
+    bool success = yyjson_is_true(yyjson_obj_get(root, "success"));
+    yyjson_val *body = yyjson_obj_get(root, "body");
+    const char *error = yyjson_get_str(yyjson_obj_get(root, "message"));
+    if (!cmd || seq <= 0 || c->state == WSAP_DAP_EXITED) return;
+    if (success && (seq == c->threads_seq || seq == c->stack_seq || seq == c->scopes_seq ||
+                    seq == c->variables_seq)) c->inspector_changed = true;
+    if (!error) error = "Debugger request failed";
+    if (seq == c->initialize_seq) {
+        c->initialize_seq = 0;
+        c->supports_done = yyjson_is_true(yyjson_obj_get(body, "supportsConfigurationDoneRequest"));
+        if (!success || !send_launch(c)) launch_failed(c, error);
+        else configure(c);
+    } else if (!strcmp(cmd, "launch") || !strcmp(cmd, "attach") || !strcmp(cmd, "configurationDone")) {
+        if (!success) launch_failed(c, error);
+        else if (c->state == WSAP_DAP_STARTING && strcmp(cmd, "configurationDone") != 0)
+            set_state(c, WSAP_DAP_RUNNING);
+    } else if (!strcmp(cmd, "setBreakpoints")) {
+        if (!success) push_console(c, "stderr", error);
+        yyjson_val *arr = yyjson_obj_get(body, "breakpoints");
+        size_t i, n;
+        yyjson_val *item;
+        yyjson_arr_foreach(arr, i, n, item) {
+            if (!yyjson_is_false(yyjson_obj_get(item, "verified"))) continue;
+            const char *message = yyjson_get_str(yyjson_obj_get(item, "message"));
+            push_console(c, "stderr", message ? message : "Unverified breakpoint");
+        }
+        if (c->pending_breakpoints) c->pending_breakpoints--;
+        configure(c);
+    } else if (!strcmp(cmd, "evaluate")) {
+        const char *res = success ? yyjson_get_str(yyjson_obj_get(body, "result")) : error;
+        evaluate_reply(c, seq, res ? res : "", success);
+    } else if (seq == c->resume_seq) {
+        c->resume_seq = 0;
+        if (success) set_state(c, WSAP_DAP_RUNNING);
+        else push_console(c, "stderr", error);
+    } else if (seq == c->threads_seq) {
+        c->threads_seq = 0;
+        if (success) read_threads(c, yyjson_obj_get(body, "threads"));
+    } else if (seq == c->stack_seq) {
+        c->stack_seq = 0;
+        if (success) read_frames(c, yyjson_obj_get(body, "stackFrames"));
+        else push_console(c, "stderr", error);
+    } else if (seq == c->scopes_seq) {
+        c->scopes_seq = 0;
+        if (success) read_scopes(c, yyjson_obj_get(body, "scopes"));
+        else push_console(c, "stderr", error);
+    } else if (seq == c->variables_seq) {
+        c->variables_seq = 0;
+        if (success) read_variables(c, yyjson_obj_get(body, "variables"));
+        else push_console(c, "stderr", error);
+    } else if (seq == c->set_variable_seq) {
+        c->set_variable_seq = 0;
+        if (success) wsap_dap_request_variables(c, c->variables_ref);
+        else push_console(c, "stderr", error);
+    }
 }
 
 static void dispatch_message(wsap_dap_client *c, const char *json, size_t len)
@@ -617,16 +862,10 @@ static void dispatch_message(wsap_dap_client *c, const char *json, size_t len)
             return;
         }
         if (strcmp(ev, "initialized") == 0) {
-            send_pending_launch(c);
+            c->initialized = true;
+            configure(c);
         } else if (strcmp(ev, "stopped") == 0) {
-            if (yyjson_is_obj(body)) {
-                yyjson_val *tid = yyjson_obj_get(body, "threadId");
-                if (yyjson_is_int(tid))
-                    c->stopped_thread_id = yyjson_get_sint(tid);
-                const char *reason = yyjson_get_str(yyjson_obj_get(body, "reason"));
-                snprintf(c->stop_reason, sizeof(c->stop_reason), "%s", reason ? reason : "stopped");
-            }
-            set_state(c, WSAP_DAP_STOPPED);
+            stopped(c, body);
         } else if (strcmp(ev, "continued") == 0) {
             set_state(c, WSAP_DAP_RUNNING);
         } else if (strcmp(ev, "exited") == 0) {
@@ -641,136 +880,13 @@ static void dispatch_message(wsap_dap_client *c, const char *json, size_t len)
         } else if (strcmp(ev, "output") == 0 && yyjson_is_obj(body)) {
             const char *cat = yyjson_get_str(yyjson_obj_get(body, "category"));
             const char *out = yyjson_get_str(yyjson_obj_get(body, "output"));
-            push_console(c, cat, out);
+            if (!cat || strcmp(cat, "telemetry") != 0) push_console(c, cat, out);
         }
         yyjson_doc_free(doc);
         return;
     }
 
-    if (strcmp(type, "response") == 0) {
-        const char *cmd = yyjson_get_str(yyjson_obj_get(root, "command"));
-        bool success = yyjson_is_true(yyjson_obj_get(root, "success"));
-        yyjson_val *body = yyjson_obj_get(root, "body");
-        yyjson_val *req_seq = yyjson_obj_get(root, "request_seq");
-        if (!cmd) {
-            yyjson_doc_free(doc);
-            return;
-        }
-        if (strcmp(cmd, "threads") == 0 && success && yyjson_is_obj(body)) {
-            free_threads(c);
-            yyjson_val *arr = yyjson_obj_get(body, "threads");
-            if (yyjson_is_arr(arr)) {
-                size_t n = yyjson_arr_size(arr);
-                c->threads = n ? calloc(n, sizeof(*c->threads)) : NULL;
-                if (c->threads) {
-                    size_t i, max;
-                    yyjson_val *tv;
-                    yyjson_arr_foreach(arr, i, max, tv) {
-                        if (!yyjson_is_obj(tv))
-                            continue;
-                        wsap_dap_thread *t = &c->threads[c->thread_count++];
-                        yyjson_val *id = yyjson_obj_get(tv, "id");
-                        if (yyjson_is_int(id))
-                            t->id = yyjson_get_sint(id);
-                        t->name = dup_json_str(yyjson_obj_get(tv, "name"));
-                    }
-                }
-            }
-        } else if (strcmp(cmd, "stackTrace") == 0 && success && yyjson_is_obj(body)) {
-            free_frames(c);
-            yyjson_val *arr = yyjson_obj_get(body, "stackFrames");
-            if (yyjson_is_arr(arr)) {
-                size_t n = yyjson_arr_size(arr);
-                c->frames = n ? calloc(n, sizeof(*c->frames)) : NULL;
-                if (c->frames) {
-                    size_t i, max;
-                    yyjson_val *fv;
-                    yyjson_arr_foreach(arr, i, max, fv) {
-                        if (!yyjson_is_obj(fv))
-                            continue;
-                        wsap_dap_frame *f = &c->frames[c->frame_count++];
-                        yyjson_val *id = yyjson_obj_get(fv, "id");
-                        if (yyjson_is_int(id))
-                            f->id = yyjson_get_sint(id);
-                        f->name = dup_json_str(yyjson_obj_get(fv, "name"));
-                        yyjson_val *src = yyjson_obj_get(fv, "source");
-                        if (yyjson_is_obj(src))
-                            f->source_path = dup_json_str(yyjson_obj_get(src, "path"));
-                        yyjson_val *ln = yyjson_obj_get(fv, "line");
-                        yyjson_val *col = yyjson_obj_get(fv, "column");
-                        if (yyjson_is_uint(ln))
-                            f->line = (uint32_t)yyjson_get_uint(ln);
-                        if (yyjson_is_uint(col))
-                            f->column = (uint32_t)yyjson_get_uint(col);
-                    }
-                }
-            }
-        } else if (strcmp(cmd, "scopes") == 0 && success && yyjson_is_obj(body)) {
-            free_scopes(c);
-            yyjson_val *arr = yyjson_obj_get(body, "scopes");
-            if (yyjson_is_arr(arr)) {
-                size_t n = yyjson_arr_size(arr);
-                c->scopes = n ? calloc(n, sizeof(*c->scopes)) : NULL;
-                if (c->scopes) {
-                    size_t i, max;
-                    yyjson_val *sv;
-                    yyjson_arr_foreach(arr, i, max, sv) {
-                        if (!yyjson_is_obj(sv))
-                            continue;
-                        wsap_dap_scope *s = &c->scopes[c->scope_count++];
-                        s->name = dup_json_str(yyjson_obj_get(sv, "name"));
-                        yyjson_val *vr = yyjson_obj_get(sv, "variablesReference");
-                        if (yyjson_is_int(vr))
-                            s->variables_ref = yyjson_get_sint(vr);
-                        s->expensive = yyjson_is_true(yyjson_obj_get(sv, "expensive"));
-                    }
-                }
-            }
-        } else if (strcmp(cmd, "variables") == 0 && success && yyjson_is_obj(body)) {
-            free_variables(c);
-            yyjson_val *arr = yyjson_obj_get(body, "variables");
-            if (yyjson_is_arr(arr)) {
-                size_t n = yyjson_arr_size(arr);
-                c->variables = n ? calloc(n, sizeof(*c->variables)) : NULL;
-                if (c->variables) {
-                    size_t i, max;
-                    yyjson_val *vv;
-                    yyjson_arr_foreach(arr, i, max, vv) {
-                        if (!yyjson_is_obj(vv))
-                            continue;
-                        wsap_dap_variable *v = &c->variables[c->variable_count++];
-                        v->name = dup_json_str(yyjson_obj_get(vv, "name"));
-                        v->value = dup_json_str(yyjson_obj_get(vv, "value"));
-                        v->type = dup_json_str(yyjson_obj_get(vv, "type"));
-                        yyjson_val *vr = yyjson_obj_get(vv, "variablesReference");
-                        if (yyjson_is_int(vr))
-                            v->variables_ref = yyjson_get_sint(vr);
-                    }
-                }
-            }
-        } else if (strcmp(cmd, "evaluate") == 0) {
-            char *expr = NULL;
-            if (yyjson_is_int(req_seq)) {
-                int64_t rseq = yyjson_get_sint(req_seq);
-                for (size_t i = 0; i < c->eval_count; i++) {
-                    if (c->evals[i].seq == rseq) {
-                        expr = c->evals[i].expr;
-                        c->evals[i] = c->evals[--c->eval_count];
-                        break;
-                    }
-                }
-            }
-            const char *res = success && yyjson_is_obj(body)
-                ? yyjson_get_str(yyjson_obj_get(body, "result"))
-                : yyjson_get_str(yyjson_obj_get(root, "message"));
-            if (res)
-                push_console(c, success ? "eval" : "stderr", res);
-            if (c->callbacks.on_evaluate)
-                c->callbacks.on_evaluate(expr ? expr : "", res ? res : "",
-                                         !success, c->callbacks.user_data);
-            free(expr);
-        }
-    }
+    if (strcmp(type, "response") == 0) handle_response(c, root);
 
     yyjson_doc_free(doc);
 }
@@ -825,6 +941,13 @@ static const char *find_header_sep(const char *buf, size_t len)
     return NULL;
 }
 
+bool wsap_dap_take_inspector_change(wsap_dap_client *c)
+{
+    if (!c || !c->inspector_changed) return false;
+    c->inspector_changed = false;
+    return true;
+}
+
 int wsap_dap_poll(wsap_dap_client *c)
 {
     if (!c || c->child.out == WSAP_NO_PIPE)
@@ -833,11 +956,27 @@ int wsap_dap_poll(wsap_dap_client *c)
 
     char tmp[8192];
     bool hit_eof = false;
-    for (;;) {
+    int dispatched = 0;
+    for (unsigned i = 0; i < 32 && c->child.err != WSAP_NO_PIPE; ++i) {
+        ssize_t nr = wsap_pipe_read(c->child.err, tmp, sizeof(tmp) - 1);
+        if (nr <= 0) {
+            if (!nr || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+                wsap_pipe_close(&c->child.err);
+            break;
+        }
+        tmp[nr] = '\0';
+        push_console(c, "stderr", tmp);
+        dispatched++;
+    }
+    for (unsigned i = 0; i < 32; ++i) {
         ssize_t nr = wsap_pipe_read(c->child.out, tmp, sizeof(tmp));
         if (nr > 0) {
-            if (!bb_append(&c->in_buf, tmp, (size_t)nr))
-                return -1;
+            if (c->in_buf.len > WSAP_DAP_MAX_MSG_BYTES + sizeof(tmp) ||
+                !bb_append(&c->in_buf, tmp, (size_t)nr)) {
+                launch_failed(c, "Debugger message too large");
+                hit_eof = true;
+                break;
+            }
         } else if (nr == 0) {
             hit_eof = true;
             break;
@@ -852,7 +991,6 @@ int wsap_dap_poll(wsap_dap_client *c)
         }
     }
 
-    int dispatched = 0;
     while (c->in_buf.len > 0) {
         const char *sep = find_header_sep(c->in_buf.data, c->in_buf.len);
         if (!sep)
@@ -871,7 +1009,10 @@ int wsap_dap_poll(wsap_dap_client *c)
         dispatched++;
     }
 
-    if (hit_eof) {
+    if (hit_eof || (c->state == WSAP_DAP_EXITED && c->exit_code == -1)) {
+        if (c->state == WSAP_DAP_STARTING)
+            launch_failed(c, c->python ? "Could not start Python debugging. Check debugpy in the selected interpreter."
+                                       : "The debug adapter closed during startup.");
         close_process(c);
         set_state(c, WSAP_DAP_EXITED);
         return dispatched > 0 ? dispatched : -1;
@@ -879,23 +1020,54 @@ int wsap_dap_poll(wsap_dap_client *c)
     return dispatched;
 }
 
+static bool start(wsap_dap_client *c, const wsap_dap_config *config, bool python)
+{
+    if (!c || !config || !config->adapter || !config->adapter[0]) return false;
+    wsap_dap_config cloned;
+    if (!clone_config(&cloned, config)) return false;
+    if (c->child.in != WSAP_NO_PIPE) wsap_dap_stop(c);
+    else close_process(c);
+    clear_stop(c);
+    c->stopped_thread_id = 0;
+    c->exit_code = 0;
+    c->has_last_launch = false;
+    c->launched_from_config = false;
+    c->python = python;
+    free_config_fields(&c->last_launch);
+    c->last_launch = cloned;
+    struct wsap_spawn spec = { .cwd = cloned.cwd, .errors = WSAP_CAPTURE };
+    if (!wsap_start_tool(&c->child, spec, cloned.adapter,
+                         (const char *const *)cloned.adapter_args, cloned.adapter_arg_count)) {
+        launch_failed(c, "Could not start the debug adapter");
+        return false;
+    }
+    set_state(c, WSAP_DAP_STARTING);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc) {
+        yyjson_mut_val *args = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, args, "clientID", "wsap_editor");
+        yyjson_mut_obj_add_str(doc, args, "adapterID", python ? "python" : "wsap_dap");
+        yyjson_mut_obj_add_str(doc, args, "pathFormat", "path");
+        yyjson_mut_obj_add_bool(doc, args, "linesStartAt1", true);
+        yyjson_mut_obj_add_bool(doc, args, "columnsStartAt1", true);
+        yyjson_mut_obj_add_bool(doc, args, "supportsVariableType", true);
+        c->initialize_seq = send_request(c, "initialize", doc, args);
+    }
+    if (c->initialize_seq <= 0) {
+        close_process(c);
+        launch_failed(c, "Could not initialize the debug adapter");
+        return false;
+    }
+    c->has_last_launch = true;
+    return true;
+}
+
 bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
                     const char *const *adapter_args, size_t adapter_arg_count,
                     const char *program, const char *const *args,
                     size_t arg_count, const char *cwd, int attach_pid)
 {
-    if (!c || !adapter_cmd || !adapter_cmd[0])
-        return false;
-    close_process(c);
-    free_threads(c);
-    free_frames(c);
-    free_scopes(c);
-    free_variables(c);
-    c->stopped_thread_id = 0;
-    c->stop_reason[0] = '\0';
-    c->exit_code = 0;
-
-    wsap_dap_config save = {
+    wsap_dap_config config = {
         .adapter = (char *)adapter_cmd,
         .adapter_args = (char **)adapter_args,
         .adapter_arg_count = adapter_arg_count,
@@ -906,47 +1078,39 @@ bool wsap_dap_start(wsap_dap_client *c, const char *adapter_cmd,
         .cwd = (char *)cwd,
         .attach_pid = attach_pid,
     };
-    wsap_dap_config cloned;
-    if (!clone_config(&cloned, &save))
-        return false;
-    free_config_fields(&c->last_launch);
-    c->last_launch = cloned;
-    c->has_last_launch = false;
-    c->launched_from_config = false;
+    return start(c, &config, false);
+}
 
-    if (!wsap_start_tool(&c->child, (struct wsap_spawn){.cwd = cwd},
-                         adapter_cmd, adapter_args, adapter_arg_count))
-        return false;
-    c->pending_launch = true;
-    set_state(c, WSAP_DAP_STARTING);
+bool wsap_dap_start_python(wsap_dap_client *c, const char *interpreter,
+                           const char *program, const char *cwd)
+{
+    if (!program || !*program || !cwd || !*cwd) return false;
+    char *args[] = { "-Xfrozen_modules=off", "-m", "debugpy.adapter" };
+    wsap_dap_config config = {
+        .adapter = (char *)interpreter, .adapter_args = args,
+        .adapter_arg_count = sizeof(args) / sizeof(args[0]),
+        .program = (char *)program, .cwd = (char *)cwd,
+    };
+    return start(c, &config, true);
+}
 
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    yyjson_mut_val *iargs = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_str(mdoc, iargs, "clientID", "wsap_editor");
-    yyjson_mut_obj_add_str(mdoc, iargs, "adapterID", "wsap_dap");
-    yyjson_mut_obj_add_bool(mdoc, iargs, "linesStartAt1", true);
-    yyjson_mut_obj_add_bool(mdoc, iargs, "columnsStartAt1", true);
-    yyjson_mut_obj_add_bool(mdoc, iargs, "supportsVariableType", true);
-    c->has_last_launch = send_request(c, "initialize", mdoc, iargs) > 0;
-    return c->has_last_launch;
+const wsap_dap_config *wsap_dap_python_launch(const wsap_dap_client *c)
+{
+    return c && c->has_last_launch && c->python ? &c->last_launch : NULL;
 }
 
 bool wsap_dap_start_config(wsap_dap_client *c, size_t index)
 {
     const wsap_dap_config *cfg = wsap_dap_config_get(c, index);
-    if (!cfg || !wsap_dap_start(c, cfg->adapter, (const char *const *)cfg->adapter_args,
-                                cfg->adapter_arg_count, cfg->program, (const char *const *)cfg->args,
-                                cfg->arg_count, cfg->cwd, cfg->attach_pid)) return false;
+    if (!start(c, cfg, false)) return false;
     c->launched_from_config = true;
     return true;
 }
 
 bool wsap_dap_set_breakpoints(wsap_dap_client *c, const char *file,
-                              const uint32_t *lines, size_t count)
+                              const struct wsap_breakpoints *points)
 {
-    if (!c || !file)
+    if (!c || !file || !*file || !points || !c->configuring || c->state == WSAP_DAP_EXITED)
         return false;
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
     if (!mdoc)
@@ -956,25 +1120,33 @@ bool wsap_dap_set_breakpoints(wsap_dap_client *c, const char *file,
     yyjson_mut_obj_add_strcpy(mdoc, src, "path", file);
     yyjson_mut_obj_add_val(mdoc, args, "source", src);
     yyjson_mut_val *bps = yyjson_mut_arr(mdoc);
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < points->count; i++) {
+        const struct wsap_breakpoint *point = &points->items[i];
+        if (!point->enabled) continue;
         yyjson_mut_val *bp = yyjson_mut_obj(mdoc);
-        yyjson_mut_obj_add_uint(mdoc, bp, "line", lines[i]);
+        yyjson_mut_obj_add_uint(mdoc, bp, "line", (uint64_t)point->line + 1u);
+        if (point->condition[0]) yyjson_mut_obj_add_str(mdoc, bp, "condition", point->condition);
+        if (point->log_message[0]) yyjson_mut_obj_add_str(mdoc, bp, "logMessage", point->log_message);
         yyjson_mut_arr_add_val(bps, bp);
     }
     yyjson_mut_obj_add_val(mdoc, args, "breakpoints", bps);
-    return send_request(c, "setBreakpoints", mdoc, args) > 0;
+    if (send_request(c, "setBreakpoints", mdoc, args) <= 0) return false;
+    if (!c->configured) c->pending_breakpoints++;
+    return true;
 }
 
 static bool send_thread_cmd(wsap_dap_client *c, const char *cmd)
 {
-    if (!c)
+    bool pause = !strcmp(cmd, "pause");
+    if (!c || c->resume_seq || c->state != (pause ? WSAP_DAP_RUNNING : WSAP_DAP_STOPPED))
         return false;
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
+    if (!mdoc) return false;
     yyjson_mut_val *args = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_int(mdoc, args, "threadId", c->stopped_thread_id);
-    return send_request(c, cmd, mdoc, args) > 0;
+    int64_t seq = send_request(c, cmd, mdoc, args);
+    if (!pause && seq > 0) c->resume_seq = seq;
+    return seq > 0;
 }
 
 bool wsap_dap_continue(wsap_dap_client *c) { return send_thread_cmd(c, "continue"); }
@@ -992,7 +1164,11 @@ bool wsap_dap_stop(wsap_dap_client *c)
         if (mdoc) {
             yyjson_mut_val *args = yyjson_mut_obj(mdoc);
             yyjson_mut_obj_add_bool(mdoc, args, "terminateDebuggee", true);
-            (void)send_request(c, "disconnect", mdoc, args);
+            if (send_request(c, "disconnect", mdoc, args) > 0 && c->state != WSAP_DAP_EXITED) {
+                /* The adapter needs time to deliver termination to its debuggee. */
+                wsap_pipe_close(&c->child.in);
+                wsap_process_wait(&c->child, 150);
+            }
         }
     }
     close_process(c);
@@ -1025,92 +1201,115 @@ bool wsap_dap_rerun(wsap_dap_client *c)
         }
         return false;
     }
-    wsap_dap_config copy;
-    if (!clone_config(&copy, &c->last_launch))
-        return false;
-    (void)wsap_dap_stop(c);
-    bool ok = wsap_dap_start(c, copy.adapter,
-                             (const char *const *)copy.adapter_args,
-                             copy.adapter_arg_count,
-                             copy.program,
-                             (const char *const *)copy.args,
-                             copy.arg_count,
-                             copy.cwd, copy.attach_pid);
-    free_config_fields(&copy);
-    return ok;
+    return start(c, &c->last_launch, c->python);
+}
+
+static int64_t evaluate(wsap_dap_client *c, const char *expr, int64_t frame_id)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return -1;
+    yyjson_mut_val *args = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, args, "expression", expr);
+    yyjson_mut_obj_add_str(doc, args, "context", "watch");
+    if (frame_id >= 0) yyjson_mut_obj_add_int(doc, args, "frameId", frame_id);
+    return send_request(c, "evaluate", doc, args);
 }
 
 bool wsap_dap_evaluate(wsap_dap_client *c, const char *expr, int64_t frame_id)
 {
-    if (!c || !expr || !expr[0])
-        return false;
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    yyjson_mut_val *args = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_strcpy(mdoc, args, "expression", expr);
-    yyjson_mut_obj_add_str(mdoc, args, "context", "watch");
-    if (frame_id >= 0)
-        yyjson_mut_obj_add_int(mdoc, args, "frameId", frame_id);
-    int64_t seq = send_request(c, "evaluate", mdoc, args);
-    if (seq < 0)
-        return false;
+    if (!c || !expr || !*expr || c->state != WSAP_DAP_STOPPED) return false;
     if (c->eval_count == c->eval_cap) {
         size_t ncap = c->eval_cap ? c->eval_cap * 2 : 16;
         pending_eval *next = realloc(c->evals, ncap * sizeof(*next));
-        if (next) {
-            c->evals = next;
-            c->eval_cap = ncap;
-        }
+        if (!next) return false;
+        c->evals = next;
+        c->eval_cap = ncap;
     }
-    if (c->eval_count < c->eval_cap) {
-        c->evals[c->eval_count].seq = seq;
-        c->evals[c->eval_count].expr = dup_str(expr);
-        c->eval_count++;
+    char *copy = dup_str(expr);
+    if (!copy) return false;
+    int64_t seq = evaluate(c, expr, frame_id);
+    if (seq <= 0) {
+        free(copy);
+        return false;
     }
+    c->evals[c->eval_count++] = (pending_eval){seq, copy};
     return true;
 }
 
 bool wsap_dap_request_threads(wsap_dap_client *c)
 {
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    return mdoc && send_request(c, "threads", mdoc, NULL) > 0;
+    if (!c || (c->state != WSAP_DAP_STOPPED && c->state != WSAP_DAP_RUNNING)) return false;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
+    c->threads_seq = send_request(c, "threads", doc, NULL);
+    return c->threads_seq > 0;
+}
+
+static int64_t request_ref(wsap_dap_client *c, const char *cmd, const char *key, int64_t id)
+{
+    if (!c || c->state != WSAP_DAP_STOPPED || id < 0) return -1;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return -1;
+    yyjson_mut_val *args = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_int(doc, args, key, id);
+    return send_request(c, cmd, doc, args);
 }
 
 bool wsap_dap_request_stack(wsap_dap_client *c, int64_t thread_id)
 {
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    yyjson_mut_val *args = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_int(mdoc, args, "threadId", thread_id);
-    return send_request(c, "stackTrace", mdoc, args) > 0;
+    int64_t seq = request_ref(c, "stackTrace", "threadId", thread_id);
+    if (seq <= 0) return false;
+    c->stack_seq = seq;
+    c->stopped_thread_id = thread_id;
+    free_frames(c);
+    clear_frame(c);
+    return true;
 }
 
 bool wsap_dap_request_scopes(wsap_dap_client *c, int64_t frame_id)
 {
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    yyjson_mut_val *args = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_int(mdoc, args, "frameId", frame_id);
-    return send_request(c, "scopes", mdoc, args) > 0;
+    int64_t seq = request_ref(c, "scopes", "frameId", frame_id);
+    if (seq <= 0) return false;
+    clear_frame(c);
+    c->frame_id = frame_id;
+    c->scopes_seq = seq;
+    for (size_t i = 0; i < c->watch_count; i++)
+        c->watches[i].seq = evaluate(c, c->watches[i].expr, frame_id);
+    if (c->callbacks.on_frame) {
+        for (size_t i = 0; i < c->frame_count; i++) {
+            if (c->frames[i].id != frame_id) continue;
+            c->callbacks.on_frame(&c->frames[i], c->callbacks.user_data);
+            break;
+        }
+    }
+    return true;
 }
 
 bool wsap_dap_request_variables(wsap_dap_client *c, int64_t variables_ref)
 {
-    yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
-    if (!mdoc)
-        return false;
-    yyjson_mut_val *args = yyjson_mut_obj(mdoc);
-    yyjson_mut_obj_add_int(mdoc, args, "variablesReference", variables_ref);
-    return send_request(c, "variables", mdoc, args) > 0;
+    if (variables_ref <= 0) return false;
+    int64_t seq = request_ref(c, "variables", "variablesReference", variables_ref);
+    if (seq <= 0) return false;
+    clear_scope(c);
+    c->variables_seq = seq;
+    c->variables_ref = variables_ref;
+    return true;
+}
+
+int64_t wsap_dap_frame_id(const wsap_dap_client *c)
+{
+    return c ? c->frame_id : -1;
+}
+
+int64_t wsap_dap_variables_ref(const wsap_dap_client *c)
+{
+    return c ? c->variables_ref : 0;
 }
 
 bool wsap_dap_set_variable(wsap_dap_client *c, int64_t variables_ref,
                            const char *name, const char *value)
 {
-    if (!c || !name || !value)
+    if (!c || !name || !value || variables_ref <= 0 || variables_ref != c->variables_ref)
         return false;
     yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
     if (!mdoc)
@@ -1119,7 +1318,8 @@ bool wsap_dap_set_variable(wsap_dap_client *c, int64_t variables_ref,
     yyjson_mut_obj_add_int(mdoc, args, "variablesReference", variables_ref);
     yyjson_mut_obj_add_strcpy(mdoc, args, "name", name);
     yyjson_mut_obj_add_strcpy(mdoc, args, "value", value);
-    return send_request(c, "setVariable", mdoc, args) > 0;
+    c->set_variable_seq = send_request(c, "setVariable", mdoc, args);
+    return c->set_variable_seq > 0;
 }
 
 bool wsap_dap_add_watch(wsap_dap_client *c, const char *expr)
@@ -1128,7 +1328,7 @@ bool wsap_dap_add_watch(wsap_dap_client *c, const char *expr)
         return false;
     if (c->watch_count == c->watch_cap) {
         size_t ncap = c->watch_cap ? c->watch_cap * 2 : 8;
-        char **next = realloc(c->watches, ncap * sizeof(*next));
+        watch *next = realloc(c->watches, ncap * sizeof(*next));
         if (!next)
             return false;
         c->watches = next;
@@ -1137,7 +1337,9 @@ bool wsap_dap_add_watch(wsap_dap_client *c, const char *expr)
     char *copy = dup_str(expr);
     if (!copy)
         return false;
-    c->watches[c->watch_count++] = copy;
+    watch *w = &c->watches[c->watch_count++];
+    *w = (watch){ .expr = copy };
+    if (c->frame_id >= 0) w->seq = evaluate(c, copy, c->frame_id);
     return true;
 }
 
@@ -1145,7 +1347,8 @@ bool wsap_dap_remove_watch(wsap_dap_client *c, size_t index)
 {
     if (!c || index >= c->watch_count)
         return false;
-    free(c->watches[index]);
+    free(c->watches[index].expr);
+    free(c->watches[index].result);
     if (index + 1 < c->watch_count) {
         memmove(&c->watches[index], &c->watches[index + 1],
                 (c->watch_count - index - 1) * sizeof(c->watches[0]));
@@ -1163,7 +1366,12 @@ const char *wsap_dap_watch_get(const wsap_dap_client *c, size_t index)
 {
     if (!c || index >= c->watch_count)
         return NULL;
-    return c->watches[index];
+    return c->watches[index].expr;
+}
+
+const char *wsap_dap_watch_result(const wsap_dap_client *c, size_t index)
+{
+    return c && index < c->watch_count ? c->watches[index].result : NULL;
 }
 
 size_t wsap_dap_console_count(const wsap_dap_client *c)

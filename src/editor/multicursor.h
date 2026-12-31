@@ -58,6 +58,7 @@ struct wsap_breakpoint {
     uint32_t line;
     bool enabled;
     char log_message[256];
+    char condition[256];
 };
 
 /* Sorted collection of breakpoints for a single document. */
@@ -675,6 +676,11 @@ bool wsap_breakpoints_set_enabled(struct wsap_breakpoints *bp, uint32_t line,
  * to fit the entry buffer. Returns false if no breakpoint exists on line. */
 bool wsap_breakpoints_set_log(struct wsap_breakpoints *bp, uint32_t line,
                               const char *msg);
+
+/* Sets the condition on an existing breakpoint. NULL clears the condition.
+ * Returns false if the expression does not fit or the breakpoint is absent. */
+bool wsap_breakpoints_set_condition(struct wsap_breakpoints *bp, uint32_t line,
+                                    const char *condition);
 
 /* Returns a borrowed pointer to the breakpoint on line, or NULL if absent. */
 const struct wsap_breakpoint *wsap_breakpoints_find(

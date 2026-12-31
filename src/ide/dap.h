@@ -69,8 +69,17 @@ typedef void (*wsap_dap_output_cb)(const char *category, const char *text,
 typedef void (*wsap_dap_evaluate_cb)(const char *expr, const char *result,
                                      bool failed, void *user_data);
 
+/* Submit the current document breakpoints when the adapter accepts them. */
+typedef void (*wsap_dap_configure_cb)(void *user_data);
+
+/* Receives the selected frame when the client starts loading its scopes.
+ * The frame remains valid for the duration of the call. */
+typedef void (*wsap_dap_frame_cb)(const wsap_dap_frame *frame, void *user_data);
+
 /* Event callbacks attached to a DAP client. */
 typedef struct wsap_dap_callbacks {
+    wsap_dap_configure_cb on_configure;
+    wsap_dap_frame_cb on_frame;
     wsap_dap_state_cb on_state_change;
     wsap_dap_output_cb on_output;
     wsap_dap_evaluate_cb on_evaluate;
@@ -124,9 +133,16 @@ wsap_dap_state wsap_dap_get_state(const wsap_dap_client *client);
  * -1 when no adapter process is running. */
 int wsap_dap_poll_fd(const wsap_dap_client *client);
 
+/* Returns the adapter's diagnostic stream descriptor or -1 when closed. */
+int wsap_dap_error_fd(const wsap_dap_client *client);
+
 /* Returns true while client holds output that the adapter pipe did not take yet.
  * wsap_dap_poll() writes it. */
 bool wsap_dap_has_queued_output(const wsap_dap_client *client);
+
+/* Returns and clears the flag for changes to debugger controls and data.
+ * Console output alone leaves the inspector untouched. */
+bool wsap_dap_take_inspector_change(wsap_dap_client *client);
 
 /* Flushes queued writes, reads available adapter output, parses complete
  * Content-Length framed messages, and updates session state, console output,
@@ -136,16 +152,28 @@ int wsap_dap_poll(wsap_dap_client *client);
 
 /* Spawns adapter_cmd with optional adapter_args, sends initialize, and prepares
  * a launch (when attach_pid <= 0) or attach (when attach_pid > 0) request for
- * dispatch once the adapter emits its initialized event. Parameters are copied
+ * dispatch on a successful initialize response. Parameters are copied
  * so wsap_dap_rerun can replay the session. Returns true on spawn success. */
 bool wsap_dap_start(wsap_dap_client *client, const char *adapter_cmd,
                     const char *const *adapter_args, size_t adapter_arg_count,
                     const char *program, const char *const *args,
                     size_t arg_count, const char *cwd, int attach_pid);
 
-/* Sends setBreakpoints for file with count 1-based line numbers. */
+/* Starts debugpy with the selected interpreter as both adapter and debuggee.
+ * The caller must check project trust before starting or restarting Python. */
+bool wsap_dap_start_python(wsap_dap_client *client, const char *interpreter,
+                           const char *program, const char *cwd);
+
+/* Returns the last direct Python launch, or NULL for other launch types. */
+const wsap_dap_config *wsap_dap_python_launch(const wsap_dap_client *client);
+
+/* Source breakpoints owned by an editor document. */
+struct wsap_breakpoints;
+
+/* Replaces the adapter's breakpoints for file with the enabled entries.
+ * Returns false until configuration starts or if queueing fails. */
 bool wsap_dap_set_breakpoints(wsap_dap_client *client, const char *file,
-                              const uint32_t *lines, size_t count);
+                              const struct wsap_breakpoints *points);
 
 /* Sends the continue request for the stopped thread. */
 bool wsap_dap_continue(wsap_dap_client *client);
@@ -202,6 +230,9 @@ size_t wsap_dap_watch_count(const wsap_dap_client *client);
 /* Returns the borrowed watch expression at index, or NULL out of bounds. */
 const char *wsap_dap_watch_get(const wsap_dap_client *client, size_t index);
 
+/* Returns the borrowed watch result for the selected frame, or NULL if pending. */
+const char *wsap_dap_watch_result(const wsap_dap_client *client, size_t index);
+
 /* Returns the number of lines retained in the console output ring buffer. */
 size_t wsap_dap_console_count(const wsap_dap_client *client);
 
@@ -225,7 +256,13 @@ const wsap_dap_scope *wsap_dap_scopes(const wsap_dap_client *client,
 const wsap_dap_variable *wsap_dap_variables(const wsap_dap_client *client,
                                             size_t *out_count);
 
-/* Returns the thread ID from the most recent stopped event, or 0 if unset. */
+/* Returns the current frame ID or -1 while no frame is selected. */
+int64_t wsap_dap_frame_id(const wsap_dap_client *client);
+
+/* Returns the reference for the displayed variables, or zero if unavailable. */
+int64_t wsap_dap_variables_ref(const wsap_dap_client *client);
+
+/* Returns the active thread ID or zero if unset. */
 int64_t wsap_dap_stopped_thread_id(const wsap_dap_client *client);
 
 /* Returns the reason string from the most recent stopped event, or "". */
