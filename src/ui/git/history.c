@@ -91,10 +91,10 @@ wsap_history_state wsap_history_list_request(wsap_ide *ide, const char *path,
     *count = 0;
     const char *root = wsap_git_workdir(ide->git);
     if (!root) return WSAP_HISTORY_ERROR;
-    char head[65];
+    char head[65] = {0};
     struct wsap_history_list *list = ide->history_list;
     bool has_head = wsap_git_head_id(ide->git, head);
-    if (same_head(list, root, head) &&
+    if (has_head && same_head(list, root, head) &&
         !strcmp(path ? path : "", list->path ? list->path : "")) {
         if (!atomic_load(&list->ready)) return WSAP_HISTORY_LOADING;
         list->applied = true;

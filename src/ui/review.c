@@ -58,6 +58,7 @@ static void select_entry(wui_tk_button *button, void *ud)
 static void page_button(struct wsap_review *review, const char *text, size_t target)
 {
     wui_tk_button *button = wui_tk_button_new(review->list, text);
+    if (!button) return;
     wui_tk_widget *widget = wui_tk_button_widget(button);
     wui_tk_widget_set_class(widget, "ide-row ide-row-muted");
     widget->userdata = (void *)(uintptr_t)target;
@@ -72,18 +73,21 @@ static void fill_list(struct wsap_review *review)
     size_t end = start + REVIEW_PAGE;
     if (end > source->count) end = source->count;
     wsap_ui_clear_children(review->list);
+    memset(review->buttons, 0, sizeof(review->buttons));
     if (start) page_button(review, "Previous page", start - 1);
     for (size_t i = start; i < end; ++i) {
         char label[PATH_MAX + 96];
         source->describe(source->data, i, label, sizeof(label));
         wui_tk_widget *slot = wui_tk_stack_new(review->list);
+        if (!slot) continue;
         wui_tk_widget_set_class(slot, "ide-review-row");
-        wui_tk_label *caption;
+        wui_tk_label *caption = NULL;
         wui_tk_button *button = wsap_icon_label_button(ide->icon_cache, slot, source->icon,
                                                        ide->theme->accent, label, label, &caption);
+        if (!button) continue;
         wui_tk_widget *target = wui_tk_button_widget(button);
         wui_tk_widget_set_class(target, i == source->selected ? "ide-row active" : "ide-row");
-        wui_tk_widget_set_class(wui_tk_label_widget(caption), "ide-review-name");
+        if (caption) wui_tk_widget_set_class(wui_tk_label_widget(caption), "ide-review-name");
         target->userdata = (void *)(uintptr_t)i;
         wui_tk_button_on_click(button, select_entry, review);
         review->buttons[i - start] = target;
@@ -93,6 +97,7 @@ static void fill_list(struct wsap_review *review)
 
 void wsap_review_move(struct wsap_review *review, int delta, int edge)
 {
+    if (!review || !review->source.count) return;
     size_t old = review->source.selected, last = review->source.count - 1;
     int64_t next = (int64_t)old + delta;
     size_t index = edge < 0 ? 0 : edge > 0 ? last :
@@ -106,10 +111,13 @@ void wsap_review_move(struct wsap_review *review, int delta, int edge)
     if (old / REVIEW_PAGE != index / REVIEW_PAGE) {
         fill_list(review);
     } else {
-        wui_tk_widget_set_class(review->buttons[old % REVIEW_PAGE], "ide-row");
-        wui_tk_widget_set_class(review->buttons[index % REVIEW_PAGE], "ide-row active");
+        if (review->buttons[old % REVIEW_PAGE])
+            wui_tk_widget_set_class(review->buttons[old % REVIEW_PAGE], "ide-row");
+        if (review->buttons[index % REVIEW_PAGE])
+            wui_tk_widget_set_class(review->buttons[index % REVIEW_PAGE], "ide-row active");
     }
-    wui_tk_widget_scroll_into_view(review->buttons[index % REVIEW_PAGE]);
+    if (review->buttons[index % REVIEW_PAGE])
+        wui_tk_widget_scroll_into_view(review->buttons[index % REVIEW_PAGE]);
 }
 
 void wsap_review_detach(struct wsap_review *review)
@@ -130,8 +138,8 @@ void wsap_review_finish(struct wsap_review *review, bool apply)
     wsap_review_detach(review);
     wsap_diff_view_destroy(review->diff);
     if (review->root) wui_tk_widget_destroy(review->root);
-    if (apply) review->source.apply(review->source.data, review->source.selected);
-    review->source.destroy(review->source.data);
+    if (apply && review->source.apply) review->source.apply(review->source.data, review->source.selected);
+    if (review->source.destroy) review->source.destroy(review->source.data);
     free(review);
 }
 
@@ -140,7 +148,7 @@ bool wsap_review_open(wsap_ide *ide, const char *title, const char *message,
 {
     struct wsap_review *review = calloc(1, sizeof(*review));
     if (!review) {
-        source.destroy(source.data);
+        if (source.destroy) source.destroy(source.data);
         return false;
     }
     review->source = source;

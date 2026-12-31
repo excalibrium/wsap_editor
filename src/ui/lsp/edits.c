@@ -59,7 +59,7 @@ struct editor_replacement *wsap_lsp_plan_edits(const struct editor_text *text,
                                                const wsap_lsp_text_edit *edits, size_t count,
                                                size_t *used, uint64_t *completion_caret)
 {
-    if (!text || !edits || !count) return NULL;
+    if (!text || !edits || !count || !used) return NULL;
     const wsap_lsp_text_edit **order = calloc(count, sizeof(*order));
     struct editor_replacement *items = calloc(count, sizeof(*items));
     if (!order || !items) goto fail;
@@ -178,11 +178,19 @@ static grouped_file_edits *group_workspace_edit(const wsap_lsp_workspace_edit *w
         } else {
             free(path);
         }
+        if (ent->edit_count > SIZE_MAX - g->count) {
+            (*failed)++;
+            continue;
+        }
         size_t need = g->count + ent->edit_count;
         if (need > g->cap) {
+            if (need > SIZE_MAX / sizeof(*g->edits)) {
+                (*failed)++;
+                continue;
+            }
             size_t ncap = g->cap ? g->cap : 8u;
             while (ncap < need) {
-                ncap *= 2u;
+                ncap = ncap > SIZE_MAX / 2u ? need : ncap * 2u;
             }
             wsap_lsp_text_edit *grown = realloc(g->edits, ncap * sizeof(*grown));
             if (!grown) {
@@ -229,6 +237,7 @@ static bool propose(struct proposed_edit *edit, const grouped_file_edits *group,
     size_t after_len = (size_t)size;
     for (size_t i = 0; i < edit->count; ++i) {
         const struct editor_replacement *item = &edit->items[i];
+        if (item->remove > after_len) return false;
         after_len -= item->remove;
         if (item->length >= SIZE_MAX - after_len) return false;
         after_len += item->length;
@@ -289,10 +298,13 @@ static bool preview_file_edits(wsap_ide *ide, const wsap_editor_view *active, co
 void wsap_preview_code_action(wsap_ide *ide, const wsap_editor_view *ev,
                               const wsap_lsp_workspace_edit *edit, struct wsap_change_preview *out)
 {
+    if (!ide || !ev || !edit || !out) return;
     size_t count = 0u, failed = 0u;
     grouped_file_edits *groups = edit->entry_count ? group_workspace_edit(edit, &count, &failed) : NULL;
     if (!count) {
-        wsap_change_preview_add_row(out, WSAP_ROW_NOTE, "The language server sent no changes to preview.");
+        wsap_change_preview_add_row(out, WSAP_ROW_NOTE,
+            failed ? "Cannot preview the requested changes."
+                   : "The language server sent no changes to preview.");
     }
     for (size_t i = 0u; i < count; i++) {
         if (i == WSAP_PREVIEW_FILE_LIMIT) {
@@ -543,7 +555,8 @@ void wsap_review_rename(wsap_ide *ide, const wsap_editor_view *source,
                         const wsap_lsp_workspace_edit *edit)
 {
     wsap_tab *tab = wsap_ide_active_tab(ide);
-    if (!tab || !source || tab->editor != source || ide->modal_kind != WSAP_MODAL_NONE) return;
+    if (!tab || !source || !source->doc || !edit || tab->editor != source ||
+        ide->modal_kind != WSAP_MODAL_NONE) return;
     if (!edit->entry_count) {
         wsap_ide_show_toast(ide, "No occurrences to rename", NULL);
         return;
