@@ -6,6 +6,8 @@ Click the search field in the title bar to open the picker. Choose Files, Recent
 
 | Shortcut (macOS / Linux and Windows) | Action |
 |---|---|
+| `Ctrl+-` / `Alt+Left` | Go Back |
+| `Ctrl+_` / `Alt+Right` | Go Forward |
 | `Cmd+F` / `Ctrl+F` | Focus Find in the active pane |
 | `Cmd+Shift+F` / `Ctrl+Shift+F` | Focus the project search query in Search |
 | `Cmd+Shift+H` / `Ctrl+Shift+H` | Open project search with Replace visible |

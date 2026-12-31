@@ -484,6 +484,13 @@
     },
   },
   {
+    "context": "Pane && !Terminal",
+    "bindings": {
+      "alt-left": "pane::GoBack",
+      "alt-right": "pane::GoForward",
+    },
+  },
+  {
     "context": "Pane",
     "bindings": {
       "alt-1": ["pane::ActivateItem", 0],
@@ -510,9 +517,7 @@
       "ctrl-k w": ["pane::CloseAllItems", { "close_pinned": false }],
       "ctrl-k ctrl-w": "workspace::CloseAllItemsAndPanes",
       "back": "pane::GoBack",
-      "ctrl-alt--": "pane::GoBack",
       "forward": "pane::GoForward",
-      "ctrl-alt-_": "pane::GoForward",
       "ctrl-alt-g": "search::SelectNextMatch",
       "f3": "search::SelectNextMatch",
       "ctrl-alt-shift-g": "search::SelectPreviousMatch",
