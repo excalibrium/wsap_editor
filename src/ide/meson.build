@@ -12,6 +12,7 @@ ide_src = files(
     'checker.c',
     'project.c',
     'python.c',
+    'pytest.c',
     'rich_text.c',
     'search.c',
     'settings.c',
@@ -49,9 +50,16 @@ editor_shortcuts_header = custom_target(
     command: embed_text + ['WSAP_EDITOR_SHORTCUTS', '@INPUT@', '@OUTPUT@'],
 )
 
+pytest_header = custom_target(
+    'wsap-editor-pytest-runner',
+    input: 'pytest_runner.py',
+    output: 'pytest_runner.h',
+    command: embed_text + ['WSAP_PYTEST_RUNNER', '@INPUT@', '@OUTPUT@'],
+)
+
 ide_lib = static_library(
     'wsap-editor-ide',
-    ide_src + [keymap_header, editor_shortcuts_header],
+    ide_src + [keymap_header, editor_shortcuts_header, pytest_header],
     override_options: use_lunasvg ? ['cpp_std=c++17', 'cpp_eh=sc'] : [],
     c_args: ['-DWSAP_DEFAULT_KEYMAP_FILE="' + default_keymap + '"'],
     include_directories: inc,
