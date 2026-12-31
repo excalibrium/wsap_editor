@@ -29,39 +29,7 @@
 #endif
 #include "ide/settings.h"
 #include "../test_support.h"
-
-static bool read_frame(FILE *in, char **out_body, size_t *out_len)
-{
-    size_t content_len = 0u;
-    char line[512];
-    for (;;) {
-        if (!fgets(line, sizeof(line), in)) return false;
-        if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0) break;
-        if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            content_len = (size_t)strtoul(line + 15, NULL, 10);
-        }
-    }
-    if (content_len == 0u) return false;
-    char *body = malloc(content_len + 1u);
-    if (!body) return false;
-    size_t got = fread(body, 1u, content_len, in);
-    if (got != content_len) {
-        free(body);
-        return false;
-    }
-    body[got] = '\0';
-    *out_body = body;
-    *out_len = got;
-    return true;
-}
-
-static void write_frame(FILE *out, const char *body)
-{
-    size_t len = strlen(body);
-    fprintf(out, "Content-Length: %zu\r\n\r\n", len);
-    fwrite(body, 1u, len, out);
-    fflush(out);
-}
+#include "../test_frame.h"
 
 static const char *json_method(const char *body)
 {

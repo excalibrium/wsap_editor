@@ -24,6 +24,7 @@
 #include "ui/modals.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
+#include "../test_frame.h"
 
 static void set_modal_query(wsap_ide *ide, const char *text)
 {
@@ -241,43 +242,11 @@ static void test_background_blame(const char *root)
 }
 #endif
 
-static bool read_frame(FILE *in, char **out_body)
-{
-    size_t content_len = 0u;
-    char line[512];
-    for (;;) {
-        if (!fgets(line, sizeof(line), in)) return false;
-        if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0) break;
-        if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            content_len = (size_t)strtoul(line + 15, NULL, 10);
-        }
-    }
-    if (content_len == 0u) return false;
-    char *body = malloc(content_len + 1u);
-    if (!body) return false;
-    size_t got = fread(body, 1u, content_len, in);
-    if (got != content_len) {
-        free(body);
-        return false;
-    }
-    body[got] = '\0';
-    *out_body = body;
-    return true;
-}
-
-static void write_frame(FILE *out, const char *body)
-{
-    size_t len = strlen(body);
-    fprintf(out, "Content-Length: %zu\r\n\r\n", len);
-    fwrite(body, 1u, len, out);
-    fflush(out);
-}
-
 static int fake_lsp_server(int argc, char **argv)
 {
     const char *mode = argc > 2 ? argv[2] : "format";
     char *body = NULL;
-    while (read_frame(stdin, &body)) {
+    while (read_frame(stdin, &body, NULL)) {
         const char *id_pos = strstr(body, "\"id\":");
         long long id = id_pos ? strtoll(id_pos + 5, NULL, 10) : -1;
         if (strstr(body, "\"method\":\"initialize\"")) {
