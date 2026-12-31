@@ -173,14 +173,14 @@ To debug a program that needs arguments, such as a web server, describe it in `.
 ]
 ```
 
-Press `F4` or select "Debug → Start Debugging" to start the first configuration. Save changed files first. The editor reads the configurations when it opens or trusts a project, so reopen the project after you edit them.
+Press `F4` or select "Debug → Start Debugging" to start the first configuration. Save changed files first, including `debug.json`: the editor reads it again for each start.
 
 | Key | Behavior |
 |---|---|
 | `cwd` | Sets the working directory. The default is the project root. |
 | `env` | Adds environment variables to those of the editor. `null` removes a variable. |
 
-On macOS and Linux, the debugger attaches to each Python process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one. On Windows, the debugger attaches only to the first process, so add `--noreload` to the arguments of `runserver`.
+The debugger attaches to each Python process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one.
 
 ## Code intelligence and previews
 

@@ -1946,6 +1946,45 @@ static void test_settings_switch_callback_without_action_handler(void)
     wsap_ide_destroy(&ide);
 }
 
+/* path is the only debug configuration file of a trusted root. */
+static void check_debug_config_reload(wsap_ide *ide, const char *path, const char *reader)
+{
+    char config[256];
+    snprintf(config, sizeof(config), "[{\"label\":\"Server\",\"adapter\":\"%s\",\"program\":\"alpha\"}]", reader);
+    test_write_string(path, config);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_START, NULL));
+    assert(wsap_dap_config_count(ide->dap) == 1);
+    assert(!strcmp(wsap_dap_config_get(ide->dap, 0)->label, "Server"));
+    wsap_modals_close(ide);
+
+    assert(wsap_dap_start_config(ide->dap, 0));
+    snprintf(config, sizeof(config), "[{\"label\":\"Other\",\"adapter\":\"none\",\"program\":\"\"},{\"label\":\"Server\","
+             "\"adapter\":\"%s\",\"program\":\"alpha\",\"env\":{\"MODE\":\"dev\"}}]", reader);
+    test_write_string(path, config);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_RERUN_SESSION, NULL));
+    assert(!strcmp(ide->toast_text, "Restarted debug session"));
+    assert(wsap_dap_get_state(ide->dap) == WSAP_DAP_STARTING);
+    assert(!strcmp(wsap_dap_config_get(ide->dap, 1)->env[0].value, "dev"));
+
+    /* A typing error is reported and leaves the running session alone. */
+    test_write_string(path, "[\n  {\"label\": }\n]");
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_START, NULL));
+    assert(strstr(ide->toast_text, "debug.json, line 2: "));
+    assert(ide->modal_kind == WSAP_MODAL_NONE && wsap_dap_get_state(ide->dap) == WSAP_DAP_STARTING);
+    test_write_string(path, "3");
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_RERUN_SESSION, NULL));
+    assert(strstr(ide->toast_text, "expected a list") && wsap_dap_get_state(ide->dap) == WSAP_DAP_STARTING);
+    assert(wsap_dap_stop(ide->dap));
+
+    test_write_string(path, config);
+    wsap_modals_open(ide, WSAP_MODAL_DEBUG_SESSIONS);
+    assert(ide->picker_count == 2);
+    assert(!remove(path));
+    wsap_modals_open(ide, WSAP_MODAL_DEBUG_SESSIONS);
+    assert(ide->modal_kind == WSAP_MODAL_DEBUG_SESSIONS && !ide->picker_count);
+    wsap_modals_close(ide);
+}
+
 static void test_project_config_lifetime(const char *root)
 {
 #ifdef _WIN32
@@ -1994,6 +2033,11 @@ static void test_project_config_lifetime(const char *root)
     assert(!strcmp(ide.tasks.items[0].cwd, wsap_project_root_path(ide.project, 0)));
     assert(!strcmp(wsap_dap_config_get(ide.dap, 0)->label, "Debug Alpha"));
     assert(!strcmp(wsap_dap_config_get(ide.dap, 0)->cwd, wsap_project_root_path(ide.project, 0)));
+    test_path_join(path, sizeof(path), a, ".zed/debug.json");
+    check_debug_config_reload(&ide, path, reader);
+    snprintf(config, sizeof(config), "[{\"label\":\"Debug Alpha\",\"adapter\":\"%s\",\"program\":\"alpha\"}]", reader);
+    test_write_string(path, config);
+    assert(wsap_ide_reload_debug_configs(&ide));
     wsap_modals_open(&ide, WSAP_MODAL_TASKS);
     assert(ide.picker_count == 2);
     ide.picker_selected = 1;

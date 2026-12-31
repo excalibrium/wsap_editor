@@ -8,6 +8,9 @@
 #include "platform/process.h"
 #include "ide/proc_internal.h"
 
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -27,6 +30,36 @@ void wsap_pipe_close(wsap_pipe *stream)
 {
     if (*stream >= 0) close(*stream);
     *stream = WSAP_NO_PIPE;
+}
+
+bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out)
+{
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons((uint16_t)port),
+                              .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    const struct sockaddr *address = ipv6 ? (const struct sockaddr *)&v6 : (const struct sockaddr *)&v4;
+    if (port <= 0 || port > UINT16_MAX) return false;
+    int fd = socket(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+#ifdef SO_NOSIGPIPE
+    /* wsap_ide_write_pipe() suppresses the signal of a socket only on other systems. */
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+#endif
+    struct pollfd wait = {.fd = fd, .events = POLLOUT};
+    int flags = fcntl(fd, F_GETFL), error = 0, copy = -1;
+    socklen_t size = sizeof(error);
+    if (flags >= 0 && !fcntl(fd, F_SETFD, FD_CLOEXEC) && !fcntl(fd, F_SETFL, flags | O_NONBLOCK) &&
+        (!connect(fd, address, ipv6 ? sizeof(v6) : sizeof(v4)) || errno == EINPROGRESS) &&
+        poll(&wait, 1, 1000) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && !error)
+        copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) {
+        close(fd);
+        return false;
+    }
+    *in = fd;
+    *out = copy;
+    return true;
 }
 
 /* Move every pipe above stdio before forking. An editor launched without

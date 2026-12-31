@@ -2596,6 +2596,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_DEBUGGER_RERUN:
     case WSAP_ACT_DEBUGGER_RERUN_SESSION:
+        if (!wsap_dap_python_launch(ide->dap) && !wsap_ide_reload_debug_configs(ide)) return true;
         if (wsap_debug_rerun(ide)) {
             wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
             wsap_ide_show_toast(ide, "Restarted debug session", NULL);
@@ -2606,6 +2607,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     case WSAP_ACT_DEBUGGER_START:
+        if (!wsap_ide_reload_debug_configs(ide)) return true;
         if (!wsap_dap_config_count(ide->dap) && wsap_python_source(wsap_ide_active_tab(ide))) {
             wsap_python_action(ide, WSAP_ACT_PYTHON_DEBUG_FILE);
         } else if (!ide->headless && wsap_dap_start_config(ide->dap, 0u)) {

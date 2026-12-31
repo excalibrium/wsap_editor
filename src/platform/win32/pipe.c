@@ -9,7 +9,9 @@ enum { PIPE_CHUNK = 32768 };
 struct wsap_win_pipe {
     HANDLE handle;
     OVERLAPPED op;
-    bool pending;
+    bool pending, socket;
+    /* The other stream of a socket. The last one to close also closes the connection. */
+    wsap_pipe peer;
     DWORD start, end, error;
     unsigned char data[PIPE_CHUNK];
 };
@@ -98,6 +100,34 @@ fail: {
     }
 }
 
+bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out)
+{
+    HANDLE socket = wsap_win_socket_open(port, ipv6);
+    if (!socket) return false;
+    wsap_pipe pair[2];
+    for (int i = 0; i < 2; ++i) {
+        pair[i] = calloc(1, sizeof(*pair[i]));
+        if (!pair[i]) continue;
+        pair[i]->handle = socket;
+        pair[i]->socket = true;
+        pair[i]->op.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
+    }
+    if (!pair[0] || !pair[1] || !pair[0]->op.hEvent || !pair[1]->op.hEvent) {
+        for (int i = 0; i < 2; ++i) {
+            if (pair[i] && pair[i]->op.hEvent) CloseHandle(pair[i]->op.hEvent);
+            free(pair[i]);
+        }
+        wsap_win_socket_close(socket);
+        return false;
+    }
+    pair[0]->peer = pair[1];
+    pair[1]->peer = pair[0];
+    begin_read(pair[1]);
+    *in = pair[0];
+    *out = pair[1];
+    return true;
+}
+
 int wsap_pipe_fd(wsap_pipe stream)
 {
     return stream ? HandleToLong(stream->op.hEvent) : -1;
@@ -167,7 +197,9 @@ void wsap_pipe_close(wsap_pipe *stream)
         CancelIoEx(pipe->handle, &pipe->op);
         GetOverlappedResult(pipe->handle, &pipe->op, &count, TRUE);
     }
-    CloseHandle(pipe->handle);
+    if (pipe->peer) pipe->peer->peer = NULL;
+    else if (pipe->socket) wsap_win_socket_close(pipe->handle);
+    else CloseHandle(pipe->handle);
     CloseHandle(pipe->op.hEvent);
     free(pipe);
     *stream = WSAP_NO_PIPE;

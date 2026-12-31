@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <unistd.h>
 
-/* An owned, nonblocking stream to one child. Only its owner can read or write. */
+/* An owned, nonblocking stream to one child or socket. Only its owner can read or write. */
 #ifdef _WIN32
 typedef struct wsap_win_pipe *wsap_pipe;
 #define WSAP_NO_PIPE NULL
@@ -59,6 +59,10 @@ void wsap_process_stop(struct wsap_process *child, int grace_ms);
 bool wsap_process_interrupt(struct wsap_process *child);
 /* Checks whether a previously started process still runs without reaping it. */
 bool wsap_process_running(const struct wsap_process *child);
+
+/* Connects to a TCP port of this computer, waiting at most one second. On success the
+ * caller owns both streams, which share the connection. Closing both ends it. */
+bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out);
 
 /* Returns a pollable descriptor or native event, or -1 for an absent stream. */
 int wsap_pipe_fd(wsap_pipe stream);

@@ -97,9 +97,9 @@ typedef struct wsap_dap_callbacks {
 } wsap_dap_callbacks;
 
 /* Opaque handle for one DAP adapter subprocess and the program that it debugs. If the
- * adapter reports processes that the program starts, the client attaches to them as well,
- * except on Windows. The state, threads, frames, and variables belong to one process at a
- * time. A process that stops while another one is shown waits until that one continues. */
+ * adapter reports processes that the program starts, the client attaches to them as well.
+ * The state, threads, frames, and variables belong to one process at a time. A process
+ * that stops while another one is shown waits until that one continues. */
 typedef struct wsap_dap_client wsap_dap_client;
 
 /* Allocates and initializes a DAP client in WSAP_DAP_IDLE state. Release with
@@ -113,9 +113,10 @@ void wsap_dap_destroy(wsap_dap_client *client);
 /* Loads launch configurations from <root_dir>/.wsap/debug.json or
  * <root_dir>/.zed/debug.json. Relative working directories resolve against
  * root_dir, which is also the default. Release *out_configs with wsap_dap_configs_free.
- * Returns true when a configuration file is parsed successfully. */
+ * Returns true with no configurations when neither file exists. If a file is invalid,
+ * returns false and writes a message with its name and line to error. */
 bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
-                           size_t *out_count);
+                           size_t *out_count, char *error, size_t error_size);
 
 /* Releases an array of launch configurations returned by wsap_dap_load_configs. */
 void wsap_dap_configs_free(wsap_dap_config *configs, size_t count);
@@ -213,8 +214,9 @@ bool wsap_dap_step_out(wsap_dap_client *client);
 /* Sends disconnect and terminates the active adapter subprocess. */
 bool wsap_dap_stop(wsap_dap_client *client);
 
-/* Restarts the last launch. If its project configuration is no longer
- * available, returns false without stopping the current session. */
+/* Restarts the last launch. A project configuration that was edited since then is found
+ * by its label. If it is no longer available, returns false without stopping the current
+ * session. */
 bool wsap_dap_rerun(wsap_dap_client *client);
 
 /* Sends an evaluate request for expr in frame_id (pass -1 to omit frameId). */
