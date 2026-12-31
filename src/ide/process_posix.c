@@ -120,7 +120,8 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
     pid_t pid = fork();
     if (pid < 0) goto failed;
     if (pid == 0) {
-        if (spec->process_group && setpgid(0, 0) < 0) _exit(127);
+        /* The parent makes the same call. On macOS, the one that comes second can fail with EPERM. */
+        if (spec->process_group) (void)setpgid(0, 0);
         /* All original pipe ends are close-on-exec. */
         if (!wsap_ide_dup2_retry(spec->input ? in[0] : null_fd, STDIN_FILENO) ||
             !wsap_ide_dup2_retry(spec->output ? out[1] : null_fd, STDOUT_FILENO) ||
