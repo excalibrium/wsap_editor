@@ -169,12 +169,16 @@ typedef enum wsap_focus_part {
     WSAP_FOCUS_NOTEBOOK,
 } wsap_focus_part;
 
-/* History entry used by pane::GoBack and pane::GoForward. */
+/* History entry used by pane::GoBack and pane::GoForward. An entry is a
+ * position in a tab, or the Git panel and its state. */
 typedef struct wsap_nav_entry {
     uint64_t tab_id;
     char *path;
     uint32_t line;
     uint32_t col;
+    bool git_panel;
+    int git_tab; /* Same values as wsap_ide.git_tab. */
+    char commit[41]; /* Selected History row. */
 } wsap_nav_entry;
 
 /* Selection and viewport in document coordinates and logical pixels. */

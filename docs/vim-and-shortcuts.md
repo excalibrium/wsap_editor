@@ -15,7 +15,7 @@ Vim bindings follow Zed Vim mode. A numeric count before a key repeats the opera
 | `gf`, `gx` | Open the file or link under or after the cursor |
 | `]d`, `[d`, `]c`, `[c`, `]m`, `[m` | Go to the next or previous diagnostic, Git change, or function |
 | `do`, `dO`, `dp`, `du`, `dU` | Show the Git change, toggle its staged state, restore it, stage it, or unstage it |
-| `Ctrl+O`, `Ctrl+I` | Move backward or forward through jump history (reopening closed files if needed) |
+| `Ctrl+O`, `Ctrl+I` | Move backward or forward through jump history, which includes commits, diffs, and the Git lists they were opened from (reopening closed files if needed) |
 | `g;`, `g,`, `gi`, `gv` | Navigate past edit locations, insert at the last edit location, or reselect the previous selection |
 | `*`, `#`, `n`, `N` | Search case-sensitively for the word under the cursor and repeat the search; `g*` and `g#` include partial matches, and `Escape` closes Find and clears highlights |
 | `ys`, `cs`, `ds` | Add, change, or delete surrounding pairs such as `ysiw)`, `cs)]`, and `dst` |

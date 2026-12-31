@@ -12,16 +12,21 @@
 #include "ide/keymap.h"
 #include "../test_support.h"
 
-static wsap_action_id pane_binding(const wsap_keymap *km, const char *focus, const char *keys)
+static wsap_action_id vim_binding(const wsap_keymap *km, const char *focus, const char *mode, const char *keys)
 {
-    const char *flags[] = { "Workspace", "Pane", focus };
-    wsap_context_env env = { .flags = flags, .flag_count = 3 };
+    const char *flags[] = { "Workspace", "Pane", focus, mode };
+    wsap_context_env env = { .flags = flags, .flag_count = mode ? 4 : 3, .enclosing_flag = "Pane" };
     wsap_keystroke stroke;
     wsap_key_match match;
     assert(wsap_keystroke_parse(keys, &stroke));
     wsap_key_match_result result = wsap_keymap_resolve(km, NULL, 0, &stroke, &env, &match, NULL, 0, NULL);
     assert(result != WSAP_KEY_PENDING);
     return result == WSAP_KEY_MATCH ? match.action_id : WSAP_ACT_NONE;
+}
+
+static wsap_action_id pane_binding(const wsap_keymap *km, const char *focus, const char *keys)
+{
+    return vim_binding(km, focus, NULL, keys);
 }
 
 int main(void)
@@ -84,6 +89,14 @@ int main(void)
             assert(pane_binding(km, "Editor", "ctrl-alt-_") == WSAP_ACT_WORKSPACE_DECREASE_OPEN_DOCKS_SIZE);
             assert(pane_binding(km, "Terminal", "alt-left") == WSAP_ACT_NONE);
             assert(pane_binding(km, "Terminal", "alt-right") == WSAP_ACT_NONE);
+        }
+        assert(wsap_keymap_load_file(km, WSAP_EDITOR_DEV_ASSETS_DIR "/keymaps/editor-shortcuts.json",
+                                     false, err, sizeof(err)));
+        static const char *const lists[] = { "HistoryList", "ChangesList", "GitGraph", "ProjectSearchResults" };
+        for (size_t list = 0; list < sizeof(lists) / sizeof(lists[0]); ++list) {
+            assert(vim_binding(km, lists[list], "vim_mode", "ctrl-o") == WSAP_ACT_PANE_GO_BACK);
+            assert(vim_binding(km, lists[list], "vim_mode", "ctrl-i") == WSAP_ACT_PANE_GO_FORWARD);
+            assert(pane_binding(km, lists[list], "ctrl-o") != WSAP_ACT_PANE_GO_BACK);
         }
         printf("%s: bindings=%zu skipped_excluded=%zu\n",
                FILES[i], wsap_keymap_count(km), wsap_keymap_skipped_excluded_count(km));

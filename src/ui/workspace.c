@@ -2590,6 +2590,22 @@ static void *grow_history(void *entries, size_t *capacity, size_t stride)
     return next;
 }
 
+/* Takes ownership of the entry's path and drops the forward history. */
+static void nav_append(wsap_ide *ide, wsap_nav_entry entry)
+{
+    if (ide->nav_pos == ide->nav_capacity) {
+        wsap_nav_entry *entries = grow_history(ide->nav_hist, &ide->nav_capacity, sizeof(*entries));
+        if (!entries) {
+            free(entry.path);
+            return;
+        }
+        ide->nav_hist = entries;
+    }
+    for (size_t i = ide->nav_pos; i < ide->nav_count; ++i) free(ide->nav_hist[i].path);
+    ide->nav_hist[ide->nav_pos++] = entry;
+    ide->nav_count = ide->nav_pos;
+}
+
 static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t line, uint32_t col)
 {
     if (ide->nav_pos) {
@@ -2599,17 +2615,7 @@ static void nav_push(wsap_ide *ide, uint64_t tab_id, const char *path, uint32_t 
     }
     char *copy = path ? strdup(path) : NULL;
     if (path && !copy) return;
-    if (ide->nav_pos == ide->nav_capacity) {
-        wsap_nav_entry *entries = grow_history(ide->nav_hist, &ide->nav_capacity, sizeof(*entries));
-        if (!entries) {
-            free(copy);
-            return;
-        }
-        ide->nav_hist = entries;
-    }
-    for (size_t i = ide->nav_pos; i < ide->nav_count; ++i) free(ide->nav_hist[i].path);
-    ide->nav_hist[ide->nav_pos++] = (wsap_nav_entry){tab_id, copy, line, col};
-    ide->nav_count = ide->nav_pos;
+    nav_append(ide, (wsap_nav_entry){ .tab_id = tab_id, .path = copy, .line = line, .col = col });
 }
 
 static bool nav_matches(const wsap_nav_entry *entry, const wsap_tab *tab)
@@ -2618,11 +2624,17 @@ static bool nav_matches(const wsap_nav_entry *entry, const wsap_tab *tab)
                          : entry->path && tab->path && !strcmp(entry->path, tab->path);
 }
 
+/* Views without a file that Back and Forward can return to while they are open. */
+static bool is_view_stop(wsap_item_kind kind)
+{
+    return kind == WSAP_ITEM_SEARCH_RESULTS || kind == WSAP_ITEM_GIT_GRAPH || kind == WSAP_ITEM_DIFF;
+}
+
 /* A history entry holds a one-based line and byte column. Movement within
  * a buffer updates its departure point without adding a stop per keystroke. */
 static void nav_record(wsap_ide *ide, const wsap_tab *tab, uint64_t offset, bool departing)
 {
-    if (!tab || (tab->kind != WSAP_ITEM_SEARCH_RESULTS && (!tab->path || !*tab->path) &&
+    if (!tab || (!is_view_stop(tab->kind) && (!tab->path || !*tab->path) &&
                  (!tab->editor || !editor_document_modified(tab->editor->doc)))) return;
     uint32_t line = 0;
     uint64_t col = 0;
@@ -3124,6 +3136,39 @@ static void record_jump(wsap_ide *ide, const wsap_tab *source, uint64_t origin, 
     if (!target || (source == target && origin == end)) return;
     nav_record(ide, source, origin, true);
     nav_record(ide, target, end, false);
+}
+
+/* The place a command opens a view from. */
+struct view_origin {
+    const wsap_tab *tab;
+    uint64_t caret;
+    bool git_panel;
+};
+
+static struct view_origin view_origin(const wsap_ide *ide)
+{
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    return (struct view_origin){ tab, tab_caret(tab), ide->focus_part == WSAP_FOCUS_GIT_PANEL };
+}
+
+/* Back from a view opened in the Git panel returns to the panel, and then to
+ * the tab that was active before it. */
+static void record_view(wsap_ide *ide, struct view_origin from, const wsap_tab *view)
+{
+    if (!view) return;
+    if (!from.git_panel) {
+        record_jump(ide, from.tab, from.caret, view);
+        return;
+    }
+    wsap_nav_entry panel = { .git_panel = true, .git_tab = ide->git_tab };
+    memcpy(panel.commit, ide->git_history_selected, sizeof(panel.commit));
+    if (ide->nav_pos && ide->nav_hist[ide->nav_pos - 1].git_panel) {
+        ide->nav_hist[ide->nav_pos - 1] = panel;
+    } else {
+        nav_record(ide, from.tab, from.caret, true);
+        nav_append(ide, panel);
+    }
+    nav_record(ide, view, tab_caret(view), false);
 }
 
 static void reveal_editor_range(wsap_ide *ide, wsap_editor_view *ev, uint64_t start, uint64_t end)
@@ -4062,16 +4107,19 @@ static void refresh_git_graph(wsap_ide *ide, wsap_git_graph_view *graph)
 void wsap_ide_open_git_graph(wsap_ide *ide)
 {
     if (!ide || !ide->active_pane) return;
+    struct view_origin from = view_origin(ide);
     wsap_pane *pane = ide->active_pane;
     for (size_t i = 0; i < pane->tab_count; i++) {
-        if (pane->tabs[i]->graph_view) {
-            refresh_git_graph(ide, pane->tabs[i]->graph_view);
+        wsap_tab *tab = pane->tabs[i];
+        if (tab->graph_view) {
+            refresh_git_graph(ide, tab->graph_view);
             ide->focus_part = WSAP_FOCUS_GIT_GRAPH;
             wsap_ide_activate_tab(ide, pane, i);
+            record_view(ide, from, tab);
             return;
         }
     }
-    wsap_ide_open_special_tab(ide, WSAP_ITEM_GIT_GRAPH, "Git History", NULL);
+    record_view(ide, from, wsap_ide_open_special_tab(ide, WSAP_ITEM_GIT_GRAPH, "Git History", NULL));
 }
 
 static wsap_tab *create_special_tab(wsap_ide *ide, wsap_item_kind kind, const char *title,
@@ -4359,6 +4407,7 @@ void wsap_ide_run_diff_command(wsap_ide *ide, wsap_tab *tab, enum wsap_diff_comm
 wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool staged)
 {
     if (!ide || !ide->git || !rel_path || !*rel_path) return NULL;
+    struct view_origin from = view_origin(ide);
     for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
         for (size_t ti = 0; ti < leaf->pane->tab_count; ++ti) {
             wsap_tab *tab = leaf->pane->tabs[ti];
@@ -4366,6 +4415,7 @@ wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool stage
                 !diff_repository_is_open(ide, tab)) continue;
             ide->focus_part = WSAP_FOCUS_EDITOR;
             wsap_ide_activate_tab(ide, leaf->pane, ti);
+            record_view(ide, from, tab);
             return tab;
         }
     }
@@ -4386,6 +4436,7 @@ wsap_tab *wsap_ide_open_git_diff(wsap_ide *ide, const char *rel_path, bool stage
         if (tab) tab->diff.stamp = stamp;
         tab = show_new_tab(ide, tab);
         if (!tab) wsap_ide_show_toast(ide, "Could not open Git diff", NULL);
+        record_view(ide, from, tab);
     }
     wsap_diff_clear(&diff);
     return tab;
@@ -4406,6 +4457,7 @@ wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash)
         return NULL;
     }
 
+    struct view_origin from = view_origin(ide);
     /* A tab's shortened title is only for display. Blame and History may
      * supply different prefix lengths for the same commit. */
     for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
@@ -4414,6 +4466,7 @@ wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash)
             if (tab && tab->kind == WSAP_ITEM_DIFF && !strcmp(tab->commit_hash, full)) {
                 ide->focus_part = WSAP_FOCUS_EDITOR;
                 wsap_ide_activate_tab(ide, leaf->pane, ti);
+                record_view(ide, from, tab);
                 return tab;
             }
         }
@@ -4432,6 +4485,7 @@ wsap_tab *wsap_ide_open_commit(wsap_ide *ide, const char *hash)
     if (tab) memcpy(tab->commit_hash, full, sizeof(full));
     tab = show_new_tab(ide, tab);
     if (!tab) wsap_ide_show_toast(ide, "Could not open commit details", NULL);
+    record_view(ide, from, tab);
     return tab;
 }
 
@@ -5832,7 +5886,7 @@ void wsap_ide_visit_tab(wsap_ide *ide, wsap_pane *pane, size_t index)
     if (!ide || !pane || index >= pane->tab_count) return;
     wsap_tab *source = wsap_ide_active_tab(ide);
     wsap_tab *target = pane->tabs[index];
-    if (source != target && (target->editor || target->kind == WSAP_ITEM_SEARCH_RESULTS))
+    if (source != target && (target->editor || is_view_stop(target->kind)))
         record_jump(ide, source, tab_caret(source), target);
     wsap_ide_activate_tab(ide, pane, index);
 }
@@ -6111,6 +6165,10 @@ void wsap_ide_nav_step(wsap_ide *ide, int delta)
 {
     if (!ide || !ide->nav_pos || !delta) return;
     int64_t target = (int64_t)ide->nav_pos - 1 + delta;
+    /* A Git list that was not entered by a jump comes after the current stop. */
+    if (delta < 0 && !ide->nav_hist[ide->nav_pos - 1].git_panel &&
+        (wui_tk_widget_has_focus(ide->dock_git_commit) || wui_tk_widget_has_focus(ide->dock_git_change)))
+        ++target;
     wsap_tab *source = wsap_ide_active_tab(ide);
     if (source && nav_matches(&ide->nav_hist[ide->nav_pos - 1], source))
         nav_record(ide, source, tab_caret(source), true);
@@ -6119,7 +6177,9 @@ void wsap_ide_nav_step(wsap_ide *ide, int delta)
         wsap_pane *pane;
         size_t index;
         wsap_tab *tab = wsap_ide_tab_by_id(ide, entry->tab_id, &pane, &index);
-        if (tab) {
+        if (entry->git_panel) {
+            if (!wsap_panels_focus_git_list(ide, entry->git_tab, entry->commit)) continue;
+        } else if (tab) {
             if (tab != source) wsap_ide_activate_tab(ide, pane, index);
             move_editor_caret(ide, tab, entry->line, entry->col, NULL);
             wsap_ide_focus_active_content(ide);
@@ -6153,10 +6213,14 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
         if (ide->modal_kind == WSAP_MODAL_NONE &&
             (ide->focused_dock < 0 || ide->focus_part == WSAP_FOCUS_TERMINAL))
             flags_buf[nf++] = "Pane";
+        /* The lists that Back and Forward can return to share the jump keys
+         * of the editor. Text fields and other panels do not. */
+        bool vim_keys = ide->settings.vim_mode &&
+            (ide->focus_part == WSAP_FOCUS_EDITOR || ide->focus_part == WSAP_FOCUS_GIT_PANEL ||
+             ide->focus_part == WSAP_FOCUS_GIT_GRAPH || ide->focus_part == WSAP_FOCUS_SEARCH_RESULTS);
         switch (ide->focus_part) {
         case WSAP_FOCUS_EDITOR:
             flags_buf[nf++] = "Editor";
-            if (ide->settings.vim_mode) flags_buf[nf++] = "vim_mode";
             break;
         case WSAP_FOCUS_TERMINAL: {
             flags_buf[nf++] = "Terminal";
@@ -6171,7 +6235,8 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
         case WSAP_FOCUS_GIT_PANEL:
             flags_buf[nf++] = "GitPanel";
             if (wui_tk_widget_has_focus(ide->dock_git_commit)) flags_buf[nf++] = "HistoryList";
-            if (wui_tk_widget_has_focus(ide->dock_git_change)) flags_buf[nf++] = "ChangesList";
+            else if (wui_tk_widget_has_focus(ide->dock_git_change)) flags_buf[nf++] = "ChangesList";
+            else vim_keys = false;
             break;
         case WSAP_FOCUS_OUTLINE_PANEL:
             flags_buf[nf++] = "OutlinePanel";
@@ -6220,6 +6285,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
         default:
             break;
         }
+        if (vim_keys) flags_buf[nf++] = "vim_mode";
         flags_buf[nf++] = "Workspace";
         wsap_dap_state debug = wsap_dap_get_state(ide->dap);
         if (debug == WSAP_DAP_RUNNING || debug == WSAP_DAP_STOPPED || debug == WSAP_DAP_STARTING) {

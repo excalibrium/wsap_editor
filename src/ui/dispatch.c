@@ -2018,12 +2018,13 @@ bool wsap_action_enabled_for_focus(const wsap_ide *ide, wsap_action_id id)
     case WSAP_ACT_WORKSPACE_SAVE:
     case WSAP_ACT_WORKSPACE_SAVE_AS:
     case WSAP_ACT_WORKSPACE_SAVE_WITHOUT_FORMAT:
-    case WSAP_ACT_PANE_GO_BACK:
-    case WSAP_ACT_PANE_GO_FORWARD:
     case WSAP_ACT_PANE_REVEAL_IN_PROJECT_PANEL:
     case WSAP_ACT_GO_TO_LINE_TOGGLE:
     case WSAP_ACT_OUTLINE_TOGGLE:
         return false;
+    case WSAP_ACT_PANE_GO_BACK:
+    case WSAP_ACT_PANE_GO_FORWARD:
+        return ide->focus_part == WSAP_FOCUS_GIT_PANEL;
     case WSAP_ACT_PANE_REOPEN_CLOSED_ITEM:
         return terminal || focused_dock(ide) < 0;
     case WSAP_ACT_PANE_TOGGLE_PIN_TAB:

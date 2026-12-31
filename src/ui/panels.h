@@ -146,6 +146,10 @@ void wsap_panels_open_file_history(wsap_ide *ide);
 /* Executes a Git list action on the focused change or commit. Returns
  * false for unrelated commands and when focus is outside both lists. */
 bool wsap_panels_git_list_action(wsap_ide *ide, wsap_action_id action);
+/* Opens a Git panel tab and focuses its selected row, or its input if there are
+ * no rows. History selects hash if that row is visible. Returns false without a
+ * repository or a Git panel. */
+bool wsap_panels_focus_git_list(wsap_ide *ide, int tab, const char *hash);
 /* Highlight the corresponding History row without taking editor focus. */
 void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash);
 /* Updates the visible change totals for one commit without rebuilding rows. */

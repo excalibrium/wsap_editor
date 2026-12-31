@@ -1706,6 +1706,111 @@ static void test_git_keyboard(const char *root)
     wui_tk_font_done_session(fonts);
 }
 
+static void press_ctrl(wui_tk_surface *surface, char key)
+{
+    press_stroke(surface, (wui_tk_key_event){ .key = WUI_TK_UI_KEY_CHAR, .text = (uint32_t)key,
+                                              .keycode = (uint32_t)key, .mods = WUI_TK_UI_MOD_CTRL });
+}
+
+static void test_git_jump_history(const char *root)
+{
+    char repo[PATH_MAX], file[PATH_MAX], other[PATH_MAX];
+    init_git_fixture(root, "jumps", repo, file);
+    for (int i = 0; i < 30; ++i)
+        test_run_tool(repo, (const char *const[]){ "git", "commit", "--allow-empty", "-m", "empty", NULL });
+    test_run_tool(repo, (const char *const[]){ "git", "commit", "-am", "second", NULL });
+    test_path_join(other, sizeof(other), repo, "other.txt");
+    test_write_string(other, "other\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, (wui_tk_vec2i){1220, 760});
+    wsap_ide_open_folder(&ide, repo);
+    assert(wsap_ide_open_file(&ide, other, 1, 1));
+    wsap_tab *source = wsap_ide_open_file(&ide, file, 2, 3);
+    assert(source);
+
+    /* A commit opened from History returns to its row, then to the file. */
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB, NULL));
+    await_history(&ide, &surface);
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    press_ctrl(&surface, 'o');
+    assert(wsap_ide_active_tab(&ide) == source && wui_tk_widget_has_focus(&source->editor->widget));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_ACTIVATE_HISTORY_TAB, NULL));
+    press_key(&surface, WUI_TK_UI_KEY_DOWN, 0);
+    press_key(&surface, WUI_TK_UI_KEY_END, 0);
+    char initial[41];
+    snprintf(initial, sizeof(initial), "%s", ide.git_history_selected);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    wsap_tab *commit = check_clean_diff(&ide, "base");
+    assert(!strcmp(commit->commit_hash, initial) && wui_tk_widget_has_focus(&commit->editor->widget));
+    press_ctrl(&surface, 'o');
+    assert(ide.focus_part == WSAP_FOCUS_GIT_PANEL && ide.git_tab == 1);
+    assert(wui_tk_widget_has_focus(ide.dock_git_commit) && !strcmp(ide.git_history_selected, initial));
+    press_ctrl(&surface, 'i');
+    assert(wsap_ide_active_tab(&ide) == commit && wui_tk_widget_has_focus(&commit->editor->widget));
+    press_ctrl(&surface, 'o');
+    press_ctrl(&surface, 'o');
+    assert(wsap_ide_active_tab(&ide) == source && wui_tk_widget_has_focus(&source->editor->widget));
+    const struct wsap_cursor *caret = wsap_cursors_primary_const(&source->editor->cursors);
+    assert(caret->head == strlen("base\nmo"));
+    press_ctrl(&surface, 'i');
+    assert(wui_tk_widget_has_focus(ide.dock_git_commit));
+
+    /* The same commit opens again from the row. The panel can be closed or on
+     * another tab when the jump returns to it. */
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(wsap_ide_active_tab(&ide) == commit);
+    ide.git_tab = 0;
+    wsap_ide_close_dock(&ide, wsap_ide_dock_of_panel(&ide, WSAP_PANEL_GIT));
+    wsap_ide_focus_active_content(&ide);
+    press_ctrl(&surface, 'o');
+    assert(ide.git_tab == 1 && wui_tk_widget_has_focus(ide.dock_git_commit));
+    assert(!strcmp(ide.git_history_selected, initial));
+    wui_tk_rect2i row = ide.dock_git_commit->bounds, list = ide.dock_git_commit->parent->bounds;
+    assert(row.height > 0 && row.y >= list.y && wui_tk_rect2i_end(row).y <= wui_tk_rect2i_end(list).y);
+
+    /* The mouse takes the same path. */
+    press_key(&surface, WUI_TK_UI_KEY_HOME, 0);
+    assert(click_widget(&surface, find_widget_containing(ide.dock_left_body, "second")));
+    wsap_tab *second = check_clean_diff(&ide, "modified");
+    assert(second != commit);
+    press_ctrl(&surface, 'o');
+    assert(wui_tk_widget_has_focus(ide.dock_git_commit));
+    assert(!strcmp(ide.git_history_selected, second->commit_hash));
+
+    wsap_ide_activate_tab(&ide, ide.active_pane, 1);
+    assert(wsap_ide_active_tab(&ide) == source);
+    wsap_ide_open_git_graph(&ide);
+    wsap_tab *graph = wsap_ide_active_tab(&ide);
+    assert(graph && graph->graph_view);
+    press_key(&surface, WUI_TK_UI_KEY_HOME, 0);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    assert(wsap_ide_active_tab(&ide) == second);
+    press_ctrl(&surface, 'o');
+    assert(wsap_ide_active_tab(&ide) == graph && wui_tk_widget_has_focus(&graph->graph_view->widget));
+    press_ctrl(&surface, 'o');
+    assert(wsap_ide_active_tab(&ide) == source);
+
+    test_write_string(file, "base\nmodified\nagain\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_GIT_PANEL_FOCUS_CHANGES, NULL));
+    wsap_panels_git_refresh(&ide, WSAP_ACT_GIT_PANEL_FIRST_ENTRY);
+    assert_git_selection(&ide, "example.txt", false);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER, 0);
+    check_clean_diff(&ide, "again");
+    press_ctrl(&surface, 'o');
+    assert(!ide.git_tab && wui_tk_widget_has_focus(ide.dock_git_change));
+    assert_git_selection(&ide, "example.txt", false);
+    press_ctrl(&surface, 'o');
+    assert(wsap_ide_active_tab(&ide) == source && wui_tk_widget_has_focus(&source->editor->widget));
+
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
 static void test_git_remote_buttons(const char *root)
 {
     char repo[PATH_MAX], file[PATH_MAX], remote[PATH_MAX];
@@ -2715,6 +2820,7 @@ int main(void)
     test_git_history_and_close(root);
     test_git_discard(root);
     test_git_keyboard(root);
+    test_git_jump_history(root);
     test_git_remote_buttons(root);
     test_git_line_selection(root);
     test_git_selection(root);

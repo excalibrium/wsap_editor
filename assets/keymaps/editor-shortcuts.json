@@ -36,6 +36,13 @@
     }
   },
   {
+    "context": "(HistoryList || ChangesList || GitGraph || ProjectSearchResults) && vim_mode",
+    "bindings": {
+      "ctrl-o": "pane::GoBack",
+      "ctrl-i": "pane::GoForward"
+    }
+  },
+  {
     "context": "Editor && vim_mode == normal",
     "bindings": {
       "ctrl-r": "vim::Redo"

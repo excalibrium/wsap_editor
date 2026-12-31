@@ -4454,6 +4454,17 @@ void wsap_panels_git_reveal_commit(wsap_ide *ide, const char *hash)
     }
 }
 
+bool wsap_panels_focus_git_list(wsap_ide *ide, int tab, const char *hash)
+{
+    if (!ide || !ide->git || wsap_ide_dock_of_panel(ide, WSAP_PANEL_GIT) < 0) return false;
+    ide->git_tab = tab;
+    wsap_ide_focus_dock_panel(ide, WSAP_PANEL_GIT);
+    if (tab) wsap_panels_git_reveal_commit(ide, hash);
+    wui_tk_widget *row = tab ? ide->dock_git_commit : ide->dock_git_change;
+    if (row) wui_tk_widget_focus(row);
+    return true;
+}
+
 bool wsap_panels_git_list_action(wsap_ide *ide, wsap_action_id action)
 {
     bool changes = ide && wui_tk_widget_has_focus(ide->dock_git_change);
