@@ -1006,6 +1006,10 @@ typedef struct wsap_recent_file {
 /* Fills up to capacity unique paths in most-recently-used order. A live tab
  * takes precedence over an older closed copy. Returns the number written. */
 size_t wsap_ide_recent_files(const wsap_ide *ide, wsap_recent_file *out, size_t capacity);
+/* Borrows the most recently visited tab with exactly this path. Does no file I/O.
+ * When a match exists, writes its pane and index to the optional outputs. */
+const wsap_tab *wsap_ide_last_file_tab(const wsap_ide *ide, const char *path,
+                                       wsap_pane **pane, size_t *index);
 /* Focuses a live file in its pane or restores a closed file's selection and
  * viewport. Returns false for missing files without creating an empty tab. */
 bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path);

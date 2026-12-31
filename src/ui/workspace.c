@@ -5555,9 +5555,10 @@ static wsap_closed_tab take_closed_tab(wsap_ide *ide, size_t index)
     return closed;
 }
 
-bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path)
+const wsap_tab *wsap_ide_last_file_tab(const wsap_ide *ide, const char *path,
+                                       wsap_pane **out, size_t *idx)
 {
-    if (!ide || !path || !*path) return false;
+    if (!ide || !path || !*path) return NULL;
     wsap_pane *found = NULL;
     size_t index = 0;
     for (wsap_pane_node *node = wsap_pane_first_leaf(ide->pane_root); node; node = wsap_pane_next_leaf(node)) {
@@ -5571,7 +5572,18 @@ bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path)
             }
         }
     }
-    if (found) {
+    if (!found) return NULL;
+    if (out) *out = found;
+    if (idx) *idx = index;
+    return found->tabs[index];
+}
+
+bool wsap_ide_open_recent_file(wsap_ide *ide, const char *path)
+{
+    if (!ide || !path || !*path) return false;
+    wsap_pane *found;
+    size_t index;
+    if (wsap_ide_last_file_tab(ide, path, &found, &index)) {
         wsap_ide_visit_tab(ide, found, index);
         return true;
     }

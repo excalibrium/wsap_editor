@@ -144,7 +144,7 @@ static const struct {
     [WSAP_ICON_CLEAR_ALL] = { svg_clear_all, WUI_TK_SVG_CLOSE },
     [WSAP_ICON_REPLACE_ALL] = { svg_replace_all, WUI_TK_SVG_EDIT },
     [WSAP_ICON_SEARCH_STOP] = { svg_search_stop, WUI_TK_SVG_STOP },
-    [WSAP_ICON_SHOW_IGNORED] = { svg_eye, WUI_TK_SVG_FILTER },
+    [WSAP_ICON_EYE] = { svg_eye, WUI_TK_SVG_FILTER },
     [WSAP_ICON_CHECK] = { svg_check, WUI_TK_SVG_CHECK },
     [WSAP_ICON_SOURCE_CONTROL] = { svg_source_control, WUI_TK_SVG_GIT },
     [WSAP_ICON_GIT_FETCH] = { svg_git_fetch, WUI_TK_SVG_REFRESH },

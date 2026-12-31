@@ -3667,7 +3667,7 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_input *ein = mount_dock_input(ide, exclude, FIELD_EXCLUDE, "Files to exclude");
         wui_tk_widget_set_tooltip(wui_tk_input_widget(ein), "Exclude files matching globs such as build/*, *.o");
         wui_tk_input_on_change(ein, search_replace_or_filter_change_cb, ide);
-        add_search_action(ide, exclude, "Include Ignored Files", WSAP_ICON_SHOW_IGNORED,
+        add_search_action(ide, exclude, "Include Ignored Files", WSAP_ICON_EYE,
                           ide->project_search_opts.include_ignored, WSAP_ACT_SEARCH_TOGGLE_INCLUDE_IGNORED);
     }
 

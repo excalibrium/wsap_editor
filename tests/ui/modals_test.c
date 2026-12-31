@@ -886,6 +886,15 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(ide.modal_overlay->bounds.width == 546);
     assert_picker_scrim(&ide, &scene);
     assert(scene_has_text(&scene, "extract.py"));
+    assert(scene_has_text(&scene, "Modified"));
+    assert(ide.modal_overlay->bounds.height < 260);
+    assert(scene_has_text(&scene, "Preview") && scene_has_text(&scene, "Open to Side"));
+#ifdef __APPLE__
+    assert(scene_has_text(&scene, "Cmd+Enter"));
+#else
+    assert(scene_has_text(&scene, "Ctrl+Enter"));
+#endif
+    int top = ide.modal_overlay->bounds.y;
     wui_tk_scene_destroy(&scene);
 
     /* The source is unsaved in the other pane. Filtering must neither switch
@@ -896,6 +905,9 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
     assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
     assert(scene_has_text(&scene, "login"));
+    assert(ide.modal_overlay->bounds.y == top);
+    assert(!wsap_modals_confirm(&ide, true));
+    assert(ide.modal_kind == WSAP_MODAL_FILE_FINDER && wsap_ide_active_tab(&ide) == untitled);
     wui_tk_scene_destroy(&scene);
     text = wui_tk_ui_event_text("zzzz", 4, 7);
     assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
@@ -919,6 +931,23 @@ static void test_project_symbols(wui_tk_font_session *fonts, const char *root)
     assert(wsap_modals_confirm(&ide, false));
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
     assert(wsap_cursors_primary(&wsap_ide_active_editor(&ide)->cursors)->head == strlen("# module\n"));
+
+    wsap_pane *original_pane = ide.active_pane;
+    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+    text = wui_tk_ui_event_text("provider", 8, 9);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    assert(wsap_modals_confirm(&ide, false));
+    assert(ide.active_pane != original_pane && wsap_ide_active_tab(&ide) == tab);
+    wsap_pane *live = ide.active_pane;
+    wsap_modals_open(&ide, WSAP_MODAL_RECENT_FILES);
+    text = wui_tk_ui_event_text("extract", 7, 10);
+    assert(wui_tk_widget_event(wui_tk_input_widget(ide.modal_input), &text));
+    key = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = WUI_TK_UI_KEY_ENTER, .pressed = true, .mods = WUI_TK_UI_MOD_CTRL
+    }, 11);
+    assert(wui_tk_surface_dispatch(&surface, &key));
+    assert(ide.modal_kind == WSAP_MODAL_NONE && ide.active_pane != live && ide.active_pane != original_pane);
+    assert(!strcmp(wsap_ide_active_tab(&ide)->path, other));
     assert(wui_tk_surface_finish(&surface));
     wsap_ide_destroy(&ide);
     wui_tk_css_sheet_destroy(&sheet);

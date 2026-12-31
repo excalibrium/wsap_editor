@@ -247,7 +247,11 @@
 .ide-picker-hint { padding: 5px 10px; }
 .ide-picker-arguments { flex-direction: row; align-items: center; gap: 6px; padding: 0 10px; }
 .ide-picker-arguments .ide-picker-detail { font-family: var(--buffer-family); font-size: 13px; }
-.ide-picker-toggle { flex-shrink: 0; background: transparent; color: var(--fg); padding: 0 4px; height: 28px; border-width: 0; border-radius: 4px; font-family: var(--buffer-family); font-size: 14px; cursor: hand; }
+.ide-picker-action { height: 28px; min-width: 0; overflow: clip; }
+.ide-picker-action .label { color: var(--fg); min-width: 0; flex-shrink: 1; font-size: 13px; }
+.ide-picker-action .ide-picker-key { color: var(--fg); background: var(--control-bg); border-radius: 4px; font-size: 12px; padding: 2px 6px; }
+.ide-picker-toggle { width: grow; height: grow; min-width: 0; background: transparent; padding: 0; border-width: 0; border-radius: 5px; cursor: hand; }
+.ide-picker-toggle.active, .ide-picker-toggle:focus-visible { background: var(--control-active-bg); }
 .ide-picker-toggle:hover { background: var(--control-hover-bg); }
 .ide-picker-row { flex-direction: row; align-items: center; justify-content: flex-start; width: grow; min-height: 26px; padding: 3px 10px; gap: 10px; background: transparent; color: var(--fg); border-left-width: 2px; border-color: transparent; cursor: hand; transition-duration: 110ms; }
 .ide-picker-row:hover { background: var(--control-hover-bg); }

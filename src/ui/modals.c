@@ -23,6 +23,7 @@
 
 #include <wui_tk/color.h>
 #include <wui_tk/custom.h>
+#include <wui_tk/widget_text.h>
 
 #include "editor/annotations.h"
 #include "editor/document.h"
@@ -166,6 +167,7 @@ typedef struct wsap_modal_extra {
     wsap_picker_list *picker_list;
     wui_tk_widget *symbol_preview;
     wui_tk_button *preview_button;
+    wui_tk_button *split_button;
     bool preview_open;
 
     /* Persistent incremental scoring & bitmask state (survives across refreshes). */
@@ -232,6 +234,7 @@ static void modal_extra_clear_widgets(wsap_modal_extra *ex)
     ex->picker_list = NULL;
     ex->symbol_preview = NULL;
     ex->preview_button = NULL;
+    ex->split_button = NULL;
 }
 
 static void modal_extra_reset_state(wsap_modal_extra *ex)
@@ -3181,10 +3184,12 @@ void wsap_modals_keystroke_action(wsap_ide *ide, wsap_action_id action)
 }
 
 #ifdef __APPLE__
-#define PICKER_PREVIEW_KEY "cmd-option-p"
+#define PICKER_PREVIEW_KEY "Cmd+Option+P"
+#define PICKER_SPLIT_KEY "Cmd+Enter"
 #define PICKER_PREVIEW_MODS (WUI_TK_UI_MOD_SUPER | WUI_TK_UI_MOD_ALT)
 #else
-#define PICKER_PREVIEW_KEY "ctrl-alt-p"
+#define PICKER_PREVIEW_KEY "Ctrl+Alt+P"
+#define PICKER_SPLIT_KEY "Ctrl+Enter"
 #define PICKER_PREVIEW_MODS (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_ALT)
 #endif
 
@@ -3229,6 +3234,12 @@ static bool modal_input_key_capture(wui_tk_widget *widget, const wui_tk_ui_event
 
     uint32_t mods = ke->mods & (WUI_TK_UI_MOD_CTRL | WUI_TK_UI_MOD_SUPER |
                                 WUI_TK_UI_MOD_ALT | WUI_TK_UI_MOD_SHIFT);
+    if (wsap_modal_lists_files(ide->modal_kind) &&
+        (ke->key == WUI_TK_UI_KEY_ENTER || ke->key == WUI_TK_UI_KEY_KP_ENTER) &&
+        (mods == WUI_TK_UI_MOD_CTRL || mods == WUI_TK_UI_MOD_SUPER)) {
+        if (!ke->repeat) wsap_modals_confirm(ide, true);
+        return true;
+    }
     if (picker_has_preview(ide->modal_kind) && mods == PICKER_PREVIEW_MODS &&
         (ke->text == 'p' || ke->text == 'P' || ke->keycode == 'p' || ke->keycode == 'P')) {
         if (!ke->repeat) toggle_picker_preview(NULL, ide);
@@ -4240,6 +4251,16 @@ static void overlay_host_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
         size.y = fminf(size.y, fmaxf(0, bounds.height - 16));
     }
     float free_h = wui_tk_max_f(0.0f, bounds.height - size.y);
+    if (h->role == WSAP_OVERLAY_ROLE_MODAL && wsap_modal_lists_files(h->ide->modal_kind)) {
+        const wsap_modal_extra *ex = modal_extra_get(h->ide);
+        /* Anchor the input to the full-height picker. Filtering a long list
+         * must not move the input or resize the preview on every keystroke. */
+        if (ex && !ex->preview_open) {
+            float rows = (float)h->ide->picker_count;
+            float chrome = 37 + 32 + 35 + 8 + 2; /* input, modes, footer, padding, border */
+            size.y = fminf(size.y, chrome + fmaxf(1, rows) * wsap_picker_row_height(h->ide));
+        }
+    }
     float slide = *closing ? h->slide_out_px : h->slide_in_px;
     float y = free_h * h->y_fraction + (1.0f - *progress) * slide;
     wui_tk_custom_place_child(h->child, wui_tk_rect2f_make(
@@ -5203,6 +5224,13 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
 #endif
         return true;
     }
+    if (secondary && wsap_modal_lists_files(kind)) {
+        const struct editor_document *doc = wsap_ide_find_open_document(ide, sel->payload);
+        if (doc && editor_document_modified(doc)) {
+            wsap_ide_show_toast(ide, "Save this file before opening a second copy", NULL);
+            return false;
+        }
+    }
     int np_tab = ide->new_process_tab;
     char lsp_args[sizeof(ide->lsp_args_query)] = { 0 };
     if (kind == WSAP_MODAL_LSP_COMMANDS) {
@@ -5272,7 +5300,8 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     }
 
     case WSAP_MODAL_FILE_FINDER:
-        ok = wsap_ide_open_file(ide, payload, 0u, 0u) != NULL;
+        ok = secondary ? wsap_ide_open_file_beside(ide, payload, NULL) != NULL
+                       : wsap_ide_open_recent_file(ide, payload);
         break;
 
     case WSAP_MODAL_PROJECT_SYMBOLS:
@@ -5286,7 +5315,9 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_TAB_SWITCHER: {
         wsap_pane *pane;
         size_t idx;
-        if (wsap_ide_tab_by_id(ide, tab_id, &pane, &idx)) {
+        if (kind == WSAP_MODAL_RECENT_FILES && secondary) {
+            ok = wsap_ide_open_file_beside(ide, payload, NULL) != NULL;
+        } else if (wsap_ide_tab_by_id(ide, tab_id, &pane, &idx)) {
             wsap_ide_visit_tab(ide, pane, idx);
             ok = true;
         } else if (kind == WSAP_MODAL_RECENT_FILES) {
@@ -5687,6 +5718,26 @@ static wui_tk_vec2f picker_list_measure(const wui_tk_widget *widget,
     return limits.min;
 }
 
+static void picker_file_status(const wsap_ide *ide, const wui_tk_widget *widget, wui_tk_canvas *canvas,
+                               const wsap_picker_entry *entry, wui_tk_rect2f *row, float opacity)
+{
+    if (row->width < 180 || !wsap_modal_lists_files(ide->modal_kind)) return;
+    const wsap_tab *tab = wsap_ide_last_file_tab(ide, entry->payload, NULL, NULL);
+    if (!tab) return;
+    bool dirty = tab->editor && editor_document_modified(tab->editor->doc);
+    const char *text = dirty ? "Modified" : tab == wsap_ide_active_tab(ide) ? "Active" : "Open";
+    wui_tk_text_spec font = { .role = WUI_TK_FONT_REGULAR, .size = 12, .weight = 500 };
+    wui_tk_str label = wui_tk_str_from(text, strlen(text));
+    float width = ceilf(wui_tk_widget_measure_text(widget, font, label).x) + 16;
+    wui_tk_rect2f badge = {row->x + row->width - width, row->y + (row->height - 22) / 2, width, 22};
+    wui_tk_color color = dirty ? ide->theme->accent :
+        wui_tk_color_lerp(ide->theme->fg_muted, ide->theme->fg, 0.55f);
+    wui_tk_canvas_rounded_rect(canvas, badge, 5, wui_tk_color_opacity(color, opacity * 0.13f));
+    badge.x += 8;
+    wui_tk_canvas_text(canvas, badge, label, wui_tk_color_opacity(color, opacity), font);
+    row->width -= width + 12;
+}
+
 static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
     wsap_picker_list *pl = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, wsap_picker_list, widget);
@@ -5779,6 +5830,7 @@ static void picker_list_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
 
         row.x = (float)wui_tk_snap_px(scale, x) / scale;
         row.width -= row.x + (scrollable ? 12 : 6);
+        picker_file_status(ide, widget, canvas, e, &row, opacity);
         if (row.width <= 0 || !wui_tk_canvas_push_clip(canvas, row)) continue;
         const wsap_picker_hl_slot *hl = NULL;
         bool detail_match = false;
@@ -5990,6 +6042,29 @@ static void add_search_modes(wsap_ide *ide)
     }
 }
 
+static void open_picker_file_beside(wui_tk_button *button, void *data)
+{
+    (void)button;
+    wsap_modals_confirm(data, true);
+}
+
+static wui_tk_button *picker_action(wsap_ide *ide, wui_tk_widget *footer, wsap_icon_id icon,
+                                     const char *name, const char *text, const char *key)
+{
+    wui_tk_widget *stack = wui_tk_stack_new(footer);
+    if (!stack) return NULL;
+    wui_tk_widget_set_class(stack, "ide-picker-action");
+    wui_tk_label *caption = NULL;
+    wui_tk_button *button = wsap_icon_label_button(ide->icon_cache, stack, icon,
+        ide->theme->fg_muted, name, text, &caption);
+    if (caption) {
+        wui_tk_label *shortcut = wui_tk_label_new(wui_tk_label_widget(caption)->parent, key);
+        wui_tk_widget_set_class(wui_tk_label_widget(shortcut), "ide-picker-key");
+    }
+    wui_tk_widget_set_class(wui_tk_button_widget(button), "ide-picker-toggle");
+    return button;
+}
+
 static void ensure_picker_ui(wsap_ide *ide)
 {
     wsap_modal_extra *ex = modal_extra_ensure(ide);
@@ -6068,11 +6143,14 @@ static void ensure_picker_ui(wsap_ide *ide)
     if (footer) {
         wui_tk_widget_set_class(footer, "ide-picker-footer");
         if (ex->symbol_preview) {
-            ex->preview_button = wui_tk_button_new(footer, "Preview  " PICKER_PREVIEW_KEY);
-            if (ex->preview_button) {
-                wui_tk_widget_set_class(wui_tk_button_widget(ex->preview_button), "ide-picker-toggle");
-                wui_tk_button_on_click(ex->preview_button, toggle_picker_preview, ide);
-            }
+            ex->preview_button = picker_action(ide, footer, WSAP_ICON_EYE, "Toggle Preview  " PICKER_PREVIEW_KEY,
+                                               "Preview", PICKER_PREVIEW_KEY);
+            if (ex->preview_button) wui_tk_button_on_click(ex->preview_button, toggle_picker_preview, ide);
+        }
+        if (wsap_modal_lists_files(ide->modal_kind)) {
+            ex->split_button = picker_action(ide, footer, WSAP_ICON_SPLIT, "Open to Side  " PICKER_SPLIT_KEY,
+                                             "Open to Side", PICKER_SPLIT_KEY);
+            if (ex->split_button) wui_tk_button_on_click(ex->split_button, open_picker_file_beside, ide);
         }
         if (ide->modal_kind != WSAP_MODAL_PROJECT_SYMBOLS) {
             if (ex->preview_button) {
@@ -6151,9 +6229,11 @@ void wsap_modals_refresh(wsap_ide *ide)
             wui_tk_widget_set_hidden(ex->symbol_preview, !preview);
             update_picker_preview(ide, ex, visible);
             if (ex->preview_button)
-                wui_tk_button_set_text(ex->preview_button, preview ? "Hide Preview  " PICKER_PREVIEW_KEY
-                                                                  : "Preview  " PICKER_PREVIEW_KEY);
+                wui_tk_widget_set_class(wui_tk_button_widget(ex->preview_button),
+                                        preview ? "ide-picker-toggle active" : "ide-picker-toggle");
         }
+        if (ex && ex->split_button)
+            wui_tk_widget_set_disabled(wui_tk_button_widget(ex->split_button), !visible);
         if (ex && ex->picker_status_lbl) {
             if (ide->modal_title[0]) {
                 char hdr[256];

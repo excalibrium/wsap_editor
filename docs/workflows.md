@@ -11,11 +11,12 @@ Click the search field in the title bar to open the picker. Choose Files, Recent
 | `Cmd+F` / `Ctrl+F` | Focus Find in the active pane |
 | `Cmd+Shift+F` / `Ctrl+Shift+F` | Focus the project search query in Search |
 | `Cmd+Shift+H` / `Ctrl+Shift+H` | Open project search with Replace visible |
-| `Cmd+P` / `Ctrl+P` | Open File Finder |
+| `Cmd+P` / `Ctrl+P` | Open File Finder. Enter returns to a live tab across splits or opens the selected file. |
+| `Cmd+Enter` / `Ctrl+Enter` | Open the selected file to the right from Files or Recent. Save any edits first because each copy has its own buffer. |
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | Open the command palette |
 | `Cmd+K`, `Cmd+D` / `Ctrl+K`, `Ctrl+D` | Move the newest selection to the next match and keep earlier selections |
 | `Cmd+T` / `Ctrl+T` | Open Project Symbols |
-| `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle "Preview" in File Finder, Project Symbols, Outline, and References |
+| `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle "Preview" in File Finder, Recent, Project Symbols, Outline, and References |
 | `Cmd+N` / `Ctrl+N` | Create an untitled document tab |
 | `Cmd+S` / `Ctrl+S` | Save the active document |
 
