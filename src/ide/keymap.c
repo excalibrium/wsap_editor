@@ -1454,6 +1454,23 @@ static bool strokes_match_prefix(const wsap_keybinding *b,
     return true;
 }
 
+/* Returns whether e matches env only because of the enclosing scope's flag. */
+static bool needs_enclosing_scope(const wsap_km_entry *e, const wsap_context_env *env)
+{
+    if (!env || !env->enclosing_flag) return false;
+    const char *flags[32];
+    size_t count = 0;
+    for (size_t i = 0; i < env->flag_count; ++i) {
+        if (!env->flags[i] || !strcmp(env->flags[i], env->enclosing_flag)) continue;
+        if (count == sizeof(flags) / sizeof(flags[0])) return false;
+        flags[count++] = env->flags[i];
+    }
+    wsap_context_env inner = *env;
+    inner.flags = flags;
+    inner.flag_count = count;
+    return !wsap_context_expr_eval(e->ctx_expr, &inner);
+}
+
 wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
                                           const wsap_keystroke *pending_strokes,
                                           size_t pending_count,
@@ -1488,7 +1505,7 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
     size_t *prefixes = local;
     size_t count = 0, cap = sizeof(local) / sizeof(local[0]);
 
-    /* File order determines both shortcut precedence and hint order. */
+    /* File order determines hint order and, within one scope, shortcut precedence. */
     size_t first = km->strokes[stroke_bucket(seq)].first;
     for (size_t link = first; link; link = km->entries[link - 1].next) {
         size_t i = link - 1;
@@ -1497,6 +1514,9 @@ wsap_key_match_result wsap_keymap_resolve(const wsap_keymap *km,
             !wsap_context_expr_eval(e->ctx_expr, env))
             continue;
         if (e->binding.stroke_count == seq_len) {
+            if (exact && exact->ctx_expr && !e->binding.is_user &&
+                needs_enclosing_scope(e, env) && !needs_enclosing_scope(exact, env))
+                continue;
             exact = e;
             exact_idx = i;
             continue;

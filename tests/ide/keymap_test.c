@@ -419,6 +419,49 @@ static void test_chord_index(void)
     wsap_keymap_destroy(km);
 }
 
+static const char *resolve_name(const wsap_keymap *km, const char *key, const wsap_context_env *env)
+{
+    wsap_keystroke stroke;
+    wsap_key_match match;
+    assert(wsap_keystroke_parse(key, &stroke));
+    return wsap_keymap_resolve(km, NULL, 0, &stroke, env, &match, NULL, 0, NULL) == WSAP_KEY_MATCH
+        ? match.action_name : "";
+}
+
+/* A built-in shortcut of the pane yields to one of the focused view, whichever loads last. */
+static void test_enclosing_scope(void)
+{
+    static const char bindings[] =
+        "[{ \"context\": \"Editor && mode == full\", \"bindings\": { \"ctrl-a\": \"editor::Copy\" } },"
+        " { \"bindings\": { \"ctrl-b\": \"editor::Copy\" } },"
+        " { \"context\": \"Pane\", \"bindings\": {"
+        "   \"ctrl-a\": \"editor::Cut\", \"ctrl-b\": \"editor::Cut\", \"ctrl-c\": \"editor::Cut\" } }]";
+    wsap_keymap *km = wsap_keymap_create();
+    assert(km && wsap_keymap_load_memory(km, bindings, sizeof(bindings) - 1, false, NULL, 0));
+    const char *flags[] = { "Pane", "Editor", "Workspace" };
+    const wsap_ctx_kv mode = { "mode", "full" };
+    wsap_context_env env = {
+        .flags = flags, .flag_count = 3, .kv = &mode, .kv_count = 1, .enclosing_flag = "Pane",
+    };
+    assert(!strcmp(resolve_name(km, "ctrl-a", &env), "editor::Copy"));
+    assert(!strcmp(resolve_name(km, "ctrl-b", &env), "editor::Cut"));
+    assert(!strcmp(resolve_name(km, "ctrl-c", &env), "editor::Cut"));
+    assert(wsap_keymap_add_binding(km, "Pane", "ctrl-a", "editor::Paste", NULL, true, NULL));
+    assert(!strcmp(resolve_name(km, "ctrl-a", &env), "editor::Paste"));
+    wsap_keymap_destroy(km);
+
+    km = wsap_keymap_create();
+    assert(km && wsap_keymap_load_defaults(km, NULL, 0));
+#ifdef __APPLE__
+    assert(!strcmp(resolve_name(km, "cmd-f", &env), "buffer_search::Deploy"));
+    assert(!strcmp(resolve_name(km, "cmd-shift-enter", &env), "editor::NewlineAbove"));
+#else
+    assert(!strcmp(resolve_name(km, "ctrl-f", &env), "buffer_search::Deploy"));
+    assert(!strcmp(resolve_name(km, "ctrl-shift-enter", &env), "editor::NewlineAbove"));
+#endif
+    wsap_keymap_destroy(km);
+}
+
 static void test_load_defaults(void)
 {
     wsap_keymap *km = wsap_keymap_create();
@@ -457,6 +500,7 @@ int main(void)
     test_context_lifetime();
     test_chord_index();
     test_load_defaults();
+    test_enclosing_scope();
     test_temp_dir_remove(root);
     printf("keymap_test: PASS\n");
     return 0;

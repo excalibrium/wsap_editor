@@ -95,6 +95,10 @@ typedef struct wsap_context_env {
     /* Key-value attributes for equality and comparison predicates. */
     const wsap_ctx_kv *kv;
     size_t kv_count;
+    /* Optional entry of flags that names the scope around the focused view, such as "Pane"
+     * around "Editor". A built-in binding that needs this flag does not replace a binding of
+     * the focused view, even if it loads later. */
+    const char *enclosing_flag;
     /* Optional enclosing scope consulted by descendant (`Parent > Child`) rules. */
     const struct wsap_context_env *parent;
     /* Optional dynamic flag lookup callback used when flags do not contain name. */

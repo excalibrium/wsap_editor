@@ -6206,6 +6206,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
         env->flag_count = nf;
         env->kv = kv_buf;
         env->kv_count = nk;
+        env->enclosing_flag = "Pane";
         if (settings_nav) {
             static const char *const flags[] = { "SettingsWindow" };
             static const wsap_context_env settings = { .flags = flags, .flag_count = 1 };
