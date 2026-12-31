@@ -156,6 +156,7 @@ struct wsap_vim_state {
      * describe the current text whenever pending_argument is set. */
     struct wsap_syntax *syntax;
     const struct editor_language *language; /* For new lines and > and <. Can be NULL. */
+    struct wsap_line_gaps gaps; /* Keeps the visible column when j and k change the line. */
     uint32_t view_first; /* First and last visible line. */
     uint32_t view_last;
 

@@ -323,6 +323,78 @@ static uint64_t line_col_to_offset(const struct editor_text *text,
     return scan_columns(text, line, line.length, target, tab_size, &col);
 }
 
+static size_t line_gaps(const struct wsap_line_gaps *gaps, uint32_t line,
+                        struct wsap_line_gap out[WSAP_LINE_GAPS_MAX])
+{
+    size_t count = gaps && gaps->read ? gaps->read(gaps->data, line, out) : 0;
+    /* A caret behind one gap is also behind the gaps before it in the same place. */
+    for (size_t i = count; i > 1; i--) {
+        if (out[i - 1].caret_after && out[i - 2].byte_col == out[i - 1].byte_col) out[i - 2].caret_after = true;
+    }
+    return count;
+}
+
+/* Rounds the sum instead of each gap, so several gaps do not add up their errors. */
+static uint64_t gap_columns(const struct wsap_line_gap *gaps, size_t count, uint64_t byte_col)
+{
+    float columns = 0.0f;
+    for (size_t i = 0; i < count && gaps[i].byte_col <= byte_col; i++) {
+        if (gaps[i].byte_col < byte_col || gaps[i].caret_after) columns += gaps[i].columns;
+    }
+    return (uint64_t)(columns + 0.5f);
+}
+
+uint64_t wsap_visible_column(const struct wsap_line_gaps *gaps, const struct editor_text *text,
+                             uint64_t offset)
+{
+    struct wsap_line_gap items[WSAP_LINE_GAPS_MAX];
+    uint32_t line = 0;
+    uint64_t byte_col = 0;
+    uint64_t column = offset_display_col(text, offset, WSAP_DEFAULT_TAB_SIZE);
+    if (!gaps || !gaps->read || !editor_text_locate(text, offset, &line, &byte_col)) return column;
+    return column + gap_columns(items, line_gaps(gaps, line, items), byte_col);
+}
+
+uint64_t wsap_offset_at_visible_column(const struct wsap_line_gaps *gaps, const struct editor_text *text,
+                                       uint32_t line, uint64_t column)
+{
+    struct wsap_line_gap items[WSAP_LINE_GAPS_MAX];
+    size_t count = line_gaps(gaps, line, items);
+    struct editor_line ln;
+    if (!count || !editor_text_line(text, line, &ln))
+        return line_col_to_offset(text, line, column, WSAP_DEFAULT_TAB_SIZE);
+    /* The gaps divide the line into parts, each shifted by the gaps before it. A caret
+     * position next to a gap belongs to the part on whose side the caret appears. */
+    uint64_t best = ln.start, distance = UINT64_MAX;
+    float shift = 0.0f;
+    for (size_t i = 0; i <= count; shift += i < count ? items[i].columns : 0.0f, i++) {
+        const struct wsap_line_gap *left = i ? &items[i - 1] : NULL, *right = i < count ? &items[i] : NULL;
+        uint64_t low = ln.start, high = ln.start + ln.length;
+        if (left) {
+            low += left->byte_col;
+            if (!left->caret_after) low = low < high ? text_utf8_next(text, low) : high + 1;
+        }
+        if (right) {
+            if (right->caret_after && !right->byte_col) continue;
+            high = ln.start + right->byte_col;
+            if (right->caret_after) high = text_utf8_prev(text, high);
+        }
+        if (low > high) continue;
+        uint64_t moved = (uint64_t)(shift + 0.5f);
+        uint64_t at = line_col_to_offset(text, line, column > moved ? column - moved : 0,
+                                         WSAP_DEFAULT_TAB_SIZE);
+        at = at < low ? low : at > high ? high : at;
+        uint64_t seen = offset_display_col(text, at, WSAP_DEFAULT_TAB_SIZE) +
+                        gap_columns(items, count, at - ln.start);
+        uint64_t off = seen > column ? seen - column : column - seen;
+        if (off < distance) {
+            best = at;
+            distance = off;
+        }
+    }
+    return best;
+}
+
 static uint64_t leading_space(const struct editor_text *text, uint64_t start,
                               uint64_t length, bool allow_cr)
 {
@@ -889,8 +961,7 @@ static void move_vertical(struct wsap_cursors *cursors,
             continue;
         }
         if (!c->has_preferred_col) {
-            c->preferred_col =
-                offset_display_col(text, c->head, WSAP_DEFAULT_TAB_SIZE);
+            c->preferred_col = wsap_visible_column(&cursors->gaps, text, c->head);
             c->has_preferred_col = true;
         }
         int64_t target_line = (int64_t)cur_line + delta;
@@ -899,9 +970,8 @@ static void move_vertical(struct wsap_cursors *cursors,
         } else if (target_line >= (int64_t)line_count) {
             target_line = (int64_t)line_count - 1;
         }
-        uint64_t off = line_col_to_offset(text, (uint32_t)target_line,
-                                          c->preferred_col,
-                                          WSAP_DEFAULT_TAB_SIZE);
+        uint64_t off = wsap_offset_at_visible_column(&cursors->gaps, text, (uint32_t)target_line,
+                                                     c->preferred_col);
         apply_target(c, off, extend);
     }
     wsap_cursors_normalize(cursors, doc);
@@ -1391,10 +1461,10 @@ bool wsap_cursors_add_above(struct wsap_cursors *cursors,
     }
     uint64_t pref = top->has_preferred_col
                         ? top->preferred_col
-                        : offset_display_col(text, top->head, WSAP_DEFAULT_TAB_SIZE);
+                        : wsap_visible_column(&cursors->gaps, text, top->head);
     top->preferred_col = pref;
     top->has_preferred_col = true;
-    uint64_t off = line_col_to_offset(text, line_idx - 1, pref, WSAP_DEFAULT_TAB_SIZE);
+    uint64_t off = wsap_offset_at_visible_column(&cursors->gaps, text, line_idx - 1, pref);
     struct wsap_cursor added = {off, off, pref, true};
     return wsap_cursors_add(cursors, added, doc);
 }
@@ -1415,10 +1485,10 @@ bool wsap_cursors_add_below(struct wsap_cursors *cursors,
     }
     uint64_t pref = bot->has_preferred_col
                         ? bot->preferred_col
-                        : offset_display_col(text, bot->head, WSAP_DEFAULT_TAB_SIZE);
+                        : wsap_visible_column(&cursors->gaps, text, bot->head);
     bot->preferred_col = pref;
     bot->has_preferred_col = true;
-    uint64_t off = line_col_to_offset(text, line_idx + 1, pref, WSAP_DEFAULT_TAB_SIZE);
+    uint64_t off = wsap_offset_at_visible_column(&cursors->gaps, text, line_idx + 1, pref);
     struct wsap_cursor added = {off, off, pref, true};
     return wsap_cursors_add(cursors, added, doc);
 }

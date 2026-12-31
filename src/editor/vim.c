@@ -1042,15 +1042,12 @@ static uint64_t vertical(struct pass *p, uint64_t caret, int64_t delta)
     struct wsap_cursor *sel = p->sel;
     uint32_t line = vim_line_of(text, caret);
     if (!sel->has_preferred_col) {
-        sel->preferred_col = caret - vim_line(text, line).start;
+        sel->preferred_col = wsap_visible_column(&p->v->gaps, text, caret);
         sel->has_preferred_col = true;
     }
     int64_t last = (int64_t)editor_text_line_count(text) - 1, target = line + delta;
     target = target < 0 ? 0 : target > last ? last : target;
-    struct editor_line ln = vim_line(text, (uint32_t)target);
-    uint64_t off = ln.start + (sel->preferred_col < ln.length ? sel->preferred_col : ln.length);
-    while (off > ln.start && (vim_byte(text, off) & 0xC0u) == 0x80u) off--;
-    return off;
+    return wsap_offset_at_visible_column(&p->v->gaps, text, (uint32_t)target, sel->preferred_col);
 }
 
 /* w stops an operator at the end of a line, and cw keeps the blanks after the

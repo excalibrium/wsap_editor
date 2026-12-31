@@ -1309,6 +1309,25 @@ static float inlay_advance_at(const struct span_inlay_hint *sh, size_t nsh,
     return adv;
 }
 
+/* A parameter hint belongs to the text after it, and any other hint to the text
+ * before it. A bar caret stands between a hint and the text that the hint belongs
+ * to only if there is no other choice. A block caret covers the character at byte_col. */
+static bool caret_after_hint(enum wsap_inlay_kind kind, bool at_end, bool block)
+{
+    return !at_end && (block || kind == WSAP_INLAY_PARAMETER);
+}
+
+/* Returns how many of the hints a caret at byte_col has on its left. */
+static size_t hints_before_caret(const struct span_inlay_hint *sh, size_t nsh,
+                                 uint64_t byte_col, bool at_end, bool block)
+{
+    size_t count = 0u;
+    for (size_t i = 0u; i < nsh && sh[i].rel_byte <= byte_col; i++) {
+        if (sh[i].rel_byte < byte_col || caret_after_hint(sh[i].kind, at_end, block)) count = i + 1u;
+    }
+    return count;
+}
+
 /* Computes the pixel offset from the line origin for byte_col using the same
  * token boundaries, tab stops, inlay hints, and shaped advances as editor_paint(). */
 static int line_byte_to_x_px_h(const wsap_editor_view *view,
@@ -3388,6 +3407,26 @@ static void rebuild_popup_text(wsap_editor_view *view, uint64_t diag_off,
 static bool editor_block_caret(const wsap_editor_view *view)
 {
     return view->vim && view->vim->enabled && view->vim->mode != WSAP_VIM_INSERT;
+}
+
+static size_t read_hint_gaps(const void *data, uint32_t line, struct wsap_line_gap out[WSAP_LINE_GAPS_MAX])
+{
+    static_assert(WSAP_MAX_LINE_HINTS <= WSAP_LINE_GAPS_MAX);
+    const wsap_editor_view *view = data;
+    struct wsap_inlay_hint raw_hints[WSAP_MAX_LINE_HINTS];
+    struct span_inlay_hint sh[WSAP_MAX_LINE_HINTS];
+    struct editor_line li;
+    if (!view->show_inlay_hints || !view->inlay_hints.count ||
+        !editor_text_line(editor_document_text(view->doc), line, &li)) return 0u;
+    size_t count = collect_span_inlay_hints(view, line, 0u, li.length, true, raw_hints, sh);
+    for (size_t i = 0u; i < count; i++) {
+        out[i] = (struct wsap_line_gap){
+            .byte_col = sh[i].rel_byte,
+            .columns = sh[i].total_adv / space_advance_px(view),
+            .caret_after = caret_after_hint(sh[i].kind, sh[i].rel_byte >= li.length, editor_block_caret(view)),
+        };
+    }
+    return count;
 }
 
 static void notify_caret_line_if_changed(wsap_editor_view *view)
@@ -7522,8 +7561,9 @@ row_overlays:
                     }
                     uint64_t hcol = off - r_start;
                     int cx = text_x0 - view->scroll_x_px +
-                             line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks,
-                                                 hcol, tab_sz, span_hints, nsh, hcol < rlen);
+                             line_byte_to_x_px_h(view, rbytes, rlen, use_toks, use_ntoks, hcol, tab_sz, span_hints,
+                                                 hints_before_caret(span_hints, nsh, hcol, hcol >= rlen, vim_block),
+                                                 true);
                     struct pc_caret_op caret = { { cx, py + 1, caret_bar_w, lh - 2 }, SIZE_MAX };
                     if (vim_block) {
                         int bw = cw;
@@ -8874,6 +8914,7 @@ bool wsap_editor_view_init(wsap_editor_view *view,
         view->owns_doc = false;
         return false;
     }
+    view->cursors.gaps = (struct wsap_line_gaps){ read_hint_gaps, view };
     view->folds = editor_folds_create();
     view->diagnostics = editor_diagnostics_create();
     wsap_breakpoints_init(&view->breakpoints);
@@ -9467,8 +9508,9 @@ static void position_caret(wsap_editor_view *view, uint32_t line, uint64_t bcol,
         struct wsap_inlay_hint raw_hints[WSAP_MAX_LINE_HINTS];
         struct span_inlay_hint sh[WSAP_MAX_LINE_HINTS];
         size_t nsh = collect_span_inlay_hints(view, line, 0u, li.length, true, raw_hints, sh);
+        nsh = hints_before_caret(sh, nsh, bcol, bcol >= li.length, editor_block_caret(view));
         int caret_x = line_byte_to_x_px_h(view, bytes, bcol < li.length ? bcol : li.length,
-                                          NULL, 0, bcol, tab_sz, sh, nsh, bcol < li.length);
+                                          NULL, 0, bcol, tab_sz, sh, nsh, true);
         /* A jump can reveal a wider line than any measured by the last paint. */
         if (caret_x > view->cached_max_line_w) view->cached_max_line_w = caret_x;
         struct gutter_layout gl = compute_gutter_layout(view);

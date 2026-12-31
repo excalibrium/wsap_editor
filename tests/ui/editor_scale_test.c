@@ -413,6 +413,72 @@ static void check_vim_caret(wui_tk_font_session *fonts, float scale)
     wsap_editor_view_destroy(&view);
 }
 
+static wui_tk_rect2i caret_bounds(wui_tk_surface *surface, wsap_editor_view *view, wui_tk_scene *scene)
+{
+    wsap_caret_reset(&view->caret);
+    wsap_editor_view_refresh_caret(view);
+    assert(wui_tk_surface_build_scene(surface, scene) == WUI_TK_OK);
+    for (uint32_t i = 0; i < scene->op_count; i++) {
+        const wui_tk_scene_op *op = &scene->ops[i];
+        if (op->kind == WUI_TK_OP_RECT && wui_tk_color_eq(op->color0, view->theme->caret)) return op->bounds_px;
+    }
+    assert(0 && "missing caret");
+    return (wui_tk_rect2i){0};
+}
+
+/* Moving up and down past a hint keeps the caret where the user sees it. */
+static void check_hint_caret(wui_tk_font_session *fonts, float scale, bool vim)
+{
+    static const char first[] = "owned_ids = list(service.get(user, every, workspace))\n";
+    static const char second[] = "service.delete_workspaces(owned_ids, force, every, workspace)\n";
+    enum { NAME_END = 9, ARGUMENT = 29, FIRST = sizeof(first) - 1, SECOND = sizeof(second) - 1 };
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_replace(doc, 0, 0, first, FIRST) &&
+           editor_document_replace(doc, FIRST, 0, second, SECOND));
+    wui_tk_font_begin_frame(fonts, scale);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wsap_editor_view view;
+    assert(wsap_editor_view_init(&view, doc, true, NULL, fonts, 14));
+    assert(wui_tk_surface_set_root(&surface, &view.widget));
+    wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(wui_tk_px(scale, 1000), wui_tk_px(scale, 200)));
+    wui_tk_widget_focus(&view.widget);
+    wsap_editor_view_set_vim_enabled(&view, vim);
+    assert(wsap_inlay_hints_add(&view.inlay_hints, 0, NAME_END, ": list[Any]", WSAP_INLAY_TYPE));
+    assert(wsap_inlay_hints_add(&view.inlay_hints, 0, ARGUMENT, "user_id=", WSAP_INLAY_PARAMETER));
+
+    wui_tk_scene scene = {0};
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&view.cursors);
+    wsap_cursors_set(&view.cursors, NAME_END, NAME_END);
+    wui_tk_rect2i caret = caret_bounds(&surface, &view, &scene);
+    wui_tk_rect2i type = text_bounds(&scene, ": list[Any]"), argument = text_bounds(&scene, "user_id=");
+    assert(vim ? caret.x >= type.x + type.width : caret.x <= type.x && caret.x > type.x - view.cell_w);
+    wsap_cursors_set(&view.cursors, ARGUMENT, ARGUMENT);
+    caret = caret_bounds(&surface, &view, &scene);
+    assert(caret.x >= argument.x + argument.width && caret.x < argument.x + argument.width + view.cell_w);
+
+    for (uint64_t at = FIRST; at < FIRST + SECOND - 1; at++) {
+        wsap_cursors_set(&view.cursors, at, at);
+        int x = caret_bounds(&surface, &view, &scene).x;
+        wui_tk_ui_event up = wui_tk_ui_event_text("k", 1, 0), down = wui_tk_ui_event_text("j", 1, 0);
+        if (vim) wui_tk_surface_dispatch(&surface, &up);
+        else wsap_cursors_move_up(&view.cursors, doc, false);
+        assert(pc->head < FIRST);
+        int above = caret_bounds(&surface, &view, &scene).x;
+        bool in_hint = (x > type.x - view.cell_w && x < type.x + type.width + view.cell_w) ||
+                       (x > argument.x - view.cell_w && x < argument.x + argument.width + view.cell_w);
+        assert(abs(above - x) <= (in_hint ? type.width / 2 + view.cell_w : view.cell_w));
+        if (vim) wui_tk_surface_dispatch(&surface, &down);
+        else wsap_cursors_move_down(&view.cursors, doc, false);
+        assert(pc->head == at);
+    }
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_destroy(&surface);
+    wsap_editor_view_destroy(&view);
+}
+
 static void check_pixel_scroll(wui_tk_font_session *fonts)
 {
     char text[1024] = "first\nsecond\n";
@@ -1364,6 +1430,9 @@ int main(void)
     check_caret_focus(fonts);
     check_vim_caret(fonts, 1.0f);
     check_vim_caret(fonts, 2.0f);
+    check_hint_caret(fonts, 1.0f, false);
+    check_hint_caret(fonts, 1.25f, false);
+    check_hint_caret(fonts, 2.0f, true);
     check_pixel_scroll(fonts);
     check_resize_interactions(fonts);
     check_viewport_reflow(fonts);

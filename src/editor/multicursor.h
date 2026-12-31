@@ -26,6 +26,34 @@ struct wsap_cursor {
     bool has_preferred_col;
 };
 
+/* Space that an annotation takes up inside a line, measured in display columns. */
+struct wsap_line_gap {
+    uint64_t byte_col;
+    float columns;
+    /* A caret at byte_col stands behind the gap instead of before it. */
+    bool caret_after;
+};
+
+/* Largest number of gaps that one line reports. */
+#define WSAP_LINE_GAPS_MAX 16u
+
+/* Reports the gaps of a line. Without read, lines have no gaps. */
+struct wsap_line_gaps {
+    /* Writes the gaps ordered by byte column and returns their number. */
+    size_t (*read)(const void *data, uint32_t line, struct wsap_line_gap out[WSAP_LINE_GAPS_MAX]);
+    const void *data;
+};
+
+/* Returns the display column where a caret at offset appears, including gaps. */
+uint64_t wsap_visible_column(const struct wsap_line_gaps *gaps, const struct editor_text *text,
+                             uint64_t offset);
+
+/* Returns the offset in line where a caret appears at a display column. A column
+ * inside a tab gives the tab, a column inside a gap gives the closest position next
+ * to the gap, and a column past the end of the line gives the end of the line. */
+uint64_t wsap_offset_at_visible_column(const struct wsap_line_gaps *gaps, const struct editor_text *text,
+                                       uint32_t line, uint64_t column);
+
 /* Saved cursor array state stored inside the selection history ring. */
 struct wsap_cursor_snapshot {
     struct wsap_cursor *items;
@@ -43,6 +71,9 @@ struct wsap_cursors {
     size_t history_start;
     size_t history_count;
     size_t history_pos;
+    /* Set by a view that draws annotations inside its lines. Vertical movement
+     * then keeps the column that the user sees. */
+    struct wsap_line_gaps gaps;
 };
 
 /* Circular buffer storing text removed by line-end kill commands. */
