@@ -14,6 +14,8 @@
 #include "platform/program.h"
 #include "platform/path.h"
 #ifdef _WIN32
+#include "ide/task/launch.h"
+#include "platform/win32/child.h"
 #include "platform/win32/utf.h"
 #endif
 
@@ -1622,15 +1624,47 @@ static bool start_process(const char *command, const char *const *args, size_t a
                           const char *root_path, const char *const *env, size_t env_count,
                           const wsap_lsp_callbacks *callbacks, wsap_lsp_client **out_client)
 {
-    if (!command || !command[0] || !out_client)
+    if (!command || !command[0] || !out_client || (arg_count && !args))
         return false;
     *out_client = NULL;
 
     wsap_lsp_client *client = calloc(1, sizeof(*client));
     if (!client) return false;
     struct wsap_spawn spec = {.cwd = root_path, .env = env, .env_count = env_count,
-                              .errors = WSAP_CAPTURE};
-    if (!wsap_start_tool(&client->child, spec, command, args, arg_count)) {
+                              .input = true, .output = true, .errors = WSAP_CAPTURE};
+#ifdef _WIN32
+    char **env_array = NULL;
+    char *resolved = NULL;
+    bool shell = false;
+    bool builtin = false;
+    bool started = false;
+    bool env_ok = true;
+    if (env_count) {
+        env_ok = env_count <= SIZE_MAX / sizeof(*env_array) - 1u;
+        if (env_ok) env_array = calloc(env_count + 1u, sizeof(*env_array));
+        if (env_ok && env_array)
+            for (size_t i = 0; i < env_count; ++i) env_array[i] = (char *)env[i];
+        env_ok = env_ok && env_array != NULL;
+    }
+    if (env_ok &&
+        wsap_task_resolve_program(command, root_path, env_array, &resolved, &shell, &builtin) &&
+        !builtin) {
+        if (!shell) {
+            started = wsap_start_tool(&client->child, spec, resolved, args, arg_count);
+        } else {
+            wsap_task task = {.args = (char **)(void *)args, .arg_count = arg_count};
+            char *cmdline = wsap_task_win_build_cmd_line(resolved, false, &task,
+                                                         wsap_task_win_cmd_max_units());
+            if (cmdline) started = wsap_win_start_cmd(&client->child, &spec, cmdline);
+            free(cmdline);
+        }
+    }
+    free(resolved);
+    free(env_array);
+#else
+    bool started = wsap_start_tool(&client->child, spec, command, args, arg_count);
+#endif
+    if (!started) {
         free(client);
         return false;
     }

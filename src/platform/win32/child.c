@@ -214,7 +214,8 @@ static bool redirect(wsap_pipe *pipe, HANDLE *handle, bool input, bool capture)
     return false;
 }
 
-bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spec)
+static bool start_with_line(struct wsap_process *child, const struct wsap_spawn *spec,
+                            wchar_t *line)
 {
     *child = (struct wsap_process){.code = -1};
     HANDLE stdio[3] = {0};
@@ -229,11 +230,56 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
         child->interrupt = CreateEventW(&sa, FALSE, FALSE, NULL);
         ok = child->interrupt != NULL;
     }
-    if (ok) ok = wsap_win_launch(child, spec, stdio, NULL, NULL);
+    if (ok) ok = wsap_win_launch(child, spec, stdio, NULL, line);
     for (int i = 0; i < 3; ++i)
         if (stdio[i] && stdio[i] != INVALID_HANDLE_VALUE && (i != 2 || stdio[i] != stdio[1]))
             CloseHandle(stdio[i]);
     if (!ok) wsap_process_stop(child, 0);
+    return ok;
+}
+
+bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spec)
+{
+    return start_with_line(child, spec, NULL);
+}
+
+bool wsap_win_start_cmd(struct wsap_process *child, const struct wsap_spawn *spec,
+                        const char *command)
+{
+    if (!child || !spec || !command || !*command) return false;
+    wchar_t system[MAX_PATH];
+    UINT n = GetSystemDirectoryW(system, ARRAYSIZE(system));
+    if (!n || n >= ARRAYSIZE(system)) {
+        errno = ENOENT;
+        return false;
+    }
+    wchar_t *cmd = wsap_wide(command);
+    if (!cmd) return false;
+    size_t cmd_len = wcslen(cmd);
+    if (cmd_len > 32768u - 48u || (size_t)n > 32768u - 48u - cmd_len) {
+        free(cmd);
+        errno = E2BIG;
+        return false;
+    }
+    size_t capacity = (size_t)n + cmd_len + 48u;
+    wchar_t *line = malloc(capacity * sizeof(*line));
+    if (!line) {
+        free(cmd);
+        errno = ENOMEM;
+        return false;
+    }
+    /* /E:ON guarantees %cd:~,% expansion even when the registry disables
+     * Command Extensions; /V:OFF keeps '!' literal under registry overrides. */
+    int wrote = swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /E:ON /V:OFF /S /C \"%ls\"",
+                         system, cmd);
+    free(cmd);
+    if (wrote < 0 || (size_t)wrote >= capacity) {
+        free(line);
+        errno = E2BIG;
+        return false;
+    }
+    bool ok = start_with_line(child, spec, line);
+    free(line);
     return ok;
 }
 
