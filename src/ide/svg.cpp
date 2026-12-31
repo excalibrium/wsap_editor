@@ -2,7 +2,9 @@
 
 #include <lunasvg.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <memory>
 
@@ -17,10 +19,13 @@ extern "C" uint8_t *wsap_svg_render(const uint8_t *data, size_t len, uint32_t *w
         if (!std::isfinite(iw) || !std::isfinite(ih) || iw <= 0 || ih <= 0) return nullptr;
         double w = *width ? *width : std::ceil(double(iw));
         double h = *height ? *height : std::ceil(double(ih));
-        if (w > limit || h > limit || w > INT32_MAX / 4 || h > INT32_MAX || w * h > SIZE_MAX / 4)
+        if (w > limit || h > limit || w > INT32_MAX / 4 || h > INT32_MAX)
             return nullptr;
 
         const auto cols = static_cast<int>(w), rows = static_cast<int>(h);
+        if (cols <= 0 || rows <= 0 ||
+            static_cast<size_t>(cols) > SIZE_MAX / 4 / static_cast<size_t>(rows))
+            return nullptr;
         std::unique_ptr<uint8_t, decltype(&std::free)> pixels(
             static_cast<uint8_t *>(std::calloc(static_cast<size_t>(cols) * rows, 4)), &std::free);
         if (!pixels) return nullptr;

@@ -481,6 +481,91 @@ static void test_svg_extreme_dims(void)
 #endif
 }
 
+static void test_audit_edges(void)
+{
+    /* Unclosed SVG attribute quote must return false rather than read past end. */
+    const char *unclosed = "<SVG width=\"120>";
+    wsap_svg_info info;
+    assert(wsap_svg_parse_info(unclosed, strlen(unclosed), &info));
+    assert(!info.has_width && !info.has_height);
+
+    const char *good_svg = "<SVG WIDTH=\"40\" HEIGHT=\"20\" viewBox=\"0, 0, 40, 20\"/>";
+    assert(wsap_svg_parse_info(good_svg, strlen(good_svg), &info));
+    assert(info.has_width && info.has_height && info.has_viewbox);
+
+    /* Image view clamps NaN and rejects zero dimensions cleanly. */
+    wsap_image_view view;
+    wsap_image_view_init(&view);
+    assert(!wsap_image_view_fit_to_view(&view, 0u, 10u, 100u, 100u));
+    view.zoom = NAN;
+    wsap_image_view_zoom_in(&view);
+    assert(isfinite(view.zoom) && view.zoom >= view.min_zoom);
+
+    /* Top-down 32-bit BMP (valid) and INT32_MIN height BMP (must fail cleanly). */
+    uint8_t bmp[54 + 4] = {0};
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    uint32_t fsz = sizeof(bmp), off = 54u, hsz = 40u, w = 1u;
+    int32_t h_topdown = -1;
+    uint16_t planes = 1u, bpp = 32u;
+    memcpy(bmp + 2, &fsz, 4);
+    memcpy(bmp + 10, &off, 4);
+    memcpy(bmp + 14, &hsz, 4);
+    memcpy(bmp + 18, &w, 4);
+    memcpy(bmp + 22, &h_topdown, 4);
+    memcpy(bmp + 26, &planes, 2);
+    memcpy(bmp + 28, &bpp, 2);
+    bmp[54] = 10; bmp[55] = 20; bmp[56] = 30; bmp[57] = 255;
+    struct wsap_image img = {0};
+    assert(wsap_image_decode(bmp, sizeof(bmp), &img));
+    assert(img.width == 1u && img.height == 1u);
+    wsap_image_free(&img);
+
+    int32_t h_min = INT32_MIN;
+    memcpy(bmp + 22, &h_min, 4);
+    assert(!wsap_image_decode(bmp, sizeof(bmp), &img));
+
+    /* Truncated P6 16-bit and P3 must fail cleanly. */
+    const char *p6_trunc = "P6\n2 2\n65535\n\x00\x01";
+    assert(!wsap_image_decode((const uint8_t *)p6_trunc, strlen(p6_trunc) + 2u, &img));
+    const char *p3_trunc = "P3\n2 2\n255\n10 20 30\n";
+    assert(!wsap_image_decode((const uint8_t *)p3_trunc, strlen(p3_trunc), &img));
+
+    /* Table parser: forced delim, semicolon auto-detect, empty bounds, unclosed quote. */
+    wsap_table_doc td = {0};
+    assert(wsap_table_parse("", 0u, 0, &td));
+    size_t r0, c0, r1, c1;
+    assert(!wsap_table_selection_bounds(&td, &r0, &c0, &r1, &c1));
+    wsap_table_extend_selection(&td, 1, 1);
+    wsap_table_free(&td);
+    const char *semi = "a;b\n1;\"2\n";
+    assert(wsap_table_parse(semi, strlen(semi), 0, &td));
+    assert(td.delimiter == ';' && td.row_count >= 2u);
+    wsap_table_free(&td);
+    assert(wsap_table_parse("a|b\n1|2\n", 8u, '|', &td));
+    assert(td.delimiter == '|' && strcmp(wsap_table_cell(&td, 1u, 1u), "2") == 0);
+    wsap_table_free(&td);
+
+    /* Markdown entity decoding edge cases (decimal, hex, overflow, named). */
+    wsap_md_doc md = {0};
+    const char *ents = "&#65; &#x42; &#999999999999999999; &amp; &lt; &gt; &quot; &nbsp;";
+    assert(wsap_md_parse(ents, strlen(ents), &md));
+    assert(md.block_count >= 1u && strstr(md.blocks[0].text, "A B") != NULL);
+    wsap_md_free(&md);
+
+    /* SVG file loading via wsap_image_load_file. */
+#if defined(WSAP_HAS_RSVG) || defined(WSAP_HAS_LUNASVG)
+    char root[PATH_MAX], svg_path[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "viewers");
+    test_path_join(svg_path, sizeof(svg_path), root, "tiny.svg");
+    test_write_string(svg_path, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>");
+    assert(wsap_image_load_file(svg_path, &img));
+    assert(img.width == 8u && img.height == 8u);
+    wsap_image_free(&img);
+    test_temp_dir_remove(root);
+#endif
+}
+
 int main(void)
 {
     test_markdown();
@@ -493,6 +578,7 @@ int main(void)
     test_jpeg_setjmp_recovery();
 #endif
     test_svg_extreme_dims();
+    test_audit_edges();
     printf("PASS: viewers tests\n");
     return 0;
 }
