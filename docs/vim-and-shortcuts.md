@@ -40,7 +40,7 @@ Vim bindings follow Zed Vim mode. A numeric count before a key repeats the opera
 - **Modern** (default): `y`, `d`, `c`, and `x` write to the system clipboard, and `p` pastes the current clipboard contents, including text copied from other applications. Pasting with `p` over a selection preserves the clipboard for repeated pastes.
 - **Traditional**: `y`, `d`, `c`, `x`, `p`, and `P` use the unnamed Vim register shared across all tabs without reading or writing the system clipboard. Pasting with `p` over a selection stores the replaced text in the register, whereas `P` preserves the register.
 
-`Escape` in Insert mode preserves all cursors, whereas `Escape` in Normal mode collapses to a single cursor. `assets/keymaps/editor-shortcuts.json` defines the `Ctrl` shortcuts; rebind those shortcuts in the Keymap tab. On Linux and Windows, those bindings override shortcuts such as `Ctrl+F` and `Ctrl+A` while focus is inside an editor with Vim mode enabled.
+`Escape` in Insert mode preserves all cursors, whereas `Escape` in Normal mode collapses to a single cursor. You can rebind Vim `Ctrl` shortcuts in the Keymap tab. On Linux and Windows, those bindings override default shortcuts such as `Ctrl+F` and `Ctrl+A` while focus is inside an editor with Vim mode enabled.
 
 Marks, macros, named registers, block selection, Replace mode, and `:s` are not implemented.
 

@@ -3,7 +3,7 @@
 **World's first 2420 Hz ready IDE**\
 2420 Hz is roughly 413.22 µs; key-to-frame CPU time is 413.40 µs ([benchmark](docs/typing-benchmark.md)).
 
-`wsap_editor` is a local code editor with project search, Git integration, terminals, language servers, debugging, tasks, and Vim bindings. It uses `wui_tk` for the interface and rendering, YASL for desktop windows, and `wsap_vtcore` from [`wsap_term`](https://github.com/wenekar/wsap_term) for terminal emulation.
+`wsap_editor` is a local code editor with project search, Git integration, an integrated terminal powered by [`wsap_term`](https://github.com/wenekar/wsap_term), language servers, debugging, tasks, and Vim bindings.
 
 | Editing C and running tests in the terminal | Previewing the editor icon beside its SVG source |
 |---|---|
@@ -31,7 +31,6 @@ Download the [Windows x64 ZIP](https://github.com/wenekar/wsap_editor/releases/d
 ```sh
 meson setup build -Dbuildtype=debugoptimized
 meson compile -C build
-meson test -C build --print-errorlogs
 build/src/app/wsap_editor --dir .
 ```
 
@@ -42,7 +41,8 @@ build/src/app/wsap_editor --dir .
 - [Local workflows](docs/workflows.md)
 - [Vim navigation and Zed shortcuts](docs/vim-and-shortcuts.md)
 - [Language servers](docs/language-servers.md)
-- [Local editor feature audit](docs/feature-parity-audit.md)
+- [Color theme downloads](docs/themes.md)
+- [Local VSIX snippet support](docs/vsix.md)
 
 ## License
 

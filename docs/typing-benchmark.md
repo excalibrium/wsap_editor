@@ -1,19 +1,19 @@
 # Typing latency benchmark (0.2.0)
 
-**Scope:** 21-keystroke CPU trace from `0.2.0` development; raw samples are stored in [`typing-0.2.0.tsv`](typing-0.2.0.tsv).
+**Scope:** 21-keystroke CPU trace from `0.2.0`; raw samples are stored in [`typing-0.2.0.tsv`](typing-0.2.0.tsv).
 
-The trace records process CPU time from the post-XKB key callback through Vulkan frame submission. Both virtual displays ran at 60 Hz; GPU completion, compositor scheduling, and display scanout fall outside this measurement.
+The trace records process CPU time from key input through Vulkan frame submission. Both virtual displays ran at 60 Hz; GPU completion, compositor scheduling, and display scanout fall outside this measurement.
 
 ## CPU time per keystroke
 
 | Stage | Median | 95th percentile |
 |---|---:|---:|
-| Key callback through frame submission | 413.40 µs | 520.51 µs |
+| Key input through frame submission | 413.40 µs | 520.51 µs |
 | Drawing, included in key-to-submission total | 172.06 µs | 231.29 µs |
 
 ## Workload and environment
 
-Input arrived at 20 keys per second in a 9,938-line C file with the terminal panel visible and a second `wsap_editor` window idle on the second display. Neither widget measurement nor layout placement ran for any of the 21 keystrokes.
+Input arrived at 20 keys per second in a 9,938-line C file with the terminal panel visible and a second `wsap_editor` window idle on the second display.
 
 | Test parameter | Configuration |
 |---|---|

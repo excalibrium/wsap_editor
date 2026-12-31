@@ -26,14 +26,13 @@ Keep the three Visual C++ runtime DLLs beside `wsap_editor.exe`. The ZIP include
 
 ## Build with MSVC
 
-The [release notes](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) and `SOURCES.txt` inside the ZIP identify the exact Windows source revision. The original 0.2.0 source archive predates the port. Start with a clean checkout of the Windows revision so Meson can download the pinned subprojects.
+The [release notes](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) and `SOURCES.txt` inside the ZIP identify the exact Windows source revision. Start with a clean checkout so Meson can download the pinned subprojects.
 
 | Requirement | Details |
 |---|---|
-| Compiler | Visual Studio 2022 with the x64 C++ build tools, v143 runtime redistributables, and Windows SDK (built with MSVC 19.44) |
+| Compiler | Visual Studio 2022 with the x64 C++ build tools, v143 runtime redistributables, and Windows SDK (MSVC 19.44) |
 | Tools on `PATH` | Python 3.10 or newer, Meson 1.6 or newer, Ninja, Git, CMake, NASM, and vcpkg |
-| Dependency selection | [vcpkg manifest](../tools/windows/vcpkg.json), [x64 triplet](../tools/windows/x64-windows-editor.cmake), and [pinned sources](../tools/windows/deps.py) |
-| Verification | Windows 11 x64 in WinBoat, with the CPU renderer and a separate software Vulkan driver |
+| Dependency configuration | [vcpkg manifest](../tools/windows/vcpkg.json), [x64 triplet](../tools/windows/x64-windows-editor.cmake), and [pinned sources](../tools/windows/deps.py) |
 
 From the repository root in an x64 Developer PowerShell, install the static libraries and host tools. The triplet links the Visual C++ runtime dynamically (`/MD`). NASM assembles the SIMD routines in libjpeg-turbo.
 
@@ -47,7 +46,7 @@ $env:PATH = "$vp\x64-windows\tools\pkgconf;$vp\x64-windows\tools\shaderc;$env:PA
 python tools\windows\deps.py $work
 ```
 
-Run the tests first. If `ty` is on `PATH` at setup time, the suite also runs [Python navigation and file-change checks](language-servers.md). The packaging command builds a separate optimized executable with link-time code generation. It records the Git revision and refuses to package a checkout with uncommitted changes.
+Run the build and test step, then package the optimized portable ZIP. The packaging script records the Git revision and refuses to package a checkout with uncommitted changes.
 
 ```powershell
 $prefix = Join-Path $vp 'x64-windows-editor'

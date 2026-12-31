@@ -6,7 +6,7 @@ Code navigation and hover depend on the active language server. `wsap_editor` st
 
 Open the command palette and run "Diagnostics: Check Workspace", or click the refresh button in Problems or Project Diagnostics, to scan the project—including unopened files. Select any problem to open its file at the reported line and column.
 
-Workspace checks query active servers that support [workspace diagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_diagnostic) and automatically start Python servers when the workspace contains a Python file, `pyproject.toml`, or `ty.toml`. File changes are debounced for 350 ms before requesting an updated report from subscribed servers. Pause refresh to keep the current list steady while newer reports arrive; resuming applies updates that still match the current files. Run "Diagnostics: Stop Workspace Checks" to cancel pending checks and clear workspace results while keeping diagnostics published for open files.
+Workspace checks query active servers that support [workspace diagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_diagnostic) and automatically start Python servers when the workspace contains a Python file, `pyproject.toml`, or `ty.toml`. After you edit a file, `wsap_editor` waits 350 ms before requesting an updated report from active servers. Pause refresh to keep the current list steady while newer reports arrive; resuming applies updates that still match the current files. Run "Diagnostics: Stop Workspace Checks" to cancel pending checks and clear workspace results while keeping diagnostics published for open files.
 
 [ty](https://docs.astral.sh/ty/reference/editor-settings/#diagnosticmode) reports diagnostics across the entire project and publishes live updates for open Python files, while other servers control their own workspace coverage. `wsap_editor` keeps each server's results separate and ignores closed-file reports outside the workspace.
 
@@ -68,8 +68,6 @@ Accepting a completion applies both the text and any [additional text edits](htt
 
 `wsap_editor` ignores unrecognized keys under `lsp` and omits those keys when saving `settings.json`.
 
-## Status, restarts, and verification
+## Status and restarts
 
 The status bar displays the language servers attached to the active document and marks any server that failed. In the command palette, "Editor: Restart Language Server" restarts every server attached to the active document, "Restart Language Server: ty" restarts a single server, and "Language Servers: Configure" opens the server configuration view.
-
-When Meson detects `ty` during setup, `meson test -C build ui_ty_navigation_test` verifies reference search, definition jumps, and jump-back navigation across Python classes and methods.

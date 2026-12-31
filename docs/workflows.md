@@ -214,7 +214,7 @@ For Python, the debugger attaches automatically to child processes with the same
 
 Markdown, SVG, and CSV previews follow unsaved edits from the source tab and move with the tab when saved under a new name. In image previews, pan with a touchpad or by dragging, and zoom with the scroll wheel or by holding `Ctrl` or `Cmd` while scrolling vertically on a touchpad.
 
-With a language server that supports call hierarchy, run "Call Hierarchy → Show Incoming Calls" and switch direction to inspect callees. Hover a symbol or call for its path, line, column, and nearby code (open documents include unsaved edits), and click to jump to the marked line. Reference search response behavior and picker controls follow [Find All References](find-references-behavior.md).
+With a language server that supports call hierarchy, run "Call Hierarchy → Show Incoming Calls" and switch direction to inspect callees. Hover a symbol or call for its path, line, column, and nearby code (open documents include unsaved edits), and click to jump to the marked line. Run Find All References (`gA` or `grr` in Vim mode) to list symbol references sorted by file, line, and column in a picker without moving the cursor until you select a match; previews reflect unsaved edits, and pressing `Escape` closes the picker without moving the cursor.
 
 Press `F2` on a symbol, enter the new name, and press `Enter`. Single-file renames apply immediately in one undo step. Multi-file renames open "Review Rename" so you can inspect affected files with the arrow keys, switch between Unified and Split diffs, expand unchanged lines, or press `Escape` to cancel. Applying a rename opens closed target files in background tabs with one undo step per file; use Save All to write them to disk. Before making any edits, `wsap_editor` checks that no target file changed externally or conflicts with an open tab, canceling the entire rename if any check fails. Multi-file rename covers text edits inside the current file and open project folders, up to 256 files and 128 MiB of combined original and updated text.
 
@@ -239,10 +239,4 @@ Each Settings tab preserves its category and scroll position; save with `Cmd+S` 
 
 Install color themes through "Theme Selector → Search Themes on Web..." or "Search Themes on Web..." in the command palette ([color theme downloads](themes.md)). Change file and directory icons through "Settings → Appearance → Icon Pack", or return to "Codicons (built-in)". UI controls retain the bundled [Microsoft Codicons](../assets/icons/NOTICE.md) and follow the active color theme.
 
-## Configuration loading and action coverage
-
-`wsap_editor` loads the platform keymap from the source tree when `dev_paths` is enabled, or from the installation directory. If neither file loads, `wsap_editor` uses the copy embedded in the executable. User bindings take precedence in all three cases.
-
-`wsap_editor` watches `settings.json` and `keymap.json`. If a change cannot be parsed, `wsap_editor` preserves the last working configuration. The Settings and Keymap tabs refuse to overwrite unsaved JSON edits or a file that changed on disk; resolve conflicts in the JSON tab before saving from the controls.
-
-The [action generator](../tools/gen_actions.py) combines the bundled Linux, macOS, and Windows Zed keymaps with editor-specific commands, and the [coverage test](../tests/ide/action_coverage_test.c) verifies registration. See the [feature audit](feature-parity-audit.md) for verified workflows, partial implementations, and exclusions.
+`settings.json` and `keymap.json` reload automatically when modified on disk. If a file cannot be parsed, `wsap_editor` preserves the last working configuration. The Settings and Keymap tabs do not overwrite unsaved JSON edits or external changes; resolve conflicts in the JSON tab before saving from the controls.
