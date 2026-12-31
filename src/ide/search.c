@@ -735,6 +735,12 @@ static void gitignore_load_dir(gitignore_stack *st, const char *dir_path, size_t
     char line[1024];
     while (fgets(line, sizeof(line), fp)) {
         size_t len = strlen(line);
+        if (len == sizeof(line) - 1u && line[len - 1u] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+            }
+            continue;
+        }
         while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
             line[--len] = '\0';
         }
@@ -984,6 +990,12 @@ static void search_one_file(project_search_ctx *ctx, const char *path, const str
 
 static void search_walk(project_search_ctx *ctx, const char *dir_path, const char *within)
 {
+    while (within && *within == '/') {
+        within++;
+    }
+    if (within && !*within) {
+        within = NULL;
+    }
     if (ctx->count >= ctx->max_hits || search_cancelled(ctx)) {
         return;
     }
@@ -1044,6 +1056,12 @@ static void search_walk(project_search_ctx *ctx, const char *dir_path, const cha
         }
         if (is_dir) {
             const char *next = within && within[component] ? within + component + 1 : NULL;
+            while (next && *next == '/') {
+                next++;
+            }
+            if (next && !*next) {
+                next = NULL;
+            }
             search_walk(ctx, full, next);
         } else if (!within) {
             search_one_file(ctx, full, &st);
@@ -1972,6 +1990,11 @@ int wsap_file_match_score(const char *query, const char *path, size_t name,
 
 size_t wsap_split_location(const char *query, uint32_t *line, uint32_t *col)
 {
+    if (!query) {
+        if (line) *line = 0;
+        if (col) *col = 0;
+        return 0;
+    }
     uint32_t numbers[2] = { 0, 0 };
     size_t found = 0, end = strlen(query);
     while (end && (query[end - 1] == ' ' || query[end - 1] == '\t')) --end;

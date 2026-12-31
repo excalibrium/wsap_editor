@@ -394,6 +394,12 @@ static void gi_load(sym_gi_list *list, const char *dir_path, size_t root_len)
     char line[1024];
     while (fgets(line, sizeof(line), fp)) {
         size_t len = strlen(line);
+        if (len == sizeof(line) - 1u && line[len - 1u] != '\n') {
+            int ch;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+            }
+            continue;
+        }
         while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
             line[--len] = '\0';
         }
@@ -757,6 +763,7 @@ static bool cache_ensure_syms_cap(sym_cache *cache, size_t add)
         }
         ncap *= 2u;
     }
+    if (ncap > SIZE_MAX / sizeof(*cache->syms)) return false;
     sym_cached_symbol *grown = realloc(cache->syms, ncap * sizeof(*grown));
     if (!grown) return false;
     cache->syms = grown;
@@ -1915,6 +1922,11 @@ uint64_t wsap_symbol_index_query(wsap_symbol_index *idx,
     if (!idx) return 0u;
     char *qcopy = dup_str(query ? query : "");
     char *ecopy = (exclude_path && exclude_path[0]) ? dup_str(exclude_path) : NULL;
+    if (!qcopy || (exclude_path && exclude_path[0] && !ecopy)) {
+        free(qcopy);
+        free(ecopy);
+        return 0u;
+    }
     pthread_mutex_lock(&idx->mu);
     free(idx->query);
     free(idx->exclude_path);

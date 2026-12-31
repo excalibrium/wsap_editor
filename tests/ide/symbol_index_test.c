@@ -525,6 +525,49 @@ int main(void)
            single_path_ms, (double)single_path_worker_ns / 1e6);
     printf("  pathological gitignore glob:     wall=%.2f ms\n", glob_ms);
 
+    /* Audit edge cases: NULL guards, >1200-byte .gitignore line, shebang, binary skip, >64 dirty burst. */
+    assert(wsap_symbol_index_query(NULL, "x", NULL) == 0u);
+    wsap_symbol_index_cancel(NULL);
+    wsap_symbol_index_invalidate_path(NULL, NULL);
+    wsap_symbol_snapshot_free(NULL);
+    char edge_dir[PATH_MAX], edge_gi[PATH_MAX], shebang_f[PATH_MAX], bin_f[PATH_MAX];
+    test_path_join(edge_dir, sizeof(edge_dir), root, "sym_edges");
+    test_mkdir_p(edge_dir);
+    test_path_join(edge_gi, sizeof(edge_gi), edge_dir, ".gitignore");
+    char long_gi[1300];
+    memset(long_gi, 'z', 1200u);
+    memcpy(long_gi + 1200u, "*\n", 3u);
+    test_write_string(edge_gi, long_gi);
+    test_path_join(shebang_f, sizeof(shebang_f), edge_dir, "script_tool");
+    test_write_string(shebang_f, "#!/usr/bin/env python3\ndef unique_shebang_symbol_xyz():\n    return 1\n");
+    test_path_join(bin_f, sizeof(bin_f), edge_dir, "blob.c");
+    FILE *bf = fopen(bin_f, "wb");
+    assert(bf != NULL);
+    const char bin_bytes[] = { 'i', 'n', 't', ' ', 'x', '\0', '1', '\n' };
+    assert(fwrite(bin_bytes, 1u, sizeof(bin_bytes), bf) == sizeof(bin_bytes));
+    assert(fclose(bf) == 0);
+    const char *edge_roots[] = { edge_dir };
+    wsap_symbol_index_set_roots(idx, edge_roots, 1u);
+    for (int i = 0; i < 70; i++) {
+        char dirty[PATH_MAX];
+        char name[32];
+        snprintf(name, sizeof(name), "dirty_%d.c", i);
+        test_path_join(dirty, sizeof(dirty), edge_dir, name);
+        wsap_symbol_index_invalidate_path(idx, dirty);
+    }
+    uint64_t edge_seq = 0u;
+    uint64_t edge_gen = wsap_symbol_index_query(idx, "unique_shebang_symbol_xyz", NULL);
+    for (int i = 0; i < 500; i++) {
+        if (wsap_symbol_index_poll(idx, &edge_seq, &snap) &&
+            snap.query_gen == edge_gen && !snap.scanning) {
+            break;
+        }
+        struct timespec ts = { 0, 5000000 };
+        nanosleep(&ts, NULL);
+    }
+    assert(snap.query_gen == edge_gen && !snap.scanning);
+    wsap_symbol_snapshot_free(&snap);
+
     wsap_symbol_index_destroy(idx);
     test_temp_dir_remove(root3);
     test_temp_dir_remove(root2);

@@ -1225,6 +1225,63 @@ static void test_split_location(void)
     }
 }
 
+static void test_audit_edges(const char *root_base)
+{
+    uint32_t line = 99, col = 99;
+    assert(wsap_split_location(NULL, &line, &col) == 0u && line == 0u && col == 0u);
+
+    /* History wraparound past WSAP_SEARCH_HISTORY_CAP (32). */
+    wsap_search_history h;
+    wsap_search_history_init(&h);
+    for (int i = 0; i < 40; i++) {
+        char q[32];
+        snprintf(q, sizeof(q), "q%d", i);
+        wsap_search_history_push(&h, q);
+    }
+    assert(strcmp(wsap_search_history_prev(&h), "q39") == 0);
+    wsap_search_history_clear(&h);
+
+    char dir[PATH_MAX], src[PATH_MAX], sub[PATH_MAX], file[PATH_MAX], gi[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root_base, "search_edges");
+    test_path_join(src, sizeof(src), dir, "src");
+    test_path_join(sub, sizeof(sub), src, "sub");
+    test_mkdir_p(sub);
+    test_path_join(file, sizeof(file), sub, "target.c");
+    test_write_string(file, "needle_edge_token\n");
+
+    /* Overlong .gitignore line ending in '*' must not ignore target.c. */
+    test_path_join(gi, sizeof(gi), dir, ".gitignore");
+    char long_gi[1300];
+    memset(long_gi, 'a', 1200u);
+    memcpy(long_gi + 1200u, "*\n", 3u);
+    test_write_string(gi, long_gi);
+
+    const char *roots[] = { dir };
+    wsap_search_options opts = {0};
+    const char *subdirs[] = { "src/", "src//sub/" };
+    for (int i = 0; i < 2; i++) {
+        wsap_search_job *job = wsap_search_job_start_with_documents(
+            roots, 1u, "needle_edge_token", &opts, 10u, (uint64_t)(i + 1),
+            NULL, 0u, subdirs[i]);
+        assert(job != NULL);
+        wsap_search_job_result res = {0};
+        assert(wsap_search_job_finish(job, &res));
+        assert(res.ok && res.count == 1u);
+        wsap_search_project_hits_free(res.hits, res.count);
+    }
+
+    wsap_project_search_hit *hits = NULL;
+    size_t count = 0u;
+    char err[128] = {0};
+    assert(wsap_search_project(dir, "", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
+    assert(count == 0u);
+    opts.regex = true;
+    assert(!wsap_search_project(dir, "[unclosed", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
+    opts.regex = false;
+    assert(wsap_search_project("/no/such/wsap/dir", "x", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
+    assert(count == 0u);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1242,6 +1299,7 @@ int main(void)
     test_piece_search();
     test_literal_search_edge_cases(root);
     test_pathological_glob_filter(root);
+    test_audit_edges(root);
     benchmark_fuzzy_16k();
     test_temp_dir_remove(root);
     printf("search_test: PASS\n");
