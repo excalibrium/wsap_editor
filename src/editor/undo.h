@@ -60,6 +60,14 @@ bool editor_undo_undo(struct editor_undo *undo, struct editor_text *text,
 /* Applies the next redo group. `range` is optional, as for the undo. */
 bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text,
                       struct editor_edit_range *range);
+/* Reads the changes that the last undo, or the last redo, made to the text. Each
+ * has its offset in the text that the change before it left. Returns false after
+ * the last one. Call it before another edit. */
+struct editor_undo_change {
+    uint64_t offset, remove, insert;
+};
+bool editor_undo_applied(const struct editor_undo *undo, bool redo, size_t index,
+                         struct editor_undo_change *change);
 /* Ends the current undo group. The next edit starts a new group. */
 void editor_undo_break(struct editor_undo *undo);
 /* Ends the current undo group and returns a mark for editor_undo_join. */

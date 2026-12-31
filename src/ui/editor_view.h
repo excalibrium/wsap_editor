@@ -614,6 +614,10 @@ bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line);
 /* Folds all syntax regions (or only regions at depth >= min_depth). */
 void wsap_editor_view_fold_at_level(wsap_editor_view *view, uint32_t min_depth);
 
+/* Call after adding folds. Moves carets that are now hidden to the first line of
+ * their section. */
+void wsap_editor_view_folded(wsap_editor_view *view);
+
 /* Clears all active fold ranges. */
 void wsap_editor_view_unfold_all(wsap_editor_view *view);
 

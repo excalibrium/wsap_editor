@@ -26,4 +26,18 @@ bool wsap_editor_vim_paste(wsap_editor_view *view, const char *text, size_t len)
 uint64_t wsap_editor_vim_tick(wsap_editor_view *view, uint64_t now_ms);
 void wsap_editor_vim_wait_clear(struct wsap_vim_wait *wait);
 
+/* Matches the Vim mode to the selection after something else changed it, so
+ * that y and d act on what the user sees. Set edited after a change of the text. */
+void wsap_editor_vim_follow(wsap_editor_view *view, bool edited);
+
+/* Call after an edit that moved the selected text, which began at from. Keeps the
+ * caret and the other end of a Visual selection on their characters. */
+void wsap_editor_vim_moved(wsap_editor_view *view, uint64_t from);
+
+/* Prepare the cursors for a caret move of the editor, which extends a Visual
+ * selection. Returns false outside of Visual mode. Set past for a move to the
+ * end of a word. */
+bool wsap_editor_vim_open(wsap_editor_view *view, bool past);
+void wsap_editor_vim_close(wsap_editor_view *view, bool past);
+
 #endif

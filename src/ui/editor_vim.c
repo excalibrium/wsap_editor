@@ -19,6 +19,7 @@ void wsap_editor_view_set_vim_enabled(struct wsap_editor_view *ev, bool enabled)
             ev->vim = calloc(1u, sizeof(*ev->vim));
             if (!ev->vim) return;
             wsap_vim_init(ev->vim);
+            ev->vim->folds = ev->folds;
         }
         wsap_vim_set_enabled(ev->vim, true);
         wsap_editor_view_normalize_carets(ev);
@@ -78,6 +79,32 @@ void wsap_editor_vim_cancel_visual(wsap_editor_view *view)
         wsap_vim_handle_key(view->vim, view->doc, wsap_cursors_primary(&view->cursors),
                             0u, WSAP_VIM_KEY_ESC, false, false);
     }
+}
+
+void wsap_editor_vim_follow(wsap_editor_view *view, bool edited)
+{
+    if (view->vim)
+        wsap_vim_follow_selections(view->vim, editor_document_text(view->doc), &view->cursors, edited);
+}
+
+void wsap_editor_vim_moved(wsap_editor_view *view, uint64_t from)
+{
+    if (!wsap_vim_is_visual(view->vim)) return;
+    uint64_t by = wsap_cursor_start(*wsap_cursors_primary(&view->cursors)) - from;
+    view->vim->visual_anchor += by;
+    view->vim->visual_head += by;
+}
+
+bool wsap_editor_vim_open(wsap_editor_view *view, bool past)
+{
+    if (!wsap_vim_is_visual(view->vim)) return false;
+    wsap_vim_open_selections(view->vim, editor_document_text(view->doc), &view->cursors, past);
+    return true;
+}
+
+void wsap_editor_vim_close(wsap_editor_view *view, bool past)
+{
+    wsap_vim_close_selections(view->vim, editor_document_text(view->doc), &view->cursors, past);
 }
 
 /* The host inserts at each line of the last Visual selection. */
@@ -173,7 +200,7 @@ static bool run_key(wsap_editor_view *view, uint32_t cp, enum wsap_vim_special_k
         /* A command such as gl selects text. Visual mode shows that. */
         const struct wsap_cursor *after = wsap_cursors_primary(&view->cursors);
         if (after->anchor != before.anchor || after->head != before.head)
-            wsap_vim_follow_selection(vim, editor_document_text(view->doc), after);
+            wsap_editor_vim_follow(view, false);
         break;
     }
     }

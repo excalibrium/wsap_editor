@@ -5257,6 +5257,7 @@ static void update_drag_selection(wsap_editor_view *view, uint64_t off)
     }
     pc->has_preferred_col = false;
     wsap_cursors_normalize(&view->cursors, view->doc);
+    wsap_editor_vim_follow(view, false);
 }
 
 static size_t slice_tokens_for_span(const struct wsap_tok *src, size_t nsrc,
@@ -7553,9 +7554,8 @@ row_overlays:
                 for (size_t ci = 0u; ci < view->cursors.count; ci++) {
                     const struct wsap_cursor *cursor = &view->cursors.items[ci];
                     uint64_t off = cursor == pc ? head : cursor->head;
-                    if (cursor != pc && wsap_vim_is_normal(view->vim) &&
-                        off >= r_start && off <= li.end)
-                        off = wsap_vim_caret_offset(view->vim, txt, cursor);
+                    if (cursor != pc && vim_block && off >= r_start && off <= li.end)
+                        off = wsap_vim_selection_caret(txt, cursor);
                     if (off < r_start || (is_last_wrap ? off > r_end : off >= r_end)) {
                         continue;
                     }
@@ -8230,6 +8230,7 @@ static bool editor_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             } else {
                 wsap_cursors_set(&view->cursors, off, off);
             }
+            wsap_editor_vim_follow(view, false);
             view->dragging = true;
             view->drag_last_pos = p->pos;
             view->drag_autoscroll_due_ms = 0u;
@@ -8916,6 +8917,8 @@ bool wsap_editor_view_init(wsap_editor_view *view,
     }
     view->cursors.gaps = (struct wsap_line_gaps){ read_hint_gaps, view };
     view->folds = editor_folds_create();
+    editor_folds_track(view->folds, view->doc);
+    view->cursors.folds = view->folds;
     view->diagnostics = editor_diagnostics_create();
     wsap_breakpoints_init(&view->breakpoints);
     wsap_inlay_hints_init(&view->inlay_hints);
@@ -9017,6 +9020,7 @@ void wsap_editor_view_set_document(wsap_editor_view *view, struct editor_documen
 
     wsap_cursors_set(&view->cursors, 0u, 0u);
     wsap_editor_view_unfold_all(view);
+    editor_folds_track(view->folds, doc);
     wsap_editor_view_set_fold_candidates(view, NULL, 0u);
     wsap_editor_view_set_matches(view, NULL, 0u, 0u);
     wsap_editor_view_clear_doc_highlights(view);
@@ -9440,6 +9444,8 @@ void wsap_editor_view_scroll_columns(wsap_editor_view *view, int count, bool hal
 static void reveal_caret(wsap_editor_view *view, bool center)
 {
     if (!view || !view->doc) return;
+    /* A jump replaces a Visual selection. */
+    if (wsap_vim_is_visual(view->vim)) wsap_editor_vim_follow(view, false);
     wsap_editor_view_normalize_carets(view);
     const struct wsap_cursor *pc = wsap_cursors_primary_const(&view->cursors);
     const struct editor_text *txt = editor_document_text(view->doc);
@@ -9448,6 +9454,8 @@ static void reveal_caret(wsap_editor_view *view, bool center)
     if (!pc || !editor_text_locate(txt, wsap_editor_view_caret_offset(view), &line, &bcol)) {
         return;
     }
+    /* Moves pass over a collapsed section. A jump into one, or an edit there, opens it. */
+    if (editor_folds_hidden(view->folds, line)) editor_folds_remove(view->folds, line, line, false);
     if (view->popup_visible && view->popup_mode == WSAP_POPUP_COMPLETIONS &&
         view->popup_filter_anchor_valid) {
         if (line != view->popup_anchor_line || pc->head != pc->anchor ||
@@ -9542,6 +9550,38 @@ void wsap_editor_view_center_caret(wsap_editor_view *view)
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+/* Returns the visible position that stands for an end of a selection. */
+static uint64_t outside_folds(const wsap_editor_view *view, uint64_t off, bool exclusive)
+{
+    const struct editor_text *text = editor_document_text(view->doc);
+    uint32_t line = 0u;
+    if (!editor_text_locate(text, off - (exclusive && off), &line, NULL)) return off;
+    uint32_t first = editor_folds_first_line(view->folds, line);
+    return first == line ? off
+        : wsap_offset_at_visible_column(&view->cursors.gaps, text, first,
+                                        wsap_visible_column(&view->cursors.gaps, text, off));
+}
+
+void wsap_editor_view_folded(wsap_editor_view *view)
+{
+    if (!view || !view->doc) return;
+    uint64_t before = wsap_editor_view_caret_offset(view);
+    bool visual = wsap_editor_vim_open(view, false);
+    for (size_t i = 0u; i < view->cursors.count; i++) {
+        struct wsap_cursor *c = &view->cursors.items[i];
+        uint64_t head = outside_folds(view, c->head, !visual && c->head > c->anchor);
+        uint64_t anchor = outside_folds(view, c->anchor, !visual && c->anchor > c->head);
+        if (head == c->head && anchor == c->anchor) continue;
+        c->anchor = head == c->head ? anchor : head;
+        c->head = head;
+        c->has_preferred_col = false;
+    }
+    wsap_cursors_normalize(&view->cursors, view->doc);
+    if (visual) wsap_editor_vim_close(view, false);
+    if (before != wsap_editor_view_caret_offset(view)) wsap_editor_view_refresh_caret(view);
+    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
 bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line)
 {
     if (!view || view->decor || !view->folds || !view->syntax) {
@@ -9565,8 +9605,7 @@ bool wsap_editor_view_toggle_fold(wsap_editor_view *view, uint32_t line)
         }
     }
     if (end <= line || !editor_folds_add(view->folds, line, end, "...")) return false;
-    editor_folds_normalize(view->folds);
-    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wsap_editor_view_folded(view);
     return true;
 }
 
@@ -9582,8 +9621,7 @@ void wsap_editor_view_fold_at_level(wsap_editor_view *view, uint32_t min_depth)
         if (fold->depth >= min_depth && fold->end_line > fold->start_line)
             editor_folds_add(view->folds, fold->start_line, fold->end_line, "...");
     }
-    editor_folds_normalize(view->folds);
-    wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wsap_editor_view_folded(view);
 }
 
 void wsap_editor_view_unfold_all(wsap_editor_view *view)

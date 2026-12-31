@@ -750,6 +750,180 @@ static void test_line_gaps(void)
     check_gaps("", (struct wsap_line_gap[4]){ { 0, 8.0f, false } });
 }
 
+/* Marks a selection in the text: '[' at its anchor and '|' at its head. */
+static void check_state(const struct editor_document *doc, const struct wsap_cursors *cs, const char *expected)
+{
+    size_t length = 0;
+    char *text = editor_text_dup(editor_document_text(doc), &length), marked[256];
+    assert(text && length + 2 < sizeof(marked) && cs->count == 1);
+    size_t n = 0;
+    for (size_t i = 0; i <= length; ++i) {
+        if (i == cs->items[0].anchor && !wsap_cursor_empty(cs->items[0])) marked[n++] = '[';
+        if (i == cs->items[0].head) marked[n++] = '|';
+        if (i < length) marked[n++] = text[i];
+    }
+    marked[n] = '\0';
+    if (strcmp(marked, expected)) fprintf(stderr, "got      [%s]\nexpected [%s]\n", marked, expected);
+    assert(!strcmp(marked, expected));
+    free(text);
+}
+
+static struct editor_document *marked_doc(struct wsap_cursors *cs, const char *marked)
+{
+    char text[256];
+    size_t n = 0, anchor = SIZE_MAX, head = 0;
+    for (; *marked; ++marked) {
+        if (*marked == '[') anchor = n;
+        else if (*marked == '|') head = n;
+        else text[n++] = *marked;
+    }
+    text[n] = '\0';
+    wsap_cursors_set(cs, anchor == SIZE_MAX ? head : anchor, head);
+    return doc_with(text);
+}
+
+static void test_move_lines(void)
+{
+    static const struct {
+        const char *before, *up, *down;
+    } cases[] = {
+        /* Whole lines, as Visual line mode and Shift+Down select them. */
+        {"a\nb\n[c\nd\n|e\nf\n", "a\n[c\nd\n|b\ne\nf\n", "a\nb\ne\n[c\nd\n|f\n"},
+        {"a\nb\n|c\nd\n[e\nf\n", "a\n|c\nd\n[b\ne\nf\n", "a\nb\ne\n|c\nd\n[f\n"},
+        {"a\nb[b\nc|c\nd\n", "b[b\nc|c\na\nd\n", "a\nd\nb[b\nc|c\n"},
+        {"a\nb|b\nc\n", "b|b\na\nc\n", "a\nc\nb|b\n"},
+        /* The last line has no line break. */
+        {"a\n[b\n|c", "[b\n|a\nc", "a\nc\n[b|"},
+        {"a\n[b|", "[b|\na", "a\n[b|"},
+        {"[a\n|b\r\nc", "[a\n|b\r\nc", "b\n[a\r\n|c"},
+        {"\n[a\n|\n", "[a\n|\n\n", "\n\n[a\n|"},
+    };
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        for (int down = 0; down < 2; ++down) {
+            struct editor_document *doc = marked_doc(&cs, cases[i].before);
+            char *text = editor_text_dup(editor_document_text(doc), NULL);
+            const char *expected = down ? cases[i].down : cases[i].up;
+            assert(down ? wsap_edit_move_line_down(&cs, doc) : wsap_edit_move_line_up(&cs, doc));
+            check_state(doc, &cs, expected);
+            if (strcmp(expected, cases[i].before)) {
+                assert(editor_document_undo(doc, NULL));
+                assert_doc_eq(doc, text);
+            }
+            free(text);
+            editor_document_destroy(doc);
+        }
+    }
+    /* Copies of whole lines select one copy. */
+    struct editor_document *doc = marked_doc(&cs, "a\n[b\nc\n|d\n");
+    assert(wsap_edit_duplicate_line_up(&cs, doc));
+    check_state(doc, &cs, "a\n[b\nc\n|b\nc\nd\n");
+    assert(wsap_edit_duplicate_line_down(&cs, doc));
+    check_state(doc, &cs, "a\nb\nc\n[b\nc\n|b\nc\nd\n");
+    editor_document_destroy(doc);
+    wsap_cursors_free(&cs);
+}
+
+/* One command is one undo step, whatever number of lines or cursors it has. */
+static void test_undo_steps(void)
+{
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    for (int i = 0; i < 6; ++i) {
+        struct editor_document *doc = doc_with("a b\nc d\ne f\n");
+        wsap_cursors_set(&cs, 0, 9);
+        if (i > 2) {
+            wsap_cursors_set(&cs, 1, 1);
+            assert(wsap_cursors_add(&cs, (struct wsap_cursor){5, 5, 0, false}, doc));
+            assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 0, false}, doc));
+        }
+        assert(i == 0 ? wsap_edit_indent(&cs, doc, 4, true)
+               : i == 1 ? wsap_edit_toggle_line_comment(&cs, doc, "//")
+               : i == 2 ? wsap_edit_join_lines(&cs, doc)
+               : i == 3 ? wsap_edit_insert(&cs, doc, "x", 1)
+               : i == 4 ? wsap_edit_backspace(&cs, doc)
+                        : wsap_edit_delete_to_line_end(&cs, doc));
+        assert(editor_document_undo(doc, NULL));
+        assert_doc_eq(doc, "a b\nc d\ne f\n");
+        assert(editor_document_redo(doc, NULL) && editor_document_undo(doc, NULL));
+        assert_doc_eq(doc, "a b\nc d\ne f\n");
+        editor_document_destroy(doc);
+    }
+    wsap_cursors_free(&cs);
+}
+
+static struct editor_document *folded_doc(struct wsap_cursors *cs, const char *marked,
+                                          uint32_t start, uint32_t end)
+{
+    struct editor_document *doc = marked_doc(cs, marked);
+    editor_folds_track(cs->folds, doc);
+    editor_folds_remove(cs->folds, 0, UINT32_MAX, false);
+    assert(editor_folds_add(cs->folds, start, end, NULL));
+    return doc;
+}
+
+static void test_collapsed_sections(void)
+{
+    static const struct {
+        void (*move)(struct wsap_cursors *, const struct editor_document *, bool);
+        const char *before, *after;
+    } moves[] = {
+        {wsap_cursors_move_down, "aa\nb|b {\n  c\n}\ndd\n", "aa\nbb {\n  c\n}\nd|d\n"},
+        {wsap_cursors_move_up, "aa\nbb {\n  c\n}\nd|d\n", "aa\nb|b {\n  c\n}\ndd\n"},
+        {wsap_cursors_move_right, "aa\nbb {|\n  c\n}\ndd\n", "aa\nbb {\n  c\n}\n|dd\n"},
+        {wsap_cursors_move_left, "aa\nbb {\n  c\n}\n|dd\n", "aa\nbb {|\n  c\n}\ndd\n"},
+        {wsap_cursors_move_word_next_end, "aa\nbb {|\n  c\n}\ndd\n", "aa\nbb {\n  c\n}\ndd|\n"},
+        {wsap_cursors_move_word_prev_start, "aa\nbb {\n  c\n}\n|dd\n", "aa\nbb |{\n  c\n}\ndd\n"},
+        /* Nothing is visible after the section, or before it. */
+        {wsap_cursors_move_right, "aa\nbb {|\n  c\n}", "aa\nbb {|\n  c\n}"},
+        {wsap_cursors_move_down, "aa\nbb| {\n  c\n}", "aa\nbb| {\n  c\n}"},
+        {wsap_cursors_move_doc_end, "a|a\nbb {\n  c\n}", "aa\nbb {|\n  c\n}"},
+        {wsap_cursors_move_doc_end, "a|a\nbb {\n  c\n}\n", "aa\nbb {\n  c\n}\n|"},
+    };
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    cs.folds = editor_folds_create();
+    for (size_t i = 0; i < sizeof(moves) / sizeof(*moves); ++i) {
+        struct editor_document *doc = folded_doc(&cs, moves[i].before, 1, 3);
+        moves[i].move(&cs, doc, false);
+        check_state(doc, &cs, moves[i].after);
+        editor_document_destroy(doc);
+    }
+
+    /* The header line moves with all of its section, and a neighbor section is
+     * one step. The fold goes along, and stays at its text on undo. */
+    struct editor_document *doc = folded_doc(&cs, "a\nb|{\nc\n}\nd\ne\n", 1, 3);
+    assert(wsap_edit_move_line_down(&cs, doc));
+    check_state(doc, &cs, "a\nd\nb|{\nc\n}\ne\n");
+    assert(editor_folds_count(cs.folds) == 1 && editor_folds_starting(cs.folds, 2, NULL));
+    assert(wsap_edit_move_line_up(&cs, doc) && wsap_edit_move_line_up(&cs, doc));
+    check_state(doc, &cs, "b|{\nc\n}\na\nd\ne\n");
+    uint32_t end = 0;
+    assert(editor_folds_starting(cs.folds, 0, &end) && end == 2);
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "a\nb{\nc\n}\nd\ne\n");
+    assert(editor_folds_starting(cs.folds, 1, &end) && end == 3);
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_move_line_down(&cs, doc));
+    check_state(doc, &cs, "b{\nc\n}\n|a\nd\ne\n");
+    assert(editor_folds_starting(cs.folds, 0, &end) && end == 2);
+    assert(wsap_edit_move_line_up(&cs, doc));
+    check_state(doc, &cs, "|a\nb{\nc\n}\nd\ne\n");
+    assert(editor_folds_starting(cs.folds, 1, &end) && end == 3);
+    /* Whole lines include the hidden ones. */
+    wsap_cursors_set(&cs, 3, 3);
+    assert(wsap_edit_duplicate_line_down(&cs, doc));
+    assert_doc_eq(doc, "a\nb{\nc\n}\nb{\nc\n}\nd\ne\n");
+    wsap_cursors_set(&cs, 3, 3);
+    assert(wsap_edit_delete_line(&cs, doc));
+    check_state(doc, &cs, "a\n|b{\nc\n}\nd\ne\n");
+    assert(!editor_folds_count(cs.folds));
+    editor_document_destroy(doc);
+    editor_folds_destroy(cs.folds);
+    wsap_cursors_free(&cs);
+}
+
 int main(void)
 {
     test_line_gaps();
@@ -764,6 +938,9 @@ int main(void)
     test_line_edits_comments_and_kill_ring();
     test_line_transforms();
     test_ide_stores_and_wrap();
+    test_move_lines();
+    test_undo_steps();
+    test_collapsed_sections();
     printf("editor multicursor tests passed\n");
     return 0;
 }

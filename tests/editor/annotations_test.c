@@ -179,11 +179,132 @@ static void test_folds_normalize(void)
     editor_folds_destroy(folds);
 }
 
+/* Lines 0 to 9, each with its number. */
+static struct editor_document *numbered_lines(void)
+{
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_insert(doc, 0, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9", 19));
+    editor_document_break_undo(doc);
+    return doc;
+}
+
+static void check_fold(const struct editor_folds *folds, size_t index, uint32_t start, uint32_t end)
+{
+    struct editor_fold_range range;
+    assert(editor_folds_get(folds, index, &range));
+    assert(range.start_line == start && range.end_line == end);
+}
+
+static void test_folds_follow_edits(void)
+{
+    struct editor_document *doc = numbered_lines();
+    struct editor_folds *folds = editor_folds_create();
+    editor_folds_track(folds, doc);
+    assert(editor_folds_add(folds, 2, 4, NULL) && editor_folds_add(folds, 6, 8, NULL));
+    /* Text on a line leaves the lines alone, also at both edges. */
+    uint64_t revision = editor_folds_revision(folds);
+    assert(editor_document_insert(doc, 4, "x", 1) && editor_document_insert(doc, 10, "y", 1));
+    assert(editor_folds_revision(folds) == revision);
+    check_fold(folds, 0, 2, 4);
+    /* Lines above move a fold, lines inside grow it, and lines after its end do not. */
+    editor_document_break_undo(doc);
+    assert(editor_document_insert(doc, 0, "a\nb\n", 4));
+    assert(editor_folds_revision(folds) != revision);
+    check_fold(folds, 0, 4, 6);
+    check_fold(folds, 1, 8, 10);
+    const struct editor_text *text = editor_document_text(doc);
+    struct editor_line line;
+    editor_document_break_undo(doc);
+    assert(editor_text_line(text, 5, &line) && editor_document_insert(doc, line.start, "c\n", 2));
+    check_fold(folds, 0, 4, 7);
+    check_fold(folds, 1, 9, 11);
+    editor_document_break_undo(doc);
+    assert(editor_text_line(text, 7, &line) &&
+           editor_document_insert(doc, line.start + line.length, "\nd", 2));
+    check_fold(folds, 0, 4, 7);
+    check_fold(folds, 1, 10, 12);
+    for (int i = 0; i < 3; ++i) assert(editor_document_undo(doc, NULL));
+    check_fold(folds, 0, 2, 4);
+    check_fold(folds, 1, 6, 8);
+    /* A deleted section takes its fold along. */
+    assert(editor_text_line(text, 2, &line));
+    struct editor_line last;
+    assert(editor_text_line(text, 4, &last));
+    assert(editor_document_delete(doc, line.start, last.end - line.start));
+    assert(editor_folds_count(folds) == 1);
+    check_fold(folds, 0, 3, 5);
+    /* The folds outlive the document. */
+    editor_document_destroy(doc);
+    check_fold(folds, 0, 3, 5);
+    editor_folds_destroy(folds);
+}
+
+/* An undo of several edits moves each fold with its own text. */
+static void test_folds_follow_undo(void)
+{
+    struct editor_document *doc = numbered_lines();
+    struct editor_folds *folds = editor_folds_create();
+    editor_folds_track(folds, doc);
+    assert(editor_folds_add(folds, 3, 5, NULL));
+    const struct editor_replacement edits[] = {
+        {0, 0, "a\n", 2}, {6, 0, "  ", 2}, {8, 0, "  ", 2}, {10, 0, "  ", 2}, {14, 0, "b\n", 2},
+    };
+    assert(editor_document_replace_many(doc, edits, 5));
+    check_fold(folds, 0, 4, 6);
+    assert(editor_document_undo(doc, NULL));
+    check_fold(folds, 0, 3, 5);
+    assert(editor_document_redo(doc, NULL));
+    check_fold(folds, 0, 4, 6);
+    editor_folds_destroy(folds);
+    editor_document_destroy(doc);
+}
+
+static void test_folds_visible_lines(void)
+{
+    struct editor_document *doc = numbered_lines();
+    const struct editor_text *text = editor_document_text(doc);
+    struct editor_folds *folds = editor_folds_create();
+    editor_folds_track(folds, doc);
+    /* Without folds, and without the object, each line counts for itself. */
+    const struct editor_folds *empty[] = {NULL, folds};
+    for (size_t i = 0; i < 2; ++i) {
+        assert(editor_folds_step(empty[i], 3, 2, 10) == 5 && editor_folds_step(empty[i], 3, -9, 10) == 0);
+        assert(editor_folds_step(empty[i], 3, INT32_MAX, 10) == 9);
+        assert(editor_folds_row(empty[i], 7) == 7 && editor_folds_line_at(empty[i], 7) == 7);
+        assert(editor_folds_first_line(empty[i], 7) == 7 && editor_folds_last_line(empty[i], 7) == 7);
+    }
+    /* Lines 3, 4, 5, 8, and 9 are hidden. The first two sections overlap. */
+    assert(editor_folds_add(folds, 2, 4, NULL) && editor_folds_add(folds, 4, 5, NULL));
+    assert(editor_folds_add(folds, 7, 9, NULL));
+    const uint32_t visible[] = {0, 1, 2, 6, 7};
+    for (uint32_t row = 0; row < 5; ++row) {
+        assert(editor_folds_line_at(folds, row) == visible[row] && editor_folds_row(folds, visible[row]) == row);
+        for (uint32_t to = 0; to < 5; ++to)
+            assert(editor_folds_step(folds, visible[row], (int64_t)to - row, 10) == visible[to]);
+    }
+    assert(editor_folds_step(folds, 6, 5, 10) == 7);
+    for (uint32_t line = 2; line <= 5; ++line)
+        assert(editor_folds_first_line(folds, line) == 2 && editor_folds_last_line(folds, line) == 5);
+    uint64_t offset = 8;
+    assert(editor_folds_leave(folds, text, true, &offset) && offset == 11);
+    offset = 8;
+    assert(editor_folds_leave(folds, text, false, &offset) && offset == 6);
+    offset = 18;
+    assert(editor_folds_leave(folds, text, true, &offset) && offset == 19);
+    offset = 12;
+    assert(!editor_folds_leave(folds, text, true, &offset) && offset == 12);
+    editor_folds_destroy(folds);
+    editor_document_destroy(doc);
+}
+
 int main(void)
 {
     test_diagnostics();
     test_folds();
     test_folds_normalize();
+    test_folds_follow_edits();
+    test_folds_follow_undo();
+    test_folds_visible_lines();
     printf("editor annotations tests passed\n");
     return 0;
 }

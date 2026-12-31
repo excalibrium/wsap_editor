@@ -157,6 +157,7 @@ struct wsap_vim_state {
     struct wsap_syntax *syntax;
     const struct editor_language *language; /* For new lines and > and <. Can be NULL. */
     struct wsap_line_gaps gaps; /* Keeps the visible column when j and k change the line. */
+    const struct editor_folds *folds; /* A collapsed section counts as one line. Can be NULL. */
     uint32_t view_first; /* First and last visible line. */
     uint32_t view_last;
 
@@ -210,7 +211,10 @@ bool wsap_vim_reads_register(const struct wsap_vim_state *v, uint32_t cp);
 /* Convert an insertion position to a Normal-mode cursor on the same line. */
 uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off);
 
-/* Return the visible character for a block cursor, or the insertion point
+/* Returns the character under the block caret of a selection. */
+uint64_t wsap_vim_selection_caret(const struct editor_text *text, const struct wsap_cursor *cursor);
+
+/* Return the visible character for the primary block cursor, or the insertion point
  * for ordinary editing. Does not change the selection used by edits. */
 uint64_t wsap_vim_caret_offset(const struct wsap_vim_state *v, const struct editor_text *text,
                                const struct wsap_cursor *cursor);
@@ -238,10 +242,19 @@ struct wsap_vim_result wsap_vim_handle_key(struct wsap_vim_state *v,
                                            enum wsap_vim_special_key special,
                                            bool ctrl, bool alt);
 
-/* Follows a selection that the host made: Visual mode for a range, and Normal
- * mode without one. Does nothing in Insert mode. */
-void wsap_vim_follow_selection(struct wsap_vim_state *v, const struct editor_text *text,
-                               const struct wsap_cursor *sel);
+/* Follows the selections after the host changed them: Visual mode for a range,
+ * and Normal mode without one. After an edit, Visual line mode stays and selects
+ * whole lines again. Does nothing in Insert mode. */
+void wsap_vim_follow_selections(struct wsap_vim_state *v, const struct editor_text *text,
+                                struct wsap_cursors *cursors, bool edited);
+
+/* Lets the host move Visual selections like carets. Opening one puts its ends on
+ * its first and last character, and closing it selects those characters. A move
+ * to the end of a word starts and stops after a character, so set past for it. */
+void wsap_vim_open_selections(const struct wsap_vim_state *v, const struct editor_text *text,
+                              struct wsap_cursors *cursors, bool past);
+void wsap_vim_close_selections(struct wsap_vim_state *v, const struct editor_text *text,
+                               struct wsap_cursors *cursors, bool past);
 
 /* Returns the name of the index-th action that a key or a command can request
  * with WSAP_VIM_ACT_COMMAND, or NULL after the last one. */

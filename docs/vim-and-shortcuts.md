@@ -33,6 +33,10 @@ Vim bindings follow Zed Vim mode. A numeric count before a key repeats the opera
 | `gt`, `gT`, `za`, `zc`, `zo`, `zM`, `zR` | Switch tabs, or fold and unfold regions |
 | `:w`, `:q`, `:wq`, `:wqa`, `:sp`, `:vs`, `:tabnew`, `:42` | Save, close, split, open a tab, or jump to a line |
 
+Selecting text in Normal mode with the mouse, `Shift` and an arrow key, or a command such as "Select Next" enters Visual mode, so `y`, `d`, and `c` act on the selection. In Visual mode, every caret shortcut (such as `Option+Right` or `End`) extends the selection. `Option+Up` and `Option+Down` (`Alt` on Linux and Windows) move the current or selected lines and keep them selected.
+
+A collapsed section behaves as one line: `j`, `k`, and `w` pass over it, while `V`, `dd`, `yy`, and `Option+Up` or `Option+Down` include all of its lines. Jumping to a hidden line expands the section.
+
 ### Vim clipboard style
 
 "Settings → Editor → Vim Style" selects how `y`, `d`, `c`, `x`, `p`, and `P` store and paste text:

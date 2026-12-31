@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "editor/annotations.h"
 #include "editor/document.h"
 #include "editor/edit.h"
 
@@ -74,6 +75,9 @@ struct wsap_cursors {
     /* Set by a view that draws annotations inside its lines. Vertical movement
      * then keeps the column that the user sees. */
     struct wsap_line_gaps gaps;
+    /* Borrowed from a view that collapses sections. Moves pass over their hidden
+     * lines, and edits of whole lines take a section as one line. Can be NULL. */
+    struct editor_folds *folds;
 };
 
 /* Circular buffer storing text removed by line-end kill commands. */
@@ -572,15 +576,15 @@ bool wsap_edit_backtab(struct wsap_cursors *cursors,
                        struct editor_document *doc, uint32_t tab_size,
                        bool soft_tabs);
 
-/* Swaps each contiguous touched line span with the line immediately above it,
- * keeping cursors anchored to the moved text. Returns false on document edit
- * failure. */
+/* Swaps each contiguous touched line span with the visible line immediately
+ * above it, keeping cursors and folds on the moved text. Returns false on
+ * document edit failure. */
 bool wsap_edit_move_line_up(struct wsap_cursors *cursors,
                             struct editor_document *doc);
 
-/* Swaps each contiguous touched line span with the line immediately below it,
- * keeping cursors anchored to the moved text. Returns false on document edit
- * failure. */
+/* Swaps each contiguous touched line span with the visible line immediately
+ * below it, keeping cursors and folds on the moved text. Returns false on
+ * document edit failure. */
 bool wsap_edit_move_line_down(struct wsap_cursors *cursors,
                               struct editor_document *doc);
 

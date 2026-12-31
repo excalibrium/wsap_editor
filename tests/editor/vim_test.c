@@ -1077,7 +1077,8 @@ static void test_host_requests(void)
 
     /* A selection from the host turns on Visual mode. */
     sel = (struct wsap_cursor){.anchor = 4, .head = 7};
-    wsap_vim_follow_selection(&v, editor_document_text(doc), &sel);
+    struct wsap_cursors cursors = {.items = &sel, .count = 1, .capacity = 1};
+    wsap_vim_follow_selections(&v, editor_document_text(doc), &cursors, false);
     assert(v.mode == WSAP_VIM_VISUAL && v.visual_anchor == 4 && v.visual_head == 6);
     send_str(&v, doc, &sel, "d");
     expect_doc(doc, "one\n\nthree\nfour\nfive\nsix");
@@ -1085,9 +1086,169 @@ static void test_host_requests(void)
     editor_document_destroy(doc);
 }
 
+/* A collapsed section counts as one line. '|' marks the caret. */
+static void test_collapsed_sections(void)
+{
+    static const struct {
+        const char *before, *keys, *after;
+    } cases[] = {
+        {"a|a\nbb{\n  c\n}\ndd\nee", "jj", "aa\nbb{\n  c\n}\nd|d\nee"},
+        {"aa\nbb{\n  c\n}\nd|d\nee", "k", "aa\nb|b{\n  c\n}\ndd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "3j", "aa\nbb{\n  c\n}\ndd\ne|e"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "+", "aa\n|bb{\n  c\n}\ndd\nee"},
+        {"aa\nbb{\n  c\n}\nd|d\nee", "-", "aa\n|bb{\n  c\n}\ndd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "3$", "aa\nbb{\n  c\n}\nd|d\nee"},
+        {"|aa\nbb{\n  c\n}\ndd\nee", "wwww", "aa\nbb{\n  c\n}\ndd\n|ee"},
+        {"aa\nbb{\n  c\n}\n|dd\nee", "b", "aa\nbb|{\n  c\n}\ndd\nee"},
+        {"aa\nbb|{\n  c\n}\ndd\nee", "e", "aa\nbb{\n  c\n}\nd|d\nee"},
+        {"aa\nb|b{\n  c\n}\ndd\nee", "dd", "aa\n|dd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "2dd", "|dd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "dj", "|dd\nee"},
+        {"aa\nb|b{\n  c\n}\ndd\nee", "yyjp", "aa\nbb{\n  c\n}\ndd\n|bb{\n  c\n}\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "yyjp", "aa\nbb{\n  c\n}\n|aa\ndd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "yyjP", "aa\n|aa\nbb{\n  c\n}\ndd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "jVd", "aa\n|dd\nee"},
+        {"a|a\nbb{\n  c\n}\ndd\nee", "Vjd", "|dd\nee"},
+        {"aa\nbb{\n  c\n}\nd|d\nee", "Vkd", "aa\n|ee"},
+        {"aa\nb|b{\n  c\n}\ndd\nee", "o", "aa\nbb{\n  c\n}\n|\ndd\nee"},
+        {"aa\nb|b{\n  c\n}\ndd\nee", "O", "aa\n|\nbb{\n  c\n}\ndd\nee"},
+        /* An operator takes the text as it is. */
+        {"aa\n|bb{\n  c\n}\ndd\nee", "d2w", "aa\n|\n  c\n}\ndd\nee"},
+        /* Nothing is visible after the section. */
+        {"aa\nb|b{\n  c\n}", "j", "aa\nb|b{\n  c\n}"},
+        {"a|a\nbb{\n  c\n}", "G", "aa\n|bb{\n  c\n}"},
+        {"aa\n|bb{\n  c\n}", "wwww", "aa\nbb|{\n  c\n}"},
+    };
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    struct editor_folds *folds = editor_folds_create();
+    editor_folds_track(folds, doc);
+    v.folds = folds;
+    struct wsap_cursor sel;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(*cases); ++i) {
+        char text[128];
+        size_t caret = strcspn(cases[i].before, "|");
+        snprintf(text, sizeof(text), "%.*s%s", (int)caret, cases[i].before, cases[i].before + caret + 1u);
+        send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
+        set_doc(doc, &sel, text);
+        editor_folds_remove(folds, 0, UINT32_MAX, false);
+        assert(editor_folds_add(folds, 1, 3, NULL));
+        sel.anchor = sel.head = caret;
+        send_str(&v, doc, &sel, cases[i].keys);
+        char *after = dup_doc(doc), marked[160];
+        snprintf(marked, sizeof(marked), "%.*s|%s", (int)sel.head, after, after + sel.head);
+        if (strcmp(marked, cases[i].after))
+            fprintf(stderr, "%s: got [%s], expected [%s]\n", cases[i].keys, marked, cases[i].after);
+        assert(!strcmp(marked, cases[i].after));
+        free(after);
+    }
+    /* H, M, L, and Ctrl+D count visible lines. */
+    send_key(&v, doc, &sel, 0, WSAP_VIM_KEY_ESC, false);
+    set_doc(doc, &sel, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
+    editor_folds_remove(folds, 0, UINT32_MAX, false);
+    assert(editor_folds_add(folds, 1, 4, NULL));
+    v.view_first = 0;
+    v.view_last = 6;
+    send_str(&v, doc, &sel, "M");
+    assert(sel.head == offset_of(doc, "1"));
+    send_str(&v, doc, &sel, "2L");
+    assert(sel.head == offset_of(doc, "5"));
+    send_str(&v, doc, &sel, "gg");
+    struct wsap_vim_result res = send_key(&v, doc, &sel, 'd', WSAP_VIM_KEY_NONE, true);
+    assert(res.action == WSAP_VIM_ACT_SCROLL && res.delta == 2 && sel.head == offset_of(doc, "5"));
+    wsap_vim_destroy(&v);
+    editor_folds_destroy(folds);
+    editor_document_destroy(doc);
+}
+
+static void follow(struct wsap_vim_state *v, struct editor_document *doc, struct wsap_cursors *cursors,
+                   uint64_t anchor, uint64_t head, bool edited)
+{
+    wsap_cursors_set(cursors, anchor, head);
+    wsap_vim_follow_selections(v, editor_document_text(doc), cursors, edited);
+}
+
+/* The mode follows selections of the host, and y and d act on them. */
+static void test_host_selections(void)
+{
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct wsap_vim_register shared = {0};
+    v.shared = &shared;
+    struct editor_document *doc = editor_document_create();
+    struct wsap_cursor first;
+    set_doc(doc, &first, "one two\nthr\xC3\xA9" "e\nfour\n");
+    const struct editor_text *text = editor_document_text(doc);
+    struct wsap_cursors cursors;
+    assert(wsap_cursors_init(&cursors));
+
+    follow(&v, doc, &cursors, 4, 7, false);
+    assert(v.mode == WSAP_VIM_VISUAL && v.visual_anchor == 4 && v.visual_head == 6);
+    follow(&v, doc, &cursors, 13, 8, false);
+    assert(v.mode == WSAP_VIM_VISUAL && v.visual_anchor == 11 && v.visual_head == 8);
+    follow(&v, doc, &cursors, 9, 9, false);
+    assert(v.mode == WSAP_VIM_NORMAL);
+    send_str(&v, doc, &cursors.items[0], "i");
+    follow(&v, doc, &cursors, 0, 3, false);
+    assert(v.mode == WSAP_VIM_INSERT);
+    send_key(&v, doc, &cursors.items[0], 0, WSAP_VIM_KEY_ESC, false);
+
+    /* A move of the host extends the selection from its first character. */
+    wsap_cursors_set(&cursors, 0, 0);
+    send_str(&v, doc, &cursors.items[0], "v");
+    wsap_vim_open_selections(&v, text, &cursors, false);
+    assert(cursors.items[0].anchor == 0 && cursors.items[0].head == 0);
+    wsap_cursors_move_line_end(&cursors, doc, true);
+    wsap_vim_close_selections(&v, text, &cursors, false);
+    assert(cursors.items[0].head == 7 && v.visual_head == 6);
+    wsap_vim_open_selections(&v, text, &cursors, true);
+    assert(cursors.items[0].head == 7);
+    wsap_cursors_move_word_next_end(&cursors, doc, true);
+    wsap_vim_close_selections(&v, text, &cursors, true);
+    assert(cursors.items[0].head == 14 && v.visual_head == 13);
+    send_str(&v, doc, &cursors.items[0], "y");
+    assert(v.mode == WSAP_VIM_NORMAL && !strcmp(shared.bytes, "one two\nthr\xC3\xA9" "e"));
+
+    /* Visual line mode keeps whole lines, and its caret, as the host moves it. */
+    wsap_cursors_set(&cursors, 1, 1);
+    send_str(&v, doc, &cursors.items[0], "V");
+    wsap_vim_open_selections(&v, text, &cursors, false);
+    assert(cursors.items[0].head == 1);
+    wsap_cursors_move_down(&cursors, doc, true);
+    wsap_vim_close_selections(&v, text, &cursors, false);
+    assert(v.mode == WSAP_VIM_VISUAL_LINE && cursors.items[0].anchor == 0 && cursors.items[0].head == 15);
+    assert(v.visual_anchor == 1 && v.visual_head == 9);
+    /* An edit keeps it too, but another selection does not. */
+    assert(editor_document_insert(doc, 0, "  ", 2));
+    follow(&v, doc, &cursors, 2, 17, true);
+    assert(v.mode == WSAP_VIM_VISUAL_LINE && cursors.items[0].anchor == 0 && cursors.items[0].head == 17);
+    follow(&v, doc, &cursors, 2, 5, false);
+    assert(v.mode == WSAP_VIM_VISUAL && cursors.items[0].anchor == 2 && cursors.items[0].head == 5);
+
+    /* Each of several selections keeps its own ends. */
+    wsap_cursors_set(&cursors, 2, 5);
+    assert(wsap_cursors_add(&cursors, (struct wsap_cursor){.anchor = 10, .head = 13}, doc));
+    wsap_vim_follow_selections(&v, text, &cursors, false);
+    wsap_vim_open_selections(&v, text, &cursors, false);
+    assert(cursors.items[0].head == 4 && cursors.items[1].head == 12);
+    wsap_cursors_move_right(&cursors, doc, true);
+    wsap_vim_close_selections(&v, text, &cursors, false);
+    assert(cursors.count == 2 && cursors.items[0].anchor == 2 && cursors.items[0].head == 6);
+    assert(cursors.items[1].anchor == 10 && cursors.items[1].head == 15);
+    wsap_cursors_free(&cursors);
+    wsap_vim_destroy(&v);
+    wsap_vim_register_clear(&shared);
+    editor_document_destroy(doc);
+}
+
 int main(void)
 {
     test_yank_clipboard();
+    test_collapsed_sections();
+    test_host_selections();
     test_visual_yank_and_put();
     test_visual_wrap();
     test_word_search();

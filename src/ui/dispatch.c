@@ -187,17 +187,20 @@ static void invalidate_widget(wui_tk_widget *w)
     }
 }
 
-static void refresh_editor(wsap_ide *ide, wsap_editor_view *ev)
+static void refresh_caret(wsap_ide *ide, wsap_editor_view *ev, bool edited)
 {
-    if (!ev) {
-        return;
-    }
+    wsap_editor_vim_follow(ev, edited);
     wsap_caret_reset(&ev->caret);
     wsap_editor_view_scroll_to_caret(ev);
     invalidate_widget(&ev->widget);
     if (ide) {
         wsap_ide_update_editor_status(ide);
     }
+}
+
+static void refresh_editor(wsap_ide *ide, wsap_editor_view *ev)
+{
+    if (ev) refresh_caret(ide, ev, false);
 }
 
 void wsap_dispatch_refresh_edit(wsap_ide *ide, wsap_editor_view *ev)
@@ -207,7 +210,7 @@ void wsap_dispatch_refresh_edit(wsap_ide *ide, wsap_editor_view *ev)
     }
     wsap_editor_view_reparse(ev, false);
     bool notified = wsap_editor_view_notify_change(ev);
-    refresh_editor(notified ? NULL : ide, ev);
+    refresh_caret(notified ? NULL : ide, ev, true);
 }
 
 static void copy_text_to_clipboard(wsap_ide *ide, const char *text)
@@ -457,8 +460,7 @@ static void fold_recursive_at_caret(wsap_editor_view *ev)
             editor_folds_add(ev->folds, sfolds[i].start_line, sfolds[i].end_line, NULL);
         }
     }
-    editor_folds_normalize(ev->folds);
-    invalidate_widget(&ev->widget);
+    wsap_editor_view_folded(ev);
 }
 
 static void unfold_recursive_at_caret(wsap_editor_view *ev)
@@ -2336,7 +2338,12 @@ static void apply_editor_move_or_select(wsap_ide *ide, wsap_action_id id,
     uint32_t page = wsap_editor_view_page_lines(ev);
     bool stop_indent = arg_bool(arg_json, "stop_at_indent", true);
     bool center = arg_bool(arg_json, "center_cursor", false);
-    bool extend = arg_bool(arg_json, "extend", false);
+    /* Every move extends a Visual selection. */
+    bool past = id == WSAP_ACT_EDITOR_MOVE_TO_NEXT_WORD_END || id == WSAP_ACT_EDITOR_SELECT_TO_NEXT_WORD_END ||
+                id == WSAP_ACT_EDITOR_MOVE_TO_NEXT_SUBWORD_END ||
+                id == WSAP_ACT_EDITOR_SELECT_TO_NEXT_SUBWORD_END;
+    bool visual = wsap_editor_vim_open(ev, past);
+    bool extend = visual || arg_bool(arg_json, "extend", false);
 
     if (id == WSAP_ACT_EDITOR_MOVE_LEFT) {
         wsap_cursors_move_left(&ev->cursors, ev->doc, extend);
@@ -2413,6 +2420,7 @@ static void apply_editor_move_or_select(wsap_ide *ide, wsap_action_id id,
     } else if (id == WSAP_ACT_EDITOR_SELECT_TO_NEXT_SUBWORD_END) {
         wsap_cursors_move_subword_next_end(&ev->cursors, ev->doc, true);
     }
+    if (visual) wsap_editor_vim_close(ev, past);
     refresh_editor(ide, ev);
 }
 
@@ -2997,8 +3005,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_MOVE_LINE_UP: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
+            uint64_t from = wsap_cursor_start(*wsap_cursors_primary(&ev->cursors));
             wsap_edit_move_line_up(&ev->cursors, ev->doc);
+            wsap_editor_vim_moved(ev, from);
             wsap_dispatch_refresh_edit(ide, ev);
         }
         return true;
@@ -3006,8 +3015,9 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_MOVE_LINE_DOWN: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->doc && !ev->read_only) {
-            editor_document_break_undo(ev->doc);
+            uint64_t from = wsap_cursor_start(*wsap_cursors_primary(&ev->cursors));
             wsap_edit_move_line_down(&ev->cursors, ev->doc);
+            wsap_editor_vim_moved(ev, from);
             wsap_dispatch_refresh_edit(ide, ev);
         }
         return true;
@@ -3232,8 +3242,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             struct wsap_syntax_fold enc;
             if (find_enclosing_syntax_fold(ev->syntax, wsap_editor_view_cursor_line(ev), &enc)) {
                 editor_folds_add(ev->folds, enc.start_line, enc.end_line, NULL);
-                editor_folds_normalize(ev->folds);
-                invalidate_widget(&ev->widget);
+                wsap_editor_view_folded(ev);
             }
         }
         return true;
@@ -3823,7 +3832,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
                 const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
                 if (pc && !wsap_cursor_empty(*pc)) {
                     wsap_cursors_set(&ev->cursors, pc->head, pc->head);
-                    invalidate_widget(&ev->widget);
+                    refresh_editor(ide, ev);
                 }
             }
         }

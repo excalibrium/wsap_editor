@@ -519,6 +519,22 @@ bool editor_undo_redo(struct editor_undo *undo, struct editor_text *text,
     return true;
 }
 
+bool editor_undo_applied(const struct editor_undo *undo, bool redo, size_t index,
+                         struct editor_undo_change *change)
+{
+    int32_t id = redo ? undo->current : undo->nodes[undo->current].active_child;
+    if (id < 0 || (size_t)id >= undo->count) return false;
+    const struct editor_group *group = &undo->nodes[id].group;
+    if (index >= (size_t)group->count) return false;
+    const struct editor_change *c = &group->changes[redo ? index : (size_t)group->count - 1u - index];
+    *change = (struct editor_undo_change){
+        .offset = c->offset,
+        .remove = redo ? c->remove_length : c->insert_length,
+        .insert = redo ? c->insert_length : c->remove_length,
+    };
+    return true;
+}
+
 void editor_undo_break(struct editor_undo *undo)
 {
     if (!undo || undo->current <= 0) {

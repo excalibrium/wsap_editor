@@ -219,17 +219,22 @@ uint64_t wsap_vim_normal_offset(const struct editor_text *text, uint64_t off)
     return vim_clamp(text, vim_line_of(text, off), off);
 }
 
+uint64_t wsap_vim_selection_caret(const struct editor_text *text, const struct wsap_cursor *cursor)
+{
+    if (cursor->head <= cursor->anchor) return cursor->head;
+    /* Only the high end is exclusive. Normalize the final selected byte
+     * to its UTF-8 character and keep a selected line break on that line. */
+    uint64_t last = wsap_vim_normal_offset(text, cursor->head - 1u);
+    return last < cursor->anchor ? cursor->anchor : last;
+}
+
 uint64_t wsap_vim_caret_offset(const struct wsap_vim_state *v, const struct editor_text *text,
                                const struct wsap_cursor *cursor)
 {
     if (wsap_vim_is_visual(v)) return v->visual_head;
     if (!cursor) return 0u;
-    if (!v || !v->enabled || v->mode == WSAP_VIM_INSERT || cursor->head <= cursor->anchor)
-        return cursor->head;
-    /* Only the high end is exclusive. Normalize the final selected byte
-     * to its UTF-8 character and keep a selected line break on that line. */
-    uint64_t last = wsap_vim_normal_offset(text, cursor->head - 1u);
-    return last < cursor->anchor ? cursor->anchor : last;
+    if (!v || !v->enabled || v->mode == WSAP_VIM_INSERT) return cursor->head;
+    return wsap_vim_selection_caret(text, cursor);
 }
 
 static uint64_t caret_of(const struct pass *p)
@@ -245,20 +250,25 @@ static void set_caret(struct wsap_cursor *sel, uint64_t off)
     sel->has_preferred_col = false;
 }
 
-static void set_visual_head(struct pass *p, uint64_t head, bool keep_column)
+/* A collapsed section is one line, so whole lines include all of it. */
+static struct vim_range whole_lines(const struct wsap_vim_state *v, const struct editor_text *text,
+                                    uint32_t first, uint32_t last)
 {
-    struct wsap_vim_state *v = p->v;
-    const struct editor_text *text = p->text;
-    struct wsap_cursor *sel = p->sel;
+    return vim_lines(text, editor_folds_first_line(v->folds, first), editor_folds_last_line(v->folds, last));
+}
+
+/* Selects from one character to another. Returns head on a character. */
+static uint64_t select_characters(const struct wsap_vim_state *v, const struct editor_text *text,
+                                  uint64_t anchor, uint64_t head, struct wsap_cursor *sel)
+{
     uint64_t total = editor_text_length(text);
-    uint64_t anchor = v->visual_anchor < total ? v->visual_anchor : total;
-    v->visual_head = head = wsap_vim_normal_offset(text, head);
+    if (anchor > total) anchor = total;
+    head = wsap_vim_normal_offset(text, head);
     if (v->mode == WSAP_VIM_VISUAL_LINE) {
-        struct editor_line first = vim_line(text, vim_line_of(text, anchor));
-        struct editor_line last = vim_line(text, vim_line_of(text, head));
-        bool forward = first.start <= last.start;
-        sel->anchor = forward ? first.start : first.end;
-        sel->head = forward ? last.end : last.start;
+        uint32_t from = vim_line_of(text, anchor), to = vim_line_of(text, head);
+        struct vim_range range = whole_lines(v, text, from < to ? from : to, from < to ? to : from);
+        sel->anchor = from <= to ? range.start : range.end;
+        sel->head = from <= to ? range.end : range.start;
     } else {
         /* Vim includes both endpoint characters. The editor stores byte
          * ranges with an exclusive upper bound, also for backward motion. */
@@ -268,7 +278,13 @@ static void set_visual_head(struct pass *p, uint64_t head, bool keep_column)
         sel->anchor = head >= anchor ? anchor : end;
         sel->head = head >= anchor ? end : head;
     }
-    if (!keep_column) sel->has_preferred_col = false;
+    return head;
+}
+
+static void set_visual_head(struct pass *p, uint64_t head, bool keep_column)
+{
+    p->v->visual_head = select_characters(p->v, p->text, p->v->visual_anchor, head, p->sel);
+    if (!keep_column) p->sel->has_preferred_col = false;
 }
 
 /* Returns the characters at both ends of a selection. */
@@ -283,12 +299,60 @@ static void selection_ends(const struct editor_text *text, const struct wsap_cur
     *head = forward ? last : low;
 }
 
-void wsap_vim_follow_selection(struct wsap_vim_state *v, const struct editor_text *text,
-                               const struct wsap_cursor *sel)
+/* Returns false if the host changed the selection or its text. */
+static bool shows_selection(const struct wsap_vim_state *v, const struct editor_text *text,
+                            const struct wsap_cursor *sel)
 {
-    if (!v || !v->enabled || !text || !sel || v->mode == WSAP_VIM_INSERT) return;
+    struct wsap_cursor own;
+    select_characters(v, text, v->visual_anchor, v->visual_head, &own);
+    return own.anchor == sel->anchor && own.head == sel->head;
+}
+
+void wsap_vim_open_selections(const struct wsap_vim_state *v, const struct editor_text *text,
+                              struct wsap_cursors *cursors, bool past)
+{
+    for (size_t i = 0u; i < cursors->count; ++i) {
+        struct wsap_cursor *sel = &cursors->items[i];
+        /* A selection of whole lines does not tell the column of the caret. */
+        if (i == cursors->primary && shows_selection(v, text, sel)) {
+            sel->anchor = v->visual_anchor;
+            sel->head = v->visual_head;
+        } else {
+            selection_ends(text, sel, &sel->anchor, &sel->head);
+        }
+        if (past) sel->head = vim_next(text, sel->head, editor_text_length(text));
+    }
+}
+
+void wsap_vim_close_selections(struct wsap_vim_state *v, const struct editor_text *text,
+                               struct wsap_cursors *cursors, bool past)
+{
+    for (size_t i = 0u; i < cursors->count; ++i) {
+        struct wsap_cursor *sel = &cursors->items[i];
+        uint64_t anchor = sel->anchor, head = past ? vim_prev(text, sel->head) : sel->head;
+        head = select_characters(v, text, anchor, head, sel);
+        if (i != cursors->primary) continue;
+        v->visual_anchor = anchor;
+        v->visual_head = head;
+    }
+    wsap_cursors_normalize(cursors, NULL);
+}
+
+void wsap_vim_follow_selections(struct wsap_vim_state *v, const struct editor_text *text,
+                                struct wsap_cursors *cursors, bool edited)
+{
+    if (!v || !v->enabled || !text || !cursors || cursors->primary >= cursors->count ||
+        v->mode == WSAP_VIM_INSERT) return;
+    const struct wsap_cursor *sel = &cursors->items[cursors->primary];
+    bool range = !wsap_cursor_empty(*sel);
+    if (wsap_vim_is_visual(v) ? shows_selection(v, text, sel) : !range) return;
     reset_pending(v);
-    v->mode = wsap_cursor_empty(*sel) ? WSAP_VIM_NORMAL : WSAP_VIM_VISUAL;
+    if (range && edited && v->mode == WSAP_VIM_VISUAL_LINE) {
+        wsap_vim_open_selections(v, text, cursors, false);
+        wsap_vim_close_selections(v, text, cursors, false);
+        return;
+    }
+    v->mode = range ? WSAP_VIM_VISUAL : WSAP_VIM_NORMAL;
     selection_ends(text, sel, &v->visual_anchor, &v->visual_head);
 }
 
@@ -466,6 +530,8 @@ static void put_register(struct pass *p, bool after)
     bool before_break = false, after_break = false;
     if (!visual) {
         if (reg->linewise) {
+            if (after) line = editor_folds_last_line(v->folds, line);
+            ln = vim_line(text, line);
             start = after ? ln.end : ln.start;
             before_break = after && ln.end == ln.start + ln.length;
             after_break = !before_break;
@@ -738,8 +804,8 @@ static void apply_operator(struct pass *p, char op, struct vim_range range)
 static void apply_to_lines(struct pass *p, char op, uint32_t count)
 {
     uint32_t line = vim_line_of(p->text, caret_of(p)), lines = editor_text_line_count(p->text);
-    uint32_t last = count > lines - line ? lines - 1u : line + count - 1u;
-    apply_operator(p, op, vim_lines(p->text, line, last));
+    uint32_t last = editor_folds_step(p->v->folds, line, (int64_t)count - 1, lines);
+    apply_operator(p, op, whole_lines(p->v, p->text, line, last));
 }
 
 static struct vim_range selection_of(const struct pass *p)
@@ -752,7 +818,7 @@ static struct vim_range selected_lines(const struct pass *p)
 {
     struct vim_range range = selection_of(p);
     range.linewise = true;
-    return vim_lines(p->text, vim_line_of(p->text, range.start), last_line_of(p->text, range));
+    return whole_lines(p->v, p->text, vim_line_of(p->text, range.start), last_line_of(p->text, range));
 }
 
 /* Leaves the caret where the last two lines meet. */
@@ -1045,9 +1111,23 @@ static uint64_t vertical(struct pass *p, uint64_t caret, int64_t delta)
         sel->preferred_col = wsap_visible_column(&p->v->gaps, text, caret);
         sel->has_preferred_col = true;
     }
-    int64_t last = (int64_t)editor_text_line_count(text) - 1, target = line + delta;
-    target = target < 0 ? 0 : target > last ? last : target;
-    return wsap_offset_at_visible_column(&p->v->gaps, text, (uint32_t)target, sel->preferred_col);
+    uint32_t target = editor_folds_step(p->v->folds, line, delta, editor_text_line_count(text));
+    return wsap_offset_at_visible_column(&p->v->gaps, text, target, sel->preferred_col);
+}
+
+typedef uint64_t (*step_fn)(const struct editor_text *text, uint64_t off, bool option);
+
+/* A motion passes over collapsed lines, and stays if there is no visible text
+ * behind them. An operator takes the text as it is. */
+static uint64_t step_visible(const struct pass *p, step_fn step, uint64_t at, bool option)
+{
+    uint64_t next = step(p->text, at, option), edge = next;
+    while (!p->v->pending_op && editor_folds_leave(p->v->folds, p->text, next > at, &edge)) {
+        next = step(p->text, edge, option);
+        if (edge > at ? next <= edge : next >= edge) return at;
+        edge = next;
+    }
+    return next;
 }
 
 /* w stops an operator at the end of a line, and cw keeps the blanks after the
@@ -1056,7 +1136,7 @@ static uint64_t word_forward(const struct pass *p, uint64_t at, bool big, uint32
 {
     char op = p->v->pending_op;
     for (uint32_t i = 0u; i < count; ++i) {
-        uint64_t next = vim_word_forward(p->text, at, big);
+        uint64_t next = step_visible(p, vim_word_forward, at, big);
         if (op && i + 1u == count) {
             struct editor_line ln = vim_line(p->text, vim_line_of(p->text, at));
             if (op == 'c' && !vim_is_space(vim_byte(p->text, at))) next = vim_run_end(p->text, at, big);
@@ -1076,12 +1156,10 @@ static uint64_t wrapping(const struct editor_text *text, uint64_t at, bool forwa
     return forward ? (ln.end > next ? ln.end : at) : vim_prev(text, ln.start + ln.length);
 }
 
-typedef uint64_t (*step_fn)(const struct editor_text *text, uint64_t off, bool option);
-
 static uint64_t repeat(const struct pass *p, step_fn step, uint64_t at, bool option, uint32_t count)
 {
     for (uint32_t i = 0u; i < count; ++i) {
-        uint64_t next = step(p->text, at, option);
+        uint64_t next = step_visible(p, step, at, option);
         if (next == at) break;
         at = next;
     }
@@ -1125,7 +1203,7 @@ static bool plain_motion(struct pass *p, uint32_t cp, struct motion *m)
     case '0': m->to = ln.start; return true;
     case '^': m->to = vim_first_non_blank(text, line); return true;
     case '$':
-        ln = vim_line(text, count - 1u < lines - line ? line + count - 1u : lines - 1u);
+        ln = vim_line(text, editor_folds_step(v->folds, line, (int64_t)count - 1, lines));
         m->to = ln.start + ln.length;
         return true;
     case '|':
@@ -1167,25 +1245,26 @@ static bool plain_motion(struct pass *p, uint32_t cp, struct motion *m)
     case '*':
     case '#': m->found = find_word(p, cp == '*', true, true, count, &m->to); return true;
     case 'G':
-        target = has_count(v) ? count - 1u : lines - 1u;
+        target = has_count(v) ? count - 1u : editor_folds_first_line(v->folds, lines - 1u);
         m->jump = true;
         break;
     case 'H':
     case 'M':
     case 'L': {
-        uint32_t first = v->view_first, last = v->view_last < lines ? v->view_last : lines - 1u;
+        uint32_t first = editor_folds_row(v->folds, v->view_first);
+        uint32_t last = editor_folds_row(v->folds, v->view_last < lines ? v->view_last : lines - 1u);
         if (first > last) first = last;
         target = cp == 'H' ? first + count - 1u : cp == 'M' ? first + (last - first) / 2u
                            : last - (count - 1u < last ? count - 1u : last);
         if (target < first) target = first;
-        if (target > last) target = last;
+        target = editor_folds_line_at(v->folds, target > last ? last : target);
         m->jump = true;
         break;
     }
     case '+':
-    case '\n': target = line + count; break;
-    case '_': target = line + count - 1u; break;
-    case '-': target = count < line ? line - count : 0u; break;
+    case '\n': target = editor_folds_step(v->folds, line, count, lines); break;
+    case '_': target = editor_folds_step(v->folds, line, (int64_t)count - 1, lines); break;
+    case '-': target = editor_folds_step(v->folds, line, -(int64_t)count, lines); break;
     default: return false;
     }
     m->to = vim_first_non_blank(text, target < lines ? target : lines - 1u);
@@ -1212,7 +1291,7 @@ static bool g_motion(struct pass *p, uint32_t cp, struct motion *m)
         m->inclusive = true;
         return true;
     case '_': {
-        ln = vim_line(text, count - 1u < lines - line ? line + count - 1u : lines - 1u);
+        ln = vim_line(text, editor_folds_step(p->v->folds, line, (int64_t)count - 1, lines));
         uint64_t end = ln.start + ln.length;
         while (end > ln.start && vim_is_space(vim_byte(text, end - 1u))) end--;
         m->to = end > ln.start ? vim_prev(text, end) : ln.start;
@@ -1304,7 +1383,7 @@ static void apply_motion(struct pass *p, struct motion m)
     struct vim_range range = {from < m.to ? from : m.to, from < m.to ? m.to : from, false};
     uint32_t first = vim_line_of(text, range.start), last = vim_line_of(text, range.end);
     if (m.linewise) {
-        range = vim_lines(text, first, last);
+        range = whole_lines(v, text, first, last);
     } else if (m.inclusive) {
         range.end = vim_next(text, range.end, editor_text_length(text));
     } else if (last > first && range.end == vim_line(text, last).start) {
@@ -1313,7 +1392,7 @@ static void apply_motion(struct pass *p, struct motion m)
         struct editor_line ln = vim_line(text, last - 1u);
         bool whole = range.start <= vim_first_non_blank(text, first);
         range.end = ln.start + ln.length;
-        if (whole) range = vim_lines(text, first, last - 1u);
+        if (whole) range = whole_lines(v, text, first, last - 1u);
     }
     apply_operator(p, v->pending_op, range);
 }
@@ -1501,21 +1580,29 @@ static bool request_command(struct pass *p, char prefix, uint32_t cp)
     return false;
 }
 
+/* Returns the number of visible lines in the view. */
+static int32_t page_of(const struct wsap_vim_state *v)
+{
+    uint32_t first = editor_folds_row(v->folds, v->view_first), last = editor_folds_row(v->folds, v->view_last);
+    return last >= first ? (int32_t)(last - first) + 1 : 1;
+}
+
 static void scroll(struct pass *p, int32_t lines, bool whole_view)
 {
     struct wsap_vim_state *v = p->v;
-    uint32_t total = editor_text_line_count(p->text);
-    uint32_t page = v->view_last >= v->view_first ? v->view_last - v->view_first + 1u : 1u;
-    int64_t last_top = total > page ? total - page : 0u, top = (int64_t)v->view_first + lines;
+    /* All of these count visible lines. */
+    uint32_t total = editor_folds_row(v->folds, editor_text_line_count(p->text));
+    uint32_t first = editor_folds_row(v->folds, v->view_first), page = (uint32_t)page_of(v);
+    int64_t last_top = total > page ? total - page : 0u, top = (int64_t)first + lines;
     top = top < 0 ? 0 : top > last_top ? last_top : top;
     uint64_t caret = caret_of(p);
-    int64_t line = vim_line_of(p->text, caret), target = line + lines;
+    int64_t line = editor_folds_row(v->folds, vim_line_of(p->text, caret)), target = line + lines;
     if (!whole_view) {
         /* The caret stays unless its line leaves the view. */
         target = line < top ? top : line > top + page - 1 ? top + page - 1 : line;
     }
     p->all->res.action = WSAP_VIM_ACT_SCROLL;
-    p->all->res.delta = (int32_t)(top - v->view_first);
+    p->all->res.delta = (int32_t)(top - first);
     if (target != line) {
         uint64_t to = vertical(p, caret, target - line);
         apply_motion(p, (struct motion){.to = to, .found = true, .keep_column = true});
@@ -1878,6 +1965,8 @@ static bool visual_key(struct pass *p, uint32_t cp)
 static void open_line(struct pass *p, bool below)
 {
     uint64_t caret = p->sel->head;
+    uint32_t line = vim_line_of(p->text, caret), last = editor_folds_last_line(p->v->folds, line);
+    if (below && last > line) caret = vim_line(p->text, last).start;
     struct wsap_cursor item = {.anchor = caret, .head = caret};
     struct wsap_cursors one = {.items = &item, .count = 1u, .capacity = 1u};
     wsap_edit_newline(&one, p->doc, p->v->language, below ? WSAP_NEWLINE_BELOW : WSAP_NEWLINE_ABOVE);
@@ -1979,7 +2068,7 @@ static void edit_key(struct pass *p, uint32_t cp)
 static void control_key(struct pass *p, uint32_t cp)
 {
     struct wsap_vim_state *v = p->v;
-    int32_t page = v->view_last >= v->view_first ? (int32_t)(v->view_last - v->view_first) + 1 : 1;
+    int32_t page = page_of(v);
     int32_t count = (int32_t)count_of(v), half = page > 1 ? page / 2 : 1;
     bool growing = v->pending_argument == 'g' && wsap_vim_is_visual(v);
     if (cp != 'a' && cp != 'x') v->pending_op = v->pending_argument = 0;

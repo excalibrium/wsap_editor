@@ -298,12 +298,13 @@ static void move_marks(struct editor_document *document, uint64_t offset, uint64
     }
 }
 
-/* An undo reports its range in the new text. */
-static void move_marks_after(struct editor_document *document, uint64_t old_total,
-                             struct editor_edit_range range)
+/* Follows an undo or a redo change by change, so that a mark between two changes
+ * stays at its text. */
+static void move_marks_after(struct editor_document *document, bool redo)
 {
-    uint64_t remove = old_total + range.length - editor_text_length(document->text);
-    move_marks(document, range.offset, remove, range.length);
+    struct editor_undo_change change;
+    for (size_t i = 0; document->marks && editor_undo_applied(document->undo, redo, i, &change); ++i)
+        move_marks(document, change.offset, change.remove, change.insert);
 }
 
 void editor_document_set_snippets(struct editor_document *document,
@@ -464,7 +465,7 @@ bool editor_document_undo(struct editor_document *document,
     if (!editor_undo_undo(document->undo, document->text, &changed))
         return false;
     if (range) *range = changed;
-    move_marks_after(document, old_length, changed);
+    move_marks_after(document, false);
     document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
     document->revision++;
@@ -482,7 +483,7 @@ bool editor_document_redo(struct editor_document *document,
     if (!editor_undo_redo(document->undo, document->text, &changed))
         return false;
     if (range) *range = changed;
-    move_marks_after(document, old_length, changed);
+    move_marks_after(document, true);
     document->utf8_prefix = document->utf8_suffix = 0;
     snippets_clear(document);
     document->revision++;

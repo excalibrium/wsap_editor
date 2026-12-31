@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "editor/document.h"
+
 /* A byte range of the text. Folding uses the line range of the file. */
 struct editor_range {
     uint64_t start;
@@ -84,6 +86,9 @@ struct editor_folds;
 struct editor_folds *editor_folds_create(void);
 /* Releases the ranges, their labels, and the set. Accepts NULL. */
 void editor_folds_destroy(struct editor_folds *folds);
+/* Keeps the folds at their lines while document changes. A fold ends when its
+ * lines go away. NULL stops this. The document can go away first. */
+void editor_folds_track(struct editor_folds *folds, struct editor_document *document);
 /* Removes all folds and retains the storage for reuse. */
 void editor_folds_clear(struct editor_folds *folds);
 /* Copies the label and adds an inclusive range. Returns false if the range
@@ -111,5 +116,25 @@ bool editor_folds_remove(struct editor_folds *folds, uint32_t first, uint32_t la
                          bool contained_only);
 /* Sorts the ranges by start line and drops a range that another range holds. */
 void editor_folds_normalize(struct editor_folds *folds);
+
+/* A collapsed section looks like one line. These return the first and the last
+ * line of the section that holds line, or line itself outside of one. */
+uint32_t editor_folds_first_line(const struct editor_folds *folds, uint32_t line);
+uint32_t editor_folds_last_line(const struct editor_folds *folds, uint32_t line);
+/* Returns the number of visible lines before line. */
+uint32_t editor_folds_row(const struct editor_folds *folds, uint32_t line);
+/* Returns the line that has the given number of visible lines before it. */
+uint32_t editor_folds_line_at(const struct editor_folds *folds, uint32_t row);
+/* Moves by visible lines and stops at the first and the last of `lines` lines. */
+uint32_t editor_folds_step(const struct editor_folds *folds, uint32_t line, int64_t delta,
+                           uint32_t lines);
+/* Moves an offset on a hidden line to the edge of its section: to the line break
+ * at its end going forward, or to its first hidden line going back. Returns
+ * false if the offset is on a visible line. */
+bool editor_folds_leave(const struct editor_folds *folds, const struct editor_text *text,
+                        bool forward, uint64_t *offset);
+/* Moves the folds after an edit that swapped the lines from first up to middle
+ * with those from middle to last. Look up the lines of all sections before the edit. */
+void editor_folds_swap(struct editor_folds *folds, uint32_t first, uint32_t middle, uint32_t last);
 
 #endif

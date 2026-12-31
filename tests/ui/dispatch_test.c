@@ -1569,6 +1569,170 @@ static void test_fold_commands(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void check_text(const wsap_editor_view *view, const char *expected)
+{
+    char *text = editor_text_dup(editor_document_text(view->doc), NULL);
+    if (strcmp(text, expected)) fprintf(stderr, "got [%s], expected [%s]\n", text, expected);
+    assert(!strcmp(text, expected));
+    free(text);
+}
+
+static void click_text(wui_tk_surface *surface, const wsap_editor_view *view, wui_tk_pointer_kind kind,
+                       uint32_t line, float column, uint64_t time_ms)
+{
+    wui_tk_rect2i bounds = wui_tk_widget_bounds(&view->widget);
+    wui_tk_pointer_event pointer = {
+        .kind = kind, .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = {bounds.x + view->gutter_w + (int)(column * view->mono.advance),
+                bounds.y + view->pad_y + (int)line * view->line_h + view->line_h / 2},
+    };
+    wui_tk_ui_event event = wui_tk_ui_event_pointer(pointer, time_ms);
+    wui_tk_surface_dispatch(surface, &event);
+}
+
+/* y and d act on a selection, whatever made it. */
+static void test_vim_selections(const char *root)
+{
+    const uint32_t shift = WUI_TK_UI_MOD_SHIFT, alt = WUI_TK_UI_MOD_ALT;
+    static const char text[] = "word two\nabc\n";
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "selections.txt");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.vim_mode = true;
+    ide.settings.zed_shortcuts = true;
+    wsap_ide_build_ui(&ide);
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, &(wui_tk_surface_host){0}, NULL);
+    static wui_tk_css_sheet sheet;
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1280, 720));
+    test_write_string(path, text);
+    wsap_editor_view *ev = wsap_ide_open_file(&ide, path, 1, 1)->editor;
+    wui_tk_surface_tick(&surface, 500);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    uint64_t now = 1000;
+    for (int way = 0; way < 11; ++way) {
+        const char *selected = way == 2 || way == 6 || way > 7 ? "word two" : way == 7 ? "wo" : "word";
+        for (int cut = 0; cut < 2; ++cut) {
+            press_key(ev, WUI_TK_UI_KEY_ESCAPE, 0, 0);
+            wsap_editor_view_set_caret(ev, 0, 0);
+            if (way < 4) type_keys(ev, "v");
+            switch (way) {
+            case 0: type_keys(ev, "lll"); break;
+            case 1: assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_TO_NEXT_WORD_END, NULL)); break;
+            case 2: press_key(ev, WUI_TK_UI_KEY_END, 0, 0); break;
+            case 3:
+                assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_TO_NEXT_WORD_END, NULL));
+                break;
+            case 4: assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_NEXT, NULL)); break;
+            case 5:
+            case 6:
+                click_text(&surface, ev, WUI_TK_POINTER_PRESS, 0, 0.3f, now += 1000);
+                if (way == 6) {
+                    click_text(&surface, ev, WUI_TK_POINTER_MOTION, 0, 20.0f, now += 20);
+                } else {
+                    click_text(&surface, ev, WUI_TK_POINTER_RELEASE, 0, 0.3f, now += 20);
+                    click_text(&surface, ev, WUI_TK_POINTER_PRESS, 0, 0.3f, now += 20);
+                }
+                click_text(&surface, ev, WUI_TK_POINTER_RELEASE, 0, way == 6 ? 20.0f : 0.3f, now += 20);
+                break;
+            case 7:
+                press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, shift);
+                press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, shift);
+                break;
+            case 8: press_key(ev, WUI_TK_UI_KEY_END, 0, shift); break;
+            case 9: assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_SELECT_TO_END_OF_LINE, NULL)); break;
+            case 10:
+                type_keys(ev, "$");
+                press_key(ev, WUI_TK_UI_KEY_HOME, 0, shift);
+                selected = "word tw";
+                break;
+            }
+            assert(ev->vim->mode == WSAP_VIM_VISUAL);
+            type_keys(ev, cut ? "d" : "y");
+            assert(ev->vim->mode == WSAP_VIM_NORMAL && !strcmp(ev->vim->shared->bytes, selected));
+            if (cut) check_text(ev, text + strlen(selected));
+            else check_text(ev, text);
+        }
+        assert(editor_document_undo(ev->doc, NULL));
+        check_text(ev, text);
+    }
+    /* A click ends Visual mode. */
+    type_keys(ev, "v");
+    click_text(&surface, ev, WUI_TK_POINTER_PRESS, 1, 1.3f, now += 1000);
+    click_text(&surface, ev, WUI_TK_POINTER_RELEASE, 1, 1.3f, now += 20);
+    assert(ev->vim->mode == WSAP_VIM_NORMAL && wsap_editor_view_caret_offset(ev) == 10);
+
+    /* Option and an arrow move the selected lines, and keep them selected. */
+    wsap_editor_view_set_caret(ev, 0, 0);
+    editor_document_replace(ev->doc, 0, editor_text_length(editor_document_text(ev->doc)),
+                            "1\n2\n33\n4\n5\n6\n", 13);
+    wsap_editor_view_notify_change(ev);
+    type_keys(ev, "jjlVj");
+    assert(wsap_editor_view_caret_offset(ev) == 7);
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
+    press_key(ev, WUI_TK_UI_KEY_DOWN, 0, alt);
+    check_text(ev, "1\n2\n5\n33\n4\n6\n");
+    assert(ev->vim->mode == WSAP_VIM_VISUAL_LINE && pc->anchor == 6 && pc->head == 11);
+    assert(wsap_editor_view_caret_offset(ev) == 9);
+    for (int i = 0; i < 3; ++i) press_key(ev, WUI_TK_UI_KEY_UP, 0, alt);
+    check_text(ev, "33\n4\n1\n2\n5\n6\n");
+    assert(ev->vim->mode == WSAP_VIM_VISUAL_LINE && pc->anchor == 0 && pc->head == 5);
+    type_keys(ev, "d");
+    assert(!strcmp(ev->vim->shared->bytes, "33\n4\n"));
+    check_text(ev, "1\n2\n5\n6\n");
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_set_root(&surface, NULL);
+    wsap_ide_destroy(&ide);
+    wui_tk_surface_destroy(&surface);
+}
+
+/* Carets pass over a collapsed section, and a jump into one opens it. */
+static void test_fold_navigation(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "fold-moves.c");
+    test_write_string(path, SAMPLE_SOURCE);
+    for (int vim = 0; vim < 2; ++vim) {
+        wsap_ide ide;
+        assert(wsap_ide_init(&ide, true));
+        ide.settings.lsp_enabled = false;
+        ide.settings.vim_mode = vim;
+        wsap_editor_view *ev = wsap_ide_open_file(&ide, path, 1, 1)->editor;
+        const struct editor_text *text = editor_document_text(ev->doc);
+        uint32_t start = 0, end = 0;
+        for (; !end; ++start) {
+            assert(start < editor_text_line_count(text));
+            if (wsap_editor_view_toggle_fold(ev, start)) assert(editor_folds_starting(ev->folds, start, &end));
+        }
+        --start;
+        assert(end > start + 1);
+        wsap_editor_view_set_caret(ev, start, 0);
+        press_key(ev, WUI_TK_UI_KEY_DOWN, 0, 0);
+        assert(wsap_editor_view_cursor_line(ev) == end + 1 && editor_folds_count(ev->folds) == 1);
+        press_key(ev, WUI_TK_UI_KEY_UP, 0, 0);
+        assert(wsap_editor_view_cursor_line(ev) == start && editor_folds_count(ev->folds) == 1);
+        assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_MOVE_TO_END_OF_LINE, NULL));
+        if (!vim) {
+            press_key(ev, WUI_TK_UI_KEY_RIGHT, 0, 0);
+            assert(wsap_editor_view_cursor_line(ev) == end + 1);
+            press_key(ev, WUI_TK_UI_KEY_LEFT, 0, 0);
+            assert(wsap_editor_view_cursor_line(ev) == start && editor_folds_count(ev->folds) == 1);
+        }
+        /* A jump opens the section. Closing it takes the caret to its header. */
+        assert(wsap_ide_open_file(&ide, path, start + 2, 1)->editor == ev);
+        assert(!editor_folds_count(ev->folds) && wsap_editor_view_cursor_line(ev) == start + 1);
+        assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_FOLD, NULL));
+        assert(editor_folds_count(ev->folds) == 1 && wsap_editor_view_cursor_line(ev) == start);
+        wsap_ide_destroy(&ide);
+    }
+}
+
 static void test_all_actions_exhaustive(const char *root)
 {
     char sample_path[PATH_MAX];
@@ -1779,6 +1943,8 @@ int main(void)
     test_tab_focus(root);
     test_position_counter(root);
     test_fold_commands(root);
+    test_fold_navigation(root);
+    test_vim_selections(root);
     test_empty_splits();
     test_move_split_terminal();
     test_bottom_dock_focus();
