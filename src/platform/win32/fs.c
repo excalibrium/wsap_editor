@@ -65,6 +65,25 @@ int wsap_open(const char *path, int flags, ...)
                    flags & _O_TRUNC ? CREATE_ALWAYS : OPEN_ALWAYS) :
                    flags & _O_TRUNC ? TRUNCATE_EXISTING : OPEN_EXISTING;
     HANDLE file = file_handle(path, rights, create, FILE_ATTRIBUTE_NORMAL);
+    if (file == INVALID_HANDLE_VALUE && errno == EACCES) {
+        int orig_errno = errno;
+        wchar_t *wide = wsap_native_path(path);
+        DWORD attrs = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
+        free(wide);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (mode == 0 && !(flags & (_O_TRUNC | _O_EXCL))) {
+                /* Match POSIX read-only directory opens so callers can inspect fstat(). */
+                file = file_handle(path, rights, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+                if (file == INVALID_HANDLE_VALUE) errno = orig_errno;
+            } else if (!(flags & _O_EXCL)) {
+                errno = EISDIR;
+            } else {
+                errno = EEXIST;
+            }
+        } else {
+            errno = orig_errno;
+        }
+    }
     if (file == INVALID_HANDLE_VALUE) return -1;
     int fd = _open_osfhandle((intptr_t)file, mode | _O_BINARY | _O_NOINHERIT);
     if (fd < 0) CloseHandle(file);

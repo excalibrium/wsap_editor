@@ -24,6 +24,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdalign.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,7 +48,7 @@ struct win_root {
     PTP_WAIT wait;
     OVERLAPPED io;
     bool active;
-    DWORD buffer[4096];
+    alignas(FILE_NOTIFY_INFORMATION) DWORD buffer[4096];
 };
 #else
 #define WATCH_EVENT_MASK \
@@ -1183,7 +1184,15 @@ struct wsap_watcher *wsap_watcher_create(void)
         free(w);
         return NULL;
     }
-    w->fd = HandleToLong(event);
+    /* Windows kernel event handles fit in 32 bits on Win64; reject any value
+     * that collides with the negative error sentinel or fails round-trip. */
+    int fd = HandleToLong(event);
+    if (fd < 0 || LongToHandle(fd) != event) {
+        CloseHandle(event);
+        free(w);
+        return NULL;
+    }
+    w->fd = fd;
     return w;
 }
 
@@ -1306,16 +1315,29 @@ static void win_changes(struct wsap_watcher *w, struct win_root *r, DWORD bytes)
 {
     char path[sizeof(w->pending[0].path)];
     size_t prefix = strlen(r->path);
-    if (!bytes || prefix + 2u >= sizeof(path)) {
+    if (!bytes || bytes > sizeof(r->buffer) || !prefix || prefix + 2u >= sizeof(path)) {
         w->rescan = true;
         return;
     }
     memcpy(path, r->path, prefix);
     if (path[prefix - 1] != '/') path[prefix++] = '/';
     char *name = path + prefix;
+    const size_t header_size = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+    const size_t align = alignof(FILE_NOTIFY_INFORMATION);
     for (DWORD offset = 0; offset < bytes;) {
+        if ((offset % align) != 0u || bytes - offset < header_size) {
+            w->rescan = true;
+            return;
+        }
         const FILE_NOTIFY_INFORMATION *info =
             (const FILE_NOTIFY_INFORMATION *)((const char *)r->buffer + offset);
+        DWORD avail = bytes - offset - (DWORD)header_size;
+        if (info->FileNameLength == 0u ||
+            (info->FileNameLength % sizeof(wchar_t)) != 0u ||
+            info->FileNameLength > avail) {
+            w->rescan = true;
+            return;
+        }
         int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, info->FileName,
                                       (int)(info->FileNameLength / sizeof(wchar_t)),
                                       name, (int)(sizeof(path) - prefix - 1u), NULL, NULL);
@@ -1328,6 +1350,13 @@ static void win_changes(struct wsap_watcher *w, struct win_root *r, DWORD bytes)
         if (!path_has_skipped_segment(name, path_basename(r->path)))
             queue_event_coalesced(w, path, win_kind(info->Action));
         if (!info->NextEntryOffset) break;
+        DWORD min_step = (DWORD)(header_size + info->FileNameLength);
+        if ((info->NextEntryOffset % align) != 0u ||
+            info->NextEntryOffset < min_step ||
+            info->NextEntryOffset >= bytes - offset) {
+            w->rescan = true;
+            return;
+        }
         offset += info->NextEntryOffset;
     }
 }
