@@ -164,6 +164,42 @@ static void check_links(const char *root, const char *child, const char *target,
     assert(!wsap_terminal_link_parse(&term, project, "absent.c", 0, false, &link));
     assert(!wsap_terminal_link_parse(&term, project, "src", 0, false, &link));
 
+    /* Contraction apostrophe must not swallow a following quoted path with spaces. */
+    assert(wsap_terminal_link_parse(&term, project, "it's 'café name.py:5:2'", 10, false, &link));
+    assert(strstr(link.target, "café name.py") && link.line == 5 && link.col == 2);
+    /* Bracketed URLs keep balanced brackets and strip an outer closing bracket. */
+    assert(wsap_terminal_link_parse(&term, project, "[https://example.org/a[1]]", 5, false, &link));
+    assert(link.is_url && !strcmp(link.target, "https://example.org/a[1]"));
+    /* Empty HOME must never resolve "~/etc/passwd" to "/etc/passwd". */
+    const char *saved_home = getenv("HOME");
+    char *home_copy = saved_home ? strdup(saved_home) : NULL;
+    assert(setenv("HOME", "", 1) == 0);
+    assert(!wsap_terminal_link_parse(&term, project, "~/etc/passwd", 2, false, &link));
+    assert(setenv("HOME", root, 1) == 0);
+    assert(wsap_terminal_link_parse(&term, project, "~/src/foo.c:3", 4, false, &link));
+    assert(!strcmp(link.target, target) && link.line == 3);
+    if (home_copy) {
+        assert(setenv("HOME", home_copy, 1) == 0);
+        free(home_copy);
+    } else {
+        unsetenv("HOME");
+    }
+    /* wsap_editor_link_parse walks upward within project root and rejects parents outside it. */
+    assert(wsap_editor_link_parse(project, child, "src/foo.c:11", 4, &link));
+    assert(!strcmp(link.target, target) && link.line == 11);
+    assert(wsap_editor_link_parse(project, child, "foo.c:2", 1, &link));
+    assert(!strcmp(link.target, target) && link.line == 2);
+    char root_file[PATH_MAX];
+    snprintf(root_file, sizeof(root_file), "%s/top.txt", root);
+    test_write_string(root_file, "top");
+    assert(!wsap_editor_link_parse(NULL, child, "top.txt", 1, &link));
+    assert(wsap_editor_link_parse(project, child, "top.txt", 1, &link));
+    assert(!strcmp(link.target, root_file));
+    assert(!wsap_terminal_link_parse(&term, project, "http://example.org/\x07" "bad", 0, true, &link));
+    assert(!wsap_terminal_link_parse(&term, project, "file://localhost/tmp/a%00b", 0, true, &link));
+    /* Clean up root_file before the second scale pass. */
+    (void)unlink(root_file);
+
     wui_tk_surface_destroy(&surface);
     wsap_terminal_view_destroy(&view);
     wsap_project_destroy(project);
