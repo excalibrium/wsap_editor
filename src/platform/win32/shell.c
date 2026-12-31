@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <limits.h>
 #include <shlwapi.h>
 #include <stdlib.h>
 
@@ -21,6 +22,7 @@ static wchar_t *shell_path(const char *path)
 
 bool wsap_win_open(const char *target)
 {
+    if (!target || !*target) return false;
     wchar_t *wide = strstr(target, "://") ? wsap_wide(target) : shell_path(target);
     if (!wide) return false;
     HRESULT init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -82,6 +84,7 @@ bool wsap_win_match(const char *pattern, const char *path)
 
 int wsap_win_hostname(char *buf, size_t n)
 {
+    if (!buf || !n || n > INT_MAX) return -1;
     wchar_t host[256];
     DWORD size = ARRAYSIZE(host);
     if (!GetComputerNameExW(ComputerNameDnsHostname, host, &size)) return -1;

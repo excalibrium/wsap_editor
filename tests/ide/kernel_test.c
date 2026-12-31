@@ -12,12 +12,14 @@
 struct transcript {
     char text[4096];
     size_t length, lines;
+    bool saw_trailing;
 };
 
 static void append_line(void *data, const char *text, size_t size)
 {
     struct transcript *log = data;
     assert(log->length + size + 2 <= sizeof(log->text));
+    if (size == 8 && !memcmp(text, "trailing", 8)) log->saw_trailing = true;
     memcpy(log->text + log->length, text, size);
     log->length += size;
     log->text[log->length++] = '\n';
@@ -101,6 +103,18 @@ int main(void)
     assert(output && strlen(output) == count + 1);
     free(output);
 
+    /* A completion frame and a trailing line in one read must not glue onto the next line. */
+    struct transcript trail = {0};
+    assert(wsap_kernel_submit(k,
+        "import os\n"
+        "os.write(1, b'__WSAP_NB_FRAME__{\"id\":15,\"rc\":0,\"output\":\"\"}\\ntrailing\\n')\n"
+        "print('done15')\n",
+        "<console>", 1));
+    assert(pump(k, &trail, false) == 0);
+    assert(wsap_kernel_submit(k, "print('next16')", "<console>", 1));
+    assert(pump(k, &trail, false) == 0);
+    assert(trail.saw_trailing && strstr(trail.text, "trailing\n") && strstr(trail.text, "next16\n"));
+
     assert(wsap_kernel_submit(k, "import os\nos._exit(5)", "<console>", 1));
     for (int i = 0;; ++i) {
         int status;
@@ -108,6 +122,9 @@ int main(void)
         assert(i < 4000);
         nanosleep(&(struct timespec){0, 1000000L}, NULL);
     }
+    int status = 0;
+    assert(!wsap_kernel_poll(k, NULL, NULL, &status));
+    assert(!wsap_kernel_poll(NULL, NULL, NULL, &status));
     wsap_kernel_free(k);
     test_temp_dir_remove(root);
     return 0;

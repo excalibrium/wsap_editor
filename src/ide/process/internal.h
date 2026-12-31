@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -63,10 +64,18 @@ static inline ssize_t wsap_ide_write_pipe(int fd, const void *data, size_t size)
     ssize_t written = write(fd, data, size);
     int error = errno;
     if (masked) {
-        int signal_number;
-        /* Take the signal of this write before it can arrive. */
-        if (written < 0 && error == EPIPE && !sigpending(&pending) && sigismember(&pending, SIGPIPE) == 1)
+        /* Take the signal of this write without consuming a caller's blocked
+         * SIGPIPE or blocking if another thread dequeues a shared signal. */
+        if (written < 0 && error == EPIPE && sigismember(&previous, SIGPIPE) == 0 &&
+            !sigpending(&pending) && sigismember(&pending, SIGPIPE) == 1) {
+#if (defined(__linux__) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L)) && !defined(__APPLE__)
+            struct timespec zero = {0, 0};
+            while (sigtimedwait(&blocked, NULL, &zero) < 0 && errno == EINTR) {}
+#else
+            int signal_number;
             (void)sigwait(&blocked, &signal_number);
+#endif
+        }
         (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
     }
     errno = error;

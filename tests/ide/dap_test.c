@@ -161,6 +161,8 @@ static int reloader(void)
     refuse(main, "{\"seq\":1,\"type\":\"request\",\"command\":\"runInTerminal\",\"arguments\":{}}");
     refuse(main, "{\"seq\":2,\"type\":\"request\",\"command\":\"startDebugging\",\"arguments\":{"
                  "\"request\":\"attach\",\"configuration\":{\"connect\":{\"host\":\"192.0.2.1\",\"port\":80}}}}");
+    refuse(main, "{\"seq\":3,\"type\":\"request\",\"command\":\"startDebugging\",\"arguments\":{"
+                 "\"request\":\"attach\",\"configuration\":{\"connect\":{\"host\":\"127.0.0.1\",\"port\":4294967376}}}}");
 
     struct link first = announce(main, listener, 11);
     stop_at(5, "first");
@@ -289,6 +291,8 @@ static int js_adapter(const char *expected, bool stops)
     output(main, "stderr", "Debugger attached.\\n\\u001b[1mbo\\u001b[22mld\\nfirst ");
     output(main, "stderr", "line\\r\\n\\nWaiting for the debugger to disconnect...\\nlast");
     output(main, "stdout", "10%\\r100%\\n");
+    output(main, "stdout", "\\u001b[12\\nafter_csi\\n\\u001b]0;title\\nafter_osc\\n");
+    output(main, "stdout", "Process exited with code 9999999999999999999999999\\n");
     use(child);
     stop_at(0, "script");
     if (!stops) {
@@ -349,13 +353,17 @@ static int adapter(bool fail)
     }
     int bp = request("setBreakpoints", "\"breakpoints\":[{\"line\":3,\"logMessage\":\"i={i}\"},"
                      "{\"line\":4,\"condition\":\"i == 2\"}]");
-    reply(bp, "setBreakpoints", "{\"breakpoints\":[{\"verified\":true}]}");
+    /* Exercise missing breakpoints field and rejected Content-Length header. */
+    fputs("Content-Length: 5abc\r\n\r\n", stdout);
+    fflush(stdout);
+    reply(bp, "setBreakpoints", "{}");
     reply(request("configurationDone", NULL), "configurationDone", "{}");
     reply(launch, "launch", "{}");
     write_frame(stdout, "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"step\"}}");
     reply(request("threads", NULL), "threads", "{\"threads\":[{\"id\":7,\"name\":\"main\"}]}");
     reply(request("stackTrace", "\"threadId\":7"), "stackTrace",
-          "{\"stackFrames\":[{\"id\":0,\"name\":\"top\"},{\"id\":1,\"name\":\"caller\"}]}");
+          "{\"stackFrames\":[{\"id\":0,\"name\":\"top\",\"line\":4294967299},"
+          "{\"id\":1,\"name\":\"caller\"}]}");
     int first = request("scopes", "\"frameId\":0");
     int second = request("scopes", "\"frameId\":1");
     reply(second, "scopes", "{\"scopes\":[{\"name\":\"Globals\",\"variablesReference\":3},"
@@ -363,8 +371,17 @@ static int adapter(bool fail)
     reply(first, "scopes", "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":6}]}");
     reply(request("variables", "\"variablesReference\":8"), "variables",
           "{\"variables\":[{\"name\":\"answer\",\"value\":\"42\"}]}");
+    int set_var = request("setVariable", "\"name\":\"answer\"");
+    reply(set_var, "setVariable", "{}");
+    reply(request("variables", "\"variablesReference\":8"), "variables",
+          "{\"variables\":[{\"name\":\"answer\",\"value\":\"43\"}]}");
+    int watch_req = request("evaluate", "\"expression\":\"answer\"");
+    reply(watch_req, "evaluate", "{\"result\":\"43\"}");
+    int eval_req = request("evaluate", "\"expression\":\"1+1\"");
+    reply(eval_req, "evaluate", "{\"result\":\"2\"}");
     int late = request("variables", "\"variablesReference\":11");
-    reply(request("continue", "\"threadId\":7"), "continue", "{}");
+    reply(request("stepIn", "\"threadId\":7"), "stepIn", "{}");
+    event("continued", "{\"threadId\":7}");
     reply(late, "variables", "{\"variables\":[{\"name\":\"late\",\"value\":\"13\"}]}");
     write_frame(stdout, "{\"type\":\"event\",\"event\":\"output\",\"body\":{\"output\":\"ready\"}}");
     request("disconnect", NULL);
@@ -623,6 +640,7 @@ static void js_session(const char *self, const char *root, struct session *s)
         /* The output uses another connection than the stop, so it can arrive later. */
         WAIT(console_line(c, "100%"));
         assert(console_line(c, "bold") && console_line(c, "first line") && console_line(c, "last") && console_line(c, ""));
+        assert(console_line(c, "after_csi") && console_line(c, "after_osc"));
         assert(!console_has(c, "Debugger attached") && !console_has(c, "Waiting for the debugger"));
         if (run == COUNT - 1) {
             struct stat st;
@@ -682,13 +700,44 @@ int main(int argc, char **argv)
     assert(s.configured == 1 && wsap_dap_stopped_thread_id(c) == 7);
     assert(wsap_dap_request_scopes(c, 1));
     WAIT(variable(c, "answer", "42"));
+    size_t frame_n = 0;
+    const wsap_dap_frame *all_frames = wsap_dap_frames(c, &frame_n);
+    assert(frame_n == 2 && all_frames[0].line == UINT32_MAX);
     assert(wsap_dap_variables_ref(c) == 8 && s.frames == 2);
+    assert(wsap_dap_set_variable(c, 8, "answer", "43"));
+    WAIT(variable(c, "answer", "43"));
+    assert(wsap_dap_add_watch(c, "answer"));
+    assert(wsap_dap_watch_count(c) == 1 && !strcmp(wsap_dap_watch_get(c, 0), "answer"));
+    WAIT(wsap_dap_watch_result(c, 0) && !strcmp(wsap_dap_watch_result(c, 0), "43"));
+    assert(wsap_dap_remove_watch(c, 0) && !wsap_dap_watch_count(c));
+    assert(wsap_dap_evaluate(c, "1+1", 1));
+    WAIT(console_has(c, "2"));
     assert(wsap_dap_request_variables(c, 11));
-    assert(wsap_dap_continue(c));
+    assert(wsap_dap_step_into(c));
     WAIT(console_has(c, "ready"));
     size_t count;
     assert(wsap_dap_get_state(c) == WSAP_DAP_RUNNING && !wsap_dap_variables(c, &count) && !count);
     assert(wsap_dap_stop(c));
+    /* Non-array options JSON and NULL error buffer with huge processId. */
+    wsap_dap_config arr_opt = {
+        .adapter = (char *)self, .adapter_args = (char **)&arg, .adapter_arg_count = 1,
+        .program = path, .cwd = sub, .options = "[]",
+    };
+    assert(wsap_dap_launch(c, &arr_opt));
+    assert(wsap_dap_stop(c));
+    char bad_dir[PATH_MAX], bad_file[PATH_MAX];
+    test_path_join(bad_dir, sizeof(bad_dir), sub, ".wsap");
+    test_mkdir_p(bad_dir);
+    test_path_join(bad_file, sizeof(bad_file), bad_dir, "debug.json");
+    test_write_string(bad_file, "[{\"label\":\"bigpid\",\"adapter\":\"GDB\",\"processId\":4294967297}]");
+    wsap_dap_config *loaded = NULL;
+    size_t loaded_n = 0;
+    assert(wsap_dap_load_configs(sub, NULL, &loaded, &loaded_n, NULL, 0));
+    assert(loaded_n == 1 && loaded[0].attach_pid == 0);
+    wsap_dap_configs_free(loaded, loaded_n);
+    assert(!remove(bad_file));
+    assert(!wsap_dap_config_json(NULL, sub));
+    assert(!wsap_dap_config_copy(NULL, NULL));
     arg = "--fail";
     assert(wsap_dap_start(c, self, &arg, 1, path, NULL, 0, sub, 0));
     WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);

@@ -6,6 +6,7 @@
 #include "ide/process/subprocess.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,7 +79,23 @@ int main(int argc, char **argv)
     assert(code == 0 && n == 3 && !strcmp(out, "abc"));
     free(out);
     assert(!wsap_capture_cmd(spec, NULL, 0, 3, &out, &n, NULL, &code));
-    assert(!out && !n && code == -1);
+    assert(!out && !n && code == -1 && errno == EFBIG);
+    assert(!wsap_capture_cmd(spec, NULL, 0, 0, &out, &n, NULL, &code));
+    assert(!out && !n && code == -1 && errno == EFBIG);
+    assert(!wsap_capture_cmd((struct wsap_spawn){0}, NULL, 0, 16, &out, &n, NULL, &code));
+    assert(errno == EINVAL);
+    assert(!wsap_capture_cmd(spec, NULL, 4, 16, &out, &n, NULL, &code));
+    assert(errno == EINVAL);
+    assert(!wsap_start_tool(NULL, spec, argv[0], NULL, 0));
+    assert(!wsap_start_tool(&group, spec, argv[0], NULL, 1));
+    assert(!setenv("WSAP_TEST_ENV", "a=b c", 1));
+    assert(wsap_run_cmd(args, &out, &n, 4, &code) && code == 0 && n == 3 && !strcmp(out, "abc"));
+    assert(!unsetenv("WSAP_TEST_ENV"));
+    free(out);
+    uint16_t ports[4];
+    assert(!wsap_process_ports(0, ports, 4));
+    assert(!wsap_process_ports(1, ports, 0));
+    assert(!wsap_process_ports(1, NULL, 4));
 
     /* Running a project task in the editor's directory can change unrelated files. */
     spec.cwd = argv[0];

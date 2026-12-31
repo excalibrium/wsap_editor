@@ -69,6 +69,11 @@ static void test_inspector(void)
     char path[PATH_MAX];
     assert(wsap_process_program(getpid(), path, sizeof(path)) && strstr(path, "js_debug_test"));
     assert(!wsap_node_process(getpid()) && !wsap_node_open_inspector(&inspector, getpid()));
+    assert(!wsap_node_open_inspector(NULL, getpid()));
+    assert(!wsap_node_open_inspector(&inspector, 0));
+    assert(!wsap_node_open_inspector(&inspector, -1));
+    assert(!wsap_node_inspector_port(NULL));
+    assert(!wsap_node_environment(NULL));
 
     int known = wsap_free_loopback_port();
     int first = listen_locally(known);
@@ -101,6 +106,7 @@ static void test_node_lookup(const char *root)
     put_script(root, "home/.nvm/versions/node/v9.11.2/bin/node", "#!/bin/sh\n");
     put_script(root, "home/.nvm/versions/node/v24.3.0/bin/node", "#!/bin/sh\n");
     put_script(root, "home/.nvm/versions/node/v24.12.1/bin/node", "#!/bin/sh\n");
+    put_script(root, "home/.nvm/versions/node/v999999999.0.0/bin/node", "#!/bin/sh\n");
     put_script(root, "home/.nvm/versions/node/v25.0.0/README", "");
     put_script(root, "bin/node", "#!/bin/sh\n");
     char *path = strdup(getenv("PATH")), *old_home = strdup(getenv("HOME")), *nvm = getenv("NVM_DIR");
@@ -168,6 +174,7 @@ static void test_install(const char *root)
                "for url; do :; done\n"
                "case $url in\n"
                "https://example.com/tool) cat \"$WSAP_TEST_ARCHIVE\" ;;\n"
+               "https://example.com/empty) : ;;\n"
                "https://example.com/slow) echo part; exec sleep 60 ;;\n"
                "*) exit 22 ;;\n"
                "esac\n");
@@ -179,9 +186,18 @@ static void test_install(const char *root)
     test_path_join(target, sizeof(target), data, "tool-1");
     const char *error;
 
+    assert(!wsap_install_start(NULL, sum, "tool", target));
+    const char *null_err = NULL;
+    assert(wsap_install_poll(NULL, &null_err) == WSAP_INSTALL_FAILED);
     struct wsap_install *install = wsap_install_start("https://example.com/missing", sum, "tool", target);
     assert(install && finish(install, &error) == WSAP_INSTALL_FAILED && strstr(error, "download failed"));
     assert(wsap_install_poll(install, &error) == WSAP_INSTALL_FAILED && error);
+    wsap_install_free(install);
+    /* A 0-byte archive matching the empty SHA-256 must not pass NULL to fwrite(). */
+    install = wsap_install_start("https://example.com/empty",
+                                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                                 "tool", target);
+    assert(install && finish(install, &error) == WSAP_INSTALL_FAILED && strstr(error, "unpack"));
     wsap_install_free(install);
     char wrong[65];
     memcpy(wrong, sum, sizeof(wrong));

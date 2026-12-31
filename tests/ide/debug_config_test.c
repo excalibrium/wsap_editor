@@ -137,6 +137,11 @@ static void test_python(void)
     done(check("django", "web/tests/test_shop.py", 1, COMMON));
     done(check("django", "web/tests/test_shop.py", 12, COMMON));
     for (uint32_t line = 14; line <= 16; line++) done(check("django", "web/tests/test_shop.py", line, last));
+    done(check("django", "web/tests/test_shop.py", 0, last));
+    put("django", "web/tests/test_short.py", "\n\n");
+    done(check("django", "web/tests/test_short.py", 1,
+        "pytest web/tests/test_short.py|pytest|tests/test_short.py\n"
+        "web/manage.py runserver|Django|runserver\npytest web/|pytest|\n"));
 }
 
 static void test_compiled(void)
@@ -173,6 +178,7 @@ static void test_compiled(void)
     assert(!strcmp(first->options, "{\"mode\":\"test\"}") && ends(first->program, "/go/lib"));
     done(first);
     done(check("go", "lib/lib_test.go", 6, "go test ./lib|Go|\ngo run .|Go|\ngo run ./cmd/tool|Go|\n"));
+    done(check("go", "lib/lib_test.go", 0, "go test ./lib|Go|\ngo run .|Go|\ngo run ./cmd/tool|Go|\n"));
     first = check("go", "cmd/tool/main.go", 1, "go run ./cmd/tool|Go|\ngo run .|Go|\n");
     assert(ends(first->cwd, "/go") && !first->build_count);
     done(first);
@@ -204,6 +210,17 @@ static void test_compiled(void)
                                : "[{\"name\":\"x:debug\",\"value\":true},{\"name\":\"debug\",\"value\":false}]");
     }
     done(check("symbols", NULL, 1, "slow/p|Meson|\nfast/p|Meson|\n"));
+    /* Malformed Meson metadata (objects instead of arrays) must not trigger UB. */
+    put("bad_meson", "build/meson-info/intro-targets.json", "{\"not\":\"array\"}");
+    put("bad_meson", "build/meson-info/intro-buildoptions.json", "{\"not\":\"array\"}");
+    done(check("bad_meson", NULL, 1, ""));
+    snprintf(targets, sizeof(targets),
+        "[{\"name\":\"p\",\"type\":\"executable\",\"filename\":[\"%s/bad_src/build/p\"],"
+        "\"target_sources\":{\"bad\":1}},{\"name\":\"q\",\"type\":\"executable\","
+        "\"filename\":[\"%s/bad_src/build/q\"],\"target_sources\":[{\"sources\":123}]}]", base, base);
+    put("bad_src", "build/meson-info/intro-targets.json", targets);
+    put("bad_src", "src/a.c", "");
+    done(check("bad_src", "src/a.c", 1, "build/p|Meson|\nbuild/q|Meson|\n"));
 #ifndef _WIN32
     /* Only files with the header of a native program qualify. */
     const char *program = put("make", "app", "\177ELF............");
@@ -331,6 +348,14 @@ static void test_javascript(void)
                   "{\"type\":\"pwa-node\",\"runtimeExecutable\":\"deno\",\"runtimeArgs\":[\"run\",\"--allow-all\"]}");
     put("deno", "types.d.ts", "declare const a: number;\n");
     done(check("deno", "types.d.ts", 1, ""));
+    /* Overflowing --port and unclosed test name string literal are ignored safely. */
+    put("badjs", "package.json",
+        "{\"scripts\":{\"dev\":\"vite --port 999999999999999999999999999\"},\"devDependencies\":{\"vite\":\"8\"}}");
+    put("badjs", "a.test.js", "import 'vitest';\nit('unclosed\n");
+    put("badjs", "node_modules/vitest/vitest.mjs", "");
+    done(check("badjs", "a.test.js", 2,
+        "vitest a.test.js|Vitest|run --testTimeout=0 --hookTimeout=0 a.test.js\n"
+        "npm run dev|npm|run dev\nChrome on localhost:5173|Chrome|\n"));
 }
 
 static void test_resolve(void)

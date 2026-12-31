@@ -7,6 +7,10 @@
 
 wchar_t *wsap_wide(const char *text)
 {
+    if (!text) {
+        errno = EINVAL;
+        return NULL;
+    }
     int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
     if (!count) {
         errno = EILSEQ;
@@ -52,6 +56,10 @@ wchar_t *wsap_native_path(const char *path)
 
 char *wsap_utf8(const wchar_t *text)
 {
+    if (!text) {
+        errno = EINVAL;
+        return NULL;
+    }
     int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1, NULL, 0, NULL, NULL);
     if (!count) {
         errno = EILSEQ;

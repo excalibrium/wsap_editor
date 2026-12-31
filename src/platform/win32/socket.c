@@ -35,7 +35,8 @@ HANDLE wsap_win_socket_open(int port, bool ipv6)
         FD_SET(s, &writable);
         FD_SET(s, &failed);
         ok = WSAGetLastError() == WSAEWOULDBLOCK &&
-             select(0, NULL, &writable, &failed, &(struct timeval){.tv_sec = 1}) > 0 && FD_ISSET(s, &writable);
+             select(0, NULL, &writable, &failed, &(struct timeval){.tv_sec = 1}) > 0 &&
+             FD_ISSET(s, &writable) && !FD_ISSET(s, &failed);
     }
     if (ok) return (HANDLE)s;
     closesocket(s);
@@ -67,6 +68,7 @@ void wsap_socket_acknowledge(wsap_pipe stream)
 
 size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity)
 {
+    if (pid <= 0 || !ports || !capacity) return 0;
     size_t count = 0;
     static const ULONG families[] = {AF_INET, AF_INET6};
     for (size_t f = 0; f < 2; f++) {

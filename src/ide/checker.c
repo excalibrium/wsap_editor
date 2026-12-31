@@ -7,6 +7,7 @@
 #include "ide/process/subprocess.h"
 
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,10 +30,16 @@ struct wsap_checker {
     struct finding *rows;
     size_t count;
     wsap_lsp_diagnostic *report;
+    bool done;
+    int result;
 };
 
 static bool launch(struct wsap_checker *check, const wsap_task *task)
 {
+    if (task->arg_count > SIZE_MAX / sizeof(char *) - 2u ||
+        task->env_count > SIZE_MAX / sizeof(char *) - 1u ||
+        (task->arg_count && !task->args) || (task->env_count && !task->env))
+        return false;
     char **argv = calloc(task->arg_count + 2, sizeof(*argv));
     char **env = calloc(task->env_count + 1, sizeof(*env));
     bool ok = false;
@@ -41,8 +48,10 @@ static bool launch(struct wsap_checker *check, const wsap_task *task)
     for (size_t i = 0; i < task->arg_count; ++i) argv[i + 1] = task->args[i];
     for (size_t i = 0; i < task->env_count; ++i) {
         const wsap_task_env *pair = &task->env[i];
-        if (!pair->key[0] || strchr(pair->key, '=')) goto done;
-        size_t n = strlen(pair->key) + strlen(pair->value) + 2;
+        if (!pair->key || !pair->key[0] || strchr(pair->key, '=') || !pair->value) goto done;
+        size_t klen = strlen(pair->key), vlen = strlen(pair->value);
+        if (klen > SIZE_MAX - 2u - vlen) goto done;
+        size_t n = klen + vlen + 2u;
         env[i] = malloc(n);
         if (!env[i]) goto done;
         snprintf(env[i], n, "%s=%s", pair->key, pair->value);
@@ -137,7 +146,8 @@ static bool parse_line(char *line, struct finding *row)
         row->item = (wsap_lsp_diagnostic){
             .range = {pos, pos}, .severity = severity, .message = p, .code = code,
         };
-        ++row->item.range.end.character;
+        if (row->item.range.end.character < UINT32_MAX)
+            ++row->item.range.end.character;
         return true;
     }
     return false;
@@ -150,6 +160,7 @@ static int compare_paths(const void *a, const void *b)
 
 static int fail(struct wsap_checker *check, const char *reason)
 {
+    check->count = 0;
     snprintf(check->error, sizeof(check->error), "%s", reason);
     return -1;
 }
@@ -158,7 +169,7 @@ static int parse_output(struct wsap_checker *check)
 {
     if (check->child.signal_number || check->child.code < 0)
         return fail(check, "Checker terminated unexpectedly");
-    if (memchr(check->output.data, '\0', check->output.size))
+    if (check->output.size && memchr(check->output.data, '\0', check->output.size))
         return fail(check, "Checker returned binary output");
     size_t cap = 0;
     for (char *line = check->output.data, *next; line && *line; line = next) {
@@ -183,7 +194,7 @@ static int parse_output(struct wsap_checker *check)
     if (!check->count) {
         if (!check->child.code) return 1;
         snprintf(check->error, sizeof(check->error), "Checker exited with %d. %.148s",
-                 check->child.code, check->output.data);
+                 check->child.code, check->output.data ? check->output.data : "");
         return -1;
     }
     qsort(check->rows, check->count, sizeof(*check->rows), compare_paths);
@@ -198,12 +209,16 @@ static int parse_output(struct wsap_checker *check)
 
 int wsap_checker_poll(struct wsap_checker *check)
 {
+    if (!check) return -1;
+    if (check->done) return check->result;
     if (check->child.out != WSAP_NO_PIPE &&
         !wsap_collect_pipe(&check->child.out, &check->output, OUTPUT_LIMIT)) {
-        return fail(check, errno == EFBIG ? "Checker output reached 8 MiB" : "Could not read checker output");
+        check->done = true;
+        return check->result = fail(check, errno == EFBIG ? "Checker output reached 8 MiB" : "Could not read checker output");
     }
     if (check->child.out != WSAP_NO_PIPE || !wsap_process_wait(&check->child, 0)) return 0;
-    return parse_output(check);
+    check->done = true;
+    return check->result = parse_output(check);
 }
 
 const char *wsap_checker_message(const struct wsap_checker *check)
@@ -213,6 +228,7 @@ const char *wsap_checker_message(const struct wsap_checker *check)
 
 void wsap_checker_visit(struct wsap_checker *check, wsap_problem_visitor visit, void *data)
 {
+    if (!check || !visit || !check->report) return;
     for (size_t i = 0; i < check->count;) {
         const char *path = check->rows[i].path;
         size_t n = 0;

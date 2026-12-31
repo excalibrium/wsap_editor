@@ -150,6 +150,10 @@ static bool complete(wsap_pipe pipe)
 
 ssize_t wsap_pipe_read(wsap_pipe pipe, void *data, size_t size)
 {
+    if (!pipe || (!data && size)) {
+        errno = EINVAL;
+        return -1;
+    }
     if (!size) return 0;
     if (!complete(pipe)) return -1;
     if (pipe->error == ERROR_BROKEN_PIPE || pipe->error == ERROR_PIPE_NOT_CONNECTED) return 0;
@@ -164,11 +168,15 @@ ssize_t wsap_pipe_read(wsap_pipe pipe, void *data, size_t size)
 
 ssize_t wsap_pipe_write(wsap_pipe pipe, const void *data, size_t size)
 {
+    if (!pipe || (!data && size)) {
+        errno = EINVAL;
+        return -1;
+    }
     if (!size) return 0;
     if (pipe->pending) {
         if (!complete(pipe)) return -1;
         if (pipe->error) return wsap_file_error(pipe->error);
-        return pipe->end;
+        return (ssize_t)pipe->end;
     }
     DWORD n = size > PIPE_CHUNK ? PIPE_CHUNK : (DWORD)size;
     /* Callers may grow or move their queue while the operation is pending. */

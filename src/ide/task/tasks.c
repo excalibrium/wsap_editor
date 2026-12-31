@@ -299,6 +299,7 @@ bool wsap_tasks_set_last_index(wsap_task_list *list, size_t index)
 
 static bool append_quoted(char *buf, size_t cap, size_t *pos, const char *arg)
 {
+    if (*pos >= cap) return false;
     bool needs_quote = (arg[0] == '\0');
     for (const char *p = arg; *p; p++) {
         char c = *p;
@@ -311,29 +312,29 @@ static bool append_quoted(char *buf, size_t cap, size_t *pos, const char *arg)
     }
     if (!needs_quote) {
         size_t len = strlen(arg);
-        if (*pos + len >= cap)
+        if (len >= cap - *pos)
             return false;
         memcpy(buf + *pos, arg, len);
         *pos += len;
         buf[*pos] = '\0';
         return true;
     }
-    if (*pos + 1 >= cap)
+    if (cap - *pos <= 1u)
         return false;
     buf[(*pos)++] = '\'';
     for (const char *p = arg; *p; p++) {
         if (*p == '\'') {
-            if (*pos + 4 >= cap)
+            if (cap - *pos <= 4u)
                 return false;
             memcpy(buf + *pos, "'\\''", 4);
             *pos += 4;
         } else {
-            if (*pos + 1 >= cap)
+            if (cap - *pos <= 1u)
                 return false;
             buf[(*pos)++] = *p;
         }
     }
-    if (*pos + 1 >= cap)
+    if (cap - *pos <= 1u)
         return false;
     buf[(*pos)++] = '\'';
     buf[*pos] = '\0';
@@ -349,9 +350,9 @@ bool wsap_tasks_build_cmdline(const wsap_task *task, char *buf, size_t cap)
     if (!append_quoted(buf, cap, &pos, task->command))
         return false;
     for (size_t i = 0; i < task->arg_count; i++) {
-        if (!task->args[i])
+        if (!task->args || !task->args[i])
             continue;
-        if (pos + 1 >= cap)
+        if (cap - pos <= 1u)
             return false;
         buf[pos++] = ' ';
         buf[pos] = '\0';
@@ -385,7 +386,9 @@ static bool push_toolchain(wsap_toolchain_registry *reg, const char *name,
                            bool user_defined)
 {
     if (reg->count == reg->cap) {
-        size_t next_cap = reg->cap ? reg->cap * 2 : 16;
+        if (reg->cap > SIZE_MAX / 2u / sizeof(*reg->items))
+            return false;
+        size_t next_cap = reg->cap ? reg->cap * 2u : 16u;
         wsap_toolchain *next = realloc(reg->items, next_cap * sizeof(*next));
         if (!next)
             return false;
@@ -628,7 +631,7 @@ bool wsap_notebook_load(wsap_notebook *nb, const char *path)
             ? WSAP_CELL_MARKDOWN
             : WSAP_CELL_CODE;
         char *src = join_json_text(yyjson_obj_get(cv, "source"));
-        if (!wsap_notebook_add_cell(&loaded, kind, loaded.cell_count, src ? src : "")) {
+        if (!src || !wsap_notebook_add_cell(&loaded, kind, loaded.cell_count, src)) {
             free(src);
             wsap_notebook_free(&loaded);
             yyjson_doc_free(doc);
@@ -764,7 +767,9 @@ bool wsap_notebook_add_cell(wsap_notebook *nb, wsap_cell_kind kind,
     if (!nb)
         return false;
     if (nb->cell_count == nb->cell_cap) {
-        size_t next_cap = nb->cell_cap ? nb->cell_cap * 2 : 8;
+        if (nb->cell_cap > SIZE_MAX / 2u / sizeof(*nb->cells))
+            return false;
+        size_t next_cap = nb->cell_cap ? nb->cell_cap * 2u : 8u;
         wsap_notebook_cell *next = realloc(nb->cells, next_cap * sizeof(*next));
         if (!next)
             return false;
@@ -821,7 +826,7 @@ bool wsap_notebook_move_cell_up(wsap_notebook *nb, size_t index)
 
 bool wsap_notebook_move_cell_down(wsap_notebook *nb, size_t index)
 {
-    if (!nb || index + 1 >= nb->cell_count)
+    if (!nb || index >= nb->cell_count || nb->cell_count - index <= 1u)
         return false;
     wsap_notebook_cell tmp = nb->cells[index + 1];
     nb->cells[index + 1] = nb->cells[index];

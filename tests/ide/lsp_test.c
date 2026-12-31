@@ -76,10 +76,23 @@ static int fake_lsp_server(int argc, char **argv)
     const char *log_path = argc > 2 ? argv[2] : NULL;
     bool workspace = argc > 3 && !strcmp(argv[3], "workspace");
     bool no_highlight = argc > 3 && strcmp(argv[3], "no-highlight") == 0;
+    bool extra = argc > 3 && strcmp(argv[3], "extra") == 0;
+    bool oversize_hdr = argc > 3 && strcmp(argv[3], "oversize-hdr") == 0;
     char *body = NULL;
     size_t len = 0u;
     while (read_frame(stdin, &body, &len)) {
         if (json_method_is(body, "initialize")) {
+            if (oversize_hdr) {
+                char pad[70000];
+                memset(pad, 'x', sizeof(pad));
+                fputs("X-Pad: ", stdout);
+                fwrite(pad, 1u, sizeof(pad), stdout);
+                fputs("\r\n\r\n", stdout);
+                fflush(stdout);
+                free(body);
+                body = NULL;
+                continue;
+            }
             long long id = json_request_id(body);
             char reply[512];
             assert(strstr(body, "\"documentChanges\":true"));
@@ -95,6 +108,11 @@ static int fake_lsp_server(int argc, char **argv)
                          "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
                          "{\"diagnosticProvider\":{\"identifier\":\"test\","
                          "\"workspaceDiagnostics\":true}}}}", id);
+            } else if (extra) {
+                /* 4294967298 == (1<<32)+2 must not truncate to incremental sync (2). */
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
+                         "{\"textDocumentSync\":4294967298,\"renameProvider\":{\"prepareProvider\":true}}}}", id);
             } else if (no_highlight) {
                 snprintf(reply, sizeof(reply),
                          "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
@@ -136,7 +154,9 @@ static int fake_lsp_server(int argc, char **argv)
                 "{\"kind\":\"full\",\"uri\":\"file:///project/second.c\",\"version\":null,\"items\":[]}]}}", id);
             write_frame(stdout, reply);
         } else if (json_method_is(body, "textDocument/didChange")) {
-            if (log_path && !strcmp(log_path, "--echo-change")) {
+            if (extra) {
+                assert(!strstr(body, "\"range\":") && strstr(body, "\"text\":\"abcXef\""));
+            } else if (log_path && !strcmp(log_path, "--echo-change")) {
                 yyjson_mut_doc *reply = yyjson_mut_doc_new(NULL);
                 yyjson_mut_val *root = yyjson_mut_obj(reply);
                 yyjson_mut_doc_set_root(reply, root);
@@ -167,12 +187,21 @@ static int fake_lsp_server(int argc, char **argv)
             write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
                         "\"params\":{\"uri\":\"file:///project/example.c\",\"diagnostics\":[]}}");
         } else if (json_method_is(body, "initialized")) {
-            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"client/registerCapability\","
-                        "\"params\":{\"registrations\":[{\"id\":\"src\",\"method\":\"workspace/didChangeWatchedFiles\","
-                        "\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.{py,{c,h}pp}\"},"
-                        "{\"globPattern\":\"conf/*.toml\",\"kind\":2},{\"globPattern\":\"**/v[0-9].txt\"},"
-                        "{\"globPattern\":{\"baseUri\":\"file:///x\",\"pattern\":\"**\"}}]}},"
-                        "{\"id\":\"other\",\"method\":\"textDocument/formatting\"}]}}");
+            if (extra) {
+                /* Malformed capability and diagnostic notifications must not trigger UB. */
+                write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"bad1\",\"method\":\"client/registerCapability\",\"params\":{}}");
+                write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"bad2\",\"method\":\"client/unregisterCapability\",\"params\":{}}");
+                write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                            "\"params\":{\"uri\":\"file:///x.c\",\"diagnostics\":[{\"message\":\"u64\","
+                            "\"code\":18446744073709551615}]}}");
+            } else {
+                write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"r1\",\"method\":\"client/registerCapability\","
+                            "\"params\":{\"registrations\":[{\"id\":\"src\",\"method\":\"workspace/didChangeWatchedFiles\","
+                            "\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.{py,{c,h}pp}\"},"
+                            "{\"globPattern\":\"conf/*.toml\",\"kind\":2},{\"globPattern\":\"**/v[0-9].txt\"},"
+                            "{\"globPattern\":{\"baseUri\":\"file:///x\",\"pattern\":\"**\"}}]}},"
+                            "{\"id\":\"other\",\"method\":\"textDocument/formatting\"}]}}");
+            }
         } else if (json_method_is(body, "workspace/didChangeWatchedFiles")) {
             FILE *fp = log_path ? fopen(log_path, "wb") : NULL;
             assert(fp && fwrite(body, 1u, len, fp) == len && !fclose(fp));
@@ -249,6 +278,81 @@ static int fake_lsp_server(int argc, char **argv)
             char reply[160];
             snprintf(reply, sizeof(reply),
                      "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":null}", id);
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/completion")) {
+            fputs("Content-Length: 5abc\r\n\r\n", stdout);
+            char reply[1024];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"items\":[{\"label\":\"foo\","
+                     "\"kind\":3,\"detail\":\"int\",\"labelDetails\":{\"description\":\"desc\"},"
+                     "\"textEdit\":{\"newText\":\"foo\",\"insert\":{\"start\":{\"line\":0,\"character\":0},"
+                     "\"end\":{\"line\":0,\"character\":1}},\"replace\":{\"start\":{\"line\":0,\"character\":0},"
+                     "\"end\":{\"line\":0,\"character\":3}}},\"additionalTextEdits\":["
+                     "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},"
+                     "\"newText\":\"# inc\\n\"}]}]}}", json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/prepareRename")) {
+            char reply[256];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                     "\"end\":{\"line\":0,\"character\":3}},\"placeholder\":\"foo\"}}", json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/documentSymbol") ||
+                   json_method_is(body, "workspace/symbol")) {
+            char reply[512];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"name\":\"Outer\",\"kind\":5,"
+                     "\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":5,\"character\":1}},"
+                     "\"selectionRange\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":5}},"
+                     "\"children\":[{\"name\":\"inner\",\"kind\":6,\"range\":{\"start\":{\"line\":1,\"character\":2},"
+                     "\"end\":{\"line\":2,\"character\":3}}}]}]}", json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/prepareCallHierarchy")) {
+            char reply[512];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"name\":\"fn\",\"kind\":12,"
+                     "\"uri\":\"file:///x.c\",\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                     "\"end\":{\"line\":1,\"character\":0}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":0},"
+                     "\"end\":{\"line\":0,\"character\":2}}}]}", json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "callHierarchy/incomingCalls") ||
+                   json_method_is(body, "callHierarchy/outgoingCalls")) {
+            const char *key = json_method_is(body, "callHierarchy/incomingCalls") ? "from" : "to";
+            char reply[512];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"%s\":{\"name\":\"caller\",\"kind\":12,"
+                     "\"uri\":\"file:///x.c\"},\"fromRanges\":[{\"start\":{\"line\":2,\"character\":0},"
+                     "\"end\":{\"line\":2,\"character\":2}}]}]}", json_request_id(body), key);
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/inlayHint")) {
+            char reply[512];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"position\":{\"line\":0,\"character\":2},"
+                     "\"label\":[{\"value\":\": \"},{\"value\":\"int\"}],\"kind\":1,\"paddingLeft\":true}]}",
+                     json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/foldingRange")) {
+            char reply[256];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"startLine\":0,\"endLine\":4,\"kind\":\"region\"}]}",
+                     json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/formatting") ||
+                   json_method_is(body, "textDocument/rangeFormatting")) {
+            char reply[256];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                     "\"end\":{\"line\":0,\"character\":1}},\"newText\":\"X\"}]}", json_request_id(body));
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/declaration") ||
+                   json_method_is(body, "textDocument/typeDefinition") ||
+                   json_method_is(body, "textDocument/implementation") ||
+                   json_method_is(body, "textDocument/references")) {
+            char reply[256];
+            snprintf(reply, sizeof(reply),
+                     "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"uri\":\"file:///x.c\",\"range\":"
+                     "{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}}}}",
+                     json_request_id(body));
             write_frame(stdout, reply);
         } else if (json_method_is(body, "exit")) {
             free(body);
@@ -961,6 +1065,180 @@ static void test_closed_pipe(void)
 #endif
 }
 
+struct extra_fixture {
+    wsap_lsp_client *client;
+    int done, diags_seen;
+    wsap_lsp_completions *list;
+    char *call_json;
+};
+
+static void on_extra_diag(const char *uri, const wsap_lsp_diagnostic *diags, size_t count, void *ud)
+{
+    struct extra_fixture *f = ud;
+    if (!strcmp(uri, "file:///x.c") && count == 1) {
+        assert(diags[0].code && !strcmp(diags[0].code, "18446744073709551615"));
+        f->diags_seen++;
+    }
+}
+
+static void on_extra_resp(const wsap_lsp_response *r, void *ud)
+{
+    struct extra_fixture *f = ud;
+    assert(r && !r->has_error);
+    switch (r->kind) {
+    case WSAP_LSP_REQ_COMPLETION:
+        assert(r->completion_count == 1 && r->completions);
+        f->list = wsap_lsp_completions_retain(r->completions);
+        break;
+    case WSAP_LSP_REQ_PREPARE_RENAME:
+        assert(r->has_prepare_rename_range && r->prepare_rename_placeholder &&
+               !strcmp(r->prepare_rename_placeholder, "foo"));
+        break;
+    case WSAP_LSP_REQ_DOCUMENT_SYMBOL:
+    case WSAP_LSP_REQ_WORKSPACE_SYMBOL:
+        assert(r->symbol_count == 2 && !strcmp(r->symbols[1].container_name, "Outer"));
+        break;
+    case WSAP_LSP_REQ_CALL_HIERARCHY_PREPARE:
+        assert(r->call_item_count == 1 && r->call_items[0].raw_json);
+        f->call_json = strdup(r->call_items[0].raw_json);
+        break;
+    case WSAP_LSP_REQ_CALL_HIERARCHY_INCOMING:
+    case WSAP_LSP_REQ_CALL_HIERARCHY_OUTGOING:
+        assert(r->call_count == 1 && r->calls[0].from_range_count == 1);
+        break;
+    case WSAP_LSP_REQ_INLAY_HINT:
+        assert(r->inlay_hint_count == 1 && !strcmp(r->inlay_hints[0].label, ": int"));
+        break;
+    case WSAP_LSP_REQ_FOLDING_RANGE:
+        assert(r->folding_range_count == 1 && !strcmp(r->folding_ranges[0].kind, "region"));
+        break;
+    case WSAP_LSP_REQ_FORMATTING:
+    case WSAP_LSP_REQ_RANGE_FORMATTING:
+        assert(r->edit_count == 1 && !strcmp(r->edits[0].new_text, "X"));
+        break;
+    case WSAP_LSP_REQ_DECLARATION:
+    case WSAP_LSP_REQ_TYPE_DEFINITION:
+    case WSAP_LSP_REQ_IMPLEMENTATION:
+    case WSAP_LSP_REQ_REFERENCES:
+        assert(r->location_count == 1 && !strcmp(r->locations[0].uri, "file:///x.c"));
+        break;
+    case WSAP_LSP_REQ_SHUTDOWN:
+        wsap_lsp_destroy(f->client); /* Deferred destroy inside callback. */
+        break;
+    default:
+        break;
+    }
+    f->done++;
+}
+
+static void test_extra_requests(const char *self_exe, const char *root)
+{
+    struct extra_fixture f = {0};
+    const char *args[] = {"--fake-lsp", "none", "extra"};
+    wsap_lsp_callbacks cbs = {.on_diagnostics = on_extra_diag, .user_data = &f};
+    assert(wsap_lsp_start(self_exe, args, 3, root, &cbs, &f.client));
+    int ready = 0;
+    assert(wsap_lsp_initialize(f.client, on_init, &ready) > 0);
+    pump_until(f.client, &ready);
+    assert(wsap_lsp_supports_prepare_rename(f.client));
+    assert(wsap_lsp_initialized(f.client));
+    pump_until(f.client, &f.diags_seen);
+
+    /* Verify 4294967298 did not truncate to incremental sync (2). */
+    assert(wsap_lsp_did_open(f.client, "file:///sync.c", "c", "abcdef"));
+    assert(wsap_lsp_did_change(f.client, "file:///sync.c", "abcXef"));
+    /* Invalid watch event enum values and NULL path must be ignored safely. */
+    wsap_lsp_file_event bad_events[] = {
+        {NULL, WSAP_LSP_FILE_CHANGED},
+        {"/x.c", (enum wsap_lsp_file_change)0},
+        {"/x.c", (enum wsap_lsp_file_change)99},
+    };
+    assert(!wsap_lsp_did_change_files(f.client, bad_events, 3));
+
+    wsap_lsp_position pos = {0, 1};
+    wsap_lsp_range rng = {{0, 0}, {0, 3}};
+    assert(wsap_lsp_completion(f.client, "file:///x.c", pos, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    wsap_lsp_completion_item item;
+    assert(wsap_lsp_completion_at(f.list, 0, &item) && item.has_additional_edits);
+    assert(!strcmp(item.label, "foo") && !strcmp(item.detail, "desc"));
+    size_t edit_n = 0;
+    wsap_lsp_text_edit *edits = wsap_lsp_completion_edits(f.list, 0, rng, true, &edit_n);
+    assert(edits && edit_n == 2 && edits[1].range.end.character == 3);
+    wsap_lsp_text_edits_free(edits, edit_n);
+    wsap_lsp_completions_release(f.list);
+
+    f.done = 0;
+    assert(wsap_lsp_prepare_rename(f.client, "file:///x.c", pos, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_document_symbol(f.client, "file:///x.c", on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_workspace_symbol(f.client, "Out", on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_call_hierarchy_prepare(f.client, "file:///x.c", pos, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_call_hierarchy_incoming(f.client, f.call_json, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_call_hierarchy_outgoing(f.client, f.call_json, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    free(f.call_json);
+    f.done = 0;
+    assert(wsap_lsp_inlay_hint(f.client, "file:///x.c", rng, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_folding_range(f.client, "file:///x.c", on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_formatting(f.client, "file:///x.c", 4, true, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_range_formatting(f.client, "file:///x.c", rng, 4, true, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_declaration(f.client, "file:///x.c", pos, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_type_definition(f.client, "file:///x.c", pos, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_implementation(f.client, "file:///x.c", pos, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    f.done = 0;
+    assert(wsap_lsp_references(f.client, "file:///x.c", pos, true, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+    /* Shutdown callback destroys client (deferred until poll returns). */
+    f.done = 0;
+    assert(wsap_lsp_shutdown(f.client, on_extra_resp, &f) > 0);
+    pump_until(f.client, &f.done);
+
+    /* An oversized header arriving with its separator must close the client. */
+    struct extra_fixture hdr = {0};
+    const char *hdr_args[] = {"--fake-lsp", "none", "oversize-hdr"};
+    assert(wsap_lsp_start(self_exe, hdr_args, 3, root, NULL, &hdr.client));
+    assert(wsap_lsp_initialize(hdr.client, on_init, &hdr.done) > 0);
+    bool rejected = false;
+    for (int i = 0; i < 400; i++) {
+        if (wsap_lsp_poll(hdr.client) < 0) {
+            rejected = true;
+            break;
+        }
+        struct pollfd server = { .fd = wsap_lsp_poll_fd(hdr.client), .events = POLLIN };
+        poll(&server, 1, 5);
+    }
+    assert(rejected && !wsap_lsp_is_alive(hdr.client));
+    wsap_lsp_destroy(hdr.client);
+
+    struct wsap_lsp_configs configs = {0};
+    struct wsap_lsp_config bad_cfg = {0};
+    assert(!wsap_lsp_configs_put(&configs, &bad_cfg));
+    wsap_lsp_describe_exit(NULL, NULL, 0);
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -1006,6 +1284,7 @@ int main(int argc, char **argv)
     test_code_action_context(self_exe, root);
     test_rename_response(self_exe, root);
     test_watched_files(self_exe, root, change_log);
+    test_extra_requests(self_exe, root);
     test_temp_dir_remove(root);
     return 0;
 }

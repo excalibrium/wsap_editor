@@ -8,6 +8,7 @@
 #endif
 
 #include <dirent.h>
+#include <stdint.h>
 
 static bool path_is_dir(const char *path)
 {
@@ -62,11 +63,14 @@ bool wsap_python_venv_is_valid(const char *path)
 
 bool wsap_python_environment(const char *venv, char *env[3])
 {
+    if (!env) return false;
     env[0] = env[1] = env[2] = NULL;
     if (!venv || !*venv) return true;
     const char *old = getenv("PATH");
-    size_t n = strlen(venv);
-    size_t size = n + (old ? strlen(old) : 0) + sizeof("PATH=/" WSAP_PYTHON_BIN WSAP_PATH_SEPARATOR);
+    size_t n = strlen(venv), olen = old ? strlen(old) : 0u;
+    size_t overhead = sizeof("PATH=/" WSAP_PYTHON_BIN WSAP_PATH_SEPARATOR);
+    if (n > SIZE_MAX - overhead || olen > SIZE_MAX - overhead - n) return false;
+    size_t size = n + olen + overhead;
     char *prefix = malloc(n + sizeof("VIRTUAL_ENV="));
     char *path = malloc(size);
     if (!prefix || !path) {
@@ -189,13 +193,14 @@ static void scan_venv_container(const char *dir, char ***arr, size_t *count, siz
 static void strip_parent_dir(char *path)
 {
     size_t len = strlen(path);
-    while (len > 1u && path[len - 1u] == '/')
+    size_t min_len = wsap_drive_path(path) ? 3u : 1u;
+    while (len > min_len && path[len - 1u] == '/')
         path[--len] = '\0';
     char *slash = strrchr(path, '/');
     if (!slash) {
         path[0] = '\0';
-    } else if (slash == path) {
-        path[1] = '\0';
+    } else if (slash == path || (min_len == 3u && slash == path + 2u)) {
+        slash[1] = '\0';
     } else {
         *slash = '\0';
     }
@@ -225,7 +230,7 @@ static size_t list_venvs(const char *project_root, const char *file_path,
                 probe_dir_venvs(dir, &arr, &count, &cap);
                 if (eff_root && strcmp(dir, eff_root) == 0)
                     break;
-                if (strcmp(dir, "/") == 0)
+                if (strcmp(dir, "/") == 0 || (wsap_drive_path(dir) && dir[3] == '\0'))
                     break;
                 strip_parent_dir(dir);
             }
@@ -239,7 +244,7 @@ static size_t list_venvs(const char *project_root, const char *file_path,
         if (cur) {
             for (int up = 0; up < 3 && cur[0]; up++) {
                 probe_dir_venvs(cur, &arr, &count, &cap);
-                if (strcmp(cur, "/") == 0)
+                if (strcmp(cur, "/") == 0 || (wsap_drive_path(cur) && cur[3] == '\0'))
                     break;
                 strip_parent_dir(cur);
             }
@@ -256,6 +261,9 @@ static size_t list_venvs(const char *project_root, const char *file_path,
         push_unique_venv(&arr, &count, &cap, conda_env);
 
     const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
     if (include_home && home && home[0]) {
         static const char *const k_dirs[] = {
             ".virtualenvs",

@@ -2,6 +2,7 @@
 #include "platform/win32/utf.h"
 #include "platform/program.h"
 
+#include <limits.h>
 #include <wchar.h>
 
 /* Every argument is quoted. The CRT halves runs of backslashes before a
@@ -137,6 +138,7 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
                                              &limits, sizeof(limits))) goto failed;
         SIZE_T bytes = 0;
         InitializeProcThreadAttributeList(NULL, 1, 0, &bytes);
+        if (!bytes) goto failed;
         start.lpAttributeList = malloc(bytes);
         if (!start.lpAttributeList) goto done;
         if (!InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &bytes)) goto failed;
@@ -270,6 +272,7 @@ bool wsap_process_running(const struct wsap_process *child)
 
 bool wsap_process_program(int pid, char *path, size_t size)
 {
+    if (pid <= 0 || !path || !size || size > INT_MAX) return false;
     wchar_t wide[4096];
     DWORD length = sizeof(wide) / sizeof(*wide);
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);

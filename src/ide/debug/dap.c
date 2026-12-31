@@ -265,6 +265,7 @@ static bool copy_env(wsap_dap_config *dst, const wsap_dap_config *src)
 
 bool wsap_dap_config_copy(wsap_dap_config *dst, const wsap_dap_config *src)
 {
+    if (!dst || !src) return false;
     memset(dst, 0, sizeof(*dst));
     dst->label = dup_str(src->label ? src->label : "");
     dst->adapter = dup_str(src->adapter ? src->adapter : "");
@@ -389,17 +390,18 @@ static void add_console_line(wsap_dap_client *c, char *text)
     c->console[idx] = text;
 }
 
-/* Returns the end of the terminal control sequence at p, such as a color. */
-static const char *skip_escape(const char *p)
+/* Returns the end of the terminal control sequence at p within [p, end). */
+static const char *skip_escape(const char *p, const char *end)
 {
     p++;
+    if (p >= end) return end;
     if (*p == '[') {
-        for (p++; *p && (*p < '@' || *p > '~'); p++) {}
+        for (p++; p < end && (*p < '@' || *p > '~'); p++) {}
     } else if (*p == ']') {
-        while (*p && *p != '\a' && (*p != '\033' || p[1] != '\\')) p++;
-        if (*p == '\033') p++;
+        while (p < end && *p != '\a' && (*p != '\033' || p + 1 >= end || p[1] != '\\')) p++;
+        if (p < end && *p == '\033') p++;
     }
-    return *p ? p + 1 : p;
+    return p < end ? p + 1 : end;
 }
 
 /* Copies the text of one line without control sequences. A carriage return starts it again. */
@@ -411,7 +413,7 @@ static char *plain_line(const char *before, const char *line, const char *end)
     memcpy(text, before, length);
     while (line < end) {
         if (*line == '\033') {
-            line = skip_escape(line);
+            line = skip_escape(line, end);
             continue;
         }
         if (*line == '\r') length = line + 1 < end ? 0 : length;
@@ -485,6 +487,10 @@ static void flush_out(session *s)
 /* Sends root as the next message of s. Releases mdoc. Returns its number, or -1. */
 static int64_t send_message(session *s, yyjson_mut_doc *mdoc, yyjson_mut_val *root)
 {
+    if (s->next_seq == INT64_MAX) {
+        yyjson_mut_doc_free(mdoc);
+        return -1;
+    }
     int64_t seq = s->next_seq++;
     yyjson_mut_doc_set_root(mdoc, root);
     yyjson_mut_obj_add_int(mdoc, root, "seq", seq);
@@ -513,6 +519,10 @@ static int64_t send_request(session *s, const char *command,
         return -1;
     }
     yyjson_mut_val *root = yyjson_mut_obj(mdoc);
+    if (!root) {
+        yyjson_mut_doc_free(mdoc);
+        return -1;
+    }
     yyjson_mut_obj_add_str(mdoc, root, "type", "request");
     yyjson_mut_obj_add_strcpy(mdoc, root, "command", command);
     if (args)
@@ -749,6 +759,7 @@ static bool own_key(const char *key)
 static bool parse_options(yyjson_val *object, wsap_dap_config *cfg)
 {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return false;
     yyjson_mut_val *options = yyjson_mut_obj(doc), *name, *copy;
     size_t i, max;
     yyjson_val *key, *value;
@@ -773,7 +784,8 @@ static bool parse_build(yyjson_val *build, wsap_dap_config *cfg)
     cfg->build_is_task = yyjson_is_str(build);
     char **args = NULL;
     size_t count = 0;
-    (void)parse_json_str_array(yyjson_obj_get(build, "args"), &args, &count);
+    yyjson_val *args_val = yyjson_obj_get(build, "args");
+    if (args_val && !parse_json_str_array(args_val, &args, &count)) return false;
     cfg->build = calloc(count + 1, sizeof(*cfg->build));
     if (cfg->build && (cfg->build[0] = dup_str(command))) {
         cfg->build_count = count + 1;
@@ -792,7 +804,8 @@ bool wsap_dap_load_configs(const char *root_dir, const char *file, wsap_dap_conf
         return false;
     *out_configs = NULL;
     *out_count = 0;
-    snprintf(error, error_size, "Could not load the debug configurations");
+    if (error && error_size)
+        snprintf(error, error_size, "Could not load the debug configurations");
 
     static const char *const k_rel[] = { ".wsap/debug.json", ".zed/debug.json" };
     char *raw = NULL;
@@ -820,7 +833,8 @@ bool wsap_dap_load_configs(const char *root_dir, const char *file, wsap_dap_conf
     if (!doc) {
         size_t line = 1;
         for (size_t i = 0; i < invalid.pos && i < raw_len; i++) line += raw[i] == '\n';
-        snprintf(error, error_size, "%s, line %zu: %s", name, line, invalid.msg);
+        if (error && error_size)
+            snprintf(error, error_size, "%s, line %zu: %s", name, line, invalid.msg);
     }
     free(raw);
     if (!doc)
@@ -828,7 +842,8 @@ bool wsap_dap_load_configs(const char *root_dir, const char *file, wsap_dap_conf
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *arr = yyjson_is_arr(root) ? root : yyjson_obj_get(root, "configurations");
     if (!yyjson_is_arr(arr)) {
-        snprintf(error, error_size, "%s: expected a list of configurations", name);
+        if (error && error_size)
+            snprintf(error, error_size, "%s: expected a list of configurations", name);
         yyjson_doc_free(doc);
         return false;
     }
@@ -862,8 +877,12 @@ bool wsap_dap_load_configs(const char *root_dir, const char *file, wsap_dap_conf
                 return false;
             }
             yyjson_val *pid = yyjson_obj_get(cv, "processId");
-            if (yyjson_is_int(pid))
-                cfg->attach_pid = (int)yyjson_get_int(pid);
+            if (yyjson_is_sint(pid)) {
+                int64_t val = yyjson_get_sint(pid);
+                if (val >= INT_MIN && val <= INT_MAX) cfg->attach_pid = (int)val;
+            } else if (yyjson_is_uint(pid) && yyjson_get_uint(pid) <= (uint64_t)INT_MAX) {
+                cfg->attach_pid = (int)yyjson_get_uint(pid);
+            }
             (void)parse_json_str_array(yyjson_obj_get(cv, "adapterArgs"),
                                        &cfg->adapter_args, &cfg->adapter_arg_count);
             (void)parse_json_str_array(yyjson_obj_get(cv, "args"),
@@ -912,7 +931,9 @@ static bool add_strings(yyjson_mut_doc *doc, yyjson_mut_val *object, const char 
 
 char *wsap_dap_config_json(const wsap_dap_config *cfg, const char *root)
 {
+    if (!cfg || !root) return NULL;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return NULL;
     yyjson_mut_val *object = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, object);
     bool ok = object && yyjson_mut_obj_add_str(doc, object, "label", cfg->label) &&
@@ -933,8 +954,11 @@ char *wsap_dap_config_json(const wsap_dap_config *cfg, const char *root)
         if (yyjson_is_obj(opts_root)) {
             size_t i, max;
             yyjson_val *key, *value;
-            yyjson_obj_foreach(opts_root, i, max, key, value)
-                ok = ok && yyjson_mut_obj_add(object, yyjson_val_mut_copy(doc, key), yyjson_val_mut_copy(doc, value));
+            yyjson_obj_foreach(opts_root, i, max, key, value) {
+                yyjson_mut_val *k = yyjson_val_mut_copy(doc, key);
+                yyjson_mut_val *v = yyjson_val_mut_copy(doc, value);
+                ok = ok && k && v && yyjson_mut_obj_add(object, k, v);
+            }
         } else {
             ok = false;
         }
@@ -1109,6 +1133,7 @@ static void add_deno(yyjson_mut_doc *doc, yyjson_mut_val *args)
     if (!runtime || (strcmp(runtime, "deno") && strcmp(runtime, "deno.exe")) ||
         yyjson_mut_obj_get(args, "attachSimplePort")) return;
     int port = wsap_free_loopback_port();
+    if (port <= 0) return;
     char option[64];
     snprintf(option, sizeof(option), "--inspect-wait=127.0.0.1:%d", port);
     if (!yyjson_mut_is_arr(yyjson_mut_obj_get(args, "runtimeArgs"))) {
@@ -1175,8 +1200,13 @@ static bool send_launch(wsap_dap_client *c, session *s)
         return send_request(s, s->launch ? "launch" : "attach", doc, args) > 0;
     }
     yyjson_doc *options = lc->options ? yyjson_read(lc->options, strlen(lc->options), 0) : NULL;
-    yyjson_mut_val *args = options ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(options)) : yyjson_mut_obj(doc);
+    yyjson_val *opts_root = yyjson_doc_get_root(options);
+    yyjson_mut_val *args = yyjson_is_obj(opts_root) ? yyjson_val_mut_copy(doc, opts_root) : yyjson_mut_obj(doc);
     yyjson_doc_free(options);
+    if (!args) {
+        yyjson_mut_doc_free(doc);
+        return false;
+    }
     bool attach = attaches(lc);
     if (lc->attach_pid > 0 && lc->kind != WSAP_DAP_JS)
         yyjson_mut_obj_add_int(doc, args, lc->kind == WSAP_DAP_PLAIN ? "pid" : "processId", lc->attach_pid);
@@ -1292,7 +1322,10 @@ static bool start_child(wsap_dap_client *c, yyjson_val *request)
         const char *host = yyjson_get_str(yyjson_obj_get(address, "host"));
         ipv6 = host && !strcmp(host, "::1");
         if (launch || !host || (!ipv6 && strcmp(host, "127.0.0.1") && strcmp(host, "localhost"))) return false;
-        port = yyjson_get_int(yyjson_obj_get(address, "port"));
+        yyjson_val *port_val = yyjson_obj_get(address, "port");
+        if (!yyjson_is_uint(port_val) || yyjson_get_uint(port_val) == 0 ||
+            yyjson_get_uint(port_val) > UINT16_MAX) return false;
+        port = (int)yyjson_get_uint(port_val);
     }
     session *s = calloc(1, sizeof(*s));
     if (!s) return false;
@@ -1427,8 +1460,10 @@ static void read_frames(wsap_dap_client *c, yyjson_val *arr)
         f->id = yyjson_get_sint(id);
         f->name = dup_json_str(yyjson_obj_get(item, "name"));
         f->source_path = source_path(yyjson_obj_get(yyjson_obj_get(item, "source"), "path"));
-        f->line = (uint32_t)yyjson_get_uint(yyjson_obj_get(item, "line"));
-        f->column = (uint32_t)yyjson_get_uint(yyjson_obj_get(item, "column"));
+        uint64_t line = yyjson_get_uint(yyjson_obj_get(item, "line"));
+        uint64_t column = yyjson_get_uint(yyjson_obj_get(item, "column"));
+        f->line = line > UINT32_MAX ? UINT32_MAX : (uint32_t)line;
+        f->column = column > UINT32_MAX ? UINT32_MAX : (uint32_t)column;
     }
     if (c->frame_count) wsap_dap_request_scopes(c, c->frames[0].id);
 }
@@ -1502,13 +1537,15 @@ static void handle_response(wsap_dap_client *c, session *s, yyjson_val *root)
     } else if (!strcmp(cmd, "setBreakpoints")) {
         if (!success) push_console(c, "stderr", error);
         yyjson_val *arr = yyjson_obj_get(body, "breakpoints");
-        size_t i, n;
-        yyjson_val *item;
-        yyjson_arr_foreach(arr, i, n, item) {
-            if (!yyjson_is_false(yyjson_obj_get(item, "verified"))) continue;
-            const char *message = yyjson_get_str(yyjson_obj_get(item, "message"));
-            /* js-debug verifies a breakpoint later, when the program loads the file. */
-            if (c->last_launch.kind != WSAP_DAP_JS) push_console(c, "stderr", message ? message : "Unverified breakpoint");
+        if (yyjson_is_arr(arr)) {
+            size_t i, n;
+            yyjson_val *item;
+            yyjson_arr_foreach(arr, i, n, item) {
+                if (!yyjson_is_false(yyjson_obj_get(item, "verified"))) continue;
+                const char *message = yyjson_get_str(yyjson_obj_get(item, "message"));
+                /* js-debug verifies a breakpoint later, when the program loads the file. */
+                if (c->last_launch.kind != WSAP_DAP_JS) push_console(c, "stderr", message ? message : "Unverified breakpoint");
+            }
         }
         if (s->pending_breakpoints) s->pending_breakpoints--;
         configure(c, s);
@@ -1559,10 +1596,15 @@ static void push_js_output(wsap_dap_client *c, const char *category, const char 
         "For help, see: https://nodejs.org/", "Debugger ending on ws://", "Debugger session started.",
         "Debugger session ended", "Visit chrome://inspect to connect", "Deno is waiting for debugger to connect.",
     };
-    int code;
-    if (sscanf(text, "Process exited with code %d", &code) == 1) {
-        c->exit_code = code;
-        return;
+    static const char prefix[] = "Process exited with code ";
+    if (!strncmp(text, prefix, sizeof(prefix) - 1u)) {
+        char *end = NULL;
+        errno = 0;
+        long code = strtol(text + sizeof(prefix) - 1u, &end, 10);
+        if (end != text + sizeof(prefix) - 1u && errno == 0 && code >= INT_MIN && code <= INT_MAX) {
+            c->exit_code = (int)code;
+            return;
+        }
     }
     bytebuf kept = {0};
     bool ok = true;
@@ -1672,8 +1714,12 @@ static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_le
                     vp++;
                 }
                 if (!overflow) {
-                    *out_len = val;
-                    return true;
+                    while (vp < line_end && (*vp == ' ' || *vp == '\t' || *vp == '\r'))
+                        vp++;
+                    if (vp == line_end) {
+                        *out_len = val;
+                        return true;
+                    }
                 }
             }
         }
@@ -1736,8 +1782,13 @@ static int read_session(wsap_dap_client *c, session *s, bool *open, int *error)
 
     while (s->in_buf.len > 0 && !s->ended) {
         const char *sep = find_header_sep(s->in_buf.data, s->in_buf.len);
-        if (!sep)
+        if (!sep) {
+            if (s->in_buf.len > 65536u) {
+                session_failed(c, s, "Debugger message header too large");
+                *open = false;
+            }
             break;
+        }
         size_t hdr_len = (size_t)(sep - s->in_buf.data);
         size_t content_len = 0;
         if (!parse_content_length(s->in_buf.data, hdr_len, &content_len)) {
@@ -1770,13 +1821,19 @@ static int read_listener(wsap_dap_client *c, bool *open)
             push_output(c, "stdout", tmp);
             continue;
         }
-        if (s->in_buf.len > sizeof(tmp) || !bb_append(&s->in_buf, tmp, (size_t)nr)) break;
+        if (s->in_buf.len > sizeof(tmp) || !bb_append(&s->in_buf, tmp, (size_t)nr)) {
+            *open = false;
+            break;
+        }
         const char *address = strstr(s->in_buf.data, "listening at");
         const char *end = address ? strchr(address, '\n') : NULL;
         if (!end) continue;
         const char *colon = end;
         while (colon > address && *colon != ':') colon--;
-        c->port = atoi(colon + 1);
+        char *port_end = NULL;
+        errno = 0;
+        long port = *colon == ':' ? strtol(colon + 1, &port_end, 10) : 0;
+        c->port = (errno == 0 && port_end != colon + 1 && port > 0 && port <= UINT16_MAX) ? (int)port : 0;
         s->in_buf.len = 0;
         if (!wsap_connect_loopback(c->port, strstr(address, "[::1]") != NULL, s->in, s->out) ||
             !send_initialize(c, s)) {
@@ -1784,7 +1841,7 @@ static int read_listener(wsap_dap_client *c, bool *open)
             break;
         }
     }
-    if (!count && !nr && *s->in == WSAP_NO_PIPE) *open = false;
+    if (!nr && *s->in == WSAP_NO_PIPE) *open = false;
     return count;
 }
 
@@ -1876,14 +1933,15 @@ bool wsap_dap_launch(wsap_dap_client *c, const wsap_dap_config *config)
     c->last_launch = cloned;
     struct wsap_spawn spec = { .cwd = cloned.cwd, .errors = WSAP_CAPTURE };
     char *venv = cloned.kind == WSAP_DAP_DEBUGPY ? wsap_python_normalize_venv(cloned.adapter) : NULL;
-    char *env[3];
+    char *env[3] = {0};
     bool ready = wsap_python_environment(venv, env);
-    if (cloned.kind == WSAP_DAP_JS) env[0] = wsap_node_environment(cloned.adapter);
+    if (ready && cloned.kind == WSAP_DAP_JS) env[0] = wsap_node_environment(cloned.adapter);
     spec.env = (const char *const *)env;
-    spec.env_count = env[0] ? env[1] ? 2 : 1 : 0;
-    if (cloned.kind == WSAP_DAP_JS && cloned.attach_pid > 0 &&
+    spec.env_count = env[0] ? (env[1] ? 2u : 1u) : 0u;
+    if (ready && cloned.kind == WSAP_DAP_JS && cloned.attach_pid > 0 &&
         !wsap_node_open_inspector(&c->inspector, cloned.attach_pid)) {
         free(env[0]);
+        free(env[1]);
         launch_failed(c, "Could not attach. The process does not run Node.js or belongs to another user.");
         return false;
     }
