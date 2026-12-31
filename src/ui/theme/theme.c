@@ -412,8 +412,14 @@ bool wsap_theme_build_css(const wsap_theme *theme,
 
 bool wsap_font_family_valid(const char *name)
 {
-    return name && *name && strlen(name) + 2 < sizeof(((wui_tk_css_style *)0)->font_family) &&
-           !strpbrk(name, "\"\\;{}\n\r");
+    if (!name || !*name || strlen(name) + 2 >= sizeof(((wui_tk_css_style *)0)->font_family) ||
+        strpbrk(name, "\"\\;{}\n\r")) {
+        return false;
+    }
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if (*p < 32u || *p == 127u) return false;
+    }
+    return true;
 }
 
 bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_font_family,

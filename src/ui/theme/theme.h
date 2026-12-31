@@ -65,9 +65,10 @@ const wsap_theme *wsap_theme_find(const char *name);
 /* Returns the matching light or dark counterpart theme for ToggleMode. */
 const wsap_theme *wsap_theme_toggle_mode(const wsap_theme *current);
 
-/* Initializes out_sheet with core rules, theme custom properties, and seamless
- * IDE layout styling. Caller releases out_sheet with wui_tk_css_sheet_destroy().
- * Returns true on success. */
+/* Initializes out_sheet (which must be zero-initialized or already initialized)
+ * with core rules, theme custom properties, and seamless IDE layout styling.
+ * Caller releases out_sheet with wui_tk_css_sheet_destroy(). Returns true on
+ * success. */
 bool wsap_theme_build_css(const wsap_theme *theme,
                           const char *ui_font_family,
                           float ui_font_size_px,

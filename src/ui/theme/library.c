@@ -328,9 +328,9 @@ bool wsap_theme_install(wsap_theme_entry **library, const wsap_theme_entry *entr
     yyjson_mut_doc *doc = copy ? yyjson_mut_doc_new(NULL) : NULL;
     yyjson_mut_val *rows = doc ? yyjson_mut_arr(doc) : NULL;
     if (doc && rows) yyjson_mut_doc_set_root(doc, rows);
-    bool ok = copy && rows && encode(doc, rows, entry);
+    bool ok = copy && rows && encode(doc, rows, copy);
     for (wsap_theme_entry *e = saved; ok && e; e = e->next) {
-        if (strcmp(e->key, entry->key)) ok = encode(doc, rows, e);
+        if (strcmp(e->key, copy->key)) ok = encode(doc, rows, e);
     }
     size_t len = 0;
     char *data = ok && yyjson_mut_arr_size(rows) <= THEME_LIMIT
@@ -341,8 +341,8 @@ bool wsap_theme_install(wsap_theme_entry **library, const wsap_theme_entry *entr
     wsap_theme_entries_free(saved);
     if (ok) {
         for (wsap_theme_entry *e = *library; e; e = e->next) {
-            if (strcmp(e->key, entry->key)) continue;
-            e->theme = entry->theme;
+            if (strcmp(e->key, copy->key)) continue;
+            e->theme = copy->theme;
             e->theme.name = e->name;
             e->theme.key = e->key;
             free(copy);

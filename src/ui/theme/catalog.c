@@ -53,7 +53,7 @@ static const char *field(yyjson_val *obj, const char *name)
 
 static bool valid_id(const char *s)
 {
-    return s && strlen(s) <= 100 && s[0] != '.' &&
+    return s && *s && strlen(s) <= 100 && s[0] != '.' &&
            s[strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.+")] == 0;
 }
 
@@ -247,7 +247,10 @@ wsap_theme_job *wsap_theme_search_async(const char *query)
     while (len && isspace((unsigned char)query[len - 1])) len--;
     /* Both endpoints already filter by category. A literal suffix can hide
      * packages such as "VSCode Dark Modern" for "VSCode Dark Theme". */
-    if (len > 6 && !strncasecmp(query + len - 6, " theme", 6)) len -= 6;
+    if (len > 6 && !strncasecmp(query + len - 6, " theme", 6)) {
+        len -= 6;
+        while (len && isspace((unsigned char)query[len - 1])) len--;
+    }
     wsap_theme_job *job;
     if (!len || len >= sizeof(job->query)) return NULL;
     job = calloc(1, sizeof(*job));

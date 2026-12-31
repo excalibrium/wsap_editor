@@ -51,6 +51,23 @@ static void test_file_types(void)
         { "data.csv", WSAP_ICON_FILE_TABLE },
         { "data.tsv", WSAP_ICON_FILE_TABLE },
         { "raw.parquet", WSAP_ICON_FILE_TABLE },
+        { ".gitignore", WSAP_ICON_FILE_GIT },
+        { "Cargo.lock", WSAP_ICON_FILE_LOCK },
+        { "Makefile", WSAP_ICON_FILE_CONFIG },
+        { "lib.rs", WSAP_ICON_FILE_GEAR },
+        { "api.h", WSAP_ICON_FILE_CODE },
+        { "main.go", WSAP_ICON_FILE_CODE },
+        { "app.rb", WSAP_ICON_FILE_CODE },
+        { "index.js", WSAP_ICON_FILE_BRACKETS },
+        { "app.ts", WSAP_ICON_FILE_BRACKETS },
+        { "page.html", WSAP_ICON_FILE_HTML },
+        { "style.css", WSAP_ICON_FILE_HASH },
+        { "run.sh", WSAP_ICON_FILE_TERMINAL },
+        { "config.json", WSAP_ICON_FILE_BRACES },
+        { "schema.sql", WSAP_ICON_FILE_DB },
+        { "LICENSE", WSAP_ICON_FILE_TEXT },
+        { "logo.png", WSAP_ICON_FILE_IMAGE },
+        { "bundle.tar.gz", WSAP_ICON_FILE_ARCHIVE },
         { "unknown", WSAP_ICON_FILE },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -278,6 +295,8 @@ static void test_pack_icon(wsap_icon_cache *cache)
     test_path_join(path, sizeof(path), dir, "bad.svg");
     test_write_string(path, "not an SVG");
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 16, &image));
+    /* Directories must be rejected as non-regular files. */
+    assert(!wsap_icon_cache_get_path(cache, dir, wui_tk_rgb(255, 0, 0), 16, &image));
     /* Out-of-range sizes must be rejected immediately without caching or disk reads. */
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 0, &image));
     assert(!wsap_icon_cache_get_path(cache, path, wui_tk_rgb(255, 0, 0), 4097, &image));
