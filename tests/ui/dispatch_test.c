@@ -1922,6 +1922,39 @@ static void test_ub_and_shell_regressions(const char *root)
         assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SHOW_SIGNATURE_HELP, NULL));
         wsap_ide_destroy(&tmp);
     }
+
+    /* Search history dispatch with a missing dock search input must be a safe no-op. */
+    {
+        wsap_ide tmp;
+        assert(wsap_ide_init(&tmp, true));
+        tmp.settings.lsp_enabled = false;
+        wsap_search_history_push(&tmp.search_history, "needle");
+        tmp.focus_part = WSAP_FOCUS_SEARCH_PANEL;
+        tmp.dock_search_input = NULL;
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_SEARCH_PREVIOUS_HISTORY_QUERY, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_SEARCH_NEXT_HISTORY_QUERY, NULL));
+
+        /* Empty cursor list must not dereference items[0] in line-move or syntax-select actions. */
+        wsap_editor_view *ev = wsap_ide_open_file(&tmp, p1, 1u, 1u)->editor;
+        assert(ev);
+        ev->cursors.count = 0u;
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_MOVE_LINE_UP, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_MOVE_LINE_DOWN, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SELECT_LARGER_SYNTAX_NODE, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SELECT_SMALLER_SYNTAX_NODE, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SELECT_NEXT_SYNTAX_NODE, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SELECT_PREVIOUS_SYNTAX_NODE, NULL));
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_EDITOR_SELECT_ENCLOSING_SYMBOL, NULL));
+        ev->cursors.count = 1u;
+
+        /* Missing match array with stale nonzero count must not dereference NULL. */
+        ev->search_matches = NULL;
+        ev->search_match_count = 1u;
+        assert(wsap_dispatch_action(&tmp, WSAP_ACT_SEARCH_SELECT_ALL_MATCHES, NULL));
+        ev->search_match_count = 0u;
+
+        wsap_ide_destroy(&tmp);
+    }
 }
 
 int main(void)

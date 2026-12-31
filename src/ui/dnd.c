@@ -1070,8 +1070,11 @@ bool wsap_dnd_pointer_move(wsap_dnd *dnd, wui_tk_vec2i pos, uint64_t time_ms)
     if (dnd->phase == WSAP_DND_PHASE_TRACKING) {
         int64_t dx = (int64_t)pos.x - (int64_t)dnd->press_pos.x;
         int64_t dy = (int64_t)pos.y - (int64_t)dnd->press_pos.y;
+        uint64_t adx = (uint64_t)(dx < 0 ? -dx : dx);
+        uint64_t ady = (uint64_t)(dy < 0 ? -dy : dy);
         int64_t thresh = wui_tk_widget_px(&dnd->overlay, WSAP_DND_DRAG_THRESHOLD_PX);
-        if (dx * dx + dy * dy < thresh * thresh) {
+        uint64_t uthresh = thresh > 0 ? (uint64_t)thresh : 0u;
+        if (adx < uthresh && ady < uthresh && adx * adx + ady * ady < uthresh * uthresh) {
             return false;
         }
         activate_drag(dnd, pos, time_ms);

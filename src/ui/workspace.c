@@ -2685,7 +2685,10 @@ static const struct wsap_diff_block *change_at(const struct wsap_diff *diff, int
             return block;
         if (start < *line) shift += (int64_t)block->count[!side] - count;
     }
-    *line = (uint32_t)(*line + shift);
+    int64_t mapped = (int64_t)*line + shift;
+    if (mapped < 0) mapped = 0;
+    else if (mapped > UINT32_MAX) mapped = UINT32_MAX;
+    *line = (uint32_t)mapped;
     return NULL;
 }
 
@@ -2787,10 +2790,13 @@ static void run_vim_command(wsap_ide *ide, const struct wsap_vim_result *result)
     const char *at = result->text;
     while (at && *at) {
         size_t length = strcspn(at, " ");
-        snprintf(name, sizeof(name), "%.*s", (int)length, at);
-        wsap_action_id action = wsap_action_find(name);
-        for (uint32_t i = 0; action != WSAP_ACT_NONE && i < result->arg && i < 1000u; ++i)
-            wsap_dispatch_action(ide, action, result->args);
+        if (length < sizeof(name)) {
+            memcpy(name, at, length);
+            name[length] = '\0';
+            wsap_action_id action = wsap_action_find(name);
+            for (uint32_t i = 0; action != WSAP_ACT_NONE && i < result->arg && i < 1000u; ++i)
+                wsap_dispatch_action(ide, action, result->args);
+        }
         at += length + (at[length] == ' ');
     }
 }
@@ -3038,7 +3044,7 @@ static char *preview_text(wsap_ide *ide, const wsap_tab *source, size_t *len)
 
 static bool refresh_preview(wsap_ide *ide, wsap_tab *tab, wsap_tab *source)
 {
-    if (!source) return false;
+    if (!source || !source->editor || !source->editor->doc) return false;
     uint64_t revision = editor_document_revision(source->editor->doc);
     if (tab->preview_source_id && revision == tab->preview_revision) return false;
     size_t len = 0;
@@ -3078,7 +3084,7 @@ static void disconnect_previews(wsap_ide *ide, wsap_tab *tab)
 {
     if (tab->preview_source_id) {
         wsap_tab *source = wsap_ide_tab_by_id(ide, tab->preview_source_id, NULL, NULL);
-        if (source) source->preview_count--;
+        if (source && source->preview_count > 0u) source->preview_count--;
     }
     if (!tab->preview_count) return;
     size_t len = 0;
@@ -3873,7 +3879,8 @@ struct wsap_term *wsap_ide_start_program(wsap_ide *ide, const char *cwd, const c
     if (!args || !add_dock_terminal(ide, cwd, false, title, args, env)) return NULL;
     wsap_ide_activate_dock_panel(ide, WSAP_PANEL_TERMINAL);
     wsap_panels_rebuild_for(ide, WSAP_PANEL_TERMINAL);
-    return ide->dock_terms[ide->dock_term_active].term;
+    return ide->dock_term_active < ide->dock_term_count
+        ? ide->dock_terms[ide->dock_term_active].term : NULL;
 }
 
 wsap_terminal_view *wsap_ide_new_dock_terminal(wsap_ide *ide)
@@ -6412,7 +6419,7 @@ bool wsap_ide_key_to_stroke(const wui_tk_key_event *ev, wsap_keystroke *out)
     case WUI_TK_UI_KEY_F10: out->key_kind = WSAP_KEY_F10; return true;
     case WUI_TK_UI_KEY_F11: out->key_kind = WSAP_KEY_F11; return true;
     case WUI_TK_UI_KEY_F12: out->key_kind = WSAP_KEY_F12; return true;
-    default:
+    default: {
         uint32_t cp = ev->text;
         if (cp < 0x20u && ev->keycode >= 0x20u && ev->keycode <= 0x10FFFFu) {
             cp = ev->keycode;
@@ -6430,6 +6437,7 @@ bool wsap_ide_key_to_stroke(const wui_tk_key_event *ev, wsap_keystroke *out)
             return true;
         }
         return false;
+    }
     }
 }
 
@@ -11208,6 +11216,10 @@ static bool status_eol_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev
     char *all = editor_text_dup(text, &len);
     if (!all) return true;
     if (len == 0u) {
+        free(all);
+        return true;
+    }
+    if (len > (SIZE_MAX - 1u) / 2u) {
         free(all);
         return true;
     }
