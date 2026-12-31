@@ -16,10 +16,12 @@ static wchar_t *shell_command(const char *command)
     if (!n || n >= ARRAYSIZE(system)) return NULL;
     wchar_t *cmd = command && *command ? wsap_wide(command) : NULL;
     if (command && *command && !cmd) return NULL;
-    size_t capacity = n + (cmd ? wcslen(cmd) : 0) + 40;
+    size_t capacity = n + (cmd ? wcslen(cmd) : 0) + 48;
     wchar_t *line = malloc(capacity * sizeof(*line));
     if (line) {
-        if (cmd) swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /V:OFF /S /C \"%ls\"", system, cmd);
+        /* /E:ON guarantees %cd:~,% expansion even when the registry disables
+         * Command Extensions; /V:OFF keeps '!' literal under registry overrides. */
+        if (cmd) swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /E:ON /V:OFF /S /C \"%ls\"", system, cmd);
         else swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D", system);
     }
     free(cmd);

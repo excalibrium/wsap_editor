@@ -114,8 +114,12 @@ struct wsap_term *wsap_term_create(int cols, int rows, const char *cwd,
 struct wsap_term *wsap_term_create_program(int cols, int rows, const char *cwd, const char *title,
                                            const char *const *argv, const char *const *env);
 
-/* Runs cmd through the platform shell with optional KEY=VALUE environment
- * overrides. Returns NULL if the terminal cannot start. */
+/* Creates a terminal session running cmd through the platform shell with
+ * optional KEY=VALUE environment overrides. Dimensions <= 0 default to 80x24.
+ * cwd, cmd, and title are copied when non-NULL; a NULL or empty cmd starts an
+ * interactive shell, and a non-empty cmd is stored in last_command. env is a
+ * borrowed NULL-terminated array (or NULL) applied after TERM and COLORTERM.
+ * Returns NULL on allocation or PTY spawn failure. */
 struct wsap_term *wsap_term_create_shell(int cols, int rows, const char *cwd, const char *cmd,
                                          const char *title, const char *const *env);
 

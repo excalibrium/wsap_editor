@@ -16,13 +16,12 @@
 #include <sys/stat.h>
 #include "platform/clock.h"
 #include "platform/path.h"
-#include "platform/program.h"
 #include "ide/debug_config.h"
 #include "ide/python.h"
 #include "ide/pytest.h"
 #include "ide/lsp.h"
+#include "ide/task_launch.h"
 #ifdef _WIN32
-#include <windows.h>
 #include "platform/win32/runtime.h"
 #include "platform/win32/utf.h"
 #endif
@@ -3514,14 +3513,12 @@ static wsap_tab *open_terminal_tab_spec(wsap_ide *ide, const char *cmd,
     if (!tab) return NULL;
     tab->kind = WSAP_ITEM_TERMINAL;
     tab->title = strdup(title && title[0] ? title : "Terminal");
-    if (!cwd && ide->project && wsap_project_root_count(ide->project))
+    if ((!cwd || !cwd[0]) && ide->project && wsap_project_root_count(ide->project))
         cwd = wsap_project_root_path(ide->project, 0u);
     if (argv)
         tab->term = wsap_term_create_program(100, 28, cwd, tab->title, argv, env);
-    else if (env)
-        tab->term = wsap_term_create_shell(100, 28, cwd, cmd, tab->title, env);
     else
-        tab->term = wsap_term_create(100, 28, cwd, cmd, tab->title);
+        tab->term = wsap_term_create_shell(100, 28, cwd, cmd, tab->title, env);
     if (!tab->term) {
         tab_destroy(tab);
         return NULL;
@@ -7514,438 +7511,6 @@ static void sync_sym_index_roots(wsap_ide *ide)
     }
 }
 
-enum {
-    TASK_MAX_COMMAND = 32767,
-    TASK_MAX_SHELL_LINE = 8191,
-};
-
-static bool task_has_path_separator(const char *path)
-{
-#ifdef _WIN32
-    return strpbrk(path, "/\\") != NULL;
-#else
-    return strchr(path, '/') != NULL;
-#endif
-}
-
-static bool task_command_valid(const char *command)
-{
-    return command && command[0] != '\0' &&
-           strlen(command) <= (size_t)TASK_MAX_COMMAND;
-}
-
-#ifndef _WIN32
-/* Returns the owned absolute executable path for a task command. */
-static char *task_program_path(const char *program, const char *cwd, const char *path)
-{
-    char *resolved = cwd && task_has_path_separator(program)
-                         ? wsap_project_resolve_path(cwd, program)
-                         : NULL;
-    char *found = wsap_find_program(resolved ? resolved : program, path);
-    free(resolved);
-    if (!found) return NULL;
-    if (found[0] == '/') return found;
-    char cwd_buf[PATH_MAX];
-    if (!getcwd(cwd_buf, sizeof(cwd_buf))) {
-        free(found);
-        return NULL;
-    }
-    const char *rel = found;
-    while (rel[0] == '.' && rel[1] == '/') rel += 2;
-    if (!rel[0]) {
-        free(found);
-        return NULL;
-    }
-    size_t dlen = strlen(cwd_buf);
-    size_t rlen = strlen(rel);
-    if (dlen > SIZE_MAX - rlen - 2u) {
-        free(found);
-        return NULL;
-    }
-    char *absolute = malloc(dlen + rlen + 2u);
-    if (!absolute) {
-        free(found);
-        return NULL;
-    }
-    memcpy(absolute, cwd_buf, dlen);
-    size_t pos = dlen;
-    if (absolute[pos - 1u] != '/') absolute[pos++] = '/';
-    memcpy(absolute + pos, rel, rlen + 1u);
-    free(found);
-    return absolute;
-}
-
-static bool task_resolve_program(const char *command, const char *cwd, const char *path,
-                                 char **out_program, bool *out_shell)
-{
-    *out_program = NULL;
-    *out_shell = false;
-    if (!task_command_valid(command)) return false;
-    *out_program = task_program_path(command, cwd, path);
-    return *out_program != NULL;
-}
-#else
-typedef enum task_program_kind {
-    TASK_PROGRAM_NONE = 0,
-    TASK_PROGRAM_DIRECT,
-    TASK_PROGRAM_SHELL,
-} task_program_kind;
-
-static const struct task_program_ext {
-    const char *ext;
-    task_program_kind kind;
-} task_program_exts[] = {
-    { ".exe", TASK_PROGRAM_DIRECT },
-    { ".com", TASK_PROGRAM_DIRECT },
-    { ".cmd", TASK_PROGRAM_SHELL },
-    { ".bat", TASK_PROGRAM_SHELL },
-};
-
-static bool task_program_file(const char *path)
-{
-    if (!path || !*path) return false;
-    wchar_t *wide = wsap_wide(path);
-    if (!wide) return false;
-    DWORD attrs = GetFileAttributesW(wide);
-    free(wide);
-    return attrs != INVALID_FILE_ATTRIBUTES &&
-           !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-static task_program_kind task_program_ext_kind(const char *path)
-{
-    for (size_t i = 0u; i < sizeof(task_program_exts) / sizeof(task_program_exts[0]); ++i) {
-        if (has_ext_ci(path, task_program_exts[i].ext)) return task_program_exts[i].kind;
-    }
-    return TASK_PROGRAM_NONE;
-}
-
-static bool task_is_cmd_builtin(const char *command)
-{
-    static const char *const builtins[] = {
-        "assoc", "cls", "copy", "date", "del", "dir", "echo", "erase",
-        "ftype", "md", "mkdir", "mklink", "move", "path", "popd", "pushd",
-        "rd", "ren", "rename", "rmdir", "set", "time", "title", "type",
-        "ver", "vol",
-    };
-    if (!command || !command[0] || task_has_path_separator(command)) return false;
-    for (size_t i = 0u; i < sizeof(builtins) / sizeof(builtins[0]); ++i) {
-        if (!strcasecmp(command, builtins[i])) return true;
-    }
-    return false;
-}
-
-static char *task_append_ext(const char *base, const char *ext)
-{
-    size_t blen = strlen(base);
-    size_t elen = strlen(ext);
-    if (blen > SIZE_MAX - elen - 1u) return NULL;
-    char *out = malloc(blen + elen + 1u);
-    if (!out) return NULL;
-    memcpy(out, base, blen);
-    memcpy(out + blen, ext, elen + 1u);
-    return out;
-}
-
-static char *task_join_dir(const char *dir, size_t dlen, const char *leaf)
-{
-    bool sep = dlen && dir[dlen - 1u] != '/' && dir[dlen - 1u] != '\\';
-    size_t llen = strlen(leaf);
-    if (llen > SIZE_MAX - dlen - 3u) return NULL;
-    char *out = malloc(dlen + llen + (sep ? 2u : 1u));
-    if (!out) return NULL;
-    memcpy(out, dir, dlen);
-    size_t pos = dlen;
-    if (sep) out[pos++] = '\\';
-    memcpy(out + pos, leaf, llen + 1u);
-    return out;
-}
-
-static char *task_find_with_exts(const char *base, task_program_kind *out_kind)
-{
-    task_program_kind known = task_program_ext_kind(base);
-    if (known != TASK_PROGRAM_NONE) {
-        if (!task_program_file(base)) return NULL;
-        char *copy = strdup(base);
-        if (copy) *out_kind = known;
-        return copy;
-    }
-    for (size_t i = 0u; i < sizeof(task_program_exts) / sizeof(task_program_exts[0]); ++i) {
-        char *candidate = task_append_ext(base, task_program_exts[i].ext);
-        if (!candidate) return NULL;
-        if (task_program_file(candidate)) {
-            *out_kind = task_program_exts[i].kind;
-            return candidate;
-        }
-        free(candidate);
-    }
-    return NULL;
-}
-
-static bool task_resolve_explicit(const char *command, const char *cwd,
-                                  char **out_program, task_program_kind *out_kind)
-{
-    char *resolved = cwd ? wsap_project_resolve_path(cwd, command) : NULL;
-    if (cwd && !resolved) return false;
-    const char *base = resolved ? resolved : command;
-    task_program_kind kind = TASK_PROGRAM_NONE;
-    char *found = task_find_with_exts(base, &kind);
-    free(resolved);
-    if (!found) return false;
-    *out_program = found;
-    *out_kind = kind;
-    return true;
-}
-
-static bool task_resolve_bare(const char *command, const char *path,
-                              char **out_program, task_program_kind *out_kind)
-{
-    if (!path) path = getenv("PATH");
-    const char *entry = path;
-    while (entry && *entry) {
-        size_t len = strcspn(entry, ";");
-        const char *dir = entry;
-        size_t dlen = len;
-        if (dlen >= 2u && dir[0] == '"' && dir[dlen - 1u] == '"') {
-            dir++;
-            dlen -= 2u;
-        }
-        if (dlen) {
-            char *base = task_join_dir(dir, dlen, command);
-            if (!base) return false;
-            task_program_kind kind = TASK_PROGRAM_NONE;
-            char *found = task_find_with_exts(base, &kind);
-            free(base);
-            if (found) {
-                *out_program = found;
-                *out_kind = kind;
-                return true;
-            }
-        }
-        if (entry[len] == '\0') break;
-        entry += len + 1u;
-    }
-    return false;
-}
-
-static bool task_resolve_program(const char *command, const char *cwd, const char *path,
-                                 char **out_program, bool *out_shell)
-{
-    *out_program = NULL;
-    *out_shell = false;
-    if (!task_command_valid(command)) return false;
-    task_program_kind kind = TASK_PROGRAM_NONE;
-    char *program = NULL;
-    if (task_has_path_separator(command)) {
-        if (!task_resolve_explicit(command, cwd, &program, &kind)) return false;
-    } else if (task_is_cmd_builtin(command)) {
-        program = strdup(command);
-        if (!program) return false;
-        kind = TASK_PROGRAM_SHELL;
-    } else if (!task_resolve_bare(command, path, &program, &kind)) {
-        return false;
-    }
-    *out_program = program;
-    *out_shell = kind == TASK_PROGRAM_SHELL;
-    return true;
-}
-
-static size_t task_cmd_shell_max_line(void)
-{
-    wchar_t system[MAX_PATH];
-    UINT n = GetSystemDirectoryW(system, MAX_PATH);
-    if (!n || n >= MAX_PATH) return 0u;
-    size_t overhead = (size_t)n + (sizeof("\\cmd.exe") - 1u) +
-                      (sizeof(" /D /V:OFF /S /C ") - 1u) + 4u;
-    if (overhead >= (size_t)TASK_MAX_SHELL_LINE) return 0u;
-    return (size_t)TASK_MAX_SHELL_LINE - overhead;
-}
-
-static bool task_cmd_char_special(unsigned char c)
-{
-    if (c < 0x20u || c == 0x7fu || c >= 0x80u) return true;
-    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
-        (c >= 'a' && c <= 'z')) return false;
-    return strchr("#$*+-./:?@\\_", (int)c) == NULL;
-}
-
-static bool task_cmd_arg_needs_quotes(const char *arg)
-{
-    if (!arg[0]) return true;
-    size_t len = strlen(arg);
-    if (arg[len - 1u] == '\\') return true;
-    for (size_t i = 0u; i < len; ++i) {
-        if (task_cmd_char_special((unsigned char)arg[i])) return true;
-    }
-    return false;
-}
-
-static bool task_cmd_add_len(size_t *size, size_t add, size_t limit)
-{
-    if (add > limit - *size) return false;
-    *size += add;
-    return true;
-}
-
-static bool task_cmd_arg_size(const char *arg, size_t limit, size_t *out_size)
-{
-    if (!arg) return false;
-    size_t len = strlen(arg);
-    if (len > limit) return false;
-    for (size_t i = 0u; i < len; ++i) {
-        if (arg[i] == '\r' || arg[i] == '\n') return false;
-    }
-    bool quote = task_cmd_arg_needs_quotes(arg);
-    size_t size = len;
-    if (quote && !task_cmd_add_len(&size, 2u, limit)) return false;
-    size_t backslashes = 0u;
-    for (size_t i = 0u; i < len; ++i) {
-        unsigned char c = (unsigned char)arg[i];
-        if (c == '\\') {
-            backslashes++;
-            continue;
-        }
-        if (c == '"') {
-            if (!task_cmd_add_len(&size, 1u, limit)) return false;
-            if (backslashes && !task_cmd_add_len(&size, backslashes, limit)) return false;
-        } else if (c == '%') {
-            if (!task_cmd_add_len(&size, 7u, limit)) return false;
-        }
-        backslashes = 0u;
-    }
-    if (quote && backslashes && !task_cmd_add_len(&size, backslashes, limit)) return false;
-    *out_size = size;
-    return true;
-}
-
-static void task_cmd_write_arg(char *out, size_t *pos, const char *arg)
-{
-    bool quote = task_cmd_arg_needs_quotes(arg);
-    if (quote) out[(*pos)++] = '"';
-    size_t backslashes = 0u;
-    for (const unsigned char *p = (const unsigned char *)arg; *p; ++p) {
-        unsigned char c = *p;
-        if (c == '\\') {
-            backslashes++;
-            out[(*pos)++] = (char)c;
-            continue;
-        }
-        if (c == '"') {
-            for (size_t i = 0u; i < backslashes; ++i) out[(*pos)++] = '\\';
-            out[(*pos)++] = '"';
-        } else if (c == '%') {
-            memcpy(out + *pos, "%%cd:~,", 7u);
-            *pos += 7u;
-        }
-        backslashes = 0u;
-        out[(*pos)++] = (char)c;
-    }
-    if (quote) {
-        for (size_t i = 0u; i < backslashes; ++i) out[(*pos)++] = '\\';
-        out[(*pos)++] = '"';
-    }
-}
-
-static char *task_build_cmd_line(const char *command, const wsap_task *task)
-{
-    if (!task || !command || !command[0]) return NULL;
-    size_t limit = task_cmd_shell_max_line();
-    if (!limit) return NULL;
-    size_t size = 0u;
-    if (!task_cmd_arg_size(command, limit, &size)) return NULL;
-    size_t total = size;
-    for (size_t i = 0u; i < task->arg_count; ++i) {
-        if (!task->args || !task->args[i]) continue;
-        if (!task_cmd_arg_size(task->args[i], limit, &size)) return NULL;
-        if (!task_cmd_add_len(&total, 1u, limit) ||
-            !task_cmd_add_len(&total, size, limit)) return NULL;
-    }
-    char *out = malloc(total + 1u);
-    if (!out) return NULL;
-    size_t pos = 0u;
-    task_cmd_write_arg(out, &pos, command);
-    for (size_t i = 0u; i < task->arg_count; ++i) {
-        if (!task->args || !task->args[i]) continue;
-        out[pos++] = ' ';
-        task_cmd_write_arg(out, &pos, task->args[i]);
-    }
-    out[pos] = '\0';
-    return out;
-}
-#endif
-
-static void task_free_env(char **env)
-{
-    if (!env) return;
-    for (size_t i = 0u; env[i]; ++i) free(env[i]);
-    free(env);
-}
-
-typedef enum task_env_result {
-    TASK_ENV_OK = 0,
-    TASK_ENV_INVALID,
-    TASK_ENV_ERROR,
-} task_env_result;
-
-/* Builds the owned KEY=VALUE environment for a task. Sets *out to NULL when empty. */
-static task_env_result task_build_env(const wsap_task *task, char ***out,
-                                      const char **bad_key)
-{
-    *out = NULL;
-    if (bad_key) *bad_key = NULL;
-    if (!task || !task->env_count) return TASK_ENV_OK;
-    if (task->env_count > (SIZE_MAX / sizeof(char *)) - 1u) return TASK_ENV_ERROR;
-    char **env = calloc(task->env_count + 1u, sizeof(*env));
-    if (!env) return TASK_ENV_ERROR;
-    for (size_t i = 0u; i < task->env_count; ++i) {
-        const wsap_task_env *pair = &task->env[i];
-        if (!pair->key || !pair->key[0] || strchr(pair->key, '=') || !pair->value) {
-            if (bad_key && pair->key && pair->key[0]) *bad_key = pair->key;
-            task_free_env(env);
-            return TASK_ENV_INVALID;
-        }
-        size_t size = strlen(pair->key) + strlen(pair->value) + 2u;
-        env[i] = malloc(size);
-        if (!env[i]) {
-            task_free_env(env);
-            return TASK_ENV_ERROR;
-        }
-        snprintf(env[i], size, "%s=%s", pair->key, pair->value);
-    }
-    *out = env;
-    return TASK_ENV_OK;
-}
-
-/* Returns the PATH override from env, matching the child launcher's rules. */
-static const char *task_env_path(char *const *env)
-{
-    const char *path = NULL;
-    for (size_t i = 0u; env && env[i]; ++i) {
-#ifdef _WIN32
-        if (!_strnicmp(env[i], "PATH=", 5)) path = env[i] + 5;
-#else
-        if (!strncmp(env[i], "PATH=", 5)) path = env[i] + 5;
-#endif
-    }
-    return path;
-}
-
-/* Returns an owned NULL-terminated argv borrowing task's argument strings. */
-static const char **task_build_argv(const wsap_task *task, const char *program)
-{
-    if (!task || !program ||
-        task->arg_count > (SIZE_MAX / sizeof(char *)) - 2u) return NULL;
-    const char **argv = calloc(task->arg_count + 2u, sizeof(*argv));
-    if (!argv) return NULL;
-    size_t count = 1u;
-    argv[0] = program;
-    for (size_t i = 0u; i < task->arg_count; ++i) {
-        if (task->args && task->args[i]) argv[count++] = task->args[i];
-    }
-    argv[count] = NULL;
-    return argv;
-}
-
 bool wsap_ide_run_task(wsap_ide *ide, size_t index)
 {
     if (!ide || index >= ide->tasks.count) return false;
@@ -7971,18 +7536,18 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
         wsap_ide_show_toast(ide, title, NULL);
     } else {
         const char *command = task->command;
-        if (!task_command_valid(command)) {
+        if (!wsap_task_command_valid(command)) {
             wsap_ide_show_toast(ide, "Could not start the task", NULL);
             return false;
         }
         const char *cwd = task->cwd;
-        if (!cwd && ide->project && wsap_project_root_count(ide->project))
+        if ((!cwd || !cwd[0]) && ide->project && wsap_project_root_count(ide->project))
             cwd = wsap_project_root_path(ide->project, 0u);
         char **env = NULL;
         const char *bad_key = NULL;
-        task_env_result env_result = task_build_env(task, &env, &bad_key);
-        if (env_result != TASK_ENV_OK) {
-            if (env_result == TASK_ENV_INVALID) {
+        wsap_task_env_status env_status = wsap_task_build_env(task, &env, &bad_key);
+        if (env_status != WSAP_TASK_ENV_OK) {
+            if (env_status == WSAP_TASK_ENV_INVALID) {
                 char message[256];
                 if (bad_key) {
                     snprintf(message, sizeof(message),
@@ -7998,33 +7563,42 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
             return false;
         }
         if (ide->headless) {
-            task_free_env(env);
+            wsap_task_free_env(env);
             wsap_ide_show_toast(ide, title, NULL);
         } else {
+            /* Reject a missing working directory before launching so Windows
+             * shell tasks do not silently fall back to the editor directory. */
+            if (cwd && cwd[0] && !is_dir_path(cwd)) {
+                wsap_ide_show_toast(ide, "Could not start the task", NULL);
+                wsap_task_free_env(env);
+                return false;
+            }
             char *program = NULL;
             bool shell = false;
-            if (!task_resolve_program(command, cwd, task_env_path(env),
-                                      &program, &shell)) {
+            bool builtin = false;
+            if (!wsap_task_resolve_program(command, cwd, env, &program,
+                                           &shell, &builtin)) {
                 char message[256];
                 snprintf(message, sizeof(message), "Task program \"%.160s\" not found", command);
                 wsap_ide_show_toast(ide, message, NULL);
-                task_free_env(env);
+                wsap_task_free_env(env);
                 return false;
             }
 #ifdef _WIN32
             if (shell) {
-                char *cmdline = task_build_cmd_line(program, task);
+                char *cmdline = wsap_task_win_build_cmd_line(program, builtin, task,
+                                                             wsap_task_win_cmd_max_units());
                 free(program);
                 if (!cmdline) {
                     wsap_ide_show_toast(ide, "Could not start the task", NULL);
-                    task_free_env(env);
+                    wsap_task_free_env(env);
                     return false;
                 }
                 wsap_tab *opened = open_terminal_tab_spec(ide, cmdline, NULL,
                                                           (const char *const *)env,
                                                           title, cwd);
                 free(cmdline);
-                task_free_env(env);
+                wsap_task_free_env(env);
                 if (!opened) {
                     wsap_ide_show_toast(ide, "Could not start the task", NULL);
                     return false;
@@ -8032,19 +7606,21 @@ bool wsap_ide_run_task(wsap_ide *ide, size_t index)
             } else
 #endif
             {
-                const char **argv = task_build_argv(task, program);
+                (void)shell;
+                (void)builtin;
+                const char **argv = wsap_task_build_argv(task, program);
                 if (!argv ||
                     !open_terminal_tab_spec(ide, NULL, argv,
                                             (const char *const *)env, title, cwd)) {
                     wsap_ide_show_toast(ide, "Could not start the task", NULL);
                     free(argv);
                     free(program);
-                    task_free_env(env);
+                    wsap_task_free_env(env);
                     return false;
                 }
                 free(argv);
                 free(program);
-                task_free_env(env);
+                wsap_task_free_env(env);
             }
         }
     }
