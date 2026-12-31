@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui/app.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -107,8 +109,17 @@ static void fill_u32_rect(uint32_t *pixels, int stride, wui_tk_rect2i r, uint32_
 static bool ensure_cpu_shadow(wsap_window_render *render, size_t total)
 {
     if (render->cpu_shadow && total <= render->cpu_shadow_cap) return true;
-    size_t cap = render->cpu_shadow_cap + render->cpu_shadow_cap / 2u;
+    size_t half = render->cpu_shadow_cap / 2u;
+    size_t cap = (render->cpu_shadow_cap <= SIZE_MAX - half)
+        ? (render->cpu_shadow_cap + half) : total;
     if (cap < total) cap = total;
+    if (cap > SIZE_MAX / sizeof(*render->cpu_shadow)) {
+        free(render->cpu_shadow);
+        render->cpu_shadow = NULL;
+        render->cpu_shadow_cap = 0u;
+        render->cpu_shadow_valid = false;
+        return false;
+    }
     free(render->cpu_shadow);
     render->cpu_shadow = malloc(cap * sizeof(*render->cpu_shadow));
     render->cpu_shadow_cap = render->cpu_shadow ? cap : 0u;
@@ -267,6 +278,15 @@ static void *app_acquire_device(void *ud)
     return &render->gpu_handles;
 }
 
+static bool parse_u32_decimal(const char *s, char **out_end, uint32_t *out)
+{
+    errno = 0;
+    unsigned long v = strtoul(s, out_end, 10);
+    if (errno == ERANGE || *out_end == s || v > UINT32_MAX) return false;
+    *out = (uint32_t)v;
+    return true;
+}
+
 static bool parse_file_arg(const char *arg, char **out_path, uint32_t *out_line, uint32_t *out_col)
 {
     *out_path = NULL;
@@ -277,8 +297,8 @@ static bool parse_file_arg(const char *arg, char **out_path, uint32_t *out_line,
     const char *colon1 = strrchr(arg, ':');
     if (colon1 && colon1[1] >= '0' && colon1[1] <= '9') {
         char *end = NULL;
-        unsigned long v1 = strtoul(colon1 + 1, &end, 10);
-        if (end && *end == '\0') {
+        uint32_t v1 = 0u;
+        if (parse_u32_decimal(colon1 + 1, &end, &v1) && end && *end == '\0') {
             const char *prefix = arg;
             size_t plen = (size_t)(colon1 - arg);
             const char *colon2 = NULL;
@@ -290,16 +310,16 @@ static bool parse_file_arg(const char *arg, char **out_path, uint32_t *out_line,
             }
             if (colon2 && colon2[1] >= '0' && colon2[1] <= '9') {
                 char *end2 = NULL;
-                unsigned long v0 = strtoul(colon2 + 1, &end2, 10);
-                if (end2 == colon1) {
+                uint32_t v0 = 0u;
+                if (parse_u32_decimal(colon2 + 1, &end2, &v0) && end2 == colon1) {
                     *out_path = strndup(arg, (size_t)(colon2 - arg));
-                    *out_line = (uint32_t)v0;
-                    *out_col = (uint32_t)v1;
+                    *out_line = v0;
+                    *out_col = v1;
                     return *out_path != NULL;
                 }
             }
             *out_path = strndup(arg, plen);
-            *out_line = (uint32_t)v1;
+            *out_line = v1;
             return *out_path != NULL;
         }
     }
@@ -388,8 +408,10 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
         wui_tk_rect2i areas[2];
         int count = 0;
         if (((info.state & YASL_STATE_CSD) || info.titlebar_height) &&
-            !(info.state & YASL_STATE_FULLSCREEN) && !ctx->ide.modal_kind) {
+            !(info.state & YASL_STATE_FULLSCREEN) && !ctx->ide.modal_kind &&
+            ctx->ide.titlebar) {
             for (int i = 0; i < 2; i++) {
+                if (!ctx->ide.title_drag[i]) continue;
                 wui_tk_rect2i gap = wui_tk_widget_bounds(ctx->ide.title_drag[i]);
                 if (gap.width <= 0) continue;
                 gap.y = ctx->ide.titlebar->bounds.y;
@@ -449,9 +471,12 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             uint32_t *pixels = target->pixels;
             if (!pixels && target->acquire_pixels)
                 pixels = target->acquire_pixels(target->acquire_pixels_ud, sz);
-            size_t total = (size_t)sz.x * (size_t)sz.y;
-            presented = pixels != NULL;
-            if (pixels && ensure_cpu_shadow(render, total)) {
+            size_t sx = (size_t)sz.x;
+            size_t sy = (size_t)sz.y;
+            bool size_ok = sy <= SIZE_MAX / sizeof(*pixels) / sx;
+            size_t total = size_ok ? sx * sy : 0u;
+            presented = pixels != NULL && size_ok;
+            if (presented && ensure_cpu_shadow(render, total)) {
                 gf.repaint |= !render->cpu_shadow_valid ||
                               !wui_tk_vec2i_eq(render->cpu_shadow_size, sz) ||
                               render->cpu_shadow_bg != ui.background;
@@ -719,6 +744,18 @@ static void ui_destroy_cb(wui_tk_yasl_window *w)
     }
 }
 
+static int parse_window_dim(const char *s, int min_val, int fallback)
+{
+    if (!s || !s[0]) return fallback;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || !end || *end != '\0' || v < min_val) {
+        return fallback;
+    }
+    return v > 16384 ? 16384 : (int)v;
+}
+
 int wsap_app_run(int argc, char **argv)
 {
     int width = 1280;
@@ -738,9 +775,9 @@ int wsap_app_run(int argc, char **argv)
         } else if (strcmp(argv[i], "--no-vsync") == 0) {
             cli_vsync = 0;
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            width = atoi(argv[++i]);
+            width = parse_window_dim(argv[++i], 320, 1280);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-            height = atoi(argv[++i]);
+            height = parse_window_dim(argv[++i], 240, 800);
         } else if (strcmp(argv[i], "--debug-socket") == 0 && i + 1 < argc) {
             debug_socket = argv[++i];
         } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
@@ -749,8 +786,6 @@ int wsap_app_run(int argc, char **argv)
             files[file_count++] = argv[i];
         }
     }
-    if (width < 320) width = 1280;
-    if (height < 240) height = 800;
 
     wsap_app_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
