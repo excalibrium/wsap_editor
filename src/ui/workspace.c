@@ -363,7 +363,6 @@ static void lsp_pool_sync_mirrors(wsap_ide *ide)
             ide->lsp_aux_initialized = s->aux_initialized;
             ide->lsp_aux_no_inlay = s->aux_no_inlay;
             ide->lsp_aux_no_folding = s->aux_no_folding;
-            ide->python_venv_active = s->python_venv;
             return;
         }
     }
@@ -380,7 +379,6 @@ static void lsp_pool_sync_mirrors(wsap_ide *ide)
     ide->lsp_aux_initialized = false;
     ide->lsp_aux_no_inlay = false;
     ide->lsp_aux_no_folding = false;
-    ide->python_venv_active = NULL;
 }
 
 static void disconnect_lsp_client(wsap_ide *ide, wsap_lsp_pool_slot *slot, bool aux)
@@ -877,6 +875,7 @@ void wsap_ide_destroy(wsap_ide *ide)
         free(ide->picker_items[i].payload);
     }
     free(ide->picker_items);
+    free(ide->python_venv_active);
     if (ide->dap) wsap_dap_destroy(ide->dap);
     wsap_blame_job_release(ide->blame_job);
     wsap_history_clear(ide);
@@ -4630,11 +4629,12 @@ bool wsap_ide_save_keymap(wsap_ide *ide)
 
 static void reload_lsp_languages(wsap_ide *ide, const char *name);
 
-static void reset_python_servers(wsap_ide *ide)
+static void reset_python_servers(wsap_ide *ide, const char *root)
 {
-    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; i++) {
-        if (ide->lsp_pool[i].lang && !strcmp(ide->lsp_pool[i].lang, "python"))
-            lsp_pool_stop_slot(ide, i);
+    for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i) {
+        wsap_lsp_pool_slot *slot = &ide->lsp_pool[i];
+        if (slot->lang && !strcmp(slot->lang, "python") &&
+            (!root || (slot->root && !strcmp(slot->root, root)))) lsp_pool_stop_slot(ide, i);
     }
     wsap_ide_ensure_lsp_for_active(ide);
 }
@@ -4656,10 +4656,11 @@ static bool apply_settings_file(wsap_ide *ide, const char *path)
     bool trust_changed = false;
     for (size_t i = 0; i < wsap_project_root_count(ide->project); ++i) {
         const char *root = wsap_project_root_path(ide->project, i);
-        if (wsap_settings_is_path_trusted(s, root) != wsap_settings_is_path_trusted(&next, root)) {
+        const char *a = wsap_settings_python_venv(s, root);
+        const char *b = wsap_settings_python_venv(&next, root);
+        if (strcmp(a ? a : "", b ? b : "")) reset_venv = true;
+        if (wsap_settings_is_path_trusted(s, root) != wsap_settings_is_path_trusted(&next, root))
             trust_changed = true;
-            break;
-        }
     }
     size_t server_count;
     const wsap_lsp_server_spec *servers = wsap_lsp_servers(&server_count);
@@ -4679,8 +4680,10 @@ static bool apply_settings_file(wsap_ide *ide, const char *path)
     } else if (s->lsp_enabled) {
         for (size_t i = 0; i < server_count; ++i)
             if (changed_servers >> i & 1) reload_lsp_languages(ide, servers[i].command);
-        if (reset_venv) reset_python_servers(ide);
+        if (reset_venv) reset_python_servers(ide, NULL);
         else if (changed_servers) wsap_ide_ensure_lsp_for_active(ide);
+    } else if (reset_venv) {
+        wsap_ide_ensure_lsp_for_active(ide);
     }
     wsap_ide_apply_fps_overlay_settings(ide);
     wsap_ide_sync_dock_settings(ide, select_panel);
@@ -6042,7 +6045,7 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
                            size_t kv_cap, size_t *out_kv_count,
                            wsap_context_env *env)
 {
-    static const char *flags_buf[16];
+    static const char *flags_buf[24];
     bool settings_nav = ide && ide->focus_part == WSAP_FOCUS_SETTINGS &&
                         wsap_panels_settings_nav_focused(ide);
     size_t nf = 0u;
@@ -6123,6 +6126,11 @@ void wsap_ide_fill_context(const wsap_ide *ide, const char *const **out_flags,
             break;
         }
         flags_buf[nf++] = "Workspace";
+        wsap_dap_state debug = wsap_dap_get_state(ide->dap);
+        if (debug == WSAP_DAP_RUNNING || debug == WSAP_DAP_STOPPED || debug == WSAP_DAP_STARTING) {
+            flags_buf[nf++] = "debugger_session";
+            flags_buf[nf++] = debug == WSAP_DAP_STOPPED ? "debugger_stopped" : "debugger_running";
+        }
         if (ide->modal_kind == WSAP_MODAL_NONE && wsap_dock_is_open(ide, ide->focused_dock))
             flags_buf[nf++] = "Dock";
         if (ide->settings.zed_shortcuts) flags_buf[nf++] = "zed_shortcuts";
@@ -6700,41 +6708,45 @@ static void lsp_on_message_cb(int type, const char *msg, void *ud)
 
 const char *wsap_ide_active_python_venv(const wsap_ide *ide)
 {
-    if (!ide) return NULL;
-    if (ide->python_venv_active && ide->python_venv_active[0]) {
-        return ide->python_venv_active;
-    }
-    return NULL;
+    return ide ? ide->python_venv_active : NULL;
+}
+
+const char *wsap_ide_python_root(const wsap_ide *ide)
+{
+    const wsap_tab *tab = wsap_ide_active_tab(ide);
+    return tab && tab->path && *tab->path ? wsap_project_root_for_path(ide->project, tab->path)
+                                         : wsap_project_root_path(ide->project, 0);
 }
 
 static char *resolve_python_venv(const wsap_ide *ide, const char *path)
 {
-    return wsap_python_detect_venv(language_server_root(ide, path), path, ide->settings.python_venv);
+    const char *root = wsap_project_root_for_path(ide->project, path);
+    return wsap_python_detect_venv(root, path, wsap_settings_python_venv(&ide->settings, root));
 }
 
 void wsap_ide_set_python_venv(wsap_ide *ide, const char *venv_path)
 {
     if (!ide) return;
-    char *copy = venv_path && *venv_path ? strdup(venv_path) : NULL;
-    if (venv_path && *venv_path && !copy) return;
-    free(ide->settings.python_venv);
-    ide->settings.python_venv = copy;
+    const char *root = wsap_ide_python_root(ide);
+    if (!wsap_settings_set_python_venv(&ide->settings, root, venv_path)) {
+        wsap_ide_show_toast(ide, "Could not set the Python environment", NULL);
+        return;
+    }
     bool saved = wsap_ide_save_settings(ide);
-
-    const wsap_tab *tab = wsap_ide_active_tab(ide);
-    char *resolved = resolve_python_venv(ide, tab ? tab->path : NULL);
-    reset_python_servers(ide);
+    reset_python_servers(ide, root);
     wsap_panels_refresh_settings(ide);
+    wsap_ide_update_statusbar(ide);
+    const char *resolved = ide->python_venv_active;
+    if (!resolved) resolved = wsap_settings_python_venv(&ide->settings, root);
     if (!saved) {
         wsap_ide_show_toast(ide, "Python environment changed, but settings could not be saved", NULL);
-    } else if (resolved && resolved[0]) {
+    } else if (resolved && *resolved) {
         char msg[320];
         snprintf(msg, sizeof(msg), "Python environment: %.260s", resolved);
         wsap_ide_show_toast(ide, msg, NULL);
     } else {
         wsap_ide_show_toast(ide, "Python environment: system", NULL);
     }
-    free(resolved);
 }
 
 void wsap_ide_set_lsp_enabled(wsap_ide *ide, bool enabled)
@@ -6803,7 +6815,13 @@ static size_t lsp_pool_acquire(wsap_ide *ide, const char *lang, const char *path
 {
     const char *root = language_server_root(ide, path);
     if (!root) root = ".";
-    char *venv = strcmp(lang, "python") ? NULL : resolve_python_venv(ide, path);
+    char *venv = NULL;
+    if (!strcmp(lang, "python")) {
+        wsap_editor_view *view = wsap_ide_active_editor(ide);
+        if (view && view->doc && path == editor_document_path(view->doc))
+            venv = ide->python_venv_active ? strdup(ide->python_venv_active) : NULL;
+        else venv = resolve_python_venv(ide, path);
+    }
     const wsap_lsp_server_spec *spec = NULL;
     size_t chosen = WSAP_LSP_POOL_MAX;
     uint64_t oldest = UINT64_MAX;
@@ -7022,12 +7040,16 @@ void wsap_ide_stop_workspace_checks(wsap_ide *ide)
 
 void wsap_ide_ensure_lsp_for_active(wsap_ide *ide)
 {
-    if (!ide || !ide->settings.lsp_enabled) return;
+    if (!ide) return;
+    wsap_editor_view *ev = wsap_ide_active_editor(ide);
+    const char *lang = ev && ev->syntax ? lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
+    free(ide->python_venv_active);
+    ide->python_venv_active = lang && !strcmp(lang, "python")
+        ? resolve_python_venv(ide, editor_document_path(ev->doc)) : NULL;
+    if (!ide->settings.lsp_enabled) return;
     /* Keep idle servers warm, but never route a command to the previous tab's server. */
     ide->lsp_pool_active = WSAP_LSP_POOL_MAX;
     lsp_pool_sync_mirrors(ide);
-    wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    const char *lang = ev && ev->syntax ? lsp_lang_id(wsap_syntax_lang(ev->syntax)) : NULL;
     if (!lang) return;
     size_t idx = lsp_pool_acquire(ide, lang, editor_document_path(ev->doc), true);
     if (idx < WSAP_LSP_POOL_MAX) {

@@ -248,7 +248,6 @@ static void install_pool_client(wsap_ide *ide, wsap_lsp_client *client,
     ide->lsp_aux_initialized = false;
     ide->lsp_aux_no_inlay = false;
     ide->lsp_aux_no_folding = false;
-    ide->python_venv_active = NULL;
 }
 
 static void test_highlighted_command_scale(void)

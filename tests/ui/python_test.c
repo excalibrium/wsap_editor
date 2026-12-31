@@ -3,6 +3,7 @@
 #undef NDEBUG
 #endif
 
+#include "ide/python.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -72,6 +73,13 @@ static void test_debugger(wsap_ide *ide, const char *root)
     for (unsigned i = 0; find_variable(ide, "items") == SIZE_MAX || !wsap_dap_watch_result(ide->dap, 0); ++i)
         tick(ide, i);
     assert(!strcmp(wsap_dap_watch_result(ide->dap, 0), "22"));
+    wsap_context_env env;
+    wsap_ctx_kv kv[8];
+    wsap_ide_fill_context(ide, NULL, NULL, kv, 8, NULL, &env);
+    wsap_key_match match;
+    assert(wsap_keymap_resolve(ide->keymap, NULL, 0, &(wsap_keystroke){.key_kind = WSAP_KEY_F5},
+                               &env, &match, NULL, 0, NULL) == WSAP_KEY_MATCH);
+    assert(match.action_id == WSAP_ACT_DEBUGGER_CONTINUE);
     assert(wsap_ide_active_tab(ide) == source && source->editor->debug_line == 4);
     int64_t parent = wsap_dap_variables_ref(ide->dap);
     ide->var_selected = find_variable(ide, "items");
@@ -90,11 +98,35 @@ int main(void)
 {
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "python");
+    test_env_isolate(root);
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
     ide.settings.lsp_enabled = false;
-    wsap_ide_open_folder(&ide, root);
-    test_debugger(&ide, root);
+    char a[PATH_MAX], b[PATH_MAX], path[PATH_MAX];
+    test_path_join(a, sizeof(a), root, "First Project");
+    test_path_join(b, sizeof(b), root, "Second Project");
+    test_mkdir_p(a);
+    test_mkdir_p(b);
+    wsap_ide_open_folder(&ide, a);
+    wsap_ide_open_folder(&ide, b);
+    test_debugger(&ide, a);
+    const char *python = getenv("WSAP_TEST_PYTHON");
+    if (python && *python) {
+        char *venv = wsap_python_normalize_venv(python);
+        if (venv) {
+            wsap_ide_set_python_venv(&ide, venv);
+            assert(!strcmp(wsap_ide_active_python_venv(&ide), venv));
+            assert(!strcmp(wsap_ide_python_root(&ide), a));
+            test_path_join(path, sizeof(path), b, "other.py");
+            test_write_string(path, "x = 1\\n");
+            assert(wsap_ide_open_file(&ide, path, 1, 1));
+            assert(!strcmp(wsap_ide_python_root(&ide), b));
+            assert(!wsap_settings_python_venv(&ide.settings, b));
+            assert(!strcmp(wsap_settings_python_venv(&ide.settings, a), venv));
+            assert(!ide.lsp);
+            free(venv);
+        }
+    }
     wsap_ide_destroy(&ide);
     test_temp_dir_remove(root);
     return 0;

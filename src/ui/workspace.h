@@ -1111,7 +1111,11 @@ bool wsap_ide_set_lsp_config(wsap_ide *ide, struct wsap_lsp_config *config);
 enum wsap_lsp_state wsap_ide_lsp_state(const wsap_ide *ide, const char *name, char *detail, size_t size);
 const char *wsap_lsp_state_label(enum wsap_lsp_state state);
 
-/* Selects the Python virtualenv override (NULL or empty for auto-detect),
+/* Returns the borrowed root containing the current file. When no file is
+ * active, falls back to the first root. A standalone file has no root. */
+const char *wsap_ide_python_root(const wsap_ide *ide);
+
+/* Selects the current project's Python environment (NULL for auto-detect),
  * persists it in settings.json, and restarts Python LSP servers if active. */
 void wsap_ide_set_python_venv(wsap_ide *ide, const char *venv_path);
 

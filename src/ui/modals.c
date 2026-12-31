@@ -2830,28 +2830,32 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
     }
 
     case WSAP_MODAL_PYTHON_VENVS: {
-        snprintf(ide->modal_title, sizeof(ide->modal_title), "Python Environment");
-        const char *root = (ide->project && wsap_project_root_count(ide->project) > 0u)
-            ? wsap_project_root_path(ide->project, 0u) : NULL;
+        const char *root = wsap_ide_python_root(ide);
+        const char *cur = wsap_settings_python_venv(&ide->settings, root);
+        snprintf(ide->modal_title, sizeof(ide->modal_title), "Python Environment%s%.96s",
+                 root ? "  ·  " : "", root ? basename_of(root) : "");
         const wsap_tab *tab = wsap_ide_active_tab(ide);
         const char *fpath = (tab && tab->path) ? tab->path : NULL;
         char *auto_v = wsap_python_detect_venv(root, fpath, NULL);
         char auto_det[320];
         snprintf(auto_det, sizeof(auto_det), "%s%s",
                  auto_v ? auto_v : "system Python",
-                 (!ide->settings.python_venv || !ide->settings.python_venv[0]) ? "  (active)" : "");
+                 (!cur || !*cur) ? "  (active)" : "");
         picker_push(&items, &count, &cap, "Auto-detect", auto_det, "__auto__", 0);
         free(auto_v);
 
         char **venvs = NULL;
         size_t nv = wsap_python_list_venvs(root, fpath, &venvs);
-        const char *cur = ide->settings.python_venv;
+        bool selected = false;
         for (size_t i = 0u; i < nv; i++) {
             char det[384];
             bool active = (cur && strcmp(cur, venvs[i]) == 0);
+            selected |= active;
             snprintf(det, sizeof(det), "%s%s", venvs[i], active ? "  (selected)" : "");
             picker_push(&items, &count, &cap, basename_of(venvs[i]), det, venvs[i], (int)(i + 1u));
         }
+        if (cur && *cur && !selected)
+            picker_push(&items, &count, &cap, "Selected environment", cur, cur, (int)(nv + 1u));
         wsap_python_free_venvs(venvs, nv);
 
         picker_push(&items, &count, &cap, "Custom path...",
@@ -5412,7 +5416,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         } else if (strcmp(payload, "__custom__") == 0) {
             wsap_modals_open_prompt(ide, WSAP_PROMPT_PYTHON_VENV,
                                     "Python Venv or Interpreter Path",
-                                    ide->settings.python_venv ? ide->settings.python_venv : "");
+                                    wsap_settings_python_venv(&ide->settings, wsap_ide_python_root(ide)));
             free(payload);
             return true;
         } else if (payload[0]) {

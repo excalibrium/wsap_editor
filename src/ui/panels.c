@@ -8847,7 +8847,7 @@ static void refresh_settings_list(settings_view *view)
     if (!body) return;
     wsap_ui_clear_children(body);
     if (view->category == SETTINGS_LANGUAGE) {
-        const char *venv = ide->settings.python_venv;
+        const char *venv = wsap_settings_python_venv(&ide->settings, wsap_ide_python_root(ide));
         const char *active = wsap_ide_active_python_venv(ide);
         if (venv && venv[0]) wui_tk_label_set_text(view->controls.venv, venv);
         else wui_tk_label_set_textf(view->controls.venv, "Auto-detect (%s)",
