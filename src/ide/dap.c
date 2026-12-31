@@ -789,7 +789,7 @@ static bool send_launch(wsap_dap_client *c, session *s)
     }
 #ifdef _WIN32
     /* debugpy holds each new process until a client attaches to it, which needs sockets. */
-    if (!c->python) yyjson_mut_obj_add_bool(doc, args, "subProcess", false);
+    yyjson_mut_obj_add_bool(doc, args, "subProcess", false);
 #endif
     if (c->python) {
         yyjson_mut_obj_add_str(doc, args, "type", "python");
@@ -797,7 +797,6 @@ static bool send_launch(wsap_dap_client *c, session *s)
         yyjson_mut_obj_add_str(doc, args, "request", "launch");
         yyjson_mut_obj_add_str(doc, args, "console", "internalConsole");
         yyjson_mut_obj_add_bool(doc, args, "redirectOutput", true);
-        yyjson_mut_obj_add_bool(doc, args, "subProcess", false);
         yyjson_mut_val *python = yyjson_mut_arr(doc);
         yyjson_mut_arr_add_str(doc, python, lc->adapter);
         yyjson_mut_obj_add_val(doc, args, "python", python);

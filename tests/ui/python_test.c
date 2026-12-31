@@ -8,6 +8,7 @@
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
+#include "ui/python.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 #include "../test_tool.h"
@@ -44,14 +45,37 @@ static size_t find_variable(wsap_ide *ide, const char *name)
     return SIZE_MAX;
 }
 
+static void check_test_descriptor(wsap_ide *ide, bool debugging)
+{
+    int fds[WSAP_IDE_POLL_FD_MAX], children[WSAP_DAP_CHILD_FD_MAX];
+    size_t count = wsap_ide_poll_fds(ide, fds);
+    assert(count <= WSAP_IDE_POLL_FD_MAX);
+    bool worker = false;
+    size_t child_count = wsap_dap_child_fds(ide->dap, children);
+    if (debugging) assert(child_count);
+    size_t present = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (fds[i] == wsap_pytest_fd(ide->tests)) worker = true;
+        for (size_t j = 0; j < child_count; ++j)
+            if (fds[i] == children[j]) ++present;
+    }
+    assert(worker && present == child_count);
+}
+
 static void test_debugger(wsap_ide *ide, const char *root)
 {
     char program[PATH_MAX], module[PATH_MAX];
     test_path_join(program, sizeof(program), root, "program.py");
     test_path_join(module, sizeof(module), root, "values.py");
+#ifdef _WIN32
     test_write_string(program, "import values\nvalues.calculate()\n");
+#else
+    test_write_string(program, "import subprocess, sys\n"
+        "subprocess.run([sys.executable, '-c', 'import values; values.calculate()'], check=True)\n");
+#endif
     test_write_string(module, "def calculate():\n    items = [10, 20]\n"
-                              "    for n in items:\n        print(n)\n");
+                              "    for n in items:\n        print(n)\n"
+                              "def test_points(): assert 2 + 2 == 4\n");
     wsap_tab *source = wsap_ide_open_file(ide, module, 4, 1);
     assert(source && source->editor->on_breakpoint_toggle);
     prompt(ide, WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION, "n == 20");
@@ -98,6 +122,14 @@ static void test_debugger(wsap_ide *ide, const char *root)
                                &env, &match, NULL, 0, NULL) == WSAP_KEY_MATCH);
     assert(match.action_id == WSAP_ACT_DEBUGGER_CONTINUE);
     assert(wsap_ide_active_tab(ide) == source && source->editor->debug_line == 4);
+#ifndef _WIN32
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE, NULL));
+    assert(ide->tests && ide->tests->io);
+    check_test_descriptor(ide, true);
+    for (unsigned i = 0; ide->tests->io; ++i) tick(ide, i);
+    assert(ide->tests->passed == 1 && wsap_dap_get_state(ide->dap) == WSAP_DAP_STOPPED);
+    wsap_python_clear_tests(ide);
+#endif
     int64_t parent = wsap_dap_variables_ref(ide->dap);
     ide->var_selected = find_variable(ide, "items");
     assert(wsap_dispatch_action(ide, WSAP_ACT_VARIABLE_LIST_EXPAND_SELECTED_ENTRY, NULL));
@@ -130,10 +162,7 @@ static void test_runner(wsap_ide *ide, const char *root, const char *other)
     struct wsap_pytest *run = ide->tests;
     assert(run && run->io && !strcmp(run->root, root));
     assert(ide->dock_active_panel[WSAP_DOCK_BOTTOM] == WSAP_PANEL_TESTS);
-    int fds[WSAP_IDE_POLL_FD_MAX];
-    size_t count = wsap_ide_poll_fds(ide, fds), i = 0;
-    while (i < count && fds[i] != wsap_pytest_fd(run)) ++i;
-    assert(i < count);
+    check_test_descriptor(ide, false);
     assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE, NULL));
     assert(ide->tests == run);
     for (unsigned j = 0; run->io; ++j) tick(ide, j);
