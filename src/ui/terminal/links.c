@@ -21,7 +21,9 @@ static bool regular_file(const char *root, const char *path, wsap_terminal_link 
 {
     char joined[PATH_MAX];
     if (root) {
-        int n = snprintf(joined, sizeof(joined), "%s/%s", root, path);
+        size_t rlen = strlen(root);
+        const char *sep = (rlen > 0 && root[rlen - 1] == '/') ? "" : "/";
+        int n = snprintf(joined, sizeof(joined), "%s%s%s", root, sep, path);
         if (n <= 0 || (size_t)n >= sizeof(joined)) return false;
         path = joined;
     }
@@ -51,7 +53,12 @@ static bool file_above(const struct origin *from, const char *path, wsap_termina
     for (;;) {
         if (regular_file(directory, path, out)) return true;
         char *slash = strrchr(directory, '/');
-        if (!slash || (size_t)(slash - directory) < shortest) return false;
+        if (!slash) return false;
+        if (slash == directory) {
+            return shortest == 1 && root && root[0] == '/' && root[1] == '\0' &&
+                   regular_file("/", path, out);
+        }
+        if ((size_t)(slash - directory) < shortest) return false;
         *slash = '\0';
     }
 }
@@ -62,7 +69,7 @@ static bool resolve_file(const struct origin *from, const char *path, wsap_termi
     if (wsap_path_absolute(path)) return regular_file(NULL, path, out);
     if (!strncmp(path, "~/", 2)) {
         const char *home = getenv("HOME");
-        return home && regular_file(home, path + 2, out);
+        return home && home[0] && regular_file(home, path + 2, out);
     }
     if (file_above(from, path, out)) return true;
     char *cwd = wsap_term_cwd(from->term);
@@ -227,6 +234,9 @@ static bool parse(const struct origin *from, const char *text, size_t pos, bool 
     /* Quoted references can contain spaces. */
     for (size_t i = 0; i <= pos; i++) {
         if (!strchr("'`\"", text[i])) continue;
+        /* Do not pair an apostrophe in a contraction with a later opening quote. */
+        if (text[i] == '\'' && i > 0 && isalnum((unsigned char)text[i - 1]) &&
+            isalpha((unsigned char)text[i + 1])) continue;
         const char *close = strchr(text + i + 1, text[i]);
         if (!close) continue;
         size_t end = (size_t)(close - text);

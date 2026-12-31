@@ -22,7 +22,7 @@ typedef struct input_fixture {
     int shell;
 } input_fixture;
 
-static void fixture_init(input_fixture *f)
+static void fixture_init_host(input_fixture *f, const wui_tk_surface_host *host)
 {
     memset(f, 0, sizeof(*f));
     struct wsap_vtcore_options opt = { .size = { 80, 24 }, .scrollback = 100 };
@@ -36,13 +36,18 @@ static void fixture_init(input_fixture *f)
     assert(f->term->core && f->term->snapshot);
     assert(wui_tk_font_new_session(&f->fonts) == WUI_TK_OK);
     wui_tk_font_begin_frame(f->fonts, 1);
-    wui_tk_surface_init(&f->surface, NULL, NULL);
+    wui_tk_surface_init(&f->surface, host, NULL);
     wui_tk_surface_set_fonts(&f->surface, f->fonts);
     wsap_terminal_view_init(&f->view, f->term, NULL, f->fonts, 14);
     assert(wui_tk_surface_set_root(&f->surface, &f->view.widget));
     wui_tk_surface_resize(&f->surface, wui_tk_vec2i_make(700, 400));
     wui_tk_surface_prepare(&f->surface);
     wui_tk_widget_focus(&f->view.widget);
+}
+
+static void fixture_init(input_fixture *f)
+{
+    fixture_init_host(f, NULL);
 }
 
 static void fixture_destroy(input_fixture *f)
@@ -149,12 +154,137 @@ static void test_vi_mode_receives_typed_text(void)
     type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'k', "k");
     type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'h', "h");
     assert(f.term->vi_row == row - 1 && f.term->vi_col == col - 1);
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'w', "w");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'e', "e");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'b', "b");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, '0', "0");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, '$', "$");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'g', "g");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'g', "g");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_SHIFT, 'G', "G");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'v', "v");
+    type_key(&f, WUI_TK_UI_KEY_LEFT, 0, 0, NULL);
+    type_key(&f, WUI_TK_UI_KEY_RIGHT, 0, 0, NULL);
+    type_key(&f, WUI_TK_UI_KEY_UP, 0, 0, NULL);
+    type_key(&f, WUI_TK_UI_KEY_DOWN, 0, 0, NULL);
+    type_key(&f, WUI_TK_UI_KEY_ESCAPE, 0, 0, NULL);
+    type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_SHIFT, 'V', "V");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_CTRL, 'u', NULL);
+    type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_CTRL, 'd', NULL);
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'y', "y");
     type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_SHIFT, '/', "/");
     assert(f.view.search_open);
     type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'o', "o");
     assert(f.view.search_query_len == 1u && f.view.search_query[0] == 'o');
+    type_key(&f, WUI_TK_UI_KEY_ENTER, 0, 0, NULL);
+    assert(!f.view.search_open && f.view.search_retained);
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'n', "n");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, WUI_TK_UI_MOD_SHIFT, 'N', "N");
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'q', "q");
+    assert(!f.term->vi_mode);
     expect_shell(&f, "");
     fixture_destroy(&f);
+}
+
+static void fake_copy_text(void *user_data, wui_tk_str text)
+{
+    char *dst = user_data;
+    size_t n = text.len < 255u ? text.len : 255u;
+    if (n > 0u) memcpy(dst, text.data, n);
+    dst[n] = '\0';
+}
+
+static void test_search_controls_and_guards(void)
+{
+    char copied[256] = { 0 };
+    wui_tk_surface_host host = { .copy_text = fake_copy_text, .userdata = copied };
+    input_fixture f;
+    fixture_init_host(&f, &host);
+    feed(&f, "alpha\r\nbeta\r\nalpha");
+    wsap_terminal_view_set_search_open(&f.view, true);
+    /* UTF-8 paste, backspace deletes whole code point, copy/cut/send_text work. */
+    wsap_terminal_view_send_text(&f.view, "a\xc3\xa9", 3);
+    assert(f.view.search_query_len == 3u);
+    type_key(&f, WUI_TK_UI_KEY_BACKSPACE, 0, 0, NULL);
+    assert(f.view.search_query_len == 1u && f.view.search_query[0] == 'a');
+    type_key(&f, WUI_TK_UI_KEY_CHAR, 0, 'l', "l");
+    assert(f.view.search_match_count == 2u);
+    type_key(&f, WUI_TK_UI_KEY_ENTER, 0, 0, NULL);
+    type_key(&f, WUI_TK_UI_KEY_ENTER, WUI_TK_UI_MOD_SHIFT, 0, NULL);
+    f.view.search_selected = true;
+    assert(wsap_terminal_view_copy(&f.view) && !strcmp(copied, "al"));
+    assert(wsap_terminal_view_cut_query(&f.view) && f.view.search_query_len == 0u);
+    wsap_terminal_view_paste(&f.view, "alpha", 5);
+    type_key(&f, WUI_TK_UI_KEY_RIGHT, 0, 0, NULL);
+    assert(!f.view.search_selected);
+    type_key(&f, WUI_TK_UI_KEY_BACKSPACE, WUI_TK_UI_MOD_SUPER, 0, NULL);
+    assert(f.view.search_query_len == 0u);
+    /* Clock rollback during search open animation must not crash or wrap. */
+    f.view.search_anim_active = true;
+    f.view.search_anim_start_ms = 5000u;
+    (void)f.view.widget.ops->tick(&f.view.widget, 4999u);
+    assert(f.view.search_anim_active);
+    (void)f.view.widget.ops->tick(&f.view.widget, 5200u);
+    assert(!f.view.search_anim_active);
+    /* Narrow width must not produce negative search bar dimensions. */
+    wui_tk_surface_resize(&f.surface, wui_tk_vec2i_make(4, 40));
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&f.surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    wsap_terminal_view_set_search_open(&f.view, false);
+    assert(!f.view.search_open && f.view.search_closing);
+    (void)f.view.widget.ops->tick(&f.view.widget, 6000u);
+    (void)f.view.widget.ops->tick(&f.view.widget, 6200u);
+    assert(!f.view.search_closing);
+    expect_shell(&f, "");
+    fixture_destroy(&f);
+
+    /* Mouse button ID > 255 must not narrow to WUI_TK_POINTER_BUTTON_PRIMARY. */
+    fixture_init(&f);
+    feed(&f, "\033[?1000h\033[?1006h");
+    wui_tk_ui_event bad_btn = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS,
+        .button = 256u | WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = { 40, 40 },
+    }, 100u);
+    (void)wui_tk_surface_dispatch(&f.surface, &bad_btn);
+    expect_shell(&f, "");
+    fixture_destroy(&f);
+
+    /* Zeroed metrics (e.g., cached mono epoch matched before cell_h was set)
+     * must not divide by zero in paint, layout, or pointer hit testing. */
+    struct wsap_vtcore_options opt = { .size = { 20, 5 }, .scrollback = 10 };
+    struct wsap_term *term = calloc(1, sizeof(*term));
+    assert(term);
+    term->core = wsap_vtcore_new(&opt);
+    term->snapshot = wsap_vtcore_snapshot_new();
+    term->pty.master_fd = -1;
+    term->pty.pid = -1;
+    term->cols = 20;
+    term->rows = 5;
+    wui_tk_surface surf;
+    wui_tk_surface_init(&surf, NULL, NULL);
+    wsap_terminal_view tv;
+    wsap_terminal_view_init(&tv, term, NULL, NULL, 14);
+    assert(wui_tk_surface_set_root(&surf, &tv.widget));
+    wui_tk_surface_resize(&surf, wui_tk_vec2i_make(200, 100));
+    wui_tk_surface_prepare(&surf);
+    tv.cell_w = 0;
+    tv.cell_h = 0;
+    tv.mono.advance = 0.0f;
+    wsap_terminal_view_sync_size(&tv);
+    wui_tk_scene sc = { 0 };
+    assert(wui_tk_surface_build_scene(&surf, &sc) == WUI_TK_OK);
+    wui_tk_scene_destroy(&sc);
+    wui_tk_ui_event ptr = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_PRESS,
+        .button = WUI_TK_POINTER_BUTTON_PRIMARY,
+        .pos = { 50, 50 },
+    }, 200u);
+    assert(!wui_tk_surface_dispatch(&surf, &ptr));
+    wsap_terminal_view_destroy(&tv);
+    wui_tk_surface_destroy(&surf);
+    wsap_term_destroy(term);
 }
 
 int main(void)
@@ -163,6 +293,7 @@ int main(void)
     test_alt_is_meta_without_text();
     test_search_receives_typed_text();
     test_vi_mode_receives_typed_text();
+    test_search_controls_and_guards();
     puts("ui_terminal_input_test: PASS");
     return 0;
 }

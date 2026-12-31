@@ -32,9 +32,11 @@ struct wsap_pty {
 /* Parameters for wsap_pty_spawn(). All pointer fields are borrowed for the
  * duration of the call. */
 struct wsap_pty_spec {
-    /* Initial grid columns; values <= 0 default to 80. Clamped to 65535. */
+    /* Initial grid columns; values <= 0 default to 80. Clamped to 65535 on
+     * POSIX and 32767 on Windows. */
     int cols;
-    /* Initial grid rows; values <= 0 default to 24. Clamped to 65535. */
+    /* Initial grid rows; values <= 0 default to 24. Clamped to 65535 on
+     * POSIX and 32767 on Windows. */
     int rows;
     /* Cell width in pixels for TIOCSWINSZ; values <= 0 report 0 pixels. */
     int cell_w;

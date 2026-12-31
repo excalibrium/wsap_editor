@@ -53,9 +53,15 @@ static char *process_cwd(pid_t pid)
     return NULL;
 }
 
+static bool pty_has_fd(const struct wsap_pty *pty)
+{
+    /* Guard zero-initialized structs (master_fd == 0, pid == 0) from treating stdin as a PTY. */
+    return pty && pty->master_fd >= 0 && (pty->master_fd > 0 || pty->pid != 0);
+}
+
 char *wsap_pty_cwd(const struct wsap_pty *pty)
 {
-    if (!pty || pty->master_fd < 0 || pty->pid <= 0 || pty->exited) return NULL;
+    if (!pty_has_fd(pty) || pty->pid <= 0 || pty->exited) return NULL;
     pid_t fg = tcgetpgrp(pty->master_fd);
     char *path = process_cwd(fg);
     if (!path && fg != pty->pid) path = process_cwd(pty->pid);
@@ -149,7 +155,7 @@ static bool child_env_set(struct child_env_list *env, const char *key,
     if (!key || key_len == 0u || !val)
         return true;
     size_t val_len = strlen(val);
-    if (key_len > SIZE_MAX - val_len - 2u)
+    if (val_len > SIZE_MAX - 2u || key_len > SIZE_MAX - val_len - 2u)
         return false;
     char *entry = malloc(key_len + 1u + val_len + 1u);
     if (!entry)
@@ -167,13 +173,18 @@ static bool child_env_set(struct child_env_list *env, const char *key,
         }
     }
     if (env->count + 2u > env->cap) {
-        size_t next = env->cap ? env->cap * 2u : 32u;
-        while (next < env->count + 2u) {
+        size_t need = env->count + 2u;
+        size_t next = env->cap ? env->cap : 32u;
+        while (next < need) {
             if (next > SIZE_MAX / 2u / sizeof(*env->items)) {
                 free(entry);
                 return false;
             }
             next *= 2u;
+        }
+        if (next > SIZE_MAX / sizeof(*env->items)) {
+            free(entry);
+            return false;
         }
         char **grown = realloc(env->items, next * sizeof(*env->items));
         if (!grown) {
@@ -253,12 +264,14 @@ static char *resolve_shell_path(const char *shell)
         int n;
         if (dlen == 0u) {
             n = snprintf(cand, sizeof(cand), "./%s", shell);
-        } else if (dlen + 1u + slen < sizeof(cand)) {
+        } else if (dlen < sizeof(cand) && slen < sizeof(cand) - dlen - 1u) {
             n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, shell);
         } else {
             n = -1;
         }
-        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, X_OK) == 0)
+        struct stat st;
+        if (n > 0 && (size_t)n < sizeof(cand) &&
+            access(cand, X_OK) == 0 && stat(cand, &st) == 0 && S_ISREG(st.st_mode))
             return strdup(cand);
         if (!colon)
             break;
@@ -428,11 +441,16 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
     }
 
     const char *const *argv = spec ? spec->argv : NULL;
-    if (argv && (!argv[0] || argv[0][0] != '/' || access(argv[0], X_OK) ||
-                 (spec->cwd && *spec->cwd && !resolved_cwd))) {
-        close(master_fd);
-        close(slave_fd);
-        return -1;
+    if (argv) {
+        struct stat exe_st;
+        if (!argv[0] || argv[0][0] != '/' ||
+            access(argv[0], X_OK) != 0 ||
+            stat(argv[0], &exe_st) != 0 || !S_ISREG(exe_st.st_mode) ||
+            (spec->cwd && *spec->cwd && !resolved_cwd)) {
+            close(master_fd);
+            close(slave_fd);
+            return -1;
+        }
     }
     struct child_env_list child_env = { 0 };
     if (!build_child_env(&child_env, spec, resolved_cwd)) {
@@ -496,7 +514,7 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
 
 int wsap_pty_resize(struct wsap_pty *pty, int cols, int rows, int cell_w, int cell_h)
 {
-    if (!pty || pty->exited || pty->master_fd < 0 || cols <= 0 || rows <= 0)
+    if (!pty_has_fd(pty) || pty->exited || cols <= 0 || rows <= 0)
         return -1;
     struct winsize ws = make_winsize(cols, rows, cell_w, cell_h);
     int r;
@@ -508,7 +526,7 @@ int wsap_pty_resize(struct wsap_pty *pty, int cols, int rows, int cell_w, int ce
 
 ssize_t wsap_pty_read(struct wsap_pty *pty, char *buf, size_t cap)
 {
-    if (!pty || !buf || pty->master_fd < 0)
+    if (!pty_has_fd(pty) || !buf)
         return -1;
     if (cap == 0)
         return 0;
@@ -528,7 +546,7 @@ ssize_t wsap_pty_read(struct wsap_pty *pty, char *buf, size_t cap)
 
 ssize_t wsap_pty_write(struct wsap_pty *pty, const char *data, size_t len)
 {
-    if (!pty || pty->master_fd < 0 || (!data && len > 0))
+    if (!pty_has_fd(pty) || (!data && len > 0))
         return -1;
     if (len == 0)
         return 0;
@@ -576,7 +594,7 @@ void wsap_pty_destroy(struct wsap_pty *pty)
 {
     if (!pty)
         return;
-    if (pty->master_fd >= 0) {
+    if (pty_has_fd(pty)) {
         close(pty->master_fd);
         pty->master_fd = -1;
     }
