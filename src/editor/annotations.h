@@ -50,7 +50,8 @@ void editor_diagnostics_remove_source(struct editor_diagnostics *diagnostics,
  * leaves both sets unchanged on invalid input or allocation failure. */
 bool editor_diagnostics_replace_provider(struct editor_diagnostics *diagnostics,
                                          uint64_t provider, struct editor_diagnostics *report);
-/* Adds one diagnostic. Returns false on failure. */
+/* Copies one diagnostic. Returns false for an invalid severity, a NULL argument,
+ * or allocation failure. */
 bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
                             const struct editor_diagnostic *diagnostic);
 /* Returns the number of diagnostics across all providers, or zero for NULL. */

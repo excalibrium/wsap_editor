@@ -15,6 +15,7 @@ struct diagnostic_entry {
 
 struct editor_diagnostics {
     struct diagnostic_entry *items;
+    size_t by_severity[EDITOR_SEVERITY_HINT + 1];
     size_t count;
     size_t capacity;
     uint64_t generation;
@@ -58,6 +59,7 @@ void editor_diagnostics_clear(struct editor_diagnostics *diagnostics)
     for (size_t i = 0; i < diagnostics->count; i++)
         diagnostic_free(&diagnostics->items[i].diagnostic);
     diagnostics->count = 0;
+    memset(diagnostics->by_severity, 0, sizeof(diagnostics->by_severity));
     diagnostics->generation++;
 }
 
@@ -68,9 +70,10 @@ static void remove_diagnostics(struct editor_diagnostics *diagnostics,
     for (size_t i = 0; i < diagnostics->count; i++) {
         struct editor_diagnostic *item = &diagnostics->items[i].diagnostic;
         if (source ? item->source && strcasecmp(item->source, source) == 0
-                   : diagnostics->items[i].provider == provider)
+                   : diagnostics->items[i].provider == provider) {
+            diagnostics->by_severity[item->severity]--;
             diagnostic_free(item);
-        else
+        } else
             diagnostics->items[kept++] = diagnostics->items[i];
     }
     if (kept != diagnostics->count) {
@@ -114,6 +117,10 @@ bool editor_diagnostics_replace_provider(struct editor_diagnostics *diagnostics,
             diagnostics->items[diagnostics->count++] = report->items[i];
         }
         diagnostics->generation++;
+        for (size_t i = 0; i <= EDITOR_SEVERITY_HINT; ++i) {
+            diagnostics->by_severity[i] += report->by_severity[i];
+            report->by_severity[i] = 0;
+        }
         report->count = 0;
         report->generation++;
     }
@@ -132,7 +139,7 @@ void editor_diagnostics_destroy(struct editor_diagnostics *diagnostics)
 bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
                             const struct editor_diagnostic *diagnostic)
 {
-    if (!diagnostics || !diagnostic)
+    if (!diagnostics || !diagnostic || (unsigned)diagnostic->severity > EDITOR_SEVERITY_HINT)
         return false;
     if (!reserve_diagnostics(diagnostics, diagnostics->count + 1)) return false;
     struct editor_diagnostic copy = *diagnostic;
@@ -146,6 +153,7 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
         return false;
     }
     diagnostics->items[diagnostics->count++] = (struct diagnostic_entry){ .diagnostic = copy };
+    diagnostics->by_severity[copy.severity]++;
     diagnostics->generation++;
     return true;
 }
@@ -190,14 +198,8 @@ bool editor_diagnostics_at(const struct editor_diagnostics *diagnostics, uint64_
 size_t editor_diagnostics_count_severity(const struct editor_diagnostics *diagnostics,
                                          enum editor_severity severity)
 {
-    if (!diagnostics)
-        return 0;
-    size_t count = 0;
-    for (size_t i = 0; i < diagnostics->count; i++) {
-        if (diagnostics->items[i].diagnostic.severity == severity)
-            count++;
-    }
-    return count;
+    return diagnostics && (unsigned)severity <= EDITOR_SEVERITY_HINT
+        ? diagnostics->by_severity[severity] : 0;
 }
 
 struct editor_folds {
