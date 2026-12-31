@@ -1245,6 +1245,83 @@ static void test_host_selections(void)
     editor_document_destroy(doc);
 }
 
+static void test_chunk_boundaries(void)
+{
+    struct editor_text *text = editor_text_create();
+    assert(text);
+    /* Empty buffer and EOF. */
+    assert(vim_byte(text, 0u) == 0u);
+    assert(vim_byte(text, 1000u) == 0u);
+    assert(vim_next(text, 0u, 0u) == 0u);
+    assert(vim_prev(text, 0u) == 0u);
+    assert(vim_word_forward(text, 0u, false) == 0u);
+    assert(vim_word_forward(text, 5u, false) == 5u);
+    assert(vim_word_back(text, 0u, false) == 0u);
+    assert(vim_word_end(text, 0u, false) == 0u);
+    assert(vim_word_end_back(text, 0u, false) == 0u);
+
+    /* 600 spaces + word: every chunk boundary crossed in both directions. */
+    char spaces[604];
+    memset(spaces, ' ', 600);
+    memcpy(spaces + 600, "word", 4);
+    assert(editor_text_set(text, spaces, sizeof(spaces)));
+    assert(vim_byte(text, 0u) == ' ' && vim_byte(text, 255u) == ' ' &&
+           vim_byte(text, 256u) == ' ' && vim_byte(text, 511u) == ' ' &&
+           vim_byte(text, 512u) == ' ');
+    assert(vim_byte(text, 603u) == 'd' && vim_byte(text, 604u) == 0u &&
+           vim_byte(text, 10000u) == 0u);
+    assert(vim_next(text, 603u, 604u) == 604u && vim_next(text, 604u, 604u) == 604u);
+    assert(vim_prev(text, 604u) == 603u && vim_prev(text, 0u) == 0u);
+    assert(vim_word_forward(text, 0u, false) == 600u);
+    assert(vim_word_forward(text, 255u, false) == 600u);
+    assert(vim_word_forward(text, 512u, false) == 600u);
+    assert(vim_word_forward(text, 600u, false) == 604u);
+    assert(vim_word_end(text, 0u, false) == 603u);
+    assert(vim_word_end(text, 255u, false) == 603u);
+    assert(vim_word_back(text, 600u, false) == 0u);
+    assert(vim_word_back(text, 604u, false) == 600u);
+    assert(vim_word_end_back(text, 600u, false) == 0u);
+    assert(vim_word_end_back(text, 604u, false) == 603u);
+
+    /* UTF-8 characters straddling the 255/256 and 511/512 boundaries. */
+    char utf8[604];
+    memset(utf8, ' ', sizeof(utf8));
+    memcpy(utf8 + 255, "\xC3\xA9", 2);       /* é at 255..256 */
+    memcpy(utf8 + 511, "\xE2\x82\xAC", 3);   /* € at 511..513 */
+    memcpy(utf8 + 600, "word", 4);
+    assert(editor_text_set(text, utf8, sizeof(utf8)));
+    assert(vim_byte(text, 255u) == 0xC3u && vim_byte(text, 256u) == 0xA9u);
+    assert(vim_byte(text, 511u) == 0xE2u && vim_byte(text, 512u) == 0x82u &&
+           vim_byte(text, 513u) == 0xACu && vim_byte(text, 604u) == 0u);
+    assert(vim_next(text, 254u, 604u) == 255u);
+    assert(vim_next(text, 255u, 604u) == 257u);
+    assert(vim_next(text, 256u, 604u) == 257u);
+    assert(vim_next(text, 510u, 604u) == 511u);
+    assert(vim_next(text, 511u, 604u) == 514u);
+    assert(vim_next(text, 603u, 604u) == 604u);
+    assert(vim_next(text, 604u, 604u) == 604u);
+    assert(vim_next(text, 5u, 3u) == 3u);
+    assert(vim_prev(text, 514u) == 511u);
+    assert(vim_prev(text, 513u) == 511u);
+    assert(vim_prev(text, 512u) == 511u);
+    assert(vim_prev(text, 511u) == 510u);
+    assert(vim_prev(text, 257u) == 255u);
+    assert(vim_prev(text, 0u) == 0u);
+    assert(vim_word_forward(text, 0u, false) == 255u);
+    assert(vim_word_forward(text, 255u, false) == 511u);
+    assert(vim_word_forward(text, 511u, false) == 600u);
+    assert(vim_word_forward(text, 600u, false) == 604u);
+    assert(vim_word_back(text, 600u, false) == 511u);
+    assert(vim_word_back(text, 511u, false) == 255u);
+    assert(vim_word_back(text, 255u, false) == 0u);
+    assert(vim_word_end(text, 0u, false) == 255u);
+    assert(vim_word_end(text, 255u, false) == 511u);
+    assert(vim_word_end(text, 511u, false) == 603u);
+    assert(vim_word_end_back(text, 600u, false) == 511u);
+    assert(vim_word_end_back(text, 511u, false) == 255u);
+    editor_text_destroy(text);
+}
+
 static void test_edge_cases(void)
 {
     /* Invalid UTF-8 lead byte must not swallow the following ASCII byte. */
@@ -1307,6 +1384,7 @@ int main(void)
     test_symbols();
     test_bound_comments();
     test_host_requests();
+    test_chunk_boundaries();
     test_edge_cases();
     assert(!failed);
     printf("PASS: vim tests\n");
