@@ -1367,8 +1367,13 @@ static void add_empty_state(wui_tk_widget *parent, const char *msg)
     if (!box) {
         return;
     }
-    wui_tk_widget_set_class(box, "ide-empty-state");
-    wui_tk_label_new(box, msg);
+    wui_tk_widget_set_class(box, "ide-empty-state ide-empty-text");
+    /* Stretch and center the label so opening a dock from zero width does not trap wrapping at 0 px. */
+    wui_tk_label *lbl = wui_tk_label_new(box, msg);
+    if (lbl) {
+        wui_tk_label_set_align(lbl, WUI_TK_LABEL_CENTER);
+        wui_tk_widget_set_class(wui_tk_label_widget(lbl), "label ide-empty-label");
+    }
 }
 
 static void add_section_title(wui_tk_widget *parent, const char *title)

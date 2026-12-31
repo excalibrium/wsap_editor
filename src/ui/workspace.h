@@ -768,6 +768,8 @@ typedef struct wsap_ide {
     char vim_status_cached[64];
     wui_tk_widget *status_theme_btn;
     wui_tk_label *status_right;
+    bool status_has_editor;
+    bool status_has_lsp;
     wui_tk_label *toast_label;
     wui_tk_input *modal_input;
     wui_tk_widget *modal_list;
@@ -1198,6 +1200,8 @@ void wsap_ide_build_titlebar(wsap_ide *ide);
 /* Applies the negotiated YASL window state before layout. Pass the logical
  * window width and whether the compositor supports transparent corners. */
 void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transparent);
+/* Updates responsive status bar item visibility for the given logical window width. */
+void wsap_ide_sync_statusbar_width(wsap_ide *ide, int width);
 
 /* Returns the static tab title for panel_id, or "Panel" for unrecognized IDs. */
 const char *wsap_dock_panel_title(wsap_dock_panel_id panel_id);

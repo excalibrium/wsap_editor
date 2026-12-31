@@ -2130,7 +2130,9 @@ static void update_position(wsap_ide *ide, const wsap_editor_view *ev, uint32_t 
     const char *eol = editor_text_line_ending(editor_document_text(ev->doc)) == EDITOR_LINE_CRLF
         ? "CRLF" : "LF";
     if (ide->status_eol_lbl) wui_tk_label_set_text(ide->status_eol_lbl, eol);
-    if (ide->status_eol_btn) wui_tk_widget_set_hidden(ide->status_eol_btn, false);
+    if (ide->status_eol_btn) {
+        wui_tk_widget_set_hidden(ide->status_eol_btn, ide->chrome_width > 0 && ide->chrome_width < 760);
+    }
 }
 
 /* Repository and diagnostic changes have their own notifications. A diff
@@ -2175,6 +2177,7 @@ static void update_status_lsp(wsap_ide *ide, const wsap_editor_view *ev)
                          wsap_lsp_state_label(state), detail);
         if (wrote > 0 && tip_used + (size_t)wrote < sizeof(tip)) tip_used += (size_t)wrote;
     }
+    ide->status_has_lsp = used > 0u;
     wui_tk_widget_set_hidden(ide->status_lsp_btn, !used);
     if (!used) return;
     snprintf(tip + tip_used, sizeof(tip) - tip_used, "Configure Language Servers");
@@ -2223,6 +2226,7 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
     wui_tk_widget_set_accessible_name(ide->status_left, left_tip);
 
     if (ev && ev->doc) {
+        ide->status_has_editor = true;
         uint32_t line = 0u;
         uint64_t col = 0u;
         editor_text_locate(editor_document_text(ev->doc), wsap_editor_view_caret_offset(ev), &line, &col);
@@ -2277,6 +2281,7 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         }
         if (ide->status_theme_btn) wui_tk_widget_set_hidden(ide->status_theme_btn, true);
     } else {
+        ide->status_has_editor = false;
         if (ide->status_pos_btn) wui_tk_widget_set_hidden(ide->status_pos_btn, true);
         if (ide->status_cursors_btn) wui_tk_widget_set_hidden(ide->status_cursors_btn, true);
         if (ide->status_indent_btn) wui_tk_widget_set_hidden(ide->status_indent_btn, true);
@@ -2291,6 +2296,7 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         }
         if (ide->status_theme_btn) wui_tk_widget_set_hidden(ide->status_theme_btn, false);
     }
+    wsap_ide_sync_statusbar_width(ide, ide->chrome_width);
     wui_tk_label_set_text(ide->status_right, ide->theme ? ide->theme->name : "One Dark");
 }
 
@@ -11407,7 +11413,7 @@ void wsap_ide_build_ui(wsap_ide *ide)
     wui_tk_widget_set_class(ide->dock_right, "ide-dock-right");
     ide->sash_right = make_sash(ide, ide->dock_right, "ide-sash-right", WSAP_DOCK_RIGHT);
     ide->dock_right_body = wui_tk_column_new(ide->dock_right);
-    wui_tk_widget_set_class(ide->dock_right_body, "ide-scroll-list");
+    wui_tk_widget_set_class(ide->dock_right_body, "ide-pane-content");
 
     /* Compact single-row status bar. */
     ide->statusbar = wui_tk_row_new(root);

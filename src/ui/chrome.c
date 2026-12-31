@@ -200,6 +200,34 @@ static void size_titlebar(wsap_ide *ide, int width, bool controls_hidden, int ov
     ide->chrome_compact = compact;
 }
 
+void wsap_ide_sync_statusbar_width(wsap_ide *ide, int width)
+{
+    if (!ide) return;
+    bool has_ed = ide->status_has_editor;
+    bool wide = width <= 0;
+    if (ide->status_branch_btn && ide->status_branch_btn->parent) {
+        wui_tk_widget_set_hidden(ide->status_branch_btn->parent,
+                                 !ide->git || (!wide && width < 360));
+    }
+    if (ide->status_wrap_btn)
+        wui_tk_widget_set_hidden(ide->status_wrap_btn, !has_ed || (!wide && width < 760));
+    if (ide->status_enc_btn)
+        wui_tk_widget_set_hidden(ide->status_enc_btn, !has_ed || (!wide && width < 760));
+    if (ide->status_eol_btn)
+        wui_tk_widget_set_hidden(ide->status_eol_btn, !has_ed || (!wide && width < 760));
+    if (ide->status_lsp_btn)
+        wui_tk_widget_set_hidden(ide->status_lsp_btn, !ide->status_has_lsp || (!wide && width < 640));
+    if (ide->status_indent_btn)
+        wui_tk_widget_set_hidden(ide->status_indent_btn, !has_ed || (!wide && width < 640));
+    if (ide->status_lang_btn)
+        wui_tk_widget_set_hidden(ide->status_lang_btn, !has_ed || (!wide && width < 520));
+    if (ide->status_vim_btn) {
+        bool show_vim = (has_ed && (wide || width >= 520)) ||
+                        (ide->settings.vim_mode && (wide || width >= 440));
+        wui_tk_widget_set_hidden(ide->status_vim_btn, !show_vim);
+    }
+}
+
 void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transparent)
 {
     if (!ide || !ide->title_search) return;
@@ -233,11 +261,15 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
     bool maximized = (state & YASL_STATE_MAXIMIZED) != 0;
     bool rounded = transparent && csd && !maximized && !(state & YASL_STATE_TILED);
     bool controls_hidden = !csd && !overlay_h;
-    if (!ide->chrome_cache_valid || ide->chrome_width != width ||
+    bool width_changed = !ide->chrome_cache_valid || ide->chrome_width != width;
+    if (width_changed ||
         ide->chrome_ui_font_size != ui_font_size ||
         ide->chrome_controls_hidden != controls_hidden ||
         ide->chrome_overlay_ctrl_r != overlay_ctrl_r) {
         size_titlebar(ide, width, controls_hidden, overlay_ctrl_r);
+    }
+    if (width_changed) {
+        wsap_ide_sync_statusbar_width(ide, width);
     }
     wui_tk_widget_set_disabled(ide->title_back, !back);
     wui_tk_widget_set_disabled(ide->title_forward, !forward);
