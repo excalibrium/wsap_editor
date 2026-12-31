@@ -6,6 +6,8 @@
 
 #include <assert.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -13,7 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 static void sleep_ms(int ms)
 {
@@ -410,6 +417,114 @@ static void test_pty_env_cwd_and_destroy(void)
     assert(!wsap_term_pump(NULL));
     assert(wsap_term_copy_selection(NULL) == NULL);
     assert(wsap_term_snapshot(NULL) == NULL);
+    assert(wsap_term_poll_delay_ms(NULL) == UINT32_MAX);
+}
+
+static void test_pty_guards_and_error_paths(void)
+{
+    /* Zero-initialized struct wsap_pty (master_fd=0, pid=0) must not touch fd 0. */
+    struct wsap_pty zero = { 0 };
+    char buf[16];
+    assert(wsap_pty_read(&zero, buf, sizeof(buf)) == -1);
+    assert(wsap_pty_write(&zero, "x", 1) == -1);
+    assert(wsap_pty_resize(&zero, 80, 24, 8, 16) == -1);
+    assert(wsap_pty_cwd(&zero) == NULL);
+    int stdin_flags_before = fcntl(STDIN_FILENO, F_GETFD);
+    wsap_pty_destroy(&zero);
+    if (stdin_flags_before >= 0) {
+        assert(fcntl(STDIN_FILENO, F_GETFD) == stdin_flags_before);
+    }
+    assert(zero.exited);
+
+    /* Direct launch must reject directories, relative paths, and non-dir cwd. */
+    char root[PATH_MAX], file_cwd[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "pty-errors");
+    test_path_join(file_cwd, sizeof(file_cwd), root, "not-a-dir");
+    test_write_string(file_cwd, "x");
+    struct wsap_pty pty;
+    const char *dir_argv[] = { root, NULL };
+    assert(wsap_pty_spawn(&pty, &(struct wsap_pty_spec){ .argv = dir_argv }) == -1);
+    const char *rel_argv[] = { "sh", NULL };
+    assert(wsap_pty_spawn(&pty, &(struct wsap_pty_spec){ .argv = rel_argv }) == -1);
+    const char *miss_argv[] = { "/nonexistent/wsap_no_such_bin", NULL };
+    assert(wsap_pty_spawn(&pty, &(struct wsap_pty_spec){ .argv = miss_argv }) == -1);
+    const char *sh_argv[] = { "/bin/sh", "-c", "exit 0", NULL };
+    assert(wsap_pty_spawn(&pty, &(struct wsap_pty_spec){ .argv = sh_argv, .cwd = file_cwd }) == -1);
+    assert(wsap_pty_spawn(NULL, NULL) == -1);
+    test_temp_dir_remove(root);
+
+    /* Zero-length read/write and invalid write args on a live PTY. */
+    struct wsap_pty_spec spec = { .shell_or_cmd = "exec cat" };
+    assert(wsap_pty_spawn(&pty, &spec) == 0);
+    assert(wsap_pty_read(&pty, buf, 0) == 0);
+    assert(wsap_pty_write(&pty, NULL, 0) == 0);
+    assert(wsap_pty_write(&pty, NULL, 4) == -1);
+    assert(wsap_pty_resize(&pty, 0, 24, 0, 0) == -1);
+    assert(wsap_pty_resize(&pty, 100, 30, 8, 16) == 0);
+    wsap_pty_destroy(&pty);
+    assert(wsap_pty_resize(&pty, 80, 24, 8, 16) == -1);
+    assert(wsap_pty_write(&pty, "x", 1) == -1);
+
+    /* Exercise resolve_shell_path() PATH lookup in an isolated child process. */
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv("SHELL", "sh", 1);
+        struct wsap_pty shell_pty;
+        int rc = wsap_pty_spawn(&shell_pty, &(struct wsap_pty_spec){ 0 });
+        if (rc != 0) _exit(10);
+        const char *cmd = "printf 'RESOLVED_SHELL_OK\\n'; exit 5\n";
+        (void)wsap_pty_write(&shell_pty, cmd, strlen(cmd));
+        char out[256];
+        read_pty_text(&shell_pty, out, sizeof(out));
+        bool ok = strstr(out, "RESOLVED_SHELL_OK") != NULL;
+        wsap_pty_destroy(&shell_pty);
+        _exit(ok ? 0 : 11);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_large_write_and_keystroke_edges(void)
+{
+    /* Send > 64 KiB (128 KiB) to exercise write buffering, budget chunking, and shrink. */
+    struct wsap_term *t = wsap_term_create(
+        80, 24, NULL,
+        "stty raw -echo; printf 'READY\\r\\n'; n=$(head -c 131072 | wc -c | tr -d ' '); printf 'GOT_BYTES:%s\\r\\n' \"$n\"",
+        "LargeWrite");
+    assert(t != NULL);
+    assert(wsap_term_poll_delay_ms(t) == 250u);
+    assert(pump_until_text(t, "READY", 3000, NULL, NULL));
+    size_t total = 131072u;
+    char *payload = malloc(total);
+    assert(payload != NULL);
+    memset(payload, 'A', total);
+    assert(wsap_term_send_text(t, payload, total));
+    free(payload);
+    assert(pump_until_text(t, "GOT_BYTES:131072", 10000, NULL, NULL));
+    assert(pump_until_exit(t, 5000));
+    assert(wsap_term_poll_delay_ms(t) == UINT32_MAX);
+    assert(!wsap_term_send_text(t, "x", 1));
+    assert(!wsap_term_send_paste(t, "x", 1));
+    assert(!wsap_term_run_command(t, "echo no"));
+    wsap_term_destroy(t);
+
+    /* Keystroke specs: F-keys, space, uppercase, UTF-8, multi-chord, and rejects. */
+    struct wsap_term *k = wsap_term_create(
+        80, 24, NULL, "stty raw -echo; printf 'READY\\r\\n'; exec cat", "Keys");
+    assert(k != NULL);
+    assert(pump_until_text(k, "READY", 3000, NULL, NULL));
+    assert(wsap_term_send_keystroke_spec(k, "f1 f12 space A \xc3\xa9 ctrl-x ctrl-c"));
+    assert(wsap_vtcore_feed(k->core, "\033[>1u", 5, 0));
+    assert(wsap_term_send_keystroke_spec(k, "f35"));
+    assert(!wsap_term_send_keystroke_spec(k, "f36"));
+    assert(!wsap_term_send_keystroke_spec(k, "\xff"));
+    assert(!wsap_term_send_keystroke_spec(k, "alt-"));
+    assert(wsap_term_send_text(k, "", 0));
+    assert(wsap_term_send_paste(k, "", 0));
+    assert(!wsap_term_send_text(k, NULL, 1));
+    assert(!wsap_term_send_paste(k, NULL, 1));
+    wsap_term_destroy(k);
 }
 
 #endif
@@ -635,10 +750,91 @@ static void test_search_scrollback_features(void)
 
     /* Clear resets everything. */
     wsap_term_clear(t);
+    assert(wsap_term_scroll_offset(t) == 0);
     n = wsap_term_search_scrollback(t, "evict_row_079", true, m, 64, &trunc);
     assert(n == 0);
 
+    /* Vi word/line/page/visual/goto motions and extreme hist_row clamping. */
+    assert(wsap_term_resize(t, 40, 6, 8, 16));
+    feed_str(t, "one two_three !? four\n");
+    feed_str(t, "line2\nline3\nline4\nline5\nline6\nline7\nline8");
+    wsap_term_toggle_vi_mode(t);
+    assert(wsap_term_is_vi_mode(t));
+    wsap_term_vi_jump_top(t);
+    assert(t->vi_row == 0 && t->vi_col == 0);
+    wsap_term_vi_word_next(t, false);
+    assert(t->vi_col == 4);
+    wsap_term_vi_word_next(t, true);
+    assert(t->vi_col == 12);
+    wsap_term_vi_word_prev(t);
+    assert(t->vi_col == 4);
+    wsap_term_vi_line_end(t);
+    assert(t->vi_col == 20);
+    wsap_term_vi_set_visual(t, 1);
+    wsap_term_vi_move(t, -3, 0);
+    assert(t->has_selection);
+    wsap_term_vi_set_visual(t, 2);
+    assert(t->has_selection);
+    wsap_term_vi_half_page(t, 1);
+    wsap_term_vi_half_page(t, -1);
+    wsap_term_vi_goto_hist(t, INT_MIN, -5);
+    assert(t->vi_row >= 0 && t->vi_row < t->rows && t->vi_col == 0);
+    wsap_term_vi_goto_hist(t, INT_MAX, 9999);
+    assert(t->vi_row >= 0 && t->vi_row < t->rows && t->vi_col == t->cols - 1);
+    wsap_term_vi_jump_bottom(t);
+    assert(t->vi_row == t->rows - 1 && wsap_term_scroll_offset(t) == 0);
+    wsap_term_vi_set_visual(t, 0);
+    assert(!t->has_selection);
+    wsap_term_toggle_vi_mode(t);
+    wsap_term_scroll_to_hist_row(t, INT_MIN);
+    wsap_term_scroll_to_hist_row(t, INT_MAX);
+    wsap_term_select_all(t);
+    assert(t->has_selection);
+    assert(wsap_term_poll_delay_ms(t) == 20u);
+
+    /* Mouse reporting check and offline NULL core guards. */
+    assert(!wsap_term_mouse_reporting(t));
+    feed_str(t, "\033[?1000h");
+    assert(wsap_term_mouse_reporting(t));
+    struct wsap_term_match mm = { 0 };
+    assert(wsap_term_search_scrollback(t, "", false, &mm, 1, &trunc) == 0);
+
     wsap_term_destroy(t);
+
+    /* Verify > 65,536 history rows resets to the trailing 10,000-row cap cleanly. */
+    struct wsap_term *big = make_offline_term(40, 4, 70000);
+    char big_chunk[8192];
+    size_t bused = 0;
+    for (int i = 0; i < 66000; i++) {
+        int wr = snprintf(big_chunk + bused, sizeof(big_chunk) - bused, "r%05d\n", i);
+        bused += (size_t)wr;
+        if (bused + 32 >= sizeof(big_chunk)) {
+            assert(wsap_vtcore_feed(big->core, big_chunk, bused, WSAP_VTCORE_FEED_ONLCR));
+            bused = 0;
+        }
+    }
+    if (bused)
+        assert(wsap_vtcore_feed(big->core, big_chunk, bused, WSAP_VTCORE_FEED_ONLCR));
+    assert(wsap_term_search_scrollback(big, "r65999", true, m, 64, &trunc) == 1 && trunc);
+    assert(wsap_term_search_scrollback(big, "r00000", true, m, 64, &trunc) == 0 && trunc);
+    wsap_term_destroy(big);
+
+    /* Offline struct with core == NULL must not dereference NULL. */
+    struct wsap_term bare = { .pty.master_fd = -1, .pty.pid = -1, .cols = 80, .rows = 24 };
+    wsap_term_clear(&bare);
+    wsap_term_scroll_lines(&bare, 1);
+    wsap_term_scroll_to_top(&bare);
+    wsap_term_scroll_to_bottom(&bare);
+    assert(wsap_term_scroll_offset(&bare) == 0);
+    wsap_term_set_selection(&bare, 0, 0, 1, 1);
+    assert(wsap_term_copy_selection(&bare) == NULL);
+    wsap_term_clear_selection(&bare);
+    wsap_term_toggle_vi_mode(&bare);
+    assert(!wsap_term_resize(&bare, 40, 12, 8, 16));
+    assert(wsap_term_cwd(&bare) == NULL);
+    struct wsap_vtcore_theme dummy_theme;
+    wsap_vtcore_theme_default(&dummy_theme);
+    wsap_term_set_theme(&bare, &dummy_theme);
 }
 
 static void test_search_scrollback_10k_and_benchmark(void)
@@ -1139,6 +1335,8 @@ int main(int argc, char **argv)
     test_send_keystroke_and_key();
     test_scroll_clear_resize_vi_theme();
     test_pty_env_cwd_and_destroy();
+    test_pty_guards_and_error_paths();
+    test_large_write_and_keystroke_edges();
     test_output_survives_child_exit();
     test_wake_fd_and_echo_latency();
     test_cooked_pty_throughput_and_exit_drain();

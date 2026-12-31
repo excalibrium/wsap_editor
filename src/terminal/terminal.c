@@ -226,7 +226,11 @@ static int write_buf_flush_locked(struct wsap_term *t, int fd)
 {
     size_t budget = WSAP_TERM_WRITE_BUDGET;
     while (t->write_head < t->write_len && budget > 0u) {
-        if (fd < 0) {
+        if (fd < 0
+#ifdef _WIN32
+            || t->pty.child.in == WSAP_NO_PIPE
+#endif
+        ) {
             t->write_head = 0;
             t->write_len = 0;
             if (t->sync_init)
@@ -245,8 +249,8 @@ static int write_buf_flush_locked(struct wsap_term *t, int fd)
         } while (n < 0 && errno == EINTR);
         if (n > 0) {
             t->write_head += (size_t)n;
-            budget -= (size_t)n;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            budget = (size_t)n < budget ? budget - (size_t)n : 0u;
+        } else if (n == 0 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
             if (t->sync_init)
                 atomic_store_explicit(&t->write_pending, true, memory_order_release);
             return 0;
@@ -1323,7 +1327,8 @@ static bool term_sync_events(struct wsap_term *t, bool update_snapshot)
             if (sync_frame != 0u) {
                 uint64_t now = wsap_clock_ns();
                 if (sync_frame == t->last_sync_frame) {
-                    if (now - t->sync_since_ns >= WSAP_TERM_SYNC_MAX_NS) {
+                    if (now >= t->sync_since_ns &&
+                        now - t->sync_since_ns >= WSAP_TERM_SYNC_MAX_NS) {
                         wsap_vtcore_lock(t->core);
                         wsap_vtcore_sync_end(t->core);
                         publish_worker_sync_frame(t, 0u);
@@ -1460,13 +1465,17 @@ bool wsap_term_pump(struct wsap_term *t)
 bool wsap_term_resize(struct wsap_term *t, int cols, int rows,
                       int cell_w, int cell_h)
 {
-    if (!t || cols <= 0 || rows <= 0)
+    if (!t || !t->core || cols <= 0 || rows <= 0)
         return false;
     struct wsap_vtcore_vector2i size = { cols, rows };
-    if (!wsap_vtcore_resize(t->core, size))
+    wsap_vtcore_lock(t->core);
+    bool resized = wsap_vtcore_resize(t->core, size);
+    if (resized)
+        wsap_vtcore_set_cell_pixels(t->core, (struct wsap_vtcore_vector2i){ cell_w, cell_h });
+    wsap_vtcore_unlock(t->core);
+    if (!resized)
         return false;
 
-    wsap_vtcore_set_cell_pixels(t->core, (struct wsap_vtcore_vector2i){ cell_w, cell_h });
     t->cols = cols;
     t->rows = rows;
     t->cell_w = cell_w;
@@ -1586,12 +1595,14 @@ out:
 
 void wsap_term_clear(struct wsap_term *t)
 {
-    if (!t)
+    if (!t || !t->core)
         return;
+    wsap_vtcore_lock(t->core);
     wsap_term_clear_selection(t);
     wsap_vtcore_scroll_to(t->core, 0);
     static const char seq[] = "\033[2J\033[3J\033[H";
     (void)wsap_vtcore_feed(t->core, seq, sizeof(seq) - 1, 0);
+    wsap_vtcore_unlock(t->core);
     t->vi_row = 0;
     t->vi_col = 0;
     t->scroll_offset = 0;
@@ -1600,7 +1611,7 @@ void wsap_term_clear(struct wsap_term *t)
 
 void wsap_term_scroll_lines(struct wsap_term *t, int delta)
 {
-    if (!t || !delta)
+    if (!t || !t->core || !delta)
         return;
     wsap_vtcore_scroll(t->core, delta);
     sync_scroll_offset(t);
@@ -1622,17 +1633,19 @@ void wsap_term_scroll_page(struct wsap_term *t, int dir)
 
 void wsap_term_scroll_to_top(struct wsap_term *t)
 {
-    if (!t)
+    if (!t || !t->core)
         return;
+    wsap_vtcore_lock(t->core);
     struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(t->core);
     wsap_vtcore_scroll_to(t->core, sb.total);
+    wsap_vtcore_unlock(t->core);
     sync_scroll_offset(t);
     t->snapshot_dirty = true;
 }
 
 void wsap_term_scroll_to_bottom(struct wsap_term *t)
 {
-    if (!t)
+    if (!t || !t->core)
         return;
     wsap_vtcore_scroll_to(t->core, 0);
     sync_scroll_offset(t);
@@ -1641,7 +1654,7 @@ void wsap_term_scroll_to_bottom(struct wsap_term *t)
 
 int wsap_term_scroll_offset(const struct wsap_term *t)
 {
-    if (!t)
+    if (!t || !t->core)
         return 0;
     return wsap_vtcore_scrollback(t->core).offset;
 }
@@ -1649,7 +1662,7 @@ int wsap_term_scroll_offset(const struct wsap_term *t)
 void wsap_term_set_selection(struct wsap_term *t, int c1, int r1,
                              int c2, int r2)
 {
-    if (!t || t->cols <= 0 || t->rows <= 0)
+    if (!t || !t->core || t->cols <= 0 || t->rows <= 0)
         return;
     c1 = clamp_int(c1, 0, t->cols - 1);
     r1 = clamp_int(r1, 0, t->rows - 1);
@@ -1672,12 +1685,14 @@ void wsap_term_set_selection(struct wsap_term *t, int c1, int r1,
     t->has_selection = true;
 
     /* Pass right_half=true on the end cell so wsap_vtcore includes it. */
+    wsap_vtcore_lock(t->core);
     (void)wsap_vtcore_select_start(t->core,
                                    (struct wsap_vtcore_vector2i){ c1, r1 },
                                    false, WSAP_VTCORE_SELECT_CELL);
     (void)wsap_vtcore_select_extend(t->core,
                                     (struct wsap_vtcore_vector2i){ c2, r2 },
                                     true);
+    wsap_vtcore_unlock(t->core);
     t->snapshot_dirty = true;
 }
 
@@ -1742,7 +1757,7 @@ bool wsap_term_send_mouse(struct wsap_term *t,
 char *wsap_term_cwd(const struct wsap_term *t)
 {
     if (!t) return NULL;
-    char *reported = wsap_vtcore_cwd(t->core);
+    char *reported = t->core ? wsap_vtcore_cwd(t->core) : NULL;
     const char *path = reported;
     if (path && path[0] == '/' && wsap_drive_path(path + 1)) ++path;
     char *cwd = wsap_path_absolute(path) ? dup_cstr(path) : NULL;
@@ -1771,7 +1786,8 @@ void wsap_term_clear_selection(struct wsap_term *t)
 {
     if (!t)
         return;
-    wsap_vtcore_select_clear(t->core);
+    if (t->core)
+        wsap_vtcore_select_clear(t->core);
     t->has_selection = false;
     t->sel_start_col = 0;
     t->sel_start_row = 0;
@@ -1782,7 +1798,7 @@ void wsap_term_clear_selection(struct wsap_term *t)
 
 char *wsap_term_copy_selection(const struct wsap_term *t)
 {
-    if (!t)
+    if (!t || !t->core)
         return NULL;
     char *vt_text = wsap_vtcore_selection_text(t->core);
     if (!vt_text)
@@ -1799,7 +1815,7 @@ void wsap_term_toggle_vi_mode(struct wsap_term *t)
     t->vi_mode = !t->vi_mode;
     t->vi_visual = 0;
     t->vi_pending_g = false;
-    if (t->vi_mode) {
+    if (t->vi_mode && t->core) {
         struct wsap_vtcore_cursor cur = wsap_vtcore_cursor(t->core);
         t->vi_col = clamp_int(cur.pos.x, 0, t->cols > 0 ? t->cols - 1 : 0);
         t->vi_row = clamp_int(cur.pos.y, 0, t->rows > 0 ? t->rows - 1 : 0);
@@ -2056,13 +2072,15 @@ void wsap_term_scroll_to_hist_row(struct wsap_term *t, int hist_row)
 {
     if (!t || !t->core || t->rows <= 0)
         return;
+    wsap_vtcore_lock(t->core);
     struct wsap_vtcore_scrollback sb = wsap_vtcore_scrollback(t->core);
-    int target = hist_row - t->rows / 2;
+    int64_t target = (int64_t)hist_row - (int64_t)(t->rows / 2);
     if (target < 0)
         target = 0;
     if (target > sb.total)
         target = sb.total;
-    wsap_vtcore_scroll_to(t->core, target);
+    wsap_vtcore_scroll_to(t->core, (int)target);
+    wsap_vtcore_unlock(t->core);
     sync_scroll_offset(t);
     t->snapshot_dirty = true;
 }
@@ -2072,8 +2090,12 @@ void wsap_term_vi_goto_hist(struct wsap_term *t, int hist_row, int col)
     if (!t || !t->core || t->cols <= 0 || t->rows <= 0)
         return;
     wsap_term_scroll_to_hist_row(t, hist_row);
-    int view_row = t->scroll_offset + (t->rows - 1) - hist_row;
-    t->vi_row = clamp_int(view_row, 0, t->rows - 1);
+    int64_t view_row = (int64_t)t->scroll_offset + (int64_t)(t->rows - 1) - (int64_t)hist_row;
+    if (view_row < 0)
+        view_row = 0;
+    else if (view_row >= t->rows)
+        view_row = t->rows - 1;
+    t->vi_row = (int)view_row;
     t->vi_col = clamp_int(col, 0, t->cols - 1);
     vi_update_visual(t);
 }
@@ -2128,8 +2150,8 @@ static const uint8_t ASCII_LOWER_LUT[256] = {
 
 struct term_search_line {
     size_t text_off;    /* monotonic byte offset; actual = text_off - text_origin */
+    uint64_t row_start; /* monotonic 0-based history row; actual = row_start - row_origin */
     uint32_t text_len;  /* byte length excluding trailing '\n' */
-    uint32_t row_start; /* monotonic 0-based history row; actual = row_start - row_origin */
     uint32_t row_count; /* terminal rows spanned by this logical line */
     uint8_t is_ascii;   /* 1 if all bytes in line are < 0x80 */
 };
@@ -2152,7 +2174,7 @@ struct wsap_term_search_cache {
     size_t hist_line_first;
     size_t hist_line_count;
     size_t hist_line_cap;
-    size_t row_origin;
+    uint64_t row_origin;
 
     char *hist_text;
     size_t hist_text_head;
@@ -2335,8 +2357,8 @@ static bool hist_parse_and_append(struct wsap_term_search_cache *c,
         size_t next_pos = nl ? (size_t)(nl - text) + 1u : text_len;
         struct term_search_line ln = {
             .text_off = base_off + pos,
+            .row_start = (uint64_t)(first_row + r) + c->row_origin,
             .text_len = (uint32_t)(line_bytes > UINT32_MAX ? UINT32_MAX : line_bytes),
-            .row_start = (uint32_t)((size_t)(first_row + r) + c->row_origin),
             .row_count = (uint32_t)line_rows,
             .is_ascii = (uint8_t)(is_ascii_span(text + pos, line_bytes) ? 1u : 0u),
         };
@@ -2456,9 +2478,9 @@ static bool search_cache_sync_history(struct wsap_term_search_cache *c,
                 c->hist_line_first += (size_t)gone;
                 const struct term_search_line *first =
                     &c->hist_lines[c->hist_line_first];
-                size_t dropped_rows = (size_t)first->row_start - c->row_origin;
+                uint64_t dropped_rows = first->row_start - c->row_origin;
                 c->row_origin = first->row_start;
-                if ((size_t)c->hist_rows < dropped_rows) {
+                if ((uint64_t)c->hist_rows < dropped_rows) {
                     rebuild = true;
                 } else {
                     c->hist_rows -= (int)dropped_rows;
@@ -2479,7 +2501,7 @@ static bool search_cache_sync_history(struct wsap_term_search_cache *c,
         int fetch_from = c->hist_rows;
         if (c->hist_open_line && c->hist_line_count > c->hist_line_first) {
             struct term_search_line last = c->hist_lines[c->hist_line_count - 1u];
-            fetch_from = (int)((size_t)last.row_start - c->row_origin);
+            fetch_from = (int)(last.row_start - c->row_origin);
             c->hist_text_len = last.text_off - c->text_origin;
             c->hist_line_count--;
             c->hist_open_line = false;
@@ -3032,7 +3054,7 @@ static size_t hist_find_first_searchable(const struct wsap_term_search_cache *c,
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2u;
         const struct term_search_line *ln = &c->hist_lines[c->hist_line_first + mid];
-        int end_row = (int)((size_t)ln->row_start - c->row_origin) +
+        int end_row = (int)(ln->row_start - c->row_origin) +
                       c->hist_base_row + (int)ln->row_count;
         if (end_row <= min_abs_row)
             lo = mid + 1u;
@@ -3170,7 +3192,7 @@ size_t wsap_term_search_scrollback(struct wsap_term *t, const char *query,
                     &c->hist_lines[c->hist_line_first + lidx];
                 ltext = c->hist_text + (ln->text_off - c->text_origin);
                 llen = ln->text_len;
-                int abs_row = (int)((size_t)ln->row_start - c->row_origin) + c->hist_base_row;
+                int abs_row = (int)(ln->row_start - c->row_origin) + c->hist_base_row;
                 top_hr = (c->hist_rows - 1 - abs_row) + rows;
                 is_ascii = ln->is_ascii != 0u;
             } else {
@@ -3286,7 +3308,7 @@ size_t wsap_term_search_scrollback(struct wsap_term *t, const char *query,
 void wsap_term_set_theme(struct wsap_term *t,
                          const struct wsap_vtcore_theme *theme)
 {
-    if (!t || !theme)
+    if (!t || !t->core || !theme)
         return;
     wsap_vtcore_set_theme(t->core, theme);
     t->snapshot_dirty = true;
