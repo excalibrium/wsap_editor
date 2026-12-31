@@ -547,6 +547,434 @@ static void test_line_edits_comments_and_kill_ring(void)
     editor_document_destroy(doc);
 }
 
+static void test_delete_word_overlaps(void)
+{
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+
+    /* Overlapping forward word deletions remove the union once. */
+    struct editor_document *doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh ijkl");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh ijkl");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* Targets covering a whole word succeed instead of returning false. */
+    doc = doc_with("abcd");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* Unsorted backward cursors overlap at the same word boundary. */
+    doc = doc_with("efgh abcd");
+    wsap_cursors_set(&cs, 9, 9);
+    cs.items[1] = (struct wsap_cursor){7, 7, 0, false};
+    cs.count = 2;
+    cs.primary = 0;
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "efgh ");
+    assert(cs.count == 1 && cs.items[0].anchor == 5 && cs.items[0].head == 5);
+    editor_document_destroy(doc);
+
+    /* Duplicate carets merge during normalization and delete their shared
+     * word target once. */
+    doc = doc_with("abcd");
+    wsap_cursors_set(&cs, 0, 0);
+    cs.items[1] = cs.items[0];
+    cs.count = 2;
+    cs.primary = 0;
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* Overlapping subword targets behave the same way. */
+    doc = doc_with("camelCaseWord");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    assert(wsap_edit_delete_subword_next(&cs, doc));
+    assert_doc_eq(doc, "CaseWord");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("camelCaseWord");
+    wsap_cursors_set(&cs, 2, 2);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){4, 4, 0, false}, doc));
+    assert(wsap_edit_delete_subword_prev(&cs, doc));
+    assert_doc_eq(doc, "lCaseWord");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* An empty cursor's target merges with an overlapping selection. */
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 2, 5);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){0, 0, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "efgh");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 5, 2);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){0, 0, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "efgh");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("efgh abcd");
+    wsap_cursors_set(&cs, 7, 4);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 0, false}, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "efgh");
+    assert(cs.count == 1 && cs.items[0].anchor == 4 && cs.items[0].head == 4);
+    editor_document_destroy(doc);
+
+    /* A nested selection inside a larger word target preserves the full outer range. */
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 3, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 6, 7);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 0, false}, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "abcd ");
+    assert(cs.count == 1 && cs.items[0].anchor == 5 && cs.items[0].head == 5);
+    editor_document_destroy(doc);
+
+    /* Adjacent touching ranges merge into one contiguous deletion. */
+    doc = doc_with("fooBar");
+    wsap_cursors_set(&cs, 3, 3);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){6, 6, 0, false}, doc));
+    assert(wsap_edit_delete_subword_prev(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 4);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){4, 9, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){4, 4, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){0, 4, 0, false}, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* Primary cursor identity survives merging and shifting, and preferred_col clears. */
+    doc = doc_with("abcd efgh ijkl");
+    wsap_cursors_set(&cs, 0, 0);
+    cs.items[0].preferred_col = 2;
+    cs.items[0].has_preferred_col = true;
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){10, 10, 8, true}, doc));
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 5, true}, doc));
+    assert(cs.primary == 1);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh ");
+    assert(cs.count == 2 && cs.primary == 0);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0 && !cs.items[0].has_preferred_col);
+    assert(cs.items[1].anchor == 6 && cs.items[1].head == 6 && !cs.items[1].has_preferred_col);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh ijkl");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){10, 10, 0, false}, doc));
+    assert(cs.primary == 2);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh ");
+    assert(cs.count == 2 && cs.primary == 1);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    assert(cs.items[1].anchor == 6 && cs.items[1].head == 6);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh ijkl");
+    wsap_cursors_set(&cs, 10, 10);
+    cs.items[1] = (struct wsap_cursor){2, 2, 0, false};
+    cs.items[2] = (struct wsap_cursor){0, 0, 0, false};
+    cs.count = 3;
+    cs.primary = 0;
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh ");
+    assert(cs.count == 2 && cs.primary == 1);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    assert(cs.items[1].anchor == 6 && cs.items[1].head == 6);
+    editor_document_destroy(doc);
+
+    /* No-op EOF and offset-0 targets coexist with real deletions. */
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh");
+    assert(cs.count == 2);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    assert(cs.items[1].anchor == 5 && cs.items[1].head == 5);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 0, false}, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "abcd ");
+    assert(cs.count == 2);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    assert(cs.items[1].anchor == 5 && cs.items[1].head == 5);
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd");
+    wsap_cursors_set(&cs, 4, 4);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "abcd");
+    assert(cs.count == 1 && cs.items[0].head == 4);
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "abcd");
+    assert(cs.count == 1 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* Empty documents and NULL arguments behave safely. */
+    doc = doc_with("");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].head == 0);
+    assert(!wsap_edit_delete_word_next(NULL, doc));
+    assert(!wsap_edit_delete_word_next(&cs, NULL));
+    assert(!wsap_edit_delete_word_prev(NULL, doc));
+    assert(!wsap_edit_delete_word_prev(&cs, NULL));
+    editor_document_destroy(doc);
+
+    /* A no-op word deletion does not break an active typing undo group or bump revision. */
+    doc = editor_document_create();
+    assert(doc != NULL);
+    assert(editor_document_insert(doc, 0, "ab", 2));
+    wsap_cursors_set(&cs, 2, 2);
+    cs.items[0].preferred_col = 2;
+    cs.items[0].has_preferred_col = true;
+    uint64_t rev = editor_document_revision(doc);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert(editor_document_revision(doc) == rev);
+    assert(!cs.items[0].has_preferred_col);
+    assert(editor_document_insert(doc, 2, "cd", 2));
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "");
+    editor_document_destroy(doc);
+
+    /* An empty cursor set normalizes without editing. */
+    doc = doc_with("abcd");
+    cs.count = 0;
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "abcd");
+    assert(cs.count == 1 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* A past-EOF caret clamps to the end while a real deletion succeeds. */
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 0);
+    cs.items[1] = (struct wsap_cursor){99, 99, 0, false};
+    cs.count = 2;
+    cs.primary = 1;
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh");
+    assert(cs.count == 2 && cs.primary == 1);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    assert(cs.items[1].anchor == 5 && cs.items[1].head == 5);
+    editor_document_destroy(doc);
+
+    /* Mid-UTF-8 carets align before single- and multi-cursor deletions. */
+    doc = doc_with("a\xC3\xA9" "bc def");
+    wsap_cursors_set(&cs, 2, 2);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "a def");
+    assert(cs.count == 1 && cs.items[0].anchor == 1 && cs.items[0].head == 1);
+    editor_document_destroy(doc);
+
+    doc = doc_with("a\xC3\xA9" "bc def");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " def");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("def a\xC3\xA9" "bc");
+    wsap_cursors_set(&cs, 6, 6);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 0, false}, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "def ");
+    assert(cs.count == 1 && cs.items[0].anchor == 4 && cs.items[0].head == 4);
+    editor_document_destroy(doc);
+
+    /* Cross-line CRLF overlapping targets merge cleanly. */
+    doc = doc_with("foo\r\nbar");
+    wsap_cursors_set(&cs, 1, 1);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){5, 5, 0, false}, doc));
+    assert(wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "bar");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    doc = doc_with("foo\r\nbar");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){3, 3, 0, false}, doc));
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(cs.count == 1 && cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    editor_document_destroy(doc);
+
+    /* More than eight cursors exercise the heap-allocated range path. */
+    doc = doc_with("aa bb cc dd ee ff");
+    static const uint64_t starts[] = {0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16};
+    wsap_cursors_set(&cs, starts[0], starts[0]);
+    for (size_t i = 1; i < sizeof(starts) / sizeof(*starts); ++i) {
+        assert(wsap_cursors_add(&cs,
+                                (struct wsap_cursor){starts[i], starts[i], 0, false},
+                                doc));
+    }
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "     ");
+    assert(cs.count == 6);
+    for (size_t i = 0; i < 6; ++i) {
+        assert(cs.items[i].anchor == i && cs.items[i].head == i);
+    }
+    editor_document_destroy(doc);
+
+    /* A failed deletion on a read-only document leaves text and cursors untouched,
+     * including when a no-op EOF/offset-0 caret or unsorted cursor is present. */
+    doc = doc_with("efgh abcd");
+    editor_document_set_read_only(doc, true);
+    wsap_cursors_set(&cs, 9, 9);
+    cs.items[0].preferred_col = 3;
+    cs.items[0].has_preferred_col = true;
+    assert(!wsap_edit_delete_word_prev(&cs, doc));
+    assert_doc_eq(doc, "efgh abcd");
+    assert(cs.count == 1 && cs.items[0].anchor == 9 && cs.items[0].head == 9);
+    assert(cs.items[0].preferred_col == 3 && cs.items[0].has_preferred_col);
+
+    wsap_cursors_set(&cs, 7, 2);
+    cs.items[0].preferred_col = 4;
+    cs.items[0].has_preferred_col = true;
+    assert(!wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "efgh abcd");
+    assert(cs.count == 1 && cs.items[0].anchor == 7 && cs.items[0].head == 2);
+    assert(cs.items[0].preferred_col == 4 && cs.items[0].has_preferred_col);
+
+    /* A trailing EOF caret paired with a real deletion stays untouched on failure. */
+    wsap_cursors_set(&cs, 0, 0);
+    cs.items[0].preferred_col = 2;
+    cs.items[0].has_preferred_col = true;
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){9, 9, 7, true}, doc));
+    assert(!wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "efgh abcd");
+    assert(cs.count == 2 && cs.primary == 1);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0 &&
+           cs.items[0].preferred_col == 2 && cs.items[0].has_preferred_col);
+    assert(cs.items[1].anchor == 9 && cs.items[1].head == 9 &&
+           cs.items[1].preferred_col == 7 && cs.items[1].has_preferred_col);
+
+    /* No-op carets, unsorted cursors, and empty sets stay untouched on read-only documents. */
+    wsap_cursors_set(&cs, 9, 9);
+    cs.items[0].preferred_col = 5;
+    cs.items[0].has_preferred_col = true;
+    assert(!wsap_edit_delete_word_next(&cs, doc));
+    assert(cs.items[0].preferred_col == 5 && cs.items[0].has_preferred_col);
+
+    wsap_cursors_set(&cs, 0, 0);
+    cs.items[0].preferred_col = 6;
+    cs.items[0].has_preferred_col = true;
+    assert(!wsap_edit_delete_word_prev(&cs, doc));
+    assert(cs.items[0].preferred_col == 6 && cs.items[0].has_preferred_col);
+
+    wsap_cursors_set(&cs, 9, 9);
+    cs.items[1] = (struct wsap_cursor){0, 0, 1, true};
+    cs.count = 2;
+    cs.primary = 0;
+    assert(!wsap_edit_delete_word_next(&cs, doc));
+    assert(cs.count == 2 && cs.primary == 0);
+    assert(cs.items[0].head == 9 && cs.items[1].head == 0 && cs.items[1].has_preferred_col);
+
+    cs.count = 0;
+    assert(!wsap_edit_delete_word_next(&cs, doc));
+    assert(cs.count == 0);
+    editor_document_destroy(doc);
+
+    /* All merged deletions undo as one step and bump revision once. */
+    doc = doc_with("abcd efgh ijkl");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){2, 2, 0, false}, doc));
+    rev = editor_document_revision(doc);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert(editor_document_revision(doc) == rev + 1);
+    assert_doc_eq(doc, " efgh ijkl");
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "abcd efgh ijkl");
+    assert(editor_document_redo(doc, NULL));
+    assert_doc_eq(doc, " efgh ijkl");
+    editor_document_destroy(doc);
+
+    doc = doc_with("abcd efgh ijkl mnop");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_cursors_add(&cs, (struct wsap_cursor){10, 10, 0, false}, doc));
+    rev = editor_document_revision(doc);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert(editor_document_revision(doc) == rev + 1);
+    assert_doc_eq(doc, " efgh  mnop");
+    assert(cs.count == 2);
+    assert(cs.items[0].head == 0 && cs.items[1].head == 6);
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "abcd efgh ijkl mnop");
+    editor_document_destroy(doc);
+
+    /* Consecutive word deletions remain separate undo steps. */
+    doc = doc_with("abcd efgh");
+    wsap_cursors_set(&cs, 0, 0);
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, " efgh");
+    assert(wsap_edit_delete_word_next(&cs, doc));
+    assert_doc_eq(doc, "");
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, " efgh");
+    assert(editor_document_undo(doc, NULL));
+    assert_doc_eq(doc, "abcd efgh");
+    editor_document_destroy(doc);
+
+    wsap_cursors_free(&cs);
+}
+
 static void test_line_transforms(void)
 {
     struct wsap_cursors cs;
@@ -936,6 +1364,7 @@ int main(void)
     test_skip_match();
     test_multicursor_select_and_edit();
     test_line_edits_comments_and_kill_ring();
+    test_delete_word_overlaps();
     test_line_transforms();
     test_ide_stores_and_wrap();
     test_move_lines();
