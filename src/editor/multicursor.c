@@ -599,17 +599,17 @@ void wsap_cursors_normalize(struct wsap_cursors *cursors,
     if (!tmp) {
         return;
     }
-    for (size_t i = 0; i < cursors->count; i++) {
-        tmp[i].c = cursors->items[i];
-        tmp[i].primary = (i == cursors->primary);
+    for (size_t k = 0; k < cursors->count; k++) {
+        tmp[k].c = cursors->items[k];
+        tmp[k].primary = (k == cursors->primary);
     }
     qsort(tmp, cursors->count, sizeof(*tmp), cmp_sort_cursor);
 
     size_t out = 0;
     size_t primary_idx = 0;
-    for (size_t i = 0; i < cursors->count; i++) {
-        struct wsap_cursor cur = tmp[i].c;
-        bool cur_primary = tmp[i].primary;
+    for (size_t k = 0; k < cursors->count; k++) {
+        struct wsap_cursor cur = tmp[k].c;
+        bool cur_primary = tmp[k].primary;
         if (out == 0) {
             cursors->items[out] = cur;
             if (cur_primary) {
