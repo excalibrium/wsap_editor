@@ -6887,10 +6887,8 @@ static void console_eval(wsap_ide *ide)
     if (!expr || !expr[0]) {
         return;
     }
-    if (!wsap_dap_evaluate(ide->dap, expr, wsap_dap_frame_id(ide->dap))) {
+    if (!wsap_dap_evaluate(ide->dap, expr, wsap_dap_frame_id(ide->dap)))
         wsap_ide_show_toast(ide, "Pause the debugger to evaluate an expression", NULL);
-        return;
-    }
     wui_tk_input_set_text(ide->dock_console_input, "");
     panel_extra_state *ps = panel_extra_for(ide);
     if (ps) {
