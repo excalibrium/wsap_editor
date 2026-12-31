@@ -1034,15 +1034,17 @@ static void add_package(struct list *list, const char *root, const char *path, s
     bool top = !strcmp(folder, ".");
     size_t i, n;
     yyjson_val *key, *value;
-    for (int rank = 0; rank < 7; rank++) {
-        yyjson_obj_foreach(package.scripts, i, n, key, value) {
-            const char *name = yyjson_get_str(key), *command = yyjson_get_str(value);
-            if (!command || list->count >= limit || script_rank(package.scripts, name, command) != rank) continue;
-            snprintf(label, sizeof(label), "%s run %s%s%s%s", manager, name, top ? "" : " (", top ? "" : folder, top ? "" : ")");
-            wsap_dap_config *config = add_js(list, manager, package.dir, NULL, label);
-            set_text(list, &config->program, manager);
-            add_arg(list, config, "run");
-            add_arg(list, config, name);
+    if (yyjson_is_obj(package.scripts)) {
+        for (int rank = 0; rank < 7; rank++) {
+            yyjson_obj_foreach(package.scripts, i, n, key, value) {
+                const char *name = yyjson_get_str(key), *command = yyjson_get_str(value);
+                if (!name || !command || list->count >= limit || script_rank(package.scripts, name, command) != rank) continue;
+                snprintf(label, sizeof(label), "%s run %s%s%s%s", manager, name, top ? "" : " (", top ? "" : folder, top ? "" : ")");
+                wsap_dap_config *config = add_js(list, manager, package.dir, NULL, label);
+                set_text(list, &config->program, manager);
+                add_arg(list, config, "run");
+                add_arg(list, config, name);
+            }
         }
     }
     for (i = 0; i < sizeof(servers) / sizeof(*servers) && list->count < limit; i++) {
@@ -1465,7 +1467,7 @@ static char *find_lldb(void)
 #elif !defined(_WIN32)
     /* Debian and Ubuntu add the version to the name. */
     for (int version = 30; !path && version >= 18; version--) {
-        char name[16];
+        char name[24];
         snprintf(name, sizeof(name), "lldb-dap-%d", version);
         path = wsap_find_program(name, NULL);
     }

@@ -1096,6 +1096,7 @@ static void test_outline_rows(const char *root)
     wui_tk_scene_destroy(&scene);
     wui_tk_surface_set_root(&surface, NULL);
     wui_tk_surface_destroy(&surface);
+    wui_tk_css_sheet_destroy(&sheet);
     destroy_ide(&ide, body);
     wui_tk_font_done_session(fonts);
 }

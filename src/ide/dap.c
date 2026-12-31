@@ -929,11 +929,15 @@ char *wsap_dap_config_json(const wsap_dap_config *cfg, const char *root)
     if (cfg->program && *cfg->program) ok = ok && add_path(doc, object, "program", cfg->program, root);
     if (cfg->options) {
         yyjson_doc *options = yyjson_read(cfg->options, strlen(cfg->options), 0);
-        size_t i, max;
-        yyjson_val *key, *value;
-        ok = ok && options;
-        yyjson_obj_foreach(yyjson_doc_get_root(options), i, max, key, value)
-            ok = ok && yyjson_mut_obj_add(object, yyjson_val_mut_copy(doc, key), yyjson_val_mut_copy(doc, value));
+        yyjson_val *opts_root = yyjson_doc_get_root(options);
+        if (yyjson_is_obj(opts_root)) {
+            size_t i, max;
+            yyjson_val *key, *value;
+            yyjson_obj_foreach(opts_root, i, max, key, value)
+                ok = ok && yyjson_mut_obj_add(object, yyjson_val_mut_copy(doc, key), yyjson_val_mut_copy(doc, value));
+        } else {
+            ok = false;
+        }
         yyjson_doc_free(options);
     }
     ok = ok && add_strings(doc, object, "args", cfg->args, cfg->arg_count);

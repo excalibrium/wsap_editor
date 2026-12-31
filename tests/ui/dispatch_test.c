@@ -1605,7 +1605,7 @@ static void test_vim_selections(const char *root)
     wsap_ide_build_ui(&ide);
     wui_tk_surface surface;
     wui_tk_surface_init(&surface, &(wui_tk_surface_host){0}, NULL);
-    static wui_tk_css_sheet sheet;
+    wui_tk_css_sheet sheet = {0};
     assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
     wui_tk_surface_set_sheet(&surface, &sheet);
     assert(wui_tk_surface_set_root(&surface, ide.ui_root));
@@ -1690,6 +1690,7 @@ static void test_vim_selections(const char *root)
     wui_tk_surface_set_root(&surface, NULL);
     wsap_ide_destroy(&ide);
     wui_tk_surface_destroy(&surface);
+    wui_tk_css_sheet_destroy(&sheet);
 }
 
 /* Carets pass over a collapsed section, and a jump into one opens it. */

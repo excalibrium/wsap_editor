@@ -699,6 +699,12 @@ int main(int argc, char **argv)
     check_stop(self, sub, &s);
     const char *python = getenv("WSAP_TEST_PYTHON");
     if (python && *python) real_session(python, sub, &s);
+    /* Malformed or non-object options must return NULL without undefined behavior. */
+    wsap_dap_config bad_opt = {.label = "bad", .adapter = "CodeLLDB", .options = "{"};
+    assert(wsap_dap_config_json(&bad_opt, sub) == NULL);
+    bad_opt.options = "[]";
+    assert(wsap_dap_config_json(&bad_opt, sub) == NULL);
+
     wsap_dap_destroy(c);
     test_temp_dir_remove(root);
     return 0;
