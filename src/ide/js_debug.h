@@ -37,6 +37,11 @@ int wsap_node_inspector_port(const struct wsap_node_inspector *inspector);
 /* Returns the owned path of the installed debug server, or NULL. */
 char *wsap_js_debug_server(void);
 
+/* Returns the owned path of the folder in which a browser keeps its profile for one project, so
+ * that pages keep their logins between launches. type is the js-debug name of the browser.
+ * Returns NULL if there is no data folder. */
+char *wsap_js_debug_profile(const char *project, const char *type);
+
 enum wsap_install_state { WSAP_INSTALL_RUNNING, WSAP_INSTALL_DONE, WSAP_INSTALL_FAILED };
 
 /* A running download. */

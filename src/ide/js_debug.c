@@ -245,6 +245,14 @@ char *wsap_js_debug_server(void)
     return found ? strdup(path) : NULL;
 }
 
+char *wsap_js_debug_profile(const char *project, const char *type)
+{
+    char checksum[65], name[128], path[PATH_MAX];
+    wsap_sha256(project, strlen(project), checksum);
+    snprintf(name, sizeof(name), "profiles/%s-%.16s", type, checksum);
+    return adapter_path(path, name) ? strdup(path) : NULL;
+}
+
 struct wsap_install *wsap_js_debug_install(void)
 {
     char target[PATH_MAX];

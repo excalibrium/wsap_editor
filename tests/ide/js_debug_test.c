@@ -18,6 +18,18 @@
 #include <unistd.h>
 #endif
 
+static void test_profile(void)
+{
+    char *first = wsap_js_debug_profile("/a", "pwa-chrome"), *same = wsap_js_debug_profile("/a", "pwa-chrome");
+    char *other = wsap_js_debug_profile("/b", "pwa-chrome"), *edge = wsap_js_debug_profile("/a", "pwa-msedge");
+    assert(first && same && other && edge);
+    assert(!strcmp(first, same) && strcmp(first, other) && strcmp(first, edge));
+    free(edge);
+    free(other);
+    free(same);
+    free(first);
+}
+
 static void test_checksum(void)
 {
     static const struct { const char *text, *sum; } cases[] = {
@@ -203,6 +215,7 @@ static void test_install(const char *root)
 int main(void)
 {
     test_checksum();
+    test_profile();
 #ifndef _WIN32
     char root[PATH_MAX], base[PATH_MAX];
     test_temp_dir_create(base, sizeof(base), "js_debug");

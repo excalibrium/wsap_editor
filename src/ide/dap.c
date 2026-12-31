@@ -1127,7 +1127,13 @@ static void add_js(yyjson_mut_doc *doc, yyjson_mut_val *args, const wsap_dap_con
     yyjson_mut_val *skipped = yyjson_mut_arr(doc);
     yyjson_mut_arr_add_str(doc, skipped, "<node_internals>/**");
     add_default(doc, args, "skipFiles", skipped);
-    if (strcmp(type, "pwa-node")) return;
+    if (strcmp(type, "pwa-node")) {
+        /* js-debug would create a new profile for each launch and never remove it. */
+        char *profile = attach ? NULL : wsap_js_debug_profile(lc->cwd ? lc->cwd : "", type);
+        if (profile) add_default(doc, args, "userDataDir", yyjson_mut_strcpy(doc, profile));
+        free(profile);
+        return;
+    }
     /* Packages often name source maps that they do not contain. */
     yyjson_mut_val *maps = yyjson_mut_arr(doc);
     yyjson_mut_arr_add_str(doc, maps, "**");

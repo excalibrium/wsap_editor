@@ -172,7 +172,7 @@ Press `Enter` to launch a target: `wsap_editor` saves the active file, runs any 
 
 Press `Cmd+Enter` on macOS or `Ctrl+Enter` on Linux and Windows to save a suggested target into `debug.json` so you can customize its arguments or environment, or to jump directly to an entry that is already configured. Press `F4` to launch the first configuration in `debug.json` (or debug the active Python file, or open the picker if no configuration exists). Use the "Attach" tab to attach to a running process by PID; stopping an attached session detaches without terminating the process.
 
-JavaScript and TypeScript need Node.js. The first launch downloads js-debug (1.3 MB) from GitHub into `~/.local/share/wsap_editor/debug_adapters` and verifies its checksum. Start a web dev server before you open its page in Chrome. The "Attach" tab also works for a Node.js process that was started without a debugger. js-debug does not support Bun.
+JavaScript and TypeScript need Node.js. The first launch downloads js-debug (1.3 MB) from GitHub into `~/.local/share/wsap_editor/debug_adapters` and verifies its checksum. Start a web dev server before you open its page in Chrome. Chrome keeps a separate profile for each project, so logins survive a restart. The "Attach" tab also works for a Node.js process that was started without a debugger. js-debug does not support Bun.
 
 ### Debug configurations
 

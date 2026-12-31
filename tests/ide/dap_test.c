@@ -598,13 +598,25 @@ static bool console_line(const wsap_dap_client *c, const char *text)
 static void js_session(const char *self, const char *root, struct session *s)
 {
     wsap_dap_client *c = s->dap;
-    char *args[] = {"--js", "npm"}, *script[] = {"run", "dev"}, stopped[PATH_MAX];
+    /* The programs that js_adapter() expects. The client stops the last one. */
+    static const struct { char *name, *program, *options; } runs[] = {
+        {"npm", "npm", NULL},
+        {"deno", "main.ts", "{\"type\":\"node\",\"runtimeExecutable\":\"/bin/deno\",\"runtimeArgs\":[\"test\",\"-A\"]}"},
+        {"chrome", "", "{\"type\":\"chrome\",\"url\":\"http://localhost:1\"}"},
+        {"stop", "main.ts", NULL},
+    };
+    enum { COUNT = sizeof(runs) / sizeof(*runs) };
+    char *args[] = {"--js", NULL}, *script[] = {"run", "dev"}, stopped[PATH_MAX];
     test_path_join(stopped, sizeof(stopped), root, "stopped.txt");
     wsap_dap_config config = {
         .label = "js", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 2, .kind = WSAP_DAP_JS,
-        .program = "npm", .args = script, .arg_count = 2, .cwd = (char *)root,
+        .args = script, .cwd = (char *)root,
     };
-    for (int run = 0; run < 3; run++) {
+    for (int run = 0; run < COUNT; run++) {
+        args[1] = runs[run].name;
+        config.program = runs[run].program;
+        config.options = runs[run].options;
+        config.arg_count = run ? 0 : 2;
         assert(wsap_dap_launch(c, &config));
         WAIT(shows(c, "script"));
         assert(wsap_dap_stopped_thread_id(c) == 0);
@@ -612,7 +624,7 @@ static void js_session(const char *self, const char *root, struct session *s)
         WAIT(console_line(c, "100%"));
         assert(console_line(c, "bold") && console_line(c, "first line") && console_line(c, "last") && console_line(c, ""));
         assert(!console_has(c, "Debugger attached") && !console_has(c, "Waiting for the debugger"));
-        if (run == 2) {
+        if (run == COUNT - 1) {
             struct stat st;
             assert(stat(stopped, &st));
             assert(wsap_dap_stop(c) && wsap_dap_get_state(c) == WSAP_DAP_EXITED && !stat(stopped, &st));
@@ -622,11 +634,6 @@ static void js_session(const char *self, const char *root, struct session *s)
             wait_for_end(c);
         }
         assert(wsap_dap_exit_code(c) == WSAP_DAP_EXIT_UNKNOWN);
-        args[1] = run ? "stop" : "deno";
-        config.program = "main.ts";
-        config.arg_count = 0;
-        config.options = run ? NULL : "{\"type\":\"node\",\"runtimeExecutable\":\"/bin/deno\","
-                                      "\"runtimeArgs\":[\"test\",\"-A\"],\"outputCapture\":\"console\"}";
     }
 }
 
@@ -646,10 +653,15 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "--listen-attach"))
         return listening_adapter("attach", "\"processId\":12,\"mode\":\"local\"");
     if (argc > 2 && !strcmp(argv[1], "--js")) {
-        bool npm = !strcmp(argv[2], "npm"), deno = !strcmp(argv[2], "deno");
-        return js_adapter(npm ? "\"runtimeExecutable\":\"npm\",\"cwd\":" :
-                          deno ? "\"runtimeArgs\":[\"test\",\"--inspect-wait=127.0.0.1:" :
-                          "\"outputCapture\":\"std\",\"program\":\"main.ts\"", !npm && !deno);
+        static const char *const expected[][2] = {
+            {"npm", "\"runtimeExecutable\":\"npm\",\"cwd\":"},
+            {"deno", "\"runtimeArgs\":[\"test\",\"--inspect-wait=127.0.0.1:"},
+            {"chrome", "/debug_adapters/profiles/pwa-chrome-"},
+            {"stop", "\"outputCapture\":\"std\",\"program\":\"main.ts\""},
+        };
+        size_t i = 0;
+        while (strcmp(expected[i][0], argv[2])) i++;
+        return js_adapter(expected[i][1], !strcmp(argv[2], "stop"));
     }
     if (argc > 1) return adapter(!strcmp(argv[1], "--fail"));
     char root[PATH_MAX], sub[PATH_MAX], path[PATH_MAX], self[PATH_MAX];
