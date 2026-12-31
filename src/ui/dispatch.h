@@ -39,6 +39,9 @@ void wsap_dispatch_copy_text(void *ud, const char *text);
 void wsap_dispatch_trigger_completion(struct wsap_ide *ide, char trigger_char,
                                       bool explicit_req);
 
+/* Reparses an edit, notifies the document listeners, and refreshes the caret. */
+void wsap_dispatch_refresh_edit(wsap_ide *ide, wsap_editor_view *ev);
+
 /* Applies a complete UTF-16 edit list as one undo step and maps all selections
  * through the changes. Returns false for invalid ranges or a read-only view. */
 bool wsap_dispatch_apply_lsp_edits(wsap_ide *ide, wsap_editor_view *ev,

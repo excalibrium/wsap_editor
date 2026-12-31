@@ -14,6 +14,7 @@ ui_src = files(
     'git_history.c',
     'icons.c',
     'inline_changes.c',
+    'lsp_edits.c',
     'modals.c',
     'symbol_picker.c',
     'mono.c',
