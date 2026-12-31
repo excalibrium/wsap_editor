@@ -1091,6 +1091,35 @@ static void test_program(const char *self)
     test_temp_dir_remove(root);
 }
 
+static void test_shell_env(void)
+{
+    const char *env[] = {
+        "WSAP_SHELL_ENV=first",
+        "WSAP_SHELL_ENV=second",
+        "WSAP_SHELL_EMPTY=",
+        NULL,
+    };
+#ifdef _WIN32
+    const char *cmd = "echo SHELL:%WSAP_SHELL_ENV%!";
+    const char *expected = "SHELL:second!";
+#else
+    const char *cmd = "printf 'SHELL:%s:%s!\\n' \"$WSAP_SHELL_ENV\" \"$WSAP_SHELL_EMPTY\"";
+    const char *expected = "SHELL:second:!";
+#endif
+    struct wsap_term *t = wsap_term_create_shell(96, 24, NULL, cmd, "ShellEnv", env);
+    assert(t != NULL);
+    assert(t->last_command && strcmp(t->last_command, cmd) == 0);
+    assert(pump_until_text(t, expected, 6000, NULL, NULL));
+    assert(pump_until_exit(t, 6000));
+    wsap_term_destroy(t);
+
+    /* NULL env behaves like wsap_term_create. */
+    struct wsap_term *plain = wsap_term_create_shell(80, 24, NULL, "echo SHELL_PLAIN_OK", "Plain", NULL);
+    assert(plain != NULL);
+    assert(pump_until_text(plain, "SHELL_PLAIN_OK", 6000, NULL, NULL));
+    wsap_term_destroy(plain);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3) {
@@ -1101,6 +1130,7 @@ int main(int argc, char **argv)
         return 0;
     }
     test_program(argv[0]);
+    test_shell_env();
 #ifdef _WIN32
     test_conpty();
 #else
