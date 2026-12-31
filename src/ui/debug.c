@@ -5,6 +5,7 @@
 #include "ide/config_file.h"
 #include "ide/debug/config.h"
 #include "ide/debug/js.h"
+#include "platform/path.h"
 #include "platform/program.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -132,7 +133,7 @@ static void forget_launch(wsap_ide *ide)
 /* Returns the owned path of a program. A relative path starts at cwd. */
 static char *program_path(const char *program, const char *cwd)
 {
-    char *path = strchr(program, '/') && cwd ? wsap_project_resolve_path(cwd, program) : NULL;
+    char *path = wsap_has_path_sep(program) && cwd ? wsap_project_resolve_path(cwd, program) : NULL;
     char *found = wsap_find_program(path ? path : program, NULL);
     free(path);
     return found;

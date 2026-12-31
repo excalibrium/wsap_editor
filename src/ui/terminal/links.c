@@ -22,7 +22,7 @@ static bool regular_file(const char *root, const char *path, wsap_terminal_link 
     char joined[PATH_MAX];
     if (root) {
         size_t rlen = strlen(root);
-        const char *sep = (rlen > 0 && root[rlen - 1] == '/') ? "" : "/";
+        const char *sep = (rlen > 0 && wsap_is_path_sep(root[rlen - 1])) ? "" : "/";
         int n = snprintf(joined, sizeof(joined), "%s%s%s", root, sep, path);
         if (n <= 0 || (size_t)n >= sizeof(joined)) return false;
         path = joined;
@@ -52,14 +52,20 @@ static bool file_above(const struct origin *from, const char *path, wsap_termina
     size_t shortest = root ? strlen(root) : strlen(directory);
     for (;;) {
         if (regular_file(directory, path, out)) return true;
-        char *slash = strrchr(directory, '/');
+        const char *slash = wsap_last_path_sep(directory);
         if (!slash) return false;
-        if (slash == directory) {
-            return shortest == 1 && root && root[0] == '/' && root[1] == '\0' &&
+        size_t index = (size_t)(slash - directory);
+        if (index == 0u) {
+            return shortest == 1u && root && wsap_is_path_sep(root[0]) && root[1] == '\0' &&
                    regular_file("/", path, out);
         }
-        if ((size_t)(slash - directory) < shortest) return false;
-        *slash = '\0';
+        if (wsap_drive_path(directory) && index == 2u) {
+            if (shortest > 3u || directory[3] == '\0') return false;
+            directory[3] = '\0';
+            return regular_file(directory, path, out);
+        }
+        if (index < shortest) return false;
+        directory[index] = '\0';
     }
 }
 
@@ -67,7 +73,7 @@ static bool resolve_file(const struct origin *from, const char *path, wsap_termi
 {
     if (!*path) return false;
     if (wsap_path_absolute(path)) return regular_file(NULL, path, out);
-    if (!strncmp(path, "~/", 2)) {
+    if (path[0] == '~' && wsap_is_path_sep(path[1])) {
         const char *home = getenv("HOME");
         return home && home[0] && regular_file(home, path + 2, out);
     }
@@ -106,7 +112,7 @@ static void split_location(char *path, wsap_terminal_link *out)
     char *start = strrchr(path, '#');
     bool fragment = start && (start[1] == 'L' || start[1] == 'l');
     if (!fragment) {
-        char *base = path + (*path == '/');
+        char *base = path + wsap_is_path_sep(*path);
         start = strchr(wsap_drive_path(base) ? base + 2 : path, ':');
     }
     if (!start) return;
@@ -186,7 +192,12 @@ static bool destination(const struct origin *from, const char *text, size_t star
     if (strstr(token, "://")) return false;
     split_location(token, out);
     /* Avoid looking up each ordinary word from terminal output on disk. */
-    if (!explicit_link && !out->line && !strpbrk(token, "./") &&
+#ifdef _WIN32
+    const char *path_marks = "./\\";
+#else
+    const char *path_marks = "./";
+#endif
+    if (!explicit_link && !out->line && !strpbrk(token, path_marks) &&
         strcmp(token, "Makefile") && strcmp(token, "Dockerfile") &&
         strcmp(token, "LICENSE") && strcmp(token, "README")) return false;
     return resolve_file(from, token, out);
