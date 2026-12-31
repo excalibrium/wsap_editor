@@ -105,6 +105,7 @@ static const struct {
 static int fake_lsp_server(int argc, char **argv)
 {
     const char *log_path = argc > 2 ? argv[2] : NULL;
+    bool workspace = argc > 3 && !strcmp(argv[3], "workspace");
     bool no_highlight = argc > 3 && strcmp(argv[3], "no-highlight") == 0;
     char *body = NULL;
     size_t len = 0u;
@@ -112,7 +113,14 @@ static int fake_lsp_server(int argc, char **argv)
         if (json_method_is(body, "initialize")) {
             long long id = json_request_id(body);
             char reply[512];
-            if (no_highlight) {
+            if (workspace) {
+                assert(strstr(body, "\"configuration\":true"));
+                assert(strstr(body, "\"diagnostics\":{\"refreshSupport\":true}"));
+                snprintf(reply, sizeof(reply),
+                         "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
+                         "{\"diagnosticProvider\":{\"identifier\":\"test\","
+                         "\"workspaceDiagnostics\":true}}}}", id);
+            } else if (no_highlight) {
                 snprintf(reply, sizeof(reply),
                          "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"capabilities\":"
                          "{\"textDocumentSync\":{\"change\":2}}}}",
@@ -124,6 +132,33 @@ static int fake_lsp_server(int argc, char **argv)
                          "\"documentHighlightProvider\":true}}}",
                          id);
             }
+            write_frame(stdout, reply);
+        } else if (workspace && json_method_is(body, "initialized")) {
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"scope\",\"method\":\"workspace/configuration\","
+                        "\"params\":{\"items\":[{\"section\":\"ty\"},{\"section\":\"unrelated\"}]}}");
+        } else if (workspace && strstr(body, "\"id\":\"scope\"")) {
+            assert(strstr(body, "\"result\":[{\"diagnosticMode\":\"workspace\"},null]"));
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"refresh\","
+                        "\"method\":\"workspace/diagnostic/refresh\"}");
+        } else if (json_method_is(body, "workspace/diagnostic")) {
+            long long id = json_request_id(body);
+            char reply[1024];
+            assert(strstr(body, "\"identifier\":\"test\""));
+            assert(strstr(body, "\"previousResultIds\":[]"));
+            snprintf(reply, sizeof(reply), "\"partialResultToken\":%lld", id);
+            assert(strstr(body, reply));
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\","
+                        "\"params\":{\"token\":\"unknown\",\"value\":{\"items\":[]}}}");
+            snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":%lld,"
+                "\"value\":{\"items\":[{\"kind\":\"full\",\"uri\":\"file:///project/first.c\","
+                "\"version\":null,\"items\":[{\"message\":\"first\",\"code\":430,"
+                "\"range\":{\"start\":{\"character\":4,\"line\":6}}}]}]}}}", id);
+            write_frame(stdout, reply);
+            snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"items\":["
+                "{\"kind\":\"full\",\"uri\":\"file:///project/open.c\",\"version\":0,\"items\":[]},"
+                "{\"kind\":\"full\",\"uri\":\"file:///project/second.c\",\"version\":null,\"items\":[]}]}}", id);
             write_frame(stdout, reply);
         } else if (json_method_is(body, "textDocument/didChange")) {
             if (log_path && !strcmp(log_path, "--echo-change")) {
@@ -248,6 +283,67 @@ static void on_init(const wsap_lsp_response *resp, void *ud)
     assert(resp && !resp->has_error);
     assert(resp->kind == WSAP_LSP_REQ_INITIALIZE);
     (*calls)++;
+}
+
+struct workspace_fixture {
+    wsap_lsp_client *client;
+    int refreshes, reports, done;
+    int64_t id;
+};
+
+static void on_workspace_report(const char *uri, const wsap_lsp_diagnostic *items, size_t n, void *data)
+{
+    struct workspace_fixture *fixture = data;
+    assert(wsap_lsp_diagnostic_batch(fixture->client) == (uint64_t)fixture->id);
+    if (fixture->reports++ == 0) {
+        assert(!strcmp(uri, "file:///project/first.c") && n == 1);
+        assert(!strcmp(items[0].message, "first") && !strcmp(items[0].code, "430"));
+        assert(items[0].range.start.line == 6 && items[0].range.start.character == 4);
+    } else {
+        assert(!strcmp(uri, "file:///project/second.c") && !n);
+    }
+}
+
+static void on_refresh(void *data)
+{
+    ((struct workspace_fixture *)data)->refreshes++;
+}
+
+static void on_workspace_done(const wsap_lsp_response *response, void *data)
+{
+    struct workspace_fixture *fixture = data;
+    assert(response->kind == WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC);
+    assert(response->id == fixture->id && !response->has_error && !response->raw_result_json);
+    assert(!wsap_lsp_diagnostic_batch(fixture->client));
+    fixture->done++;
+}
+
+static void test_workspace_diagnostics(const char *self, const char *root)
+{
+    const char *args[] = {"--fake-lsp", "none", "workspace"};
+    struct workspace_fixture f = {0};
+    wsap_lsp_callbacks callbacks = {
+        .on_diagnostics = on_workspace_report, .on_workspace_refresh = on_refresh, .user_data = &f,
+    };
+    assert(wsap_lsp_start(self, args, 3, root, &callbacks, &f.client));
+    assert(!wsap_lsp_supports_workspace_diagnostics(f.client));
+    assert(wsap_lsp_check_workspace(f.client, on_workspace_done, &f) < 0);
+    int ready = 0;
+    assert(wsap_lsp_initialize(f.client, on_init, &ready) > 0);
+    pump_until(f.client, &ready);
+    assert(wsap_lsp_supports_workspace_diagnostics(f.client));
+    assert(wsap_lsp_initialized(f.client));
+    pump_until(f.client, &f.refreshes);
+    assert(wsap_lsp_did_open(f.client, "file:///project/open.c", "c", "int x;"));
+    int64_t first = wsap_lsp_check_workspace(f.client, on_workspace_done, &f);
+    assert(first > 0 && wsap_lsp_check_workspace(f.client, NULL, NULL) < 0);
+    assert(wsap_lsp_cancel_workspace(f.client));
+    assert(!wsap_lsp_cancel_workspace(f.client));
+    f.id = wsap_lsp_check_workspace(f.client, on_workspace_done, &f);
+    assert(f.id > first);
+    pump_until(f.client, &f.done);
+    assert(f.reports == 2 && f.refreshes == 1 && f.done == 1);
+    wsap_lsp_destroy(f.client);
 }
 
 struct highlight_result {
@@ -872,6 +968,7 @@ int main(int argc, char **argv)
     test_editor_text_sync(self_exe, root);
     test_document_highlight_request(self_exe, root, change_log, true);
     test_document_highlight_request(self_exe, root, change_log, false);
+    test_workspace_diagnostics(self_exe, root);
     test_markup_contents(self_exe, root);
     test_code_action_context(self_exe, root);
     test_watched_files(self_exe, root, change_log);

@@ -84,6 +84,10 @@ struct wsap_lsp_client {
     int text_sync_kind; /* LSP TextDocumentSyncKind: 0=none, 1=full, 2=incremental. */
     bool document_highlight_supported;
     bool prepare_rename_supported;
+    bool workspace_supported, workspace_incomplete;
+    char *diagnostic_identifier;
+    int64_t workspace_request;
+    uint64_t diagnostic_batch;
     char *root_path;
     char *root_uri;
     wsap_lsp_callbacks callbacks;
@@ -1021,6 +1025,7 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
         break;
     case WSAP_LSP_REQ_INITIALIZE:
     case WSAP_LSP_REQ_SHUTDOWN:
+    case WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC:
         break;
     }
 }
@@ -1035,6 +1040,10 @@ static void parse_initialize_capabilities(wsap_lsp_client *client,
     yyjson_val *caps = yyjson_obj_get(result, "capabilities");
     if (!yyjson_is_obj(caps))
         return;
+    yyjson_val *provider = yyjson_obj_get(caps, "diagnosticProvider");
+    client->workspace_supported = yyjson_is_true(yyjson_obj_get(provider, "workspaceDiagnostics"));
+    free(client->diagnostic_identifier);
+    client->diagnostic_identifier = dup_json_str(yyjson_obj_get(provider, "identifier"));
     yyjson_val *sync = yyjson_obj_get(caps, "textDocumentSync");
     if (yyjson_is_int(sync)) {
         int kind = (int)yyjson_get_int(sync);
@@ -1194,6 +1203,123 @@ static bool watches_file(const wsap_lsp_client *client, const wsap_lsp_file_even
     return false;
 }
 
+bool wsap_lsp_supports_workspace_diagnostics(const wsap_lsp_client *client)
+{
+    return client && client->workspace_supported;
+}
+
+uint64_t wsap_lsp_diagnostic_batch(const wsap_lsp_client *client)
+{
+    return client ? client->diagnostic_batch : 0;
+}
+
+int64_t wsap_lsp_check_workspace(wsap_lsp_client *client, wsap_lsp_response_cb cb, void *data)
+{
+    if (!wsap_lsp_supports_workspace_diagnostics(client) || client->workspace_request ||
+        !client->callbacks.on_diagnostics) return -1;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) return -1;
+    yyjson_mut_val *params = yyjson_mut_obj(doc);
+    if (client->diagnostic_identifier)
+        yyjson_mut_obj_add_str(doc, params, "identifier", client->diagnostic_identifier);
+    yyjson_mut_obj_add_arr(doc, params, "previousResultIds");
+    yyjson_mut_obj_add_int(doc, params, "partialResultToken", client->next_id);
+    int64_t id = send_request(client, "workspace/diagnostic", WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC,
+                              doc, params, cb, data);
+    if (id > 0) {
+        client->workspace_request = id;
+        client->workspace_incomplete = false;
+    }
+    return id;
+}
+
+bool wsap_lsp_cancel_workspace(wsap_lsp_client *client)
+{
+    int64_t id = client ? client->workspace_request : 0;
+    if (!id) return false;
+    client->workspace_request = 0;
+    for (size_t i = 0; i < client->pending_count; ++i) {
+        if (client->pending[i].id != id) continue;
+        client->pending[i] = client->pending[--client->pending_count];
+        break;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc) {
+        yyjson_mut_val *params = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, params, "id", id);
+        send_notification(client, "$/cancelRequest", doc, params);
+    }
+    return true;
+}
+
+static bool deliver_report(wsap_lsp_client *client, const char *uri, yyjson_val *items, uint64_t batch)
+{
+    if (!uri || !yyjson_is_arr(items)) return false;
+    size_t n = yyjson_arr_size(items);
+    /* Borrow strings from the parsed message. Only numeric codes need storage. */
+    if (n > SIZE_MAX / (sizeof(wsap_lsp_diagnostic) + 24u)) return false;
+    wsap_lsp_diagnostic *diags = n ? malloc(n * (sizeof(*diags) + 24u)) : NULL;
+    if (n && !diags) return false;
+    char *codes = n ? (char *)(diags + n) : NULL;
+    size_t i, max, count = 0;
+    yyjson_val *dv;
+    yyjson_arr_foreach(items, i, max, dv) {
+        if (!yyjson_is_obj(dv)) continue;
+        yyjson_val *sev = yyjson_obj_get(dv, "severity");
+        yyjson_val *code = yyjson_obj_get(dv, "code");
+        const char *rule = yyjson_get_str(code);
+        if (yyjson_is_int(code)) {
+            snprintf(codes, 24, "%lld", (long long)yyjson_get_sint(code));
+            rule = codes;
+            codes += 24;
+        }
+        diags[count++] = (wsap_lsp_diagnostic){
+            .range = parse_range(yyjson_obj_get(dv, "range")),
+            .severity = yyjson_is_int(sev) ? (int)yyjson_get_int(sev) : 1,
+            .code = rule,
+            .code_url = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(dv, "codeDescription"), "href")),
+            .source = yyjson_get_str(yyjson_obj_get(dv, "source")),
+            .message = yyjson_get_str(yyjson_obj_get(dv, "message")),
+        };
+    }
+    client->diagnostic_batch = batch;
+    client->callbacks.on_diagnostics(uri, diags, count, client->callbacks.user_data);
+    client->diagnostic_batch = 0;
+    free(diags);
+    return true;
+}
+
+static void workspace_reports(wsap_lsp_client *client, yyjson_val *result)
+{
+    int64_t id = client->workspace_request;
+    yyjson_val *items = yyjson_obj_get(result, "items");
+    if (!yyjson_is_arr(items)) client->workspace_incomplete = true;
+    size_t i, max;
+    yyjson_val *file;
+    yyjson_arr_foreach(items, i, max, file) {
+        if (client->destroy_pending || client->workspace_request != id) return;
+        const char *uri = yyjson_get_str(yyjson_obj_get(file, "uri"));
+        const char *kind = yyjson_get_str(yyjson_obj_get(file, "kind"));
+        if (!uri || !kind || strcmp(kind, "full")) {
+            /* Without previousResultIds the server must return complete reports. */
+            client->workspace_incomplete = true;
+            continue;
+        }
+        yyjson_val *version = yyjson_obj_get(file, "version");
+        const open_doc *tracked = doc_find(client, uri);
+        if (tracked) {
+            /* A direct publication wins over a workspace response for the same
+             * revision. Its private fields can be required by code actions. */
+            if (tracked->diagnostics || !yyjson_is_int(version) ||
+                yyjson_get_sint(version) != tracked->version) continue;
+        } else if (yyjson_is_int(version)) {
+            continue;
+        }
+        if (!deliver_report(client, uri, yyjson_obj_get(file, "items"), (uint64_t)id))
+            client->workspace_incomplete = true;
+    }
+}
+
 static void dispatch_message(wsap_lsp_client *client, const char *json, size_t len)
 {
     yyjson_doc *doc = yyjson_read(json, len, 0);
@@ -1231,7 +1357,18 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                     ? yyjson_obj_get(params, "items") : NULL;
                 size_t n = yyjson_is_arr(items) ? yyjson_arr_size(items) : 0u;
                 for (size_t i = 0u; i < n; i++) {
-                    yyjson_mut_arr_add_null(reply, arr);
+                    yyjson_val *item = yyjson_arr_get(items, i);
+                    const char *section = yyjson_get_str(yyjson_obj_get(item, "section"));
+                    /* ty waits for a workspace pull only in workspace mode. Leave
+                     * document diagnostics on the publication channel. */
+                    if (client->callbacks.on_workspace_refresh && client->workspace_supported &&
+                        section && !strcmp(section, "ty")) {
+                        yyjson_mut_val *config = yyjson_mut_obj(reply);
+                        yyjson_mut_obj_add_str(reply, config, "diagnosticMode", "workspace");
+                        yyjson_mut_arr_add_val(arr, config);
+                    } else {
+                        yyjson_mut_arr_add_null(reply, arr);
+                    }
                 }
                 yyjson_mut_obj_add_val(reply, rr, "result", arr);
             } else {
@@ -1245,6 +1382,8 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
             (void)send_json_doc(client, reply);
             yyjson_mut_doc_free(reply);
         }
+        if (!strcmp(method, "workspace/diagnostic/refresh") && client->callbacks.on_workspace_refresh)
+            client->callbacks.on_workspace_refresh(client->callbacks.user_data);
         yyjson_doc_free(doc);
         return;
     }
@@ -1264,45 +1403,10 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                     return;
                 }
             }
-            yyjson_val *darr = yyjson_obj_get(params, "diagnostics");
-            size_t n = yyjson_is_arr(darr) ? yyjson_arr_size(darr) : 0;
-            wsap_lsp_diagnostic *diags = n ? calloc(n, sizeof(*diags)) : NULL;
-            size_t count = 0;
-            if (diags && yyjson_is_arr(darr)) {
-                size_t i, max;
-                yyjson_val *dv;
-                yyjson_arr_foreach(darr, i, max, dv) {
-                    if (!yyjson_is_obj(dv))
-                        continue;
-                    wsap_lsp_diagnostic *d = &diags[count++];
-                    d->range = parse_range(yyjson_obj_get(dv, "range"));
-                    yyjson_val *sev = yyjson_obj_get(dv, "severity");
-                    if (yyjson_is_int(sev))
-                        d->severity = (int)yyjson_get_int(sev);
-                    yyjson_val *code = yyjson_obj_get(dv, "code");
-                    if (yyjson_is_str(code)) {
-                        d->code = dup_str(yyjson_get_str(code));
-                    } else if (yyjson_is_int(code)) {
-                        char buf[32];
-                        snprintf(buf, sizeof(buf), "%lld", (long long)yyjson_get_sint(code));
-                        d->code = dup_str(buf);
-                    }
-                    d->code_url = dup_json_str(yyjson_obj_get(
-                        yyjson_obj_get(dv, "codeDescription"), "href"));
-                    d->source = dup_json_str(yyjson_obj_get(dv, "source"));
-                    d->message = dup_json_str(yyjson_obj_get(dv, "message"));
-                }
+            if (!deliver_report(client, uri, yyjson_obj_get(params, "diagnostics"), 0)) {
+                yyjson_doc_free(doc);
+                return;
             }
-            if (uri)
-                client->callbacks.on_diagnostics(uri, diags, count,
-                                                 client->callbacks.user_data);
-            for (size_t i = 0; i < count; i++) {
-                free(diags[i].code);
-                free(diags[i].code_url);
-                free(diags[i].source);
-                free(diags[i].message);
-            }
-            free(diags);
             /* The callback can open or close documents, so look up the document now. */
             open_doc *published = uri ? doc_find(client, uri) : NULL;
             if (published) {
@@ -1310,6 +1414,10 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                 published->diagnostics = doc;
                 return;
             }
+        } else if (!strcmp(method, "$/progress") && client->workspace_request) {
+            yyjson_val *token = yyjson_obj_get(params, "token");
+            if (yyjson_is_int(token) && yyjson_get_sint(token) == client->workspace_request)
+                workspace_reports(client, yyjson_obj_get(params, "value"));
         } else if ((strcmp(method, "window/logMessage") == 0 ||
                     strcmp(method, "window/showMessage") == 0) &&
                    client->callbacks.on_message && yyjson_is_obj(params)) {
@@ -1351,7 +1459,23 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                 yyjson_val *res = yyjson_obj_get(root, "result");
                 if (req.kind == WSAP_LSP_REQ_INITIALIZE)
                     parse_initialize_capabilities(client, res);
-                populate_response(&resp, res);
+                if (req.kind == WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC) {
+                    workspace_reports(client, res);
+                    if (client->workspace_incomplete) {
+                        resp.has_error = true;
+                        resp.error_message = dup_str("Incomplete workspace diagnostics");
+                    }
+                } else {
+                    populate_response(&resp, res);
+                }
+            }
+            if (req.kind == WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC) {
+                if (client->workspace_request != id || client->destroy_pending) {
+                    free_response(&resp);
+                    yyjson_doc_free(doc);
+                    return;
+                }
+                client->workspace_request = 0;
             }
             if (req.cb)
                 req.cb(&resp, req.user_data);
@@ -1808,6 +1932,7 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
     }
     wsap_process_stop(&client->child, 500);
     free(client->version);
+    free(client->diagnostic_identifier);
     free(client->root_path);
     free(client->root_uri);
     free(client->in_buf.data);
@@ -2140,6 +2265,11 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_obj_add_bool(mdoc, files, "dynamicRegistration", true);
     yyjson_mut_val *workspace = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_val(mdoc, workspace, "didChangeWatchedFiles", files);
+    if (client->callbacks.on_workspace_refresh) {
+        yyjson_mut_obj_add_bool(mdoc, workspace, "configuration", true);
+        yyjson_mut_val *diags = yyjson_mut_obj_add_obj(mdoc, workspace, "diagnostics");
+        yyjson_mut_obj_add_bool(mdoc, diags, "refreshSupport", true);
+    }
     yyjson_mut_obj_add_val(mdoc, caps, "workspace", workspace);
     yyjson_mut_obj_add_val(mdoc, params, "capabilities", caps);
 

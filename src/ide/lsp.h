@@ -32,6 +32,7 @@ typedef enum wsap_lsp_request_kind {
     WSAP_LSP_REQ_CALL_HIERARCHY_OUTGOING,
     WSAP_LSP_REQ_INLAY_HINT,
     WSAP_LSP_REQ_FOLDING_RANGE,
+    WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC,
     WSAP_LSP_REQ_SHUTDOWN,
 } wsap_lsp_request_kind;
 
@@ -47,14 +48,14 @@ typedef struct wsap_lsp_range {
     wsap_lsp_position end;
 } wsap_lsp_range;
 
-/* One diagnostic emitted by textDocument/publishDiagnostics. */
+/* One diagnostic from a publication or a workspace response. */
 typedef struct wsap_lsp_diagnostic {
     wsap_lsp_range range;
     int severity;
-    char *code;
-    char *code_url; /* Description of code, or NULL. */
-    char *source;
-    char *message;
+    const char *code;
+    const char *code_url; /* Description of code, or NULL. */
+    const char *source;
+    const char *message;
 } wsap_lsp_diagnostic;
 
 /* One URI and range target returned by navigation requests. */
@@ -234,7 +235,7 @@ typedef struct wsap_lsp_response {
 typedef void (*wsap_lsp_response_cb)(const wsap_lsp_response *response,
                                      void *user_data);
 
-/* Callback invoked on textDocument/publishDiagnostics notifications. All
+/* Receives a file report from a notification or workspace request. All
  * arrays and strings are valid only for the duration of the call. */
 typedef void (*wsap_lsp_diagnostics_cb)(const char *uri,
                                         const wsap_lsp_diagnostic *diagnostics,
@@ -250,6 +251,8 @@ typedef struct wsap_lsp_callbacks {
     wsap_lsp_message_cb on_message;
     wsap_lsp_response_cb on_response;
     void *user_data;
+    /* Requests a new diagnostic pull after the server invalidates its results. */
+    void (*on_workspace_refresh)(void *user_data);
 } wsap_lsp_callbacks;
 
 /* Opaque handle for one running LSP server subprocess and JSON-RPC session. */
@@ -346,6 +349,21 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
 /* Sends the LSP initialized notification after receiving the initialize
  * response. Returns true when queued. */
 bool wsap_lsp_initialized(wsap_lsp_client *client);
+
+/* Returns true when the server offers workspace diagnostic requests. */
+bool wsap_lsp_supports_workspace_diagnostics(const wsap_lsp_client *client);
+
+/* Requests a fresh workspace report and streams per-file results through
+ * on_diagnostics. Calls cb on completion. Returns the request ID or -1 if
+ * unsupported, already running, or unable to send the request. */
+int64_t wsap_lsp_check_workspace(wsap_lsp_client *client, wsap_lsp_response_cb cb, void *data);
+
+/* Returns the workspace request ID during its file callbacks, otherwise zero. */
+uint64_t wsap_lsp_diagnostic_batch(const wsap_lsp_client *client);
+
+/* Discards any remaining file reports and the completion callback of the current
+ * workspace request. Returns false if there was no request to cancel. */
+bool wsap_lsp_cancel_workspace(wsap_lsp_client *client);
 
 struct editor_text;
 
