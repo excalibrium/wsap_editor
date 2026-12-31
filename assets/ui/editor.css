@@ -237,8 +237,8 @@
 .ide-prob-loc { color: var(--muted); padding-right: 4px; }
 .ide-diag-code { color: var(--muted); background: var(--panel); padding: 4px 8px; border-radius: 4px; font-family: var(--buffer-family); }
 .ide-statusbar { flex-direction: row; align-items: center; width: grow; min-height: 24px; padding: 0 6px; gap: 4px; background: var(--panel); border-color: var(--border); border-top-width: 1px; color: var(--muted); overflow: hidden; }
-.ide-status-left { flex-direction: row; align-items: center; gap: 8px; color: var(--muted); padding: 0 2px; cursor: hand; min-width: 120px; }
-.ide-status-branch-slot { max-width: 240px; min-width: 68px; min-height: 22px; overflow: clip; margin-right: 6px; }
+.ide-status-left { flex-direction: row; align-items: center; gap: 8px; color: var(--muted); padding: 0 2px; cursor: hand; min-width: 0; overflow: clip; }
+.ide-status-branch-slot { max-width: 240px; min-width: 0; min-height: 22px; overflow: clip; margin-right: 6px; }
 .ide-status-branch { min-width: 0; flex-shrink: 1; }
 .ide-status-message { min-width: 0; flex-shrink: 1; }
 .ide-status-count { flex-shrink: 0; margin-right: 5px; }
@@ -353,6 +353,8 @@
 .ide-review-dialog .ide-section-title { color: var(--fg); font-size: 16px; padding: 2px 0; }
 .ide-review-dialog .ide-picker-label { color: var(--muted); padding-bottom: 4px; }
 .ide-empty-state { flex-direction: column; align-items: center; justify-content: center; width: grow; height: grow; gap: 10px; color: var(--muted); }
+.ide-empty-text { align-items: stretch; }
+.ide-empty-label { padding: 0 12px; }
 .ide-form-row { flex-direction: row; align-items: center; width: grow; padding: 4px 12px; gap: 10px; }
 .ide-welcome { overflow-y: auto; padding: 16px; gap: 14px; }
 .ide-welcome-title { font-size: 21px; color: var(--fg); flex-shrink: 0; }

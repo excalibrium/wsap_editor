@@ -1146,6 +1146,129 @@ static void test_empty_pane_opaque_background(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_narrow_statusbar_layout(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    wsap_ide_build_ui(&ide);
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "narrow.c");
+    test_write_string(path, "int main(void) { return 0; }\n");
+    wsap_ide_open_folder(&ide, root);
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    snprintf(ide.last_status_msg, sizeof(ide.last_status_msg),
+             "Long diagnostic status message for narrow width clipping");
+    wsap_ide_update_statusbar(&ide);
+    ide.status_has_lsp = true;
+
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_surface surface;
+    wui_tk_css_sheet sheet = {0};
+    mount_workspace(&ide, &surface, &sheet, 1.0f);
+    wui_tk_surface_set_fonts(&surface, fonts);
+
+    const int widths[] = { 1280, 390, 320, 1280 };
+    for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        int w = widths[i];
+        wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, w, true);
+        wui_tk_surface_resize(&surface, (wui_tk_vec2i){ w, 700 });
+        wui_tk_surface_prepare(&surface);
+        wui_tk_rect2i left = wui_tk_widget_bounds(ide.status_left);
+        wui_tk_rect2i term = wui_tk_widget_bounds(ide.status_term_btn);
+        wui_tk_rect2i pos = wui_tk_widget_bounds(ide.status_pos_btn);
+        assert(left.x >= 0 && left.width > 0);
+        assert(term.width > 0 && pos.width > 0);
+        assert(left.x + left.width <= term.x);
+        assert(term.x + term.width <= pos.x);
+        assert(pos.x + pos.width <= w);
+        if (w == 390 || w == 320) {
+            assert(wui_tk_widget_is_hidden(ide.status_wrap_btn));
+            assert(wui_tk_widget_is_hidden(ide.status_enc_btn));
+            assert(wui_tk_widget_is_hidden(ide.status_eol_btn));
+            assert(wui_tk_widget_is_hidden(ide.status_indent_btn));
+            assert(wui_tk_widget_is_hidden(ide.status_lsp_btn));
+            assert(wui_tk_widget_is_hidden(ide.status_lang_btn));
+            assert(wui_tk_widget_is_hidden(ide.status_vim_btn));
+        } else {
+            assert(!wui_tk_widget_is_hidden(ide.status_wrap_btn));
+            assert(!wui_tk_widget_is_hidden(ide.status_enc_btn));
+            assert(!wui_tk_widget_is_hidden(ide.status_eol_btn));
+            assert(!wui_tk_widget_is_hidden(ide.status_indent_btn));
+            assert(!wui_tk_widget_is_hidden(ide.status_lsp_btn));
+            assert(!wui_tk_widget_is_hidden(ide.status_lang_btn));
+            assert(!wui_tk_widget_is_hidden(ide.status_vim_btn));
+        }
+    }
+
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wsap_ide_destroy(&ide);
+}
+
+static wui_tk_widget *find_label_with_text(wui_tk_widget *root, const char *needle)
+{
+    if (!root) return NULL;
+    if (root->ops && root->ops->name && !strcmp(root->ops->name, "label")) {
+        wui_tk_str t = wui_tk_widget_text(root);
+        if (t.data && t.len == strlen(needle) && !memcmp(t.data, needle, t.len)) return root;
+    }
+    for (wui_tk_widget *c = root->first_child; c; c = c->next_sibling) {
+        wui_tk_widget *hit = find_label_with_text(c, needle);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+
+static void test_dock_empty_state_after_animation(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.left_dock_open = false;
+    ide.settings.right_dock_open = false;
+    ide.settings.bottom_dock_open = false;
+    ide.settings.right_dock_width = 300;
+    wsap_ide_build_ui(&ide);
+    assert(ide.dock_right_body && ide.dock_right_body->impl.style_class &&
+           !strcmp(ide.dock_right_body->impl.style_class, "ide-pane-content"));
+
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_surface surface;
+    wui_tk_css_sheet sheet = {0};
+    mount_workspace(&ide, &surface, &sheet, 1.0f);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){ 1280, 800 });
+    wui_tk_surface_prepare(&surface);
+    (void)wsap_ide_tick_dock_anims(&ide, 100u);
+    wui_tk_surface_prepare(&surface);
+
+    /* Open the right dock and force its initial animation frame at zero width. */
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_WORKSPACE_TOGGLE_RIGHT_DOCK, NULL));
+    assert(ide.settings.right_dock_open);
+    (void)wsap_ide_tick_dock_anims(&ide, 200u);
+    ide.dock_anim_progress[WSAP_DOCK_RIGHT] = 0.0f;
+    ide.dock_anim_active[WSAP_DOCK_RIGHT] = true;
+    wui_tk_widget_invalidate_flags(ide.dock_right->parent, WUI_TK_WIDGET_INVALIDATE_LAYOUT);
+    wui_tk_surface_prepare(&surface);
+
+    /* Complete the slide-in animation without resizing the window. */
+    (void)wsap_ide_tick_dock_anims(&ide, 1000u);
+    wui_tk_surface_prepare(&surface);
+    wui_tk_widget *lbl = find_label_with_text(ide.dock_right, "No diagnostics");
+    assert(lbl != NULL);
+    wui_tk_rect2i b = wui_tk_widget_bounds(lbl);
+    assert(b.width >= 60 && b.height > 0 && b.height <= 40);
+
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wsap_ide_destroy(&ide);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1212,6 +1335,8 @@ int main(void)
     test_live_dock_settings();
     test_dock_tab_visibility();
     test_dock_drop_geometry();
+    test_narrow_statusbar_layout(root);
+    test_dock_empty_state_after_animation();
     test_temp_dir_remove(root);
     return 0;
 }
