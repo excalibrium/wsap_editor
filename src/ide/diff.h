@@ -66,6 +66,7 @@ struct wsap_diff_file {
     enum wsap_diff_omission omission;
     bool untracked;
     uint32_t modes[2]; /* Git file modes. Zero when that side does not exist. */
+    uint64_t content_hash[2]; /* Original bytes of an editable Git diff, before decoding. */
     struct wsap_diff_side sides[2]; /* Old side, then new side. */
     struct wsap_diff_block *blocks;
     size_t block_count;
@@ -74,6 +75,16 @@ struct wsap_diff_file {
     size_t deletions;
     size_t additions;
 };
+
+/* Half-open ranges of zero-based source lines. A split selection pairs
+ * corresponding lines of a replacement. A unified selection keeps them independent. */
+struct wsap_diff_lines {
+    uint32_t start[2], count[2];
+    bool paired;
+};
+
+/* Returns true for changes to regular text files that can be staged by line. */
+bool wsap_diff_file_can_stage_lines(const struct wsap_diff_file *file);
 
 /* Commit metadata shown above its files. */
 struct wsap_diff_commit {

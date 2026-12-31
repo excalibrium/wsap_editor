@@ -114,6 +114,15 @@ const char *wsap_diff_side_line(const struct wsap_diff_side *side, uint32_t line
     return start;
 }
 
+bool wsap_diff_file_can_stage_lines(const struct wsap_diff_file *file)
+{
+    if (!file || !file->block_count || file->omission != WSAP_DIFF_SHOWN ||
+        file->status > WSAP_DIFF_FILE_DELETED) return false;
+    for (int i = 0; i < 2; ++i)
+        if (file->modes[i] && (file->modes[i] & 0170000u) != 0100000u) return false;
+    return true;
+}
+
 bool wsap_diff_side_unterminated(const struct wsap_diff_side *side)
 {
     return side->length && side->text[side->length - 1] != '\n';

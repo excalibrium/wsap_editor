@@ -146,6 +146,112 @@ static void test_file_history(const char *root)
     wsap_git_close(repo);
 }
 
+static void expect_index(const char *dir, const char *entry, const char *expected)
+{
+    char *args[] = {"git", "show", (char *)entry, NULL};
+    struct wsap_spawn spec = {.cwd = dir, .argv = args};
+    char *out = NULL;
+    size_t n;
+    int code;
+    assert(wsap_capture_cmd(spec, NULL, 0, 65536, &out, &n, NULL, &code));
+    if (expected && (!out || strcmp(out, expected)))
+        fprintf(stderr, "Expected %s [%s], got [%s]\n", entry, expected, out ? out : "(missing)");
+    if (expected) assert(code == 0 && n == strlen(expected) && !memcmp(out, expected, n));
+    else assert(code != 0);
+    free(out);
+}
+
+static void select_lines(wsap_git *repo, bool staged, struct wsap_diff_lines lines)
+{
+    struct wsap_diff diff;
+    assert(wsap_git_load_file_diff(repo, "file name.txt", staged, &diff) == WSAP_GIT_OK);
+    assert(diff.file_count == 1 && wsap_diff_file_can_stage_lines(diff.files));
+    wsap_git_err err = wsap_git_apply_lines(repo, diff.files, staged, &lines);
+    if (err) fprintf(stderr, "Apply lines failed %d (%s)\n", err, wsap_git_last_error(repo));
+    assert(!err);
+    wsap_diff_clear(&diff);
+}
+
+static void test_line_staging(const char *root)
+{
+    char dir[PATH_MAX], file[PATH_MAX], other[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "line selection");
+    test_path_join(file, sizeof(file), dir, "file name.txt");
+    test_path_join(other, sizeof(other), dir, "extra");
+    test_mkdir_p(dir);
+    test_git_init(dir);
+    wsap_git *repo = NULL;
+    assert(wsap_git_open(dir, &repo) == WSAP_GIT_OK);
+    const char *entry = ":file name.txt";
+    const char *base = "start\r\nA\r\nB\r\nC\r\nend";
+    const char *edited = "start\r\nX\r\nY\r\nZ\r\nend";
+    test_write_string(file, base);
+    select_lines(repo, false, (struct wsap_diff_lines){.start = {0, 1}, .count = {0, 2}});
+    expect_index(dir, entry, "A\r\nB\r\n");
+    select_lines(repo, true, (struct wsap_diff_lines){.count = {0, 1}});
+    expect_index(dir, entry, "B\r\n");
+    select_lines(repo, true, (struct wsap_diff_lines){.count = {0, 1}});
+    expect_index(dir, entry, NULL);
+
+    assert(wsap_git_stage_file(repo, "file name.txt") == WSAP_GIT_OK);
+    test_run_tool(dir, (const char *const[]){"git", "commit", "-qm", "Initial", NULL});
+    assert(wsap_git_stage_range(repo, "file name.txt", 1, 3) == WSAP_GIT_ERR_NOT_FOUND);
+    test_write_string(file, edited);
+    test_write_string(other, "keep me");
+    test_run_tool(dir, (const char *const[]){"git", "add", "extra", NULL});
+    struct wsap_diff_lines middle = {.start = {2, 2}, .count = {1, 1}, .paired = true};
+    select_lines(repo, false, middle);
+    expect_index(dir, entry, "start\r\nA\r\nY\r\nC\r\nend");
+    select_lines(repo, true, middle);
+    expect_index(dir, entry, base);
+    assert(wsap_git_stage_range(repo, "file name.txt", 3, 3) == WSAP_GIT_OK);
+    expect_index(dir, entry, "start\r\nA\r\nY\r\nC\r\nend");
+    select_lines(repo, true, middle);
+    select_lines(repo, false, (struct wsap_diff_lines){.start = {2, 0}, .count = {1, 0}});
+    expect_index(dir, entry, "start\r\nA\r\nC\r\nend");
+    select_lines(repo, true, (struct wsap_diff_lines){.start = {2, 0}, .count = {1, 0}});
+    expect_index(dir, entry, base);
+    select_lines(repo, false, (struct wsap_diff_lines){.start = {0, 2}, .count = {0, 1}});
+    expect_index(dir, entry, "start\r\nA\r\nB\r\nC\r\nY\r\nend");
+    select_lines(repo, true, (struct wsap_diff_lines){.start = {0, 4}, .count = {0, 1}});
+    expect_index(dir, entry, base);
+    expect_index(dir, ":extra", "keep me");
+    char *disk = read_file(file);
+    assert(!strcmp(disk, edited));
+    free(disk);
+
+    struct wsap_diff diff;
+    assert(wsap_git_load_file_diff(repo, "file name.txt", false, &diff) == WSAP_GIT_OK && diff.file_count == 1);
+    struct wsap_diff_lines context = {.count = {1, 1}};
+    assert(wsap_git_apply_lines(repo, diff.files, false, &context) == WSAP_GIT_ERR_NOT_FOUND);
+    test_write_string(file, "start\r\nX\r\nW\r\nZ\r\nend");
+    assert(wsap_git_apply_lines(repo, diff.files, false, &middle) == WSAP_GIT_ERR_INVALID);
+    expect_index(dir, entry, base);
+    test_run_tool(dir, (const char *const[]){"git", "add", "file name.txt", NULL});
+    test_write_string(file, edited);
+    assert(wsap_git_apply_lines(repo, diff.files, false, &middle) == WSAP_GIT_ERR_INVALID);
+    expect_index(dir, entry, "start\r\nX\r\nW\r\nZ\r\nend");
+    wsap_diff_clear(&diff);
+    assert(wsap_git_unstage_file(repo, "file name.txt") == WSAP_GIT_OK);
+
+    /* Preserve original bytes even when the displayed text requires decoding. */
+    test_write_string(file, "start\r\nA\r\ncaf\xe9\r\nC\r\nlast");
+    select_lines(repo, false, middle);
+    expect_index(dir, entry, "start\r\nA\r\ncaf\xe9\r\nC\r\nend");
+    select_lines(repo, false, (struct wsap_diff_lines){.start = {4, 4}, .count = {1, 1}, .paired = true});
+    expect_index(dir, entry, "start\r\nA\r\ncaf\xe9\r\nC\r\nlast");
+    assert(wsap_git_unstage_file(repo, "file name.txt") == WSAP_GIT_OK);
+    assert(!unlink(file));
+    select_lines(repo, false, (struct wsap_diff_lines){.start = {1, 0}, .count = {2, 0}});
+    expect_index(dir, entry, "start\r\nC\r\nend");
+    select_lines(repo, false, (struct wsap_diff_lines){.count = {3, 0}});
+    expect_index(dir, entry, NULL);
+    select_lines(repo, true, (struct wsap_diff_lines){.start = {2, 0}, .count = {2, 0}});
+    expect_index(dir, entry, "B\r\nC\r\n");
+    assert(access(file, F_OK) < 0);
+    wsap_git_close(repo);
+}
+
 static void test_file_diff(const char *root)
 {
     char dir[PATH_MAX], file[PATH_MAX];
@@ -246,6 +352,7 @@ int main(void)
 {
 #ifndef WSAP_HAS_LIBGIT2
     assert(wsap_git_init() == WSAP_GIT_ERR_UNSUPPORTED);
+    assert(wsap_git_apply_lines(NULL, NULL, false, NULL) == WSAP_GIT_ERR_UNSUPPORTED);
     assert(wsap_git_read_history(NULL, NULL, 1, NULL, NULL) == WSAP_GIT_ERR_UNSUPPORTED);
     printf("PASS: git stub test (libgit2 disabled)\n");
     return 0;
@@ -560,6 +667,7 @@ int main(void)
 
     test_file_history(root);
     test_file_diff(root);
+    test_line_staging(root);
 
     wsap_git_close(repo);
     wsap_git_shutdown();

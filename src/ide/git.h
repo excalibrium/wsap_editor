@@ -200,10 +200,14 @@ wsap_git_err wsap_git_stage_all(wsap_git *repo);
  * unborn branch, without modifying the working tree. */
 wsap_git_err wsap_git_unstage_all(wsap_git *repo);
 
-/* Stages only diff lines overlapping the inclusive 1-based range
- * [start_line, end_line] in path into the index. Attempts libgit2 patch
- * application first and falls back to `git apply --cached --unidiff-zero`.
- * Returns WSAP_GIT_ERR_NOT_FOUND when no diff line overlaps the range. */
+/* Stages the selected changes, or unstages them when staged is true.
+ * Rejects a stale snapshot from wsap_git_load_file_diff without changing the
+ * index. Never writes to the working tree. */
+wsap_git_err wsap_git_apply_lines(wsap_git *repo, const struct wsap_diff_file *shown, bool staged,
+                                  const struct wsap_diff_lines *lines);
+
+/* Stages changes overlapping an inclusive one-based editor line range.
+ * Returns WSAP_GIT_ERR_NOT_FOUND when the range contains no changes. */
 wsap_git_err wsap_git_stage_range(wsap_git *repo, const char *path,
                                   uint32_t start_line, uint32_t end_line);
 

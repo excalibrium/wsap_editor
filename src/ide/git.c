@@ -928,8 +928,11 @@ static bool set_diff_side(struct wsap_diff_side *side, const strbuf *bytes)
     return text && wsap_diff_side_set(side, text, length);
 }
 
+enum patch_kind { PATCH_COMMIT, PATCH_DISPLAY, PATCH_RAW };
+
 /* Rebuilds both versions of a file from a patch that holds every line. */
-static wsap_git_err read_whole_patch(wsap_git *repo, git_patch *patch, struct wsap_diff_file *file)
+static wsap_git_err read_whole_patch(wsap_git *repo, git_patch *patch, struct wsap_diff_file *file,
+                                     enum patch_kind kind)
 {
     const git_diff_delta *delta = git_patch_get_delta(patch);
     const git_diff_file *versions[2] = { &delta->old_file, &delta->new_file };
@@ -980,11 +983,19 @@ static wsap_git_err read_whole_patch(wsap_git *repo, git_patch *patch, struct ws
             if (origin == GIT_DIFF_LINE_CONTEXT) start[side] = at[side];
         }
     }
-    if (err == WSAP_GIT_OK &&
-        (!set_diff_side(&file->sides[0], &text[0]) || !set_diff_side(&file->sides[1], &text[1])))
-        err = WSAP_GIT_ERR_NOMEM;
-    sb_free(&text[0]);
-    sb_free(&text[1]);
+    for (int side = 0; side < 2; ++side) {
+        strbuf *bytes = &text[side];
+        if (!err && kind != PATCH_COMMIT)
+            file->content_hash[side] = editor_file_hash(bytes->data, bytes->len);
+        if (!err && kind == PATCH_RAW) {
+            if (!wsap_diff_side_set(&file->sides[side], bytes->data, bytes->len))
+                err = WSAP_GIT_ERR_NOMEM;
+            bytes->data = NULL;
+        } else if (!err && !set_diff_side(&file->sides[side], bytes)) {
+            err = WSAP_GIT_ERR_NOMEM;
+        }
+        sb_free(bytes);
+    }
     wsap_diff_file_finish(file);
     return err;
 }
@@ -1000,7 +1011,8 @@ static wsap_git_err read_diff_files(wsap_git *repo, git_diff *diff, struct wsap_
         int rc = git_patch_from_diff(&patch, diff, i);
         if (rc) return git2_err(repo, rc);
         struct wsap_diff_file *file = &out->files[out->file_count++];
-        wsap_git_err err = patch ? read_whole_patch(repo, patch, file) : WSAP_GIT_OK;
+        enum patch_kind kind = out->commit ? PATCH_COMMIT : PATCH_DISPLAY;
+        wsap_git_err err = patch ? read_whole_patch(repo, patch, file, kind) : WSAP_GIT_OK;
         git_patch_free(patch);
         if (err != WSAP_GIT_OK) return err;
         total += file->sides[0].length + file->sides[1].length;
@@ -1250,157 +1262,194 @@ static void refresh_repo_index(wsap_git *repo)
     }
 }
 
+static bool same_diff_file(const struct wsap_diff_file *a, const struct wsap_diff_file *b)
+{
+    if (a->status != b->status || a->untracked != b->untracked ||
+        a->block_count != b->block_count || a->omission != b->omission) return false;
+    for (int i = 0; i < 2; ++i)
+        if (a->modes[i] != b->modes[i] || a->content_hash[i] != b->content_hash[i] ||
+            a->sides[i].line_count != b->sides[i].line_count ||
+            !a->paths[i] || strcmp(a->paths[i], b->paths[i])) return false;
+    return true;
+}
+
+static wsap_git_err stale_diff(wsap_git *repo)
+{
+    set_err(repo, "The working tree or index changed. Review the diff again.");
+    return WSAP_GIT_ERR_INVALID;
+}
+
+static wsap_git_err append_lines(wsap_git *repo, strbuf *out, const struct wsap_diff_side *side,
+                                  uint32_t start, uint32_t count)
+{
+    if (!count) return WSAP_GIT_OK;
+    if (out->len && out->data[out->len - 1] != '\n') {
+        set_err(repo, "Select both sides of the change to the final newline.");
+        return WSAP_GIT_ERR_INVALID;
+    }
+    size_t at = side->starts[start];
+    return sb_append_mem(out, side->text + at, side->starts[start + count] - at)
+        ? WSAP_GIT_OK : WSAP_GIT_ERR_NOMEM;
+}
+
+static bool selected_line(const struct wsap_diff_lines *lines, int side, uint32_t line)
+{
+    return line >= lines->start[side] && line - lines->start[side] < lines->count[side];
+}
+
+/* Split rows match replacements by position. In a unified diff the user
+ * can independently select any '-' or '+' line, in the order Git shows it. */
+static wsap_git_err selected_bytes(wsap_git *repo, const struct wsap_diff_file *file, int index_side,
+                                    const struct wsap_diff_lines *lines, bool editor, strbuf *out)
+{
+    const struct wsap_diff_side *base = &file->sides[index_side];
+    uint32_t at = 0;
+    bool changed = false;
+    for (size_t i = 0; i < file->block_count; ++i) {
+        const struct wsap_diff_block *b = &file->blocks[i];
+        wsap_git_err err = append_lines(repo, out, base, at, b->start[index_side] - at);
+        if (err) return err;
+        at = b->start[index_side] + b->count[index_side];
+        if (lines->paired) {
+            uint32_t rows = b->count[0] > b->count[1] ? b->count[0] : b->count[1];
+            for (uint32_t j = 0; j < rows; ++j) {
+                bool picked;
+                if (editor) {
+                    /* Lines removed past a replacement belong to its last new line.
+                     * A pure removal belongs to the line immediately after it. */
+                    uint32_t last = b->count[1] ? b->count[1] - 1 : 0;
+                    picked = selected_line(lines, 1, b->start[1] + (j < last ? j : last));
+                } else {
+                    picked = (j < b->count[0] && selected_line(lines, 0, b->start[0] + j)) ||
+                             (j < b->count[1] && selected_line(lines, 1, b->start[1] + j));
+                }
+                changed |= picked;
+                int side = picked ? !index_side : index_side;
+                if (j < b->count[side]) {
+                    err = append_lines(repo, out, &file->sides[side], b->start[side] + j, 1);
+                    if (err) return err;
+                }
+            }
+        } else {
+            for (int side = 0; side < 2; ++side) {
+                for (uint32_t j = 0; j < b->count[side]; ++j) {
+                    uint32_t line = b->start[side] + j;
+                    bool picked = selected_line(lines, side, line);
+                    changed |= picked;
+                    bool keep = side == index_side ? !picked : picked;
+                    if (!keep) continue;
+                    err = append_lines(repo, out, &file->sides[side], line, 1);
+                    if (err) return err;
+                }
+            }
+        }
+    }
+    if (!changed) {
+        set_err(repo, "Select at least one changed line.");
+        return WSAP_GIT_ERR_NOT_FOUND;
+    }
+    return append_lines(repo, out, base, at, base->line_count - at);
+}
+
+static wsap_git_err write_selected_index(wsap_git *repo, const struct wsap_diff_file *file,
+                                         int side, const strbuf *bytes)
+{
+    const char *path = file->paths[side];
+    const struct wsap_diff_side *base = &file->sides[side];
+    git_index *index = NULL;
+    int rc = open_current_index(repo, &index);
+    if (rc) return git2_err(repo, rc);
+
+    const git_index_entry *old = git_index_get_bypath(index, path, 0);
+    bool absent = file->status == (side ? WSAP_DIFF_FILE_DELETED : WSAP_DIFF_FILE_ADDED);
+    bool remove = file->status == (side ? WSAP_DIFF_FILE_ADDED : WSAP_DIFF_FILE_DELETED) && !bytes->len;
+    bool matches = absent == !old && !git_index_get_bypath(index, path, 1) &&
+        !git_index_get_bypath(index, path, 2) && !git_index_get_bypath(index, path, 3);
+    if (matches && old) {
+        git_blob *blob = NULL;
+        rc = git_blob_lookup(&blob, repo->repo, &old->id);
+        matches = !rc && old->mode == file->modes[side] && git_blob_rawsize(blob) == base->length &&
+                  (!base->length || !memcmp(git_blob_rawcontent(blob), base->text, base->length));
+        git_blob_free(blob);
+    }
+    if (!matches) {
+        git_index_free(index);
+        return rc ? git2_err(repo, rc) : stale_diff(repo);
+    }
+    if (remove) rc = git_index_remove_bypath(index, path);
+    else {
+        /* The index bytes can differ from the worktree even at the same size.
+         * A stat cache copied from the old entry could hide the remaining diff. */
+        git_index_entry entry = {.path = path, .mode = old ? old->mode : file->modes[!side]};
+        if (old) {
+            entry.flags = old->flags;
+            entry.flags_extended = old->flags_extended;
+        }
+        rc = git_index_add_from_buffer(index, &entry, bytes->data ? bytes->data : "", bytes->len);
+    }
+    if (!rc) rc = git_index_write(index);
+    git_index_free(index);
+    if (rc) {
+        wsap_git_err err = git2_err(repo, rc);
+        refresh_repo_index(repo);
+        return err;
+    }
+    set_err(repo, NULL);
+    return WSAP_GIT_OK;
+}
+
+static wsap_git_err apply_lines(wsap_git *repo, const char *path, bool staged,
+                                const struct wsap_diff_file *shown, const struct wsap_diff_lines *lines)
+{
+    git_diff *diff = NULL;
+    wsap_git_err err = open_file_diff(repo, path, staged, DIFF_WHOLE_FILE, &diff);
+    if (err) return err;
+    git_patch *patch = NULL;
+    struct wsap_diff_file file = {0};
+    if (git_diff_num_deltas(diff) != 1) {
+        if (shown) err = stale_diff(repo);
+        else {
+            set_err(repo, "No unstaged changes in this file.");
+            err = WSAP_GIT_ERR_NOT_FOUND;
+        }
+    }
+    if (!err) {
+        int rc = git_patch_from_diff(&patch, diff, 0);
+        if (rc) err = git2_err(repo, rc);
+        else if (!patch) err = stale_diff(repo);
+        else err = read_whole_patch(repo, patch, &file, PATCH_RAW);
+    }
+    git_patch_free(patch);
+    git_diff_free(diff);
+    if (!err && (strcmp(file.paths[0], path) || strcmp(file.paths[1], path) ||
+                 (shown && !same_diff_file(shown, &file)))) err = stale_diff(repo);
+    if (!err && !wsap_diff_file_can_stage_lines(&file)) {
+        set_err(repo, "Line staging requires a regular text file with changes.");
+        err = WSAP_GIT_ERR_UNSUPPORTED;
+    }
+    strbuf bytes = {0};
+    if (!err) err = selected_bytes(repo, &file, staged, lines, !shown, &bytes);
+    if (!err) err = write_selected_index(repo, &file, staged, &bytes);
+    sb_free(&bytes);
+    wsap_diff_file_clear(&file);
+    return err;
+}
+
+wsap_git_err wsap_git_apply_lines(wsap_git *repo, const struct wsap_diff_file *shown, bool staged,
+                                  const struct wsap_diff_lines *lines)
+{
+    if (!repo || !shown || !shown->paths[1] || !lines) return WSAP_GIT_ERR_INVALID;
+    return apply_lines(repo, shown->paths[1], staged, shown, lines);
+}
+
 wsap_git_err wsap_git_stage_range(wsap_git *repo, const char *path,
                                   uint32_t start_line, uint32_t end_line)
 {
-    if (!repo || !path || start_line == 0 || end_line < start_line)
-        return WSAP_GIT_ERR_INVALID;
-
-    git_diff *diff = NULL;
-    wsap_git_err derr = open_file_diff(repo, path, false, WSAP_DIFF_CONTEXT, &diff);
-    if (derr != WSAP_GIT_OK)
-        return derr;
-
-    if (git_diff_num_deltas(diff) == 0) {
-        git_diff_free(diff);
-        return WSAP_GIT_ERR_NOT_FOUND;
-    }
-
-    git_patch *patch = NULL;
-    int rc = git_patch_from_diff(&patch, diff, 0);
-    if (rc != 0 || !patch) {
-        git_diff_free(diff);
-        return rc != 0 ? git2_err(repo, rc) : WSAP_GIT_ERR_NOT_FOUND;
-    }
-
-    const git_diff_delta *delta = git_patch_get_delta(patch);
-    strbuf full_patch = { 0 };
-    strbuf hunks_sb = { 0 };
-    int64_t applied_delta = 0;
-    bool any_selected = false;
-
-    size_t nh = git_patch_num_hunks(patch);
-    for (size_t hi = 0; hi < nh; hi++) {
-        const git_diff_hunk *gh = NULL;
-        size_t nlines = 0;
-        if (git_patch_get_hunk(&gh, &nlines, patch, hi) != 0 || !gh)
-            continue;
-
-        strbuf body = { 0 };
-        uint32_t out_old = 0;
-        uint32_t out_new = 0;
-        uint32_t cur_new = gh->new_start > 0 ? (uint32_t)gh->new_start : 1;
-        bool hunk_selected = false;
-        bool prev_kept = false;
-
-        for (size_t li = 0; li < nlines; li++) {
-            const git_diff_line *gl = NULL;
-            if (git_patch_get_line_in_hunk(&gl, patch, hi, li) != 0 || !gl)
-                continue;
-            char origin = gl->origin;
-            if (origin == GIT_DIFF_LINE_CONTEXT) {
-                (void)sb_append_mem(&body, " ", 1);
-                (void)sb_append_mem(&body, gl->content, gl->content_len);
-                out_old++;
-                out_new++;
-                cur_new++;
-                prev_kept = true;
-            } else if (origin == GIT_DIFF_LINE_ADDITION) {
-                uint32_t ln = gl->new_lineno > 0 ? (uint32_t)gl->new_lineno : cur_new;
-                if (ln >= start_line && ln <= end_line) {
-                    (void)sb_append_mem(&body, "+", 1);
-                    (void)sb_append_mem(&body, gl->content, gl->content_len);
-                    out_new++;
-                    hunk_selected = true;
-                    prev_kept = true;
-                } else {
-                    prev_kept = false;
-                }
-                cur_new++;
-            } else if (origin == GIT_DIFF_LINE_DELETION) {
-                if (cur_new >= start_line && cur_new <= end_line) {
-                    (void)sb_append_mem(&body, "-", 1);
-                    (void)sb_append_mem(&body, gl->content, gl->content_len);
-                    out_old++;
-                    hunk_selected = true;
-                } else {
-                    /* Unselected deletions remain as context lines in the index. */
-                    (void)sb_append_mem(&body, " ", 1);
-                    (void)sb_append_mem(&body, gl->content, gl->content_len);
-                    out_old++;
-                    out_new++;
-                }
-                prev_kept = true;
-            } else if ((origin == GIT_DIFF_LINE_CONTEXT_EOFNL ||
-                        origin == GIT_DIFF_LINE_ADD_EOFNL ||
-                        origin == GIT_DIFF_LINE_DEL_EOFNL) && prev_kept) {
-                (void)sb_append_mem(&body, gl->content, gl->content_len);
-            }
-        }
-
-        if (hunk_selected) {
-            int64_t new_start = gh->old_start + applied_delta;
-            if (out_new == 0)
-                new_start = 0;
-            else if (new_start <= 0)
-                new_start = 1;
-            (void)sb_append_fmt(&hunks_sb, "@@ -%d,%u +%lld,%u @@\n",
-                                gh->old_start, out_old,
-                                (long long)new_start, out_new);
-            (void)sb_append_mem(&hunks_sb, body.data ? body.data : "", body.len);
-            applied_delta += (int64_t)out_new - (int64_t)out_old;
-            any_selected = true;
-        }
-        sb_free(&body);
-    }
-
-    if (!any_selected || !hunks_sb.data) {
-        sb_free(&hunks_sb);
-        git_patch_free(patch);
-        git_diff_free(diff);
-        return any_selected ? WSAP_GIT_ERR_NOMEM : WSAP_GIT_ERR_NOT_FOUND;
-    }
-
-    bool is_new = (delta && (delta->status == GIT_DELTA_ADDED ||
-                             delta->status == GIT_DELTA_UNTRACKED));
-    bool patch_ok = sb_append_fmt(&full_patch, "diff --git a/%s b/%s\n", path, path);
-    if (is_new) {
-        patch_ok = patch_ok &&
-                   sb_append_str(&full_patch, "new file mode 100644\n") &&
-                   sb_append_str(&full_patch, "--- /dev/null\n");
-    } else {
-        patch_ok = patch_ok && sb_append_fmt(&full_patch, "--- a/%s\n", path);
-    }
-    patch_ok = patch_ok &&
-               sb_append_fmt(&full_patch, "+++ b/%s\n", path) &&
-               sb_append_mem(&full_patch, hunks_sb.data, hunks_sb.len);
-    sb_free(&hunks_sb);
-    git_patch_free(patch);
-    git_diff_free(diff);
-    if (!patch_ok || !full_patch.data) {
-        sb_free(&full_patch);
-        return WSAP_GIT_ERR_NOMEM;
-    }
-
-    git_diff *partial = NULL;
-    rc = git_diff_from_buffer(&partial, full_patch.data, full_patch.len);
-    if (rc == 0) {
-        rc = git_apply(repo->repo, partial, GIT_APPLY_LOCATION_INDEX, NULL);
-        git_diff_free(partial);
-    }
-    if (rc == 0) {
-        sb_free(&full_patch);
-        set_err(repo, NULL);
-        return WSAP_GIT_OK;
-    }
-
-    /* Fall back to git apply when libgit2 rejects a synthesized partial patch. */
-    const char *cli_args[] = { "apply", "--cached", "--unidiff-zero", "-" };
-    bool ok = run_git_cli(repo, cli_args, 4, full_patch.data, full_patch.len, NULL);
-    sb_free(&full_patch);
-    if (ok)
-        refresh_repo_index(repo);
-    return ok ? WSAP_GIT_OK : WSAP_GIT_ERR_GIT;
+    if (!repo || !path || !start_line || end_line < start_line) return WSAP_GIT_ERR_INVALID;
+    struct wsap_diff_lines lines = {
+        .start = {0, start_line - 1}, .count = {0, end_line - start_line + 1}, .paired = true,
+    };
+    return apply_lines(repo, path, false, NULL, &lines);
 }
 
 static wsap_git_err build_single_hunk_patch(wsap_git *repo, const char *path,
@@ -2725,6 +2774,9 @@ wsap_git_err wsap_git_stage_all(wsap_git *r)
 { (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_unstage_all(wsap_git *r)
 { (void)r; return WSAP_GIT_ERR_UNSUPPORTED; }
+wsap_git_err wsap_git_apply_lines(wsap_git *r, const struct wsap_diff_file *f, bool s,
+                                  const struct wsap_diff_lines *l)
+{ (void)r; (void)f; (void)s; (void)l; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_stage_range(wsap_git *r, const char *p, uint32_t a, uint32_t b)
 { (void)r; (void)p; (void)a; (void)b; return WSAP_GIT_ERR_UNSUPPORTED; }
 wsap_git_err wsap_git_apply_hunk(wsap_git *r, const char *p, bool c, bool rev)
