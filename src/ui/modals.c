@@ -1187,6 +1187,9 @@ static const char *symbol_kind_name(uint8_t kind)
     case WSAP_SYM_VARIABLE: return "var";
     case WSAP_SYM_HEADING: return "heading";
     case WSAP_SYM_SECTION: return "section";
+    case WSAP_SYM_FIELD: return "field";
+    case WSAP_SYM_PROPERTY: return "property";
+    case WSAP_SYM_ENUM_MEMBER: return "enum member";
     default: return "sym";
     }
 }

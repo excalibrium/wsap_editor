@@ -181,6 +181,12 @@ void wsap_icon_for_file(const struct wsap_theme *theme,
                         wsap_icon_id *out_id,
                         wui_tk_color *out_color);
 
+/* Maps a kind of enum wsap_symbol_kind to its icon and syntax color. */
+void wsap_icon_for_symbol(const struct wsap_theme *theme,
+                          uint8_t kind,
+                          wsap_icon_id *out_id,
+                          wui_tk_color *out_color);
+
 /* Appends an icon slot that borrows cache and resolves size_px in logical pixels
  * at layout. Tree and row slots promote 14 px requests to 16 px. */
 void wsap_icon_add_widget(wsap_icon_cache *cache,

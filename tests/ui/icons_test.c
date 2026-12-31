@@ -6,6 +6,7 @@
 #include <wui_tk/widgets.h>
 
 #include "ide/icon_pack.h"
+#include "editor/syntax.h"
 #include "ui/icons.h"
 #include "ui/theme.h"
 #include "../test_support.h"
@@ -56,6 +57,25 @@ static void test_file_types(void)
         wsap_icon_id id;
         wsap_icon_for_file(NULL, cases[i].path, &id, NULL);
         assert(id == cases[i].id);
+    }
+}
+
+static void test_symbol_kinds(void)
+{
+    static const struct { uint8_t kind; wsap_icon_id id; enum wsap_tok_kind token; } cases[] = {
+        { WSAP_SYM_FUNCTION, WSAP_ICON_SYMBOL_METHOD, WSAP_TOK_FUNCTION },
+        { WSAP_SYM_CLASS, WSAP_ICON_SYMBOL_CLASS, WSAP_TOK_TYPE },
+        { WSAP_SYM_HEADING, WSAP_ICON_FILE_HASH, WSAP_TOK_HEADING },
+        { WSAP_SYM_FIELD, WSAP_ICON_SYMBOL_FIELD, WSAP_TOK_FIELD },
+        { WSAP_SYM_ENUM_MEMBER, WSAP_ICON_SYMBOL_ENUM_MEMBER, WSAP_TOK_CONSTANT },
+        { UINT8_MAX, WSAP_ICON_SYMBOL_VARIABLE, WSAP_TOK_VARIABLE },
+    };
+    const wsap_theme *theme = wsap_theme_at(0);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        wsap_icon_id id;
+        wui_tk_color color;
+        wsap_icon_for_symbol(theme, cases[i].kind, &id, &color);
+        assert(id == cases[i].id && wui_tk_color_eq(color, theme->tok[cases[i].token]));
     }
 }
 
@@ -271,6 +291,7 @@ int main(void)
     test_builtin_icons(cache, 1);
     test_builtin_icons(cache, 2);
     test_file_types();
+    test_symbol_kinds();
     test_button(cache);
     test_slot_scale(cache, NULL);
     wui_tk_image_ref image = {0};

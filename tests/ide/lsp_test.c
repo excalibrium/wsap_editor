@@ -83,6 +83,10 @@ static int fake_lsp_server(int argc, char **argv)
             long long id = json_request_id(body);
             char reply[512];
             assert(strstr(body, "\"documentChanges\":true"));
+            /* All symbol kinds, for the document and for the workspace. */
+            const char *kinds = strstr(body, "\"symbolKind\":{\"valueSet\":[1,2,");
+            assert(kinds && strstr(kinds, ",25,26]}"));
+            assert(strstr(kinds + 1, "\"symbolKind\":{\"valueSet\":[1,2,"));
             assert(strstr(body, "\"refactor.extract\""));
             if (workspace) {
                 assert(strstr(body, "\"configuration\":true"));

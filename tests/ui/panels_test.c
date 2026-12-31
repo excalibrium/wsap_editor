@@ -1050,6 +1050,54 @@ static void test_outline_panel_selected_entry_expand_collapse(const char *root)
     destroy_ide(&ide, body);
 }
 
+/* Each symbol has an icon, and names of one depth line up with and without children. */
+static void test_outline_rows(const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "outline_rows.py");
+    test_write_string(path, "LIMIT = 1\nclass Store:\n    def add(self):\n        return 1\n"
+                            "def main():\n    return 2\n");
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    assert(wsap_ide_open_file(&ide, path, 1u, 1u));
+    wui_tk_widget *body = make_left_dock(&ide, WSAP_PANEL_OUTLINE);
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, body));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(260, 300));
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+
+    const wui_tk_widget *list = ide.dock_left_list;
+    const char *names[] = {"LIMIT", "Store", "add", "main"};
+    int x[4];
+    size_t i = 0;
+    for (const wui_tk_widget *row = list->first_child; row; row = row->next_sibling, ++i) {
+        assert(i < 4);
+        const wui_tk_widget *label = row->last_child->prev_sibling;
+        wui_tk_str text = wui_tk_widget_text(label);
+        assert(text.len == strlen(names[i]) && !memcmp(text.data, names[i], text.len));
+        assert(!strcmp(label->prev_sibling->impl.style_class, "ide-tree-icon-slot"));
+        x[i] = label->bounds.x;
+    }
+    assert(i == 4 && x[0] == x[1] && x[3] == x[1] && x[2] > x[1]);
+    wui_tk_rect2i toggle = wui_tk_widget_bounds(find_widget_with_tooltip(body, "Collapse"));
+    assert(toggle.width == 14 && toggle.x + toggle.width <= x[1] - 16);
+    wui_tk_scene_destroy(&scene);
+    wui_tk_surface_set_root(&surface, NULL);
+    wui_tk_surface_destroy(&surface);
+    destroy_ide(&ide, body);
+    wui_tk_font_done_session(fonts);
+}
+
 static void select_settings_page(wui_tk_widget *root, const char *name)
 {
     wui_tk_widget *item = find_widget_with_tooltip(root, name);
@@ -2830,6 +2878,7 @@ int main(void)
     test_syntax_across_splits(root);
 #endif
     test_outline_panel_selected_entry_expand_collapse(root);
+    test_outline_rows(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
     test_status_icons_after_theme_change();
     test_settings_resize();

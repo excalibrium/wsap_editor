@@ -206,6 +206,7 @@
 .ide-menu-btn:focus-visible, .ide-icon-btn:focus-visible, .ide-tab-close:focus-visible, .ide-term-tab-close:focus-visible, .ide-stepper-btn:focus-visible { background: var(--control-active-bg); color: var(--accent); }
 .ide-tree-guide { width: 14px; height: 24px; border-left-width: 1px; border-color: var(--indent-guide); }
 .ide-tree-chev { flex-direction: row; align-items: center; justify-content: center; width: 14px; height: 24px; }
+.ide-icon-btn.ide-tree-toggle { width: 14px; }
 .ide-tree-icon-slot { flex-direction: row; align-items: center; justify-content: center; width: 24px; height: 24px; padding-right: 8px; flex-shrink: 0; }
 .ide-tab-icon { flex-direction: row; align-items: center; justify-content: center; width: 16px; height: 16px; flex-shrink: 0; }
 .ide-row-icon { flex-direction: row; align-items: center; justify-content: center; width: 16px; height: 16px; flex-shrink: 0; }

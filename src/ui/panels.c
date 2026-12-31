@@ -5100,25 +5100,6 @@ void wsap_panels_outline_changed(wsap_ide *ide)
     wake_panel_async_ticker(ide, ps);
 }
 
-static const char *sym_kind_tag(uint8_t kind)
-{
-    switch ((enum wsap_symbol_kind)kind) {
-    case WSAP_SYM_FUNCTION:  return "fn";
-    case WSAP_SYM_METHOD:    return "m";
-    case WSAP_SYM_STRUCT:    return "st";
-    case WSAP_SYM_ENUM:      return "en";
-    case WSAP_SYM_TYPE:      return "ty";
-    case WSAP_SYM_CLASS:     return "cl";
-    case WSAP_SYM_INTERFACE: return "if";
-    case WSAP_SYM_MODULE:    return "md";
-    case WSAP_SYM_CONSTANT:  return "co";
-    case WSAP_SYM_VARIABLE:  return "vr";
-    case WSAP_SYM_HEADING:   return "#";
-    case WSAP_SYM_SECTION:   return "s";
-    default:                 return "?";
-    }
-}
-
 static void copy_lsp_uri_path(char *dst, size_t cap, const char *uri)
 {
     if (!dst || cap == 0u) {
@@ -5136,6 +5117,7 @@ static void copy_lsp_uri_path(char *dst, size_t cap, const char *uri)
     free(p);
 }
 
+/* Maps SymbolKind of the Language Server Protocol. */
 static uint8_t lsp_sym_kind_to_wsap(int lsp_kind)
 {
     switch (lsp_kind) {
@@ -5143,12 +5125,23 @@ static uint8_t lsp_sym_kind_to_wsap(int lsp_kind)
     case 3:  /* Namespace */
     case 4:  return WSAP_SYM_MODULE;
     case 5:  return WSAP_SYM_CLASS;
-    case 6:  return WSAP_SYM_METHOD;
+    case 6:  /* Method */
+    case 9:  return WSAP_SYM_METHOD; /* Constructor */
+    case 8:  return WSAP_SYM_FIELD;
+    case 7:  /* Property */
+    case 15: /* String, and the other values of a JSON property */
+    case 16:
+    case 17:
+    case 18:
+    case 19:
+    case 20:
+    case 21: return WSAP_SYM_PROPERTY;
     case 10: return WSAP_SYM_ENUM;
     case 11: return WSAP_SYM_INTERFACE;
     case 12: return WSAP_SYM_FUNCTION;
     case 13: return WSAP_SYM_VARIABLE;
     case 14: return WSAP_SYM_CONSTANT;
+    case 22: return WSAP_SYM_ENUM_MEMBER;
     case 23: return WSAP_SYM_STRUCT;
     case 26: return WSAP_SYM_TYPE;
     default: return WSAP_SYM_VARIABLE;
@@ -5220,7 +5213,9 @@ static void outline_doc_sym_cb(const wsap_lsp_response *resp, void *ud)
         cache->count = resp->symbol_count < WSAP_OUTLINE_MAX ? resp->symbol_count : WSAP_OUTLINE_MAX;
         for (size_t i = 0; i < cache->count; ++i) {
             const wsap_lsp_symbol *s = &resp->symbols[i];
-            while (depth && !lsp_before(s->range.start, ends[depth - 1])) --depth;
+            /* A parent contains the whole range. In int x, y both variables start at int. */
+            while (depth && (!lsp_before(s->range.start, ends[depth - 1]) ||
+                             lsp_before(ends[depth - 1], s->range.end))) --depth;
             struct wsap_symbol *dst = &cache->entries[i];
             *dst = (struct wsap_symbol){
                 .kind = lsp_sym_kind_to_wsap(s->kind), .depth = (uint32_t)depth,
@@ -5436,19 +5431,20 @@ static void build_left_outline(wsap_ide *ide, wui_tk_widget *parent)
         if (has_children) {
             const char *label = collapsed ? "Expand" : "Collapse";
             add_svg_btn(ide, row, label,
-                        collapsed ? WSAP_ICON_CHEVRON_RIGHT : WSAP_ICON_CHEVRON_DOWN,
-                        "ide-icon-btn", label, outline_chev_btn_cb, ide, (uintptr_t)i);
+                        collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL : WSAP_ICON_CHEVRON_DOWN_SMALL,
+                        "ide-icon-btn ide-tree-toggle", label, outline_chev_btn_cb, ide, (uintptr_t)i);
         } else {
             wui_tk_widget *sp = wui_tk_row_new(row);
             if (sp) wui_tk_widget_set_class(sp, "ide-tree-chev");
         }
 
-        char text[180];
-        snprintf(text, sizeof(text), "%s  %.120s",
-                 sym_kind_tag(entries[i].kind), entries[i].name);
+        wsap_icon_id icon;
+        wui_tk_color color;
+        wsap_icon_for_symbol(ide->theme, entries[i].kind, &icon, &color);
+        wsap_icon_add_widget(ide->icon_cache, row, icon, color, 14u, "ide-tree-icon-slot");
         char loc[24];
         snprintf(loc, sizeof(loc), ":%u", entries[i].start_line + 1u);
-        wui_tk_label *lbl = wui_tk_label_new(row, text);
+        wui_tk_label *lbl = wui_tk_label_new(row, entries[i].name);
         if (lbl) {
             wui_tk_widget_set_class(wui_tk_label_widget(lbl), "ide-tree-label");
         }

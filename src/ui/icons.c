@@ -20,6 +20,7 @@
 
 #include "codicons.h"
 
+#include "editor/syntax.h"
 #include "ide/icon_pack.h"
 #include "ide/viewers.h"
 #include "ui/theme.h"
@@ -617,6 +618,36 @@ void wsap_icon_for_file(const wsap_theme *th,
     }
     if (out_id) *out_id = id;
     if (out_color) *out_color = col;
+}
+
+void wsap_icon_for_symbol(const wsap_theme *th,
+                          uint8_t kind,
+                          wsap_icon_id *out_id,
+                          wui_tk_color *out_color)
+{
+    static const struct {
+        wsap_icon_id icon;
+        enum wsap_tok_kind token;
+    } icons[] = {
+        [WSAP_SYM_FUNCTION] = {WSAP_ICON_SYMBOL_METHOD, WSAP_TOK_FUNCTION},
+        [WSAP_SYM_METHOD] = {WSAP_ICON_SYMBOL_METHOD, WSAP_TOK_FUNCTION},
+        [WSAP_SYM_STRUCT] = {WSAP_ICON_SYMBOL_STRUCTURE, WSAP_TOK_TYPE},
+        [WSAP_SYM_ENUM] = {WSAP_ICON_SYMBOL_ENUM, WSAP_TOK_TYPE},
+        [WSAP_SYM_TYPE] = {WSAP_ICON_SYMBOL_PARAMETER, WSAP_TOK_TYPE},
+        [WSAP_SYM_CLASS] = {WSAP_ICON_SYMBOL_CLASS, WSAP_TOK_TYPE},
+        [WSAP_SYM_INTERFACE] = {WSAP_ICON_SYMBOL_INTERFACE, WSAP_TOK_TYPE},
+        [WSAP_SYM_MODULE] = {WSAP_ICON_SYMBOL_NAMESPACE, WSAP_TOK_PREPROC},
+        [WSAP_SYM_CONSTANT] = {WSAP_ICON_SYMBOL_CONSTANT, WSAP_TOK_CONSTANT},
+        [WSAP_SYM_VARIABLE] = {WSAP_ICON_SYMBOL_VARIABLE, WSAP_TOK_VARIABLE},
+        [WSAP_SYM_HEADING] = {WSAP_ICON_FILE_HASH, WSAP_TOK_HEADING},
+        [WSAP_SYM_SECTION] = {WSAP_ICON_FILE_BRACKETS, WSAP_TOK_HEADING},
+        [WSAP_SYM_FIELD] = {WSAP_ICON_SYMBOL_FIELD, WSAP_TOK_FIELD},
+        [WSAP_SYM_PROPERTY] = {WSAP_ICON_SYMBOL_PROPERTY, WSAP_TOK_PROPERTY},
+        [WSAP_SYM_ENUM_MEMBER] = {WSAP_ICON_SYMBOL_ENUM_MEMBER, WSAP_TOK_CONSTANT},
+    };
+    size_t i = kind < sizeof(icons) / sizeof(*icons) ? kind : WSAP_SYM_VARIABLE;
+    if (out_id) *out_id = icons[i].icon;
+    if (out_color) *out_color = th ? th->tok[icons[i].token] : wui_tk_rgb(140, 148, 160);
 }
 
 /* Tree and row slots have 16 logical pixels of inner width in editor.css. */

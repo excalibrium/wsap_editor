@@ -98,6 +98,9 @@ enum wsap_symbol_kind {
     WSAP_SYM_VARIABLE,
     WSAP_SYM_HEADING,
     WSAP_SYM_SECTION,
+    WSAP_SYM_FIELD,
+    WSAP_SYM_PROPERTY,
+    WSAP_SYM_ENUM_MEMBER,
 };
 
 /* An outline symbol extracted from a parsed syntax tree or lexer scan. */

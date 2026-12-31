@@ -98,6 +98,27 @@ static int fake_action_server(const char *name)
                 free(body);
                 continue;
             }
+            if (strstr(body, "outline-nested.c")) {
+                /* struct point { int x, y; } p; as clangd reports it. */
+                static const struct { const char *name; int kind, start, end; } nested[] = {
+                    {"point", 23, 0, 26}, {"x", 8, 15, 20}, {"y", 8, 15, 23}, {"p", 13, 0, 28},
+                };
+                char reply[1024];
+                int n = snprintf(reply, sizeof(reply), "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[",
+                                 strtoll(id + 5, NULL, 10));
+                for (size_t i = 0; i < 4; ++i)
+                    n += snprintf(reply + n, sizeof(reply) - (size_t)n,
+                        "%s{\"name\":\"%s\",\"kind\":%d,\"range\":{\"start\":{\"line\":0,\"character\":%d},"
+                        "\"end\":{\"line\":0,\"character\":%d}},\"selectionRange\":{\"start\":{\"line\":0,"
+                        "\"character\":%d},\"end\":{\"line\":0,\"character\":%d}}}", i ? "," : "", nested[i].name,
+                        nested[i].kind, nested[i].start, nested[i].end, nested[i].end - 1, nested[i].end);
+                n += snprintf(reply + n, sizeof(reply) - (size_t)n, "]}");
+                assert(n > 0 && (size_t)n < sizeof(reply));
+                printf("Content-Length: %d\r\n\r\n%s", n, reply);
+                fflush(stdout);
+                free(body);
+                continue;
+            }
             char reply[512];
             int n = snprintf(reply, sizeof(reply),
                 "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":[{\"name\":\"remote\",\"kind\":12,"
@@ -659,6 +680,29 @@ static void test_outline_delivery(const char *root, const char *self_exe)
     assert(!has_remote_symbol(&ide));
     wui_tk_surface_tick(&surface, 100);
     wui_tk_surface_tick(&surface, 400);
+    pump(client, 1);
+    assert(has_remote_symbol(&ide));
+
+    /* Variables of one declaration start at the same place, but are siblings. */
+    test_path_join(path, sizeof(path), root, "outline-nested.c");
+    test_write_string(path, "struct point { int x, y; } p;\n");
+    assert(wsap_ide_open_file(&ide, path, 1, 1));
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_OUTLINE);
+    pump(client, 1);
+    const char *names[] = {"point", "x", "y", "p"};
+    const size_t depths[] = {0, 1, 1, 0};
+    size_t rows = 0;
+    for (wui_tk_widget *row = ide.dock_left_list->first_child; row; row = row->next_sibling, ++rows) {
+        assert(rows < 4);
+        size_t depth = 0;
+        for (wui_tk_widget *w = row->first_child; w && !strcmp(w->impl.style_class, "ide-tree-guide");
+             w = w->next_sibling) ++depth;
+        wui_tk_str name = wui_tk_widget_text(row->last_child->prev_sibling);
+        assert(depth == depths[rows] && name.len == strlen(names[rows]));
+        assert(!memcmp(name.data, names[rows], name.len));
+    }
+    assert(rows == 4);
+    wsap_ide_activate_tab(&ide, ide.active_pane, 1);
     pump(client, 1);
     assert(has_remote_symbol(&ide));
 

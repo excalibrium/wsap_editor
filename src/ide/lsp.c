@@ -2009,6 +2009,18 @@ static void doc_remove(wsap_lsp_client *client, const char *uri)
     }
 }
 
+/* Without the kinds after Array, clangd reports a struct as a class and an enum
+ * member as an enum. */
+static void add_symbol_kinds(yyjson_mut_doc *mdoc, yyjson_mut_val *capability)
+{
+    enum { TYPE_PARAMETER = 26 };
+    yyjson_mut_val *kinds = yyjson_mut_arr(mdoc);
+    for (int kind = 1; kind <= TYPE_PARAMETER; ++kind) yyjson_mut_arr_add_int(mdoc, kinds, kind);
+    yyjson_mut_val *symbol_kind = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_val(mdoc, symbol_kind, "valueSet", kinds);
+    yyjson_mut_obj_add_val(mdoc, capability, "symbolKind", symbol_kind);
+}
+
 int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
                             void *user_data)
 {
@@ -2052,6 +2064,7 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_obj_add_val(mdoc, td, "completion", completion);
     yyjson_mut_val *ds = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_bool(mdoc, ds, "hierarchicalDocumentSymbolSupport", true);
+    add_symbol_kinds(mdoc, ds);
     yyjson_mut_obj_add_val(mdoc, td, "documentSymbol", ds);
     yyjson_mut_val *hv = yyjson_mut_obj(mdoc);
     yyjson_mut_val *cf = yyjson_mut_arr(mdoc);
@@ -2086,6 +2099,10 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_val *workspace_edit = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_bool(mdoc, workspace_edit, "documentChanges", true);
     yyjson_mut_obj_add_val(mdoc, workspace, "workspaceEdit", workspace_edit);
+    /* clangd reads the kinds for both requests from here. */
+    yyjson_mut_val *symbol = yyjson_mut_obj(mdoc);
+    add_symbol_kinds(mdoc, symbol);
+    yyjson_mut_obj_add_val(mdoc, workspace, "symbol", symbol);
     /* Advertising diagnostics.refreshSupport suppresses ty publications after
      * a dependency changes. Open documents use publications even when the user
      * has disabled project checks. */
