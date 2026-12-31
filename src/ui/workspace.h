@@ -1141,6 +1141,10 @@ void wsap_ide_set_icon_pack(wsap_ide *ide, const char *theme_json_path);
  * or local path/archive. Results are applied automatically on poll. */
 void wsap_ide_install_icon_pack(wsap_ide *ide, const char *spec);
 
+/* Reloads the debug configurations of trusted roots. Closes a picker that lists the
+ * previous ones. If a file is invalid, shows the reason and returns false. */
+bool wsap_ide_reload_debug_configs(wsap_ide *ide);
+
 /* Reloads tasks and debug configurations from trusted roots and appends user
  * tasks once. Revalidates reruns and picker targets after a trust or root change. */
 void wsap_ide_reload_project_configs(wsap_ide *ide);

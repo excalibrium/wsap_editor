@@ -7414,6 +7414,32 @@ static bool same_task(const wsap_task *a, const wsap_task *b)
     return true;
 }
 
+bool wsap_ide_reload_debug_configs(wsap_ide *ide)
+{
+    if (!ide || !ide->dap) return false;
+    /* A picker payload names a position in the previous list. */
+    if (ide->modal_kind == WSAP_MODAL_DEBUG_SESSIONS ||
+        (ide->modal_kind == WSAP_MODAL_NEW_PROCESS && ide->new_process_tab == 2))
+        wsap_modals_close(ide);
+    wsap_dap_clear_configs(ide->dap);
+    bool ok = true;
+    size_t roots = wsap_project_root_count(ide->project);
+    for (size_t i = 0; i < roots; ++i) {
+        const char *root = wsap_project_root_path(ide->project, i);
+        if (!wsap_settings_is_path_trusted(&ide->settings, root)) continue;
+        wsap_dap_config *configs = NULL;
+        size_t count = 0;
+        char error[sizeof(ide->toast_text)];
+        if (!wsap_dap_load_configs(root, &configs, &count, error, sizeof(error))) {
+            if (ok) wsap_ide_show_toast(ide, error, NULL);
+            ok = false;
+        }
+        for (size_t j = 0; j < count; ++j) wsap_dap_add_config(ide->dap, &configs[j]);
+        wsap_dap_configs_free(configs, count);
+    }
+    return ok;
+}
+
 void wsap_ide_reload_project_configs(wsap_ide *ide)
 {
     if (!ide) return;
@@ -7421,25 +7447,17 @@ void wsap_ide_reload_project_configs(wsap_ide *ide)
         stop_checker(ide);
         wsap_ide_refresh_diagnostics(ide);
     }
-    /* A picker payload names a position in the previous list. */
-    if (ide->modal_kind == WSAP_MODAL_TASKS || ide->modal_kind == WSAP_MODAL_DEBUG_SESSIONS ||
-        (ide->modal_kind == WSAP_MODAL_NEW_PROCESS && ide->new_process_tab >= 2))
+    if (ide->modal_kind == WSAP_MODAL_TASKS ||
+        (ide->modal_kind == WSAP_MODAL_NEW_PROCESS && ide->new_process_tab == 3))
         wsap_modals_close(ide);
+    (void)wsap_ide_reload_debug_configs(ide);
 
     wsap_task_list tasks;
     wsap_tasks_init(&tasks);
-    wsap_dap_clear_configs(ide->dap);
     size_t roots = wsap_project_root_count(ide->project);
     for (size_t i = 0; i < roots; ++i) {
         const char *root = wsap_project_root_path(ide->project, i);
-        if (!wsap_settings_is_path_trusted(&ide->settings, root)) continue;
-        wsap_tasks_load_root(&tasks, root);
-        wsap_dap_config *configs = NULL;
-        size_t count = 0;
-        if (ide->dap && wsap_dap_load_configs(root, &configs, &count)) {
-            for (size_t j = 0; j < count; ++j) wsap_dap_add_config(ide->dap, &configs[j]);
-            wsap_dap_configs_free(configs, count);
-        }
+        if (wsap_settings_is_path_trusted(&ide->settings, root)) wsap_tasks_load_root(&tasks, root);
     }
     wsap_tasks_load_workspace(&tasks, NULL);
     size_t last = wsap_tasks_last_index(&ide->tasks);

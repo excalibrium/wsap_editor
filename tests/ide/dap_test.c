@@ -357,7 +357,9 @@ static void child_sessions(const char *self, const char *root, struct session *s
     test_write_string(path, json);
     wsap_dap_config *configs;
     size_t count;
-    assert(wsap_dap_load_configs(root, &configs, &count) && count == 1 && configs[0].env_count == 3);
+    char error[128];
+    assert(wsap_dap_load_configs(root, &configs, &count, error, sizeof(error)));
+    assert(count == 1 && configs[0].env_count == 3);
     wsap_dap_client *c = s->dap;
     assert(wsap_dap_add_config(c, &configs[0]));
     wsap_dap_configs_free(configs, count);

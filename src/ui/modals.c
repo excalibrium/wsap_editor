@@ -3559,6 +3559,8 @@ static void open_modal(wsap_ide *ide, wsap_modal_kind kind, bool keep_query)
 
 void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
 {
+    if (kind == WSAP_MODAL_DEBUG_SESSIONS || kind == WSAP_MODAL_NEW_PROCESS)
+        (void)wsap_ide_reload_debug_configs(ide);
     open_modal(ide, kind, false);
 }
 

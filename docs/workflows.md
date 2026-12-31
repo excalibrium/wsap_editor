@@ -173,7 +173,7 @@ To debug a program that needs arguments, such as a web server, describe it in `.
 ]
 ```
 
-Press `F4` or select "Debug → Start Debugging" to start the first configuration. Save changed files first. The editor reads the configurations when it opens or trusts a project, so reopen the project after you edit them.
+Press `F4` or select "Debug → Start Debugging" to start the first configuration. Save changed files first, including `debug.json`: the editor reads it again for each start.
 
 | Key | Behavior |
 |---|---|

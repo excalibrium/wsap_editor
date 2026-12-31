@@ -565,17 +565,20 @@ static bool parse_env(yyjson_val *env, wsap_dap_config *cfg)
 }
 
 bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
-                           size_t *out_count)
+                           size_t *out_count, char *error, size_t error_size)
 {
     if (!root_dir || !out_configs || !out_count)
         return false;
     *out_configs = NULL;
     *out_count = 0;
+    snprintf(error, error_size, "Could not load the debug configurations");
 
     static const char *const k_rel[] = { ".wsap/debug.json", ".zed/debug.json" };
     char *raw = NULL;
+    const char *name = NULL;
     size_t raw_len = 0;
     for (size_t i = 0; i < sizeof(k_rel) / sizeof(k_rel[0]); i++) {
+        name = k_rel[i];
         char *path = wsap_project_resolve_path(root_dir, k_rel[i]);
         if (!path)
             return false;
@@ -585,16 +588,23 @@ bool wsap_dap_load_configs(const char *root_dir, wsap_dap_config **out_configs,
             break;
     }
     if (!raw)
-        return false;
+        return true;
 
     yyjson_read_flag flags = YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS;
-    yyjson_doc *doc = yyjson_read(raw, raw_len, flags);
+    yyjson_read_err invalid;
+    yyjson_doc *doc = yyjson_read_opts(raw, raw_len, flags, NULL, &invalid);
+    if (!doc) {
+        size_t line = 1;
+        for (size_t i = 0; i < invalid.pos && i < raw_len; i++) line += raw[i] == '\n';
+        snprintf(error, error_size, "%s, line %zu: %s", name, line, invalid.msg);
+    }
     free(raw);
     if (!doc)
         return false;
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *arr = yyjson_is_arr(root) ? root : yyjson_obj_get(root, "configurations");
     if (!yyjson_is_arr(arr)) {
+        snprintf(error, error_size, "%s: expected a list of configurations", name);
         yyjson_doc_free(doc);
         return false;
     }
@@ -1496,12 +1506,19 @@ bool wsap_dap_rerun(wsap_dap_client *c)
     if (!c || !c->has_last_launch)
         return false;
     if (c->launched_from_config) {
+        const wsap_dap_config *last = &c->last_launch;
+        size_t match = c->config_count;
         for (size_t i = 0; i < c->config_count; ++i) {
-            if (!same_launch(&c->last_launch, &c->configs[i])) continue;
-            (void)wsap_dap_stop(c);
-            return wsap_dap_start_config(c, i);
+            if (same_launch(last, &c->configs[i])) {
+                match = i;
+                break;
+            }
+            /* An edited configuration keeps its label. */
+            if (match == c->config_count && last->label[0] && !strcmp(last->label, c->configs[i].label)) match = i;
         }
-        return false;
+        if (match == c->config_count) return false;
+        (void)wsap_dap_stop(c);
+        return wsap_dap_start_config(c, match);
     }
     return start(c, &c->last_launch, c->python);
 }
