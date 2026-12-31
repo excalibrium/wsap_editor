@@ -22,6 +22,7 @@ codicon_files = files(
     'symbol-event.svg', 'symbol-field.svg', 'symbol-interface.svg', 'symbol-keyword.svg',
     'symbol-method.svg', 'symbol-namespace.svg', 'symbol-operator.svg', 'symbol-parameter.svg',
     'symbol-property.svg', 'symbol-string.svg', 'symbol-structure.svg', 'symbol-variable.svg',
+    'beaker.svg', 'pass-filled.svg', 'skip.svg',
     'table.svg', 'terminal.svg', 'trash.svg', 'type-hierarchy.svg', 'warning.svg',
     'whole-word.svg',
 )

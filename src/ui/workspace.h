@@ -74,6 +74,7 @@ typedef enum wsap_dock_panel_id {
     WSAP_PANEL_CONSOLE,
     WSAP_PANEL_DIAGNOSTICS,
     WSAP_PANEL_CALL_HIERARCHY,
+    WSAP_PANEL_TESTS,
     WSAP_PANEL_COUNT,
 } wsap_dock_panel_id;
 
@@ -481,6 +482,10 @@ typedef struct wsap_ide {
     wsap_dap_client *dap;
     wsap_task_list tasks;
     struct wsap_checker *checker;
+    struct wsap_pytest *tests;
+    size_t test_selected;
+    uint64_t tests_last_refresh_ms;
+    bool tests_dirty;
     uint64_t checker_batch;
     wsap_toolchain_registry toolchains;
 
@@ -1248,7 +1253,7 @@ bool wsap_ide_poll_io(wsap_ide *ide);
 #define WSAP_IDE_POLL_MS 20u
 
 /* Largest number of descriptors that wsap_ide_poll_fds() reports. */
-#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 4u)
+#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 5u)
 
 /* Writes the descriptors whose input wsap_ide_poll_io() reads to fds and returns
  * their number. The set can change with each event and each poll. */

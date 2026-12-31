@@ -9342,6 +9342,17 @@ void wsap_editor_view_clear_doc_highlights(wsap_editor_view *view)
     wui_tk_widget_invalidate_flags(&view->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
+uint32_t wsap_editor_view_cursor_line(const wsap_editor_view *ev)
+{
+    if (!ev || !ev->doc) {
+        return 0u;
+    }
+    const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
+    uint32_t line = 0u;
+    editor_text_locate(editor_document_text(ev->doc), pc ? pc->head : 0u, &line, NULL);
+    return line;
+}
+
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view)
 {
     if (!view || view->line_h <= 0 || view->widget.bounds.height <= 0) {

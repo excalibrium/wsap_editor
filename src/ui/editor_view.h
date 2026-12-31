@@ -599,6 +599,9 @@ void wsap_editor_view_scroll_rows(wsap_editor_view *view, int delta);
  * move left. Does nothing while lines wrap. */
 void wsap_editor_view_scroll_columns(wsap_editor_view *view, int count, bool half);
 
+/* Returns the primary caret's zero-based line or zero without a document. */
+uint32_t wsap_editor_view_cursor_line(const wsap_editor_view *ev);
+
 /* Returns the visible row count fitting inside the current widget bounds. */
 uint32_t wsap_editor_view_page_lines(const wsap_editor_view *view);
 

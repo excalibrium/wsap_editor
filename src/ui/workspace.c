@@ -15,6 +15,7 @@
 #include "platform/clock.h"
 #include "platform/path.h"
 #include "ide/python.h"
+#include "ide/pytest.h"
 #include "ide/lsp.h"
 #ifdef _WIN32
 #include "platform/win32/runtime.h"
@@ -633,6 +634,7 @@ static const wsap_dock_slot default_dock[WSAP_PANEL_COUNT] = {
     [WSAP_PANEL_PROBLEMS] = WSAP_DOCK_BOTTOM,
     [WSAP_PANEL_TERMINAL] = WSAP_DOCK_BOTTOM,
     [WSAP_PANEL_DEBUG] = WSAP_DOCK_BOTTOM,
+    [WSAP_PANEL_TESTS] = WSAP_DOCK_BOTTOM,
     [WSAP_PANEL_CONSOLE] = WSAP_DOCK_BOTTOM,
     [WSAP_PANEL_DIAGNOSTICS] = WSAP_DOCK_RIGHT,
     [WSAP_PANEL_CALL_HIERARCHY] = WSAP_DOCK_RIGHT,
@@ -811,6 +813,7 @@ void wsap_ide_destroy(wsap_ide *ide)
     free(ide->pending_close_root);
     ide->settings.lsp_enabled = false;
     lsp_pool_stop_all(ide);
+    wsap_pytest_free(ide->tests);
     wsap_checker_free(ide->checker);
     wsap_problems_clear(&ide->problems);
     wsap_dispatch_cleanup_ide(ide);
@@ -1087,6 +1090,7 @@ const char *wsap_dock_panel_title(wsap_dock_panel_id panel_id)
     case WSAP_PANEL_PROBLEMS: return "Problems";
     case WSAP_PANEL_TERMINAL: return "Terminal";
     case WSAP_PANEL_DEBUG: return "Debug";
+    case WSAP_PANEL_TESTS: return "Tests";
     case WSAP_PANEL_CONSOLE: return "Console";
     case WSAP_PANEL_DIAGNOSTICS: return "Diagnostics";
     case WSAP_PANEL_CALL_HIERARCHY: return "Call Hierarchy";
@@ -3613,6 +3617,7 @@ static void set_dock_focus(wsap_ide *ide, int dock)
     ide->focused_dock = ide->active_dock = dock;
     switch (ide->dock_active_panel[dock]) {
     case WSAP_PANEL_TERMINAL: ide->focus_part = WSAP_FOCUS_TERMINAL; break;
+    case WSAP_PANEL_TESTS:
     case WSAP_PANEL_DEBUG:
     case WSAP_PANEL_CONSOLE: ide->focus_part = WSAP_FOCUS_DEBUG_PANEL; break;
     case WSAP_PANEL_SEARCH: ide->focus_part = WSAP_FOCUS_SEARCH_PANEL; break;
@@ -7623,6 +7628,8 @@ static void close_folder_immediate(wsap_ide *ide, size_t root_index)
         }
     }
     if (!wsap_project_remove_root(ide->project, root_index)) return;
+    if (ide->tests && !strcmp(ide->tests->root, removed_copy))
+        wsap_python_clear_tests(ide);
     for (size_t i = 0; i < WSAP_LSP_POOL_MAX; ++i)
         if (ide->lsp_pool[i].root && !strcmp(ide->lsp_pool[i].root, removed_copy))
             lsp_pool_stop_slot(ide, i);
@@ -7665,6 +7672,7 @@ void wsap_ide_close_folder(wsap_ide *ide, size_t root_index)
 static void close_all_folders_immediate(wsap_ide *ide)
 {
     if (!ide || !ide->project) return;
+    wsap_python_clear_tests(ide);
     while (wsap_project_root_count(ide->project) > 0u) {
         wsap_project_remove_root(ide->project, 0u);
     }
@@ -8936,6 +8944,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
     bool changed = wsap_ide_poll_terminals(ide), server_ended = false;
     if (wsap_ide_poll_blame(ide)) changed = true;
     if (wsap_history_poll(ide)) changed = true;
+    if (ide->tests && ide->tests->io && wsap_python_poll_tests(ide)) changed = true;
     ide->collecting_diagnostics = true;
     if (ide->call_preview && wsap_call_preview_poll(ide, wsap_clock_ns() / 1000000u))
         changed = true;
@@ -9053,6 +9062,7 @@ size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX])
     all[n++] = wsap_dap_poll_fd(ide->dap);
     all[n++] = wsap_dap_error_fd(ide->dap);
     all[n++] = wsap_checker_fd(ide->checker);
+    all[n++] = wsap_pytest_fd(ide->tests);
     all[n++] = wsap_watcher_fd(ide->watcher);
     size_t count = 0u;
     for (size_t i = 0u; i < n; i++) {
@@ -9068,7 +9078,9 @@ static bool lsp_needs_poll(const wsap_lsp_client *client)
 
 uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
 {
-    if (now_ms == 0u || (ide->checker && wsap_checker_fd(ide->checker) < 0) || ide->icon_install_job || ide->watch_more || ide->blame_job ||
+    if (now_ms == 0u || (ide->checker && wsap_checker_fd(ide->checker) < 0) ||
+        (ide->tests && (ide->tests_dirty || wsap_pytest_needs_poll(ide->tests))) ||
+        ide->icon_install_job || ide->watch_more || ide->blame_job ||
         ide->call_preview || wsap_history_pending(ide) || wsap_modals_theme_pending(ide) ||
         (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) ||
         wsap_dap_has_queued_output(ide->dap)) {
@@ -10383,6 +10395,7 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
                 build_pane_breadcrumbs(ide, row, act->path);
                 source_button(ide, p, row, WSAP_ICON_PLAY, "Run Python File", WSAP_ACT_PYTHON_RUN_FILE);
                 source_button(ide, p, row, WSAP_ICON_DEBUG, "Debug Python File", WSAP_ACT_PYTHON_DEBUG_FILE);
+                source_button(ide, p, row, WSAP_ICON_BEAKER, "Run Tests in File", WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE);
             } else {
                 build_pane_breadcrumbs(ide, col, act->path);
             }

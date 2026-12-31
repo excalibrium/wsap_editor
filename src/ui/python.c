@@ -2,6 +2,8 @@
 
 #include "ui/python.h"
 #include "ide/python.h"
+#include "ide/pytest.h"
+#include "platform/clock.h"
 #include "platform/path.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -95,8 +97,146 @@ static bool run_file(wsap_ide *ide, const char *root, const char *python,
     return true;
 }
 
+static void refresh_tests(wsap_ide *ide)
+{
+    ide->tests_dirty = false;
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_TESTS);
+}
+
+void wsap_python_clear_tests(wsap_ide *ide)
+{
+    if (!ide->tests) return;
+    wsap_pytest_free(ide->tests);
+    ide->tests = NULL;
+    ide->test_selected = 0;
+    refresh_tests(ide);
+}
+
+bool wsap_python_poll_tests(wsap_ide *ide)
+{
+    struct wsap_pytest *run = ide->tests;
+    if (!run || !run->io) return false;
+    size_t previous = run->count;
+    if (wsap_pytest_poll(run)) {
+        ide->tests_dirty = true;
+        if (ide->test_selected == SIZE_MAX && run->failed) {
+            for (size_t i = previous; i < run->count; ++i)
+                if (run->items[i].status == WSAP_TEST_FAILED) {
+                    ide->test_selected = i;
+                    break;
+                }
+        }
+    }
+    if (!ide->tests_dirty) return false;
+    /* Batch progress while a fast test suite writes many small reports. */
+    uint64_t now = wsap_clock_ns() / 1000000u;
+    if (run->io && now - ide->tests_last_refresh_ms < 50) return false;
+    ide->tests_last_refresh_ms = now;
+    refresh_tests(ide);
+    return true;
+}
+
+static void start_tests(wsap_ide *ide, const char *root, const char *python, const char *path,
+                        const char *venv, uint32_t line, bool rerun)
+{
+    struct wsap_pytest *run = wsap_pytest_start(root, path, python, venv, line,
+                                               rerun ? ide->tests : NULL);
+    if (!run) {
+        wsap_ide_show_toast(ide, "Could not start pytest with the selected interpreter", NULL);
+        return;
+    }
+    wsap_pytest_free(ide->tests);
+    ide->tests = run;
+    ide->test_selected = SIZE_MAX;
+    ide->tests_dirty = false;
+    ide->tests_last_refresh_ms = 0;
+    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_TESTS);
+}
+
+static void execute(wsap_ide *ide, wsap_action_id action, wsap_tab *tab,
+                    const char *root, const char *path)
+{
+    const char *project = wsap_project_root_for_path(ide->project, path);
+    const char *preference = wsap_settings_python_venv(&ide->settings, project);
+    char *venv = preference && *preference ? wsap_python_normalize_venv(preference)
+                                          : wsap_python_detect_venv(root, path, NULL);
+    char *python = preference && *preference && !venv ? NULL : wsap_python_interpreter(venv);
+    if (!python) {
+        wsap_ide_show_toast(ide, "Python not found. Select a Python interpreter.", NULL);
+    } else if (!tab || save_source(ide, tab)) {
+        switch (action) {
+        case WSAP_ACT_PYTHON_DEBUG_FILE:
+            if (wsap_dap_start_python(ide->dap, python, path, root)) {
+                wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
+                wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+            } else {
+                wsap_ide_show_toast(ide, "Could not start debugpy with the selected interpreter", NULL);
+            }
+            break;
+        case WSAP_ACT_PYTHON_RUN_FILE:
+            if (!run_file(ide, root, python, path, venv))
+                wsap_ide_show_toast(ide, "Could not run the Python file", NULL);
+            break;
+        case WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR:
+        case WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE:
+        case WSAP_ACT_PYTHON_RERUN_FAILED_TESTS: {
+            uint32_t line = action == WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR
+                          ? wsap_editor_view_cursor_line(tab->editor) + 1 : 0;
+            start_tests(ide, root, python, path, venv, line,
+                        action == WSAP_ACT_PYTHON_RERUN_FAILED_TESTS);
+            break;
+        }
+        default: break;
+        }
+    }
+    free(python);
+    free(venv);
+}
+
+static void rerun_failures(wsap_ide *ide)
+{
+    const struct wsap_pytest *run = ide->tests;
+    if (!run || !run->failed) {
+        wsap_ide_show_toast(ide, "No failed tests to rerun", NULL);
+        return;
+    }
+    char *path = realpath(run->path, NULL);
+    char *root = path ? source_root(ide, path) : NULL;
+    if (!root || strcmp(root, run->root) || !wsap_settings_is_path_trusted(&ide->settings, root)) {
+        wsap_ide_show_toast(ide, "Open the test file in a trusted folder and run it again", NULL);
+    } else {
+        wsap_pane *pane;
+        size_t index;
+        wsap_tab *tab = wsap_ide_last_file_tab(ide, path, &pane, &index) ? pane->tabs[index] : NULL;
+        if (!tab || wsap_python_source(tab))
+            execute(ide, WSAP_ACT_PYTHON_RERUN_FAILED_TESTS, tab, root, path);
+    }
+    free(root);
+    free(path);
+}
+
 void wsap_python_action(wsap_ide *ide, wsap_action_id action)
 {
+    if (action == WSAP_ACT_PYTHON_SHOW_TESTS) {
+        wsap_ide_focus_dock_panel(ide, WSAP_PANEL_TESTS);
+        return;
+    }
+    if (action == WSAP_ACT_PYTHON_STOP_TESTS) {
+        if (ide->tests && ide->tests->io) {
+            wsap_pytest_cancel(ide->tests);
+            refresh_tests(ide);
+        }
+        return;
+    }
+    if (ide->tests && ide->tests->io && (action == WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR ||
+        action == WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE || action == WSAP_ACT_PYTHON_RERUN_FAILED_TESTS)) {
+        wsap_ide_show_toast(ide, "Stop the current test run first", NULL);
+        return;
+    }
+    if (action == WSAP_ACT_PYTHON_RERUN_FAILED_TESTS) {
+        rerun_failures(ide);
+        return;
+    }
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (!wsap_python_source(tab)) {
         wsap_ide_show_toast(ide, "Open a saved Python source file first", NULL);
@@ -122,26 +262,7 @@ void wsap_python_action(wsap_ide *ide, wsap_action_id action)
         return;
     }
 
-    const char *preference = wsap_settings_python_venv(&ide->settings, wsap_ide_python_root(ide));
-    char *venv = preference && *preference ? wsap_python_normalize_venv(preference)
-                                          : wsap_python_detect_venv(root, tab->path, NULL);
-    char *python = preference && *preference && !venv ? NULL : wsap_python_interpreter(venv);
-    if (!python) {
-        wsap_ide_show_toast(ide, "Python not found. Select a Python interpreter.", NULL);
-    } else if (save_source(ide, tab)) {
-        if (action == WSAP_ACT_PYTHON_DEBUG_FILE) {
-            if (wsap_dap_start_python(ide->dap, python, tab->path, root)) {
-                wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
-                wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
-            } else {
-                wsap_ide_show_toast(ide, "Could not start debugpy with the selected interpreter", NULL);
-            }
-        } else if (!run_file(ide, root, python, tab->path, venv)) {
-            wsap_ide_show_toast(ide, "Could not run the Python file", NULL);
-        }
-    }
-    free(python);
-    free(venv);
+    execute(ide, action, tab, root, tab->path);
     free(root);
 }
 

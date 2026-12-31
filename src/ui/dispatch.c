@@ -353,17 +353,6 @@ static void parent_dir_of(const char *path, char *out, size_t cap)
     out[len] = '\0';
 }
 
-static uint32_t cursor_line(const wsap_editor_view *ev)
-{
-    if (!ev || !ev->doc) {
-        return 0u;
-    }
-    const struct wsap_cursor *pc = wsap_cursors_primary_const(&ev->cursors);
-    uint32_t line = 0u;
-    editor_text_locate(editor_document_text(ev->doc), pc ? pc->head : 0u, &line, NULL);
-    return line;
-}
-
 static void jump_editor_to_line(wsap_ide *ide, wsap_editor_view *ev, uint32_t line)
 {
     if (!ev || !ev->doc) {
@@ -453,7 +442,7 @@ static void fold_recursive_at_caret(wsap_editor_view *ev)
         return;
     }
     struct wsap_syntax_fold enc;
-    if (!find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enc)) {
+    if (!find_enclosing_syntax_fold(ev->syntax, wsap_editor_view_cursor_line(ev), &enc)) {
         return;
     }
     struct wsap_syntax_outline outline =
@@ -476,10 +465,10 @@ static void unfold_recursive_at_caret(wsap_editor_view *ev)
         return;
     }
     struct wsap_syntax_fold enc;
-    if (find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enc)) {
+    if (find_enclosing_syntax_fold(ev->syntax, wsap_editor_view_cursor_line(ev), &enc)) {
         unfold_matching_lines(ev, enc.start_line, enc.end_line, true);
     } else {
-        uint32_t ln = cursor_line(ev);
+        uint32_t ln = wsap_editor_view_cursor_line(ev);
         unfold_matching_lines(ev, ln, ln, false);
     }
 }
@@ -867,7 +856,7 @@ static bool active_lsp_range(const wsap_editor_view *ev, char **out_uri,
     uint64_t e = pc ? wsap_cursor_end(*pc) : 0u;
     if (s == e) {
         struct editor_line li;
-        uint32_t ln = cursor_line(ev);
+        uint32_t ln = wsap_editor_view_cursor_line(ev);
         if (editor_text_line(editor_document_text(ev->doc), ln, &li)) {
             s = li.start;
             e = li.start + li.length;
@@ -2016,7 +2005,7 @@ static void toggle_editor_breakpoint(wsap_ide *ide, wsap_editor_view *ev)
     if (!ev) {
         return;
     }
-    uint32_t ln = cursor_line(ev);
+    uint32_t ln = wsap_editor_view_cursor_line(ev);
     bool present = wsap_breakpoints_toggle(&ev->breakpoints, ln);
     breakpoint_changed(ev, ln);
     wsap_ide_show_toast(ide, present ? "Breakpoint set" : "Breakpoint removed", NULL);
@@ -2730,7 +2719,7 @@ static void toggle_fold_at_caret(wsap_editor_view *ev)
     if (!ev || !ev->doc) {
         return;
     }
-    uint32_t ln = cursor_line(ev);
+    uint32_t ln = wsap_editor_view_cursor_line(ev);
     if (!wsap_editor_view_toggle_fold(ev, ln)) {
         struct wsap_syntax_fold enc;
         if (find_enclosing_syntax_fold(ev->syntax, ln, &enc)) {
@@ -2744,7 +2733,7 @@ static void toggle_fold_recursive_at_caret(wsap_editor_view *ev)
 {
     struct wsap_syntax_fold enclosing;
     if (!ev || !ev->folds || !ev->syntax ||
-        !find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enclosing)) return;
+        !find_enclosing_syntax_fold(ev->syntax, wsap_editor_view_cursor_line(ev), &enclosing)) return;
     if (editor_folds_hidden(ev->folds, enclosing.start_line + 1u)) unfold_recursive_at_caret(ev);
     else fold_recursive_at_caret(ev);
     invalidate_widget(&ev->widget);
@@ -2866,6 +2855,11 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_PYTHON_SELECT_INTERPRETER:
         wsap_modals_open(ide, WSAP_MODAL_PYTHON_VENVS);
         return true;
+    case WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR:
+    case WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE:
+    case WSAP_ACT_PYTHON_RERUN_FAILED_TESTS:
+    case WSAP_ACT_PYTHON_STOP_TESTS:
+    case WSAP_ACT_PYTHON_SHOW_TESTS:
     case WSAP_ACT_PYTHON_RUN_FILE:
     case WSAP_ACT_PYTHON_DEBUG_FILE:
         wsap_python_action(ide, id);
@@ -2947,7 +2941,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_DEBUGGER_TOGGLE_ENABLE_BREAKPOINT: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev) {
-            uint32_t ln = cursor_line(ev);
+            uint32_t ln = wsap_editor_view_cursor_line(ev);
             const struct wsap_breakpoint *bp = wsap_breakpoints_find(&ev->breakpoints, ln);
             if (bp) {
                 wsap_breakpoints_set_enabled(&ev->breakpoints, ln, !bp->enabled);
@@ -2972,7 +2966,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_DEBUGGER_UNSET_BREAKPOINT: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev) {
-            uint32_t ln = cursor_line(ev);
+            uint32_t ln = wsap_editor_view_cursor_line(ev);
             if (wsap_breakpoints_find(&ev->breakpoints, ln)) {
                 wsap_breakpoints_toggle(&ev->breakpoints, ln);
                 breakpoint_changed(ev, ln);
@@ -3524,7 +3518,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev && ev->folds) {
             struct wsap_syntax_fold enc;
-            if (find_enclosing_syntax_fold(ev->syntax, cursor_line(ev), &enc)) {
+            if (find_enclosing_syntax_fold(ev->syntax, wsap_editor_view_cursor_line(ev), &enc)) {
                 editor_folds_add(ev->folds, enc.start_line, enc.end_line, NULL);
                 editor_folds_normalize(ev->folds);
                 invalidate_widget(&ev->widget);
@@ -3535,7 +3529,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_UNFOLD_LINES: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev) {
-            uint32_t ln = cursor_line(ev);
+            uint32_t ln = wsap_editor_view_cursor_line(ev);
             unfold_matching_lines(ev, ln, ln, false);
         }
         return true;
@@ -3629,7 +3623,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         dispatch_state *slot = dispatch_cache_for(ide);
         if (ev && ev->doc && slot) {
             bool condition = id == WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION;
-            uint32_t ln = cursor_line(ev);
+            uint32_t ln = wsap_editor_view_cursor_line(ev);
             const struct wsap_breakpoint *bp = wsap_breakpoints_find(&ev->breakpoints, ln);
             const char *init = bp ? (condition ? bp->condition : bp->log_message) : "";
             slot->breakpoint = capture_origin(ide, 0);
@@ -3647,7 +3641,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (step_diff(ide, 1)) return true;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         uint32_t next = 0u;
-        if (ev && wsap_diff_hunks_next(&ev->diff_hunks, cursor_line(ev), &next)) {
+        if (ev && wsap_diff_hunks_next(&ev->diff_hunks, wsap_editor_view_cursor_line(ev), &next)) {
             jump_editor_to_line(ide, ev, next);
         } else {
             wsap_ide_show_toast(ide, "No next change hunk", NULL);
@@ -3659,7 +3653,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         if (step_diff(ide, -1)) return true;
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         uint32_t prev = 0u;
-        if (ev && wsap_diff_hunks_prev(&ev->diff_hunks, cursor_line(ev), &prev)) {
+        if (ev && wsap_diff_hunks_prev(&ev->diff_hunks, wsap_editor_view_cursor_line(ev), &prev)) {
             jump_editor_to_line(ide, ev, prev);
         } else {
             wsap_ide_show_toast(ide, "No previous change hunk", NULL);
@@ -3669,7 +3663,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_TOGGLE_SELECTED_DIFF_HUNKS: {
         const wsap_tab *shown = wsap_ide_active_tab(ide);
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
-        if (ev && !(shown && shown->diff_view)) wsap_ide_toggle_inline_change(ide, ev, cursor_line(ev));
+        if (ev && !(shown && shown->diff_view)) wsap_ide_toggle_inline_change(ide, ev, wsap_editor_view_cursor_line(ev));
         return true;
     }
     case WSAP_ACT_EDITOR_EXPAND_ALL_DIFF_HUNKS: {
@@ -3691,7 +3685,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
                 wsap_ide_request_blame(ide);
                 ev->last_caret_line_valid = false;
                 if (ev->on_caret_line_changed && ev->doc) {
-                    ev->on_caret_line_changed(ev->cb_ud, ev, cursor_line(ev));
+                    ev->on_caret_line_changed(ev->cb_ud, ev, wsap_editor_view_cursor_line(ev));
                 }
                 wsap_ide_show_toast(ide, "Inline git blame enabled", NULL);
             } else {

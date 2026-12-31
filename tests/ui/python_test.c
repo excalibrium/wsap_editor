@@ -4,6 +4,7 @@
 #endif
 
 #include "ide/python.h"
+#include "ide/pytest.h"
 #include "ui/dispatch.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -28,7 +29,7 @@ static void tick(wsap_ide *ide, unsigned i)
     if (i > 8000) {
         for (size_t j = 0; j < wsap_dap_console_count(ide->dap); j++)
             fprintf(stderr, "%s\n", wsap_dap_console_get(ide->dap, j));
-        assert(0 && "debugger timed out");
+        assert(0 && "Python process timed out");
     }
     wsap_ide_poll_io(ide);
     nanosleep(&(struct timespec){0, 1000000L}, NULL);
@@ -73,6 +74,9 @@ static void test_debugger(wsap_ide *ide, const char *root)
     wsap_modals_close(ide);
     assert(wsap_dap_get_state(ide->dap) == WSAP_DAP_IDLE);
     assert(!wsap_settings_is_path_trusted(&ide->settings, root));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT && !ide->tests);
+    wsap_modals_close(ide);
     if (!python || !*python) return;
     char *venv = wsap_python_normalize_venv(python);
     if (venv) wsap_ide_set_python_venv(ide, venv);
@@ -105,6 +109,49 @@ static void test_debugger(wsap_ide *ide, const char *root)
     assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_CONTINUE, NULL));
     for (unsigned i = 0; wsap_dap_get_state(ide->dap) != WSAP_DAP_EXITED; ++i) tick(ide, i);
     assert(!source->editor->debug_line && !wsap_dap_exit_code(ide->dap));
+}
+
+static void test_runner(wsap_ide *ide, const char *root, const char *other)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "test_boxes.py");
+    test_write_string(path, "import pytest\n"
+        "@pytest.mark.parametrize('n', [1, 2])\n"
+        "def test_boxes(n):\n"
+        "    assert n == 2\n"
+        "def test_other(): pass\n");
+    wsap_tab *tab = wsap_ide_open_file(ide, path, 4, 1);
+    assert(tab && wsap_editor_view_cursor_line(tab->editor) == 3);
+    tab->disk_conflict = true;
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR, NULL));
+    assert(!ide->tests);
+    tab->disk_conflict = false;
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR, NULL));
+    struct wsap_pytest *run = ide->tests;
+    assert(run && run->io && !strcmp(run->root, root));
+    assert(ide->dock_active_panel[WSAP_DOCK_BOTTOM] == WSAP_PANEL_TESTS);
+    int fds[WSAP_IDE_POLL_FD_MAX];
+    size_t count = wsap_ide_poll_fds(ide, fds), i = 0;
+    while (i < count && fds[i] != wsap_pytest_fd(run)) ++i;
+    assert(i < count);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE, NULL));
+    assert(ide->tests == run);
+    for (unsigned j = 0; run->io; ++j) tick(ide, j);
+    assert(run->failed == 1 && run->passed == 1 && !run->message[0]);
+    assert(ide->test_selected == 0 && !ide->tests_dirty);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE, NULL));
+    for (unsigned j = 0; ide->tests->io; ++j) tick(ide, j);
+    assert(ide->tests->count == 3 && ide->tests->failed == 1);
+
+    assert(wsap_ide_open_file(ide, other, 1, 1));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RERUN_FAILED_TESTS, NULL));
+    assert(ide->tests->io && !strcmp(ide->tests->path, path));
+    for (unsigned j = 0; ide->tests->io; ++j) tick(ide, j);
+    assert(ide->tests->count == 1 && ide->tests->failed == 1);
+    assert(strstr(ide->tests->items[0].id, "[1]"));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RERUN_FAILED_TESTS, NULL));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_STOP_TESTS, NULL));
+    assert(!ide->tests->io && ide->tests->canceled && !ide->tests_dirty);
 }
 
 static void run_script(wsap_ide *ide, const char *root)
@@ -168,6 +215,7 @@ int main(void)
             assert(!wsap_settings_python_venv(&ide.settings, b));
             assert(!strcmp(wsap_settings_python_venv(&ide.settings, a), venv));
             assert(!ide.lsp);
+            test_runner(&ide, a, path);
             run_script(&ide, a);
             test_run_tool(b, (const char *const[]){python, "-m", "venv", "--without-pip", ".venv", NULL});
             assert(wsap_settings_add_trusted_path(&ide.settings, b));

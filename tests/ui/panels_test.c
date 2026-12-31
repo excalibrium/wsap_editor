@@ -19,6 +19,7 @@
 
 #include "editor/annotations.h"
 #include "editor/syntax.h"
+#include "ide/pytest.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
 #include "ui/docking.h"
@@ -451,7 +452,8 @@ static void test_dock_tabs_svg_icons_tooltips_and_dnd(void)
     wsap_panels_rebuild_bottom(&ide);
     wui_tk_widget *bottom_hdr = wui_tk_widget_child_at(bottom, 0u);
     assert(bottom_hdr != NULL);
-    assert(ide.dock_panel_count[WSAP_DOCK_BOTTOM] == 4u);
+    assert(ide.dock_panel_count[WSAP_DOCK_BOTTOM] == 5u);
+    assert(ide.dock_panels[WSAP_DOCK_BOTTOM][4] == WSAP_PANEL_TESTS);
     wui_tk_widget *debug_tab = wui_tk_widget_child_at(bottom_hdr, 2u);
     assert(debug_tab != NULL);
     assert(strcmp(wui_tk_widget_tooltip(debug_tab), "Debug") == 0);
@@ -1526,6 +1528,74 @@ static void press_button(wui_tk_widget *button)
     assert(wui_tk_widget_event(button, &key));
 }
 
+static void press_panel_button(wui_tk_surface *surface, wui_tk_widget *body, const char *label)
+{
+    wui_tk_widget *button = find_widget_with_tooltip(body, label);
+    assert(button);
+    wui_tk_widget_focus(button);
+    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
+}
+
+static void test_pytest_panel(const char *root)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.settings.trust_all_worktrees = false;
+    wui_tk_surface surface;
+    wui_tk_font_session *fonts = show_panel_surface(&ide, &surface, wui_tk_vec2i_make(1164, 710));
+    char path[PATH_MAX], dir[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "pytest-project");
+    test_mkdir_p(dir);
+    wsap_ide_open_folder(&ide, dir);
+    test_path_join(path, sizeof(path), dir, "test_box.py");
+    test_write_string(path, "# a\n# b\n# c\n");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PYTHON_SHOW_TESTS, NULL));
+    wui_tk_widget *body = ide.dock_bottom_body;
+    assert(find_widget_containing(body, "Open a Python test file"));
+    struct wsap_pytest *run = ide.tests = calloc(1, sizeof(*run));
+    assert(run);
+    run->path = strdup(path);
+    run->root = strdup(dir);
+    run->count = run->total = 100;
+    run->failed = 2;
+    run->passed = run->count - run->failed;
+    run->items = calloc(run->count, sizeof(*run->items));
+    assert(run->items);
+    for (size_t i = 0; i < run->count; ++i) {
+        char id[96];
+        snprintf(id, sizeof(id), "test_box.py::TestBox::test_volume[%zu]", i);
+        run->items[i].id = strdup(id);
+        run->items[i].line = 2;
+        if (i == 1 || i == 99) {
+            run->items[i].status = WSAP_TEST_FAILED;
+            run->items[i].line = 3;
+            run->items[i].message = strdup("AssertionError in test_volume");
+        }
+    }
+    ide.test_selected = 1;
+    wsap_panels_rebuild_for(&ide, WSAP_PANEL_TESTS);
+    assert(find_widget_containing(body, "AssertionError in test_volume"));
+    assert(!find_widget_with_tooltip(body, run->items[99].id));
+    wui_tk_surface_prepare(&surface);
+    press_panel_button(&surface, body, "Next Failure");
+    assert(ide.test_selected == 99 && find_widget_with_tooltip(body, run->items[99].id));
+    wsap_tab *tab = wsap_ide_active_tab(&ide);
+    assert(tab && !strcmp(tab->path, path) && wsap_editor_view_cursor_line(tab->editor) == 2);
+    press_panel_button(&surface, body, "Previous Test Page");
+    assert(ide.test_selected == 48);
+    press_panel_button(&surface, body, run->items[50].id);
+    assert(ide.test_selected == 50 && wsap_editor_view_cursor_line(tab->editor) == 1);
+    assert(!wsap_settings_is_path_trusted(&ide.settings, dir));
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_PYTHON_RERUN_FAILED_TESTS, NULL));
+    assert(ide.tests == run && !run->io);
+    wsap_ide_close_folder(&ide, 0);
+    assert(!ide.tests);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_font_done_session(fonts);
+}
+
 #ifdef WSAP_HAS_LIBGIT2
 static void assert_git_file(const char *file, const char *expected)
 {
@@ -1550,14 +1620,6 @@ static void init_git_fixture(const char *root, const char *name, char *repo, cha
     test_run_tool(repo, (const char *const[]){ "git", "add", "example.txt", NULL });
     test_run_tool(repo, (const char *const[]){ "git", "commit", "-m", "initial", NULL });
     test_write_string(file, "base\nmodified\n");
-}
-
-static void press_git_button(wui_tk_surface *surface, wui_tk_widget *body, const char *label)
-{
-    wui_tk_widget *button = find_widget_with_tooltip(body, label);
-    assert(button);
-    wui_tk_widget_focus(button);
-    press_key(surface, WUI_TK_UI_KEY_ENTER, 0);
 }
 
 static void assert_git_selection(wsap_ide *ide, const char *expected, bool staged)
@@ -1794,8 +1856,8 @@ static void test_git_discard(const char *root)
     wsap_ide_focus_dock_panel(&ide, WSAP_PANEL_GIT);
     wui_tk_widget *body = wsap_dock_body_for(&ide, ide.focused_dock);
     assert(body);
-    press_git_button(&surface, body, "Show Hunks");
-    press_git_button(&surface, body, "Discard Hunk");
+    press_panel_button(&surface, body, "Show Hunks");
+    press_panel_button(&surface, body, "Discard Hunk");
     ide.watch_check_due_ms = UINT64_MAX;
     assert(wsap_modals_confirm(&ide, false));
     (void)wsap_ide_poll_io(&ide);
@@ -1809,31 +1871,31 @@ static void test_git_discard(const char *root)
     test_write_string(file, "base\nsecond change\n");
     wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
     if (!find_widget_with_tooltip(body, "Discard Hunk"))
-        press_git_button(&surface, body, "Show Hunks");
+        press_panel_button(&surface, body, "Show Hunks");
     test_write_string(file, "base\nchanged after rendering\n");
-    press_git_button(&surface, body, "Discard Hunk");
+    press_panel_button(&surface, body, "Discard Hunk");
     assert(ide.modal_kind == WSAP_MODAL_NONE);
     assert_git_file(file, "base\nchanged after rendering\n");
-    press_git_button(&surface, body, "Discard Hunk");
+    press_panel_button(&surface, body, "Discard Hunk");
     assert(wsap_git_stage_file(ide.git, "example.txt") == WSAP_GIT_OK);
     assert(wsap_modals_confirm(&ide, false));
     assert_git_file(file, "base\nchanged after rendering\n");
     assert(wsap_git_unstage_file(ide.git, "example.txt") == WSAP_GIT_OK);
     wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
-    press_git_button(&surface, body, "Discard Changes");
+    press_panel_button(&surface, body, "Discard Changes");
     test_write_string(file, "base\nexternal edit\n");
     assert(wsap_modals_confirm(&ide, false));
     assert_git_file(file, "base\nexternal edit\n");
     assert_tab_text(dirty, "draft base\nmodified\n");
 
     wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
-    press_git_button(&surface, body, "Discard Changes");
+    press_panel_button(&surface, body, "Discard Changes");
     wsap_ide_open_folder(&ide, other);
     if (ide.modal_kind != WSAP_MODAL_NONE) assert(wsap_modals_confirm(&ide, false));
     assert_git_file(file, "base\nexternal edit\n");
     assert_git_file(second, "base\nmodified\n");
     wsap_ide_close_folder(&ide, 1);
-    press_git_button(&surface, body, "Discard Changes");
+    press_panel_button(&surface, body, "Discard Changes");
     assert(wsap_modals_confirm(&ide, false));
     (void)wsap_ide_poll_io(&ide);
     assert_git_file(file, "base\n");
@@ -1842,13 +1904,13 @@ static void test_git_discard(const char *root)
     test_path_join(untracked, sizeof(untracked), repo, "scratch.txt");
     test_write_string(untracked, "draft");
     wsap_panels_rebuild_for(&ide, WSAP_PANEL_GIT);
-    press_git_button(&surface, body, "Move Untracked File to Trash");
+    press_panel_button(&surface, body, "Move Untracked File to Trash");
     test_write_string(untracked, "new draft");
     assert(wsap_modals_confirm(&ide, false));
     assert_git_file(untracked, "new draft");
     assert(wsap_git_stage_file(ide.git, "scratch.txt") == WSAP_GIT_OK);
     test_write_string(untracked, "now tracked");
-    press_git_button(&surface, body, "Move Untracked File to Trash");
+    press_panel_button(&surface, body, "Move Untracked File to Trash");
     assert(ide.modal_kind == WSAP_MODAL_NONE);
     assert_git_file(untracked, "now tracked");
     assert(wui_tk_surface_finish(&surface));
@@ -2629,6 +2691,7 @@ int main(void)
     test_settings_switch_callback_without_action_handler();
     test_dock_size_controls();
     test_concurrent_ides_panel_state_isolation();
+    test_pytest_panel(root);
     test_project_config_lifetime(root);
 
     test_temp_dir_remove(root);

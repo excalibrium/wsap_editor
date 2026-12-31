@@ -62,8 +62,13 @@ OWN_ACTIONS = (
     "pane::MoveTabToPreviousSplit",
     "project_search::FindTodoAndFixme",
     "python::DebugFile",
+    "python::RerunFailedTests",
     "python::RunFile",
+    "python::RunTestAtCursor",
+    "python::RunTestsInFile",
     "python::SelectInterpreter",
+    "python::ShowTests",
+    "python::StopTests",
     "search::TogglePreserveCase",
     "vim::Decrement",
     "vim::Increment",
@@ -130,6 +135,8 @@ def camel_to_label(text: str) -> str:
 
 ACTION_VERBS = {
     "python::RunFile": "Run File",
+    "python::RunTestAtCursor": "Run Test at Cursor",
+    "python::RunTestsInFile": "Run Tests in File",
     "python::DebugFile": "Debug File",
     "python::SelectInterpreter": "Select Interpreter",
     "project_panel::NewSearchInDirectory": "Search in Directory",

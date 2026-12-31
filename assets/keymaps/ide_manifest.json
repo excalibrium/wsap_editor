@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 636,
-  "ide_count": 543,
+  "total_union": 641,
+  "ide_count": 548,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -7713,6 +7713,20 @@
       "contexts": []
     },
     {
+      "enum": "WSAP_ACT_PYTHON_RERUN_FAILED_TESTS",
+      "name": "python::RerunFailedTests",
+      "label": "Python: Rerun Failed Tests",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_PYTHON_RUN_FILE",
       "name": "python::RunFile",
       "label": "Python: Run File",
@@ -7727,9 +7741,65 @@
       "contexts": []
     },
     {
+      "enum": "WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR",
+      "name": "python::RunTestAtCursor",
+      "label": "Python: Run Test at Cursor",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE",
+      "name": "python::RunTestsInFile",
+      "label": "Python: Run Tests in File",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_PYTHON_SELECT_INTERPRETER",
       "name": "python::SelectInterpreter",
       "label": "Python: Select Interpreter",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_SHOW_TESTS",
+      "name": "python::ShowTests",
+      "label": "Python: Show Tests",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_STOP_TESTS",
+      "name": "python::StopTests",
+      "label": "Python: Stop Tests",
       "namespace": "python",
       "platforms": [
         "linux",

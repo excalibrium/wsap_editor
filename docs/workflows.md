@@ -143,6 +143,18 @@ Press `F9` to toggle a breakpoint before launch. Use `Shift+F9` to enter a log m
 | `Shift+F11` | Step out |
 | `Shift+F5` | Stop |
 
+### Run pytest from the editor
+
+Install [pytest](https://docs.pytest.org/en/stable/how-to/usage.html) in the selected project interpreter. Click the beaker beside the Python file's breadcrumbs to run that file. Each run saves the test file first. The Tests panel groups methods by class and shows the first failure. Select a result to jump to its source. The copy button copies the selected failure or skip message.
+
+| Command | Scope |
+|---|---|
+| Python → Run Tests in File | All tests that pytest collects from the active file |
+| Python → Run Test at Cursor | The function or method around the caret, including its decorators and all parameter values |
+| Python → Rerun Failed Tests | The last run's failed case IDs, including their parameter values. The editor uses the original project even after you switch tabs. A collection error reruns the whole file. |
+| Python → Stop Tests | Cancels the worker and keeps the results already reported |
+| Python → Show Tests | Opens the results without starting a run |
+
 ## Code intelligence and previews
 
 Markdown, SVG, and CSV previews follow unsaved edits from the source tab and move with the tab when saved under a new name. In image previews, pan with a touchpad or by dragging, and zoom with the scroll wheel or by holding `Ctrl` or `Cmd` while scrolling vertically on a touchpad.

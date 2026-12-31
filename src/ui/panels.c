@@ -30,6 +30,7 @@
 #include "editor/position.h"
 #include "editor/syntax.h"
 #include "editor/text.h"
+#include "ide/pytest.h"
 #include "ui/call_preview.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
@@ -1060,6 +1061,7 @@ static wsap_icon_id dock_panel_icon(wsap_dock_panel_id panel_id)
     case WSAP_PANEL_PROBLEMS:       return WSAP_ICON_PROBLEMS;
     case WSAP_PANEL_TERMINAL:       return WSAP_ICON_FILE_TERMINAL;
     case WSAP_PANEL_DEBUG:          return WSAP_ICON_DEBUG;
+    case WSAP_PANEL_TESTS:          return WSAP_ICON_BEAKER;
     case WSAP_PANEL_CONSOLE:        return WSAP_ICON_CONSOLE;
     case WSAP_PANEL_DIAGNOSTICS:    return WSAP_ICON_DIAGNOSTICS;
     case WSAP_PANEL_CALL_HIERARCHY: return WSAP_ICON_CALL_HIERARCHY;
@@ -6921,6 +6923,189 @@ static const char *dap_state_label(wsap_dap_state st)
     }
 }
 
+enum { TESTS_PER_PAGE = 48 };
+
+static void select_test(wsap_ide *ide, size_t index, bool jump)
+{
+    struct wsap_pytest *run = ide->tests;
+    if (!run || index >= run->count) return;
+    ide->test_selected = index;
+    if (jump) wsap_ide_open_file(ide, run->path, run->items[index].line, 1);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_TESTS);
+}
+
+static void select_test_cb(wui_tk_button *btn, void *ud)
+{
+    select_test(ud, (uintptr_t)wui_tk_button_widget(btn)->userdata, true);
+}
+
+static void test_page_cb(wui_tk_button *btn, void *ud)
+{
+    select_test(ud, (uintptr_t)wui_tk_button_widget(btn)->userdata, false);
+}
+
+static void copy_test_cb(wui_tk_button *btn, void *ud)
+{
+    wsap_ide *ide = ud;
+    size_t index = (uintptr_t)wui_tk_button_widget(btn)->userdata;
+    if (ide->tests && index < ide->tests->count)
+        wsap_dispatch_copy_text(ide, ide->tests->items[index].message);
+}
+
+static void next_failure_cb(wui_tk_button *btn, void *ud)
+{
+    (void)btn;
+    wsap_ide *ide = ud;
+    const struct wsap_pytest *run = ide->tests;
+    if (!run || !run->failed) return;
+    size_t index = ide->test_selected < run->count ? ide->test_selected + 1 : 0;
+    for (size_t i = 0; i < run->count; ++i, ++index) {
+        if (index == run->count) index = 0;
+        if (run->items[index].status == WSAP_TEST_FAILED) {
+            select_test(ide, index, true);
+            return;
+        }
+    }
+}
+
+static void test_message(wui_tk_widget *parent, const char *message)
+{
+    wui_tk_label *text = wui_tk_label_new(parent, message);
+    wui_tk_widget_set_class(wui_tk_label_widget(text), "ide-test-message");
+    wui_tk_label_set_wrap(text, WUI_TK_LABEL_WRAP_WORD);
+}
+
+static void build_test_rows(wsap_ide *ide, wui_tk_widget *list, size_t selected)
+{
+    const struct wsap_pytest *run = ide->tests;
+    size_t start = selected / TESTS_PER_PAGE * TESTS_PER_PAGE;
+    size_t end = start + TESTS_PER_PAGE;
+    if (end > run->count) end = run->count;
+    if (run->count > TESTS_PER_PAGE) {
+        wui_tk_widget *pages = wui_tk_row_new(list);
+        wui_tk_widget_set_class(pages, "ide-dock-header tool-strip");
+        if (start)
+            add_svg_btn(ide, pages, "Previous", WSAP_ICON_ARROW_LEFT, NULL,
+                        "Previous Test Page", test_page_cb, ide, start - TESTS_PER_PAGE);
+        char label[96];
+        snprintf(label, sizeof(label), "%zu–%zu of %zu", start + 1, end, run->count);
+        add_section_title(pages, label);
+        if (end < run->count)
+            add_svg_btn(ide, pages, "Next", WSAP_ICON_ARROW_RIGHT, NULL,
+                        "Next Test Page", test_page_cb, ide, end);
+    }
+
+    const char *group = NULL;
+    size_t length = 0;
+    for (size_t i = start; i < end; ++i) {
+        const struct wsap_test_result *row = &run->items[i];
+        const char *name = strstr(row->id, "::");
+        name = name ? name + 2 : row->id;
+        const char *sep = strstr(name, "::");
+        const char *args = strchr(name, '[');
+        if (sep && (!args || sep < args)) {
+            size_t n = (size_t)(sep - name);
+            if (!group || n != length || memcmp(name, group, n)) {
+                char *title = strndup(name, n);
+                if (title) add_section_title(list, title);
+                free(title);
+                group = name;
+                length = n;
+            }
+            name = sep + 2;
+        } else if (group) {
+            add_section_title(list, basename_of(run->path));
+            group = NULL;
+        }
+        wui_tk_widget *slot = wui_tk_stack_new(list);
+        wui_tk_widget_set_class(slot, "ide-test-result");
+        bool failed = row->status == WSAP_TEST_FAILED;
+        bool passed = row->status == WSAP_TEST_PASSED;
+        wsap_icon_id icon = failed ? WSAP_ICON_PROBLEMS : passed ? WSAP_ICON_PASS_FILLED : WSAP_ICON_SKIP;
+        wui_tk_color color = failed ? ide->theme->error : passed ? ide->theme->git_added : ide->theme->fg_muted;
+        wui_tk_label *caption;
+        wui_tk_button *button = wsap_icon_label_button(ide->icon_cache, slot, icon, color,
+                                                       row->id, name, &caption);
+        wui_tk_widget *target = wui_tk_button_widget(button);
+        wui_tk_widget_set_class(target, i == selected ? "ide-row active" : "ide-row");
+        wui_tk_widget_set_class(wui_tk_label_widget(caption), "ide-test-name");
+        target->userdata = (void *)(uintptr_t)i;
+        wui_tk_button_on_click(button, select_test_cb, ide);
+    }
+}
+
+static void test_count(wui_tk_widget *bar, size_t count, const char *state, const char *cls)
+{
+    char text[48];
+    snprintf(text, sizeof(text), "%zu %s", count, state);
+    wui_tk_label *label = wui_tk_label_new(bar, text);
+    wui_tk_widget_set_class(wui_tk_label_widget(label), count && cls ? cls : "ide-test-count");
+}
+
+static void build_bottom_tests(wsap_ide *ide, wui_tk_widget *parent)
+{
+    const struct wsap_pytest *run = ide->tests;
+    wui_tk_widget *bar = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(bar, "ide-dock-header tool-strip ide-test-bar");
+    if (run && run->io) {
+        add_svg_btn(ide, bar, "Stop", WSAP_ICON_STOP, NULL, "Stop Tests",
+                    dispatch_btn_cb, ide, WSAP_ACT_PYTHON_STOP_TESTS);
+        add_section_title(bar, run->total ? "Running" : "Collecting");
+    } else {
+        add_btn(bar, "Run File", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE);
+        add_btn(bar, "At Cursor", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR);
+        if (run && run->failed)
+            add_btn(bar, "Rerun Failed", "ide-btn-compact", dispatch_btn_cb, ide, WSAP_ACT_PYTHON_RERUN_FAILED_TESTS);
+    }
+    if (!run) {
+        add_empty_state(parent, "Open a Python test file and choose Run File or At Cursor.");
+        return;
+    }
+    char summary[128];
+    if (run->io && run->total) {
+        snprintf(summary, sizeof(summary), "%zu of %zu", run->count, run->total);
+        add_section_title(bar, summary);
+    }
+    test_count(bar, run->passed, "passed", "ide-test-count passed");
+    test_count(bar, run->failed, "failed", "ide-test-count failed");
+    test_count(bar, run->skipped, "skipped", NULL);
+    if (run->failed)
+        add_svg_btn(ide, bar, "Next", WSAP_ICON_ARROW_DOWN, NULL, "Next Failure",
+                    next_failure_cb, ide, 0);
+    if (!run->count) {
+        add_empty_state(parent, *run->message ? run->message :
+                                run->io ? "Waiting for test results…" : "No tests collected");
+        return;
+    }
+    if (*run->message) test_message(parent, run->message);
+
+    size_t selected = ide->test_selected < run->count ? ide->test_selected : 0;
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_TESTS);
+    bool split = dock == WSAP_DOCK_BOTTOM || dock == WSAP_DOCK_TOP;
+    wui_tk_widget *body = split ? wui_tk_row_new(parent) : parent;
+    if (split) wui_tk_widget_set_class(body, "ide-debug-columns");
+    wui_tk_widget *list = wui_tk_column_new(body);
+    wui_tk_widget_set_class(list, "ide-scroll-list");
+    build_test_rows(ide, list, selected);
+
+    wui_tk_widget *detail = wui_tk_column_new(body);
+    wui_tk_widget_set_class(detail, "ide-scroll-list debug-column");
+    wui_tk_widget *info = wui_tk_row_new(detail);
+    wui_tk_widget_set_class(info, "ide-dock-header tool-strip");
+    const struct wsap_test_result *item = &run->items[selected];
+    char location[PATH_MAX + 32];
+    snprintf(location, sizeof(location), "%s:%u", basename_of(run->path), item->line);
+    add_btn(info, location, "ide-btn-compact", select_test_cb, ide, selected);
+    const char *status = item->status == WSAP_TEST_FAILED ? "Failed" :
+                         item->status == WSAP_TEST_PASSED ? "Passed" : "Skipped";
+    snprintf(summary, sizeof(summary), "%s   %.2f ms", item->collection ? "Collection failed" : status, item->ms);
+    add_section_title(info, summary);
+    if (item->message)
+        add_svg_btn(ide, info, "Copy", WSAP_ICON_COPY, NULL, "Copy Test Output",
+                    copy_test_cb, ide, selected);
+    test_message(detail, item->message ? item->message : item->id);
+}
+
 static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
 {
     wui_tk_widget *bar = wui_tk_row_new(parent);
@@ -7545,6 +7730,7 @@ static void build_dock_panel_content(wsap_ide *ide, wui_tk_widget *parent,
     case WSAP_PANEL_PROBLEMS:       build_bottom_problems(ide, parent); break;
     case WSAP_PANEL_TERMINAL:       build_panel_terminal(ide, parent); break;
     case WSAP_PANEL_DEBUG:          build_bottom_debug(ide, parent); break;
+    case WSAP_PANEL_TESTS:          build_bottom_tests(ide, parent); break;
     case WSAP_PANEL_CONSOLE:        build_bottom_console(ide, parent); break;
     case WSAP_PANEL_DIAGNOSTICS:    build_panel_diagnostics(ide, parent); break;
     case WSAP_PANEL_CALL_HIERARCHY: build_panel_call_hierarchy(ide, parent); break;
@@ -10245,6 +10431,12 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Run Python File", WSAP_ACT_PYTHON_RUN_FILE),
         MENU_ITEM("Debug Python File", WSAP_ACT_PYTHON_DEBUG_FILE),
         MENU_ITEM("Select Python Interpreter", WSAP_ACT_PYTHON_SELECT_INTERPRETER),
+        MENU_SEP(),
+        MENU_ITEM("Show Tests", WSAP_ACT_PYTHON_SHOW_TESTS),
+        MENU_ITEM("Run Tests in File", WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE),
+        MENU_ITEM("Run Test at Cursor", WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR),
+        MENU_ITEM("Rerun Failed Tests", WSAP_ACT_PYTHON_RERUN_FAILED_TESTS),
+        MENU_ITEM("Stop Tests", WSAP_ACT_PYTHON_STOP_TESTS),
     };
     static const wui_tk_menu_item term_items[] = {
         MENU_ITEM("Toggle Terminal Panel", WSAP_ACT_TERMINAL_PANEL_TOGGLE),
