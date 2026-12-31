@@ -187,8 +187,7 @@
 .ide-file-tree .ide-tree-row:checked, .ide-tree-row.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--fg); }
 .ide-tree-row.active:hover { background: var(--control-active-bg); border-color: var(--accent); }
 /* Rows keep their full width, and the list scrolls to reach it. The padding keeps the last
-   row and the ends of the rows clear of the overlay scrollbars. Later rules win, so this
-   comes after the padding of the rows. */
+   row and the ends of the rows clear of the overlay scrollbars. */
 .ide-wide-list { padding-bottom: 12px; }
 .ide-wide-list .ide-tree-row, .ide-wide-list .ide-row, .ide-wide-list .ide-diag-code { min-width: max-content; padding-right: 12px; }
 .ide-call-row { gap: 8px; }
@@ -204,7 +203,7 @@
 .ide-icon-btn.active { background: var(--control-active-bg); color: var(--accent); }
 .ide-window-controls .ide-icon-btn { width: 28px; border-radius: 12px; }
 .ide-window-controls .ide-window-close:hover { background: var(--danger); color: var(--accent-fg); }
-.ide-menu-btn:focus-visible, .ide-icon-btn:focus-visible, .ide-tab-close:focus-visible, .ide-term-tab-close:focus-visible, .ide-stepper-btn:focus-visible { background: var(--control-active-bg); color: var(--accent); }
+.ide-menu-btn:focus-visible, .ide-icon-btn:focus-visible, .ide-titlebar .ide-icon-btn:focus-visible, .ide-source-actions .ide-icon-btn:focus-visible, .ide-tab-close:focus-visible, .ide-term-tab-close:focus-visible, .ide-stepper-btn:focus-visible { background: var(--control-active-bg); color: var(--accent); }
 .ide-tree-guide { width: 14px; height: 24px; border-left-width: 1px; border-color: var(--indent-guide); }
 .ide-tree-chev { flex-direction: row; align-items: center; justify-content: center; width: 14px; height: 24px; }
 .ide-icon-btn.ide-tree-toggle { width: 14px; }
