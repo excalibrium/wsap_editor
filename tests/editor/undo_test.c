@@ -530,6 +530,9 @@ static void test_branching_undo_tree(void)
     assert(!editor_undo_can_undo(undo) && !editor_undo_can_redo(undo));
     assert(editor_undo_node_count(NULL) == 0u);
     assert(editor_undo_current_node(NULL) == 0u);
+    struct editor_undo_change ch;
+    assert(!editor_undo_applied(NULL, false, 0, &ch));
+    assert(!editor_undo_applied(undo, false, 0, NULL));
 
     editor_undo_destroy(undo);
     editor_text_destroy(text);

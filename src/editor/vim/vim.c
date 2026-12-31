@@ -12,6 +12,13 @@
 #include "editor/text.h"
 #include "editor/vim/text.h"
 
+#include <limits.h>
+
+static bool is_blank_byte(unsigned char c)
+{
+    return c == ' ' || c == '\t';
+}
+
 #define VIM_MAX_COUNT 9999u
 /* Blanks that < removes when a level is a tab. */
 #define VIM_SHIFT_WIDTH 4u
@@ -717,7 +724,7 @@ static void delete_range(struct pass *p, struct vim_range range, bool change)
         /* Keep the line itself, and its indentation. */
         struct editor_line last = vim_line(text, last_line_of(text, range));
         uint64_t end = last.start + last.length;
-        while (range.start < end && strchr(" \t", vim_byte(text, range.start))) range.start++;
+        while (range.start < end && is_blank_byte(vim_byte(text, range.start))) range.start++;
         range.end = end;
     } else if (range.linewise && range.start && range.end == editor_text_length(text) &&
                vim_byte(text, range.end - 1u) != '\n') {
@@ -830,9 +837,9 @@ static void join_lines(struct pass *p, uint32_t line, uint32_t breaks, bool spac
     for (uint32_t i = 0u; i < breaks && line + 1u < editor_text_line_count(p->text); ++i) {
         struct editor_line ln = vim_line(p->text, line), next = vim_line(p->text, line + 1u);
         uint64_t start = ln.start + ln.length, end = next.start, limit = next.start + next.length;
-        while (spaces && end < limit && strchr(" \t", vim_byte(p->text, end))) end++;
+        while (spaces && end < limit && is_blank_byte(vim_byte(p->text, end))) end++;
         bool space = spaces && ln.length && end < limit && vim_byte(p->text, end) != ')' &&
-                     !strchr(" \t", vim_byte(p->text, start - 1u));
+                     !is_blank_byte(vim_byte(p->text, start - 1u));
         if (!editor_document_replace(p->doc, start, end - start, " ", space)) break;
         caret = start;
     }
@@ -845,11 +852,12 @@ static void add_blank_lines(struct pass *p, bool below)
     struct editor_line ln = vim_line(p->text, vim_line_of(p->text, caret_of(p)));
     uint64_t caret = caret_of(p), at = below ? ln.start + ln.length : ln.start;
     const char *eol = editor_text_line_ending(p->text) == EDITOR_LINE_CRLF ? "\r\n" : "\n";
-    char *breaks = malloc(count * strlen(eol) + 1u);
+    size_t eol_len = strlen(eol);
+    size_t length = count * eol_len;
+    char *breaks = malloc(length + 1u);
     if (!breaks) return;
-    *breaks = '\0';
-    for (uint32_t i = 0u; i < count; ++i) memcpy(breaks + i * strlen(eol), eol, strlen(eol) + 1u);
-    size_t length = count * strlen(eol);
+    for (uint32_t i = 0u; i < count; ++i) memcpy(breaks + i * eol_len, eol, eol_len);
+    breaks[length] = '\0';
     bool ok = editor_document_insert(p->doc, at, breaks, length);
     free(breaks);
     finish(p, ok && !below ? caret + length : caret);
@@ -961,9 +969,9 @@ static bool surrounding(const struct pass *p, uint32_t cp, struct vim_range *out
     if (!vim_object(p->text, NULL, caret, kind, true, count, outer) ||
         !vim_object(p->text, NULL, caret, kind, false, count, inner)) return false;
     if (strchr("([{<", kind)) {
-        while (inner->start < inner->end && strchr(" \t", vim_byte(p->text, inner->start)))
+        while (inner->start < inner->end && is_blank_byte(vim_byte(p->text, inner->start)))
             inner->start++;
-        while (inner->end > inner->start && strchr(" \t", vim_byte(p->text, inner->end - 1u)))
+        while (inner->end > inner->start && is_blank_byte(vim_byte(p->text, inner->end - 1u)))
             inner->end--;
     }
     return true;
@@ -1586,7 +1594,9 @@ static bool request_command(struct pass *p, char prefix, uint32_t cp)
 static int32_t page_of(const struct wsap_vim_state *v)
 {
     uint32_t first = editor_folds_row(v->folds, v->view_first), last = editor_folds_row(v->folds, v->view_last);
-    return last >= first ? (int32_t)(last - first) + 1 : 1;
+    if (last < first) return 1;
+    uint32_t span = last - first;
+    return span < (uint32_t)INT32_MAX ? (int32_t)span + 1 : INT32_MAX;
 }
 
 static void scroll(struct pass *p, int32_t lines, bool whole_view)

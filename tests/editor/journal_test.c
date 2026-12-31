@@ -182,6 +182,42 @@ static void test_commit(const char *directory)
     editor_recovery_destroy(&recovery);
 }
 
+static void test_corrupt_and_invalid(const char *directory)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), directory, "corrupt.journal");
+    struct editor_session session = { .base_hash = editor_file_hash("", 0) };
+    assert(!editor_journal_create(NULL, &session));
+    assert(!editor_journal_create(path, NULL));
+    struct editor_journal *journal = editor_journal_create(path, &session);
+    assert(journal);
+    assert(!editor_journal_edit(journal, 0, 0, NULL, 1));
+    assert(editor_journal_edit(journal, 0, 0, "abc", 3));
+    editor_journal_destroy(journal, false);
+
+    /* Corrupting the final byte invalidates the CRC and flags truncation. */
+    size_t len = 0;
+    char *bytes = editor_file_read(path, &len);
+    assert(bytes && len > 0);
+    bytes[len - 1] ^= 0x55;
+    test_write_file(path, bytes, len);
+    free(bytes);
+    struct editor_recovery recovery = {0};
+    assert(editor_journal_replay(path, &recovery) == EDITOR_JOURNAL_OK);
+    assert(recovery.truncated && recovery.edits == 0);
+    editor_recovery_destroy(&recovery);
+
+    /* An out-of-range edit stops replay cleanly as truncated. */
+    journal = editor_journal_create(path, &session);
+    assert(journal);
+    assert(editor_journal_edit(journal, 100, 0, "x", 1));
+    editor_journal_destroy(journal, false);
+    assert(editor_journal_replay(path, &recovery) == EDITOR_JOURNAL_OK);
+    assert(recovery.truncated && recovery.edits == 0);
+    editor_recovery_destroy(&recovery);
+    unlink(path);
+}
+
 int main(void)
 {
     char directory[PATH_MAX];
@@ -192,6 +228,7 @@ int main(void)
     test_base_changed(directory);
     test_none(directory);
     test_commit(directory);
+    test_corrupt_and_invalid(directory);
     test_temp_dir_remove(directory);
     printf("PASS: editor journal tests\n");
     return 0;

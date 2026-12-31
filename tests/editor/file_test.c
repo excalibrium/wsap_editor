@@ -294,6 +294,31 @@ static void test_missing_file(const char *directory)
     char missing[PATH_MAX];
     test_path_join(missing, sizeof(missing), directory, "no/such/dir/file");
     assert(!editor_file_save(missing, "x", 1, NULL));
+
+    /* A directory must not preserve a stale errno from before the call. */
+    errno = ENOENT;
+    assert(!editor_file_state_get(directory, &present));
+    assert(errno == EINVAL);
+    errno = ENOENT;
+    assert(editor_file_read_limited(directory, 1024, NULL, NULL) == NULL);
+    assert(errno == EINVAL);
+    errno = ENOENT;
+    assert(!editor_file_save_checked(directory, "x", 1, NULL, NULL));
+    assert(errno == EISDIR);
+    assert(!editor_file_state_equal(NULL, &present));
+    assert(!editor_file_state_equal(&present, NULL));
+
+    /* Checked saves reject both unexpected creation and missing targets. */
+    test_path_join(path, sizeof(path), directory, "checked.txt");
+    struct editor_file_state absent = {0};
+    assert(editor_file_save_checked(path, "new", 3, &absent, &present));
+    errno = 0;
+    assert(!editor_file_save_checked(path, "bad", 3, &absent, NULL));
+    assert(errno == ESTALE);
+    unlink(path);
+    errno = 0;
+    assert(!editor_file_save_checked(path, "bad", 3, &present, NULL));
+    assert(errno == ESTALE);
 }
 
 static void test_external_change(const char *directory)

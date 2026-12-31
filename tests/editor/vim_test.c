@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1244,6 +1245,44 @@ static void test_host_selections(void)
     editor_document_destroy(doc);
 }
 
+static void test_edge_cases(void)
+{
+    /* Invalid UTF-8 lead byte must not swallow the following ASCII byte. */
+    size_t out_len = 0;
+    char *cased = vim_change_case("\xC3" "A", 2, 'u', &out_len);
+    assert(cased && out_len == 2 && (unsigned char)cased[0] == 0xC3 && cased[1] == 'a');
+    free(cased);
+    cased = vim_change_case("\xF0\x9F\x98\x80" "a", 5, 'U', &out_len);
+    assert(cased && out_len == 5 && memcmp(cased, "\xF0\x9F\x98\x80" "A", 5) == 0);
+    free(cased);
+
+    /* Decimal overflow returns false instead of signed UB; embedded NUL does not start 0b. */
+    struct editor_text *text = editor_text_create();
+    assert(text && editor_text_set(text, "999999999999999999", 18));
+    struct vim_range range = {0};
+    char out[80];
+    assert(!vim_add_to_number(text, 0, INT64_MAX, &range, out));
+    assert(editor_text_set(text, "0b\0" "5", 4));
+    assert(vim_add_to_number(text, 0, 1, &range, out) && strcmp(out, "1") == 0);
+    assert(range.start == 0 && range.end == 1);
+    uint64_t match = 0;
+    assert(!vim_unmatched(text, 0, '(', 0, &match));
+    assert(!vim_match_bracket(text, 100, &match));
+    editor_text_destroy(text);
+
+    /* Embedded NUL bytes must not count as indentation in linewise change. */
+    struct wsap_vim_state v;
+    wsap_vim_init(&v);
+    wsap_vim_set_enabled(&v, true);
+    struct editor_document *doc = editor_document_create();
+    assert(doc && editor_document_insert(doc, 0, "\0abc\n", 5));
+    struct wsap_cursor sel = {0};
+    send_str(&v, doc, &sel, "cc");
+    assert(sel.head == 0 && editor_text_length(editor_document_text(doc)) == 1);
+    wsap_vim_destroy(&v);
+    editor_document_destroy(doc);
+}
+
 int main(void)
 {
     test_yank_clipboard();
@@ -1268,6 +1307,7 @@ int main(void)
     test_symbols();
     test_bound_comments();
     test_host_requests();
+    test_edge_cases();
     assert(!failed);
     printf("PASS: vim tests\n");
     return 0;

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "editor/array.h"
 #include "editor/encoding.h"
 #include "editor/text.h"
 
@@ -128,7 +129,8 @@ static void payload_free(struct payload *payload)
 static bool journal_write(struct editor_journal *journal, uint8_t kind,
                           const struct payload *payload)
 {
-    if (payload->length > UINT32_MAX)
+    if (payload->length > UINT32_MAX ||
+        payload->length > SIZE_MAX - EDITOR_JOURNAL_RECORD_HEADER)
         return false;
     size_t size = EDITOR_JOURNAL_RECORD_HEADER + payload->length;
     uint8_t *frame = malloc(size);
@@ -357,7 +359,7 @@ static bool read_session(const struct record *record, struct editor_session *ses
 }
 
 static bool add_edit(struct replay_edit **edits, size_t *count, size_t *capacity,
-                     struct reader *reader)
+                     struct reader *reader, bool *oom)
 {
     uint64_t offset = reader_u64(reader);
     uint64_t remove = reader_u64(reader);
@@ -372,14 +374,10 @@ static bool add_edit(struct replay_edit **edits, size_t *count, size_t *capacity
     }
     if (!reader->ok || (insert_length && !insert))
         return false;
-    if (*count == *capacity) {
-        size_t grown_capacity = *capacity ? *capacity * 2 : 16;
-        struct replay_edit *grown =
-            realloc(*edits, grown_capacity * sizeof(*grown));
-        if (!grown)
-            return false;
-        *edits = grown;
-        *capacity = grown_capacity;
+    if (*count == SIZE_MAX ||
+        !wsap_array_grow((void **)edits, capacity, *count + 1, sizeof(**edits))) {
+        *oom = true;
+        return false;
     }
     (*edits)[*count] = (struct replay_edit){
         .offset = offset,
@@ -420,6 +418,10 @@ enum editor_journal_result editor_journal_replay(const char *path,
         free(bytes);
         return EDITOR_JOURNAL_NONE;
     }
+    enum editor_journal_result result = EDITOR_JOURNAL_OK;
+    char *base = NULL;
+    size_t base_length = 0;
+    uint64_t base_text_hash = editor_file_hash("", 0);
     while (!truncated &&
            next_record((const uint8_t *)bytes, length, &offset, &record, &truncated)) {
         struct reader reader = {
@@ -428,7 +430,12 @@ enum editor_journal_result editor_journal_replay(const char *path,
             .ok = true,
         };
         if (record.kind == EDITOR_JOURNAL_EDIT) {
-            if (!add_edit(&edits, &edit_count, &edit_capacity, &reader)) {
+            bool oom = false;
+            if (!add_edit(&edits, &edit_count, &edit_capacity, &reader, &oom)) {
+                if (oom) {
+                    result = EDITOR_JOURNAL_ERROR;
+                    goto finish;
+                }
                 truncated = true;
                 break;
             }
@@ -446,10 +453,6 @@ enum editor_journal_result editor_journal_replay(const char *path,
         truncated = true;
         break;
     }
-    enum editor_journal_result result = EDITOR_JOURNAL_OK;
-    char *base = NULL;
-    size_t base_length = 0;
-    uint64_t base_text_hash = editor_file_hash("", 0);
     if (session.base.present) {
         base = session.path ? editor_file_read(session.path, &base_length) : NULL;
         if (!base) {

@@ -111,6 +111,13 @@ static void test_surrogate_pair(void)
     assert(!editor_text_offset_at(text, (struct editor_position){ .line = 0, .character = UINT32_MAX },
                                   EDITOR_COLUMN_UTF16, &offset));
     assert(editor_column_units(NULL, 0, EDITOR_COLUMN_UTF16) == 0);
+    assert(editor_column_units("abc", 3, EDITOR_COLUMN_UTF8) == 3);
+    assert(!editor_text_position(NULL, 0, EDITOR_COLUMN_UTF8, &result));
+    assert(!editor_text_position(text, 0, EDITOR_COLUMN_UTF8, NULL));
+    assert(!editor_text_position(text, 0, (enum editor_column)99, &result));
+    assert(!editor_text_offset_at(NULL, (struct editor_position){0, 0}, EDITOR_COLUMN_UTF8, &offset));
+    assert(!editor_text_offset_at(text, (struct editor_position){0, 0}, EDITOR_COLUMN_UTF8, NULL));
+    assert(!editor_text_offset_at(text, (struct editor_position){0, 0}, (enum editor_column)99, &offset));
     editor_text_destroy(text);
 }
 

@@ -217,6 +217,16 @@ static void test_comment_start(void)
     /* A language without a line comment gives the line length. */
     const struct editor_language plain = {.name = "plain"};
     assert(editor_comment_start(text, length, &plain, 0) == 14);
+    /* Embedded NUL bytes must not match delimiter sets inside strchr(). */
+    const char nul_shell[] = "a\0#note";
+    assert(editor_comment_start(nul_shell, sizeof(nul_shell) - 1, &shell, 0) ==
+           sizeof(nul_shell) - 1);
+    const char nul_py[] = "return \0";
+    assert(editor_indent_step(nul_py, sizeof(nul_py) - 1, &python) == EDITOR_INDENT_LESS);
+    const char nul_lua_stmt[] = "function a\0()";
+    assert(editor_indent_step(nul_lua_stmt, sizeof(nul_lua_stmt) - 1, &lua) == EDITOR_INDENT_KEEP);
+    const char nul_sh[] = "echo\0do";
+    assert(editor_indent_step(nul_sh, sizeof(nul_sh) - 1, &shell) == EDITOR_INDENT_KEEP);
 }
 
 int main(void)

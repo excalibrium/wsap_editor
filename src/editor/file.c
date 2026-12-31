@@ -111,10 +111,15 @@ char *editor_file_read_limited(const char *path, size_t limit, size_t *length,
     if (fd < 0)
         return NULL;
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) < 0) {
         int error = errno ? errno : EINVAL;
         close(fd);
         errno = error;
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        errno = EINVAL;
         return NULL;
     }
     uint64_t size = (uint64_t)st.st_size;
@@ -153,9 +158,13 @@ char *editor_file_read_limited(const char *path, size_t limit, size_t *length,
         *state = file_state(&st);
         /* Never associate bytes read from one inode with the state of a
          * replacement that arrived while the file was being read. */
+        struct editor_file_state after;
         bool stable = fstat(fd, &st) == 0;
-        struct editor_file_state after = file_state(&st);
-        if (!stable || !editor_file_state_equal(state, &after)) {
+        if (stable) {
+            after = file_state(&st);
+            stable = editor_file_state_equal(state, &after);
+        }
+        if (!stable) {
             free(bytes);
             close(fd);
             errno = EAGAIN;
@@ -173,7 +182,7 @@ static bool write_all_at(int fd, const char *bytes, size_t length, size_t offset
 {
     size_t done = 0;
     while (done < length) {
-        ssize_t wrote = pwrite(fd, bytes + done, length - done, (int64_t)(offset + done));
+        ssize_t wrote = pwrite(fd, bytes + done, length - done, (off_t)(offset + done));
         if (wrote < 0) {
             if (errno == EINTR)
                 continue;
@@ -202,7 +211,7 @@ static bool write_changes(int fd, const char *bytes, size_t length, uint64_t old
         const char *next = bytes + offset;
         ssize_t got;
         do {
-            got = pread(fd, block, n, (int64_t)offset);
+            got = pread(fd, block, n, (off_t)offset);
         } while (got < 0 && errno == EINTR);
         if (got != (ssize_t)n)
             return write_all_at(fd, next, length - offset, offset);
@@ -282,10 +291,15 @@ bool editor_file_save_checked(const char *path, const char *bytes, size_t length
         return false;
     }
     struct stat st;
-    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) < 0) {
         int error = errno ? errno : EINVAL;
         close(fd);
         errno = error;
+        return false;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        errno = EINVAL;
         return false;
     }
     /* A watcher event may still be in flight when the user presses Save. */
@@ -297,7 +311,7 @@ bool editor_file_save_checked(const char *path, const char *bytes, size_t length
     }
     uint64_t old_size = (uint64_t)st.st_size;
     if (!write_changes(fd, bytes, length, can_compare ? old_size : 0) ||
-        (old_size > length && ftruncate(fd, (int64_t)length) < 0) ||
+        (old_size > length && ftruncate(fd, (off_t)length) < 0) ||
         fsync(fd) < 0) {
         int error = errno ? errno : EIO;
         close(fd);

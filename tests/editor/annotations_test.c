@@ -4,6 +4,7 @@
 #endif
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -293,6 +294,15 @@ static void test_folds_visible_lines(void)
     assert(editor_folds_leave(folds, text, true, &offset) && offset == 19);
     offset = 12;
     assert(!editor_folds_leave(folds, text, true, &offset) && offset == 12);
+    assert(!editor_folds_leave(folds, NULL, true, &offset));
+    assert(!editor_folds_leave(folds, text, true, NULL));
+    assert(editor_folds_step(folds, 2, INT64_MAX, 10) == 7);
+    assert(editor_folds_step(folds, 2, INT64_MIN, 10) == 0);
+    assert(editor_folds_step(folds, 0, 1, 0) == 0);
+    assert(editor_folds_add(folds, UINT32_MAX - 1u, UINT32_MAX, NULL));
+    assert(editor_folds_row(folds, UINT32_MAX) == UINT32_MAX - 5u);
+    assert(editor_folds_line_at(folds, 10) == 15);
+    editor_folds_swap(folds, 5, 2, 8);
     editor_folds_destroy(folds);
     editor_document_destroy(doc);
 }

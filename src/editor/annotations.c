@@ -109,6 +109,7 @@ bool editor_diagnostics_replace_provider(struct editor_diagnostics *diagnostics,
 {
     if (!diagnostics || !provider || diagnostics == report) return false;
     size_t count = report ? report->count : 0;
+    if (count > SIZE_MAX - diagnostics->count) return false;
     if (!reserve_diagnostics(diagnostics, diagnostics->count + count)) return false;
     remove_diagnostics(diagnostics, NULL, provider);
     if (count) {
@@ -141,6 +142,7 @@ bool editor_diagnostics_add(struct editor_diagnostics *diagnostics,
 {
     if (!diagnostics || !diagnostic || (unsigned)diagnostic->severity > EDITOR_SEVERITY_HINT)
         return false;
+    if (diagnostics->count == SIZE_MAX) return false;
     if (!reserve_diagnostics(diagnostics, diagnostics->count + 1)) return false;
     struct editor_diagnostic copy = *diagnostic;
     copy.source = string_copy(diagnostic->source);
@@ -454,13 +456,14 @@ uint32_t editor_folds_row(const struct editor_folds *folds, uint32_t line)
 {
     if (!(folds = settled(folds))) return line;
     uint32_t hidden = 0, counted = 0;
-    for (size_t i = 0; i < folds->count && folds->items[i].start_line + 1 < line; ++i) {
-        uint32_t start = folds->items[i].start_line + 1, end = folds->items[i].end_line + 1;
+    for (size_t i = 0; i < folds->count && (uint64_t)folds->items[i].start_line + 1u < line; ++i) {
+        uint64_t start = (uint64_t)folds->items[i].start_line + 1u;
+        uint64_t end = (uint64_t)folds->items[i].end_line + 1u;
         if (start < counted) start = counted;
         if (end > line) end = line;
         if (end <= start) continue;
-        hidden += end - start;
-        counted = end;
+        hidden += (uint32_t)(end - start);
+        counted = (uint32_t)end;
     }
     return line - hidden;
 }
@@ -468,32 +471,44 @@ uint32_t editor_folds_row(const struct editor_folds *folds, uint32_t line)
 uint32_t editor_folds_line_at(const struct editor_folds *folds, uint32_t row)
 {
     if (!(folds = settled(folds))) return row;
-    uint32_t line = row, counted = 0;
+    uint64_t line = row, counted = 0;
     for (size_t i = 0; i < folds->count; ++i) {
-        uint32_t start = folds->items[i].start_line + 1, end = folds->items[i].end_line + 1;
+        uint64_t start = (uint64_t)folds->items[i].start_line + 1u;
+        uint64_t end = (uint64_t)folds->items[i].end_line + 1u;
         if (start < counted) start = counted;
         if (start > line) break;
         if (end <= start) continue;
         line += end - start;
+        if (line > UINT32_MAX) return UINT32_MAX;
         counted = end;
     }
-    return line;
+    return (uint32_t)line;
 }
 
 uint32_t editor_folds_step(const struct editor_folds *folds, uint32_t line, int64_t delta,
                            uint32_t lines)
 {
     if (!lines) return 0;
-    int64_t last = editor_folds_row(folds, editor_folds_first_line(folds, lines - 1));
-    int64_t row = editor_folds_row(folds, editor_folds_first_line(folds, line)) + delta;
-    return editor_folds_line_at(folds, (uint32_t)(row < 0 ? 0 : row > last ? last : row));
+    uint32_t last = editor_folds_row(folds, editor_folds_first_line(folds, lines - 1));
+    uint32_t cur = editor_folds_row(folds, editor_folds_first_line(folds, line));
+    if (cur > last) cur = last;
+    uint32_t target;
+    if (delta < 0) {
+        uint64_t back = UINT64_C(0) - (uint64_t)delta;
+        target = back >= cur ? 0 : cur - (uint32_t)back;
+    } else {
+        uint64_t fwd = (uint64_t)delta;
+        target = fwd >= last - cur ? last : cur + (uint32_t)fwd;
+    }
+    return editor_folds_line_at(folds, target);
 }
 
 bool editor_folds_leave(const struct editor_folds *folds, const struct editor_text *text,
                         bool forward, uint64_t *offset)
 {
     uint32_t line;
-    if (!(folds = settled(folds)) || !editor_text_locate(text, *offset, &line, NULL)) return false;
+    if (!text || !offset || !(folds = settled(folds)) || !editor_text_locate(text, *offset, &line, NULL))
+        return false;
     uint32_t first = editor_folds_first_line(folds, line);
     struct editor_line edge;
     if (first == line ||
@@ -504,7 +519,8 @@ bool editor_folds_leave(const struct editor_folds *folds, const struct editor_te
 
 void editor_folds_swap(struct editor_folds *folds, uint32_t first, uint32_t middle, uint32_t last)
 {
-    if (!folds || !folds->count) return;
+    if (!folds || !folds->count || first > middle || middle > last) return;
+    if (last == UINT32_MAX && middle == 0) return;
     for (size_t i = 0; i < folds->count; ++i) {
         struct editor_fold_range *range = &folds->items[i];
         if (range->start_line < first || range->start_line > last) continue;

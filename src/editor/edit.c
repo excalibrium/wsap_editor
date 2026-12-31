@@ -321,7 +321,8 @@ static bool is_function_header(struct span code)
     }
     if (!after)
         return false;
-    while (after < code.length && (is_word(code.text[after]) || strchr(" \t.:", code.text[after])))
+    while (after < code.length &&
+           (is_word(code.text[after]) || (code.text[after] != '\0' && strchr(" \t.:", code.text[after]))))
         after++;
     if (after == code.length || code.text[after] != '(')
         return false;
@@ -347,7 +348,8 @@ static struct span block_keyword(struct span code, enum editor_blocks blocks)
         while (start && is_space(code.text[start - 1]))
             start--;
         /* These are plain arguments in any other place. */
-        return (!start || strchr(";)}", code.text[start - 1])) && is_one_of(last, "then do else") ? last : none;
+        return (!start || (code.text[start - 1] != '\0' && strchr(";)}", code.text[start - 1]))) &&
+               is_one_of(last, "then do else") ? last : none;
     case EDITOR_BLOCKS_LUA:
         if (is_function_header(code))
             return (struct span){"function", 8};
@@ -395,9 +397,9 @@ static int open_brackets(struct span code, const struct editor_language *languag
     char quote = '\0';
     bool escaped = false;
     for (size_t i = 0; i < code.length; i++) {
-        if (quote == '\0' && strchr("([{", code.text[i]))
+        if (quote == '\0' && code.text[i] != '\0' && strchr("([{", code.text[i]))
             open++;
-        else if (quote == '\0' && strchr(")]}", code.text[i]))
+        else if (quote == '\0' && code.text[i] != '\0' && strchr(")]}", code.text[i]))
             open--;
         quote_step(code.text[i], language ? language->quotes : NULL, &quote, &escaped);
     }
@@ -521,7 +523,7 @@ size_t editor_comment_start(const char *text, size_t length,
     bool escaped = false;
     for (size_t i = start; i + token_length <= end; i++) {
         if (quote == '\0' && memcmp(text + i, token, token_length) == 0 &&
-            (!apart || i == start || strchr(" \t;", text[i - 1])))
+            (!apart || i == start || (text[i - 1] != '\0' && strchr(" \t;", text[i - 1]))))
             return i - start;
         if (quotes)
             quote_step(text[i], quotes, &quote, &escaped);
