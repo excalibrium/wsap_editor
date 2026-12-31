@@ -141,6 +141,12 @@ bool wsap_icon_paint(wsap_icon_cache *cache, struct wui_tk_paint_context *paint,
  * toolkit's fallback icon. */
 void wsap_icon_set_button(wsap_icon_cache *cache, struct wui_tk_button *button, wsap_icon_id id);
 
+/* Displays the close icon on hover and keyboard focus. For a modified tab,
+ * pass the workspace accent to draw a dot at rest. The cache copies the
+ * accent for all modified tabs. Pass NULL for mark to keep the icon visible. */
+void wsap_icon_set_tab_close(wsap_icon_cache *cache, struct wui_tk_button *button,
+                             const wui_tk_color *mark);
+
 /* Adds a button with an icon and a caption to an empty stack. The stack owns
  * both layers and borrows cache. Set the returned button's action and style.
  * If caption is non-NULL, it receives the label for subsequent text changes. */

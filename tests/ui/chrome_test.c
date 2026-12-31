@@ -53,9 +53,6 @@ static void check_tabbar_scroll(wui_tk_widget *bar)
 
 static void check_workspace_scale(wsap_ide *ide)
 {
-    wsap_tab *tab = wsap_ide_active_tab(ide);
-    assert(tab && tab->dirty_dot);
-    wui_tk_widget_set_hidden(tab->dirty_dot, false);
     wui_tk_widget_set_hidden(ide->dock_left, false);
     wui_tk_widget_set_hidden(ide->dock_right, false);
     wui_tk_widget_set_hidden(ide->dock_bottom, false);
@@ -76,8 +73,6 @@ static void check_workspace_scale(wsap_ide *ide)
                wui_tk_px(scale, (int)ide->settings.right_dock_width));
         assert(wui_tk_widget_measure(ide->dock_bottom, limits).y ==
                wui_tk_px(scale, (int)ide->settings.bottom_dock_height));
-        wui_tk_vec2i dot = wui_tk_widget_measure(tab->dirty_dot, limits);
-        assert(dot.x == wui_tk_px(scale, 8) && dot.y == dot.x);
 
         /* A larger UI font needs more space for the inline menu. */
         ide->settings.ui_font_size = 14;
@@ -104,7 +99,7 @@ static void mount_workspace(wsap_ide *ide, wui_tk_surface *surface,
     assert(wui_tk_surface_set_root(surface, ide->ui_root));
 }
 
-static void click_title(wui_tk_surface *surface, wui_tk_widget *button)
+static void click_button(wui_tk_surface *surface, wui_tk_widget *button)
 {
     wui_tk_rect2i r = wui_tk_widget_bounds(button);
     wui_tk_vec2i pos = { r.x + r.width / 2, r.y + r.height / 2 };
@@ -116,6 +111,76 @@ static void click_title(wui_tk_surface *surface, wui_tk_widget *button)
     ev.data.pointer.kind = WUI_TK_POINTER_RELEASE;
     assert(wui_tk_surface_dispatch(surface, &ev));
     wui_tk_surface_prepare(surface);
+}
+
+static void check_modified_mark(wui_tk_surface *surface, wui_tk_widget *button,
+                                wui_tk_color accent, bool visible)
+{
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    wui_tk_vec2i center = wui_tk_rect2i_center(button->bounds);
+    unsigned count = 0;
+    for (uint32_t i = 0; i < scene.op_count; i++) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        if (op->kind != WUI_TK_OP_CIRCLE ||
+            !wui_tk_vec2i_eq(wui_tk_rect2i_center(op->bounds_px), center)) continue;
+        assert(op->bounds_px.width == 2 * wui_tk_widget_px(button, 3));
+        assert(wui_tk_color_eq(op->color0, accent));
+        count++;
+    }
+    assert(count == (unsigned)visible);
+    wui_tk_scene_destroy(&scene);
+}
+
+static void test_modified_tab(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    wsap_ide_build_ui(&ide);
+    wsap_tab *first = wsap_ide_open_new_file(&ide);
+    wsap_tab *next = wsap_ide_open_new_file(&ide);
+    assert(first && next && first != next);
+    wsap_ide_activate_tab(&ide, ide.active_pane, 0);
+    wui_tk_surface surface;
+    wui_tk_css_sheet sheet = {0};
+    mount_workspace(&ide, &surface, &sheet, 1);
+    wui_tk_widget *button = wui_tk_button_widget(first->close_button);
+    wui_tk_widget *neighbor = wui_tk_button_widget(next->close_button)->parent;
+    wui_tk_ui_event input = wui_tk_ui_event_text("x", 1, 1);
+    const float scales[] = {1, 1.25f, 2};
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        float scale = scales[i];
+        wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){.dpi_scale = scale});
+        wui_tk_surface_resize(&surface, (wui_tk_vec2i){wui_tk_px(scale, 1440), wui_tk_px(scale, 800)});
+        wui_tk_surface_prepare(&surface);
+        wui_tk_rect2i box = button->bounds, following = neighbor->bounds;
+        assert(box.width == wui_tk_px(scale, 20) && box.height == box.width);
+        assert(wui_tk_widget_event(&first->editor->widget, &input));
+        assert(first->shown_dirty && strstr(wui_tk_widget_tooltip(button), "unsaved"));
+        check_modified_mark(&surface, button, ide.theme->accent, true);
+        assert(wui_tk_rect2i_eq(box, button->bounds) && wui_tk_rect2i_eq(following, neighbor->bounds));
+
+        wui_tk_widget_set_style_pseudo(button, WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE);
+        check_modified_mark(&surface, button, ide.theme->accent, false);
+        wui_tk_widget_set_style_pseudo(button, 0);
+        assert(wsap_dispatch_action(&ide, WSAP_ACT_EDITOR_UNDO, NULL));
+        assert(!first->shown_dirty && !strcmp(wui_tk_widget_tooltip(button), "Close Tab"));
+        check_modified_mark(&surface, button, ide.theme->accent, false);
+        assert(wui_tk_rect2i_eq(box, button->bounds) && wui_tk_rect2i_eq(following, neighbor->bounds));
+    }
+    assert(wui_tk_widget_event(&first->editor->widget, &input));
+    wui_tk_ui_event hover = wui_tk_ui_event_pointer((wui_tk_pointer_event){
+        .kind = WUI_TK_POINTER_MOTION, .pos = wui_tk_rect2i_center(button->bounds),
+    }, 2);
+    (void)wui_tk_surface_dispatch(&surface, &hover);
+    check_modified_mark(&surface, button, ide.theme->accent, false);
+    click_button(&surface, button);
+    assert(ide.pending_close_tab == first && ide.dirty_prompt_active);
+    wsap_modals_close(&ide);
+    assert(!ide.pending_close_tab && first->shown_dirty);
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
 }
 
 static void test_title_actions(const char *root)
@@ -190,13 +255,13 @@ static void test_title_actions(const char *root)
     wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
     wui_tk_surface_prepare(&surface);
     assert(!wui_tk_widget_is_disabled(ide.title_back));
-    click_title(&surface, ide.title_back);
+    click_button(&surface, ide.title_back);
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
     wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
     wui_tk_surface_prepare(&surface);
     assert(wui_tk_widget_is_disabled(ide.title_back));
     assert(!wui_tk_widget_is_disabled(ide.title_forward));
-    click_title(&surface, ide.title_forward);
+    click_button(&surface, ide.title_forward);
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
     wui_tk_rect2i view = wsap_ide_active_editor(&ide)->widget.bounds;
     wui_tk_ui_event side = wui_tk_ui_event_pointer((wui_tk_pointer_event){
@@ -221,20 +286,20 @@ static void test_title_actions(const char *root)
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[0]));
     wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
     wui_tk_surface_prepare(&surface);
-    click_title(&surface, ide.title_back);
+    click_button(&surface, ide.title_back);
     assert(!strcmp(wsap_ide_active_tab(&ide)->path, paths[1]));
     ide.dock_active_panel[WSAP_DOCK_BOTTOM] = WSAP_PANEL_PROBLEMS;
     for (int j = 0; j < 3; j++) {
         int slot = order[j];
         bool open = wsap_dock_is_open(&ide, slot);
-        click_title(&surface, wui_tk_button_widget(ide.title_docks[slot]));
+        click_button(&surface, wui_tk_button_widget(ide.title_docks[slot]));
         wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 2560, false);
         wui_tk_surface_prepare(&surface);
         assert(wsap_dock_is_open(&ide, slot) != open);
         assert(!!(ide.chrome_docks & (1u << slot)) != open);
     }
     assert(ide.dock_active_panel[WSAP_DOCK_BOTTOM] == WSAP_PANEL_PROBLEMS);
-    click_title(&surface, ide.title_search);
+    click_button(&surface, ide.title_search);
     assert(ide.modal_kind == WSAP_MODAL_FILE_FINDER);
     wsap_modals_close(&ide);
     assert(wui_tk_surface_finish(&surface));
@@ -995,6 +1060,7 @@ int main(void)
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "chrome");
     test_env_isolate(root);
+    test_modified_tab();
     test_title_actions(root);
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));

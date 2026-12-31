@@ -52,6 +52,8 @@ typedef struct icon_button {
 struct wsap_icon_cache {
     icon_cache_entry *entries[WSAP_ICON_COUNT];
     icon_button buttons[WSAP_ICON_COUNT];
+    icon_button modified_close;
+    wui_tk_color modified_color;
     icon_path_entry *path_entries;
     size_t path_count;
     size_t path_cap;
@@ -391,23 +393,39 @@ static void paint_icon_button(const wui_tk_widget *widget, wui_tk_paint_context 
     wui_tk_scene_add_cpu_image_rect_px(paint->scene, dst, &mask, &options);
 }
 
-void wsap_icon_set_button(wsap_icon_cache *cache, wui_tk_button *button, wsap_icon_id id)
+static void paint_modified_close(const wui_tk_widget *widget, wui_tk_paint_context *paint)
+{
+    if (wui_tk_widget_style_pseudo(widget) & (WUI_TK_CSS_PSEUDO_HOVER |
+        WUI_TK_CSS_PSEUDO_ACTIVE | WUI_TK_CSS_PSEUDO_FOCUS_VISIBLE)) {
+        paint_icon_button(widget, paint);
+        return;
+    }
+    const icon_button *icon = WUI_TK_CONTAINER_OF(widget->ops, const icon_button, ops);
+    wui_tk_color color = wui_tk_color_opacity(icon->cache->modified_color,
+                                               wui_tk_css_effective_opacity(&widget->style));
+    wui_tk_scene_add_circle_px(paint->scene, wui_tk_rect2i_center(wui_tk_paint_bounds(paint)),
+                                wui_tk_widget_px(widget, 3), color, color.a);
+}
+
+static void set_button_icon(wsap_icon_cache *cache, wui_tk_button *button, wsap_icon_id id,
+                            const wui_tk_color *mark)
 {
     wui_tk_widget *widget = wui_tk_button_widget(button);
     if (!widget || wui_tk_widget_is_destroyed(widget)) return;
     bool valid = id >= 0 && id < WSAP_ICON_COUNT;
     wui_tk_button_set_icon(button, valid ? icons[id].fallback : WUI_TK_SVG_NONE);
     const wui_tk_widget_ops *base = widget->ops;
-    if (base->paint_px == paint_icon_button)
+    if (base->paint_px == paint_icon_button || base->paint_px == paint_modified_close)
         base = WUI_TK_CONTAINER_OF(base, const icon_button, ops)->base;
     const wui_tk_widget_ops *ops = base;
     if (valid && cache) {
-        icon_button *icon = &cache->buttons[id];
+        icon_button *icon = mark ? &cache->modified_close : &cache->buttons[id];
+        if (mark) cache->modified_color = *mark;
         if (!icon->base) {
             /* Keep the toolkit's sizing, keyboard handling, accessibility
              * and action callbacks. Only the icon presentation changes. */
             *icon = (icon_button){ .ops = *base, .base = base, .cache = cache, .id = id };
-            icon->ops.paint_px = paint_icon_button;
+            icon->ops.paint_px = mark ? paint_modified_close : paint_icon_button;
         }
         ops = &icon->ops;
     }
@@ -415,6 +433,17 @@ void wsap_icon_set_button(wsap_icon_cache *cache, wui_tk_button *button, wsap_ic
         widget->ops = ops;
         wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
+}
+
+void wsap_icon_set_button(wsap_icon_cache *cache, wui_tk_button *button, wsap_icon_id id)
+{
+    set_button_icon(cache, button, id, NULL);
+}
+
+void wsap_icon_set_tab_close(wsap_icon_cache *cache, wui_tk_button *button,
+                             const wui_tk_color *mark)
+{
+    set_button_icon(cache, button, WSAP_ICON_CLOSE, mark);
 }
 
 wui_tk_button *wsap_icon_label_button(wsap_icon_cache *cache, wui_tk_widget *stack,

@@ -231,7 +231,7 @@ typedef struct wsap_tab {
     wsap_notebook_view *nb_view;
     wsap_git_graph_view *graph_view;
     wui_tk_widget *custom_root;
-    wui_tk_widget *dirty_dot;
+    wui_tk_button *close_button;
     bool shown_dirty;
     bool disk_conflict;
     uint64_t lsp_features_due_ms;

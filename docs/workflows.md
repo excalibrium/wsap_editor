@@ -17,6 +17,8 @@ Click the search field in the title bar to open the picker. Choose Files, Recent
 | `Cmd+N` / `Ctrl+N` | Create an untitled document tab |
 | `Cmd+S` / `Ctrl+S` | Save the active document |
 
+An unsaved tab displays a dot in its close button. Hover over the dot or focus the button with the keyboard to reveal the close icon. Editing, saving, and undoing changes keep neighboring tabs in place.
+
 In "Files", scroll horizontally with a touchpad, `Shift`+wheel, or the bottom scrollbar to read long file names; the file tree preserves its scroll position on refresh. In document views, pan in both directions with a touchpad or scroll horizontally with `Shift`+wheel. Soft wrap aligns text at the left edge, and thin overlay scrollbars expand when the pointer approaches a scrollbar.
 
 Each editor pane retains its own Find query, replacement, and search options. Project Search opens on the left by default, and the shortcut follows the panel when moved to another dock. In File Finder and Project Symbols, navigate with the arrow keys, press `Enter` to open a result, or press `Escape` to cancel.

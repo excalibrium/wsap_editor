@@ -112,7 +112,6 @@
 .ide-tab-close, .ide-term-tab-close { background: transparent; border-width: 0; border-color: transparent; color: var(--muted); padding: 0; width: 20px; height: 20px; border-radius: 4px; transition-duration: 120ms; }
 .ide-tab-close:hover, .ide-term-tab-close:hover { background: var(--control-hover-bg); color: var(--fg); }
 .ide-tab-close:active, .ide-term-tab-close:active { background: var(--control-active-bg); }
-.ide-tab-dirty { width: 8px; height: 8px; margin-left: 2px; margin-right: 2px; border-radius: 4px; background: transparent; flex-shrink: 0; }
 .ide-breadcrumbs { flex-direction: row; align-items: center; width: grow; min-height: 24px; padding: 0 10px; gap: 2px; background: var(--editor-bg); border-color: var(--border); border-bottom-width: 1px; overflow-x: auto; }
 .ide-crumb { flex-direction: row; align-items: center; gap: 8px; min-height: 20px; padding: 0 5px; border-radius: 3px; background: transparent; color: var(--muted); cursor: hand; transition-duration: 120ms; }
 .ide-crumb:hover { background: var(--control-hover-bg); color: var(--fg); }

@@ -336,7 +336,7 @@ static void detach_pane_widgets(wsap_pane_node *root)
         }
         for (size_t i = 0; i < n->pane->tab_count; i++) {
             wsap_tab *tab = n->pane->tabs[i];
-            tab->dirty_dot = NULL;
+            tab->close_button = NULL;
             detach_tab_widget(tab);
         }
     }
@@ -1208,45 +1208,6 @@ void wsap_dock_set_tab_fade(wsap_ide *ide, int slot, float fade)
     wui_tk_widget_invalidate_flags(host, WUI_TK_WIDGET_INVALIDATE_PAINT);
 }
 
-static wui_tk_vec2f dirty_dot_measure(const wui_tk_widget *w, wui_tk_constraintsf c)
-{
-    (void)w;
-    (void)c;
-    return (wui_tk_vec2f){ 8, 8 };
-}
-
-static void dirty_dot_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
-{
-    const wsap_ide *ide = w->userdata;
-    wui_tk_rect2f b = canvas->bounds;
-    if (b.width <= 0 || b.height <= 0) return;
-    wui_tk_color accent = ide && ide->theme ? ide->theme->accent : wui_tk_rgb(97, 175, 239);
-    (void)wui_tk_canvas_circle(canvas, (wui_tk_vec2f){ b.width / 2, b.height / 2 }, 3, accent);
-}
-
-static const wui_tk_widget_ops DIRTY_DOT_OPS = {
-    .name = "wsap_dirty_dot",
-    .measure = dirty_dot_measure,
-    .hit_test = never_hit_test,
-    .paint = dirty_dot_paint,
-};
-
-static wui_tk_widget *dirty_dot_new(wsap_ide *ide, wui_tk_widget *parent)
-{
-    wui_tk_widget *dot = calloc(1u, sizeof(*dot));
-    if (!dot) return NULL;
-    wui_tk_widget_init(dot, &DIRTY_DOT_OPS, ide);
-    dot->impl.owns_storage = true;
-    wui_tk_widget_set_pointer_transparent(dot, true);
-    wui_tk_widget_set_accessibility_ignored(dot, true);
-    wui_tk_widget_set_class(dot, "ide-tab-dirty");
-    if (parent && !wui_tk_widget_add_child(parent, dot)) {
-        wui_tk_widget_destroy(dot);
-        return NULL;
-    }
-    return dot;
-}
-
 typedef struct dev_overlay_widget {
     wui_tk_widget widget;
     wsap_ide *ide;
@@ -1978,19 +1939,21 @@ static bool lsp_pos_from_offset(const struct editor_text *text, uint64_t off,
                                 wsap_lsp_position *out);
 static wsap_tab *find_tab_for_editor(const wsap_ide *ide, const wsap_editor_view *ev);
 
-static void sync_dirty_dot_for_tab(wsap_tab *t)
+static void show_tab_modified(const wsap_ide *ide, wsap_tab *tab, bool modified)
 {
-    if (!t || !t->dirty_dot) return;
-    bool dirty = tab_is_dirty(t);
-    if (dirty != t->shown_dirty) {
-        t->shown_dirty = dirty;
-        wui_tk_widget_set_hidden(t->dirty_dot, !dirty);
-        if (t->dirty_dot->parent) {
-            wui_tk_widget_invalidate_flags(t->dirty_dot->parent,
-                                           WUI_TK_WIDGET_INVALIDATE_LAYOUT |
-                                           WUI_TK_WIDGET_INVALIDATE_PAINT);
-        }
-    }
+    tab->shown_dirty = modified;
+    if (!tab->close_button) return;
+    wsap_icon_set_tab_close(ide->icon_cache, tab->close_button,
+                            modified ? &ide->theme->accent : NULL);
+    wui_tk_widget *button = wui_tk_button_widget(tab->close_button);
+    wui_tk_widget_set_accessible_description(button, modified ? "Unsaved changes" : NULL);
+    wui_tk_widget_set_tooltip(button, modified ? "Close Tab (unsaved changes)" : "Close Tab");
+}
+
+static void sync_tab_modified(const wsap_ide *ide, wsap_tab *tab)
+{
+    bool modified = tab_is_dirty(tab);
+    if (tab->shown_dirty != modified) show_tab_modified(ide, tab, modified);
 }
 
 void wsap_ide_sync_editor_vim(const wsap_ide *ide, wsap_editor_view *ev)
@@ -2150,7 +2113,7 @@ void wsap_ide_update_statusbar(wsap_ide *ide)
         for (size_t ti = 0u; ti < leaf->pane->tab_count; ti++) {
             wsap_tab *t = leaf->pane->tabs[ti];
             if (!t) continue;
-            sync_dirty_dot_for_tab(t);
+            sync_tab_modified(ide, t);
             if (!t->editor || !t->editor->diagnostics) continue;
             errs += editor_diagnostics_count_severity(t->editor->diagnostics, EDITOR_SEVERITY_ERROR);
             warns += editor_diagnostics_count_severity(t->editor->diagnostics, EDITOR_SEVERITY_WARNING);
@@ -2285,7 +2248,7 @@ static void editor_on_change_cb(void *ud, wsap_editor_view *ev)
         if (tab->preview_count && !ide->preview_due_ms)
             ide->preview_due_ms = (ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0) + 150u;
         wsap_tab_refresh_blame(tab, ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0);
-        sync_dirty_dot_for_tab(tab);
+        sync_tab_modified(ide, tab);
         schedule_lsp_doc_features(ide, tab, 250u);
     }
     wsap_buffer_search_changed(ide, ev);
@@ -9938,19 +9901,10 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
         }
         wui_tk_label_new(chip, t->title ? t->title : "Untitled");
 
-        bool dirty = tab_is_dirty(t);
-        wui_tk_widget *dot = dirty_dot_new(ide, chip);
-        if (dot) {
-            wui_tk_widget_set_tooltip(dot, "Unsaved changes");
-            wui_tk_widget_set_hidden(dot, !dirty);
-        }
-        t->dirty_dot = dot;
-        t->shown_dirty = dirty;
-
-        if (!ctx) continue;
-        wui_tk_button *cb = wui_tk_button_new(chip, "Close Tab");
+        wui_tk_button *cb = ctx ? wui_tk_button_new(chip, "Close Tab") : NULL;
+        t->close_button = cb;
+        show_tab_modified(ide, t, tab_is_dirty(t));
         if (!cb) continue;
-        wsap_icon_set_button(ide->icon_cache, cb, WSAP_ICON_CLOSE);
         wui_tk_widget_set_class(wui_tk_button_widget(cb), "ide-tab-close");
         /* The parent owns ctx and receives unhandled middle and secondary presses. */
         wui_tk_button_on_click(cb, pane_tab_close_click, ctx);
