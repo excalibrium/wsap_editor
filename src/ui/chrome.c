@@ -213,7 +213,9 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
         ? wui_tk_yasl_window_titlebar(ide->window)
         : (wui_tk_yasl_titlebar){ 0 };
     int overlay_h = overlay.height;
-    int overlay_ctrl_r = overlay.controls.x + overlay.controls.width;
+    int overlay_ctrl_r = overlay.controls.width > 0
+        ? overlay.controls.x + overlay.controls.width : 0;
+    if (overlay_ctrl_r < 0) overlay_ctrl_r = 0;
 
     if (ide->chrome_cache_valid &&
         ide->chrome_state == state &&

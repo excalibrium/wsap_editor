@@ -35,7 +35,8 @@ void wsap_macos_tool_window(yasl_surface *surface, bool place, int x, int y)
     window.level = NSFloatingWindowLevel;
     window.hidesOnDeactivate = YES;
     if (place) {
-        NSPoint top = NSMakePoint(x, NSMaxY(NSScreen.screens.firstObject.frame) - y);
+        NSScreen *first = NSScreen.screens.firstObject;
+        NSPoint top = NSMakePoint(x, (first ? NSMaxY(first.frame) : 0) - y);
         NSScreen *screen = window.screen ?: NSScreen.mainScreen;
         for (NSScreen *s in NSScreen.screens) {
             if (NSPointInRect(top, s.frame)) {
@@ -44,9 +45,11 @@ void wsap_macos_tool_window(yasl_surface *surface, bool place, int x, int y)
             }
         }
         /* Keep the grip reachable after a display is disconnected. */
-        NSRect area = screen.visibleFrame;
-        top.x = MAX(NSMinX(area), MIN(top.x, NSMaxX(area) - window.frame.size.width));
-        top.y = MIN(NSMaxY(area), MAX(top.y, NSMinY(area) + window.frame.size.height));
+        if (screen) {
+            NSRect area = screen.visibleFrame;
+            top.x = MAX(NSMinX(area), MIN(top.x, NSMaxX(area) - window.frame.size.width));
+            top.y = MIN(NSMaxY(area), MAX(top.y, NSMinY(area) + window.frame.size.height));
+        }
         [window setFrameTopLeftPoint:top];
     }
     if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {

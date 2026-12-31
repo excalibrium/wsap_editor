@@ -1,6 +1,7 @@
 #include "ui/docking/docking.h"
 #include "ui/panels.h"
 
+#include <limits.h>
 #include <math.h>
 #include <wui_tk/custom.h>
 #include <yasl/yasl.h>
@@ -37,7 +38,13 @@ static bool translate(wui_tk_yasl_window *from, wui_tk_yasl_window *to,
                                       &x, &y) ||
         yasl_surface_get_position(wui_tk_yasl_window_surface(to), &left, &top)) return false;
     double scale = wui_tk_yasl_window_scale(to);
-    *out = (wui_tk_vec2i){ (int)lround((x - left) * scale), (int)lround((y - top) * scale) };
+    if (!isfinite(x) || !isfinite(y) || !isfinite(scale) || scale <= 0.0) return false;
+    double tx = (x - left) * scale;
+    double ty = (y - top) * scale;
+    if (!isfinite(tx) || !isfinite(ty) ||
+        tx < (double)INT_MIN || tx > (double)INT_MAX ||
+        ty < (double)INT_MIN || ty > (double)INT_MAX) return false;
+    *out = (wui_tk_vec2i){ (int)lround(tx), (int)lround(ty) };
     return true;
 }
 
@@ -230,6 +237,7 @@ static bool detach(wsap_ide *ide, int src, wsap_dock_panel_id panel, bool group,
         }
         wui_tk_widget *body = wsap_dock_body_for(ide, src);
         float scale = body ? wui_tk_widget_scale(body) : 1.0f;
+        if (!isfinite(scale) || scale <= 0.0f) scale = 1.0f;
         wui_tk_rect2i bounds = body ? wui_tk_widget_bounds(body) : (wui_tk_rect2i){0};
         f->size = (wui_tk_vec2i){
             (int)fminf(960, fmaxf(340, bounds.width / scale)),
@@ -302,8 +310,11 @@ void wsap_ide_service_floats(wsap_ide *ide)
                         target->dst_dock == slot;
         if (targeted != f->targeted) {
             f->targeted = targeted;
-            wui_tk_widget_set_class(f->body->first_child,
-                                    targeted ? "ide-dock-header tool-strip drop-target" : "ide-dock-header tool-strip");
+            if (f->body && f->body->first_child) {
+                wui_tk_widget_set_class(f->body->first_child,
+                                        targeted ? "ide-dock-header tool-strip drop-target"
+                                                 : "ide-dock-header tool-strip");
+            }
             wui_tk_yasl_window_redraw(f->window);
         }
 #ifdef __APPLE__
