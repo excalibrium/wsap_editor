@@ -14,6 +14,19 @@ build/src/app/wsap_editor --dir .
 
 After pulling updates that change a dependency pin in `subprojects/*.wrap`, run `meson subprojects update --reset` from `wsap_editor` before rebuilding.
 
+## Package the macOS app
+
+From a clean checkout, build `wsap_editor.app` for the processor of your Mac. The script also needs CMake. It builds the libraries itself, so the app runs on macOS 14 or newer without Homebrew.
+
+```sh
+python3 tools/macos/build.py build-macos-app --test
+python3 tools/macos/build.py build-macos-app
+```
+
+The ZIP is in `build-macos-app/out`. By default, the app has an ad-hoc signature, and macOS blocks its first launch on another Mac until you allow it in System Settings. Set `MACOS_SIGN_IDENTITY` to sign with a certificate from your keychain. The script does not notarize the app.
+
+When you open the app from Finder, it takes `PATH` from your login shell.
+
 ## Dependencies and build options
 
 | Dependency | Role |
