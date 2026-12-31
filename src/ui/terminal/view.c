@@ -14,6 +14,7 @@
 #include <wui_tk/scene.h>
 #include <wui_tk/str.h>
 #include <wui_tk/unicode.h>
+#include <wsap_vtcore/unicode/grapheme.h>
 
 #include "ide/project.h"
 #include "ide/settings.h"
@@ -111,6 +112,7 @@ static int x_to_col(const wsap_terminal_view *view, int x)
     if (view->grid_metrics_valid && view->cell_w > 0) {
         return (x - view->pad_x) / view->cell_w;
     }
+    if (view->mono.advance <= 0.0f) return 0;
     int col = (int)((float)(x - view->pad_x) / view->mono.advance);
     return col + (x >= col_to_x(view, col + 1));
 }
@@ -1063,9 +1065,10 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
     int gap = wui_tk_px(scale, 2);
     int inset = wui_tk_px(scale, 4);
     int text_pad = wui_tk_px(scale, 6);
-    int slide_y = (int)((alpha - 1.0f) * margin);
+    int slide_y = (int)((alpha - 1.0f) * (float)margin);
     int bar_w = wui_tk_min_i32(bounds.width - 2 * margin, wui_tk_px(scale, 340));
     if (bar_w < wui_tk_px(scale, 160)) bar_w = bounds.width - 2 * inset;
+    if (bar_w <= 0) return;
     int bar_h = wui_tk_max_i32(ch + margin, wui_tk_px(scale, 28));
     int bx = wui_tk_max_i32(inset, bounds.width - bar_w - margin);
     int by = view->pad_y + slide_y;
@@ -1147,8 +1150,11 @@ static void paint_search_bar(wsap_terminal_view *view, wui_tk_paint_context *pai
                     (wui_tk_grid_text_style){ .advance = cw });
                 if (view->search_selected) {
                     int start = view->search_from_vi ? cw : 0;
-                    wui_tk_rect2i selection = { qx + start, qr.y, (int)lroundf(size.x) - start, ch };
-                    wui_tk_paint_rect(paint, selection, wui_tk_color_scale_alpha(th->selection, alpha));
+                    int sel_w = (int)lroundf(size.x) - start;
+                    if (sel_w > 0) {
+                        wui_tk_rect2i selection = { qx + start, qr.y, sel_w, ch };
+                        wui_tk_paint_rect(paint, selection, wui_tk_color_scale_alpha(th->selection, alpha));
+                    }
                 }
                 wsap_mono_paint(paint, qr, query, wui_tk_color_scale_alpha(th->fg, alpha),
                                 view->fonts, ui_font, cw);
@@ -1752,7 +1758,8 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
     const wsap_theme *th = view->theme ? view->theme : wsap_theme_at(0);
     wui_tk_rect2i bounds = wui_tk_paint_bounds(paint);
 
-    if (!view->term || bounds.width <= 0 || bounds.height <= 0) {
+    if (!view->term || bounds.width <= 0 || bounds.height <= 0 ||
+        view->cell_w <= 0 || view->cell_h <= 0) {
         wui_tk_paint_rect(paint, bounds, th->panel);
         return;
     }
@@ -1884,7 +1891,7 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
             if (m->hist_row < min_hr) {
                 break;
             }
-            bool active = (mi == view->search_current);
+            bool is_current = (mi == view->search_current);
             int end_hr = (m->end_hist_row <= m->hist_row) ? m->end_hist_row : m->hist_row;
             int hr_start = m->hist_row < max_hr ? m->hist_row : max_hr;
             int hr_stop = end_hr > min_hr ? end_hr : min_hr;
@@ -1898,8 +1905,8 @@ static void term_paint(const wui_tk_widget *widget, wui_tk_paint_context *paint)
                 int x0 = col_to_x(view, sc);
                 int x1 = col_to_x(view, ec);
                 wui_tk_rect2i mr = { x0, pad_y + vy * ch, x1 - x0, ch };
-                wui_tk_paint_rect(paint, mr, active ? th->find_active : th->find_match);
-                if (active) {
+                wui_tk_paint_rect(paint, mr, is_current ? th->find_active : th->find_match);
+                if (is_current) {
                     wui_tk_paint_rect_stroke(paint, mr, stroke, th->accent);
                 }
             }
@@ -2039,7 +2046,7 @@ static bool detect_link_at(wsap_terminal_view *view, int col, int row, wsap_term
         char *url = wsap_term_link_at(view->term, col, row);
         bool found = wsap_terminal_link_parse(view->term, view->project, url, 0, true, link);
         if (found) {
-            link->start = (size_t)row * cols + col;
+            link->start = (size_t)row * cols + (size_t)col;
             link->end = link->start + 1;
             while (link->start > (size_t)first * cols &&
                    same_osc_link(view->term, snap, cols, link->start - 1, url)) link->start--;
@@ -2068,9 +2075,13 @@ static bool detect_link_at(wsap_terminal_view *view, int col, int row, wsap_term
                 buf[len] = ' ';
                 n = 1;
             } else {
-                n = cell_to_utf8(snap, c, buf + len, sizeof(buf) - len - 1);
+                size_t cap = sizeof(buf) - len - 1;
+                if ((c->text & WSAP_VTCORE_TEXT_CLUSTER) &&
+                    cap < WSAP_VTCORE_GRAPHEME_MAX_LEN * 4u)
+                    return false;
+                n = cell_to_utf8(snap, c, buf + len, cap);
             }
-            for (size_t i = 0; i < n; ++i) cell[len++] = (uint32_t)((size_t)y * cols + x);
+            for (size_t i = 0; i < n; ++i) cell[len++] = (uint32_t)((size_t)y * cols + (size_t)x);
         }
     }
     buf[len] = '\0';
@@ -2079,6 +2090,7 @@ static bool detect_link_at(wsap_terminal_view *view, int col, int row, wsap_term
     link->start = cell[link->start];
     size_t end = cell[link->end - 1];
     cells = wsap_vtcore_snapshot_row(snap, (int)(end / cols));
+    if (!cells) return false;
     link->end = end + cells[end % cols].width;
     return true;
 }
@@ -2142,7 +2154,7 @@ static bool update_hover_link(wsap_terminal_view *view, int col, int row, bool m
     }
     /* Don't repeat path lookups for every pixel of motion over the same
      * destination. Press and release always resolve the current contents. */
-    size_t pos = (size_t)row * v->size.x + col;
+    size_t pos = (size_t)row * (size_t)v->size.x + (size_t)col;
     if (motion && view->hover_link_valid && view->hover_link_version == v->version &&
         view->hover_link_offset == v->scroll_offset && pos >= view->hover_link.start &&
         pos < view->hover_link.end) return true;
@@ -2167,7 +2179,7 @@ static bool update_hover_link(wsap_terminal_view *view, int col, int row, bool m
 
 static int selection_scroll(const wsap_terminal_view *view, int y)
 {
-    int ch = view->cell_h;
+    int ch = wui_tk_max_i32(1, view->cell_h);
     int64_t top = (int64_t)view->widget.bounds.y + view->pad_y;
     int64_t bottom = top + (int64_t)wui_tk_max_i32(1, view->term->rows) * ch;
     if (y >= top && y < bottom) return 0;
@@ -2202,7 +2214,7 @@ static void end_selection(wsap_terminal_view *view)
     view->next_autoscroll_ms = 0;
 }
 
-static enum wsap_vtcore_mouse_button map_mouse_btn(uint8_t btn)
+static enum wsap_vtcore_mouse_button map_mouse_btn(uint32_t btn)
 {
     switch (btn) {
     case WUI_TK_POINTER_BUTTON_PRIMARY:   return WSAP_VTCORE_MOUSE_BUTTON_PRIMARY;
@@ -2276,6 +2288,7 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         wsap_caret_focus(&view->caret, widget, ev);
         return false;
     case WUI_TK_EVENT_POINTER: {
+        if (ch <= 0) return false;
         const wui_tk_pointer_event *p = &ev->data.pointer;
         int x = p->pos.x - widget->bounds.x;
         int rel_x = x - view->pad_x;
@@ -2305,14 +2318,16 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
             }
             float cw = view->mono.advance;
             float step = p->notches && !app_mouse ? TERM_WHEEL_LINES : 1.0f;
-            wui_tk_vec2f delta = wui_tk_scroll_delta_px(p, wui_tk_vec2f_make(cw, ch * step));
+            wui_tk_vec2f delta = wui_tk_scroll_delta_px(p, wui_tk_vec2f_make(cw, (float)ch * step));
             if (delta.y == 0.0f && (!app_mouse || delta.x == 0.0f)) {
                 return false;
             }
             /* Scrollback offsets and wheel reports count upward. */
             int rows = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.y, -delta.y, (float)ch);
             if (app_mouse) {
-                int cols = wui_tk_scroll_accumulate_steps(&view->scroll_remainder.x, delta.x, cw);
+                int cols = cw > 0.0f
+                    ? wui_tk_scroll_accumulate_steps(&view->scroll_remainder.x, delta.x, cw)
+                    : 0;
                 struct wsap_vtcore_mouse_event mev = {
                     .kind = WSAP_VTCORE_MOUSE_SCROLL,
                     .pos = { col, row },
@@ -2641,9 +2656,9 @@ static bool term_event(wui_tk_widget *widget, const wui_tk_ui_event *ev)
         if (view->term->vi_mode && ev->data.text.data && ev->data.text.len > 0u) {
             bool changed = false;
             for (size_t i = 0u; i < ev->data.text.len; i++) {
-                unsigned char ch = (unsigned char)ev->data.text.data[i];
-                if (ch >= 0x20u && ch < 0x7fu) {
-                    changed |= handle_vi_char(view, ch, false);
+                unsigned char byte = (unsigned char)ev->data.text.data[i];
+                if (byte >= 0x20u && byte < 0x7fu) {
+                    changed |= handle_vi_char(view, byte, false);
                     if (view->search_open && i + 1u < ev->data.text.len) {
                         search_query_append(view, ev->data.text.data + i + 1u,
                                             ev->data.text.len - (i + 1u));
@@ -2689,7 +2704,9 @@ static uint64_t term_tick(wui_tk_widget *widget, uint64_t now_ms)
             view->search_anim_start_ms = now_ms;
         }
         float dur = view->search_closing ? TERM_SEARCH_CLOSE_MS : TERM_SEARCH_OPEN_MS;
-        float t = (float)(now_ms - view->search_anim_start_ms) / dur;
+        uint64_t elapsed = now_ms >= view->search_anim_start_ms
+            ? (now_ms - view->search_anim_start_ms) : 0u;
+        float t = (float)elapsed / dur;
         if (t >= 1.0f) {
             view->search_anim = view->search_closing ? 0.0f : 1.0f;
             view->search_anim_active = false;
@@ -2846,7 +2863,7 @@ void wsap_terminal_view_sync_size(wsap_terminal_view *view)
     update_cell_metrics(view);
     struct wsap_term *term = view->term;
     wui_tk_rect2i bounds = view->widget.bounds;
-    if (!term || bounds.width <= 0 || bounds.height <= 0) {
+    if (!term || bounds.width <= 0 || bounds.height <= 0 || view->cell_h <= 0) {
         wsap_scrollbar_reset(&view->scrollbar, &view->widget);
         end_selection(view);
         return;

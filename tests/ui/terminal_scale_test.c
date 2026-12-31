@@ -14,6 +14,7 @@
 #include <wui_tk/scene.h>
 #include <wui_tk/widgets.h>
 
+#include "ide/settings.h"
 #include "ui/icons/icons.h"
 #include "ui/terminal/view.h"
 
@@ -1028,6 +1029,44 @@ static void test_grid_slot_mode(wui_tk_font_session *fonts)
     assert(tv0.caret.off);
     (void)wui_tk_surface_take_frame_request(&surface);
     term0->sync_init = false;
+
+    /* Cover grid cell flags: grapheme cluster, overline, link, conceal, blink,
+     * faint, underline color on wide chars, double-width/height lines,
+     * reverse video, bar/underline cursor, and cursor shape queries. */
+    const char rich_grid[] =
+        "\033[2J\033[H"
+        "\033[2;5;8;53mATTR\033[0m "
+        "\033]8;;https://example.org\007LINK\033]8;;\007 "
+        "e\xcc\x81 \xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa6 "
+        "\033[4:3;58:2::200;100;50m\xe4\xb8\xad\xe6\x96\x87\033[0m\r\n"
+        "\033#6DWL_TEXT\r\n"
+        "\033#3DHL_TOP\r\n"
+        "\033#4DHL_BOT\r\n"
+        "\033[?5h\033[4 q";
+    assert(wsap_vtcore_feed(term0->core, rich_grid, sizeof(rich_grid) - 1u, 0));
+    term0->snapshot_dirty = true;
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, true, NULL);
+    /* Exercise partial-column read_row starting at a wide tail cell. */
+    wui_tk_grid_cell partial[4];
+    for (int col = 1; col < 10; col++) {
+        batch.views[0].ops->read_row(batch.views[0].source, fonts, 0, col, col + 2, partial);
+    }
+    const char bar_and_normal[] = "\033[?5l\033[6 q";
+    assert(wsap_vtcore_feed(term0->core, bar_and_normal, sizeof(bar_and_normal) - 1u, 0));
+    term0->snapshot_dirty = true;
+    render_grid_cpu_scene(rend, &surface, root, &batch, &hist, px, W, H, true, NULL);
+
+    /* Test cursor shapes and font family / out-of-range size clamping. */
+    assert(tv0.widget.ops->cursor_px(&tv0.widget, (wui_tk_vec2i){ tv0.pad_x + 4, tv0.pad_y + 4 }) == WUI_TK_CURSOR_TEXT_INPUT);
+    tv0.hover_link_valid = true;
+    assert(tv0.widget.ops->cursor_px(&tv0.widget, (wui_tk_vec2i){ tv0.pad_x + 4, tv0.pad_y + 4 }) == WUI_TK_CURSOR_HAND);
+    tv0.hover_link_valid = false;
+    wsap_terminal_view_set_font(&tv0, "monospace", NAN);
+    assert(tv0.font_size_px == WSAP_DEFAULT_TERMINAL_FONT_SIZE);
+    wsap_terminal_view_set_font(&tv0, "monospace", 100.0f);
+    assert(tv0.font_size_px == WSAP_DEFAULT_TERMINAL_FONT_SIZE);
+    wsap_terminal_view_set_font(&tv0, "DejaVu Sans Mono", 14.0f);
+    assert(tv0.font_size_px == 14.0f);
 
     wui_tk_surface_destroy(&surface);
     wui_tk_widget_remove_child(left, &tv0.widget);
