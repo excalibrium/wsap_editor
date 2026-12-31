@@ -46,6 +46,7 @@ OWN_ACTIONS = (
     "diagnostics::StopWorkspaceChecks",
     "editor::CopyDiagnosticLocation",
     "editor::CopyDiagnosticMessage",
+    "editor::EditBreakpointCondition",
     "editor::RemoveDuplicateLines",
     "editor::RestartLanguageServer",
     "editor::SortLinesAscending",

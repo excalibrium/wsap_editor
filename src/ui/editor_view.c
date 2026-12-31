@@ -5969,7 +5969,7 @@ static uint64_t compute_viewport_batch_hash(const wsap_editor_view *view,
         h = mix_u64(h, view->cursors.items[ci].head);
     }
     h = mix_u64(h, view->breakpoints.generation);
-    h = mix_u64(h, (uint64_t)view->breakpoints.count);
+    h = mix_u64(h, (uint64_t)view->breakpoints.count | ((uint64_t)view->debug_line << 32));
     h = mix_u64(h, view->diff_hunks.generation);
     h = mix_u64(h, (uint64_t)view->diff_hunks.count);
     h = mix_u64(h, view->changes ? view->changes->generation : 0u);
@@ -6944,11 +6944,12 @@ measure_viewport:
 
                 /* The tint of a changed line says more than the caret line does. */
                 bool tinted = row.kind == WSAP_ROW_ADDED || row.kind == WSAP_ROW_REMOVED;
-                if (line == primary_line && active_line && !tinted) {
+                bool stopped = view->debug_line && line + 1u == view->debug_line;
+                if (stopped || (line == primary_line && active_line && !tinted)) {
                     pc_push_rect(&pcache->layer1_rects, &pcache->layer1_rect_count,
                                  &pcache->layer1_rect_cap,
                                  (wui_tk_rect2i){ gw + 1, py, content_right - gw - 1, lh },
-                                 th->line_active);
+                                 stopped ? wui_tk_color_scale_alpha(th->warning, 0.19f) : th->line_active);
                 }
 
                 if (is_first_wrap) {
@@ -6957,8 +6958,12 @@ measure_viewport:
                         : NULL;
                     bool hov_bp = !bp && !view->gutter_hover_change && (int)line == view->gutter_hover_line;
                     if (bp) {
-                        wui_tk_color bc = bp->enabled ? th->error : th->fg_muted;
-                        pc_push_circle(pcache, (wui_tk_vec2i){ gl.bp_cx, py + lh / 2 }, bp_r, bc);
+                        wui_tk_color bc = !bp->enabled ? th->fg_muted :
+                                          bp->log_message[0] ? th->accent : th->error;
+                        wui_tk_vec2i center = { gl.bp_cx, py + lh / 2 };
+                        pc_push_circle(pcache, center, bp_r, bc);
+                        if (bp->condition[0] && bp_r > 1)
+                            pc_push_circle(pcache, center, bp_r / 2, th->warning);
                     } else if (hov_bp) {
                         pc_push_circle(pcache, (wui_tk_vec2i){ gl.bp_cx, py + lh / 2 }, bp_r, bp_hov_col);
                     }

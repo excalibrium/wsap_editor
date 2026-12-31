@@ -566,6 +566,64 @@ void wsap_ui_clear_children(wui_tk_widget *parent)
 static void dap_on_evaluate_cb(const char *expr, const char *result,
                                bool failed, void *ud);
 
+static void editor_breakpoints_changed(void *ud, wsap_editor_view *view, uint32_t line)
+{
+    (void)line;
+    wsap_ide *ide = ud;
+    if (view->doc) wsap_dap_set_breakpoints(ide->dap, editor_document_path(view->doc),
+                                            &view->breakpoints);
+}
+
+static void configure_breakpoints(void *ud)
+{
+    wsap_ide *ide = ud;
+    for (wsap_pane_node *leaf = wsap_pane_first_leaf(ide->pane_root); leaf; leaf = wsap_pane_next_leaf(leaf)) {
+        for (size_t i = 0; i < leaf->pane->tab_count; ++i) {
+            wsap_editor_view *view = leaf->pane->tabs[i]->editor;
+            if (view && view->breakpoints.count) editor_breakpoints_changed(ide, view, 0);
+        }
+    }
+}
+
+static void reset_debug_location(wsap_ide *ide)
+{
+    if (ide->dap_source_tab_id) {
+        wsap_tab *tab = wsap_ide_tab_by_id(ide, ide->dap_source_tab_id, NULL, NULL);
+        if (tab && tab->editor) {
+            tab->editor->debug_line = 0;
+            wui_tk_widget_invalidate_flags(&tab->editor->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+        }
+        ide->dap_source_tab_id = 0;
+    }
+    ide->dap_hover_pending = false;
+    ide->dap_hover_ev = NULL;
+    ide->var_selected = 0;
+}
+
+static void debug_state_changed(wsap_dap_state state, void *ud)
+{
+    wsap_ide *ide = ud;
+    reset_debug_location(ide);
+    if (state == WSAP_DAP_EXITED && wsap_dap_exit_code(ide->dap) == -1) {
+        size_t n = wsap_dap_console_count(ide->dap);
+        if (n) wsap_ide_show_toast(ide, wsap_dap_console_get(ide->dap, n - 1), NULL);
+    }
+}
+
+static void debug_frame_selected(const wsap_dap_frame *frame, void *ud)
+{
+    wsap_ide *ide = ud;
+    reset_debug_location(ide);
+    wsap_panels_debug_reset_frame(ide);
+    struct stat st;
+    if (!frame->source_path || stat(frame->source_path, &st) || !S_ISREG(st.st_mode)) return;
+    wsap_tab *tab = wsap_ide_open_file(ide, frame->source_path, frame->line, frame->column);
+    if (!tab || !tab->editor) return;
+    ide->dap_source_tab_id = tab->id;
+    tab->editor->debug_line = frame->line;
+    wui_tk_widget_invalidate_flags(&tab->editor->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
 static const wsap_dock_slot default_dock[WSAP_PANEL_COUNT] = {
     [WSAP_PANEL_FILES] = WSAP_DOCK_LEFT,
     [WSAP_PANEL_SEARCH] = WSAP_DOCK_LEFT,
@@ -675,6 +733,9 @@ bool wsap_ide_init(wsap_ide *ide, bool headless)
     wsap_toolchains_init(&ide->toolchains);
     wsap_toolchains_detect(&ide->toolchains);
     wsap_dap_callbacks dap_cbs = {
+        .on_configure = configure_breakpoints,
+        .on_frame = debug_frame_selected,
+        .on_state_change = debug_state_changed,
         .on_evaluate = dap_on_evaluate_cb,
         .user_data = ide,
     };
@@ -2409,9 +2470,7 @@ static void editor_on_hover_request_cb(void *ud, wsap_editor_view *ev,
                                       word_start, word_end - word_start, expr);
         expr[n] = '\0';
         if (n > 0u) {
-            size_t fc = 0u;
-            const wsap_dap_frame *frames = wsap_dap_frames(ide->dap, &fc);
-            int64_t frame_id = fc > 0u ? frames[0].id : -1;
+            int64_t frame_id = wsap_dap_frame_id(ide->dap);
             ide->dap_hover_pending = true;
             ide->dap_hover_ev = ev;
             memcpy(ide->dap_hover_expr, expr, (size_t)n + 1u);
@@ -2797,6 +2856,7 @@ static void attach_editor_callbacks(wsap_ide *ide, wsap_editor_view *ev)
     ev->on_key = editor_on_key_cb;
     ev->on_change = editor_on_change_cb;
     ev->on_context_menu = editor_on_ctx_cb;
+    ev->on_breakpoint_toggle = editor_breakpoints_changed;
     ev->on_hover_request = editor_on_hover_request_cb;
     ev->on_goto_def = editor_on_goto_def_cb;
     ev->on_open_commit_diff = editor_on_open_commit_diff_cb;
@@ -8854,7 +8914,13 @@ bool wsap_ide_poll_io(wsap_ide *ide)
         else if (i / 2 == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
     }
     if (server_ended) lsp_status_changed(ide);
-    if (ide->dap && wsap_dap_poll(ide->dap) > 0) changed = true;
+    if (wsap_dap_poll_fd(ide->dap) >= 0) {
+        if (wsap_dap_poll(ide->dap) != 0) changed = true;
+        if (wsap_dap_take_inspector_change(ide->dap)) {
+            wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+            changed = true;
+        }
+    }
     uint64_t now_ms = ide->window ? wui_tk_yasl_window_frame_time_ms(ide->window) : 0u;
     if (poll_watcher(ide, now_ms)) changed = true;
     if (poll_checker(ide)) changed = true;

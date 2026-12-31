@@ -583,11 +583,8 @@ typedef struct panel_extra_state {
 
     /* Debug panel collapsible variables section and drill-down stack. */
     bool debug_vars_sec_collapsed;
-    int64_t debug_current_ref;
     int64_t debug_parent_stack[8];
     size_t debug_parent_depth;
-    int64_t debug_collapsed_refs[32];
-    size_t debug_collapsed_ref_count;
 
     /* Settings collapsible navigation categories and Performance Overlay accordion state. */
     settings_view *settings_views;
@@ -6720,43 +6717,17 @@ static void debug_frame_cb(wui_tk_button *btn, void *ud)
     size_t count = 0u;
     const wsap_dap_frame *frames = wsap_dap_frames(ide->dap, &count);
     if (idx < count) {
-        if (frames[idx].source_path && frames[idx].source_path[0]) {
-            wsap_ide_open_file(ide, frames[idx].source_path, frames[idx].line, frames[idx].column);
-        }
         wsap_dap_request_scopes(ide->dap, frames[idx].id);
     }
 }
 
-static bool debug_ref_is_collapsed(const panel_extra_state *ps, int64_t ref)
+void wsap_panels_debug_reset_frame(wsap_ide *ide)
 {
-    if (!ps) {
-        return false;
-    }
-    for (size_t i = 0u; i < ps->debug_collapsed_ref_count; i++) {
-        if (ps->debug_collapsed_refs[i] == ref) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void debug_ref_set_collapsed(panel_extra_state *ps, int64_t ref, bool collapsed)
-{
-    if (!ps) {
-        return;
-    }
-    for (size_t i = 0u; i < ps->debug_collapsed_ref_count; i++) {
-        if (ps->debug_collapsed_refs[i] == ref) {
-            if (!collapsed) {
-                ps->debug_collapsed_refs[i] =
-                    ps->debug_collapsed_refs[--ps->debug_collapsed_ref_count];
-            }
-            return;
-        }
-    }
-    if (collapsed && ps->debug_collapsed_ref_count < 32u) {
-        ps->debug_collapsed_refs[ps->debug_collapsed_ref_count++] = ref;
-    }
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    ps->debug_parent_depth = 0;
+    ps->debug_vars_sec_collapsed = false;
+    ide->var_selected = 0;
 }
 
 static void debug_scope_cb(wui_tk_button *btn, void *ud)
@@ -6773,8 +6744,7 @@ static void debug_scope_cb(wui_tk_button *btn, void *ud)
         if (!ps) {
             return;
         }
-        ps->debug_current_ref = scopes[idx].variables_ref;
-        ps->debug_parent_depth = 0u;
+        wsap_panels_debug_reset_frame(ide);
         wsap_dap_request_variables(ide->dap, scopes[idx].variables_ref);
     }
 }
@@ -6811,7 +6781,7 @@ static void debug_vars_up_cb(wui_tk_button *btn, void *ud)
         return;
     }
     int64_t parent_ref = ps->debug_parent_stack[--ps->debug_parent_depth];
-    ps->debug_current_ref = parent_ref;
+    ide->var_selected = 0;
     if (parent_ref > 0) {
         wsap_dap_request_variables(ide->dap, parent_ref);
     }
@@ -6827,17 +6797,29 @@ void wsap_panels_debug_collapse_selected(wsap_ide *ide)
     if (!ps) {
         return;
     }
-    bool collapsed_var = false;
-    if (ide->dap) {
-        size_t vc = 0u;
-        const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &vc);
-        if (vars && ide->var_selected < vc && vars[ide->var_selected].variables_ref > 0) {
-            debug_ref_set_collapsed(ps, vars[ide->var_selected].variables_ref, true);
-            collapsed_var = true;
-        }
+    if (ps->debug_parent_depth) {
+        debug_vars_up_cb(NULL, ide);
+        return;
     }
-    if (!collapsed_var) {
-        ps->debug_vars_sec_collapsed = !ps->debug_vars_sec_collapsed;
+    ps->debug_vars_sec_collapsed = !ps->debug_vars_sec_collapsed;
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+}
+
+void wsap_panels_debug_expand_selected(wsap_ide *ide)
+{
+    if (!ide || !ide->dap) return;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!ps) return;
+    size_t count;
+    const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &count);
+    int64_t parent = wsap_dap_variables_ref(ide->dap);
+    if (ps->debug_vars_sec_collapsed) {
+        ps->debug_vars_sec_collapsed = false;
+    } else if (parent && ide->var_selected < count && vars[ide->var_selected].variables_ref > 0 &&
+               ps->debug_parent_depth < sizeof(ps->debug_parent_stack) / sizeof(ps->debug_parent_stack[0]) &&
+               wsap_dap_request_variables(ide->dap, vars[ide->var_selected].variables_ref)) {
+        ps->debug_parent_stack[ps->debug_parent_depth++] = parent;
+        ide->var_selected = 0;
     }
     wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
 }
@@ -6856,27 +6838,7 @@ static bool debug_var_row_event_cb(wui_tk_widget *widget, const wui_tk_ui_event 
     wsap_ide *ide = ctx->ide;
     size_t idx = ctx->idx;
     ide->var_selected = idx;
-    size_t count = 0u;
-    const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &count);
-    if (idx < count && vars[idx].variables_ref > 0) {
-        panel_extra_state *ps = panel_extra_for(ide);
-        if (ps) {
-            int64_t ref = vars[idx].variables_ref;
-            bool was_collapsed = debug_ref_is_collapsed(ps, ref);
-            if (was_collapsed) {
-                debug_ref_set_collapsed(ps, ref, false);
-                if (ps->debug_current_ref > 0 && ps->debug_current_ref != ref &&
-                    ps->debug_parent_depth < 8u) {
-                    ps->debug_parent_stack[ps->debug_parent_depth++] = ps->debug_current_ref;
-                }
-                ps->debug_current_ref = ref;
-                wsap_dap_request_variables(ide->dap, ref);
-            } else {
-                debug_ref_set_collapsed(ps, ref, true);
-            }
-        }
-    }
-    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+    wsap_panels_debug_expand_selected(ide);
     return true;
 }
 
@@ -6925,10 +6887,10 @@ static void console_eval(wsap_ide *ide)
     if (!expr || !expr[0]) {
         return;
     }
-    size_t fc = 0u;
-    const wsap_dap_frame *frames = wsap_dap_frames(ide->dap, &fc);
-    int64_t frame_id = fc > 0u ? frames[0].id : -1;
-    wsap_dap_evaluate(ide->dap, expr, frame_id);
+    if (!wsap_dap_evaluate(ide->dap, expr, wsap_dap_frame_id(ide->dap))) {
+        wsap_ide_show_toast(ide, "Pause the debugger to evaluate an expression", NULL);
+        return;
+    }
     wui_tk_input_set_text(ide->dock_console_input, "");
     panel_extra_state *ps = panel_extra_for(ide);
     if (ps) {
@@ -6964,7 +6926,7 @@ static const char *dap_state_label(wsap_dap_state st)
 static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
 {
     wui_tk_widget *bar = wui_tk_row_new(parent);
-    wui_tk_widget_set_class(bar, "ide-dock-header");
+    wui_tk_widget_set_class(bar, "ide-dock-header tool-strip");
     add_svg_btn(ide, bar, "Start", WSAP_ICON_PLAY, "ide-icon-btn", "Start Debugging",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_START);
     add_svg_btn(ide, bar, "Continue", WSAP_ICON_CONTINUE, "ide-icon-btn", "Continue",
@@ -6982,30 +6944,30 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     add_svg_btn(ide, bar, "Rerun", WSAP_ICON_RESTART, "ide-icon-btn", "Rerun",
                 dispatch_btn_cb, ide, (uintptr_t)WSAP_ACT_DEBUGGER_RERUN);
 
-    wui_tk_widget *list = wui_tk_column_new(parent);
-    wui_tk_widget_set_class(list, "ide-scroll-list");
-
     if (!ide->dap) {
-        add_empty_state(list, "Debugger unavailable");
+        add_empty_state(parent, "Debugger unavailable");
         return;
     }
-
-    char status_line[192];
+    char status[128];
     wsap_dap_state st = wsap_dap_get_state(ide->dap);
     const char *reason = wsap_dap_stop_reason(ide->dap);
     if (st == WSAP_DAP_EXITED) {
-        int code = wsap_dap_exit_code(ide->dap);
-        snprintf(status_line, sizeof(status_line), "Status: %s (code %d)%s%.64s",
-                 dap_state_label(st), code,
-                 (reason && reason[0]) ? " - " : "",
-                 reason ? reason : "");
+        snprintf(status, sizeof(status), "Exited with code %d", wsap_dap_exit_code(ide->dap));
     } else {
-        snprintf(status_line, sizeof(status_line), "Status: %s%s%.64s",
-                 dap_state_label(st),
-                 (reason && reason[0]) ? " - " : "",
-                 reason ? reason : "");
+        snprintf(status, sizeof(status), "%s%s%.64s", dap_state_label(st), *reason ? "  ·  " : "", reason);
     }
-    add_section_title(list, status_line);
+    add_section_title(bar, status);
+
+    int dock = wsap_ide_dock_of_panel(ide, WSAP_PANEL_DEBUG);
+    bool split = st == WSAP_DAP_STOPPED && (dock == WSAP_DOCK_BOTTOM || dock == WSAP_DOCK_TOP);
+    wui_tk_widget *body = split ? wui_tk_row_new(parent) : parent;
+    if (split) wui_tk_widget_set_class(body, "ide-debug-columns");
+    wui_tk_widget *list = wui_tk_column_new(body);
+    wui_tk_widget_set_class(list, "ide-scroll-list");
+    if (st == WSAP_DAP_EXITED && wsap_dap_exit_code(ide->dap) != 0) {
+        size_t count = wsap_dap_console_count(ide->dap);
+        if (count) add_empty_state(list, wsap_dap_console_get(ide->dap, count - 1));
+    }
 
     size_t n = 0u;
     const wsap_dap_thread *threads = wsap_dap_threads(ide->dap, &n);
@@ -7035,7 +6997,8 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
             snprintf(text, sizeof(text), "%.100s  %.80s:%u",
                      frames[i].name ? frames[i].name : "frame",
                      basename_of(frames[i].source_path), frames[i].line);
-            add_btn(list, text, "ide-row", debug_frame_cb, ide, (uintptr_t)i);
+            add_btn(list, text, frames[i].id == wsap_dap_frame_id(ide->dap) ? "ide-row active" : "ide-row",
+                    debug_frame_cb, ide, (uintptr_t)i);
         }
         if (n > show) {
             char mbuf[64];
@@ -7054,6 +7017,10 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
         }
     }
 
+    if (split) {
+        list = wui_tk_column_new(body);
+        wui_tk_widget_set_class(list, "ide-scroll-list debug-column");
+    }
     const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &n);
     if (n > 0u) {
         panel_extra_state *ps = panel_extra_for(ide);
@@ -7100,10 +7067,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
                     wui_tk_widget_set_destroy_observer(vrow, free_ud_cb, vctx);
                 }
                 if (vars[i].variables_ref > 0) {
-                    bool collapsed = debug_ref_is_collapsed(ps, vars[i].variables_ref);
-                    wsap_icon_add_widget(ide->icon_cache, vrow,
-                                         collapsed ? WSAP_ICON_CHEVRON_RIGHT_SMALL
-                                                   : WSAP_ICON_CHEVRON_DOWN_SMALL,
+                    wsap_icon_add_widget(ide->icon_cache, vrow, WSAP_ICON_CHEVRON_RIGHT_SMALL,
                                          chev_col, 12u, "ide-tree-chev");
                 } else {
                     wui_tk_widget *sp = wui_tk_row_new(vrow);
@@ -7130,6 +7094,10 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
         }
     }
 
+    if (split) {
+        list = wui_tk_column_new(body);
+        wui_tk_widget_set_class(list, "ide-scroll-list debug-column");
+    }
     add_section_title(list, "Watches");
     wui_tk_widget *wrow = wui_tk_row_new(list);
     wui_tk_widget_set_class(wrow, "ide-search-bar");
@@ -7143,7 +7111,12 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     for (size_t i = 0u; i < wc; i++) {
         wui_tk_widget *row = wui_tk_row_new(list);
         wui_tk_widget_set_class(row, "ide-row");
-        wui_tk_label_new(row, wsap_dap_watch_get(ide->dap, i));
+        const char *result = wsap_dap_watch_result(ide->dap, i);
+        char text[320];
+        snprintf(text, sizeof(text), "%.124s%s%.180s", wsap_dap_watch_get(ide->dap, i),
+                 result ? " = " : "", result ? result : "");
+        wui_tk_label *label = wui_tk_label_new(row, text);
+        if (label) wui_tk_widget_set_class(wui_tk_label_widget(label), "ide-tree-label");
         add_svg_btn(ide, row, "Remove Watch", WSAP_ICON_TRASH, "ide-icon-btn",
                     "Remove Watch", watch_remove_cb, ide, (uintptr_t)i);
     }
@@ -9952,6 +9925,8 @@ void wsap_panels_open_editor_context_menu(wsap_ide *ide, wui_tk_vec2i pos)
         MENU_ITEM("Format Document", WSAP_ACT_EDITOR_FORMAT),
         MENU_ITEM("Toggle Comment", WSAP_ACT_EDITOR_TOGGLE_COMMENTS),
         MENU_ITEM("Toggle Breakpoint", WSAP_ACT_EDITOR_TOGGLE_BREAKPOINT),
+        MENU_ITEM("Edit Breakpoint Condition", WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION),
+        MENU_ITEM("Edit Log Breakpoint", WSAP_ACT_EDITOR_EDIT_LOG_BREAKPOINT),
         MENU_ITEM("Toggle Fold", WSAP_ACT_EDITOR_TOGGLE_FOLD),
         MENU_ITEM("Toggle Inline Blame", WSAP_ACT_EDITOR_BLAME_HOVER),
     };
@@ -10267,6 +10242,8 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Stop", WSAP_ACT_DEBUGGER_STOP),
         MENU_SEP(),
         MENU_ITEM("Toggle Breakpoint", WSAP_ACT_EDITOR_TOGGLE_BREAKPOINT),
+        MENU_ITEM("Edit Breakpoint Condition", WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION),
+        MENU_ITEM("Edit Log Breakpoint", WSAP_ACT_EDITOR_EDIT_LOG_BREAKPOINT),
         MENU_ITEM("Toggle Debug Panel", WSAP_ACT_DEBUG_PANEL_TOGGLE_FOCUS),
         MENU_ITEM("Add Watch", WSAP_ACT_VARIABLE_LIST_ADD_WATCH),
         MENU_ITEM("Switch Thread", WSAP_ACT_DEBUGGER_TOGGLE_THREAD_PICKER),

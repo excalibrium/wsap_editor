@@ -200,6 +200,7 @@ typedef struct wsap_editor_view {
     struct editor_folds *folds;
     struct editor_diagnostics *diagnostics;
     struct wsap_breakpoints breakpoints;
+    uint32_t debug_line; /* One-based. Zero hides the stop marker. */
     struct wsap_inlay_hints inlay_hints;
     struct wsap_diff_hunks diff_hunks;
     /* Changes shown between the lines. NULL while all of them are closed. */

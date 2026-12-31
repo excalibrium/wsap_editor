@@ -4765,12 +4765,10 @@ static bool confirm_prompt(wsap_ide *ide, char *val)
         size_t vc = 0u;
         const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &vc);
         if (ide->var_selected >= vc || !vars[ide->var_selected].name) return false;
-        size_t sc = 0u;
-        const wsap_dap_scope *scopes = wsap_dap_scopes(ide->dap, &sc);
-        int64_t ref = sc > 0u ? scopes[0].variables_ref : 0;
+        int64_t ref = wsap_dap_variables_ref(ide->dap);
         if (wsap_dap_set_variable(ide->dap, ref, vars[ide->var_selected].name, val)) {
             wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
-            wsap_ide_show_toast(ide, "Variable updated", NULL);
+            wsap_ide_show_toast(ide, "Variable update requested", NULL);
             return true;
         }
         wsap_ide_show_toast(ide, "Failed to edit variable", NULL);

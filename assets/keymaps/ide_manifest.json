@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 632,
-  "ide_count": 539,
+  "total_union": 633,
+  "ide_count": 540,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -1474,6 +1474,20 @@
       "contexts": [
         "Editor"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION",
+      "name": "editor::EditBreakpointCondition",
+      "label": "Editor: Edit Breakpoint Condition",
+      "namespace": "editor",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_EDITOR_EDIT_LOG_BREAKPOINT",

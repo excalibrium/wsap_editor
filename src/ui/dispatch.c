@@ -492,7 +492,7 @@ typedef struct command_origin {
 
 typedef struct dispatch_state {
     wsap_ide *ide;
-    command_origin completion, lookup, signature, rename, code_actions, log_breakpoint;
+    command_origin completion, lookup, signature, rename, code_actions, breakpoint;
     bool comp_explicit;
     wsap_lsp_workspace_edit *ca_edits;
     size_t ca_count;
@@ -502,7 +502,8 @@ typedef struct dispatch_state {
     } ca_pending[2];
     char **sig_labels, **sig_docs;
     size_t sig_count, sig_active;
-    uint32_t log_bp_line;
+    uint32_t bp_line;
+    bool bp_condition;
 } dispatch_state;
 
 static command_origin capture_origin(const wsap_ide *ide, int64_t request_id)
@@ -665,7 +666,7 @@ void wsap_dispatch_invalidate_tab(wsap_ide *ide, const wsap_tab *tab)
     if (state->lookup.tab_id == tab->id) state->lookup = (command_origin){0};
     if (state->completion.tab_id == tab->id) state->completion = (command_origin){0};
     if (state->rename.tab_id == tab->id) state->rename = (command_origin){0};
-    if (state->log_breakpoint.tab_id == tab->id) state->log_breakpoint = (command_origin){0};
+    if (state->breakpoint.tab_id == tab->id) state->breakpoint = (command_origin){0};
     if (state->signature.tab_id == tab->id) clear_signature_cache(state);
     if (state->code_actions.tab_id == tab->id) clear_code_action_cache(state);
 }
@@ -1831,36 +1832,32 @@ static void git_show_blame(wsap_ide *ide, bool open_commit)
     wsap_git_blame_free(&bl);
 }
 
-static void sync_dap_breakpoints(wsap_ide *ide, wsap_editor_view *ev);
+static void breakpoint_changed(wsap_editor_view *ev, uint32_t line)
+{
+    if (ev->on_breakpoint_toggle) ev->on_breakpoint_toggle(ev->cb_ud, ev, line);
+    invalidate_widget(&ev->widget);
+}
 
-static void log_bp_submit_cb(const char *text, void *ud)
+static void breakpoint_submit_cb(const char *text, void *ud)
 {
     dispatch_state *slot = ud;
-    if (!slot || !slot->ide) {
-        return;
-    }
+    if (!slot || !slot->ide) return;
     wsap_ide *ide = slot->ide;
     wsap_editor_view *ev = wsap_ide_active_editor(ide);
-    uint32_t ln = slot->log_bp_line;
-    bool valid = ev && origin_current(ide, slot->log_breakpoint);
-    slot->log_breakpoint = (command_origin){0};
-    if (!valid) {
+    uint32_t line = slot->bp_line;
+    bool valid = ev && origin_current(ide, slot->breakpoint);
+    slot->breakpoint = (command_origin){0};
+    if (!valid || !text) return;
+    if (strlen(text) >= sizeof(ev->breakpoints.items->condition)) {
+        wsap_ide_show_toast(ide, "Breakpoint text exceeds 255 bytes", NULL);
         return;
     }
-    if (text && text[0]) {
-        if (!wsap_breakpoints_find(&ev->breakpoints, ln)) {
-            wsap_breakpoints_toggle(&ev->breakpoints, ln);
-        }
-        wsap_breakpoints_set_log(&ev->breakpoints, ln, text);
-        wsap_ide_show_toast(ide, "Log breakpoint updated", NULL);
-    } else if (wsap_breakpoints_find(&ev->breakpoints, ln)) {
-        wsap_breakpoints_set_log(&ev->breakpoints, ln, NULL);
-        wsap_ide_show_toast(ide, "Log message cleared", NULL);
-    } else {
-        return;
-    }
-    sync_dap_breakpoints(ide, ev);
-    invalidate_widget(&ev->widget);
+    if (!wsap_breakpoints_find(&ev->breakpoints, line) &&
+        (!*text || !wsap_breakpoints_toggle(&ev->breakpoints, line))) return;
+    if (slot->bp_condition) wsap_breakpoints_set_condition(&ev->breakpoints, line, text);
+    else wsap_breakpoints_set_log(&ev->breakpoints, line, text);
+    breakpoint_changed(ev, line);
+    wsap_ide_show_toast(ide, slot->bp_condition ? "Breakpoint condition updated" : "Log breakpoint updated", NULL);
 }
 
 /* --- Diagnostics navigation helper --- */
@@ -1956,20 +1953,6 @@ static void move_table_focus(wsap_table_view *v, const char *arg_json, bool exte
     else if (strcmp(dir, "right") == 0) wsap_table_view_move(v, 0, cols, extend);
 }
 
-/* --- DAP breakpoint sync helper --- */
-
-static void sync_dap_breakpoints(wsap_ide *ide, wsap_editor_view *ev)
-{
-    if (!ide || !ide->dap || !ev || !ev->doc) {
-        return;
-    }
-    const char *path = editor_document_path(ev->doc);
-    if (!path || !path[0]) {
-        return;
-    }
-    wsap_dap_set_breakpoints(ide->dap, path, &ev->breakpoints);
-}
-
 static void toggle_editor_breakpoint(wsap_ide *ide, wsap_editor_view *ev)
 {
     if (!ev) {
@@ -1977,11 +1960,7 @@ static void toggle_editor_breakpoint(wsap_ide *ide, wsap_editor_view *ev)
     }
     uint32_t ln = cursor_line(ev);
     bool present = wsap_breakpoints_toggle(&ev->breakpoints, ln);
-    if (ev->on_breakpoint_toggle) {
-        ev->on_breakpoint_toggle(ev->cb_ud, ev, ln);
-    }
-    sync_dap_breakpoints(ide, ev);
-    invalidate_widget(&ev->widget);
+    breakpoint_changed(ev, ln);
     wsap_ide_show_toast(ide, present ? "Breakpoint set" : "Breakpoint removed", NULL);
 }
 
@@ -2901,8 +2880,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             const struct wsap_breakpoint *bp = wsap_breakpoints_find(&ev->breakpoints, ln);
             if (bp) {
                 wsap_breakpoints_set_enabled(&ev->breakpoints, ln, !bp->enabled);
-                sync_dap_breakpoints(ide, ev);
-                invalidate_widget(&ev->widget);
+                breakpoint_changed(ev, ln);
             } else {
                 toggle_editor_breakpoint(ide, ev);
             }
@@ -2910,14 +2888,8 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     }
     case WSAP_ACT_DEBUGGER_TOGGLE_EXPAND_ITEM:
-        if (ide->dap) {
-            size_t vc = 0u;
-            const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &vc);
-            if (vars && ide->var_selected < vc && vars[ide->var_selected].variables_ref > 0) {
-                wsap_dap_request_variables(ide->dap, vars[ide->var_selected].variables_ref);
-            }
-        }
-        wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+    case WSAP_ACT_VARIABLE_LIST_EXPAND_SELECTED_ENTRY:
+        wsap_panels_debug_expand_selected(ide);
         return true;
     case WSAP_ACT_DEBUGGER_TOGGLE_SESSION_PICKER:
         wsap_modals_open(ide, WSAP_MODAL_DEBUG_SESSIONS);
@@ -2932,8 +2904,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             uint32_t ln = cursor_line(ev);
             if (wsap_breakpoints_find(&ev->breakpoints, ln)) {
                 wsap_breakpoints_toggle(&ev->breakpoints, ln);
-                sync_dap_breakpoints(ide, ev);
-                invalidate_widget(&ev->widget);
+                breakpoint_changed(ev, ln);
             }
         }
         return true;
@@ -3581,18 +3552,22 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_EDITOR_TOGGLE_BREAKPOINT:
         toggle_editor_breakpoint(ide, wsap_ide_active_editor(ide));
         return true;
+    case WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION:
     case WSAP_ACT_EDITOR_EDIT_LOG_BREAKPOINT: {
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         dispatch_state *slot = dispatch_cache_for(ide);
         if (ev && ev->doc && slot) {
+            bool condition = id == WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION;
             uint32_t ln = cursor_line(ev);
             const struct wsap_breakpoint *bp = wsap_breakpoints_find(&ev->breakpoints, ln);
-            const char *init = (bp && bp->log_message[0]) ? bp->log_message : "";
-            slot->log_breakpoint = capture_origin(ide, 0);
-            slot->log_bp_line = ln;
-            wsap_modals_prompt_text(ide, "Log Breakpoint",
-                                    "Log message (leave empty to clear)",
-                                    init, log_bp_submit_cb, slot);
+            const char *init = bp ? (condition ? bp->condition : bp->log_message) : "";
+            slot->breakpoint = capture_origin(ide, 0);
+            slot->bp_line = ln;
+            slot->bp_condition = condition;
+            wsap_modals_prompt_text(ide, condition ? "Breakpoint Condition" : "Log Breakpoint",
+                                    condition ? "Stop when true (leave empty to clear)" :
+                                                "Log message (leave empty to clear)",
+                                    init, breakpoint_submit_cb, slot);
         }
         return true;
     }
@@ -5320,16 +5295,6 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         return true;
     case WSAP_ACT_VARIABLE_LIST_COLLAPSE_SELECTED_ENTRY:
         wsap_panels_debug_collapse_selected(ide);
-        return true;
-    case WSAP_ACT_VARIABLE_LIST_EXPAND_SELECTED_ENTRY:
-        if (ide->dap) {
-            size_t vc = 0u;
-            const wsap_dap_variable *vars = wsap_dap_variables(ide->dap, &vc);
-            if (vars && ide->var_selected < vc && vars[ide->var_selected].variables_ref > 0) {
-                wsap_dap_request_variables(ide->dap, vars[ide->var_selected].variables_ref);
-            }
-        }
-        wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
         return true;
     case WSAP_ACT_VARIABLE_LIST_COPY_VARIABLE_NAME:
         if (ide->dap) {

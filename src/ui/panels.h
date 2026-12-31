@@ -81,9 +81,13 @@ wui_tk_widget *wsap_panels_focused_input(wsap_ide *ide, wui_tk_widget *body);
 /* Rebuilds all edge and floating groups. */
 void wsap_panels_rebuild_all(wsap_ide *ide);
 
-/* Collapses the selected expandable variable in the Debug panel (or toggles
- * the Variables section when no expandable variable is selected) and rebuilds
- * the dock hosting the Debug panel. */
+/* Clears the variable navigation stack when the active frame changes. */
+void wsap_panels_debug_reset_frame(wsap_ide *ide);
+
+/* Opens the selected variable's children, preserving the parent reference. */
+void wsap_panels_debug_expand_selected(wsap_ide *ide);
+
+/* Goes up one variable level or toggles the Variables section at the root. */
 void wsap_panels_debug_collapse_selected(wsap_ide *ide);
 
 /* Allocates and attaches the private panel state for ide, including per-dock

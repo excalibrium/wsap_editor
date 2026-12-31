@@ -597,6 +597,7 @@ typedef struct wsap_ide {
     bool collecting_diagnostics, diagnostics_changed;
     bool workspace_checks;
     uint64_t workspace_check_due_ms;
+    uint64_t dap_source_tab_id;
     bool dap_hover_pending;
     wsap_editor_view *dap_hover_ev;
     char dap_hover_expr[128];

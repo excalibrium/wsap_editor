@@ -406,6 +406,7 @@ void wsap_dap_destroy(wsap_dap_client *c)
 {
     if (!c)
         return;
+    c->callbacks = (wsap_dap_callbacks){0};
     wsap_dap_stop(c);
     free_config_fields(&c->last_launch);
     wsap_dap_configs_free(c->configs, c->config_count);

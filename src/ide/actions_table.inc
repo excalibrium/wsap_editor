@@ -77,6 +77,7 @@ static const wsap_action_info WSAP_ACTION_TABLE[] = {
     { WSAP_ACT_EDITOR_DELETE_TO_PREVIOUS_WORD_START, "editor::DeleteToPreviousWordStart", "Editor: Delete To Previous Word Start", "editor", 7u, true },
     { WSAP_ACT_EDITOR_DUPLICATE_LINE_DOWN, "editor::DuplicateLineDown", "Editor: Duplicate Line Down", "editor", 7u, false },
     { WSAP_ACT_EDITOR_DUPLICATE_LINE_UP, "editor::DuplicateLineUp", "Editor: Duplicate Line Up", "editor", 7u, false },
+    { WSAP_ACT_EDITOR_EDIT_BREAKPOINT_CONDITION, "editor::EditBreakpointCondition", "Editor: Edit Breakpoint Condition", "editor", 7u, false },
     { WSAP_ACT_EDITOR_EDIT_LOG_BREAKPOINT, "editor::EditLogBreakpoint", "Editor: Edit Log Breakpoint", "editor", 7u, false },
     { WSAP_ACT_EDITOR_EXPAND_ALL_DIFF_HUNKS, "editor::ExpandAllDiffHunks", "Editor: Expand All Diff Hunks", "editor", 7u, false },
     { WSAP_ACT_EDITOR_EXPAND_EXCERPTS, "editor::ExpandExcerpts", "Editor: Expand Excerpts", "editor", 7u, false },

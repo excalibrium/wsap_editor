@@ -154,6 +154,9 @@
 .ide-search-opt:active { background: var(--control-active-bg); color: var(--fg); }
 .ide-search-opt.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--accent); }
 .ide-search-count { color: var(--muted); padding: 0 6px; flex-shrink: 0; font-size: 12px; }
+.ide-debug-columns { flex-direction: row; width: grow; height: grow; min-height: 0; align-items: stretch; overflow-x: auto; }
+.ide-debug-columns .ide-scroll-list { min-width: 190px; min-height: 0; overflow-x: clip; }
+.ide-scroll-list.debug-column { border-color: var(--border); border-left-width: 1px; padding: 2px 6px; }
 .ide-scroll-list { flex-direction: column; width: grow; height: grow; overflow-y: auto; align-items: stretch; padding: 2px 0; }
 /* Rows keep their full width, and the list scrolls to reach it. The padding keeps the last
    row and the ends of the rows clear of the overlay scrollbars. */
