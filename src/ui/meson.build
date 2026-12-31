@@ -26,6 +26,7 @@ ui_src = files(
     'theme_import.c',
     'theme_library.c',
     'viewer_widgets.c',
+    'python.c',
     'workspace.c',
 )
 

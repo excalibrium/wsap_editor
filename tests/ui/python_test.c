@@ -9,6 +9,7 @@
 #include "ui/panels.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
+#include "../test_tool.h"
 
 #include <assert.h>
 #include <time.h>
@@ -66,10 +67,22 @@ static void test_debugger(wsap_ide *ide, const char *root)
     assert(points->items[0].enabled);
     assert(wsap_ide_open_file(ide, program, 1, 1));
     const char *python = getenv("WSAP_TEST_PYTHON");
+    assert(!wsap_settings_is_path_trusted(&ide->settings, root));
+    assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_DEBUG_FILE, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT);
+    wsap_modals_close(ide);
+    assert(wsap_dap_get_state(ide->dap) == WSAP_DAP_IDLE);
+    assert(!wsap_settings_is_path_trusted(&ide->settings, root));
     if (!python || !*python) return;
+    char *venv = wsap_python_normalize_venv(python);
+    if (venv) wsap_ide_set_python_venv(ide, venv);
+    free(venv);
     assert(wsap_dap_add_watch(ide->dap, "n + 2"));
-    assert(wsap_dap_start_python(ide->dap, python, program, root));
-    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
+    assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_START, NULL));
+    assert(ide->modal_kind == WSAP_MODAL_PROMPT && wsap_modals_confirm(ide, false));
+    assert(wsap_settings_is_path_trusted(&ide->settings, root));
+    assert(wsap_dap_get_state(ide->dap) == WSAP_DAP_STARTING);
+    assert(!strcmp(wsap_dap_python_launch(ide->dap)->cwd, root));
     for (unsigned i = 0; find_variable(ide, "items") == SIZE_MAX || !wsap_dap_watch_result(ide->dap, 0); ++i)
         tick(ide, i);
     assert(!strcmp(wsap_dap_watch_result(ide->dap, 0), "22"));
@@ -92,6 +105,37 @@ static void test_debugger(wsap_ide *ide, const char *root)
     assert(wsap_dispatch_action(ide, WSAP_ACT_DEBUGGER_CONTINUE, NULL));
     for (unsigned i = 0; wsap_dap_get_state(ide->dap) != WSAP_DAP_EXITED; ++i) tick(ide, i);
     assert(!source->editor->debug_line && !wsap_dap_exit_code(ide->dap));
+}
+
+static void run_script(wsap_ide *ide, const char *root)
+{
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "output & %TERM%.py");
+    test_write_string(path,
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "root = Path.cwd()\n"
+        "assert Path(__file__).parent == root\n"
+        "assert Path(sys.prefix) == Path(os.environ['VIRTUAL_ENV'])\n"
+        "assert Path(sys.executable).parent.parent == Path(sys.prefix)\n"
+        "(root/'checked').write_text('ok')\n");
+    wsap_tab *tab = wsap_ide_open_file(ide, path, 1, 1);
+    assert(tab && wsap_settings_is_path_trusted(&ide->settings, root));
+    assert(wsap_ide_active_python_venv(ide) && !ide->lsp);
+    size_t previous = ide->dock_term_count;
+    for (int run = 0; run < 2; ++run) {
+        assert(wsap_dispatch_action(ide, WSAP_ACT_PYTHON_RUN_FILE, NULL));
+        assert(ide->dock_term_count == previous + 1);
+        wsap_dock_terminal *slot = &ide->dock_terms[ide->dock_term_active];
+        assert(slot->term && slot->run_source_tab == tab->id);
+        for (unsigned i = 0; !slot->term->exited; ++i) {
+            wsap_term_pump(slot->term);
+            tick(ide, i);
+        }
+        assert(!slot->term->exit_status);
+        test_path_join(path, sizeof(path), root, "checked");
+        assert(remove(path) == 0);
+    }
 }
 
 int main(void)
@@ -124,6 +168,11 @@ int main(void)
             assert(!wsap_settings_python_venv(&ide.settings, b));
             assert(!strcmp(wsap_settings_python_venv(&ide.settings, a), venv));
             assert(!ide.lsp);
+            run_script(&ide, a);
+            test_run_tool(b, (const char *const[]){python, "-m", "venv", "--without-pip", ".venv", NULL});
+            assert(wsap_settings_add_trusted_path(&ide.settings, b));
+            run_script(&ide, b);
+            assert(strstr(wsap_ide_active_python_venv(&ide), "Second Project/.venv"));
             free(venv);
         }
     }

@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 633,
-  "ide_count": 540,
+  "total_union": 636,
+  "ide_count": 543,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -7697,6 +7697,48 @@
       "contexts": [
         "Workspace"
       ]
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_DEBUG_FILE",
+      "name": "python::DebugFile",
+      "label": "Python: Debug File",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_RUN_FILE",
+      "name": "python::RunFile",
+      "label": "Python: Run File",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_SELECT_INTERPRETER",
+      "name": "python::SelectInterpreter",
+      "label": "Python: Select Interpreter",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
     },
     {
       "enum": "WSAP_ACT_RECENT_PROJECTS_ADD_TO_WORKSPACE",

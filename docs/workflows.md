@@ -122,6 +122,27 @@ Reopening a terminal starts a fresh shell in the last closed terminal directory 
 
 Click an HTTP or HTTPS link in terminal output to open the system browser, or click a file reference such as `src/main.c:42:7` or `main.py#L12` to open that location in the editor. Relative paths check the terminal working directory before project roots. Drag to select terminal text, or press and hold `Shift` while dragging to select text in applications that enable mouse reporting.
 
+## Running and debugging Python
+
+Open a saved Python file and use the Run or Debug button beside the breadcrumbs. The first run asks for permission to trust the containing project. Trust also allows project tasks and debug configurations to run. The editor saves changes to the active file before starting and stops if the file has a disk conflict.
+
+| Command | Behavior |
+|---|---|
+| Python → Select Interpreter | Selects an environment for the active project root. Other roots retain their own settings. |
+| Python → Run File | Runs the current script from its project root in a dedicated terminal. A repeat run replaces the previous terminal if the script has exited. |
+| Python → Debug File | Launches the current script with [debugpy](https://github.com/microsoft/debugpy) in the selected environment. Install it in that environment before debugging. |
+| Editor → Edit Breakpoint Condition | Stops at the current line when the expression evaluates to true. Clear the expression to stop unconditionally. |
+
+Press `F9` to toggle a breakpoint before launch. Use `Shift+F9` to enter a log message. During a pause, select a stack frame to view its source, locals, and watch expressions. Expand a variable to inspect its children. The console evaluates expressions in the selected frame.
+
+| Shortcut while paused (Linux and Windows) | Action |
+|---|---|
+| `F5` | Continue |
+| `F10` | Step over |
+| `F11` | Step into |
+| `Shift+F11` | Step out |
+| `Shift+F5` | Stop |
+
 ## Code intelligence and previews
 
 Markdown, SVG, and CSV previews follow unsaved edits from the source tab and move with the tab when saved under a new name. In image previews, pan with a touchpad or by dragging, and zoom with the scroll wheel or by holding `Ctrl` or `Cmd` while scrolling vertically on a touchpad.

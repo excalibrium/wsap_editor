@@ -9644,7 +9644,6 @@ wui_tk_widget *wsap_panels_build_welcome_view(wsap_ide *ide)
 enum {
     WSAP_MENU_CLOSE_FOLDER = -100,
     WSAP_MENU_CLOSE_ALL_FOLDERS = -101,
-    WSAP_MENU_SELECT_PYTHON_VENV = -110,
     WSAP_MENU_ICON_PACKS = -111,
     WSAP_MENU_TERM_COPY = -300,
     WSAP_MENU_TERM_PASTE = -301,
@@ -9701,10 +9700,6 @@ static bool menu_action_cb(wui_tk_widget *source, const wui_tk_action *action, v
     }
     if (action->id == WSAP_MENU_CLOSE_ALL_FOLDERS) {
         wsap_ide_close_all_folders(ide);
-        return true;
-    }
-    if (action->id == WSAP_MENU_SELECT_PYTHON_VENV) {
-        wsap_modals_open(ide, WSAP_MODAL_PYTHON_VENVS);
         return true;
     }
     if (action->id == WSAP_MENU_ICON_PACKS) {
@@ -10247,7 +10242,9 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Switch Thread", WSAP_ACT_DEBUGGER_TOGGLE_THREAD_PICKER),
         MENU_ITEM("Switch Session", WSAP_ACT_DEBUGGER_TOGGLE_SESSION_PICKER),
         MENU_SEP(),
-        MENU_ITEM("Select Python Environment", WSAP_MENU_SELECT_PYTHON_VENV),
+        MENU_ITEM("Run Python File", WSAP_ACT_PYTHON_RUN_FILE),
+        MENU_ITEM("Debug Python File", WSAP_ACT_PYTHON_DEBUG_FILE),
+        MENU_ITEM("Select Python Interpreter", WSAP_ACT_PYTHON_SELECT_INTERPRETER),
     };
     static const wui_tk_menu_item term_items[] = {
         MENU_ITEM("Toggle Terminal Panel", WSAP_ACT_TERMINAL_PANEL_TOGGLE),

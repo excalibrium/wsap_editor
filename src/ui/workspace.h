@@ -333,6 +333,7 @@ typedef struct wsap_dock_terminal {
     struct wsap_term *term;
     wsap_terminal_view *view;
     char title[64];
+    uint64_t run_source_tab; /* Nonzero for a file run in this terminal. */
     struct wsap_term *split_term;
     wsap_terminal_view *split_view;
     wsap_split_dir split_dir;
@@ -909,6 +910,11 @@ wsap_tab *wsap_ide_open_terminal_tab(wsap_ide *ide, const char *cmd, const char 
 /* Spawns and focuses a new shell in the Terminal panel, wherever it's docked.
  * Returns NULL if ide is NULL, allocation fails, or PTY creation fails. */
 wsap_terminal_view *wsap_ide_new_dock_terminal(wsap_ide *ide);
+
+/* Shows a new dock terminal running a program with literal arguments and
+ * optional environment overrides. Returns the borrowed terminal or NULL. */
+struct wsap_term *wsap_ide_start_program(wsap_ide *ide, const char *cwd, const char *title,
+                                         const char *const *args, const char *const *env);
 
 /* Starts a shell for an empty Terminal panel without changing keyboard focus
  * or rebuilding its widgets. Skips automatic startup in headless mode. */

@@ -1,5 +1,6 @@
 #define _XOPEN_SOURCE 700
 #include "ui/workspace.h"
+#include "ui/python.h"
 #include "ui/buffer_search.h"
 
 #include <ctype.h>
@@ -3744,14 +3745,20 @@ static bool reserve_dock_terminal(wsap_ide *ide)
     return true;
 }
 
-static wsap_terminal_view *new_dock_terminal_at(wsap_ide *ide, const char *cwd, bool focus)
+static wsap_terminal_view *add_dock_terminal(wsap_ide *ide, const char *cwd, bool focus,
+                                              const char *title, const char *const *args,
+                                              const char *const *env)
 {
     if (!ide || !reserve_dock_terminal(ide)) return NULL;
-    char title[64];
-    snprintf(title, sizeof(title), "Terminal %zu", ide->dock_term_seq + 1u);
+    char label[64];
+    if (!title) {
+        snprintf(label, sizeof(label), "Terminal %zu", ide->dock_term_seq + 1u);
+        title = label;
+    }
     if (!cwd && ide->project && wsap_project_root_count(ide->project))
         cwd = wsap_project_root_path(ide->project, 0u);
-    struct wsap_term *term = wsap_term_create(100, 14, cwd, NULL, title);
+    struct wsap_term *term = args ? wsap_term_create_program(100, 14, cwd, title, args, env)
+                                  : wsap_term_create(100, 14, cwd, NULL, title);
     if (!term) return NULL;
 
     wsap_terminal_view *view = calloc(1u, sizeof(*view));
@@ -3772,6 +3779,20 @@ static wsap_terminal_view *new_dock_terminal_at(wsap_ide *ide, const char *cwd, 
 
     if (focus) wsap_ide_focus_dock_panel(ide, WSAP_PANEL_TERMINAL);
     return view;
+}
+
+static wsap_terminal_view *new_dock_terminal_at(wsap_ide *ide, const char *cwd, bool focus)
+{
+    return add_dock_terminal(ide, cwd, focus, NULL, NULL, NULL);
+}
+
+struct wsap_term *wsap_ide_start_program(wsap_ide *ide, const char *cwd, const char *title,
+                                         const char *const *args, const char *const *env)
+{
+    if (!args || !add_dock_terminal(ide, cwd, false, title, args, env)) return NULL;
+    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_TERMINAL);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_TERMINAL);
+    return ide->dock_terms[ide->dock_term_active].term;
 }
 
 wsap_terminal_view *wsap_ide_new_dock_terminal(wsap_ide *ide)
@@ -9930,6 +9951,30 @@ static void add_crumb_segment(wsap_ide *ide, wui_tk_widget *bar,
     wui_tk_label_new(seg, label);
 }
 
+static void source_action(wui_tk_button *button, void *ud)
+{
+    wsap_pane *pane = ud;
+    wsap_tab *tab = wsap_pane_active_tab(pane);
+    if (!wsap_python_source(tab)) return;
+    wsap_ide *ide = tab->editor->cb_ud;
+    wsap_action_id id = (wsap_action_id)(uintptr_t)wui_tk_button_widget(button)->userdata;
+    if (ide->active_pane != pane) wsap_ide_visit_tab(ide, pane, pane->active_index);
+    wsap_dispatch_action(ide, id, NULL);
+}
+
+static void source_button(wsap_ide *ide, wsap_pane *pane, wui_tk_widget *parent,
+                          wsap_icon_id icon, const char *name, wsap_action_id action)
+{
+    wui_tk_button *button = wui_tk_button_new(parent, name);
+    if (!button) return;
+    wsap_icon_set_button(ide->icon_cache, button, icon);
+    wui_tk_widget *widget = wui_tk_button_widget(button);
+    wui_tk_widget_set_class(widget, "ide-icon-btn");
+    wui_tk_widget_set_tooltip(widget, name);
+    widget->userdata = (void *)(uintptr_t)action;
+    wui_tk_button_on_click(button, source_action, pane);
+}
+
 static void build_pane_breadcrumbs(wsap_ide *ide, wui_tk_widget *parent, const char *path)
 {
     if (!ide || !parent || !path || !path[0]) return;
@@ -10331,7 +10376,15 @@ static wui_tk_widget *build_pane_tree(wsap_ide *ide, wsap_pane_node *node,
         size_t idx = p->active_index < p->tab_count ? p->active_index : 0u;
         wsap_tab *act = p->tabs[idx];
         if (act && act->path && act->path[0]) {
-            build_pane_breadcrumbs(ide, col, act->path);
+            if (wsap_python_source(act)) {
+                wui_tk_widget *row = wui_tk_row_new(col);
+                wui_tk_widget_set_class(row, "ide-source-actions");
+                build_pane_breadcrumbs(ide, row, act->path);
+                source_button(ide, p, row, WSAP_ICON_PLAY, "Run Python File", WSAP_ACT_PYTHON_RUN_FILE);
+                source_button(ide, p, row, WSAP_ICON_DEBUG, "Debug Python File", WSAP_ACT_PYTHON_DEBUG_FILE);
+            } else {
+                build_pane_breadcrumbs(ide, col, act->path);
+            }
         }
     }
 
