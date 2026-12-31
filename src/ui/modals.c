@@ -5213,13 +5213,9 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
                 wsap_ide_show_toast(ide, "Invalid PID", NULL);
                 return false;
             }
-            if (wsap_dap_start(ide->dap, "gdb", NULL, 0u, NULL, NULL, 0u, NULL, (int)pid)) {
-                wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
-                wsap_ide_show_toast(ide, "Attached debugger", NULL);
-                return true;
-            }
-            wsap_ide_show_toast(ide, "Attach failed", NULL);
-            return false;
+            return wsap_debug_start(ide, &(wsap_dap_config){
+                .adapter = "CodeLLDB", .request = "attach", .attach_pid = (int)pid,
+            });
         }
     }
 

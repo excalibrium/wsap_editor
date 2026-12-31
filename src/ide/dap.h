@@ -245,7 +245,8 @@ bool wsap_dap_step_into(wsap_dap_client *client);
 /* Sends the stepOut request for the stopped thread. */
 bool wsap_dap_step_out(wsap_dap_client *client);
 
-/* Sends disconnect and terminates the active adapter subprocess. */
+/* Sends disconnect and terminates the active adapter subprocess. A program that the debugger
+ * attached to continues; others end. */
 bool wsap_dap_stop(wsap_dap_client *client);
 
 /* Restarts the last launch. A project configuration that was edited since then is found

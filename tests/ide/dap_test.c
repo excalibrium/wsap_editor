@@ -198,6 +198,9 @@ static int reloader(void)
     event("exited", "{\"exitCode\":0}");
     event("terminated", "{}");
     assert(!fread(&byte, 1, 1, second.from) && feof(second.from));
+    /* debugpy continues until the client asks for the end and closes the input. */
+    reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+    assert(!fread(&byte, 1, 1, main.from) && feof(main.from));
     return 0;
 }
 
@@ -225,6 +228,21 @@ static int listening_adapter(const char *start, const char *expected)
     reply(request("continue", "\"threadId\":5"), "continue", "{}");
     event("exited", "{\"exitCode\":0}");
     event("terminated", "{}");
+    /* The process ends only after the client asks for it. */
+    reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+    return 0;
+}
+
+/* Copies the request that ends the session to path. */
+static int ending_adapter(const char *start, const char *path)
+{
+    use((struct link){stdin, stdout});
+    serve_setup(start, NULL);
+    stop_at(5, "ending");
+    char *body;
+    assert(read_frame(from, &body, NULL));
+    test_write_string(path, body);
+    free(body);
     return 0;
 }
 
@@ -417,7 +435,35 @@ static void child_sessions(const char *self, const char *root, struct session *s
     configure(s);
     WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
     WAIT(!wsap_dap_child_fds(c, fds));
+    wait_for_end(c);
     assert(!wsap_dap_exit_code(c) && wsap_dap_stop(c));
+}
+
+/* Stopping ends a program that the debugger started, but not one that it attached to. */
+static void check_stop(const char *self, const char *root, struct session *s)
+{
+    wsap_dap_client *c = s->dap;
+    char path[PATH_MAX], body[1024];
+    test_path_join(path, sizeof(path), root, "ending.json");
+    char *args[] = {"--ending", "launch", path};
+    wsap_dap_config config = {
+        .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 3, .program = "tool", .cwd = (char *)root,
+    };
+    for (int attach = 0; attach < 2; attach++) {
+        if (attach) {
+            args[1] = config.request = "attach";
+            config.attach_pid = 12;
+        }
+        assert(wsap_dap_launch(c, &config));
+        WAIT(shows(c, "ending"));
+        assert(wsap_dap_stop(c));
+        FILE *file = fopen(path, "rb");
+        assert(file);
+        body[fread(body, 1, sizeof(body) - 1, file)] = '\0';
+        assert(!fclose(file) && !remove(path));
+        assert(strstr(body, "\"command\":\"disconnect\""));
+        assert(strstr(body, attach ? "\"terminateDebuggee\":false" : "\"terminateDebuggee\":true"));
+    }
 }
 
 static void listening_session(const char *self, const char *root, struct session *s)
@@ -463,6 +509,7 @@ int main(int argc, char **argv)
 #endif
     if (argc > 1 && !strcmp(argv[1], "--reloader")) return reloader();
     if (argc > 1 && !strcmp(argv[1], "--silent")) return 0;
+    if (argc > 3 && !strcmp(argv[1], "--ending")) return ending_adapter(argv[2], argv[3]);
     if (argc > 1 && !strcmp(argv[1], "--listen"))
         return listening_adapter("launch", "\"mode\":\"test\",\"extra\":[1],\"outputMode\":\"remote\",\"program\":\"tool\"");
     if (argc > 1 && !strcmp(argv[1], "--listen-attach"))
@@ -499,6 +546,7 @@ int main(int argc, char **argv)
     assert(wsap_dap_exit_code(c) != 0 && console_has(c, "launch error"));
     child_sessions(self, sub, &s);
     listening_session(self, sub, &s);
+    check_stop(self, sub, &s);
     const char *python = getenv("WSAP_TEST_PYTHON");
     if (python && *python) real_session(python, sub, &s);
     wsap_dap_destroy(c);

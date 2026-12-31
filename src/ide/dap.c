@@ -973,6 +973,12 @@ static bool send_initialize(wsap_dap_client *c, session *s)
     return s->initialize_seq > 0;
 }
 
+/* Reports whether the program was running before the debugger started. */
+static bool attaches(const wsap_dap_config *cfg)
+{
+    return cfg->attach_pid > 0 || (cfg->request && !strcmp(cfg->request, "attach"));
+}
+
 static bool send_launch(wsap_dap_client *c, session *s)
 {
     const wsap_dap_config *lc = &c->last_launch;
@@ -987,7 +993,7 @@ static bool send_launch(wsap_dap_client *c, session *s)
     yyjson_doc *options = lc->options ? yyjson_read(lc->options, strlen(lc->options), 0) : NULL;
     yyjson_mut_val *args = options ? yyjson_val_mut_copy(doc, yyjson_doc_get_root(options)) : yyjson_mut_obj(doc);
     yyjson_doc_free(options);
-    bool attach = lc->attach_pid > 0 || !strcmp(lc->request, "attach");
+    bool attach = attaches(lc);
     if (lc->attach_pid > 0)
         yyjson_mut_obj_add_int(doc, args, lc->python || lc->listens ? "processId" : "pid", lc->attach_pid);
     if (lc->listens) {
@@ -1267,6 +1273,8 @@ static void handle_response(wsap_dap_client *c, session *s, yyjson_val *root)
     bool success = yyjson_is_true(yyjson_obj_get(root, "success"));
     yyjson_val *body = yyjson_obj_get(root, "body");
     const char *error = yyjson_get_str(yyjson_obj_get(root, "message"));
+    /* debugpy waits for the end of its input before it exits. */
+    if (cmd && s == &c->main && !strcmp(cmd, "disconnect")) wsap_pipe_close(s->in);
     if (!cmd || seq <= 0 || c->state == WSAP_DAP_EXITED) return;
     bool shown = s == c->focus;
     if (shown && success && (seq == c->threads_seq || seq == c->stack_seq || seq == c->scopes_seq ||
@@ -1368,6 +1376,12 @@ static void dispatch_message(wsap_dap_client *c, session *s, const char *json, s
             set_state(c, WSAP_DAP_EXITED);
         } else if (strcmp(ev, "terminated") == 0) {
             set_state(c, WSAP_DAP_EXITED);
+            /* The adapter runs until the client disconnects. Other processes of the program
+             * can continue. */
+            yyjson_mut_doc *reply = yyjson_mut_doc_new(NULL);
+            yyjson_mut_val *args = yyjson_mut_obj(reply);
+            yyjson_mut_obj_add_bool(reply, args, "terminateDebuggee", false);
+            if (reply) (void)send_request(s, "disconnect", reply, args);
         } else if (strcmp(ev, "output") == 0 && yyjson_is_obj(body)) {
             const char *cat = yyjson_get_str(yyjson_obj_get(body, "category"));
             const char *out = yyjson_get_str(yyjson_obj_get(body, "output"));
@@ -1731,7 +1745,7 @@ bool wsap_dap_stop(wsap_dap_client *c)
         yyjson_mut_doc *mdoc = yyjson_mut_doc_new(NULL);
         if (mdoc) {
             yyjson_mut_val *args = yyjson_mut_obj(mdoc);
-            yyjson_mut_obj_add_bool(mdoc, args, "terminateDebuggee", true);
+            yyjson_mut_obj_add_bool(mdoc, args, "terminateDebuggee", !attaches(&c->last_launch));
             if (send_request(&c->main, "disconnect", mdoc, args) > 0 && c->state != WSAP_DAP_EXITED) {
                 /* The adapter needs time to deliver termination to its debuggee. */
                 wsap_pipe_close(c->main.in);

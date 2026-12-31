@@ -188,6 +188,8 @@ Press `Ctrl+Enter`, or `Cmd+Enter` on macOS, to add the entry to `debug.json` an
 
 `F4` starts the first configuration in `debug.json`. In a project without configurations, it debugs the active Python file or opens this list for other files.
 
+The "Attach" tab of the same dialog connects to a running process by its ID. Stopping the debugger then leaves the process running.
+
 ### Debug configurations
 
 The editor reads `.wsap/debug.json` or `.zed/debug.json` in the project root and accepts the format of [Zed](https://zed.dev/docs/debugger). This example starts a Django development server and a program that needs a build:
