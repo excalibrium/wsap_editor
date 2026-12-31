@@ -1249,7 +1249,7 @@ static void lsp_format_cb(const wsap_lsp_response *resp, void *ud)
         return;
     }
     if (resp->edit_count && !wsap_dispatch_apply_lsp_edits(ide, ev, resp->edits, resp->edit_count)) {
-        wsap_ide_show_toast(ide, "Could not apply the formatting edits.", NULL);
+        wsap_ide_show_toast(ide, "Could not apply formatting edits", NULL);
         return;
     }
     wsap_ide_show_toast(ide, resp->edit_count ? "Formatted buffer" : "Already formatted", NULL);
@@ -1831,7 +1831,7 @@ static bool selected_project_dir(wsap_ide *ide, char *out, size_t cap, bool trai
             return true;
         }
     }
-    wsap_ide_show_toast(ide, "The selected project path is too long.", NULL);
+    wsap_ide_show_toast(ide, "Selected project path is too long", NULL);
     return false;
 }
 
@@ -3976,7 +3976,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
                 git_toast_err(ide, "Stage range failed", err);
             }
         } else {
-            wsap_ide_show_toast(ide, "No Git buffer to stage range from", NULL);
+            wsap_ide_show_toast(ide, "Open a Git diff or tracked file to stage lines", NULL);
         }
         return true;
     }

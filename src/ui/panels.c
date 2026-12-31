@@ -3688,7 +3688,7 @@ static void build_left_search(wsap_ide *ide, wui_tk_widget *parent)
         wui_tk_widget_set_class(list, "ide-scroll-list");
         assign_left_list(ide, list, WSAP_PANEL_SEARCH);
         add_empty_state(list, ps->search_cancelled
-            ? "Search cancelled"
+            ? "Search canceled"
             : (ps->submitted_query ? "No matches found" : "Enter a query and press Enter"));
         return;
     }
@@ -8584,9 +8584,9 @@ static void add_settings_indent_guides(settings_view *view)
                          "Width of the active indent guide in pixels, between 1 and 10",
                          STEP_ACTIVE_GUIDE);
     view->controls.guide_colors = add_settings_choice(
-        view, "Coloring", "How indent guides are colored", colorings, 3u);
+        view, "Coloring", "Color style for indent guides", colorings, 3u);
     view->controls.guide_background = add_settings_choice(
-        view, "Background Coloring", "How the backgrounds of indent guides are colored",
+        view, "Background Coloring", "Background shading style for indent guides",
         backgrounds, 2u);
 }
 
@@ -8835,8 +8835,8 @@ static void save_server_config(settings_view *view, struct wsap_lsp_config *conf
     wsap_ide *ide = view->ide;
     bool saved = wsap_ide_set_lsp_config(ide, config);
     char message[128];
-    snprintf(message, sizeof(message), saved ? "Saved the settings of %s"
-                                             : "%s changed, but the settings could not be saved", form->row->name);
+    snprintf(message, sizeof(message), saved ? "Saved %s settings"
+                                             : "%s changed, but settings could not be saved", form->row->name);
     wsap_ide_show_toast(ide, message, NULL);
     fill_server_form(view);
 }
@@ -9014,7 +9014,7 @@ static void build_settings_body(settings_view *view)
     wui_tk_widget *body = view->body;
     if (view->collapsed[view->category]) {
         wui_tk_label *cl = wui_tk_label_new(
-            body, "Entry collapsed. Expand the navigation entry to show settings.");
+            body, "Entry collapsed. Expand it in the sidebar to view settings.");
         if (cl) wui_tk_widget_set_class(wui_tk_label_widget(cl), "ide-settings-desc");
         return;
     }
@@ -9076,7 +9076,7 @@ static void build_settings_body(settings_view *view)
             { "Traditional", WSAP_VIM_STYLE_TRADITIONAL },
         };
         c->vim_style = add_settings_choice(view, "Vim Style",
-            "Whether y, d, c, x, and p use the system clipboard or a separate Vim register",
+            "Use the system clipboard or a separate Vim register for y, d, c, x, and p",
             vim_styles, 2u);
         add_settings_toggle(view, "Zed Shortcuts",
                             "Use directional pane keys, Ctrl+Tab switching, and extra Vim text objects",
@@ -9089,7 +9089,7 @@ static void build_settings_body(settings_view *view)
             { "Trailing", WSAP_SHOW_WHITESPACES_TRAILING },
         };
         c->whitespaces = add_settings_choice(view, "Show Whitespaces",
-            "Whether to show tabs and spaces in the editor", whitespaces, 5u);
+            "Display whitespace markers for tabs and spaces", whitespaces, 5u);
         add_settings_indent_guides(view);
         break;
     }

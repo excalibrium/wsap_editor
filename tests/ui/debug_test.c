@@ -158,7 +158,7 @@ static void test_build(wsap_ide *ide)
     for (int run = 0; run < 2; run++) {
         start_first(ide);
         for (unsigned i = 0; ide->debug_build; i++) tick(ide, i);
-        assert(!strcmp(ide->toast_text, "The build failed") && ide->dock_term_count == terminals + 1);
+        assert(!strcmp(ide->toast_text, "Build failed") && ide->dock_term_count == terminals + 1);
         assert(wsap_dap_poll_fd(ide->dap) < 0);
     }
     configure_command("0");
@@ -176,10 +176,10 @@ static void test_build(wsap_ide *ide)
 
     configure("{\"command\":\"no such program\"}");
     start_first(ide);
-    assert(!ide->debug_build && strstr(ide->toast_text, "needs the program \"no such program\""));
+    assert(!ide->debug_build && strstr(ide->toast_text, "Build program \"no such program\" not found"));
     configure("\"Missing\"");
     start_first(ide);
-    assert(!ide->debug_build && !strcmp(ide->toast_text, "No task with the name \"Missing\""));
+    assert(!ide->debug_build && !strcmp(ide->toast_text, "Task \"Missing\" not found"));
     char tasks[4 * PATH_MAX];
     snprintf(tasks, sizeof(tasks), "[{\"label\":\"Compile\",\"command\":\"%s\",\"args\":[\"build\",\"0\",\"%s\"]}]",
              self, built);

@@ -520,14 +520,14 @@ static void sync_toolbar(struct wsap_diff_view *view)
     wui_tk_widget_set_hidden(wui_tk_button_widget(view->lines), read_only || !wsap_diff_file_can_stage_lines(target));
     sync_line_button(view, caret_row(view, NULL));
     set_button(view->lines, staged ? "Unstage Lines" : "Stage Lines",
-               staged ? "Unstage the selected lines or the line at the caret"
-                      : "Stage the selected lines or the line at the caret");
+               staged ? "Unstage selected lines or the current line"
+                      : "Stage selected lines or the current line");
     set_button(view->stage, staged ? whole ? "Unstage File" : "Unstage Hunk" : whole ? "Stage File" : "Stage Hunk",
-               staged ? whole ? "Unstage the file" : "Unstage the marked change"
-                      : whole ? "Stage the file" : "Stage the marked change");
+               staged ? whole ? "Unstage the file" : "Unstage the selected hunk"
+                      : whole ? "Stage the file" : "Stage the selected hunk");
     set_button(view->discard, whole ? "Discard File" : "Discard Hunk",
                target && target->untracked ? "Move the untracked file to the trash"
-               : whole ? "Discard the changes in the file" : "Discard the marked change");
+               : whole ? "Discard changes in this file" : "Discard the selected hunk");
     wui_tk_widget_set_hidden(wui_tk_button_widget(view->open), view->origin == WSAP_DIFF_PREVIEW);
     wui_tk_widget_set_disabled(wui_tk_button_widget(view->open), !file);
 

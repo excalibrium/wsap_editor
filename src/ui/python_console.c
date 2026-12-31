@@ -231,7 +231,7 @@ void wsap_python_open_console(wsap_ide *ide, const char *root, const char *inter
     uint32_t first = 0;
     char *code = source ? selected_code(source->editor, &first) : NULL;
     if (source && (!code || !code[strspn(code, " \t\n\r")])) {
-        wsap_ide_show_toast(ide, "Select Python code or place the caret on a nonempty line (up to 4 MiB)", NULL);
+        wsap_ide_show_toast(ide, "Select Python code or place the cursor on a non-empty line (up to 4 MiB)", NULL);
         free(code);
         return;
     }

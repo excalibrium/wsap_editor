@@ -2,94 +2,69 @@
 
 ## Files, search, and editing
 
-Click the search field in the title bar to open the picker. Choose Files, Recent, Find in Files, Symbols, Commands, or Commits. Commits appears when a Git repository is open. The arrows to the left of search and the mouse Back and Forward buttons revisit editor locations. The three layout buttons on the right toggle the primary sidebar, bottom panel, and secondary sidebar.
+Click the search field in the title bar to open the picker and switch between Files, Recent, Find in Files, Symbols, Commands, and Commits (Commits appears when a Git repository is open). The arrows beside the search field and the mouse Back and Forward buttons step through your navigation history, and the three layout buttons on the right toggle the primary sidebar, bottom panel, and secondary sidebar.
 
 | Shortcut (macOS / Linux and Windows) | Action |
 |---|---|
-| `Ctrl+-` / `Alt+Left` | Go Back |
-| `Ctrl+_` / `Alt+Right` | Go Forward |
-| `Cmd+F` / `Ctrl+F` | Focus Find in the active pane |
-| `Cmd+Shift+F` / `Ctrl+Shift+F` | Focus the project search query in Search |
-| `Cmd+Shift+H` / `Ctrl+Shift+H` | Open project search with Replace visible |
-| `Cmd+P` / `Ctrl+P` | Open File Finder. Enter returns to a live tab across splits or opens the selected file. |
-| `Cmd+Enter` / `Ctrl+Enter` | Open the selected file to the right from Files or Recent. Save any edits first because each copy has its own buffer. |
+| `Ctrl+-` / `Alt+Left` | Go back |
+| `Ctrl+_` / `Alt+Right` | Go forward |
+| `Cmd+F` / `Ctrl+F` | Find in the current file |
+| `Cmd+Shift+F` / `Ctrl+Shift+F` | Search across the project |
+| `Cmd+Shift+H` / `Ctrl+Shift+H` | Search and replace across the project |
+| `Cmd+P` / `Ctrl+P` | Open File Finder |
+| `Cmd+Enter` / `Ctrl+Enter` | Open the selected file side by side (from Files or Recent) |
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | Open the command palette |
-| `Cmd+K`, `Cmd+D` / `Ctrl+K`, `Ctrl+D` | Move the newest selection to the next match and keep earlier selections |
-| `Cmd+T` / `Ctrl+T` | Open Project Symbols |
-| `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle "Preview" in File Finder, Recent, Project Symbols, Outline, and References. The editor remembers the choice. |
-| `Cmd+N` / `Ctrl+N` | Create an untitled document tab |
-| `Cmd+S` / `Ctrl+S` | Save the active document |
+| `Cmd+K`, `Cmd+D` / `Ctrl+K`, `Ctrl+D` | Skip the latest selection and move to the next match |
+| `Cmd+T` / `Ctrl+T` | Search project symbols |
+| `Cmd+Option+P` / `Ctrl+Alt+P` | Toggle previews in File Finder, Recent, Project Symbols, Outline, and References (remembered across sessions) |
+| `Cmd+N` / `Ctrl+N` | Open a new untitled tab |
+| `Cmd+S` / `Ctrl+S` | Save the active file |
 
-An unsaved tab displays a dot in its close button. Hover over the dot or focus the button with the keyboard to reveal the close icon. Editing, saving, and undoing changes keep neighboring tabs in place.
+File Finder matches all words in your query against filenames and folders in any order (for example, `user tasks` finds `backend/user/tasks.py`), ranking filename matches first. When the query is empty, recently opened files appear at the top so pressing `Enter` jumps straight back to your previous file. Append `:line` or `:line:column` (such as `tasks.py:12:5`) to jump directly to that location, or choose "Create File" at the bottom of the list to create a new file along with any missing parent folders in the active project. In multi-folder workspaces, paths are prefixed with their workspace folder name.
 
-In "Files", scroll horizontally with a touchpad, `Shift`+wheel, or the bottom scrollbar to read long file names; the file tree preserves its scroll position on refresh. In document views, pan in both directions with a touchpad or scroll horizontally with `Shift`+wheel. Soft wrap aligns text at the left edge, and thin overlay scrollbars expand when the pointer approaches a scrollbar.
+In File Finder, Recent Files, and Project Symbols, navigate with the arrow keys, press `Enter` to focus an already-open tab or open the file, or press `Escape` to cancel. Press `Cmd+Enter` on macOS or `Ctrl+Enter` on Linux and Windows in Files or Recent to open a file side by side; save unsaved edits first because side-by-side copies do not share edits. "File → Open Recent Files" (or Recent in the picker) remembers up to 64 files per window and restores your cursor and scroll position when reopening a closed file.
 
-Each editor pane retains its own Find query, replacement, and search options. Project Search opens on the left by default, and the shortcut follows the panel when moved to another dock. In File Finder and Project Symbols, navigate with the arrow keys, press `Enter` to open a result, or press `Escape` to cancel.
+Unsaved tabs show a dot in the close button; hover or focus the button with the keyboard to reveal the close icon without shifting neighboring tabs. In "Files", scroll horizontally with a touchpad, `Shift`+wheel, or the bottom scrollbar to read long filenames; refreshing the file tree preserves your scroll position. In document views, pan in both directions with a touchpad or scroll horizontally with `Shift`+wheel. Soft wrap aligns wrapped lines at the left edge, and thin overlay scrollbars expand when the pointer moves near them.
 
-File Finder matches every word of the query against the file name and its folder, in any order: `user tasks` finds `backend/user/tasks.py`. Matches in the file name rank first.
+Each editor pane retains its own Find query, replacement string, and search options. Project Search opens in the left sidebar by default and follows the panel if you move it to another dock. To limit a search to one folder, right-click a folder or file in Files and choose "Search in Directory"; clear the folder pill above the query to search the entire workspace again, or expand the filter row to add include and exclude globs.
 
-| Query | Result |
-|---|---|
-| Empty | The files visited in this window come first. `Enter` returns to the previous file. |
-| `tasks.py:12` or `tasks.py:12:5` | Opens the file at line 12, or at line 12 and column 5 |
-| `web/new/page.ts` | The last row, "Create File", creates the file and its missing folders in the project of the active file |
+To keep a set of search results while running another query, press `Cmd+Enter` on macOS or `Ctrl+Enter` on Linux and Windows in Search, or choose "Edit → Open Search Results in Editor Tab". Matches open in a read-only tab that stays available until you close the tab or window; use the arrow keys to select a match, press `Enter` to jump to it, and use Back to return. Project Search caps results at 5,000 matches and notifies you when results are truncated. If a file has changed since the search ran, jumping to an outdated match moves to the recorded line and displays a warning.
 
-A clock marks a closed file that you visited in this window. In a workspace with several folders, each path starts with the name of its folder.
+Choose "Edit → Find TODO and FIXME" to search the current scope (including unsaved edits) for uppercase `TODO` and `FIXME` markers; this preset requires PCRE2, and editing the query restores your previous search options. For literal replacements in Find or Project Search, enable Preserve Case to match lowercase, capitalized, and uppercase words (`red`, `Red`, and `RED` become `blue`, `Blue`, and `BLUE`); mixed-case and non-ASCII matches use the replacement verbatim.
 
-| Task | How to use it |
-|---|---|
-| Revisit a file | Choose "File → Open Recent Files" or Recent in the picker. The picker lists up to 64 distinct paths from this window. It focuses a live tab across splits or restores the last visited selection and viewport for a closed file. |
-| Search one directory | In Files, right-click a directory or a file inside it and choose "Search in Directory". Clear the directory above the query to search all roots again. Expand the filters for include and exclude globs. |
-| Keep search results | In Search, press `Ctrl+Enter` on Linux and Windows or `Cmd+Enter` on macOS. You can also choose "Edit → Open Search Results in Editor Tab". The read-only tab retains the filtered matches while you run another search. Use the arrow keys to select a result, `Enter` to open it, and Back to return. |
-| Find task markers | Choose "Edit → Find TODO and FIXME". The search matches uppercase whole words in the current scope, including unsaved edits. It requires PCRE2. Editing the preset query restores your earlier search options. |
-| Match capitalization | In Find or project search, enable Preserve Case for a literal replacement. Replacing `red` with `blue` in a case-insensitive search changes `red`, `Red`, and `RED` to `blue`, `Blue`, and `BLUE`. Mixed case and non-ASCII text keep the replacement as typed. |
-| Reorder lines | In Selection, choose "Sort Lines Ascending", "Sort Lines Descending", or "Remove Duplicate Lines". A single caret applies the command to the entire document. Each command takes one undo step. Sorting compares bytes. Removing duplicates keeps the first occurrence. |
-| Copy a source reference | Choose "Copy File Location" on an editor tab for `path:line` or `path:first-last`. Right-click a problem or diagnostic for "Copy Message" or "Copy Location" (`path:line:column`). |
+In the Selection menu, "Sort Lines Ascending", "Sort Lines Descending", and "Remove Duplicate Lines" act on your selection—or on the entire file when nothing is selected—in a single undo step. Sorting compares lines by UTF-8 byte order, and removing duplicates retains the first occurrence. Choose "Copy File Location" from a tab's context menu to copy `path:line` or `path:first-last`, or right-click an item in Problems for "Copy Message" or "Copy Location" (`path:line:column`).
 
-Project Search reports when it truncates results at 5,000 matches. Result tabs last until you close the tab or window. If a file has changed at a match, the editor goes to the recorded location, displays a warning, and leaves the selection empty.
+Typing either character of `()`, `[]`, `{}`, `<>`, single or double quotes, or backticks wraps selected text. Selections stay inside the added pair so you can wrap again, and Undo removes one layer across all cursors.
 
-Typing either side of `()`, `[]`, `{}`, `<>`, a single or double quote, or a backtick wraps selected text. Each selection remains inside its pair for nested wrapping, and Undo removes one layer across all selections.
+Pressing `Enter` preserves indentation and adds one level after an opening bracket, after `:` in Python and YAML, or after block openers such as `then` and `do` in shell scripts and Lua. It automatically dedents after `return`, `pass`, `break`, `continue`, and `raise` in Python or `;;` in shell scripts, and dedents closing or continuation keywords such as `else:`, `fi`, and `end` as you type them. Pressing `Enter` between matching brackets moves the closing bracket onto its own line. "Editor: Newline Below", "Editor: Newline Above", and `o` and `O` in Vim mode follow the same rules.
 
-Pressing `Enter` preserves indentation, adds one level after an opening bracket, after `:` in Python and YAML, and after block openers such as `then` and `do` in shell scripts and Lua, and dedents one level after `return`, `pass`, `break`, `continue`, and `raise` in Python or `;;` in shell scripts. Keywords that close a block or begin its next branch, such as `else:`, `fi`, and `end`, dedent when typed. Pressing `Enter` between matching brackets moves the closing bracket onto its own line. "Editor: Newline Below", "Editor: Newline Above", and `o` and `O` in Vim mode apply the same indentation rules.
+When saving an untitled file, relative paths resolve against the project shown in "Save As" (the active project when the tab was created, or the launch directory when no project is open), while absolute paths save anywhere. Save All saves every modified file across open tabs, prompts for untitled files, and runs format-on-save when a language server is attached; canceling stops any remaining saves.
 
-When saving a new untitled document, a relative path resolves under the project root shown in "Save As", which records the project selected when the document was created. Absolute paths save anywhere, and relative paths use the launch directory when no project is open. Save All saves every dirty document, including background tabs, prompts for each untitled document, and runs format-on-save when a language server is available; canceling stops remaining saves.
-
-Open files without unsaved edits reload automatically via FSEvents on macOS, inotify on Linux, and periodic checks for standalone files. When an open document contains unsaved edits, `wsap_editor` preserves those edits and pauses autosave for that document; use "Save As" to retain both versions or "Save" to review the overwrite prompt.
+Clean files reload automatically when modified on disk. When an open file has unsaved edits, `wsap_editor` preserves your changes and pauses autosave for that tab; use "Save As" to keep both versions or "Save" to review the overwrite prompt.
 
 ## Git history, diffs, and blame
 
-| Shortcut (macOS / Linux and Windows) or limit | Behavior |
+| Shortcut (macOS / Linux and Windows) | Action |
 |---|---|
 | `Ctrl+Shift+G` | Focus the Git panel |
 | `Cmd+1` and `Cmd+2` / `Ctrl+1` and `Ctrl+2` | Switch between Changes and History while Git has focus |
-| `Down` in the commit message | Move into the list of changes |
-| `Space` in Changes | Stage or unstage the selected file |
-| `Enter` in Changes or History | Open the selected diff |
-| `Cmd+Option+C` / `Ctrl+Alt+C` in Changes | Copy the selected file path |
-| `Cmd+'` / `Ctrl+'` | Toggle the inline diff at the caret |
+| `Down` (in the commit message) | Move into the list of changed files |
+| `Space` (in Changes) | Stage or unstage the selected file |
+| `Enter` (in Changes or History) | Open the selected diff or commit |
+| `Cmd+Option+C` / `Ctrl+Alt+C` (in Changes) | Copy the selected file path |
+| `Cmd+'` / `Ctrl+'` | Toggle the inline diff at the cursor |
 | `Cmd+"` / `Ctrl+"` | Toggle all inline diffs in the file |
 | `Cmd+click` / `Ctrl+click` | Open the source file at the clicked diff line |
-| 200 commits | Maximum number of loaded entries in Git History |
-| 8 MiB | Maximum file size shown in commit diffs before a notice replaces the file |
-| 20,000 lines | Maximum file length for inline Git blame |
 
-In Changes, use the branch button to switch branches and the arrow beside Commit for additional Git actions. Switching to History keeps the draft commit message. Use `Up` and `Down` to select a file, `Enter` to open the diff, or `Alt+Enter` on Linux and Windows to open the working file. Choose Unified or Split to set the layout for subsequent diff tabs. The arrow buttons navigate changes. The hunk buttons apply to the marked change. The file buttons apply to the entire file. Click an unchanged-line row to expand it. The diff tab follows edits, commits, and external file changes and supports Find, copy, and Vim motions.
+In Changes, use the branch button to switch branches and the menu beside Commit for additional Git actions; switching to History preserves your draft commit message. Select a file with `Up` and `Down`, press `Enter` to open its diff, or press `Alt+Enter` on Linux and Windows to open the file itself. Choose Unified or Split to set the layout for new diff tabs. Inside a diff tab, use the toolbar arrows to step between changes, use the hunk or file buttons to stage, unstage, or discard a hunk or the whole file, and click any collapsed gap to expand unchanged lines. Diff tabs stay synchronized with edits, commits, and external file changes and support Find, copy, and Vim motions.
 
-To stage part of a change, place the caret on a changed line or select a contiguous range and choose **Stage Lines**. Open the staged diff and choose **Unstage Lines** to undo the selection in the index. The commands also appear as **Git: Stage Range** and **Git: Unstage Range**. Both leave the working file intact. If another program changes either version, review the refreshed diff before trying again.
+To stage only part of a file, place the cursor on a changed line or select a range in an unstaged diff and choose "Stage Lines" (or "Git: Stage Range" in the command palette); open the staged diff and choose "Unstage Lines" ("Git: Unstage Range") to unstage selected lines without modifying the file on disk. In Split view, selecting a side-by-side modified row stages the replacement, while selecting an added or removed row stages only that addition or deletion. In Unified view, select `-` lines to stage deletions, `+` lines to stage additions, or both for a replacement. Context lines, headers, and missing-newline notices are ignored, and a selection ending at column 1 of the next line stops on the previous line. If the file or index changes externally, the diff refreshes so you can verify your selection before retrying.
 
-| Layout | Which lines change in the index |
-|---|---|
-| Split | A row with text on both sides replaces the old line with the new line. A row with only one side adds or removes that line. |
-| Unified | A selected `-` line removes the old text. A selected `+` line adds the new text. Select both for a replacement. |
-| Either | The editor skips context, headers and missing-newline notices. A selection ending at column one of the next line excludes that line. |
+Git History loads up to 200 recent commits and filters them by commit ID, author, subject, or message body. Navigate with `Up` and `Down`, press `Enter` to open a commit in a read-only tab showing its message and changed files (files larger than 8 MiB show a size notice instead of a diff), or choose "Copy Commit ID" to copy the full hash. Click the arrow beside a file to collapse its diff, and open the commit graph from the History toolbar. History and the graph show added and removed line counts (hover a truncated count in a narrow pane to see the full numbers) and compare merge commits against their first parent. "Show File History" follows renames along first-parent history, and "Open Line Commit" jumps from an attributed line in the editor directly to its commit.
 
-In History, filter loaded commits by ID, author, subject, or message body. Use `Up`, `Down`, and `Enter` to open a commit, or choose "Copy Commit ID" to copy its full ID. "Show File History" follows the file through detected renames along the first parent of each commit. Use "Open Line Commit" on an attributed line to jump directly to its commit. Open the commit graph from the History toolbar.
+Click the colored change bar in the gutter—or press `Cmd+'` / `Ctrl+'`—to preview unstaged changes inline with removed lines above and changed words highlighted; click the bar again to hide it. Open inline diffs update live as you edit.
 
-History and the graph show removed and added line counts. Hover over a count in a narrow pane for the total. Each commit opens in a read-only tab with its message and all changed files. Click the arrow beside a file to collapse its diff. Merge totals and diffs compare against the first parent.
-
-Clicking the colored gutter bar at the left edge of a changed line displays removed lines in red above the new lines with changed words highlighted. Clicking the bar again hides the inline diff. Open inline diffs follow unsaved edits and display unstaged changes.
-
-Inline Git blame follows unchanged lines during edits and clears author and commit attribution for new or modified lines until committed, including saved and staged changes. Undoing an edit restores the original attribution. In larger files, attribution updates in the background after a typing pause.
+Inline Git blame supports files up to 20,000 lines, stays attached to unchanged lines during edits, and hides attribution on new or modified lines until they are committed. Undoing an edit restores the original attribution, and larger files update blame in the background after you pause typing.
 
 ## Splits, docks, and sessions
 
@@ -104,7 +79,7 @@ Inline Git blame follows unchanged lines during edits and clears author and comm
 
 On macOS, "File", "Edit", "Selection", "View", "Go", "Debug", "Terminal", and "Help" appear in the system menu bar, while the application and "Window" menus retain their macOS commands.
 
-Closing or moving the last tab removes the split. When all tabs close, the workspace remains empty if a directory is open or displays "Welcome" otherwise. Drag a divider to resize a split or dock, or drag the bottom panel divider upward to expand the bottom panel to full workspace height. Splits preserve their proportions across window resizes and display scale changes.
+Closing or moving the last tab removes the split. When all tabs close, the workspace stays empty if a folder is open or shows "Welcome" otherwise. Drag a divider to resize a split or dock, or drag the bottom panel divider upward to expand the bottom panel to full workspace height. Splits preserve their proportions across window resizes and display scale changes.
 
 In the tab switcher, type part of a filename and press `Enter` to open the selected tab. Enable [Zed Shortcuts](vim-and-shortcuts.md#zed-shortcuts-preset) to cycle editor tabs directly with `Ctrl+Tab` and `Ctrl+Shift+Tab`. These shortcuts always cycle within the focused dock or terminal. Switching terminal sessions restores the selected split.
 
@@ -134,16 +109,16 @@ Click an HTTP or HTTPS link in terminal output to open the system browser, or cl
 
 ## Running and debugging Python
 
-Open a saved Python file and use the Run or Debug button beside the breadcrumbs. The first run asks for permission to trust the containing project. Trust also allows project tasks and debug configurations to run. The editor saves changes to the active file before starting and stops if the file has a disk conflict.
+Open a saved Python file and click Run or Debug beside the breadcrumbs. The first run asks whether to trust the project folder, which also permits project tasks and debug configurations. Before starting, `wsap_editor` saves changes to the active file and stops if the file has a disk conflict.
 
-| Command | Behavior |
+| Command | Action |
 |---|---|
-| Python → Select Interpreter | Selects an environment for the active project root. Other roots retain their own settings. |
-| Python → Run File | Runs the current script from its project root in a dedicated terminal. A repeat run replaces the previous terminal if the script has exited. |
-| Python → Debug File | Launches the current script with [debugpy](https://github.com/microsoft/debugpy) in the selected environment. Install it in that environment before debugging. |
-| Editor → Edit Breakpoint Condition | Stops at the current line when the expression evaluates to true. Clear the expression to stop unconditionally. |
+| "Python → Select Interpreter" | Choose a Python environment for the active project root (each root keeps its own setting) |
+| "Python → Run File" | Run the current script from its project root in a dedicated terminal (reuses the terminal after exit) |
+| "Python → Debug File" | Launch the current script with [debugpy](https://github.com/microsoft/debugpy) installed in the selected environment |
+| "Editor → Edit Breakpoint Condition" | Pause on the current line only when an expression evaluates to true (clear to pause unconditionally) |
 
-Press `F9` to toggle a breakpoint before launch. Use `Shift+F9` to enter a log message. During a pause, select a stack frame to view its source, locals, and watch expressions. Expand a variable to inspect its children. The console evaluates expressions in the selected frame.
+Press `F9` to toggle a breakpoint before launch, or `Shift+F9` to add a log message. While paused, select any stack frame to inspect its source, locals, and watch expressions, expand variables to inspect their children, and evaluate expressions in the debug console.
 
 | Shortcut while paused (Linux and Windows) | Action |
 |---|---|
@@ -155,54 +130,50 @@ Press `F9` to toggle a breakpoint before launch. Use `Shift+F9` to enter a log m
 
 ### Run pytest from the editor
 
-Install [pytest](https://docs.pytest.org/en/stable/how-to/usage.html) in the selected project interpreter. Click the beaker beside the Python file's breadcrumbs to run that file. Each run saves the test file first. The Tests panel groups methods by class and shows the first failure. Select a result to jump to its source. The copy button copies the selected failure or skip message.
+Install [pytest](https://docs.pytest.org/en/stable/how-to/usage.html) in the project interpreter and click the Run Tests button beside the breadcrumbs to run the current file. Each run saves the file first, groups test methods by class in the Tests panel, and highlights the first failure. Select any result to jump to its source, or click Copy to copy a failure or skip message.
 
 | Command | Scope |
 |---|---|
-| Python → Run Tests in File | All tests that pytest collects from the active file |
-| Python → Run Test at Cursor | The function or method around the caret, including its decorators and all parameter values |
-| Python → Rerun Failed Tests | The last run's failed case IDs, including their parameter values. The editor uses the original project even after you switch tabs. A collection error reruns the whole file. |
-| Python → Stop Tests | Cancels the worker and keeps the results already reported |
-| Python → Show Tests | Opens the results without starting a run |
+| "Python → Run Tests in File" | All tests collected from the active file |
+| "Python → Run Test at Cursor" | The test function or method at the cursor, including decorators and parameterized cases |
+| "Python → Rerun Failed Tests" | Failed tests from the last run, or the full file after a collection error (targets the original project even after switching tabs) |
+| "Python → Stop Tests" | Stop the running test process while keeping results collected so far |
+| "Python → Show Tests" | Open the Tests panel without starting a run |
 
 ### Python console
 
-Open a Python file and press `Alt+Shift+E` to send the primary selection or current line to the Python panel. The editor runs the unsaved text. For example, select a function definition, run it, then run a call on a separate line. The panel displays the result. Use **Show Python Console** to start an interactive session without running the file.
+Open a Python file and press `Alt+Shift+E` to run the current selection or line—including unsaved edits—in the Python console, so you can define a function and call it within the same session. Choose "Python → Show Console" to open an interactive session without sending code from the editor.
 
-| Control | Behavior |
+| Control | Action |
 |---|---|
-| `Enter` | Runs a command or supplies a response to `input()`. Responses stay out of command history. |
-| Up and Down | Recall single-line commands and return to the unfinished input. |
-| `Ctrl+C` in the input | Copies a selection. With no selection, interrupts the running command. |
-| Left and right arrows in the header | Switch between project and interpreter sessions. Each keeps its own variables and command history. |
-| Clear Output | Clears visible output and preserves variables. |
-| Close Console | Stops the selected interpreter and discards its session. |
+| `Enter` | Run a command or reply to `input()` (replies are omitted from history) |
+| `Up` and `Down` | Cycle single-line command history and return to the current draft |
+| `Ctrl+C` (in input) | Copy selected text, or interrupt the running command when nothing is selected |
+| Header left and right arrows | Switch between project and interpreter sessions (each keeps its own variables and history) |
+| Clear Output | Clear visible output while keeping session variables |
+| Close Console | Stop the interpreter and close the session |
 
-The console requires project trust. It accepts up to 4 MiB per selection. Each window supports eight sessions, each with 32 single-line history entries and up to 1,024 output rows or 1 MiB of scrollback. Closing a project stops its consoles. The editor discards sessions on exit.
+Console sessions require project trust and are not restored after closing the project or quitting the editor. Each window supports up to eight sessions, with limits of 4 MiB per selection, 32 single-line history entries, and 1,024 output rows or 1 MiB of scrollback per session.
 
 ### Start a program or test in the debugger
 
-Select "Debug → Choose Program or Test..." to list what the open folders can run. The entries for the active file come first.
+Choose "Debug → Choose Program or Test..." to discover runnable programs and tests across your open project folders, with targets for the active file listed first.
 
-| Project | Suggestions | Debugger |
+| Project | Discovered targets | Debugger |
 |---|---|---|
-| Python | The pytest test at the caret, the test file, and all tests, the Django development server, FastAPI with automatic reload, Flask, and the active file as a script or module | debugpy in the selected environment |
-| Rust | Each binary of a Cargo package | `lldb-dap` or GDB 14 or later |
-| C and C++ | The programs of configured Meson and CMake build folders, and the programs beside a Makefile | `lldb-dap` or GDB 14 or later |
-| Go | The active package, its tests, the test at the caret, and other main packages | [Delve](https://github.com/go-delve/delve) |
-| Zig and Swift | The programs in the build folder | `lldb-dap` or GDB 14 or later |
+| Python | Pytest tests (at the cursor, current file, or whole suite), Django, FastAPI with auto-reload, Flask, and the active script or module | `debugpy` in the selected environment |
+| Rust | Cargo binaries | `lldb-dap` or GDB 14 or newer |
+| C and C++ | Executables in configured Meson, CMake, and Make build directories | `lldb-dap` or GDB 14 or newer |
+| Go | Active package, package tests, test at the cursor, and other main packages | [Delve](https://github.com/go-delve/delve) |
+| Zig and Swift | Build output executables | `lldb-dap` or GDB 14 or newer |
 
-Press `Enter` to start an entry. The editor saves the active file, builds the program in a terminal, and starts the debugger after a successful build. The first start asks for permission to trust the folder. The output of a failed build stays open. "Debug → Stop" also cancels a build, and "Debug → Restart" repeats it.
+Press `Enter` to launch a target: `wsap_editor` saves the active file, runs any build step in a terminal, and attaches the debugger once the build succeeds (keeping the terminal open if the build fails). The first launch asks whether to trust the project folder. "Debug → Stop" cancels an active build, and "Debug → Restart" rebuilds and relaunches.
 
-Press `Ctrl+Enter`, or `Cmd+Enter` on macOS, to add the entry to `debug.json` and change its arguments or environment there. For an entry that is already in the file, the same shortcut opens it.
-
-`F4` starts the first configuration in `debug.json`. In a project without configurations, it debugs the active Python file or opens this list for other files.
-
-The "Attach" tab of the same dialog connects to a running process by its ID. Stopping the debugger then leaves the process running.
+Press `Cmd+Enter` on macOS or `Ctrl+Enter` on Linux and Windows to save a suggested target into `debug.json` so you can customize its arguments or environment, or to jump directly to an entry that is already configured. Press `F4` to launch the first configuration in `debug.json` (or debug the active Python file, or open the picker if no configuration exists). Use the "Attach" tab to attach to a running process by PID; stopping an attached session detaches without terminating the process.
 
 ### Debug configurations
 
-The editor reads `.wsap/debug.json` or `.zed/debug.json` in the project root and accepts the format of [Zed](https://zed.dev/docs/debugger). This example starts a Django development server and a program that needs a build:
+`wsap_editor` reads `.wsap/debug.json` or `.zed/debug.json` in the project root and uses the [Zed debug configuration format](https://zed.dev/docs/debugger). This example configures a Django development server and a compiled Rust binary:
 
 ```json
 [
@@ -225,19 +196,19 @@ The editor reads `.wsap/debug.json` or `.zed/debug.json` in the project root and
 ]
 ```
 
-Save changed files first, including `debug.json`: the editor reads it again for each start.
+Save edited files first, including `debug.json`, which `wsap_editor` reloads on every launch.
 
 | Key | Behavior |
 |---|---|
-| `adapter` | `Debugpy`, `CodeLLDB`, `GDB`, or `Delve` selects the installed debugger. The editor uses `lldb-dap` for `CodeLLDB`. Any other value is the program of a debug adapter. |
-| `adapterArgs` | Passes arguments to the adapter program. The editor then uses `adapter` as a program name. |
-| `build` | Runs before each start: an object with `command` and `args`, or the label of a task in `.zed/tasks.json`. |
-| `cwd` | Sets the working directory. The default is the project root. |
-| `env` | Adds environment variables to those of the editor. `null` removes a variable. |
+| `adapter` | `Debugpy`, `CodeLLDB` (uses `lldb-dap`), `GDB`, `Delve`, or a custom debug adapter executable |
+| `adapterArgs` | Arguments passed to the custom `adapter` executable |
+| `build` | Pre-launch build step: a `{ "command", "args" }` object or a task label from `.zed/tasks.json` |
+| `cwd` | Working directory (defaults to the project root) |
+| `env` | Environment variable overrides merged with the editor environment (`null` removes a variable) |
 
-The debug adapter receives all other keys unchanged, such as `module` and `justMyCode` for debugpy. Strings can contain `$ZED_WORKTREE_ROOT`, `$ZED_FILE`, `$ZED_RELATIVE_FILE`, `$ZED_FILENAME`, `$ZED_STEM`, `$ZED_DIRNAME`, and `$ZED_RELATIVE_DIR`.
+All other keys (such as `module` and `justMyCode` for `debugpy`) pass directly to the debug adapter. String fields expand `$ZED_WORKTREE_ROOT`, `$ZED_FILE`, `$ZED_RELATIVE_FILE`, `$ZED_FILENAME`, `$ZED_STEM`, `$ZED_DIRNAME`, and `$ZED_RELATIVE_DIR`.
 
-For Python, the debugger attaches to each process that the program starts, and breakpoints apply to all of them. The Django server therefore keeps its automatic reload: after a change, the debugger attaches to the new server process. If several processes stop, the next one appears when you continue the current one.
+For Python, the debugger attaches automatically to child processes with the same breakpoints, so auto-reloading servers such as Django stay attached across reloads. When multiple processes pause on breakpoints, continuing the current process moves focus to the next paused process.
 
 ## Code intelligence and previews
 
@@ -245,16 +216,9 @@ Markdown, SVG, and CSV previews follow unsaved edits from the source tab and mov
 
 With a language server that supports call hierarchy, run "Call Hierarchy → Show Incoming Calls" and switch direction to inspect callees. Hover a symbol or call for its path, line, column, and nearby code (open documents include unsaved edits), and click to jump to the marked line. Reference search response behavior and picker controls follow [Find All References](find-references-behavior.md).
 
-Press `F2` on a symbol, enter its new name, and press `Enter`. A rename confined to the active document takes effect in one undo step. When a rename touches other files, **Review Rename** opens a list of the affected files. Use the arrow keys to inspect each diff, switch between Unified and Split, or expand unchanged lines. Press `Esc` to cancel.
+Press `F2` on a symbol, enter the new name, and press `Enter`. Single-file renames apply immediately in one undo step. Multi-file renames open "Review Rename" so you can inspect affected files with the arrow keys, switch between Unified and Split diffs, expand unchanged lines, or press `Escape` to cancel. Applying a rename opens closed target files in background tabs with one undo step per file; use Save All to write them to disk. Before making any edits, `wsap_editor` checks that no target file changed externally or conflicts with an open tab, canceling the entire rename if any check fails. Multi-file rename covers text edits inside the current file and open project folders, up to 256 files and 128 MiB of combined original and updated text.
 
-| Rename review | Behavior |
-|---|---|
-| Apply Rename | Opens previously closed files in background tabs. Each file has one undo step. Use Save All to write the changes to disk. |
-| Conflicts | The editor rechecks every target before making the first change. A stale revision, external change, or conflicting buffer cancels the whole rename. |
-| Scope | Text edits in the source file and open project folders. File operations and changes outside those folders require a separate workflow. |
-| Limits | Up to 256 files with less than 128 MiB of combined original and proposed text |
-
-Click the gutter lightbulb or press `Cmd+.` on macOS or `Ctrl+.` on Linux and Windows to open code actions. The preview shows which lines each action adds and removes. Extraction appears when the server supplies the corresponding edit. Press `Enter` to apply the selected action. Code actions can write files that are closed.
+Click the gutter lightbulb—or press `Cmd+.` on macOS or `Ctrl+.` on Linux and Windows—to open code actions and preview the lines each action adds or removes. Extract refactorings appear automatically when the language server provides them. Press `Enter` to apply the selected action; code actions can also modify unopened files.
 
 Configure language servers through "Settings → Language & Tools → Language Servers" or the status bar server entry ([language servers](language-servers.md)). Install local snippet archives through "Extensions & Tooling → Install VSIX..." and insert snippets via "Snippets: Insert Snippet..." in the command palette ([local VSIX snippet support](vsix.md)).
 
@@ -281,4 +245,4 @@ Install color themes through "Theme Selector → Search Themes on Web..." or "Se
 
 `wsap_editor` watches `settings.json` and `keymap.json`. If a change cannot be parsed, `wsap_editor` preserves the last working configuration. The Settings and Keymap tabs refuse to overwrite unsaved JSON edits or a file that changed on disk; resolve conflicts in the JSON tab before saving from the controls.
 
-The [action generator](../tools/gen_actions.py) combines the bundled Linux, macOS, and Windows Zed keymaps with editor-specific commands. The [coverage test](../tests/ide/action_coverage_test.c) checks registration. The [feature audit](feature-parity-audit.md) identifies verified workflows, partial implementations, and exclusions.
+The [action generator](../tools/gen_actions.py) combines the bundled Linux, macOS, and Windows Zed keymaps with editor-specific commands, and the [coverage test](../tests/ide/action_coverage_test.c) verifies registration. See the [feature audit](feature-parity-audit.md) for verified workflows, partial implementations, and exclusions.

@@ -663,7 +663,7 @@ static void test_save_all_untitled_prompt_target_and_cancel(const char *root)
     assert(!ide.save_all_active);
     assert(editor_document_modified(t1->editor->doc));
     assert(strcmp(ide.toast_text, "Saved all files") != 0);
-    assert(strcmp(ide.toast_text, "Save All cancelled") == 0);
+    assert(strcmp(ide.toast_text, "Save All canceled") == 0);
     assert(access(out1, F_OK) != 0);
 
     assert(!wsap_ide_save_all(&ide));

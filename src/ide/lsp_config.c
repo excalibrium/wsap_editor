@@ -258,7 +258,7 @@ bool wsap_lsp_config_parse(const wsap_lsp_server_spec *spec, const char *path, c
         goto fail;
     }
     if (!wsap_words_split(args, &config->args, &config->arg_count)) {
-        snprintf(error, error_size, "The arguments have a quote without an end");
+        snprintf(error, error_size, "Arguments contain an unclosed quote");
         goto fail;
     }
     config->has_args = !same_words(config->args, config->arg_count, (char *const *)spec->args, spec->arg_count);
@@ -268,7 +268,7 @@ bool wsap_lsp_config_parse(const wsap_lsp_server_spec *spec, const char *path, c
         config->arg_count = 0;
     }
     if (!wsap_words_split(env, &config->env, &config->env_count)) {
-        snprintf(error, error_size, "The environment variables have a quote without an end");
+        snprintf(error, error_size, "Environment variables contain an unclosed quote");
         goto fail;
     }
     for (size_t i = 0; i < config->env_count; ++i) {
@@ -278,7 +278,7 @@ bool wsap_lsp_config_parse(const wsap_lsp_server_spec *spec, const char *path, c
     }
     drop_repeated_names(config);
     if (config->path && !wsap_lsp_installed(spec, config)) {
-        snprintf(error, error_size, "%.200s is not a program", config->path);
+        snprintf(error, error_size, "Executable not found: %.200s", config->path);
         goto fail;
     }
     return true;

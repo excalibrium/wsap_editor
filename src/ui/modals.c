@@ -5512,7 +5512,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     if (secondary && wsap_modal_lists_files(kind)) {
         const struct editor_document *doc = wsap_ide_find_open_document(ide, sel->payload);
         if (doc && editor_document_modified(doc)) {
-            wsap_ide_show_toast(ide, "Save this file before opening a second copy", NULL);
+            wsap_ide_show_toast(ide, "Save unsaved changes before opening this file side by side", NULL);
             return false;
         }
     }

@@ -18,19 +18,19 @@ Keep the three Visual C++ runtime DLLs beside `wsap_editor.exe`. The ZIP include
 
 | Feature | Windows behavior |
 |---|---|
-| Rendering | The editor prefers compatible Vulkan hardware and falls back to CPU rendering. Set `$env:WSAP_RENDERER = 'cpu'` before launch to force the CPU renderer. The ZIP does not include a Vulkan driver. |
-| Terminal | The integrated terminal uses Windows pseudoconsoles (ConPTY). |
-| Settings and key bindings | `%APPDATA%\wsap_editor` by default. `XDG_CONFIG_HOME` overrides the parent folder. |
-| Themes, snippets, and icons | `%LOCALAPPDATA%\wsap_editor` by default. `XDG_DATA_HOME` overrides the parent folder. |
-| External tools | Install Git for remote operations and the Python interpreter, language servers, and debug adapters that your projects use. Add them to `PATH` or configure their locations in the editor. |
+| Rendering | Uses Vulkan when available and falls back to CPU rendering (`$env:WSAP_RENDERER = 'cpu'` forces CPU; no Vulkan driver is bundled) |
+| Terminal | Windows pseudoconsole (ConPTY) |
+| Settings and keymaps | `%APPDATA%\wsap_editor` (or `$env:XDG_CONFIG_HOME\wsap_editor` when set) |
+| Themes, snippets, and icons | `%LOCALAPPDATA%\wsap_editor` (or `$env:XDG_DATA_HOME\wsap_editor` when set) |
+| External tools | Resolved from `PATH` or configured in Settings (Git, Python, language servers, and debug adapters) |
 
 ## Build with MSVC
 
-The [release notes](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) and the ZIP's `SOURCES.txt` identify the exact Windows source revision. The original 0.2.0 source archive predates the port. Start with a clean checkout of the Windows revision so Meson can download the pinned subprojects.
+The [release notes](https://github.com/wenekar/wsap_editor/releases/tag/v0.2.0) and `SOURCES.txt` inside the ZIP identify the exact Windows source revision. The original 0.2.0 source archive predates the port. Start with a clean checkout of the Windows revision so Meson can download the pinned subprojects.
 
 | Requirement | Details |
 |---|---|
-| Compiler | Visual Studio 2022 with the x64 C++ build tools, v143 runtime redistributables, and Windows SDK. The Windows build used MSVC 19.44. |
+| Compiler | Visual Studio 2022 with the x64 C++ build tools, v143 runtime redistributables, and Windows SDK (built with MSVC 19.44) |
 | Tools on `PATH` | Python 3.10 or newer, Meson 1.6 or newer, Ninja, Git, CMake, NASM, and vcpkg |
 | Dependency selection | [vcpkg manifest](../tools/windows/vcpkg.json), [x64 triplet](../tools/windows/x64-windows-editor.cmake), and [pinned sources](../tools/windows/deps.py) |
 | Verification | Windows 11 x64 in WinBoat, with the CPU renderer and a separate software Vulkan driver |

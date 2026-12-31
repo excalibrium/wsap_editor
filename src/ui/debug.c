@@ -137,7 +137,7 @@ static struct wsap_term *start_command(wsap_ide *ide, const char *cwd, const cha
     char *program = program_path(command[0], cwd);
     if (!program) {
         char message[256];
-        snprintf(message, sizeof(message), "The build needs the program \"%.160s\", which is not installed", command[0]);
+        snprintf(message, sizeof(message), "Build program \"%.160s\" not found", command[0]);
         wsap_ide_show_toast(ide, message, NULL);
         return NULL;
     }
@@ -173,7 +173,7 @@ static bool start_build(wsap_ide *ide, wsap_dap_config *config)
             if (ide->tasks.items[i].label && !strcmp(ide->tasks.items[i].label, *command)) task = &ide->tasks.items[i];
         if (!task || !task->command) {
             char message[256];
-            snprintf(message, sizeof(message), "No task with the name \"%.200s\"", *command);
+            snprintf(message, sizeof(message), "Task \"%.200s\" not found", *command);
             wsap_ide_show_toast(ide, message, NULL);
             return false;
         }
@@ -253,7 +253,7 @@ bool wsap_debug_poll_build(wsap_ide *ide)
     /* Closing the terminal cancels the launch. */
     size_t i = terminal_index(ide, build->term);
     bool built = i < ide->dock_term_count && !build->term->exit_status;
-    if (i < ide->dock_term_count && !built) wsap_ide_show_toast(ide, "The build failed", NULL);
+    if (i < ide->dock_term_count && !built) wsap_ide_show_toast(ide, "Build failed", NULL);
     ide->debug_build = NULL;
     if (built) {
         if (!ide->dock_terms[i].split_term) wsap_ide_close_dock_terminal(ide, i);

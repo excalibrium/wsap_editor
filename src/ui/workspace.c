@@ -2757,7 +2757,7 @@ static void open_link_at_caret(wsap_ide *ide, wsap_editor_view *ev, bool url)
             wsap_ide_show_toast(ide, "Could not open the file", NULL);
         return;
     }
-    wsap_ide_show_toast(ide, url ? "No link at the caret" : "No file with this name", NULL);
+    wsap_ide_show_toast(ide, url ? "No link at the cursor" : "No file with this name", NULL);
 }
 
 /* Runs the actions that a key or a command names. */
@@ -4342,7 +4342,7 @@ void wsap_ide_run_diff_command(wsap_ide *ide, wsap_tab *tab, enum wsap_diff_comm
     if (command == WSAP_DIFF_COMMAND_LINES) {
         struct wsap_diff_lines lines;
         if (!wsap_diff_view_selected_lines(tab->diff_view, &lines)) {
-            wsap_ide_show_toast(ide, "Select one range containing changed lines", NULL);
+            wsap_ide_show_toast(ide, "Select a range containing changed lines", NULL);
             return;
         }
         wsap_git_err err = wsap_git_apply_lines(ide->git, file, tab->diff.staged, &lines);
@@ -4849,7 +4849,7 @@ static bool warn_external_change(wsap_ide *ide, wsap_tab *tab)
     if (tab->disk_conflict) return false;
     tab->disk_conflict = true;
     char msg[256];
-    snprintf(msg, sizeof(msg), "%.160s changed or was removed on disk. Buffer preserved.",
+    snprintf(msg, sizeof(msg), "%.160s changed or was removed on disk. Unsaved changes preserved.",
              basename_of(editor_document_path(tab->editor->doc)));
     wsap_ide_show_toast(ide, msg, NULL);
     return true;
@@ -4870,7 +4870,7 @@ static bool request_overwrite(wsap_ide *ide, wsap_tab *tab, const char *save_as,
     char msg[512];
     snprintf(msg, sizeof(msg), save_as ? "Replace the existing file %.400s?" : state.present
         ? "Overwrite the changes to %.180s? Use Save As to keep both versions."
-        : "Recreate %.180s here with the current buffer?",
+        : "Recreate %.180s with your current edits?",
         save_as ? path : basename_of(path));
     ide->overwrite_target = tab;
     ide->overwrite_state = state;
@@ -4972,7 +4972,7 @@ static void save_all_report(wsap_ide *ide, bool ok, bool cancelled)
     if (ok) {
         wsap_ide_show_toast(ide, "Saved all files", NULL);
     } else if (cancelled) {
-        wsap_ide_show_toast(ide, "Save All cancelled", NULL);
+        wsap_ide_show_toast(ide, "Save All canceled", NULL);
     } else {
         wsap_ide_show_toast(ide, "Some files failed to save", NULL);
     }
@@ -5312,7 +5312,7 @@ static void confirm_external_overwrite(enum wsap_dirty_choice choice, void *ud)
                !tab->editor || !tab->editor->doc ||
                editor_document_revision(tab->editor->doc) != ide->overwrite_revision) {
         if (from_save_all) save_all_report(ide, false, true);
-        wsap_ide_show_toast(ide, "Buffer changed or closed. Save cancelled.", NULL);
+        wsap_ide_show_toast(ide, "File changed or closed. Save canceled.", NULL);
     } else if (path) {
         saved = save_as_version(ide, tab, path, from_save_all, &expected);
     } else {
@@ -6455,7 +6455,7 @@ static bool load_inline_changes(wsap_ide *ide, wsap_editor_view *ev, const char 
     *reason = "No changes in this file";
     if (!path) return false;
     if (wsap_git_load_file_diff(ide->git, path, false, &diff) != WSAP_GIT_OK) {
-        *reason = "Cannot read the changes of this file";
+        *reason = "Could not read changes for this file";
         return false;
     }
     bool ok = false;

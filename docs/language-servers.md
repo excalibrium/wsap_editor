@@ -4,22 +4,17 @@ Code navigation and hover depend on the active language server. `wsap_editor` st
 
 ## Check a workspace
 
-Open the command palette and run **Diagnostics: Check Workspace**, or click the refresh button in Problems or Project Diagnostics. A report can include files that have never been open. Choose a problem to open its source at the reported line and column. The editor converts UTF-16 columns to byte offsets when it opens the file.
+Open the command palette and run "Diagnostics: Check Workspace", or click the refresh button in Problems or Project Diagnostics, to scan the project—including unopened files. Select any problem to open its file at the reported line and column.
 
-| Action | Effect |
-|---|---|
-| Check Workspace | Ask active servers that offer [workspace diagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_diagnostic) for a fresh report. If the Files tree contains a Python file, `pyproject.toml`, or `ty.toml`, the editor can also start the Python servers. |
-| Change files | Group notifications from the file watcher for 350 ms before requesting an updated report from a subscribed server. |
-| Pause refresh | Keep the displayed problems while newer reports arrive. Resume applies reports that still match the file. |
-| Stop Workspace Checks | Cancel pending checks and remove their results. Servers can still publish individual file reports. |
+Workspace checks query active servers that support [workspace diagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_diagnostic) and automatically start Python servers when the workspace contains a Python file, `pyproject.toml`, or `ty.toml`. File changes are debounced for 350 ms before requesting an updated report from subscribed servers. Pause refresh to keep the current list steady while newer reports arrive; resuming applies updates that still match the current files. Run "Diagnostics: Stop Workspace Checks" to cancel pending checks and clear workspace results while keeping diagnostics published for open files.
 
-[ty](https://docs.astral.sh/ty/reference/editor-settings/#diagnosticmode) provides project reports and publishes updates for open Python files. Other servers determine their own coverage. The editor keeps each server's results separate and discards closed-file reports outside the project.
+[ty](https://docs.astral.sh/ty/reference/editor-settings/#diagnosticmode) reports diagnostics across the entire project and publishes live updates for open Python files, while other servers control their own workspace coverage. `wsap_editor` keeps each server's results separate and ignores closed-file reports outside the workspace.
 
 ### Run a type checker as a task
 
-Use **Task: Spawn** to select a configured checker. **Task: Rerun** repeats the last task. The editor launches the executable directly with its arguments, environment overrides and working directory. Only an explicit task invocation runs this command. Workspace refreshes and file changes do not run project tasks.
+Use "Task: Spawn" to run a configured checker and "Task: Rerun" to repeat the last task. `wsap_editor` launches the executable directly with its configured arguments, environment overrides, and working directory. Tasks run only when invoked explicitly; workspace refreshes and file edits never launch them automatically.
 
-This entry in a trusted folder's `.zed/tasks.json` runs `ty` even when language servers are off.
+This entry in a trusted folder's `.zed/tasks.json` runs `ty` even when language servers are disabled:
 
 ```json
 [
@@ -32,18 +27,18 @@ This entry in a trusted folder's `.zed/tasks.json` runs `ty` even when language 
 ]
 ```
 
-| Setting | Behavior |
+| Key | Behavior |
 |---|---|
-| `problem_matcher` | `file:line` reads lines such as `src/main.py:4:9: error: invalid assignment`. The column is optional. Coordinates start at 1. The parser also accepts `error[code] message`. |
-| `cwd` | Relative directories resolve against the task's project folder. User tasks default to the active file's project or the first open folder. |
-| Output | The checker can write to stdout or stderr. The editor rejects output at 8 MiB or above and reports with more than 65,536 findings. |
-| Results | The newest successful checker replaces the previous task's reports and leaves language server results intact. A failed run without diagnostics retains the last report. Stop Workspace Checks cancels the checker and clears its results. |
+| `problem_matcher` | `"file:line"` parses 1-based `path:line[:col]: severity: message` and `error[code] message` lines |
+| `cwd` | Working directory; relative paths resolve against the task's project folder (user tasks default to the active file's project or the first open folder) |
+
+Checkers can write diagnostics to stdout or stderr; output at or above 8 MiB or exceeding 65,536 findings is rejected. Each successful run replaces previous task diagnostics without clearing language server results, while a failed run with no parsed diagnostics preserves the previous report. "Diagnostics: Stop Workspace Checks" cancels a running checker and clears its results.
 
 ## Completion and imports
 
-Press `Ctrl+Space` to request completions. When a server such as `ty` suggests a name from another module, the popup includes the module when the server supplies it. Select the suggestion and press `Enter` or `Tab`. Use `Shift+Enter` to replace the rest of the word when the server offers separate insert and replace ranges.
+Press `Ctrl+Space` to request completions. When a server such as `ty` suggests a symbol from another module, the popup shows the source module alongside the item. Press `Enter` or `Tab` to accept the completion, or `Shift+Enter` to replace the rest of the current word when the server provides a replace range.
 
-The editor applies the completion and its [additional text edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#completionItem) in a single undo step. For example, selecting `Path` from `pathlib` can add `from pathlib import Path` at the top of the file. If the edits overlap or the source has changed outside the typed prefix, request completions again.
+Accepting a completion applies both the text and any [additional text edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#completionItem)—such as adding `from pathlib import Path` when completing `Path`—in a single undo step. If the file changed while the menu was open or the server returns overlapping edits, request completions again.
 
 ## Configuration
 

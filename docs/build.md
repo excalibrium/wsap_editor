@@ -50,7 +50,7 @@ Wrap downloads require Git, and building `wui_tk` requires its font and desktop 
 
 When Tree-sitter progress callbacks are available, `wsap_editor` can interrupt an expensive incremental parse and fall back to the built-in lexer during typing. After 150 ms without edits, a worker parses a document snapshot and refreshes syntax highlighting and folds when the result matches the current document text.
 
-Meson reports detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`. Use `auto` on its own. The default `auto` selects Metal on macOS and probes for Vulkan on Linux and Windows. All builds include the CPU renderer. Pass `-Denabled_renderers=cpu` for a CPU-only build. Tests and source-tree asset paths default to enabled. The archive tests use `tar` on Windows and `zip`, `unzip`, and `tar` on Unix.
+Meson reports detected features during setup. `-Denabled_renderers` accepts a comma-separated list from `auto`, `cpu`, `metal`, and `vulkan`. Use `auto` on its own. The default `auto` selects Metal on macOS and probes for Vulkan on Linux and Windows. All builds include the CPU renderer. Pass `-Denabled_renderers=cpu` for a CPU-only build. Tests and source-tree asset paths are enabled by default. The archive tests use `tar` on Windows and `zip`, `unzip`, and `tar` on Unix.
 
 ## Launch options and environment
 

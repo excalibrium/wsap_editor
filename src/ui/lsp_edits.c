@@ -571,7 +571,7 @@ void wsap_review_rename(wsap_ide *ide, const wsap_editor_view *source,
         return;
     }
     char message[160];
-    snprintf(message, sizeof(message), "%zu edit%s in %zu file%s. Changes stay unsaved until you save them.",
+    snprintf(message, sizeof(message), "%zu edit%s in %zu file%s. Applied changes remain unsaved in open tabs.",
              review->changes, review->changes == 1 ? "" : "s", count, count == 1 ? "" : "s");
     if (!wsap_review_open(ide, "Review Rename", message, "Apply Rename", (struct wsap_review_source){
             .data = review, .count = count, .icon = WSAP_ICON_FILE_CODE, .describe = describe_rename,

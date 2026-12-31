@@ -2,7 +2,7 @@
 
 ## Action registry scope
 
-`tools/gen_actions.py` combines the bundled Linux, macOS, and Windows keymaps. The registry contains 509 local actions from those keymaps and 12 editor-specific actions, and excludes 93 other names. `tests/ide/action_coverage_test.c` validates the registry and parses all three keymaps, and `tests/ui/dispatch_test.c` exercises dispatch. Those tests verify keymap parsing and dispatch rather than behavioral parity with Zed or VS Code or cross-platform runtime execution.
+`tools/gen_actions.py` combines the bundled Linux, macOS, and Windows keymaps. The registry contains 553 local actions—509 from those keymaps and 44 editor-specific actions—and excludes 93 cloud and collaboration names. `tests/ide/action_coverage_test.c` validates the registry and parses all three keymaps, and `tests/ui/dispatch_test.c` exercises dispatch. Those tests verify keymap parsing and dispatch rather than behavioral parity with Zed or VS Code or cross-platform runtime execution.
 
 ## Workflows with regression coverage
 
