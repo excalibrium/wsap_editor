@@ -5,6 +5,7 @@
 #include "ide/process/subprocess.h"
 #include "platform/clock.h"
 
+#include <errno.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@ static const char *find_path(const struct wsap_capture *out)
 
 bool wsap_login_env_read_path(const char *shell, int timeout_ms)
 {
+    if (!shell || !*shell || timeout_ms <= 0) return false;
     /* Startup files can print text of their own, so mark both ends of the value. */
     char *argv[] = {(char *)shell, "-l", "-i", "-c",
                     "/usr/bin/printf '\\0PATH=%s\\0' \"$PATH\"", NULL};
@@ -39,7 +41,12 @@ bool wsap_login_env_read_path(const char *shell, int timeout_ms)
         uint64_t now = wsap_clock_ns() / 1000000;
         if (now >= end) break;
         struct pollfd ready = {.fd = wsap_pipe_fd(child.out), .events = POLLIN};
-        if (poll(&ready, 1, (int)(end - now)) <= 0) continue;
+        int rc = poll(&ready, 1, (int)(end - now));
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
         if (!wsap_collect_pipe(&child.out, &out, SHELL_OUTPUT_LIMIT)) break;
         path = find_path(&out);
     }

@@ -48,6 +48,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "checker could not start\n");
             return 2;
         }
+        if (!strcmp(argv[1], "--empty-fail")) return 2;
         if (!strcmp(argv[1], "--ok")) return 0;
         if (!strcmp(argv[1], "--binary")) {
             fwrite("a\0b", 1, 3, stdout);
@@ -96,12 +97,26 @@ int main(int argc, char **argv)
     check = wsap_checker_start(&task, root);
     assert(pump(check) < 0 && strstr(wsap_checker_message(check), "binary"));
     wsap_checker_free(check);
-    args[0] = "--ok";
+    args[0] = "--empty-fail";
     check = wsap_checker_start(&task, root);
-    assert(pump(check) == 1);
+    assert(pump(check) < 0 && strstr(wsap_checker_message(check), "exited with 2"));
+    assert(wsap_checker_poll(check) < 0);
     wsap_checker_visit(check, report, &groups);
     assert(groups == 2);
     wsap_checker_free(check);
+    args[0] = "--ok";
+    check = wsap_checker_start(&task, root);
+    assert(pump(check) == 1);
+    assert(wsap_checker_poll(check) == 1);
+    wsap_checker_visit(check, report, &groups);
+    assert(groups == 2);
+    wsap_checker_free(check);
+    assert(wsap_checker_poll(NULL) == -1);
+    wsap_checker_visit(NULL, report, &groups);
+    wsap_task bad_task = {.command = self, .args = NULL, .arg_count = 1};
+    assert(!wsap_checker_start(&bad_task, root));
+    wsap_task bad_env = {.command = self, .env = &(wsap_task_env){"K", NULL}, .env_count = 1};
+    assert(!wsap_checker_start(&bad_env, root));
     wsap_checker_free(wsap_checker_start(&task, root));
     wsap_checker_free(NULL);
     test_temp_dir_remove(root);
