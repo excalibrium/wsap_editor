@@ -1909,37 +1909,19 @@ bool wsap_edit_delete(struct wsap_cursors *cursors,
     return ok;
 }
 
-struct delete_range {
-    uint64_t start;
-    uint64_t end;
-};
-
-static int cmp_delete_range(const void *pa, const void *pb)
+static int cmp_replacement(const void *pa, const void *pb)
 {
-    const struct delete_range *a = pa;
-    const struct delete_range *b = pb;
-    if (a->start != b->start) return a->start < b->start ? -1 : 1;
-    if (a->end != b->end) return a->end < b->end ? -1 : 1;
+    const struct editor_replacement *a = pa;
+    const struct editor_replacement *b = pb;
+    if (a->offset != b->offset) return a->offset < b->offset ? -1 : 1;
+    if (a->remove != b->remove) return a->remove < b->remove ? -1 : 1;
     return 0;
-}
-
-static uint64_t offset_after_deletes(uint64_t offset,
-                                     const struct delete_range *ranges,
-                                     size_t count)
-{
-    uint64_t removed = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (offset < ranges[i].start) break;
-        if (offset <= ranges[i].end) return ranges[i].start - removed;
-        removed += ranges[i].end - ranges[i].start;
-    }
-    return offset - removed;
 }
 
 static bool edit_delete_motion(struct wsap_cursors *cursors,
                                struct editor_document *doc, unsigned motion)
 {
-    if (!cursors || !doc) return false;
+    if (!cursors || !doc || editor_document_read_only(doc)) return false;
     if (cursors->count == 0) {
         wsap_cursors_normalize(cursors, doc);
         return true;
@@ -1947,19 +1929,15 @@ static bool edit_delete_motion(struct wsap_cursors *cursors,
     wsap_cursors_normalize(cursors, doc);
     /* Resolve every target before deleting anything. Later cursors can
      * remove the separator that defines an earlier cursor's target. */
-    struct delete_range local_ranges[8];
-    uint64_t local_offsets[8];
     size_t n = cursors->count;
-    struct delete_range *ranges =
-        n <= 8 ? local_ranges : malloc(n * sizeof(*ranges));
-    uint64_t *offsets = n <= 8 ? local_offsets : malloc(n * sizeof(*offsets));
-    if (!ranges || !offsets) {
-        if (ranges != local_ranges) free(ranges);
-        if (offsets != local_offsets) free(offsets);
-        return false;
-    }
+    struct editor_replacement local_edits[8];
+    if (n > SIZE_MAX / sizeof(*local_edits)) return false;
+    struct editor_replacement *edits =
+        n <= 8 ? local_edits : malloc(n * sizeof(*edits));
+    if (!edits) return false;
     const struct editor_text *text = editor_document_text(doc);
-    for (size_t i = 0; i < cursors->count; ++i) {
+    size_t raw_count = 0;
+    for (size_t i = 0; i < n; ++i) {
         struct wsap_cursor c = cursors->items[i];
         uint64_t start = wsap_cursor_start(c);
         uint64_t end = wsap_cursor_end(c);
@@ -1968,47 +1946,55 @@ static bool edit_delete_motion(struct wsap_cursors *cursors,
             if (motion & WORD_BACKWARD) start = u64_min(start, target);
             else end = u64_max(end, target);
         }
-        offsets[i] = start;
-        ranges[i] = (struct delete_range){start, end};
+        if (end > start) {
+            edits[raw_count++] = (struct editor_replacement){
+                .offset = start,
+                .remove = end - start,
+            };
+        }
     }
-    qsort(ranges, cursors->count, sizeof(*ranges), cmp_delete_range);
+    if (raw_count > 1) {
+        qsort(edits, raw_count, sizeof(*edits), cmp_replacement);
+    }
     size_t count = 0;
-    for (size_t i = 0; i < cursors->count; ++i) {
-        if (count > 0 && ranges[i].start <= ranges[count - 1].end) {
-            ranges[count - 1].end = u64_max(ranges[count - 1].end, ranges[i].end);
-        } else {
-            ranges[count++] = ranges[i];
+    for (size_t i = 0; i < raw_count; ++i) {
+        if (count > 0) {
+            uint64_t prev_end = edits[count - 1].offset + edits[count - 1].remove;
+            if (edits[i].offset <= prev_end) {
+                uint64_t cur_end = edits[i].offset + edits[i].remove;
+                edits[count - 1].remove = u64_max(prev_end, cur_end) - edits[count - 1].offset;
+                continue;
+            }
         }
+        edits[count++] = edits[i];
     }
-    size_t undo = editor_document_mark_undo(doc);
-    bool ok = true;
-    size_t first_applied = count;
-    for (size_t i = count; i > 0; --i) {
-        uint64_t start = ranges[i - 1].start;
-        uint64_t end = ranges[i - 1].end;
-        if (end > start &&
-            !editor_document_replace(doc, start, end - start, "", 0)) {
-            ok = false;
-            break;
-        }
-        first_applied = i - 1;
-    }
-    editor_document_join_undo(doc, undo);
-    if (first_applied < count) {
-        const struct delete_range *applied = ranges + first_applied;
-        size_t applied_count = count - first_applied;
+    bool ok = count == 0 || editor_document_replace_many(doc, edits, count);
+    if (ok) {
+        size_t e = 0;
+        uint64_t removed = 0;
+        uint64_t prev = 0;
         for (size_t i = 0; i < cursors->count; ++i) {
-            if (offsets[i] < applied[0].start) continue;
-            uint64_t offset =
-                offset_after_deletes(offsets[i], applied, applied_count);
+            uint64_t p = wsap_cursor_start(cursors->items[i]);
+            /* Reset the scan if normalization skipped sorting on allocation failure. */
+            if (p < prev) {
+                e = 0;
+                removed = 0;
+            }
+            prev = p;
+            while (e < count && edits[e].offset + edits[e].remove < p) {
+                removed += edits[e].remove;
+                ++e;
+            }
+            uint64_t offset = (e < count && p >= edits[e].offset)
+                                  ? edits[e].offset - removed
+                                  : p - removed;
             cursors->items[i].anchor = offset;
             cursors->items[i].head = offset;
             cursors->items[i].has_preferred_col = false;
         }
         wsap_cursors_normalize(cursors, doc);
     }
-    if (ranges != local_ranges) free(ranges);
-    if (offsets != local_offsets) free(offsets);
+    if (edits != local_edits) free(edits);
     return ok;
 }
 
