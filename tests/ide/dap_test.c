@@ -15,13 +15,20 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
+
+/* Streams of the connection that the fake adapter serves. */
+static FILE *from, *to;
 
 static int request(const char *cmd, const char *expected)
 {
     char *body = NULL;
     size_t size;
-    assert(read_frame(stdin, &body, &size));
+    assert(read_frame(from, &body, &size));
     yyjson_doc *doc = yyjson_read(body, size, 0);
     yyjson_val *root = yyjson_doc_get_root(doc);
     assert(yyjson_equals_str(yyjson_obj_get(root, "command"), cmd));
@@ -41,8 +48,140 @@ static void reply(int seq, const char *cmd, const char *body)
         "\"success\":%s,\"body\":%s,\"message\":\"launch error\"}",
         cmd, seq, body ? "true" : "false", body ? body : "{}");
     assert(n > 0 && (size_t)n < sizeof(buf));
-    write_frame(stdout, buf);
+    write_frame(to, buf);
 }
+
+static void event(const char *name, const char *body)
+{
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf), "{\"type\":\"event\",\"event\":\"%s\",\"body\":%s}", name, body);
+    assert(n > 0 && (size_t)n < sizeof(buf));
+    write_frame(to, buf);
+}
+
+#ifndef _WIN32
+/* Connection of the client to one debugged process. */
+struct link {
+    FILE *from, *to;
+};
+
+static void use(struct link l)
+{
+    from = l.from;
+    to = l.to;
+}
+
+/* Answers the setup requests up to the configuration, like debugpy does. */
+static void serve_setup(const char *start, const char *expected)
+{
+    int init = request("initialize", "\"supportsStartDebuggingRequest\":true");
+    reply(init, "initialize", "{\"supportsConfigurationDoneRequest\":true}");
+    int launch = request(start, expected);
+    event("initialized", "{}");
+    reply(request("setBreakpoints", "\"line\":3"), "setBreakpoints", "{\"breakpoints\":[]}");
+    reply(request("configurationDone", NULL), "configurationDone", "{}");
+    reply(launch, start, "{}");
+}
+
+/* Asks the client on link main to attach to a process, and returns the new link. */
+static struct link announce(struct link main, int listener, int pid)
+{
+    struct sockaddr_in address;
+    socklen_t size = sizeof(address);
+    assert(!getsockname(listener, (struct sockaddr *)&address, &size));
+    char buf[512];
+    snprintf(buf, sizeof(buf), "{\"seq\":%d,\"type\":\"request\",\"command\":\"startDebugging\","
+             "\"arguments\":{\"request\":\"attach\",\"configuration\":{\"subProcessId\":%d,"
+             "\"connect\":{\"host\":\"127.0.0.1\",\"port\":%d}}}}", pid, pid, ntohs(address.sin_port));
+    write_frame(main.to, buf);
+    int fd = accept(listener, NULL, NULL);
+    assert(fd >= 0);
+    struct link child = {fdopen(fd, "r"), fdopen(dup(fd), "w")};
+    assert(child.from && child.to);
+    char *body, expected[64];
+    assert(read_frame(main.from, &body, NULL));
+    snprintf(expected, sizeof(expected), "\"request_seq\":%d,", pid);
+    assert(strstr(body, "\"type\":\"response\"") && strstr(body, expected) && strstr(body, "\"success\":true"));
+    free(body);
+    use(child);
+    snprintf(expected, sizeof(expected), "\"subProcessId\":%d", pid);
+    serve_setup("attach", expected);
+    return child;
+}
+
+static void stop_at(int thread, const char *reason)
+{
+    char body[96], stack[96], expected[64];
+    snprintf(body, sizeof(body), "{\"reason\":\"%s\",\"threadId\":%d}", reason, thread);
+    event("stopped", body);
+    snprintf(expected, sizeof(expected), "\"threadId\":%d", thread);
+    snprintf(stack, sizeof(stack), "{\"stackFrames\":[{\"id\":%d,\"name\":\"%s\"}]}", thread * 10, reason);
+    reply(request("threads", NULL), "threads", "{\"threads\":[]}");
+    reply(request("stackTrace", expected), "stackTrace", stack);
+    reply(request("scopes", NULL), "scopes", "{\"scopes\":[]}");
+}
+
+static void refuse(struct link main, const char *text)
+{
+    char *body;
+    write_frame(main.to, text);
+    assert(read_frame(main.from, &body, NULL));
+    assert(strstr(body, "\"success\":false"));
+    free(body);
+}
+
+/* A server with a reloader: the main process starts a second one and replaces it. */
+static int reloader(void)
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(listener >= 0 && !bind(listener, (struct sockaddr *)&address, sizeof(address)) && !listen(listener, 4));
+    struct link main = {stdin, stdout};
+    use(main);
+    serve_setup("launch", "\"env\":{\"MODE\":\"dev\",\"PORT\":\"8000\",\"UNSET\":null}");
+    refuse(main, "{\"seq\":1,\"type\":\"request\",\"command\":\"runInTerminal\",\"arguments\":{}}");
+    refuse(main, "{\"seq\":2,\"type\":\"request\",\"command\":\"startDebugging\",\"arguments\":{"
+                 "\"request\":\"attach\",\"configuration\":{\"connect\":{\"host\":\"192.0.2.1\",\"port\":80}}}}");
+
+    struct link first = announce(main, listener, 11);
+    stop_at(5, "first");
+    /* The main process stops too, and waits while the first one is shown. */
+    use(main);
+    event("stopped", "{\"reason\":\"main\",\"threadId\":6}");
+    use(first);
+    int step = request("next", "\"threadId\":5");
+    event("continued", "{\"threadId\":5}");
+    reply(step, "next", "{}");
+    stop_at(5, "stepped");
+    reply(request("continue", "\"threadId\":5"), "continue", "{}");
+    use(main);
+    reply(request("threads", NULL), "threads", "{\"threads\":[]}");
+    reply(request("stackTrace", "\"threadId\":6"), "stackTrace", "{\"stackFrames\":[{\"id\":60,\"name\":\"main\"}]}");
+    reply(request("scopes", NULL), "scopes", "{\"scopes\":[]}");
+    reply(request("continue", "\"threadId\":6"), "continue", "{}");
+
+    /* The file changes: the first process ends with a trailing message, and another one starts. */
+    use(first);
+    event("exited", "{\"exitCode\":3}");
+    event("output", "{\"output\":\"reloading\"}");
+    event("terminated", "{}");
+    char byte;
+    assert(!fread(&byte, 1, 1, first.from) && feof(first.from));
+    fclose(first.from);
+    fclose(first.to);
+    struct link second = announce(main, listener, 12);
+    stop_at(5, "second");
+    use(main);
+    request("setBreakpoints", NULL);
+    use(second);
+    request("setBreakpoints", NULL);
+    use(main);
+    event("exited", "{\"exitCode\":0}");
+    event("terminated", "{}");
+    assert(!fread(&byte, 1, 1, second.from) && feof(second.from));
+    return 0;
+}
+#endif
 
 static int adapter(bool fail)
 {
@@ -50,6 +189,8 @@ static int adapter(bool fail)
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
+    from = stdin;
+    to = stdout;
     int init = request("initialize", "\"linesStartAt1\":true");
     write_frame(stdout, "{\"type\":\"event\",\"event\":\"initialized\"}");
     reply(init, "initialize", "{\"supportsConfigurationDoneRequest\":true}");
@@ -183,8 +324,56 @@ static void real_session(const char *python, const char *root, struct session *s
     fprintf(stderr, "debugpy verified\n");
 }
 
+#ifndef _WIN32
+static bool shows(const wsap_dap_client *c, const char *reason)
+{
+    size_t n;
+    const wsap_dap_frame *frames = wsap_dap_frames(c, &n);
+    return wsap_dap_get_state(c) == WSAP_DAP_STOPPED && !strcmp(wsap_dap_stop_reason(c), reason) && n &&
+           !strcmp(frames[0].name, reason);
+}
+
+static void child_sessions(const char *self, const char *root, struct session *s)
+{
+    char dir[PATH_MAX], path[PATH_MAX], json[2 * PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, ".wsap");
+    test_mkdir_p(dir);
+    test_path_join(path, sizeof(path), dir, "debug.json");
+    snprintf(json, sizeof(json), "[{\"label\":\"server\",\"adapter\":\"%s\",\"adapterArgs\":[\"--reloader\"],"
+             "\"program\":\"manage.py\",\"env\":{\"MODE\":\"dev\",\"PORT\":8000,\"UNSET\":null,\"BAD\":[1]}}]", self);
+    test_write_string(path, json);
+    wsap_dap_config *configs;
+    size_t count;
+    assert(wsap_dap_load_configs(root, &configs, &count) && count == 1 && configs[0].env_count == 3);
+    wsap_dap_client *c = s->dap;
+    assert(wsap_dap_add_config(c, &configs[0]));
+    wsap_dap_configs_free(configs, count);
+
+    s->configured = 0;
+    int fds[WSAP_DAP_CHILD_FD_MAX];
+    assert(wsap_dap_start_config(c, 0) && !wsap_dap_child_fds(c, fds));
+    WAIT(shows(c, "first"));
+    assert(s->configured == 2 && wsap_dap_child_fds(c, fds) == 1 && fds[0] >= 0 && !wsap_dap_needs_poll(c));
+    assert(console_has(c, "Could not attach to a process"));
+    assert(wsap_dap_step_over(c));
+    WAIT(shows(c, "stepped"));
+    assert(wsap_dap_frame_id(c) == 50 && wsap_dap_continue(c));
+    WAIT(shows(c, "main"));
+    assert(wsap_dap_frame_id(c) == 60 && wsap_dap_continue(c));
+    WAIT(shows(c, "second"));
+    assert(s->configured == 3 && wsap_dap_child_fds(c, fds) == 1 && console_has(c, "reloading"));
+    configure(s);
+    WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
+    WAIT(!wsap_dap_child_fds(c, fds));
+    assert(!wsap_dap_exit_code(c) && wsap_dap_stop(c));
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifndef _WIN32
+    if (argc > 1 && !strcmp(argv[1], "--reloader")) return reloader();
+#endif
     if (argc > 1) return adapter(!strcmp(argv[1], "--fail"));
     char root[PATH_MAX], sub[PATH_MAX], path[PATH_MAX], self[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "dap");
@@ -215,6 +404,9 @@ int main(int argc, char **argv)
     assert(wsap_dap_start(c, self, &arg, 1, path, NULL, 0, sub, 0));
     WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
     assert(wsap_dap_exit_code(c) != 0 && console_has(c, "launch error"));
+#ifndef _WIN32
+    child_sessions(self, sub, &s);
+#endif
     const char *python = getenv("WSAP_TEST_PYTHON");
     if (python && *python) real_session(python, sub, &s);
     wsap_dap_destroy(c);

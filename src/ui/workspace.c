@@ -9052,6 +9052,7 @@ size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX])
     }
     all[n++] = wsap_dap_poll_fd(ide->dap);
     all[n++] = wsap_dap_error_fd(ide->dap);
+    n += wsap_dap_child_fds(ide->dap, all + n);
     all[n++] = wsap_checker_fd(ide->checker);
     all[n++] = wsap_watcher_fd(ide->watcher);
     size_t count = 0u;
@@ -9071,7 +9072,7 @@ uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
     if (now_ms == 0u || (ide->checker && wsap_checker_fd(ide->checker) < 0) || ide->icon_install_job || ide->watch_more || ide->blame_job ||
         ide->call_preview || wsap_history_pending(ide) || wsap_modals_theme_pending(ide) ||
         (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) ||
-        wsap_dap_has_queued_output(ide->dap)) {
+        wsap_dap_needs_poll(ide->dap)) {
         return WSAP_IDE_POLL_MS;
     }
     for (size_t i = 0u; i < WSAP_LSP_POOL_MAX; i++) {
