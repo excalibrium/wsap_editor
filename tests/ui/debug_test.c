@@ -133,7 +133,7 @@ static void test_build(wsap_ide *ide)
     assert(wsap_dap_poll_fd(ide->dap) < 0);
     /* The end of the build asks for the next poll at once. */
     ide->toast_until_ms = 0;
-    assert(wsap_ide_poll_delay_ms(ide, 1) > WSAP_IDE_POLL_MS);
+    assert(!wsap_debug_needs_poll(ide));
     struct wsap_term *term = ide->dock_terms[ide->dock_term_active].term;
     for (unsigned i = 0; !term->exited; i++) {
         assert(i < 8000);
@@ -141,7 +141,7 @@ static void test_build(wsap_ide *ide)
         wsap_ide_poll_terminals(ide);
         nanosleep(&(struct timespec){0, 1000000L}, NULL);
     }
-    assert(ide->debug_build && wsap_ide_poll_delay_ms(ide, 1) == WSAP_IDE_POLL_MS);
+    assert(wsap_debug_needs_poll(ide) && wsap_ide_poll_delay_ms(ide, 1) == WSAP_IDE_POLL_MS);
     for (unsigned i = 0; ide->debug_build; i++) tick(ide, i);
     assert(builds() == before + 1 && ide->dock_term_count == terminals);
     for (unsigned i = 0; wsap_dap_get_state(ide->dap) != WSAP_DAP_RUNNING; i++) tick(ide, i);

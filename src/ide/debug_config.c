@@ -27,6 +27,7 @@ enum {
     MAX_ENTRIES = 20000,
     MAX_SOURCE = 64 * 1024,
     MAX_TARGETS = 32 * 1024 * 1024,
+    MAX_NAMES = 512,
     /* Entries that one kind of project adds. */
     MAX_PROGRAMS = 8,
     MAX_BUILD_FOLDERS = 8,
@@ -238,6 +239,24 @@ static bool one_of(const char *name, const char *const *names)
     for (; *names; names++)
         if (!strcmp(name, *names)) return true;
     return false;
+}
+
+static int compare_names(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Lists the visible entries of dir in alphabetical order. The caller frees each name. */
+static size_t list_folder(const char *dir, char *names[], size_t capacity)
+{
+    size_t count = 0;
+    DIR *stream = opendir(dir);
+    struct dirent *entry;
+    while (stream && count < capacity && (entry = readdir(stream)))
+        if (*entry->d_name != '.' && (names[count] = strdup(entry->d_name))) count++;
+    if (stream) closedir(stream);
+    qsort(names, count, sizeof(*names), compare_names);
+    return count;
 }
 
 static bool is_folder(const char *path, const struct dirent *entry)
@@ -561,32 +580,20 @@ static bool native_program(const char *path)
 #endif
 }
 
-static int compare_names(const void *a, const void *b)
-{
-    return strcmp(*(char *const *)a, *(char *const *)b);
-}
-
 /* Adds the programs in dir and in folders up to depth levels below it. */
 static void add_programs(struct list *list, const char *root, const char *source, const char *dir,
                          size_t depth, size_t limit, const char *const *build)
 {
     static const char *const skipped[] = {"CMakeFiles", "_deps", "Testing", "meson-info", "meson-private", NULL};
-    char *names[512];
-    size_t count = 0;
-    DIR *stream = opendir(dir);
-    if (!stream) return;
-    struct dirent *entry;
-    while (count < sizeof(names) / sizeof(*names) && (entry = readdir(stream)))
-        if (*entry->d_name != '.' && !one_of(entry->d_name, skipped) && (names[count] = strdup(entry->d_name))) count++;
-    closedir(stream);
-    qsort(names, count, sizeof(*names), compare_names);
-    char path[PATH_MAX];
+    char *names[MAX_NAMES], path[PATH_MAX];
+    size_t count = list_folder(dir, names, MAX_NAMES);
     for (size_t i = 0; i < count && list->count < limit; i++)
         if (join(path, dir, names[i]) && native_program(path) && !contains_program(list, path))
             add_program(list, root, source, path, build);
     for (size_t i = 0; i < count; i++) {
         struct stat st;
-        if (depth && list->count < limit && join(path, dir, names[i]) && !stat(path, &st) && S_ISDIR(st.st_mode))
+        if (depth && list->count < limit && !one_of(names[i], skipped) && join(path, dir, names[i]) &&
+            !stat(path, &st) && S_ISDIR(st.st_mode))
             add_programs(list, root, source, path, depth - 1, limit, build);
         free(names[i]);
     }
@@ -744,17 +751,15 @@ static void add_cargo(struct list *list, const char *root, const char *path, siz
     free(manifest);
     if (*package && !main_named && list->count < limit && has_file(dir, "src/main.rs"))
         add_cargo_program(list, root, dir, output, package);
-    char programs[PATH_MAX];
-    DIR *stream = *package && join(programs, dir, "src/bin") ? opendir(programs) : NULL;
-    struct dirent *entry;
-    while (stream && list->count < limit && (entry = readdir(stream))) {
+    char programs[PATH_MAX], *names[MAX_NAMES];
+    size_t count = *package && join(programs, dir, "src/bin") ? list_folder(programs, names, MAX_NAMES) : 0;
+    for (size_t i = 0; i < count; i++) {
         char inner[PATH_MAX];
-        if (*entry->d_name == '.' || snprintf(name, sizeof(name), "%s", entry->d_name) >= (int)sizeof(name)) continue;
-        if (has_suffix(name, ".rs")) name[strlen(name) - 3] = '\0';
-        else if (!join(inner, programs, name) || !has_file(inner, "main.rs")) continue;
-        add_cargo_program(list, root, dir, output, name);
+        if (has_suffix(names[i], ".rs")) names[i][strlen(names[i]) - 3] = '\0';
+        else if (!join(inner, programs, names[i]) || !has_file(inner, "main.rs")) *names[i] = '\0';
+        if (*names[i] && list->count < limit) add_cargo_program(list, root, dir, output, names[i]);
+        free(names[i]);
     }
-    if (stream) closedir(stream);
 }
 
 static void suggest_rust(struct list *list, const struct wsap_debug_context *context, const struct scan *scan)

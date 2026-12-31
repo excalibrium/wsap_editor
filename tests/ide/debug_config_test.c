@@ -177,7 +177,7 @@ static void test_compiled(void)
     assert(ends(first->cwd, "/go") && !first->build_count);
     done(first);
 
-    char targets[3 * PATH_MAX];
+    char targets[5 * PATH_MAX];
     put("meson", "src/app.c", "");
     snprintf(targets, sizeof(targets),
         "[{\"name\":\"other\",\"type\":\"executable\",\"filename\":[\"%s/meson/out/other\"],\"installed\":false},"
