@@ -16,13 +16,23 @@ static wchar_t *shell_command(const char *command)
     if (!n || n >= ARRAYSIZE(system)) return NULL;
     wchar_t *cmd = command && *command ? wsap_wide(command) : NULL;
     if (command && *command && !cmd) return NULL;
-    size_t capacity = n + (cmd ? wcslen(cmd) : 0) + 48;
+    size_t cmd_len = cmd ? wcslen(cmd) : 0;
+    if (cmd_len > 32768u - 48u || (size_t)n > 32768u - 48u - cmd_len) {
+        free(cmd);
+        return NULL;
+    }
+    size_t capacity = (size_t)n + cmd_len + 48u;
     wchar_t *line = malloc(capacity * sizeof(*line));
     if (line) {
         /* /E:ON guarantees %cd:~,% expansion even when the registry disables
          * Command Extensions; /V:OFF keeps '!' literal under registry overrides. */
-        if (cmd) swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /E:ON /V:OFF /S /C \"%ls\"", system, cmd);
-        else swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D", system);
+        int wrote = cmd
+            ? swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /E:ON /V:OFF /S /C \"%ls\"", system, cmd)
+            : swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D", system);
+        if (wrote < 0 || (size_t)wrote >= capacity) {
+            free(line);
+            line = NULL;
+        }
     }
     free(cmd);
     return line;
@@ -41,6 +51,7 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
     char *term_pair = malloc(length);
     size_t extra = 0;
     if (spec->extra_env) while (spec->extra_env[extra]) ++extra;
+    if (extra > SIZE_MAX - 2u) goto failed;
     const char **env = calloc(extra + 2, sizeof(*env));
     if ((!spec->argv && !line) || !term_pair || !env) goto failed;
     snprintf(term_pair, length, "TERM=%s", term);
@@ -88,7 +99,7 @@ int wsap_pty_resize(struct wsap_pty *pty, int cols, int rows, int cell_w, int ce
 {
     (void)cell_w;
     (void)cell_h;
-    if (!pty || !pty->console || cols <= 0 || rows <= 0) return -1;
+    if (!pty || pty->exited || !pty->console || cols <= 0 || rows <= 0) return -1;
     COORD size = {dimension(cols, 80), dimension(rows, 24)};
     return SUCCEEDED(ResizePseudoConsole(pty->console, size)) ? 0 : -1;
 }
@@ -104,9 +115,10 @@ ssize_t wsap_pty_read(struct wsap_pty *pty, char *buf, size_t cap)
 
 ssize_t wsap_pty_write(struct wsap_pty *pty, const char *data, size_t len)
 {
-    if (!pty || !pty->child.in || !data || pty->exited) return -1;
+    if (!pty || !pty->child.in || pty->exited || (!data && len > 0)) return -1;
+    if (!len) return 0;
     ssize_t n = wsap_pipe_write(pty->child.in, data, len);
-    return n < 0 && errno == EAGAIN ? 0 : n;
+    return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : n;
 }
 
 bool wsap_pty_poll_exit(struct wsap_pty *pty)
