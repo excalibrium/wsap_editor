@@ -339,6 +339,57 @@ static int ending_adapter(const char *start, const char *path)
     return 0;
 }
 
+/* Exercises framing across chunks: an invalid header, a burst, a split separator, and a split body. */
+static int framing_adapter(void)
+{
+    use((struct link){stdin, stdout});
+    serve_setup("launch", NULL);
+    char burst[8192];
+    int used = snprintf(burst, sizeof(burst), "Content-Length: 5abc\r\n\r\n");
+    assert(used > 0);
+    for (int i = 0; i < 32; i++) {
+        char body[128], frame[256];
+        int blen = snprintf(body, sizeof(body),
+            "{\"type\":\"event\",\"event\":\"output\",\"body\":{\"category\":\"console\",\"output\":\"burst %d\\n\"}}", i);
+        assert(blen > 0 && (size_t)blen < sizeof(body));
+        int flen = snprintf(frame, sizeof(frame), "Content-Length: %d\r\n\r\n%s", blen, body);
+        assert(flen > 0 && (size_t)flen < sizeof(frame));
+        assert((size_t)used + (size_t)flen < sizeof(burst));
+        memcpy(burst + used, frame, (size_t)flen);
+        used += flen;
+    }
+    assert(fwrite(burst, 1u, (size_t)used, stdout) == (size_t)used);
+    fflush(stdout);
+
+    const char *split = "{\"type\":\"event\",\"event\":\"output\",\"body\":{\"category\":\"console\",\"output\":\"split\\n\"}}";
+    char header[128];
+    int hlen = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", strlen(split));
+    assert(hlen > 0 && (size_t)hlen < sizeof(header));
+    /* The next chunk completes the separator with the last three bytes intact. */
+    assert(fwrite(header, 1u, (size_t)hlen - 1u, stdout) == (size_t)hlen - 1u);
+    fflush(stdout);
+    nanosleep(&(struct timespec){0, 50000000L}, NULL);
+    assert(fwrite(header + hlen - 1, 1u, 1u, stdout) == 1u);
+    assert(fwrite(split, 1u, strlen(split), stdout) == strlen(split));
+    fflush(stdout);
+
+    const char *partial = "{\"type\":\"event\",\"event\":\"output\",\"body\":{\"category\":\"console\",\"output\":\"partial body\\n\"}}";
+    int plen = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", strlen(partial));
+    assert(plen > 0 && (size_t)plen < sizeof(header));
+    assert(fwrite(header, 1u, (size_t)plen, stdout) == (size_t)plen);
+    assert(fwrite(partial, 1u, 10u, stdout) == 10u);
+    fflush(stdout);
+    nanosleep(&(struct timespec){0, 50000000L}, NULL);
+    assert(fwrite(partial + 10, 1u, strlen(partial) - 10u, stdout) == strlen(partial) - 10u);
+    fflush(stdout);
+
+    char *body;
+    assert(read_frame(from, &body, NULL));
+    assert(strstr(body, "\"command\":\"disconnect\""));
+    free(body);
+    return 0;
+}
+
 static int adapter(bool fail)
 {
     from = stdin;
@@ -612,6 +663,20 @@ static bool console_line(const wsap_dap_client *c, const char *text)
     return false;
 }
 
+static void framing_session(const char *self, const char *root, struct session *s)
+{
+    wsap_dap_client *c = s->dap;
+    char *args[] = {"--framing", NULL};
+    wsap_dap_config config = {
+        .label = "framing", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 2,
+        .program = "tool", .cwd = (char *)root,
+    };
+    assert(wsap_dap_launch(c, &config));
+    WAIT(console_line(c, "burst 0") && console_line(c, "burst 31") &&
+         console_line(c, "split") && console_line(c, "partial body"));
+    assert(wsap_dap_stop(c));
+}
+
 static void js_session(const char *self, const char *root, struct session *s)
 {
     wsap_dap_client *c = s->dap;
@@ -670,6 +735,7 @@ int main(int argc, char **argv)
         return listening_adapter("launch", "\"mode\":\"test\",\"extra\":[1],\"outputMode\":\"remote\",\"program\":\"tool\"");
     if (argc > 1 && !strcmp(argv[1], "--listen-attach"))
         return listening_adapter("attach", "\"processId\":12,\"mode\":\"local\"");
+    if (argc > 1 && !strcmp(argv[1], "--framing")) return framing_adapter();
     if (argc > 2 && !strcmp(argv[1], "--js")) {
         static const char *const expected[][2] = {
             {"npm", "\"runtimeExecutable\":\"npm\",\"cwd\":"},
@@ -744,6 +810,7 @@ int main(int argc, char **argv)
     assert(wsap_dap_exit_code(c) != 0 && console_has(c, "launch error"));
     child_sessions(self, sub, &s);
     listening_session(self, sub, &s);
+    framing_session(self, sub, &s);
     js_session(self, sub, &s);
     check_stop(self, sub, &s);
     const char *python = getenv("WSAP_TEST_PYTHON");

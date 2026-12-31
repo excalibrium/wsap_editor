@@ -65,6 +65,7 @@ typedef struct session {
     bool launch;
     int64_t next_seq;
     bytebuf in_buf;
+    size_t in_scan;
     bytebuf out_buf;
     size_t out_pos;
     bool initialized;
@@ -555,6 +556,7 @@ static void close_process(wsap_dap_client *c)
     s->in = &c->child.in;
     s->out = &c->child.out;
     s->in_buf.len = 0;
+    s->in_scan = 0;
     s->out_buf.len = 0;
     s->out_pos = 0;
     s->initialize_seq = 0;
@@ -1780,27 +1782,49 @@ static int read_session(wsap_dap_client *c, session *s, bool *open, int *error)
         }
     }
 
-    while (s->in_buf.len > 0 && !s->ended) {
-        const char *sep = find_header_sep(s->in_buf.data, s->in_buf.len);
+    size_t read_off = 0u;
+    while (read_off < s->in_buf.len && !s->ended) {
+        size_t avail = s->in_buf.len - read_off;
+        size_t start = read_off;
+        if (s->in_scan > read_off) {
+            size_t scanned = s->in_scan - read_off;
+            if (scanned > 3u)
+                start = s->in_scan - 3u;
+        }
+        const char *sep = find_header_sep(s->in_buf.data + start, s->in_buf.len - start);
         if (!sep) {
-            if (s->in_buf.len > 65536u) {
+            s->in_scan = s->in_buf.len;
+            if (avail > 65536u) {
                 session_failed(c, s, "Debugger message header too large");
                 *open = false;
             }
             break;
         }
-        size_t hdr_len = (size_t)(sep - s->in_buf.data);
+        size_t sep_off = (size_t)(sep - s->in_buf.data);
+        size_t hdr_len = sep_off - read_off;
+        if (hdr_len > 65536u) {
+            session_failed(c, s, "Debugger message header too large");
+            *open = false;
+            break;
+        }
         size_t content_len = 0;
-        if (!parse_content_length(s->in_buf.data, hdr_len, &content_len)) {
-            bb_consume(&s->in_buf, hdr_len + 4u);
+        if (!parse_content_length(s->in_buf.data + read_off, hdr_len, &content_len)) {
+            read_off = sep_off + 4u;
+            s->in_scan = read_off;
             continue;
         }
-        size_t body_avail = s->in_buf.len - (hdr_len + 4u);
+        size_t body_off = sep_off + 4u;
+        size_t body_avail = s->in_buf.len - body_off;
         if (body_avail < content_len)
             break;
-        dispatch_message(c, s, s->in_buf.data + hdr_len + 4u, content_len);
-        bb_consume(&s->in_buf, hdr_len + 4u + content_len);
+        dispatch_message(c, s, s->in_buf.data + body_off, content_len);
+        read_off = body_off + content_len;
+        s->in_scan = read_off;
         dispatched++;
+    }
+    if (read_off > 0u) {
+        bb_consume(&s->in_buf, read_off);
+        s->in_scan = s->in_scan >= read_off ? s->in_scan - read_off : 0u;
     }
     return dispatched;
 }
@@ -1835,6 +1859,7 @@ static int read_listener(wsap_dap_client *c, bool *open)
         long port = *colon == ':' ? strtol(colon + 1, &port_end, 10) : 0;
         c->port = (errno == 0 && port_end != colon + 1 && port > 0 && port <= UINT16_MAX) ? (int)port : 0;
         s->in_buf.len = 0;
+        s->in_scan = 0;
         if (!wsap_connect_loopback(c->port, strstr(address, "[::1]") != NULL, s->in, s->out) ||
             !send_initialize(c, s)) {
             *open = false;
