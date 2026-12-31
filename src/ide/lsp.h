@@ -140,6 +140,9 @@ typedef struct wsap_lsp_workspace_edit {
     size_t entry_count;
 } wsap_lsp_workspace_edit;
 
+/* Frees the entries and replacement text of an owned edit and resets it. */
+void wsap_lsp_workspace_edit_clear(wsap_lsp_workspace_edit *edit);
+
 /* One code action returned by textDocument/codeAction or organize imports. */
 typedef struct wsap_lsp_code_action_info {
     char *title;

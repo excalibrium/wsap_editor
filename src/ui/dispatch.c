@@ -529,23 +529,6 @@ static bool take_reply(wsap_ide *ide, command_origin *origin, const wsap_lsp_res
            origin_current(ide, *origin);
 }
 
-static void free_workspace_edit_copy(wsap_lsp_workspace_edit *we)
-{
-    if (!we) {
-        return;
-    }
-    for (size_t i = 0u; i < we->entry_count; i++) {
-        wsap_lsp_workspace_edit_entry *ent = &we->entries[i];
-        free(ent->uri);
-        for (size_t j = 0u; j < ent->edit_count; j++) {
-            free(ent->edits[j].new_text);
-        }
-        free(ent->edits);
-    }
-    free(we->entries);
-    memset(we, 0, sizeof(*we));
-}
-
 static bool clone_workspace_edit(const wsap_lsp_workspace_edit *src,
                                  wsap_lsp_workspace_edit *dst)
 {
@@ -563,13 +546,13 @@ static bool clone_workspace_edit(const wsap_lsp_workspace_edit *src,
         wsap_lsp_workspace_edit_entry *de = &dst->entries[i];
         de->uri = se->uri ? strdup(se->uri) : NULL;
         if (se->uri && !de->uri) {
-            free_workspace_edit_copy(dst);
+            wsap_lsp_workspace_edit_clear(dst);
             return false;
         }
         if (se->edit_count > 0u && se->edits) {
             de->edits = calloc(se->edit_count, sizeof(*de->edits));
             if (!de->edits) {
-                free_workspace_edit_copy(dst);
+                wsap_lsp_workspace_edit_clear(dst);
                 return false;
             }
             de->edit_count = se->edit_count;
@@ -578,7 +561,7 @@ static bool clone_workspace_edit(const wsap_lsp_workspace_edit *src,
                 if (se->edits[j].new_text) {
                     de->edits[j].new_text = strdup(se->edits[j].new_text);
                     if (!de->edits[j].new_text) {
-                        free_workspace_edit_copy(dst);
+                        wsap_lsp_workspace_edit_clear(dst);
                         return false;
                     }
                 }
@@ -594,7 +577,7 @@ static void clear_code_action_cache(dispatch_state *slot)
         return;
     }
     for (size_t i = 0u; i < slot->ca_count; i++) {
-        free_workspace_edit_copy(&slot->ca_edits[i]);
+        wsap_lsp_workspace_edit_clear(&slot->ca_edits[i]);
     }
     free(slot->ca_edits);
     slot->ca_edits = NULL;
@@ -715,7 +698,7 @@ static void popup_accept_cb(void *ud, enum wsap_popup_mode mode,
         } else {
             wsap_ide_show_toast(ide, "Code action has no workspace edit", NULL);
         }
-        free_workspace_edit_copy(&edit);
+        wsap_lsp_workspace_edit_clear(&edit);
         clear_code_action_cache(slot);
     }
 }

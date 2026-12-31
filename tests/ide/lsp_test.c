@@ -82,6 +82,8 @@ static int fake_lsp_server(int argc, char **argv)
         if (json_method_is(body, "initialize")) {
             long long id = json_request_id(body);
             char reply[512];
+            assert(strstr(body, "\"documentChanges\":true"));
+            assert(strstr(body, "\"refactor.extract\""));
             if (workspace) {
                 assert(strstr(body, "\"configuration\":true"));
                 assert(!strstr(body, "\"refreshSupport\":true"));
@@ -219,6 +221,24 @@ static int fake_lsp_server(int argc, char **argv)
                            : "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{\"signatures\":"
                              "[{\"label\":\"f()\",\"documentation\":%s}]}}",
                      json_request_id(body), MARKUP[index].json);
+            write_frame(stdout, reply);
+        } else if (json_method_is(body, "textDocument/rename")) {
+            static const char change[] = "{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+                "\"end\":{\"line\":0,\"character\":1}},\"newText\":\"x\"}";
+            char reply[2048];
+            const char *version = strstr(body, "\"old\"") ? "0" : "1";
+            const char *suffix = strstr(body, "\"delete\"") ?
+                ",{\"kind\":\"delete\",\"uri\":\"file:///project/b.c\"}" :
+                strstr(body, "\"broken\"") ?
+                ",{\"textDocument\":{\"uri\":\"file:///project/b.c\"},\"edits\":[{\"newText\":\"bad\"}]}" :
+                strstr(body, "\"binary\"") ?
+                ",{\"textDocument\":{\"uri\":\"file:///project/b\\u0000.c\"},\"edits\":[]}" : "";
+            int n = snprintf(reply, sizeof(reply),
+                "{\"jsonrpc\":\"2.0\",\"id\":%lld,\"result\":{"
+                "\"changes\":{\"file:///project/f.c\":[%s]},\"documentChanges\":["
+                "{\"textDocument\":{\"uri\":\"file:///project/f.c\",\"version\":%s},"
+                "\"edits\":[%s]}%s]}}", json_request_id(body), change, version, change, suffix);
+            assert(n > 0 && (size_t)n < sizeof(reply));
             write_frame(stdout, reply);
         } else if (json_method_is(body, "shutdown")) {
             long long id = json_request_id(body);
@@ -641,6 +661,46 @@ static void on_action(const wsap_lsp_response *resp, void *ud)
     res->calls++;
 }
 
+struct rename_result {
+    int calls;
+    bool valid;
+};
+
+static void on_rename(const wsap_lsp_response *resp, void *ud)
+{
+    struct rename_result *result = ud;
+    const wsap_lsp_workspace_edit *edit = &resp->workspace_edit;
+    if (result->valid) {
+        assert(!resp->has_error && edit->entry_count == 1);
+        assert(!strcmp(edit->entries[0].uri, "file:///project/f.c"));
+        assert(edit->entries[0].edit_count == 1);
+        assert(!strcmp(edit->entries[0].edits[0].new_text, "x"));
+    } else {
+        assert(resp->has_error && !edit->entry_count && !edit->entries);
+    }
+    ++result->calls;
+}
+
+static void test_rename_response(const char *self_exe, const char *root)
+{
+    wsap_lsp_client *client = NULL;
+    const char *args[] = {"--fake-lsp"};
+    assert(wsap_lsp_start(self_exe, args, 1, root, NULL, &client));
+    const char *uri = "file:///project/f.c";
+    const char *other = "file:///project/b.c";
+    assert(wsap_lsp_did_open(client, uri, "c", "a"));
+    assert(wsap_lsp_did_open(client, other, "c", "a"));
+    const char *names[] = {"valid", "old", "delete", "broken", "binary", "changed"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        struct rename_result result = {.valid = i == 0};
+        assert(wsap_lsp_rename(client, uri, (wsap_lsp_position){0}, names[i], on_rename, &result) > 0);
+        if (!strcmp(names[i], "changed")) assert(wsap_lsp_did_change(client, other, "b"));
+        pump_until(client, &result.calls);
+        assert(result.calls == 1);
+    }
+    wsap_lsp_destroy(client);
+}
+
 static void test_code_action_context(const char *self_exe, const char *root)
 {
     int reports = 0, init_calls = 0;
@@ -940,6 +1000,7 @@ int main(int argc, char **argv)
     test_workspace_diagnostics(self_exe, root);
     test_markup_contents(self_exe, root);
     test_code_action_context(self_exe, root);
+    test_rename_response(self_exe, root);
     test_watched_files(self_exe, root, change_log);
     test_temp_dir_remove(root);
     return 0;

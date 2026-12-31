@@ -93,6 +93,8 @@ struct wsap_lsp_client {
     char *root_uri;
     wsap_lsp_callbacks callbacks;
     int64_t next_id;
+    /* Unversioned rename replies can also name other open documents. */
+    int64_t valid_rename_from;
     bytebuf in_buf;
     bytebuf out_buf;
     size_t out_pos;
@@ -627,7 +629,16 @@ fail:
     return NULL;
 }
 
-static void free_workspace_edit(wsap_lsp_workspace_edit *we)
+static open_doc *doc_find(wsap_lsp_client *client, const char *uri)
+{
+    for (size_t i = 0; i < client->doc_count; i++) {
+        if (strcmp(client->docs[i].uri, uri) == 0)
+            return &client->docs[i];
+    }
+    return NULL;
+}
+
+void wsap_lsp_workspace_edit_clear(wsap_lsp_workspace_edit *we)
 {
     for (size_t i = 0; i < we->entry_count; i++) {
         free(we->entries[i].uri);
@@ -637,75 +648,75 @@ static void free_workspace_edit(wsap_lsp_workspace_edit *we)
     memset(we, 0, sizeof(*we));
 }
 
-static void parse_text_edits(yyjson_val *arr, wsap_lsp_text_edit **out,
-                             size_t *out_count)
+static bool parse_text_edits(yyjson_val *arr, wsap_lsp_text_edit **out, size_t *out_count)
 {
     *out = NULL;
     *out_count = 0;
-    if (!yyjson_is_arr(arr))
-        return;
+    if (!yyjson_is_arr(arr)) return false;
     size_t n = yyjson_arr_size(arr);
-    if (n == 0)
-        return;
+    if (!n) return true;
     wsap_lsp_text_edit *edits = calloc(n, sizeof(*edits));
-    if (!edits)
-        return;
-    size_t count = 0;
+    if (!edits) return false;
     size_t i, max;
-    yyjson_val *ev;
-    yyjson_arr_foreach(arr, i, max, ev) {
-        if (!yyjson_is_obj(ev))
-            continue;
-        edits[count].range = parse_range(yyjson_obj_get(ev, "range"));
-        edits[count].new_text = dup_json_str(yyjson_obj_get(ev, "newText"));
-        count++;
+    yyjson_val *value;
+    yyjson_arr_foreach(arr, i, max, value) {
+        if (!read_text_edit(value, &edits[i])) {
+            wsap_lsp_text_edits_free(edits, i);
+            return false;
+        }
     }
     *out = edits;
-    *out_count = count;
+    *out_count = n;
+    return true;
 }
 
-static void parse_workspace_edit(yyjson_val *v, wsap_lsp_workspace_edit *we)
+static bool add_document_edit(wsap_lsp_workspace_edit *we, yyjson_val *uri, yyjson_val *edits)
 {
-    memset(we, 0, sizeof(*we));
-    if (!yyjson_is_obj(v))
-        return;
+    const char *path = wsap_config_string(uri);
+    if (!path || !*path) return false;
+    wsap_lsp_workspace_edit_entry *entry = &we->entries[we->entry_count++];
+    entry->uri = dup_str(path);
+    return entry->uri && parse_text_edits(edits, &entry->edits, &entry->edit_count);
+}
 
-    yyjson_val *changes = yyjson_obj_get(v, "changes");
-    yyjson_val *doc_changes = yyjson_obj_get(v, "documentChanges");
-    size_t cap = (yyjson_is_obj(changes) ? yyjson_obj_size(changes) : 0) +
-                 (yyjson_is_arr(doc_changes) ? yyjson_arr_size(doc_changes) : 0);
-    if (cap == 0)
-        return;
-    we->entries = calloc(cap, sizeof(*we->entries));
-    if (!we->entries)
-        return;
-
-    if (yyjson_is_obj(changes)) {
-        yyjson_obj_iter it;
-        yyjson_obj_iter_init(changes, &it);
-        yyjson_val *k;
-        while ((k = yyjson_obj_iter_next(&it)) != NULL) {
-            yyjson_val *edits = yyjson_obj_iter_get_val(k);
-            wsap_lsp_workspace_edit_entry *e = &we->entries[we->entry_count++];
-            e->uri = dup_str(yyjson_get_str(k));
-            parse_text_edits(edits, &e->edits, &e->edit_count);
-        }
-    }
-    if (yyjson_is_arr(doc_changes)) {
+static bool parse_workspace_edit(wsap_lsp_client *client, yyjson_val *value, wsap_lsp_workspace_edit *we)
+{
+    if (!yyjson_is_obj(value)) return false;
+    yyjson_val *changes = yyjson_obj_get(value, "changes");
+    yyjson_val *documents = yyjson_obj_get(value, "documentChanges");
+    if (documents ? !yyjson_is_arr(documents) : changes && !yyjson_is_obj(changes)) return false;
+    /* Versioned edits take precedence. Applying both representations can
+     * duplicate insertions. Never keep a subset of a malformed workspace edit. */
+    size_t count = documents ? yyjson_arr_size(documents) : yyjson_obj_size(changes);
+    if (!count) return true;
+    we->entries = calloc(count, sizeof(*we->entries));
+    if (!we->entries) return false;
+    if (documents) {
         size_t i, max;
         yyjson_val *dc;
-        yyjson_arr_foreach(doc_changes, i, max, dc) {
-            if (!yyjson_is_obj(dc))
-                continue;
+        yyjson_arr_foreach(documents, i, max, dc) {
             yyjson_val *td = yyjson_obj_get(dc, "textDocument");
-            yyjson_val *edits = yyjson_obj_get(dc, "edits");
-            if (!yyjson_is_obj(td) || !yyjson_is_arr(edits))
-                continue;
-            wsap_lsp_workspace_edit_entry *e = &we->entries[we->entry_count++];
-            e->uri = dup_json_str(yyjson_obj_get(td, "uri"));
-            parse_text_edits(edits, &e->edits, &e->edit_count);
+            yyjson_val *uri = yyjson_obj_get(td, "uri");
+            yyjson_val *version = yyjson_obj_get(td, "version");
+            const char *name = wsap_config_string(uri);
+            if (!name || yyjson_obj_get(dc, "kind")) goto fail;
+            if (version && !yyjson_is_null(version)) {
+                const open_doc *open = doc_find(client, name);
+                if (!open || !yyjson_is_int(version) || yyjson_get_sint(version) != open->version)
+                    goto fail;
+            }
+            if (!add_document_edit(we, uri, yyjson_obj_get(dc, "edits"))) goto fail;
         }
+    } else {
+        size_t i, max;
+        yyjson_val *key, *edits;
+        yyjson_obj_foreach(changes, i, max, key, edits)
+            if (!add_document_edit(we, key, edits)) goto fail;
     }
+    return true;
+fail:
+    wsap_lsp_workspace_edit_clear(we);
+    return false;
 }
 
 static bool parse_location_value(yyjson_val *el, wsap_lsp_location *loc)
@@ -851,11 +862,11 @@ static void free_response(wsap_lsp_response *r)
     }
     free(r->signature_help.signatures);
     free(r->prepare_rename_placeholder);
-    free_workspace_edit(&r->workspace_edit);
+    wsap_lsp_workspace_edit_clear(&r->workspace_edit);
     for (size_t i = 0; i < r->code_action_count; i++) {
         free(r->code_actions[i].title);
         free(r->code_actions[i].kind);
-        free_workspace_edit(&r->code_actions[i].edit);
+        wsap_lsp_workspace_edit_clear(&r->code_actions[i].edit);
     }
     free(r->code_actions);
     wsap_lsp_text_edits_free(r->edits, r->edit_count);
@@ -882,7 +893,7 @@ static void free_response(wsap_lsp_response *r)
     free(r->folding_ranges);
 }
 
-static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
+static void populate_response(wsap_lsp_client *client, wsap_lsp_response *resp, yyjson_val *res)
 {
     if (!res || yyjson_is_null(res))
         return;
@@ -968,7 +979,10 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
         }
         break;
     case WSAP_LSP_REQ_RENAME:
-        parse_workspace_edit(res, &resp->workspace_edit);
+        if (resp->id < client->valid_rename_from || !parse_workspace_edit(client, res, &resp->workspace_edit)) {
+            resp->has_error = true;
+            resp->error_message = dup_str("Rename is stale or includes unsupported changes");
+        }
         break;
     case WSAP_LSP_REQ_CODE_ACTION:
     case WSAP_LSP_REQ_ORGANIZE_IMPORTS:
@@ -981,17 +995,20 @@ static void populate_response(wsap_lsp_response *resp, yyjson_val *res)
                 yyjson_arr_foreach(res, i, max, av) {
                     if (!yyjson_is_obj(av))
                         continue;
-                    wsap_lsp_code_action_info *ca = &resp->code_actions[resp->code_action_count++];
+                    wsap_lsp_code_action_info *ca = &resp->code_actions[resp->code_action_count];
+                    yyjson_val *edit = yyjson_obj_get(av, "edit");
+                    if (yyjson_obj_get(av, "disabled") ||
+                        (edit && !parse_workspace_edit(client, edit, &ca->edit))) continue;
                     ca->title = dup_json_str(yyjson_obj_get(av, "title"));
                     ca->kind = dup_json_str(yyjson_obj_get(av, "kind"));
-                    parse_workspace_edit(yyjson_obj_get(av, "edit"), &ca->edit);
+                    ++resp->code_action_count;
                 }
             }
         }
         break;
     case WSAP_LSP_REQ_FORMATTING:
     case WSAP_LSP_REQ_RANGE_FORMATTING:
-        parse_text_edits(res, &resp->edits, &resp->edit_count);
+        resp->has_error = !parse_text_edits(res, &resp->edits, &resp->edit_count);
         break;
     case WSAP_LSP_REQ_DOCUMENT_SYMBOL:
     case WSAP_LSP_REQ_WORKSPACE_SYMBOL: {
@@ -1154,15 +1171,6 @@ static void parse_initialize_capabilities(wsap_lsp_client *client,
     } else {
         client->prepare_rename_supported = false;
     }
-}
-
-static open_doc *doc_find(wsap_lsp_client *client, const char *uri)
-{
-    for (size_t i = 0; i < client->doc_count; i++) {
-        if (strcmp(client->docs[i].uri, uri) == 0)
-            return &client->docs[i];
-    }
-    return NULL;
 }
 
 #define FILE_WATCH_METHOD "workspace/didChangeWatchedFiles"
@@ -1550,7 +1558,7 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
                     resp.completions = completion_list(doc, res, &resp.completion_count);
                     if (resp.completions) doc = NULL;
                 } else {
-                    populate_response(&resp, res);
+                    populate_response(client, &resp, res);
                 }
             }
             if (req.kind == WSAP_LSP_REQ_WORKSPACE_DIAGNOSTIC) {
@@ -1900,6 +1908,7 @@ int wsap_lsp_poll(wsap_lsp_client *client)
 static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,
                                int32_t version)
 {
+    client->valid_rename_from = client->next_id;
     open_doc *existing = doc_find(client, uri);
     if (existing) {
         existing->version = version;
@@ -1974,6 +1983,7 @@ static void advance_utf16_pos(const char *s, size_t len,
 
 static int32_t doc_bump_version(wsap_lsp_client *client, const char *uri)
 {
+    client->valid_rename_from = client->next_id;
     open_doc *d = doc_find(client, uri);
     if (d) {
         yyjson_doc_free(d->diagnostics);
@@ -1989,6 +1999,7 @@ static void doc_remove(wsap_lsp_client *client, const char *uri)
 {
     for (size_t i = 0; i < client->doc_count; i++) {
         if (strcmp(client->docs[i].uri, uri) == 0) {
+            client->valid_rename_from = client->next_id;
             free(client->docs[i].uri);
             free(client->docs[i].text);
             yyjson_doc_free(client->docs[i].diagnostics);
@@ -2056,6 +2067,7 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_val *kinds = yyjson_mut_arr(mdoc);
     yyjson_mut_arr_add_str(mdoc, kinds, "quickfix");
     yyjson_mut_arr_add_str(mdoc, kinds, "refactor");
+    yyjson_mut_arr_add_str(mdoc, kinds, "refactor.extract");
     yyjson_mut_arr_add_str(mdoc, kinds, "source");
     yyjson_mut_val *ck = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_val(mdoc, ck, "valueSet", kinds);
@@ -2071,6 +2083,9 @@ int64_t wsap_lsp_initialize(wsap_lsp_client *client, wsap_lsp_response_cb cb,
     yyjson_mut_obj_add_bool(mdoc, files, "dynamicRegistration", true);
     yyjson_mut_val *workspace = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_val(mdoc, workspace, "didChangeWatchedFiles", files);
+    yyjson_mut_val *workspace_edit = yyjson_mut_obj(mdoc);
+    yyjson_mut_obj_add_bool(mdoc, workspace_edit, "documentChanges", true);
+    yyjson_mut_obj_add_val(mdoc, workspace, "workspaceEdit", workspace_edit);
     /* Advertising diagnostics.refreshSupport suppresses ty publications after
      * a dependency changes. Open documents use publications even when the user
      * has disabled project checks. */
