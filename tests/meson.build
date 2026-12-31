@@ -43,6 +43,7 @@ ide_test_src = files(
     'ide/icon_pack_test.c',
     'ide/keymap_test.c',
     'ide/lsp_test.c',
+    'ide/problems_test.c',
     'ide/project_test.c',
     'ide/rich_text_test.c',
     'ide/search_test.c',

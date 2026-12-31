@@ -8,6 +8,7 @@ ide_src = files(
     'keymap.c',
     'lsp.c',
     'lsp_config.c',
+    'problems.c',
     'project.c',
     'rich_text.c',
     'search.c',
