@@ -204,23 +204,39 @@ static int reloader(void)
     return 0;
 }
 
-/* Reports a port on the standard output and serves DAP there, like Delve does. */
-static int listening_adapter(const char *start, const char *expected)
+/* Returns a listening socket and its port. */
+static intptr_t listen_locally(int *port)
 {
     intptr_t listener = new_listener();
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    assert(listener >= 0 && !bind(listener, (struct sockaddr *)&address, sizeof(address)) && !listen(listener, 1));
+    assert(listener >= 0 && !bind(listener, (struct sockaddr *)&address, sizeof(address)) && !listen(listener, 4));
     socklen_t size = sizeof(address);
     assert(!getsockname(listener, (struct sockaddr *)&address, &size));
+    *port = ntohs(address.sin_port);
+    return listener;
+}
+
+static struct link accept_link(intptr_t listener)
+{
+    int fd = accept_fd(listener);
+    assert(fd >= 0);
+    struct link link = {fdopen(fd, "rb"), fdopen(dup(fd), "wb")};
+    assert(link.from && link.to);
+    return link;
+}
+
+/* Reports a port on the standard output and serves DAP there, like Delve does. */
+static int listening_adapter(const char *start, const char *expected)
+{
+    int port;
+    intptr_t listener = listen_locally(&port);
     /* The message arrives in two parts. */
     printf("starting\nserver listening at: 127.0");
     fflush(stdout);
     nanosleep(&(struct timespec){0, 20000000L}, NULL);
-    printf(".0.1:%d\n", ntohs(address.sin_port));
+    printf(".0.1:%d\n", port);
     fflush(stdout);
-    int fd = accept_fd(listener);
-    assert(fd >= 0);
-    use((struct link){fdopen(fd, "rb"), fdopen(dup(fd), "wb")});
+    use(accept_link(listener));
     serve_setup(start, expected);
     printf("program output\n");
     fflush(stdout);
@@ -231,6 +247,79 @@ static int listening_adapter(const char *start, const char *expected)
     /* The process ends only after the client asks for it. */
     reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
     return 0;
+}
+
+/* Asks the client to debug a process over another connection to the same port, like js-debug does. */
+static struct link add_target(struct link parent, intptr_t listener, const char *id)
+{
+    char text[256], *body;
+    snprintf(text, sizeof(text), "{\"seq\":90,\"type\":\"request\",\"command\":\"startDebugging\",\"arguments\":"
+             "{\"request\":\"launch\",\"configuration\":{\"type\":\"pwa-node\",\"__pendingTargetId\":\"%s\"}}}", id);
+    write_frame(parent.to, text);
+    struct link child = accept_link(listener);
+    assert(read_frame(parent.from, &body, NULL));
+    assert(strstr(body, "\"request_seq\":90,") && strstr(body, "\"success\":true"));
+    free(body);
+    use(child);
+    snprintf(text, sizeof(text), "\"__pendingTargetId\":\"%s\"", id);
+    serve_setup("launch", text);
+    return child;
+}
+
+static void output(struct link link, const char *category, const char *text)
+{
+    char body[512];
+    use(link);
+    snprintf(body, sizeof(body), "{\"category\":\"%s\",\"output\":\"%s\"}", category, text);
+    event("output", body);
+}
+
+/* A server that keeps running after its sessions, like the one of js-debug. The client stops the
+ * program if stops is true. Otherwise, the program ends on its own. */
+static int js_adapter(const char *expected, bool stops)
+{
+    int port;
+    intptr_t listener = listen_locally(&port);
+    printf("Debug server listening at 127.0.0.1:%d\n", port);
+    fflush(stdout);
+    struct link main = accept_link(listener);
+    use(main);
+    serve_setup("launch", expected);
+    struct link parent = add_target(main, listener, "a"), child = add_target(parent, listener, "b");
+    output(main, "stderr", "Debugger attached.\\n\\u001b[1mbo\\u001b[22mld\\nfirst ");
+    output(main, "stderr", "line\\r\\n\\nWaiting for the debugger to disconnect...\\nlast");
+    output(main, "stdout", "10%\\r100%\\n");
+    use(child);
+    stop_at(0, "script");
+    if (!stops) {
+        reply(request("continue", "\"threadId\":0"), "continue", "{}");
+        /* Each session waits for its own request before the server can finish. */
+        event("terminated", "{}");
+        reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+        use(parent);
+        event("terminated", "{}");
+        reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+        use(main);
+        event("terminated", "{}");
+        reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+    } else {
+        use(main);
+        int stop = request("disconnect", "\"terminateDebuggee\":true");
+        use(child);
+        event("terminated", "{}");
+        reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+        use(parent);
+        event("terminated", "{}");
+        reply(request("disconnect", "\"terminateDebuggee\":false"), "disconnect", "{}");
+        use(main);
+        reply(stop, "disconnect", "{}");
+        /* The program ends only with the last request. */
+        test_write_string("stopped.txt", "yes");
+    }
+    fclose(main.from);
+    fclose(main.to);
+    nanosleep(&(struct timespec){30, 0}, NULL);
+    return 1;
 }
 
 /* Copies the request that ends the session to path. */
@@ -471,7 +560,7 @@ static void listening_session(const char *self, const char *root, struct session
     wsap_dap_client *c = s->dap;
     char *args[] = {"--listen"}, *attach[] = {"--listen-attach"};
     wsap_dap_config config = {
-        .label = "tool", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 1, .listens = true,
+        .label = "tool", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 1, .kind = WSAP_DAP_DELVE,
         .program = "tool", .cwd = (char *)root, .options = "{\"mode\":\"test\",\"extra\":[1]}",
     };
     for (int run = 0; run < 2; run++) {
@@ -499,6 +588,48 @@ static void listening_session(const char *self, const char *root, struct session
     assert(wsap_dap_get_state(c) == WSAP_DAP_EXITED && wsap_dap_exit_code(c));
 }
 
+static bool console_line(const wsap_dap_client *c, const char *text)
+{
+    for (size_t i = 0; i < wsap_dap_console_count(c); i++)
+        if (!strcmp(wsap_dap_console_get(c, i), text)) return true;
+    return false;
+}
+
+static void js_session(const char *self, const char *root, struct session *s)
+{
+    wsap_dap_client *c = s->dap;
+    char *args[] = {"--js", "npm"}, *script[] = {"run", "dev"}, stopped[PATH_MAX];
+    test_path_join(stopped, sizeof(stopped), root, "stopped.txt");
+    wsap_dap_config config = {
+        .label = "js", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 2, .kind = WSAP_DAP_JS,
+        .program = "npm", .args = script, .arg_count = 2, .cwd = (char *)root,
+    };
+    for (int run = 0; run < 3; run++) {
+        assert(wsap_dap_launch(c, &config));
+        WAIT(shows(c, "script"));
+        assert(wsap_dap_stopped_thread_id(c) == 0);
+        /* The output uses another connection than the stop, so it can arrive later. */
+        WAIT(console_line(c, "100%"));
+        assert(console_line(c, "bold") && console_line(c, "first line") && console_line(c, "last") && console_line(c, ""));
+        assert(!console_has(c, "Debugger attached") && !console_has(c, "Waiting for the debugger"));
+        if (run == 2) {
+            struct stat st;
+            assert(stat(stopped, &st));
+            assert(wsap_dap_stop(c) && wsap_dap_get_state(c) == WSAP_DAP_EXITED && !stat(stopped, &st));
+        } else {
+            assert(wsap_dap_continue(c));
+            WAIT(wsap_dap_get_state(c) == WSAP_DAP_EXITED);
+            wait_for_end(c);
+        }
+        assert(wsap_dap_exit_code(c) == WSAP_DAP_EXIT_UNKNOWN);
+        args[1] = run ? "stop" : "deno";
+        config.program = "main.ts";
+        config.arg_count = 0;
+        config.options = run ? NULL : "{\"type\":\"node\",\"runtimeExecutable\":\"/bin/deno\","
+                                      "\"runtimeArgs\":[\"test\",\"-A\"],\"outputCapture\":\"console\"}";
+    }
+}
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -514,6 +645,12 @@ int main(int argc, char **argv)
         return listening_adapter("launch", "\"mode\":\"test\",\"extra\":[1],\"outputMode\":\"remote\",\"program\":\"tool\"");
     if (argc > 1 && !strcmp(argv[1], "--listen-attach"))
         return listening_adapter("attach", "\"processId\":12,\"mode\":\"local\"");
+    if (argc > 2 && !strcmp(argv[1], "--js")) {
+        bool npm = !strcmp(argv[2], "npm"), deno = !strcmp(argv[2], "deno");
+        return js_adapter(npm ? "\"runtimeExecutable\":\"npm\",\"cwd\":" :
+                          deno ? "\"runtimeArgs\":[\"test\",\"--inspect-wait=127.0.0.1:" :
+                          "\"outputCapture\":\"std\",\"program\":\"main.ts\"", !npm && !deno);
+    }
     if (argc > 1) return adapter(!strcmp(argv[1], "--fail"));
     char root[PATH_MAX], sub[PATH_MAX], path[PATH_MAX], self[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "dap");
@@ -546,6 +683,7 @@ int main(int argc, char **argv)
     assert(wsap_dap_exit_code(c) != 0 && console_has(c, "launch error"));
     child_sessions(self, sub, &s);
     listening_session(self, sub, &s);
+    js_session(self, sub, &s);
     check_stop(self, sub, &s);
     const char *python = getenv("WSAP_TEST_PYTHON");
     if (python && *python) real_session(python, sub, &s);

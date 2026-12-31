@@ -6,6 +6,7 @@
 
 #include "ide/debug_config.h"
 #include "ide/config_file.h"
+#include "ide/js_debug.h"
 #include "platform/path.h"
 #include "platform/program.h"
 
@@ -40,7 +41,7 @@ struct list {
 };
 
 /* A file or folder that shows how to start something. */
-enum marker_kind { DJANGO, PYTHON_SOURCE, CARGO, GO_SOURCE, MESON, CMAKE, MAKE, ZIG, SWIFT };
+enum marker_kind { DJANGO, PYTHON_SOURCE, CARGO, GO_SOURCE, MESON, CMAKE, MAKE, ZIG, SWIFT, JS_PACKAGE };
 
 struct marker {
     enum marker_kind kind;
@@ -294,7 +295,7 @@ static void search(const char *root, struct scan *scan)
     };
     static const struct { const char *name; enum marker_kind kind; } markers[] = {
         {"manage.py", DJANGO}, {"Cargo.toml", CARGO}, {"main.go", GO_SOURCE}, {"CMakeCache.txt", CMAKE},
-        {"Makefile", MAKE}, {"makefile", MAKE}, {"build.zig", ZIG}, {"Package.swift", SWIFT},
+        {"Makefile", MAKE}, {"makefile", MAKE}, {"build.zig", ZIG}, {"Package.swift", SWIFT}, {"package.json", JS_PACKAGE},
     };
     struct { char *path; size_t depth; } *queue = calloc(MAX_FOLDERS, sizeof(*queue));
     size_t first = 0, last = 0, entries = 0;
@@ -320,7 +321,8 @@ static void search(const char *root, struct scan *scan)
             for (size_t i = 0; i < sizeof(markers) / sizeof(*markers); i++) {
                 if (strcmp(name, markers[i].name)) continue;
                 known = true;
-                bool folder = markers[i].kind != DJANGO && markers[i].kind != CARGO && markers[i].kind != GO_SOURCE;
+                bool folder = markers[i].kind != DJANGO && markers[i].kind != CARGO && markers[i].kind != GO_SOURCE &&
+                              markers[i].kind != JS_PACKAGE;
                 add_marker(scan, markers[i].kind, depth, folder ? dir : path);
                 if (markers[i].kind == CMAKE) generated = true;
             }
@@ -538,6 +540,542 @@ static void suggest_python(struct list *list, const struct wsap_debug_context *c
         if (!has_file(project, *suite)) continue;
         add_pytest(list, context->root, project, "");
         break;
+    }
+}
+
+/* --- JavaScript and TypeScript --- */
+
+/* A package.json file with its folder. */
+struct package {
+    char dir[PATH_MAX];
+    yyjson_doc *doc;
+    yyjson_val *scripts;
+};
+
+static yyjson_doc *read_json(const char *path)
+{
+    char *text = read_text(path, MAX_SOURCE * 16);
+    yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    free(text);
+    return doc;
+}
+
+/* Reads the closest package.json above path. Without one, commands run in root. */
+static struct package open_package(const char *root, const char *path)
+{
+    struct package package = {0};
+    char file[PATH_MAX];
+    snprintf(package.dir, sizeof(package.dir), "%s", path);
+    while (go_up(package.dir) && inside(root, package.dir)) {
+        if (!has_file(package.dir, "package.json")) continue;
+        package.doc = join(file, package.dir, "package.json") ? read_json(file) : NULL;
+        package.scripts = yyjson_obj_get(yyjson_doc_get_root(package.doc), "scripts");
+        return package;
+    }
+    snprintf(package.dir, sizeof(package.dir), "%s", root);
+    return package;
+}
+
+/* Finds a file of an installed package as Node.js does: in node_modules beside dir and above. */
+static bool find_module(const char *dir, const char *name, char out[PATH_MAX])
+{
+    char folder[PATH_MAX], relative_path[PATH_MAX];
+    snprintf(folder, sizeof(folder), "%s", dir);
+    if (!join(relative_path, "node_modules", name)) return false;
+    do {
+        if (has_file(folder, relative_path)) return join(out, folder, relative_path);
+    } while (go_up(folder));
+    return false;
+}
+
+/* Returns true if dir or a folder between it and root contains one of the files. */
+static bool project_has(const char *root, const char *dir, const char *const *files)
+{
+    char folder[PATH_MAX];
+    snprintf(folder, sizeof(folder), "%s", dir);
+    do {
+        for (const char *const *file = files; *file; file++)
+            if (has_file(folder, *file)) return true;
+    } while (go_up(folder) && inside(root, folder));
+    return false;
+}
+
+static bool depends_on(const struct package *package, const char *name)
+{
+    yyjson_val *root = yyjson_doc_get_root(package->doc);
+    return yyjson_obj_get(yyjson_obj_get(root, "dependencies"), name) ||
+           yyjson_obj_get(yyjson_obj_get(root, "devDependencies"), name);
+}
+
+static const char *package_manager(const char *root, const struct package *package)
+{
+    static const struct { const char *name; const char *files[3]; } managers[] = {
+        {"pnpm", {"pnpm-lock.yaml"}}, {"yarn", {"yarn.lock"}}, {"bun", {"bun.lock", "bun.lockb"}},
+        {"npm", {"package-lock.json"}},
+    };
+    const char *chosen = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(package->doc), "packageManager"));
+    for (size_t i = 0; chosen && i < sizeof(managers) / sizeof(*managers); i++) {
+        size_t length = strlen(managers[i].name);
+        if (!strncmp(chosen, managers[i].name, length) && (!chosen[length] || chosen[length] == '@'))
+            return managers[i].name;
+    }
+    for (size_t i = 0; i < sizeof(managers) / sizeof(*managers); i++)
+        if (project_has(root, package->dir, managers[i].files)) return managers[i].name;
+    return "npm";
+}
+
+/* Adds a launch for js-debug. text is a JSON object of options, or NULL for a Node.js program. */
+static wsap_dap_config *add_js(struct list *list, const char *source, const char *dir, const char *text,
+                               const char *label)
+{
+    wsap_dap_config *config = add(list, "JavaScript", source, dir, "%s", label);
+    set_text(list, &config->options, text ? text : "{\"type\":\"pwa-node\"}");
+    return config;
+}
+
+/* A test or a group of tests with the names around it, such as "math adds". */
+struct js_test {
+    char label[512];
+    char pattern[1024]; /* Regular expressions for the names, separated by line breaks. */
+    uint32_t line;      /* Zero-based. */
+    bool suite;
+};
+
+/* Returns the end of a placeholder such as %s, $name, or ${value} at i, or i if there is none.
+ * Table tests and templates replace them when the test runs. */
+static size_t placeholder_end(const char *text, size_t length, size_t i, char quote)
+{
+    size_t end = i + 1;
+    if (text[i] == '%') return end < length && strchr("sdifjoOpc#$%", text[end]) ? end + 1 : i;
+    if (text[i] != '$' || end >= length) return i;
+    if (quote == '`' && text[end] == '{') {
+        while (end < length && text[end] != '}') end++;
+        return end < length ? end + 1 : end;
+    }
+    if (!isalpha((unsigned char)text[end]) && text[end] != '#') return i;
+    while (end < length && (isalnum((unsigned char)text[end]) || strchr("_.#", text[end]))) end++;
+    return end;
+}
+
+/* Appends the name of one call to test. Returns false if it does not fit. */
+static bool add_test_name(struct js_test *test, const char *text, size_t length, char quote)
+{
+    static const char mark[] = "…";
+    size_t label = strlen(test->label), pattern = strlen(test->pattern);
+    if (label + length * (sizeof(mark) - 1) + 2 > sizeof(test->label) ||
+        pattern + 2 * length + 2 > sizeof(test->pattern)) return false;
+    if (label) {
+        test->label[label++] = ' ';
+        test->pattern[pattern++] = '\n';
+    }
+    for (size_t i = 0; i < length;) {
+        size_t end = placeholder_end(text, length, i, quote);
+        if (end > i) {
+            memcpy(test->label + label, mark, sizeof(mark) - 1);
+            memcpy(test->pattern + pattern, ".*", 2);
+            label += sizeof(mark) - 1;
+            pattern += 2;
+            i = end;
+            continue;
+        }
+        if (text[i] == '\\' && i + 1 < length) i++;
+        if (strchr("\\^$.*+?()[]{}|/", text[i])) test->pattern[pattern++] = '\\';
+        test->label[label++] = test->pattern[pattern++] = text[i++];
+    }
+    test->label[label] = test->pattern[pattern] = '\0';
+    return true;
+}
+
+/* Skips a string, a template, a comment, or a regular expression at p. previous is the last
+ * character of code before it. Returns p if none of these starts there. */
+static const char *skip_literal(const char *p, char previous)
+{
+    if (*p == '/' && p[1] == '/') return p + strcspn(p, "\n");
+    if (*p == '/' && p[1] == '*') {
+        const char *end = strstr(p + 2, "*/");
+        return end ? end + 2 : p + strlen(p);
+    }
+    bool expression = *p == '/' && (!previous || strchr("(,=:[!&|?{};+", previous));
+    if (!strchr("\"'`", *p) && !expression) return p;
+    char quote = *p;
+    bool set = false;
+    const char *q = p + 1;
+    for (; *q && (*q != quote || set); q++) {
+        if (*q == '\\' && q[1]) q++;
+        else if (*q == '\n' && quote != '`') return expression ? p : q;
+        else if (expression && (*q == '[' || *q == ']')) set = *q == '[';
+    }
+    return *q ? q + 1 : q;
+}
+
+static bool word_character(char c)
+{
+    return isalnum((unsigned char)c) || c == '_' || c == '$';
+}
+
+/* Skips the parentheses that start at p with everything between them. */
+static const char *skip_parentheses(const char *p)
+{
+    int depth = 0;
+    char previous = 0;
+    do {
+        const char *next = skip_literal(p, previous);
+        if (next != p) {
+            if (*p != '/' || (p[1] != '/' && p[1] != '*')) previous = '"';
+            p = next;
+            continue;
+        }
+        depth += (*p == '(') - (*p == ')');
+        if (!isspace((unsigned char)*p)) previous = *p;
+        p++;
+    } while (*p && depth);
+    return p;
+}
+
+/* Reads the start of a call such as describe("name", it.each(table)("name", or test.only(`name`,
+ * at p. Returns its opening parenthesis, or NULL. */
+static const char *test_call(const char *p, bool *suite)
+{
+    static const char *const names[] = {"describe", "suite", "context", "it", "test", "specify"};
+    /* Playwright adds its hooks and steps to the function test. */
+    static const char *const others[] = {"beforeAll", "beforeEach", "afterAll", "afterEach", "use", "step", "extend", NULL};
+    char word[32];
+    size_t length = identifier(p, word, sizeof(word)), i = 0;
+    while (i < sizeof(names) / sizeof(*names) && strcmp(word, names[i])) i++;
+    if (!length || i == sizeof(names) / sizeof(*names)) return NULL;
+    *suite = i < 3;
+    p += length;
+    while (*p == '.' && (length = identifier(p + 1, word, sizeof(word)))) {
+        if (one_of(word, others)) return NULL;
+        if (!strcmp(word, "describe")) *suite = true;
+        p += length + 1;
+        if (strcmp(word, "each") && strcmp(word, "for") && strcmp(word, "skipIf") && strcmp(word, "runIf")) continue;
+        p += strspn(p, " \t\r\n");
+        p = *p == '`' ? skip_literal(p, '(') : *p == '(' ? skip_parentheses(p) : p;
+    }
+    p += strspn(p, " \t\r\n");
+    return *p == '(' ? p : NULL;
+}
+
+/* Finds the innermost test or group of tests that contains line. */
+static bool js_test_at(const char *text, uint32_t line, struct js_test *test)
+{
+    struct { const char *start, *name; size_t length; int depth; bool suite; } calls[16];
+    size_t count = 0;
+    const char *target = text;
+    for (uint32_t i = 0; i < line && *target; i++) target = next_line(target);
+    const char *end = target + strcspn(target, "\n");
+    int depth = 0;
+    char previous = 0;
+    bool found = false;
+    for (const char *p = text; *p && !found && (p <= end || (count && calls[0].start <= end));) {
+        const char *next = skip_literal(p, previous);
+        if (next != p) {
+            if (*p != '/' || (p[1] != '/' && p[1] != '*')) previous = '"';
+            p = next;
+            continue;
+        }
+        bool suite, word = word_character(*p) && (p == text || !word_character(p[-1]));
+        const char *open = word && previous != '.' ? test_call(p, &suite) : NULL;
+        if (open) {
+            const char *name = open + 1 + strspn(open + 1, " \t\r\n"), *after = skip_literal(name, '(');
+            if (strchr("\"'`", *name) && after > name + 1 && count < sizeof(calls) / sizeof(*calls)) {
+                calls[count].start = p;
+                calls[count].name = name;
+                calls[count].length = (size_t)(after - name) - 2;
+                calls[count].depth = depth;
+                calls[count++].suite = suite;
+            }
+            depth++;
+            p = open + 1;
+            previous = '(';
+            continue;
+        }
+        if (*p == '(') depth++;
+        if (*p == ')') depth--;
+        /* An inner call ends first, so the first one that covers the line is the innermost. */
+        if (*p == ')' && count && calls[count - 1].depth >= depth) {
+            found = p >= target && calls[count - 1].start <= end;
+            if (!found) count--;
+        }
+        if (!isspace((unsigned char)*p)) previous = *p;
+        p++;
+    }
+    /* Unfinished code can lack the end of a call. */
+    while (!found && count && calls[count - 1].start > end) count--;
+    if (!count) return false;
+    *test = (struct js_test){.suite = calls[count - 1].suite};
+    for (size_t i = 0; i < count; i++)
+        if (!add_test_name(test, calls[i].name + 1, calls[i].length, *calls[i].name)) return false;
+    for (const char *p = text; p < calls[count - 1].start; p++) test->line += *p == '\n';
+    return true;
+}
+
+enum js_runner { NO_RUNNER, NODE_TEST, VITEST, JEST, MOCHA, PLAYWRIGHT };
+
+/* Finds the program that runs the tests of file: the one that the file imports, or else the one
+ * that the package installed. Writes the path of its script. */
+static enum js_runner js_test_runner(const struct package *package, const char *text, char script[PATH_MAX])
+{
+    static const struct { enum js_runner runner; const char *import, *name, *file; } runners[] = {
+        {PLAYWRIGHT, "@playwright/test", "playwright", "@playwright/test/cli.js"},
+        {VITEST, "vitest", "vitest", "vitest/vitest.mjs"},
+        {JEST, "@jest/globals", "jest", "jest/bin/jest.js"},
+        {MOCHA, "mocha", "mocha", "mocha/bin/mocha.js"},
+    };
+    enum { COUNT = sizeof(runners) / sizeof(*runners) };
+    char quoted[64];
+    if (strstr(text, "'node:test'") || strstr(text, "\"node:test\"")) return NODE_TEST;
+    for (size_t i = 0; i < COUNT; i++) {
+        snprintf(quoted, sizeof(quoted), "%s\"", runners[i].import);
+        bool imported = strstr(text, quoted) != NULL;
+        quoted[strlen(quoted) - 1] = '\'';
+        if ((imported || strstr(text, quoted)) && find_module(package->dir, runners[i].file, script)) return runners[i].runner;
+    }
+    /* Playwright needs its import. The others also work with global functions. */
+    const char *command = yyjson_get_str(yyjson_obj_get(package->scripts, "test"));
+    for (size_t i = 1; command && i < COUNT; i++)
+        if (strstr(command, runners[i].name) && find_module(package->dir, runners[i].file, script)) return runners[i].runner;
+    for (size_t i = 1; i < COUNT; i++)
+        if (find_module(package->dir, runners[i].file, script)) return runners[i].runner;
+    return NO_RUNNER;
+}
+
+/* What Node.js needs to run a source file. */
+struct js_loader {
+    const char *name;
+    const char *args[3];
+};
+
+/* Node.js 22.18 and later run TypeScript on their own, except for JSX and some syntax. */
+static struct js_loader js_loader(const struct package *package, const char *file)
+{
+    char path[PATH_MAX];
+    bool typed = has_suffix(file, "ts") || has_suffix(file, ".tsx") || has_suffix(file, ".jsx");
+    if (typed && find_module(package->dir, "tsx/package.json", path))
+        return (struct js_loader){"tsx", {"--import", "tsx"}};
+    if (typed && find_module(package->dir, "ts-node/package.json", path)) {
+        bool module = yyjson_equals_str(yyjson_obj_get(yyjson_doc_get_root(package->doc), "type"), "module");
+        return module ? (struct js_loader){"ts-node", {"--loader", "ts-node/esm"}}
+                      : (struct js_loader){"ts-node", {"--require", "ts-node/register"}};
+    }
+    return (struct js_loader){.name = "node"};
+}
+
+/* Returns the options for a launch in Node.js as an owned JSON object. pattern selects tests by
+ * their name and can be NULL. */
+static char *node_options(const struct js_loader *loader, const char *pattern)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *object = yyjson_mut_obj(doc), *args = yyjson_mut_arr(doc);
+    char text[sizeof(((struct js_test *)0)->pattern) + 512];
+    yyjson_mut_doc_set_root(doc, object);
+    yyjson_mut_obj_add_str(doc, object, "type", "pwa-node");
+    for (const char *const *arg = loader->args; *arg; arg++) yyjson_mut_arr_add_str(doc, args, *arg);
+    if (pattern) {
+        snprintf(text, sizeof(text), "--test-name-pattern=%s", pattern);
+        yyjson_mut_arr_add_str(doc, args, text);
+    }
+    if (yyjson_mut_arr_size(args)) yyjson_mut_obj_add_val(doc, object, "runtimeArgs", args);
+    char *json = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    return json;
+}
+
+/* Adds the launch of a source file or of its tests with Node.js itself. */
+static void add_node(struct list *list, const struct package *package, const char *file, const char *label,
+                     const char *pattern)
+{
+    struct js_loader loader = js_loader(package, file);
+    char *options = node_options(&loader, pattern);
+    set_text(list, &add_js(list, "Node.js", package->dir, options, label)->program, file);
+    free(options);
+}
+
+/* Writes a regular expression for the full name of test, which starts with the names of its
+ * groups. Newer versions of Vitest separate them with " > " instead of spaces. */
+static void full_pattern(const struct js_test *test, enum js_runner runner, char *out, size_t size)
+{
+    const char *separator = runner == VITEST ? "( > | )" : " ";
+    size_t length = (size_t)snprintf(out, size, runner == VITEST ? "^ ?" : "^");
+    for (const char *p = test->pattern; *p; p++) {
+        int n = *p == '\n' ? snprintf(out + length, size - length, "%s", separator)
+                           : snprintf(out + length, size - length, "%c", *p);
+        length += (size_t)n;
+        if (length >= size) return;
+    }
+    snprintf(out + length, size - length, "%s", test->suite ? "( |$)" : "$");
+}
+
+/* Adds the launch of all tests in the active file, or of one test or group if it is not NULL. */
+static void add_js_test(struct list *list, const struct wsap_debug_context *context, const struct package *package,
+                        enum js_runner runner, const char *script, const struct js_test *test)
+{
+    static const char *const commands[] = {"", "node --test", "vitest", "jest", "mocha", "playwright test"};
+    static const char *const sources[] = {"", "", "Vitest", "Jest", "Mocha", "Playwright"};
+    /* A pause must not end a test, and one process is enough for one file. */
+    static const char *const fixed[][5] = {
+        [VITEST] = {"run", "--testTimeout=0", "--hookTimeout=0"},
+        [JEST] = {"--runInBand", "--testTimeout=86400000", "--runTestsByPath"},
+        [MOCHA] = {"--timeout=0"},
+        [PLAYWRIGHT] = {"test", "--workers=1", "--timeout=0"},
+    };
+    char label[PATH_MAX + 600], pattern[sizeof(test->pattern) + 256];
+    const char *path = relative(package->dir, context->file);
+    snprintf(label, sizeof(label), "%s %s%s%s", commands[runner], relative(context->root, context->file),
+             test ? ": " : "", test ? test->label : "");
+    if (test) full_pattern(test, runner, pattern, sizeof(pattern));
+    if (runner == NODE_TEST) {
+        add_node(list, package, context->file, label, test ? pattern : NULL);
+        return;
+    }
+    wsap_dap_config *config = add_js(list, sources[runner], package->dir, NULL, label);
+    set_text(list, &config->program, script);
+    for (const char *const *arg = fixed[runner]; *arg; arg++) add_arg(list, config, *arg);
+    if (runner == PLAYWRIGHT && test) {
+        snprintf(label, sizeof(label), "%s:%u", path, test->line + 1);
+        path = label;
+    }
+    add_arg(list, config, path);
+    if (!test || runner == PLAYWRIGHT) return;
+    add_arg(list, config, runner == MOCHA ? "--grep" : "-t");
+    add_arg(list, config, pattern);
+}
+
+static bool js_test_file(const char *path, const char *text)
+{
+    const char *name = file_name(path);
+    return strstr(name, ".test.") || strstr(name, ".spec.") || strstr(path, "/__tests__/") ||
+           strstr(text, "'node:test'") || strstr(text, "\"node:test\"") ||
+           ((strstr(path, "/test/") || strstr(path, "/tests/")) && (strstr(text, "describe(") || strstr(text, "test(")));
+}
+
+static void suggest_js_file(struct list *list, const struct wsap_debug_context *context)
+{
+    static const char *const deno_files[] = {"deno.json", "deno.jsonc", "deno.lock", NULL};
+    const char *file = context->file, *text = context->text ? context->text : "";
+    struct package package = open_package(context->root, file);
+    char script[PATH_MAX], options[256], label[PATH_MAX + 32];
+    if (has_suffix(file, ".d.ts")) {
+        yyjson_doc_free(package.doc);
+        return;
+    }
+    bool deno = project_has(context->root, package.dir, deno_files) && !package.doc;
+    if (deno) {
+        bool test = strstr(text, "Deno.test") != NULL;
+        snprintf(label, sizeof(label), "deno %s %s", test ? "test" : "run", relative(context->root, file));
+        snprintf(options, sizeof(options), "{\"type\":\"pwa-node\",\"runtimeExecutable\":\"deno\",\"runtimeArgs\":"
+                 "[\"%s\",\"--allow-all\"]}", test ? "test" : "run");
+        set_text(list, &add_js(list, "Deno", package.dir, options, label)->program, file);
+        yyjson_doc_free(package.doc);
+        return;
+    }
+    if (js_test_file(file, text)) {
+        enum js_runner runner = js_test_runner(&package, text, script);
+        struct js_test test;
+        if (runner && js_test_at(text, context->line, &test))
+            add_js_test(list, context, &package, runner, script, &test);
+        if (runner) add_js_test(list, context, &package, runner, script, NULL);
+    } else {
+        struct js_loader loader = js_loader(&package, file);
+        snprintf(label, sizeof(label), "%s %s", loader.name, relative(context->root, file));
+        /* Node.js cannot run JSX on its own. */
+        if ((!has_suffix(file, ".tsx") && !has_suffix(file, ".jsx")) || *loader.args)
+            add_node(list, &package, file, label, NULL);
+    }
+    yyjson_doc_free(package.doc);
+}
+
+/* Returns the order of a script in the list, or -1 to leave it out. */
+static int script_rank(yyjson_val *scripts, const char *name, const char *command)
+{
+    static const char *const first[] = {"dev", "start", "serve", "server", "test", "e2e"};
+    static const char *const hooks[] = {"prepare", "install", "preinstall", "postinstall", "prepack", "postpack",
+                                        "prepublishOnly", NULL};
+    /* js-debug cannot debug Bun, and the other tools do not run the program. */
+    static const char *const others[] = {"bun", "deno", "eslint", "prettier", "biome", "stylelint", "oxlint", "tsc",
+                                         "rm", "rimraf", "husky", "lint-staged", "echo", NULL};
+    char word[32];
+    size_t length = strcspn(command, " ");
+    if (one_of(name, hooks) || !length) return -1;
+    if (!strncmp(name, "pre", 3) && yyjson_obj_get(scripts, name + 3)) return -1;
+    if (!strncmp(name, "post", 4) && yyjson_obj_get(scripts, name + 4)) return -1;
+    snprintf(word, sizeof(word), "%.*s", (int)(length < sizeof(word) ? length : sizeof(word) - 1), command);
+    if (one_of(word, others)) return -1;
+    enum { COUNT = sizeof(first) / sizeof(*first) };
+    for (int i = 0; i < COUNT; i++)
+        if (!strcmp(name, first[i])) return i;
+    return COUNT;
+}
+
+/* Reads the number after an option such as --port in the scripts that start a web server. */
+static int script_port(yyjson_val *scripts)
+{
+    static const char *const names[] = {"dev", "start", "serve"}, *const flags[] = {"--port", " -p"};
+    for (size_t i = 0; i < 3; i++) {
+        const char *command = yyjson_get_str(yyjson_obj_get(scripts, names[i]));
+        for (size_t j = 0; command && j < 2; j++) {
+            const char *at = strstr(command, flags[j]);
+            int port = at ? atoi(at + strlen(flags[j]) + strspn(at + strlen(flags[j]), " =")) : 0;
+            if (port > 0 && port <= UINT16_MAX) return port;
+        }
+    }
+    return 0;
+}
+
+static void add_package(struct list *list, const char *root, const char *path, size_t limit)
+{
+    static const struct { const char *name; int port; } servers[] = {
+        {"next", 3000}, {"nuxt", 3000}, {"react-scripts", 3000}, {"astro", 4321}, {"@angular/cli", 4200}, {"vite", 5173},
+    };
+    struct package package = open_package(root, path);
+    const char *manager = package_manager(root, &package), *folder = relative(root, package.dir);
+    char label[PATH_MAX + 256];
+    bool top = !strcmp(folder, ".");
+    size_t i, n;
+    yyjson_val *key, *value;
+    for (int rank = 0; rank < 7; rank++) {
+        yyjson_obj_foreach(package.scripts, i, n, key, value) {
+            const char *name = yyjson_get_str(key), *command = yyjson_get_str(value);
+            if (!command || list->count >= limit || script_rank(package.scripts, name, command) != rank) continue;
+            snprintf(label, sizeof(label), "%s run %s%s%s%s", manager, name, top ? "" : " (", top ? "" : folder, top ? "" : ")");
+            wsap_dap_config *config = add_js(list, manager, package.dir, NULL, label);
+            set_text(list, &config->program, manager);
+            add_arg(list, config, "run");
+            add_arg(list, config, name);
+        }
+    }
+    for (i = 0; i < sizeof(servers) / sizeof(*servers) && list->count < limit; i++) {
+        if (!depends_on(&package, servers[i].name)) continue;
+        char options[128];
+        int port = script_port(package.scripts);
+        snprintf(options, sizeof(options), "{\"type\":\"pwa-chrome\",\"url\":\"http://localhost:%d\"}",
+                 port ? port : servers[i].port);
+        snprintf(label, sizeof(label), "Chrome on localhost:%d%s%s%s", port ? port : servers[i].port, top ? "" : " (",
+                 top ? "" : folder, top ? "" : ")");
+        add_js(list, "Chrome", package.dir, options, label);
+        break;
+    }
+    yyjson_doc_free(package.doc);
+}
+
+static void suggest_js(struct list *list, const struct wsap_debug_context *context, const struct scan *scan)
+{
+    bool active = context->file && (context->lang == WSAP_LANG_JS || context->lang == WSAP_LANG_TS);
+    if (active) suggest_js_file(list, context);
+    size_t limit = list->count + 2 * MAX_PROGRAMS;
+    /* The package of the active file comes first. */
+    char own[PATH_MAX] = "";
+    if (context->file) {
+        struct package package = open_package(context->root, context->file);
+        if (package.doc && !join(own, package.dir, "package.json")) *own = '\0';
+        yyjson_doc_free(package.doc);
+    }
+    if (*own && context->project) add_package(list, context->root, own, list->count + MAX_PROGRAMS);
+    for (size_t i = 0; i < scan->count && list->count < limit; i++) {
+        if (scan->items[i].kind != JS_PACKAGE || !strcmp(scan->items[i].path, own)) continue;
+        size_t most = list->count + MAX_PROGRAMS;
+        add_package(list, context->root, scan->items[i].path, most < limit ? most : limit);
     }
 }
 
@@ -892,10 +1430,11 @@ bool wsap_debug_suggest(const struct wsap_debug_context *context, wsap_dap_confi
     *count = 0;
     if (context->project) search(context->root, &scan);
     static void (*const languages[])(struct list *, const struct wsap_debug_context *, const struct scan *) = {
-        suggest_python, suggest_rust, suggest_go, suggest_native,
+        suggest_python, suggest_rust, suggest_go, suggest_native, suggest_js,
     };
     enum { LANGUAGES = sizeof(languages) / sizeof(*languages) };
     size_t first = context->lang == WSAP_LANG_RUST ? 1 : context->lang == WSAP_LANG_GO ? 2 :
+                   context->lang == WSAP_LANG_JS || context->lang == WSAP_LANG_TS ? 4 :
                    context->lang == WSAP_LANG_C || context->lang == WSAP_LANG_CPP || context->lang == WSAP_LANG_ZIG ? 3 : 0;
     languages[first](&list, context, &scan);
     for (size_t i = 0; i < LANGUAGES; i++)
@@ -954,12 +1493,14 @@ bool wsap_debug_resolve(wsap_dap_config *config, const char *python)
     static const char *const debugpy[] = {"-Xfrozen_modules=off", "-m", "debugpy.adapter", NULL};
     static const char *const gdb[] = {"-i=dap", NULL};
     static const char *const delve[] = {"dap", "--listen=127.0.0.1:0", NULL};
+    /* The server warns about its own use of old functions. */
+    const char *js[] = {"--no-deprecation", NULL, "0", "127.0.0.1", NULL};
     const char *const *args = NULL;
-    char *path = NULL;
+    char *path = NULL, *server = NULL;
     if (!strcasecmp(config->adapter, "Debugpy")) {
         path = strdup(python ? python : "python3");
         args = debugpy;
-        config->python = true;
+        config->kind = WSAP_DAP_DEBUGPY;
     } else if (!strcasecmp(config->adapter, "CodeLLDB") || !strcasecmp(config->adapter, "GDB") ||
                !strcmp(config->adapter, "lldb-dap")) {
         bool prefer_gdb = !strcasecmp(config->adapter, "GDB");
@@ -971,15 +1512,30 @@ bool wsap_debug_resolve(wsap_dap_config *config, const char *python)
         path = find_delve();
         if (!path) path = strdup("dlv");
         args = delve;
-        config->listens = true;
+        config->kind = WSAP_DAP_DELVE;
+    } else if (!strcasecmp(config->adapter, "JavaScript")) {
+        path = wsap_node_program();
+        server = wsap_js_debug_server();
+        if (!path || !server) {
+            free(path);
+            free(server);
+            return true;
+        }
+        js[1] = server;
+        args = js;
+        config->kind = WSAP_DAP_JS;
     } else {
         return true;
     }
-    if (!path) return false;
+    if (!path) {
+        free(server);
+        return false;
+    }
     free(config->adapter);
     config->adapter = path;
     struct list list = {0};
     for (; args && *args; args++) add_to(&list, &config->adapter_args, &config->adapter_arg_count, *args);
+    free(server);
     return !list.failed;
 }
 

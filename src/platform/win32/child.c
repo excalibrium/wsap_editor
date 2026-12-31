@@ -268,6 +268,18 @@ bool wsap_process_running(const struct wsap_process *child)
     return child->handle && WaitForSingleObject(child->handle, 0) == WAIT_TIMEOUT;
 }
 
+bool wsap_process_program(int pid, char *path, size_t size)
+{
+    wchar_t wide[4096];
+    DWORD length = sizeof(wide) / sizeof(*wide);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!process) return false;
+    bool found = QueryFullProcessImageNameW(process, 0, wide, &length) &&
+                 WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, (int)size, NULL, NULL) > 0;
+    CloseHandle(process);
+    return found;
+}
+
 bool wsap_process_interrupt(struct wsap_process *child)
 {
     return child->interrupt && wsap_process_running(child) && SetEvent(child->interrupt);

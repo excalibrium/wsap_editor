@@ -162,6 +162,7 @@ Choose "Debug → Choose Program or Test..." to discover runnable programs and t
 | Project | Discovered targets | Debugger |
 |---|---|---|
 | Python | Pytest tests (at the cursor, current file, or whole suite), Django, FastAPI with auto-reload, Flask, and the active script or module | `debugpy` in the selected environment |
+| JavaScript and TypeScript | Vitest, Jest, Mocha, Playwright, and `node:test` tests (at the cursor or current file), the active file with Node.js, tsx, ts-node, or Deno, `package.json` scripts, and the page of a web dev server in Chrome | [js-debug](https://github.com/microsoft/vscode-js-debug) with Node.js |
 | Rust | Cargo binaries | `lldb-dap` or GDB 14 or newer |
 | C and C++ | Executables in configured Meson, CMake, and Make build directories | `lldb-dap` or GDB 14 or newer |
 | Go | Active package, package tests, test at the cursor, and other main packages | [Delve](https://github.com/go-delve/delve) |
@@ -171,9 +172,11 @@ Press `Enter` to launch a target: `wsap_editor` saves the active file, runs any 
 
 Press `Cmd+Enter` on macOS or `Ctrl+Enter` on Linux and Windows to save a suggested target into `debug.json` so you can customize its arguments or environment, or to jump directly to an entry that is already configured. Press `F4` to launch the first configuration in `debug.json` (or debug the active Python file, or open the picker if no configuration exists). Use the "Attach" tab to attach to a running process by PID; stopping an attached session detaches without terminating the process.
 
+JavaScript and TypeScript need Node.js. The first launch downloads js-debug (1.3 MB) from GitHub into `~/.local/share/wsap_editor/debug_adapters` and verifies its checksum. Start a web dev server before you open its page in Chrome. The "Attach" tab also works for a Node.js process that was started without a debugger. js-debug does not support Bun.
+
 ### Debug configurations
 
-`wsap_editor` reads `.wsap/debug.json` or `.zed/debug.json` in the project root and uses the [Zed debug configuration format](https://zed.dev/docs/debugger). This example configures a Django development server and a compiled Rust binary:
+`wsap_editor` reads `.wsap/debug.json` or `.zed/debug.json` in the project root and uses the [Zed debug configuration format](https://zed.dev/docs/debugger). This example configures a Django development server, a compiled Rust binary, and a website in Chrome:
 
 ```json
 [
@@ -192,6 +195,13 @@ Press `Cmd+Enter` on macOS or `Ctrl+Enter` on Linux and Windows to save a sugges
         "request": "launch",
         "build": { "command": "cargo", "args": ["build", "--bin", "server"] },
         "program": "$ZED_WORKTREE_ROOT/target/debug/server"
+    },
+    {
+        "label": "Website",
+        "adapter": "JavaScript",
+        "type": "pwa-chrome",
+        "request": "launch",
+        "url": "http://localhost:5173"
     }
 ]
 ```
@@ -200,7 +210,7 @@ Save edited files first, including `debug.json`, which `wsap_editor` reloads on 
 
 | Key | Behavior |
 |---|---|
-| `adapter` | `Debugpy`, `CodeLLDB` (uses `lldb-dap`), `GDB`, `Delve`, or a custom debug adapter executable |
+| `adapter` | `Debugpy`, `CodeLLDB` (uses `lldb-dap`), `GDB`, `Delve`, `JavaScript` (uses js-debug), or a custom debug adapter executable |
 | `adapterArgs` | Arguments passed to the custom `adapter` executable |
 | `build` | Pre-launch build step: a `{ "command", "args" }` object or a task label from `.zed/tasks.json` |
 | `cwd` | Working directory (defaults to the project root) |
@@ -208,7 +218,9 @@ Save edited files first, including `debug.json`, which `wsap_editor` reloads on 
 
 All other keys (such as `module` and `justMyCode` for `debugpy`) pass directly to the debug adapter. String fields expand `$ZED_WORKTREE_ROOT`, `$ZED_FILE`, `$ZED_RELATIVE_FILE`, `$ZED_FILENAME`, `$ZED_STEM`, `$ZED_DIRNAME`, and `$ZED_RELATIVE_DIR`.
 
-For Python, the debugger attaches automatically to child processes with the same breakpoints, so auto-reloading servers such as Django stay attached across reloads. When multiple processes pause on breakpoints, continuing the current process moves focus to the next paused process.
+For `JavaScript`, set `type` to `pwa-node` (default), `pwa-chrome`, or `pwa-msedge`. Set `program` to `npm`, `npx`, `pnpm`, or `yarn` and `args` to `["run", "dev"]` to debug a script.
+
+For Python, JavaScript, and TypeScript, the debugger attaches automatically to child processes with the same breakpoints, so auto-reloading servers such as Django stay attached across reloads. When multiple processes pause on breakpoints, continuing the current process moves focus to the next paused process.
 
 ## Code intelligence and previews
 

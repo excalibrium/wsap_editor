@@ -2598,9 +2598,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             wsap_ide_show_toast(ide, "No active debug session", NULL);
         }
         return true;
-    case WSAP_ACT_DEBUGGER_STOP:
-        if (wsap_debug_cancel_build(ide)) {
-            wsap_ide_show_toast(ide, "Build canceled", NULL);
+    case WSAP_ACT_DEBUGGER_STOP: {
+        bool downloading = wsap_debug_downloading(ide);
+        if (wsap_debug_cancel_launch(ide)) {
+            wsap_ide_show_toast(ide, downloading ? "Download canceled" : "Build canceled", NULL);
         } else if (ide->dap && wsap_dap_stop(ide->dap)) {
             wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
             wsap_ide_show_toast(ide, "Debug session stopped", NULL);
@@ -2608,6 +2609,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             wsap_ide_show_toast(ide, "No active debug session", NULL);
         }
         return true;
+    }
     case WSAP_ACT_DEBUGGER_RERUN:
     case WSAP_ACT_DEBUGGER_RERUN_SESSION:
         if (!wsap_dap_direct_launch(ide->dap) && !wsap_ide_reload_debug_configs(ide)) return true;
@@ -2615,7 +2617,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
             if (!wsap_dap_config_count(ide->dap) && wsap_python_source(wsap_ide_active_tab(ide)))
                 wsap_python_action(ide, WSAP_ACT_PYTHON_DEBUG_FILE);
             else open_debug_picker(ide);
-        } else if (wsap_debug_rerun(ide) && !ide->debug_build) {
+        } else if (wsap_debug_rerun(ide) && !ide->pending_launch) {
             wsap_ide_show_toast(ide, "Restarted debug session", NULL);
         }
         return true;

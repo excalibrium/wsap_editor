@@ -24,10 +24,11 @@ struct wsap_debug_context {
  * with wsap_dap_configs_free. Returns false on allocation failure. */
 bool wsap_debug_suggest(const struct wsap_debug_context *context, wsap_dap_config **configs, size_t *count);
 
-/* Replaces an adapter name from Zed (Debugpy, CodeLLDB, GDB, or Delve) with the program of this
- * computer and its arguments. python is the interpreter for Debugpy, or NULL if there is none.
- * If the program is missing, uses its name, so that the launch fails with a useful message.
- * Leaves other adapters unchanged. Returns false on allocation failure. */
+/* Replaces an adapter name from Zed (Debugpy, CodeLLDB, GDB, Delve, or JavaScript) with the program
+ * of this computer and its arguments. python is the interpreter for Debugpy, or NULL if there is
+ * none. If the program is missing, uses its name, so that the launch fails with a useful message.
+ * Leaves other adapters unchanged, and JavaScript until Node.js and js-debug are installed. Returns
+ * false on allocation failure. */
 bool wsap_debug_resolve(wsap_dap_config *config, const char *python);
 
 /* Prepares json as another entry of the list in the debug.json content text, which can have

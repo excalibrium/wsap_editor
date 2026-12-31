@@ -227,12 +227,118 @@ static void test_compiled(void)
 }
 
 /* The adapter names of Zed become programs. Other adapters stay as they are. */
+/* Checks the options of the first suggestion and releases it. */
+static void check_options(wsap_dap_config *config, const char *cwd, const char *program, const char *options)
+{
+    assert(!strcmp(config->adapter, "JavaScript") && ends(config->cwd, cwd) && ends(config->program, program));
+    if (strcmp(config->options, options)) fprintf(stderr, "%s\nexpected:\n%s\n", config->options, options);
+    assert(!strcmp(config->options, options));
+    done(config);
+}
+
+static void test_javascript(void)
+{
+    static const char node[] = "{\"type\":\"pwa-node\"}";
+    put("web", "package.json",
+        "{\"packageManager\": \"pnpm@10.1.0\", \"workspaces\": [\"packages/*\"],"
+        " \"scripts\": {\"build\": \"node build.js\", \"test\": \"vitest run\", \"dev\": \"vite --port 5199\","
+        " \"predev\": \"node setup.js\", \"lint\": \"eslint .\", \"prepare\": \"husky\"},"
+        " \"devDependencies\": {\"vite\": \"8\"}}");
+    put("web", "node_modules/vitest/vitest.mjs", "");
+    put("web", "node_modules/left-pad/package.json", "{\"scripts\": {\"dev\": \"node .\"}}");
+    put("web", "src/math.test.ts",
+        "import { it } from 'vitest';\n"
+        "const quote = /it\\('no'\\)|[\"'`/]/;\n"
+        "// it('comment', () => {\n"
+        "describe('math (basic)', () => {\n"
+        "  it('adds \"small\" numbers', () => {\n"
+        "    expect(')').toBe(1);\n"
+        "  });\n"
+        "\n"
+        "  it.each([[1, ')'], [2, 3]])('adds %i and $b.name', (a, b) => {\n"
+        "    check(a, b);\n"
+        "  });\n"
+        "  it(`is ${quote.flags}\\``, async () => {\n"
+        "    run();\n"
+        "  });\n"
+        "});\n"
+        "it.only('is unfinished', () => {\n"
+        "  run(\n");
+#define SCRIPTS "pnpm run dev|pnpm|run dev\npnpm run test|pnpm|run test\npnpm run build|pnpm|run build\n" \
+                "Chrome on localhost:5199|Chrome|\nnpm run start (packages/api)|npm|run start\n"
+#define VITEST "|Vitest|run --testTimeout=0 --hookTimeout=0 src/math.test.ts"
+    put("web", "packages/api/package.json",
+        "{\"packageManager\": \"npm@11\", \"type\": \"module\", \"scripts\": {\"start\": \"node main.ts\"}}");
+    static const struct { uint32_t line; const char *name, *pattern; } tests[] = {
+        {5, "math (basic) adds \"small\" numbers", "^ ?math \\(basic\\)( > | )adds \"small\" numbers$"},
+        {6, "math (basic) adds \"small\" numbers", "^ ?math \\(basic\\)( > | )adds \"small\" numbers$"},
+        {8, "math (basic)", "^ ?math \\(basic\\)( |$)"},
+        {10, "math (basic) adds … and …", "^ ?math \\(basic\\)( > | )adds .* and .*$"},
+        {13, "math (basic) is …`", "^ ?math \\(basic\\)( > | )is .*`$"},
+        {17, "is unfinished", "^ ?is unfinished$"},
+    };
+    char expected[2048];
+    for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++) {
+        snprintf(expected, sizeof(expected), "vitest src/math.test.ts: %s" VITEST " -t %s\nvitest src/math.test.ts" VITEST
+                 "\n" SCRIPTS, tests[i].name, tests[i].pattern);
+        check_options(check("web", "src/math.test.ts", tests[i].line, expected), "/web",
+                      "/web/node_modules/vitest/vitest.mjs", node);
+    }
+    done(check("web", "src/math.test.ts", 2, "vitest src/math.test.ts" VITEST "\n" SCRIPTS));
+
+    /* The file itself runs with the first loader that the package has. */
+    put("web", "packages/api/main.ts", "start();\n");
+#define API(label) label "|Node.js|\nnpm run start (packages/api)|npm|run start\npnpm run dev|pnpm|run dev\n" \
+                   "pnpm run test|pnpm|run test\npnpm run build|pnpm|run build\nChrome on localhost:5199|Chrome|\n"
+    check_options(check("web", "packages/api/main.ts", 1, API("node packages/api/main.ts")), "/web/packages/api",
+                  "/packages/api/main.ts", node);
+    put("web", "node_modules/ts-node/package.json", "{}");
+    check_options(check("web", "packages/api/main.ts", 1, API("ts-node packages/api/main.ts")), "/web/packages/api",
+                  "/main.ts", "{\"type\":\"pwa-node\",\"runtimeArgs\":[\"--loader\",\"ts-node/esm\"]}");
+    put("web", "node_modules/tsx/package.json", "{}");
+    check_options(check("web", "packages/api/main.ts", 1, API("tsx packages/api/main.ts")), "/web/packages/api",
+                  "/main.ts", "{\"type\":\"pwa-node\",\"runtimeArgs\":[\"--import\",\"tsx\"]}");
+    put("web", "packages/api/main.ts", "import test from \"node:test\";\ntest('a.b', () => {\n});\n");
+    check_options(check("web", "packages/api/main.ts", 2, "node --test packages/api/main.ts: a.b|Node.js|\n"
+                        API("node --test packages/api/main.ts")), "/web/packages/api", "/main.ts",
+                  "{\"type\":\"pwa-node\",\"runtimeArgs\":[\"--import\",\"tsx\",\"--test-name-pattern=^a\\\\.b$\"]}");
+
+    /* The other runners. */
+    static const struct { const char *module, *import, *line; } runners[] = {
+        {"jest/bin/jest.js", "", "jest a.test.js: list has \"one\"|Jest|--runInBand --testTimeout=86400000 "
+         "--runTestsByPath a.test.js -t ^list has \"one\"$\njest a.test.js|Jest|--runInBand --testTimeout=86400000 "
+         "--runTestsByPath a.test.js\n"},
+        {"mocha/bin/mocha.js", "import 'mocha';\n", "mocha a.test.js: list has \"one\"|Mocha|--timeout=0 a.test.js --grep "
+         "^list has \"one\"$\nmocha a.test.js|Mocha|--timeout=0 a.test.js\n"},
+        {"@playwright/test/cli.js", "import '@playwright/test';\n", "playwright test a.test.js: list has \"one\"|Playwright|"
+         "test --workers=1 --timeout=0 a.test.js:3\nplaywright test a.test.js|Playwright|"
+         "test --workers=1 --timeout=0 a.test.js\n"},
+    };
+    put("runners", "package.json", "{}");
+    for (size_t i = 0; i < 3; i++) {
+        char name[PATH_MAX], text[512];
+        snprintf(name, sizeof(name), "node_modules/%s", runners[i].module);
+        put("runners", name, "");
+        snprintf(text, sizeof(text), "%s%stest.describe('list', () => {\n  test('has \\\"one\\\"', () => {\n  });\n});\n",
+                 runners[i].import, *runners[i].import ? "" : "\n");
+        put("runners", "a.test.js", text);
+        done(check("runners", "a.test.js", 3, runners[i].line));
+    }
+
+    put("deno", "deno.json", "{}");
+    put("deno", "main.ts", "console.log(1);\n");
+    check_options(check("deno", "main.ts", 1, "deno run main.ts|Deno|\n"), "/deno", "/main.ts",
+                  "{\"type\":\"pwa-node\",\"runtimeExecutable\":\"deno\",\"runtimeArgs\":[\"run\",\"--allow-all\"]}");
+    put("deno", "types.d.ts", "declare const a: number;\n");
+    done(check("deno", "types.d.ts", 1, ""));
+}
+
 static void test_resolve(void)
 {
     char *args[] = {"--dap"};
     wsap_dap_config config = {.adapter = "/usr/bin/other"}, copy;
     assert(wsap_dap_config_copy(&copy, &config) && wsap_debug_resolve(&copy, "python"));
-    assert(!strcmp(copy.adapter, "/usr/bin/other") && !copy.adapter_arg_count && !copy.python && !copy.listens);
+    assert(!strcmp(copy.adapter, "/usr/bin/other") && !copy.adapter_arg_count && copy.kind == WSAP_DAP_PLAIN);
     wsap_dap_config_clear(&copy);
     config = (wsap_dap_config){.adapter = "gdb", .adapter_args = args, .adapter_arg_count = 1};
     assert(wsap_dap_config_copy(&copy, &config) && wsap_debug_resolve(&copy, NULL));
@@ -240,15 +346,35 @@ static void test_resolve(void)
     wsap_dap_config_clear(&copy);
     config = (wsap_dap_config){.adapter = "Debugpy"};
     assert(wsap_dap_config_copy(&copy, &config) && wsap_debug_resolve(&copy, "/venv/bin/python"));
-    assert(copy.python && !strcmp(copy.adapter, "/venv/bin/python") && !strcmp(copy.adapter_args[2], "debugpy.adapter"));
+    assert(copy.kind == WSAP_DAP_DEBUGPY && !strcmp(copy.adapter, "/venv/bin/python") && !strcmp(copy.adapter_args[2], "debugpy.adapter"));
     wsap_dap_config_clear(&copy);
     config = (wsap_dap_config){.adapter = "Delve"};
     assert(wsap_dap_config_copy(&copy, &config) && wsap_debug_resolve(&copy, NULL));
-    assert(copy.listens && copy.adapter_arg_count == 2 && strstr(copy.adapter, "dlv"));
+    assert(copy.kind == WSAP_DAP_DELVE && copy.adapter_arg_count == 2 && strstr(copy.adapter, "dlv"));
     wsap_dap_config_clear(&copy);
+#ifndef _WIN32
+    /* The editor downloads js-debug before the first launch. */
+    char folder[PATH_MAX], *path = strdup(getenv("PATH"));
+    const char *node = put("tools", "node", "#!/bin/sh\n");
+    assert(path && !chmod(node, 0755));
+    test_path_join(folder, sizeof(folder), base, "tools");
+    assert(!setenv("PATH", folder, 1));
+    test_path_join(folder, sizeof(folder), base, "data");
+    assert(!setenv("XDG_DATA_HOME", folder, 1));
+    config = (wsap_dap_config){.adapter = "JavaScript"};
+    assert(wsap_dap_config_copy(&copy, &config) && wsap_debug_resolve(&copy, NULL));
+    assert(!strcmp(copy.adapter, "JavaScript") && !copy.adapter_arg_count);
+    put("data", "wsap_editor/debug_adapters/js-debug-1.151.0/src/dapDebugServer.js", "");
+    assert(wsap_debug_resolve(&copy, NULL));
+    assert(copy.kind == WSAP_DAP_JS && copy.adapter_arg_count == 4 && ends(copy.adapter, "/tools/node"));
+    assert(ends(copy.adapter_args[1], "/dapDebugServer.js") && !strcmp(copy.adapter_args[3], "127.0.0.1"));
+    wsap_dap_config_clear(&copy);
+    assert(!setenv("PATH", path, 1));
+    free(path);
+#endif
     config = (wsap_dap_config){.adapter = "CodeLLDB"};
     assert(wsap_dap_config_copy(&copy, &config) && wsap_debug_resolve(&copy, NULL));
-    assert(strcmp(copy.adapter, "CodeLLDB") && !copy.python && !copy.listens);
+    assert(strcmp(copy.adapter, "CodeLLDB") && copy.kind == WSAP_DAP_PLAIN);
     wsap_dap_config_clear(&copy);
 }
 
@@ -329,6 +455,7 @@ int main(void)
     test_temp_dir_create(base, sizeof(base), "debug-config");
     test_python();
     test_compiled();
+    test_javascript();
     test_resolve();
     test_json();
     test_temp_dir_remove(base);

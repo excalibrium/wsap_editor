@@ -6,6 +6,7 @@ ide_src = files(
     'diff.c',
     'git.c',
     'icon_pack.c',
+    'js_debug.c',
     'keymap.c',
     'kernel.c',
     'lsp.c',

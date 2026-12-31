@@ -17,5 +17,6 @@ win32_dep = declare_dependency(
     dependencies: [
         cc.find_library('psapi'), cc.find_library('shell32'), cc.find_library('shlwapi'),
         cc.find_library('ole32'), cc.find_library('uuid'), cc.find_library('ws2_32'),
+        cc.find_library('iphlpapi'),
     ],
 )

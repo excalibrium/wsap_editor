@@ -488,7 +488,7 @@ typedef struct wsap_ide {
     wsap_dap_client *dap;
     wsap_dap_config *debug_suggestions;
     size_t debug_suggestion_count;
-    struct wsap_debug_build *debug_build; /* A launch that waits for its build step, or NULL. */
+    struct wsap_pending_launch *pending_launch; /* Waits for a download or a build step, or NULL. */
     wsap_task_list tasks;
     struct wsap_checker *checker;
     struct wsap_pytest *tests;

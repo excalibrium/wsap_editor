@@ -143,6 +143,10 @@ bool wsap_project_duplicate(wsap_project *proj,
                             const char *src_path,
                             char **out_dst_path);
 
+/* Permanently removes a file, a symbolic link, or a directory tree. Does not follow links.
+ * Returns false if something remains. */
+bool wsap_project_remove_tree(const char *path);
+
 /* Permanently removes a file, a symbolic link, or a directory tree, then
  * refreshes proj. Returns false on a removal or refresh failure. */
 bool wsap_project_delete_permanent(wsap_project *proj, const char *path);

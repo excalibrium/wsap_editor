@@ -8,11 +8,18 @@
 #include "platform/process.h"
 #include "ide/proc_internal.h"
 
+#include <dirent.h>
+#include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 
 int wsap_pipe_fd(wsap_pipe stream) { return stream; }
 
@@ -46,6 +53,8 @@ bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out)
     /* wsap_ide_write_pipe() suppresses the signal of a socket only on other systems. */
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
 #endif
+    /* Without this, the system holds back a short request until the answer to the previous one. */
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int));
     struct pollfd wait = {.fd = fd, .events = POLLOUT};
     int flags = fcntl(fd, F_GETFL), error = 0, copy = -1;
     socklen_t size = sizeof(error);
@@ -60,6 +69,27 @@ bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out)
     *in = fd;
     *out = copy;
     return true;
+}
+
+int wsap_free_loopback_port(void)
+{
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof(address);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    bool ok = !bind(fd, (struct sockaddr *)&address, sizeof(address)) &&
+              !getsockname(fd, (struct sockaddr *)&address, &size);
+    close(fd);
+    return ok ? ntohs(address.sin_port) : 0;
+}
+
+void wsap_socket_acknowledge(wsap_pipe stream)
+{
+#ifdef TCP_QUICKACK
+    (void)setsockopt(stream, IPPROTO_TCP, TCP_QUICKACK, &(int){1}, sizeof(int));
+#else
+    (void)stream;
+#endif
 }
 
 /* Move every pipe above stdio before forking. An editor launched without
@@ -180,3 +210,108 @@ bool wsap_process_running(const struct wsap_process *child)
 {
     return child->pid > 0 && kill(child->pid, 0) == 0;
 }
+
+static bool add_port(uint16_t *ports, size_t *count, size_t capacity, uint16_t port)
+{
+    for (size_t i = 0; i < *count; i++)
+        if (ports[i] == port) return true;
+    if (*count == capacity) return false;
+    ports[(*count)++] = port;
+    return true;
+}
+
+#ifdef __APPLE__
+bool wsap_process_program(int pid, char *path, size_t size)
+{
+    char found[PROC_PIDPATHINFO_MAXSIZE];
+    int length = proc_pidpath(pid, found, sizeof(found));
+    if (length <= 0 || (size_t)length >= size) return false;
+    memcpy(path, found, (size_t)length);
+    path[length] = '\0';
+    return true;
+}
+
+size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity)
+{
+    int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    struct proc_fdinfo *fds = size > 0 ? malloc((size_t)size) : NULL;
+    size_t count = 0;
+    if (!fds) return 0;
+    size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, size);
+    for (int i = 0; i < size / (int)sizeof(*fds); i++) {
+        struct socket_fdinfo info;
+        if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET ||
+            proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != (int)sizeof(info) ||
+            info.psi.soi_kind != SOCKINFO_TCP || info.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) continue;
+        uint16_t port = ntohs((uint16_t)info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport);
+        if (!add_port(ports, &count, capacity, port)) break;
+    }
+    free(fds);
+    return count;
+}
+#elif defined(__linux__)
+bool wsap_process_program(int pid, char *path, size_t size)
+{
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/%d/exe", pid);
+    ssize_t length = readlink(link, path, size);
+    if (length <= 0 || (size_t)length >= size) return false;
+    path[length] = '\0';
+    /* The kernel marks a program that was replaced since its start, for example by an update. */
+    static const char mark[] = " (deleted)";
+    char *end = path + length - (sizeof(mark) - 1);
+    if (end > path && !strcmp(end, mark)) *end = '\0';
+    return true;
+}
+
+static bool owns_socket(int pid, unsigned long inode)
+{
+    char folder[64], path[PATH_MAX], expected[64], target[64];
+    snprintf(folder, sizeof(folder), "/proc/%d/fd", pid);
+    snprintf(expected, sizeof(expected), "socket:[%lu]", inode);
+    DIR *stream = opendir(folder);
+    struct dirent *entry;
+    bool found = false;
+    while (stream && !found && (entry = readdir(stream))) {
+        snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name);
+        ssize_t length = readlink(path, target, sizeof(target) - 1);
+        if (length <= 0) continue;
+        target[length] = '\0';
+        found = !strcmp(target, expected);
+    }
+    if (stream) closedir(stream);
+    return found;
+}
+
+size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity)
+{
+    size_t count = 0;
+    for (int v6 = 0; v6 < 2; v6++) {
+        char path[64], line[512];
+        snprintf(path, sizeof(path), "/proc/%d/net/tcp%s", pid, v6 ? "6" : "");
+        FILE *file = fopen(path, "r");
+        while (file && fgets(line, sizeof(line), file)) {
+            unsigned port, state;
+            unsigned long inode;
+            /* 0A is the state of a listening socket. */
+            if (sscanf(line, "%*d: %*[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x %*x:%*x %*x:%*x %*x %*u %*d %lu",
+                       &port, &state, &inode) != 3 || state != 0x0a || !owns_socket(pid, inode)) continue;
+            if (!add_port(ports, &count, capacity, (uint16_t)port)) break;
+        }
+        if (file) fclose(file);
+    }
+    return count;
+}
+#else
+bool wsap_process_program(int pid, char *path, size_t size)
+{
+    (void)pid, (void)path, (void)size;
+    return false;
+}
+
+size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity)
+{
+    (void)pid, (void)ports, (void)capacity, (void)add_port;
+    return 0;
+}
+#endif

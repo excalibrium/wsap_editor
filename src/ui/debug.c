@@ -4,6 +4,7 @@
 #include "editor/multicursor.h"
 #include "ide/config_file.h"
 #include "ide/debug_config.h"
+#include "ide/js_debug.h"
 #include "platform/program.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
@@ -16,9 +17,10 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-/* A launch that waits for the command in term. */
-struct wsap_debug_build {
+/* A launch that waits for the download or for the command in term. */
+struct wsap_pending_launch {
     wsap_dap_config config;
+    struct wsap_install *download;
     struct wsap_term *term;
 };
 
@@ -114,12 +116,13 @@ static size_t terminal_index(const wsap_ide *ide, const struct wsap_term *term)
     return i;
 }
 
-static void forget_build(wsap_ide *ide)
+static void forget_launch(wsap_ide *ide)
 {
-    if (!ide->debug_build) return;
-    wsap_dap_config_clear(&ide->debug_build->config);
-    free(ide->debug_build);
-    ide->debug_build = NULL;
+    if (!ide->pending_launch) return;
+    wsap_install_free(ide->pending_launch->download);
+    wsap_dap_config_clear(&ide->pending_launch->config);
+    free(ide->pending_launch);
+    ide->pending_launch = NULL;
 }
 
 /* Returns the owned path of a program. A relative path starts at cwd. */
@@ -195,27 +198,62 @@ static bool start_build(wsap_ide *ide, wsap_dap_config *config)
     if (wsap_dap_poll_fd(ide->dap) >= 0) wsap_dap_stop(ide->dap);
     char title[64];
     snprintf(title, sizeof(title), "Build  %.50s", config->label ? config->label : command[0]);
-    struct wsap_debug_build *build = calloc(1, sizeof(*build));
-    struct wsap_term *term = build ? start_command(ide, cwd, title, command, count, task) : NULL;
+    struct wsap_pending_launch *pending = calloc(1, sizeof(*pending));
+    struct wsap_term *term = pending ? start_command(ide, cwd, title, command, count, task) : NULL;
     free(words);
     if (!term) {
-        free(build);
+        free(pending);
         return false;
     }
     ide->dock_terms[terminal_index(ide, term)].debug_build = true;
-    *build = (struct wsap_debug_build){*config, term};
+    *pending = (struct wsap_pending_launch){.config = *config, .term = term};
     *config = (wsap_dap_config){0};
-    ide->debug_build = build;
+    ide->pending_launch = pending;
     return true;
+}
+
+/* Downloads the debugger for JavaScript. Takes the contents of config. */
+static bool start_download(wsap_ide *ide, wsap_dap_config *config)
+{
+    struct wsap_pending_launch *pending = calloc(1, sizeof(*pending));
+    struct wsap_install *download = pending ? wsap_js_debug_install() : NULL;
+    if (!download) {
+        free(pending);
+        wsap_ide_show_toast(ide, "Could not start curl to download the JavaScript debugger", NULL);
+        return false;
+    }
+    *pending = (struct wsap_pending_launch){.config = *config, .download = download};
+    *config = (wsap_dap_config){0};
+    ide->pending_launch = pending;
+    wsap_ide_activate_dock_panel(ide, WSAP_PANEL_DEBUG);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+    return true;
+}
+
+/* Starts the build step or the debugger. Takes the contents of config for a build step. */
+static bool start_installed(wsap_ide *ide, wsap_dap_config *config, const char *python)
+{
+    return wsap_debug_resolve(config, python) && (config->build_count ? start_build(ide, config) : launch(ide, config));
+}
+
+static bool start_javascript(wsap_ide *ide, wsap_dap_config *config)
+{
+    char *node = wsap_node_program(), *server = wsap_js_debug_server();
+    bool started = false;
+    if (!node) wsap_ide_show_toast(ide, "Node.js not found. The JavaScript debugger needs it.", NULL);
+    else started = server ? start_installed(ide, config, NULL) : start_download(ide, config);
+    free(server);
+    free(node);
+    return started;
 }
 
 bool wsap_debug_start(wsap_ide *ide, const wsap_dap_config *config)
 {
     wsap_dap_config copy;
     if (!config || !wsap_dap_config_copy(&copy, config)) return false;
-    wsap_debug_cancel_build(ide);
+    wsap_debug_cancel_launch(ide);
     char *python = NULL;
-    bool ready = true;
+    bool ready = true, javascript = !copy.adapter_arg_count && !strcasecmp(copy.adapter, "JavaScript");
     if (!copy.adapter_arg_count && !strcasecmp(copy.adapter, "Debugpy")) {
         const char *root = wsap_project_root_for_path(ide->project, copy.cwd);
         char near[PATH_MAX];
@@ -224,43 +262,70 @@ bool wsap_debug_start(wsap_ide *ide, const wsap_dap_config *config)
         ready = python != NULL;
         if (!ready) wsap_ide_show_toast(ide, "Python not found. Select a Python interpreter.", NULL);
     }
-    ready = ready && wsap_debug_resolve(&copy, python);
-    bool started = ready && (copy.build_count ? start_build(ide, &copy) : launch(ide, &copy));
+    bool started = ready && (javascript ? start_javascript(ide, &copy) : start_installed(ide, &copy, python));
     wsap_dap_config_clear(&copy);
     free(python);
     return started;
 }
 
-bool wsap_debug_cancel_build(wsap_ide *ide)
+bool wsap_debug_cancel_launch(wsap_ide *ide)
 {
-    if (!ide->debug_build) return false;
-    size_t i = terminal_index(ide, ide->debug_build->term);
-    forget_build(ide);
+    if (!ide->pending_launch) return false;
+    size_t i = terminal_index(ide, ide->pending_launch->term);
+    forget_launch(ide);
     if (i < ide->dock_term_count) wsap_ide_close_dock_terminal(ide, i);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
     return true;
+}
+
+bool wsap_debug_downloading(const wsap_ide *ide)
+{
+    return ide->pending_launch && ide->pending_launch->download;
 }
 
 bool wsap_debug_needs_poll(const wsap_ide *ide)
 {
-    const struct wsap_debug_build *build = ide->debug_build;
-    return build && (terminal_index(ide, build->term) == ide->dock_term_count || build->term->exited);
+    const struct wsap_pending_launch *pending = ide->pending_launch;
+    return pending && (pending->download || terminal_index(ide, pending->term) == ide->dock_term_count ||
+                       pending->term->exited);
 }
 
-bool wsap_debug_poll_build(wsap_ide *ide)
+/* Continues the download. Returns true after its end. */
+static bool poll_download(wsap_ide *ide, struct wsap_pending_launch *pending)
+{
+    const char *error = NULL;
+    enum wsap_install_state state = wsap_install_poll(pending->download, &error);
+    if (state == WSAP_INSTALL_RUNNING) return false;
+    char *server = wsap_js_debug_server(), message[256];
+    if (state == WSAP_INSTALL_DONE && !server) error = "Its server is missing.";
+    snprintf(message, sizeof(message), "Could not install the JavaScript debugger. %s", error ? error : "");
+    ide->pending_launch = NULL;
+    if (error) wsap_ide_show_toast(ide, message, NULL);
+    else start_installed(ide, &pending->config, NULL);
+    free(server);
+    wsap_install_free(pending->download);
+    wsap_dap_config_clear(&pending->config);
+    free(pending);
+    wsap_panels_rebuild_for(ide, WSAP_PANEL_DEBUG);
+    return true;
+}
+
+bool wsap_debug_poll_launch(wsap_ide *ide)
 {
     if (!wsap_debug_needs_poll(ide)) return false;
-    struct wsap_debug_build *build = ide->debug_build;
+    struct wsap_pending_launch *pending = ide->pending_launch;
+    if (pending->download) return poll_download(ide, pending);
     /* Closing the terminal cancels the launch. */
-    size_t i = terminal_index(ide, build->term);
-    bool built = i < ide->dock_term_count && !build->term->exit_status;
+    size_t i = terminal_index(ide, pending->term);
+    bool built = i < ide->dock_term_count && !pending->term->exit_status;
     if (i < ide->dock_term_count && !built) wsap_ide_show_toast(ide, "Build failed", NULL);
-    ide->debug_build = NULL;
+    ide->pending_launch = NULL;
     if (built) {
         if (!ide->dock_terms[i].split_term) wsap_ide_close_dock_terminal(ide, i);
-        launch(ide, &build->config);
+        launch(ide, &pending->config);
     }
-    wsap_dap_config_clear(&build->config);
-    free(build);
+    wsap_dap_config_clear(&pending->config);
+    free(pending);
     return true;
 }
 
@@ -427,5 +492,5 @@ bool wsap_debug_edit_item(wsap_ide *ide, size_t index)
 void wsap_debug_free(wsap_ide *ide)
 {
     clear_suggestions(ide);
-    forget_build(ide);
+    forget_launch(ide);
 }

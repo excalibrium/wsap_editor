@@ -9066,7 +9066,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
         else if (i / 2 == ide->lsp_pool_active) schedule_lsp_doc_features(ide, wsap_ide_active_tab(ide), 0);
     }
     if (server_ended) lsp_status_changed(ide);
-    if (wsap_debug_poll_build(ide)) changed = true;
+    if (wsap_debug_poll_launch(ide)) changed = true;
     if (wsap_dap_poll_fd(ide->dap) >= 0) {
         if (wsap_dap_poll(ide->dap) != 0) changed = true;
         if (wsap_dap_take_inspector_change(ide->dap)) {

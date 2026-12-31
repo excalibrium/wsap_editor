@@ -451,7 +451,7 @@ static bool mkdir_p(const char *path)
     return ok;
 }
 
-static bool remove_recursive(const char *path)
+bool wsap_project_remove_tree(const char *path)
 {
     struct stat st;
     if (lstat(path, &st) != 0) {
@@ -471,7 +471,7 @@ static bool remove_recursive(const char *path)
             continue;
         }
         char *child = path_join(path, ent->d_name);
-        if (!child || !remove_recursive(child)) {
+        if (!child || !wsap_project_remove_tree(child)) {
             ok = false;
         }
         free(child);
@@ -1247,7 +1247,7 @@ bool wsap_project_delete_permanent(wsap_project *proj, const char *path)
 {
     if (!proj) return false;
     char *entry = wsap_project_absolute_entry_path(path);
-    bool ok = entry && remove_recursive(entry);
+    bool ok = entry && wsap_project_remove_tree(entry);
     if (ok) forget_paths(proj, entry, false);
     free(entry);
     return ok && wsap_project_refresh(proj);
@@ -1377,7 +1377,7 @@ bool wsap_project_trash(wsap_project *proj, const char *path)
     free(enc);
     bool moved = written && rename(entry, dest) == 0;
     bool copied = !moved && written && errno == EXDEV && copy_recursive(entry, dest, NULL);
-    if (copied) moved = remove_recursive(entry);
+    if (copied) moved = wsap_project_remove_tree(entry);
     /* A partial source removal can leave the complete copy only in Trash. */
     if (!moved && !copied) unlink(info);
     free(info);
@@ -1435,7 +1435,7 @@ bool wsap_project_clipboard_paste(wsap_project *proj,
             return false;
         }
         if (rename(src, dst) != 0 &&
-            (errno != EXDEV || !copy_recursive(src, dst, NULL) || !remove_recursive(src))) {
+            (errno != EXDEV || !copy_recursive(src, dst, NULL) || !wsap_project_remove_tree(src))) {
             free(dst);
             return false;
         }

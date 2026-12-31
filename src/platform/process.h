@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <unistd.h>
 
 /* An owned, nonblocking stream to one child or socket. Only its owner can read or write. */
@@ -60,9 +61,21 @@ bool wsap_process_interrupt(struct wsap_process *child);
 /* Checks whether a previously started process still runs without reaping it. */
 bool wsap_process_running(const struct wsap_process *child);
 
+/* Writes the path of the program that process pid runs. Returns false if the process ended or
+ * belongs to another user. */
+bool wsap_process_program(int pid, char *path, size_t size);
+/* Lists the TCP ports on which process pid accepts connections, up to capacity. Returns their
+ * number, or zero if the system does not tell. */
+size_t wsap_process_ports(int pid, uint16_t *ports, size_t capacity);
+
 /* Connects to a TCP port of this computer, waiting at most one second. On success the
  * caller owns both streams, which share the connection. Closing both ends it. */
 bool wsap_connect_loopback(int port, bool ipv6, wsap_pipe *in, wsap_pipe *out);
+/* Returns a port of 127.0.0.1 that no program uses at the moment, or 0. */
+int wsap_free_loopback_port(void);
+/* Confirms the data that was read from a connection. Linux otherwise waits up to 40 ms, and the
+ * other side can hold back the rest of its answer for that time. */
+void wsap_socket_acknowledge(wsap_pipe stream);
 
 /* Returns a pollable descriptor or native event, or -1 for an absent stream. */
 int wsap_pipe_fd(wsap_pipe stream);

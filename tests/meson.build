@@ -43,6 +43,7 @@ ide_test_src = files(
     'ide/diff_test.c',
     'ide/git_test.c',
     'ide/icon_pack_test.c',
+    'ide/js_debug_test.c',
     'ide/keymap_test.c',
     'ide/lsp_test.c',
     'ide/problems_test.c',

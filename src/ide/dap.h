@@ -1,6 +1,7 @@
 #ifndef WSAP_IDE_DAP_H
 #define WSAP_IDE_DAP_H
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,6 +20,19 @@ typedef struct wsap_dap_env {
     char *name;
     char *value;
 } wsap_dap_env;
+
+/* How the client starts an adapter and what the adapter expects in addition to the protocol. */
+enum wsap_dap_kind {
+    /* Uses its standard streams and has no special needs. */
+    WSAP_DAP_PLAIN = 0,
+    /* A Python interpreter that runs debugpy. */
+    WSAP_DAP_DEBUGPY,
+    /* Delve. Prints the address of a TCP port and speaks the protocol there. */
+    WSAP_DAP_DELVE,
+    /* Node.js that runs js-debug. Listens like Delve, and expects one more connection to the
+     * same port for each process or page of the program. */
+    WSAP_DAP_JS,
+};
 
 /* Launch or attach configuration loaded from JSON or added interactively. */
 typedef struct wsap_dap_config {
@@ -44,10 +58,7 @@ typedef struct wsap_dap_config {
     bool build_is_task;
     /* Shown to the user: the file that contains the configuration, or a language. */
     char *source;
-    /* adapter is a Python interpreter that runs debugpy. */
-    bool python;
-    /* The adapter prints the address of a TCP port and speaks the protocol there. */
-    bool listens;
+    enum wsap_dap_kind kind;
     /* Part of the client's configuration list. A rerun looks for the current version there. */
     bool registered;
 } wsap_dap_config;
@@ -188,7 +199,8 @@ int wsap_dap_error_fd(const wsap_dap_client *client);
 size_t wsap_dap_child_fds(const wsap_dap_client *client, int fds[WSAP_DAP_CHILD_FD_MAX]);
 
 /* Returns true while client needs regular wsap_dap_poll() calls, because it holds output
- * that the adapter did not take yet or has more connections than descriptors to report. */
+ * that the adapter did not take yet, waits for a process to accept the debugger, or has more
+ * connections than descriptors to report. */
 bool wsap_dap_needs_poll(const wsap_dap_client *client);
 
 /* Returns and clears the flag for changes to debugger controls and data.
@@ -319,13 +331,16 @@ int64_t wsap_dap_frame_id(const wsap_dap_client *client);
 /* Returns the reference for the displayed variables, or zero if unavailable. */
 int64_t wsap_dap_variables_ref(const wsap_dap_client *client);
 
-/* Returns the active thread ID or zero if unset. */
+/* Returns the ID of the stopped thread, or -1 if it is unknown. */
 int64_t wsap_dap_stopped_thread_id(const wsap_dap_client *client);
 
 /* Returns the reason string from the most recent stopped event, or "". */
 const char *wsap_dap_stop_reason(const wsap_dap_client *client);
 
-/* Returns the exit code reported by the most recent exited event, or 0. */
+/* The adapter did not report how the program ended. */
+#define WSAP_DAP_EXIT_UNKNOWN INT_MIN
+
+/* Returns the exit code of the program, -1 if it did not start, or WSAP_DAP_EXIT_UNKNOWN. */
 int wsap_dap_exit_code(const wsap_dap_client *client);
 
 #endif /* WSAP_IDE_DAP_H */

@@ -35,6 +35,7 @@
 #include "ide/actions.h"
 #include "ide/dap.h"
 #include "ide/git.h"
+#include "ide/js_debug.h"
 #include "ide/keymap.h"
 #include "ide/python.h"
 #include "ide/lsp.h"
@@ -5472,8 +5473,14 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
                 wsap_ide_show_toast(ide, "Invalid PID", NULL);
                 return false;
             }
+            /* js-debug looks for source maps in this folder. */
+            const wsap_tab *tab = wsap_ide_active_tab(ide);
+            const char *root = tab && tab->path ? wsap_project_root_for_path(ide->project, tab->path) : NULL;
+            if (!root && wsap_project_root_count(ide->project)) root = wsap_project_root_path(ide->project, 0);
+            bool node = wsap_node_process((int)pid);
             return wsap_debug_start(ide, &(wsap_dap_config){
-                .adapter = "CodeLLDB", .request = "attach", .attach_pid = (int)pid,
+                .adapter = node ? "JavaScript" : "CodeLLDB", .request = "attach", .attach_pid = (int)pid,
+                .cwd = node ? (char *)root : NULL,
             });
         }
     }

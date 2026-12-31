@@ -32,6 +32,7 @@
 #include "editor/text.h"
 #include "ide/pytest.h"
 #include "ui/call_preview.h"
+#include "ui/debug.h"
 #include "ui/dispatch.h"
 #include "ui/dnd.h"
 #include "ui/docking.h"
@@ -6914,6 +6915,13 @@ static void console_eval_submit_cb(wui_tk_input *in, void *ud)
     console_eval((wsap_ide *)ud);
 }
 
+/* Writes text with the exit code of the debugged program, if the adapter reported it. */
+static int exit_message(const wsap_ide *ide, const char *text, char *out, size_t size)
+{
+    int code = wsap_dap_exit_code(ide->dap);
+    return code == WSAP_DAP_EXIT_UNKNOWN ? snprintf(out, size, "%s", text) : snprintf(out, size, "%s with code %d", text, code);
+}
+
 static const char *dap_state_label(wsap_dap_state st)
 {
     switch (st) {
@@ -7137,8 +7145,10 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     char status[128];
     wsap_dap_state st = wsap_dap_get_state(ide->dap);
     const char *reason = wsap_dap_stop_reason(ide->dap);
-    if (st == WSAP_DAP_EXITED) {
-        snprintf(status, sizeof(status), "Exited with code %d", wsap_dap_exit_code(ide->dap));
+    if (wsap_debug_downloading(ide)) {
+        snprintf(status, sizeof(status), "Downloading the JavaScript debugger...");
+    } else if (st == WSAP_DAP_EXITED) {
+        exit_message(ide, "Exited", status, sizeof(status));
     } else {
         snprintf(status, sizeof(status), "%s%s%.64s", dap_state_label(st), *reason ? "  ·  " : "", reason);
     }
@@ -7150,7 +7160,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     if (split) wui_tk_widget_set_class(body, "ide-debug-columns");
     wui_tk_widget *list = wui_tk_column_new(body);
     wui_tk_widget_set_class(list, "ide-scroll-list");
-    if (st == WSAP_DAP_EXITED && wsap_dap_exit_code(ide->dap) != 0) {
+    if (st == WSAP_DAP_EXITED && wsap_dap_exit_code(ide->dap) && wsap_dap_exit_code(ide->dap) != WSAP_DAP_EXIT_UNKNOWN) {
         size_t count = wsap_dap_console_count(ide->dap);
         if (count) add_empty_state(list, wsap_dap_console_get(ide->dap, count - 1));
     }
@@ -7478,8 +7488,7 @@ static void console_log_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
             }
         } else if (exited) {
             char exit_msg[96];
-            int en = snprintf(exit_msg, sizeof(exit_msg), "Process exited with code %d",
-                              wsap_dap_exit_code(ide->dap));
+            int en = exit_message(ide, "Process exited", exit_msg, sizeof(exit_msg));
             if (en > 0) {
                 panel_draw_text(canvas,
                                 (wui_tk_rect2f){ text_x, y + text_off_y, text_w, text_h },
@@ -7621,8 +7630,7 @@ static const char *console_log_tooltip(const wui_tk_widget *widget, wui_tk_vec2f
         return len > 0u ? v->tooltip_buf : NULL;
     }
     if (idx == count && exited) {
-        snprintf(v->tooltip_buf, sizeof(v->tooltip_buf),
-                 "Process exited with code %d", wsap_dap_exit_code(v->ide->dap));
+        exit_message(v->ide, "Process exited", v->tooltip_buf, sizeof(v->tooltip_buf));
         return v->tooltip_buf;
     }
     return NULL;
