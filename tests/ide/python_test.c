@@ -72,6 +72,20 @@ int main(void)
     assert(!strcmp(wsap_settings_python_venv(&settings, a), venv));
     assert(!wsap_settings_python_venv(&settings, b));
     assert(!strcmp(wsap_settings_python_venv(&settings, root), home));
+    const char *unchanged[] = {"{}", "{\"python_environments\":null}",
+                               "{\"python_environments\":[]}"};
+    for (size_t i = 0; i < sizeof(unchanged) / sizeof(unchanged[0]); ++i) {
+        test_write_string(path, unchanged[i]);
+        assert(wsap_settings_load_file(&settings, path));
+        assert(!strcmp(wsap_settings_python_venv(&settings, a), venv));
+        assert(!wsap_settings_python_venv(&settings, b));
+    }
+    test_write_string(path, "{\"python_environments\":{}}");
+    assert(wsap_settings_load_file(&settings, path));
+    assert(!settings.python_environment_count);
+    assert(!strcmp(wsap_settings_python_venv(&settings, a), home));
+    assert(wsap_settings_set_python_venv(&settings, a, venv));
+    assert(wsap_settings_set_python_venv(&settings, b, NULL));
     assert(wsap_settings_set_python_venv(&settings, NULL, NULL));
     assert(wsap_settings_set_python_venv(&settings, a, NULL));
     assert(wsap_settings_set_python_venv(&settings, b, NULL));

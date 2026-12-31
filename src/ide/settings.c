@@ -551,6 +551,20 @@ bool wsap_settings_set_python_venv(wsap_settings *s, const char *root, const cha
     return true;
 }
 
+static void load_python_projects(wsap_settings *settings, yyjson_val *projects)
+{
+    if (!yyjson_is_obj(projects)) return;
+    clear_python_projects(settings);
+    size_t i, count;
+    yyjson_val *key, *value;
+    yyjson_obj_foreach(projects, i, count, key, value) {
+        if (i == 1024) break;
+        const char *root = wsap_config_string(key);
+        const char *venv = wsap_config_string(value);
+        if (root && *root && venv) wsap_settings_set_python_venv(settings, root, venv);
+    }
+}
+
 bool wsap_settings_load_file(wsap_settings *s, const char *path)
 {
     if (!s || !path || !path[0]) {
@@ -607,15 +621,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
         free(s->python_venv);
         s->python_venv = NULL;
     }
-    yyjson_val *projects = yyjson_obj_get(root, "python_environments");
-    if (yyjson_is_obj(projects)) clear_python_projects(s);
-    size_t pi, pn;
-    yyjson_val *key, *value;
-    yyjson_obj_foreach(projects, pi, pn, key, value) {
-        if (pi == 1024) break;
-        if (yyjson_get_len(key) && yyjson_is_str(value))
-            wsap_settings_set_python_venv(s, yyjson_get_str(key), yyjson_get_str(value));
-    }
+    load_python_projects(s, yyjson_obj_get(root, "python_environments"));
     load_str_field(root, "icon_pack", &s->icon_pack);
     if (s->icon_pack && !s->icon_pack[0]) {
         free(s->icon_pack);
