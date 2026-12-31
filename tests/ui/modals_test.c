@@ -618,10 +618,14 @@ static void test_file_finder_queries(wui_tk_font_session *fonts, const char *roo
     test_path_join(other, sizeof(other), root, "second-proj");
     for (int i = 1; i <= 90; ++i) snprintf(text + strlen(text), sizeof(text) - strlen(text), "line%d = %d\n", i, i);
     for (size_t i = 0; i < COUNT; ++i) {
-        test_path_join(path[i], sizeof(path[i]), dir, names[i]);
         char folder[PATH_MAX];
-        snprintf(folder, sizeof(folder), "%s", path[i]);
-        *strrchr(folder, '/') = '\0';
+        test_path_join(path[i], sizeof(path[i]), dir, names[i]);
+        const char *slash = strrchr(path[i], '/');
+        assert(slash != NULL);
+        size_t dir_len = (size_t)(slash - path[i]);
+        assert(dir_len < sizeof(folder));
+        memcpy(folder, path[i], dir_len);
+        folder[dir_len] = '\0';
         test_mkdir_p(folder);
         test_write_string(path[i], text);
     }
@@ -1334,6 +1338,121 @@ static void test_review(wui_tk_font_session *fonts)
     assert(log.destroyed == 4 && log.applied == 34);
 }
 
+struct prompt_capture {
+    int calls;
+    char value[128];
+};
+
+static void capture_prompt(const char *text, void *ud)
+{
+    struct prompt_capture *cap = ud;
+    cap->calls++;
+    snprintf(cap->value, sizeof(cap->value), "%s", text ? text : "");
+}
+
+static void test_modal_flows_and_bounds(wui_tk_font_session *fonts, const char *root)
+{
+    char dir[PATH_MAX], file[PATH_MAX];
+    test_path_join(dir, sizeof(dir), root, "flows");
+    test_mkdir_p(dir);
+    test_path_join(file, sizeof(file), dir, "sample.txt");
+    test_write_string(file, "alpha\n");
+
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.settings.lsp_enabled = false;
+    ide.fonts = fonts;
+    wsap_modals_build_overlays(&ide);
+    wsap_ide_open_folder(&ide, dir);
+    wsap_tab *tab = wsap_ide_open_file(&ide, file, 1u, 1u);
+    assert(tab && tab->editor);
+
+    wui_tk_css_sheet sheet = { 0 };
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.modal_backdrop));
+    wui_tk_font_begin_frame(fonts, 1.0f);
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1024, 720));
+
+    /* Generic text prompt invokes callback on submit and skips it on close. */
+    struct prompt_capture cap = { 0 };
+    wsap_modals_prompt_text(&ide, "Tag Name", "v1.0", "init", capture_prompt, &cap);
+    assert(ide.modal_kind == WSAP_MODAL_PROMPT);
+    assert(wui_tk_input_set_text(ide.modal_input, "release-1") == WUI_TK_OK);
+    assert(wsap_modals_confirm(&ide, false));
+    assert(cap.calls == 1 && strcmp(cap.value, "release-1") == 0);
+    wsap_modals_prompt_text(&ide, "Tag Name", NULL, "ignored", capture_prompt, &cap);
+    wsap_modals_close(&ide);
+    assert(cap.calls == 1);
+
+    /* Character palette filters and inserts a UTF-8 glyph into the active editor. */
+    wsap_modals_open_char_palette(&ide);
+    assert(ide.modal_kind == WSAP_MODAL_PROMPT && ide.picker_count > 10u);
+    assert(wui_tk_input_set_text(ide.modal_input, "ellipsis") == WUI_TK_OK);
+    snprintf(ide.modal_query, sizeof(ide.modal_query), "ellipsis");
+    wsap_modals_refresh(&ide);
+    assert(wsap_modals_confirm(&ide, false));
+    char *edited = editor_text_dup(editor_document_text(tab->editor->doc), NULL);
+    assert(edited && strstr(edited, "…") != NULL);
+    free(edited);
+
+    /* Extensions modal mounts and closes cleanly. */
+    wsap_modals_open_extensions(&ide);
+    wui_tk_scene scene = { 0 };
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    wsap_modals_close(&ide);
+
+    /* UINT32_MAX line/col from LSP saturates instead of wrapping to 0. */
+    wsap_lsp_location max_ref = {
+        .uri = wsap_lsp_path_to_uri(file),
+        .range.start = { .line = UINT32_MAX, .character = UINT32_MAX },
+    };
+    assert(max_ref.uri);
+    wsap_modals_open_references(&ide, &max_ref, 1);
+    free(max_ref.uri);
+    assert(ide.picker_count == 1u);
+    assert(ide.picker_items[0].line == UINT32_MAX && ide.picker_items[0].col == UINT32_MAX);
+    wsap_modals_close(&ide);
+
+    /* Painting a pinned row without icon_cache or theme does not dereference NULL. */
+    wsap_modals_open(&ide, WSAP_MODAL_FILE_FINDER);
+    assert(ide.picker_count > 0u);
+    ide.picker_items[0].pinned = true;
+    const wsap_theme *saved_theme = ide.theme;
+    wsap_icon_cache *saved_icons = ide.icon_cache;
+    ide.theme = NULL;
+    ide.icon_cache = NULL;
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    wui_tk_scene_destroy(&scene);
+    ide.theme = saved_theme;
+    ide.icon_cache = saved_icons;
+    wsap_modals_close(&ide);
+
+    /* Which-key and toast action overlays build cleanly. */
+    ide.which_key_visible = true;
+    ide.pending_hint_count = 1u;
+    ide.pending_hints[0] = (wsap_key_hint){
+        .label = "Format",
+        .action_name = "editor::Format",
+    };
+    wsap_modals_refresh_which_key(&ide);
+    ide.which_key_visible = false;
+    wsap_modals_refresh_which_key(&ide);
+    snprintf(ide.toast_text, sizeof(ide.toast_text), "Saved");
+    snprintf(ide.toast_action_name, sizeof(ide.toast_action_name), "editor::Format");
+    wsap_modals_refresh_toast(&ide);
+    ide.toast_text[0] = '\0';
+    wsap_modals_refresh_toast(&ide);
+
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -1351,6 +1470,7 @@ int main(void)
     test_review(fonts);
     test_project_symbols(fonts, root);
     test_modal_input_and_rename_regressions(root);
+    test_modal_flows_and_bounds(fonts, root);
     bench_16k_picker(fonts);
 
     wui_tk_font_done_session(fonts);
