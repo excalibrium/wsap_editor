@@ -61,12 +61,17 @@ OWN_ACTIONS = (
     "pane::MoveTabToNextSplit",
     "pane::MoveTabToPreviousSplit",
     "project_search::FindTodoAndFixme",
+    "python::ClearConsole",
+    "python::CloseConsole",
     "python::DebugFile",
+    "python::InterruptConsole",
     "python::RerunFailedTests",
     "python::RunFile",
+    "python::RunSelection",
     "python::RunTestAtCursor",
     "python::RunTestsInFile",
     "python::SelectInterpreter",
+    "python::ShowConsole",
     "python::ShowTests",
     "python::StopTests",
     "search::TogglePreserveCase",
@@ -134,6 +139,8 @@ def camel_to_label(text: str) -> str:
 
 
 ACTION_VERBS = {
+    "python::RunSelection": "Run Selection or Line in Python Console",
+    "python::ShowConsole": "Show Python Console",
     "python::RunFile": "Run File",
     "python::RunTestAtCursor": "Run Test at Cursor",
     "python::RunTestsInFile": "Run Tests in File",

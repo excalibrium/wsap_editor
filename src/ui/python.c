@@ -1,6 +1,7 @@
 #define _XOPEN_SOURCE 700
 
 #include "ui/python.h"
+#include "ui/python_console.h"
 #include "ide/python.h"
 #include "ide/pytest.h"
 #include "platform/clock.h"
@@ -39,6 +40,7 @@ struct trust_request {
     uint64_t tab, revision;
     wsap_action_id action;
     char *root;
+    struct wsap_cursor selection;
 };
 
 static void confirm_python(enum wsap_dirty_choice choice, void *data)
@@ -48,8 +50,11 @@ static void confirm_python(enum wsap_dirty_choice choice, void *data)
     if (choice == WSAP_DIRTY_SAVE) {
         wsap_tab *tab = wsap_ide_active_tab(ide);
         char *root = wsap_python_source(tab) ? source_root(ide, tab->path) : NULL;
+        const struct wsap_cursor *cursor = root ? wsap_cursors_primary_const(&tab->editor->cursors) : NULL;
         if (!root || strcmp(root, request->root) || request->tab != tab->id ||
-            request->revision != editor_document_revision(tab->editor->doc)) {
+            request->revision != editor_document_revision(tab->editor->doc) ||
+            (request->action == WSAP_ACT_PYTHON_RUN_SELECTION && (!cursor ||
+             cursor->anchor != request->selection.anchor || cursor->head != request->selection.head))) {
             wsap_ide_show_toast(ide, "Source changed. Run the command again.", NULL);
         } else if (wsap_settings_add_trusted_path(&ide->settings, root)) {
             wsap_ide_reload_project_configs(ide);
@@ -163,6 +168,8 @@ static void execute(wsap_ide *ide, wsap_action_id action, wsap_tab *tab,
     char *python = preference && *preference && !venv ? NULL : wsap_python_interpreter(venv);
     if (!python) {
         wsap_ide_show_toast(ide, "Python not found. Select a Python interpreter.", NULL);
+    } else if (action == WSAP_ACT_PYTHON_RUN_SELECTION || action == WSAP_ACT_PYTHON_SHOW_CONSOLE) {
+        wsap_python_open_console(ide, root, python, venv, action == WSAP_ACT_PYTHON_RUN_SELECTION ? tab : NULL);
     } else if (!tab || save_source(ide, tab)) {
         switch (action) {
         case WSAP_ACT_PYTHON_DEBUG_FILE:
@@ -217,6 +224,11 @@ static void rerun_failures(wsap_ide *ide)
 
 void wsap_python_action(wsap_ide *ide, wsap_action_id action)
 {
+    if (action == WSAP_ACT_PYTHON_CLEAR_CONSOLE || action == WSAP_ACT_PYTHON_CLOSE_CONSOLE ||
+        action == WSAP_ACT_PYTHON_INTERRUPT_CONSOLE) {
+        wsap_python_console_action(ide, action);
+        return;
+    }
     if (action == WSAP_ACT_PYTHON_SHOW_TESTS) {
         wsap_ide_focus_dock_panel(ide, WSAP_PANEL_TESTS);
         return;
@@ -239,6 +251,10 @@ void wsap_python_action(wsap_ide *ide, wsap_action_id action)
     }
     wsap_tab *tab = wsap_ide_active_tab(ide);
     if (!wsap_python_source(tab)) {
+        if (action == WSAP_ACT_PYTHON_SHOW_CONSOLE && ide->console_count) {
+            wsap_ide_focus_dock_panel(ide, WSAP_PANEL_PYTHON);
+            return;
+        }
         wsap_ide_show_toast(ide, "Open a saved Python source file first", NULL);
         return;
     }
@@ -253,8 +269,12 @@ void wsap_python_action(wsap_ide *ide, wsap_action_id action)
             free(root);
             return;
         }
-        *request = (struct trust_request){ide, tab->id, editor_document_revision(tab->editor->doc),
-                                          action, root};
+        *request = (struct trust_request){
+            .ide = ide, .tab = tab->id, .revision = editor_document_revision(tab->editor->doc),
+            .action = action, .root = root,
+        };
+        const struct wsap_cursor *cursor = wsap_cursors_primary_const(&tab->editor->cursors);
+        if (cursor) request->selection = *cursor;
         char message[PATH_MAX + 128];
         snprintf(message, sizeof(message), "Allow code execution, tasks, and debug configurations in %s?", root);
         wsap_modals_confirm_overwrite(ide, "Trust this folder?", message, "Trust and Run",

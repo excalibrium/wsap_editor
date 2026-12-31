@@ -37,6 +37,7 @@
 #include "ui/docking.h"
 #include "ui/git_history.h"
 #include "ui/modals.h"
+#include "ui/python_console.h"
 #include "ui/scrollbar.h"
 #include "ui/text_fit.h"
 
@@ -483,7 +484,7 @@ typedef struct keymap_view {
 
 enum dock_field {
     FIELD_QUERY, FIELD_REPLACE, FIELD_INCLUDE, FIELD_EXCLUDE, FIELD_COMMIT,
-    FIELD_HISTORY, FIELD_WATCH, FIELD_EVALUATE, FIELD_COUNT,
+    FIELD_HISTORY, FIELD_WATCH, FIELD_EVALUATE, FIELD_PYTHON, FIELD_COUNT,
 };
 
 typedef struct git_draft {
@@ -566,7 +567,7 @@ typedef struct panel_extra_state {
     diagnostic_menu *diag_menu; /* Owned by the panel only without a native window. */
 
     /* Debug Console virtual log follow-tail state. */
-    bool console_follow_bottom;
+    bool console_follow_bottom[2];
 
     outline_cache outline;
     uint64_t outline_due_ms;
@@ -819,7 +820,7 @@ bool wsap_panels_init(wsap_ide *ide)
     }
     state->extra.ide = ide;
     ide->project_search_expand_all = true;
-    state->extra.console_follow_bottom = true;
+    state->extra.console_follow_bottom[0] = state->extra.console_follow_bottom[1] = true;
     state->extra.diag_display_limit = WSAP_MAX_DIAG_CARDS;
     for (int i = 0; i < 3; i++) {
         state->extra.git_sec_display_limit[i] = WSAP_MAX_GIT_SECTION_ROWS;
@@ -835,6 +836,7 @@ void wsap_panels_cleanup(wsap_ide *ide)
     }
     struct wsap_panel_state *state = ide->panel_state;
     ide->panel_state = NULL;
+    ide->dock_python_input = NULL;
     panel_extra_release(&state->extra);
     free(state);
 }
@@ -1062,6 +1064,7 @@ static wsap_icon_id dock_panel_icon(wsap_dock_panel_id panel_id)
     case WSAP_PANEL_TERMINAL:       return WSAP_ICON_FILE_TERMINAL;
     case WSAP_PANEL_DEBUG:          return WSAP_ICON_DEBUG;
     case WSAP_PANEL_TESTS:          return WSAP_ICON_BEAKER;
+    case WSAP_PANEL_PYTHON:         return WSAP_ICON_FILE_PYTHON;
     case WSAP_PANEL_CONSOLE:        return WSAP_ICON_CONSOLE;
     case WSAP_PANEL_DIAGNOSTICS:    return WSAP_ICON_DIAGNOSTICS;
     case WSAP_PANEL_CALL_HIERARCHY: return WSAP_ICON_CALL_HIERARCHY;
@@ -6894,7 +6897,7 @@ static void console_eval(wsap_ide *ide)
     wui_tk_input_set_text(ide->dock_console_input, "");
     panel_extra_state *ps = panel_extra_for(ide);
     if (ps) {
-        ps->console_follow_bottom = true;
+        ps->console_follow_bottom[0] = true;
     }
     wsap_panels_rebuild_for(ide, WSAP_PANEL_CONSOLE);
 }
@@ -7305,7 +7308,7 @@ static void build_bottom_debug(wsap_ide *ide, wui_tk_widget *parent)
     }
 }
 
-/* Virtualized custom-painted DAP Debug Console log view (O(1) build, O(visible) paint). */
+/* The debugger and Python console paint only visible rows. */
 
 typedef struct console_log_view {
     wui_tk_widget widget;
@@ -7314,7 +7317,8 @@ typedef struct console_log_view {
     size_t hovered_row;
     size_t last_count;
     const char *last_tail;
-    bool last_exited;
+    bool python, last_exited;
+    uint64_t generation;
     bool pending_scroll_bottom;
     char tooltip_buf[512];
 } console_log_view;
@@ -7326,15 +7330,29 @@ static float console_row_height(const wsap_ide *ide)
     return h < 20.0f ? 20.0f : h;
 }
 
-static size_t console_total_rows(const wsap_ide *ide, size_t *out_count,
+static const char *console_line(const console_log_view *view, size_t index, wui_tk_color *color)
+{
+    if (!view->python) return wsap_dap_console_get(view->ide->dap, index);
+    const struct wsap_console_line *line = wsap_python_console_line(
+        wsap_python_current_console(view->ide), index);
+    if (!line) return NULL;
+    const wsap_theme *theme = panel_theme(view->ide);
+    if (color && theme) {
+        if (line->kind == WSAP_CONSOLE_COMMAND) *color = theme->accent;
+        if (line->kind == WSAP_CONSOLE_ERROR) *color = theme->error;
+    }
+    return line->text;
+}
+
+static size_t console_total_rows(const console_log_view *view, size_t *out_count,
                                  const char **out_tail, bool *out_exited)
 {
-    size_t count = (ide && ide->dap) ? wsap_dap_console_count(ide->dap) : 0u;
-    const char *tail = (count > 0u && ide && ide->dap)
-        ? wsap_dap_console_get(ide->dap, count - 1u) : NULL;
-    bool exited = (ide && ide->dap && wsap_dap_get_state(ide->dap) == WSAP_DAP_EXITED);
+    const wsap_ide *ide = view->ide;
+    const struct wsap_python_console *console = view->python ? wsap_python_current_console(ide) : NULL;
+    size_t count = view->python ? (console ? console->count : 0) : wsap_dap_console_count(ide->dap);
+    bool exited = !view->python && wsap_dap_get_state(ide->dap) == WSAP_DAP_EXITED;
     if (out_count) *out_count = count;
-    if (out_tail) *out_tail = tail;
+    if (out_tail) *out_tail = count ? console_line(view, count - 1, NULL) : NULL;
     if (out_exited) *out_exited = exited;
     return count + (exited ? 1u : 0u);
 }
@@ -7348,9 +7366,14 @@ static void console_log_prepare(wui_tk_widget *widget)
     size_t count = 0u;
     const char *tail = NULL;
     bool exited = false;
-    (void)console_total_rows(v->ide, &count, &tail, &exited);
+    (void)console_total_rows(v, &count, &tail, &exited);
 
     bool changed = (count != v->last_count || tail != v->last_tail || exited != v->last_exited);
+    const struct wsap_python_console *console = v->python ? wsap_python_current_console(v->ide) : NULL;
+    if (console && console->generation != v->generation) {
+        changed = true;
+        v->generation = console->generation;
+    }
     if (changed) {
         v->last_count = count;
         v->last_tail = tail;
@@ -7359,7 +7382,7 @@ static void console_log_prepare(wui_tk_widget *widget)
             widget, WUI_TK_WIDGET_INVALIDATE_LAYOUT | WUI_TK_WIDGET_INVALIDATE_PAINT);
     }
     panel_extra_state *ps = panel_extra_for(v->ide);
-    if (ps && ps->console_follow_bottom && (changed || v->pending_scroll_bottom)) {
+    if (ps && ps->console_follow_bottom[v->python] && (changed || v->pending_scroll_bottom)) {
         v->pending_scroll_bottom = false;
         (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, INT32_MAX });
     }
@@ -7375,7 +7398,7 @@ static wui_tk_vec2f console_log_measure(const wui_tk_widget *widget, wui_tk_cons
 static wui_tk_vec2f console_log_content_size(const wui_tk_widget *widget)
 {
     const console_log_view *v = WUI_TK_CONTAINER_OF(widget, console_log_view, widget);
-    size_t total = console_total_rows(v ? v->ide : NULL, NULL, NULL, NULL);
+    size_t total = console_total_rows(v, NULL, NULL, NULL);
     if (total == 0u) {
         return (wui_tk_vec2f){ 0.0f, 0.0f };
     }
@@ -7407,10 +7430,11 @@ static void console_log_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
 
     size_t count = 0u;
     bool exited = false;
-    size_t total = console_total_rows(ide, &count, NULL, &exited);
+    size_t total = console_total_rows(v, &count, NULL, &exited);
     if (total == 0u) {
         panel_draw_centered_empty(canvas, widget, bounds, fs,
-                                  "No console output yet", muted_col);
+                                  v->python ? "Type a command or press Alt+Shift+E in a Python file"
+                                            : "No console output yet", muted_col);
         (void)wui_tk_canvas_pop_clip(canvas);
         return;
     }
@@ -7440,7 +7464,8 @@ static void console_log_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
             continue;
         }
         if (i < count) {
-            const char *line = wsap_dap_console_get(ide->dap, i);
+            wui_tk_color color = fg_col;
+            const char *line = console_line(v, i, &color);
             if (!line || !line[0]) {
                 continue;
             }
@@ -7449,7 +7474,7 @@ static void console_log_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas
             if (clen > 0u) {
                 panel_draw_text(canvas,
                                 (wui_tk_rect2f){ text_x, y + text_off_y, text_w, text_h },
-                                clean, clen, WUI_TK_FONT_MONO, 400u, fs, fg_col);
+                                clean, clen, WUI_TK_FONT_MONO, 400u, fs, color);
             }
         } else if (exited) {
             char exit_msg[96];
@@ -7478,7 +7503,8 @@ static void console_update_follow_state(const wui_tk_widget *widget, wsap_ide *i
     int32_t view_h_px = wui_tk_widget_bounds(widget).height;
     int32_t max_y_px = content_h_px - view_h_px;
     int32_t tol_px = wui_tk_widget_px(widget, console_row_height(ide));
-    ps->console_follow_bottom = (max_y_px <= 0 || scroll_y_px >= max_y_px - tol_px);
+    const console_log_view *v = WUI_TK_CONTAINER_OF(widget, console_log_view, widget);
+    ps->console_follow_bottom[v->python] = (max_y_px <= 0 || scroll_y_px >= max_y_px - tol_px);
 }
 
 static bool console_log_action_cb(wui_tk_widget *source, const wui_tk_action *action, void *ud)
@@ -7511,7 +7537,7 @@ static bool console_log_event(wui_tk_widget *widget, const wui_tk_custom_event *
         }
         if (p->kind == WUI_TK_POINTER_MOTION) {
             wui_tk_rect2f bounds = wui_tk_custom_bounds(widget);
-            size_t total = console_total_rows(ide, NULL, NULL, NULL);
+            size_t total = console_total_rows(v, NULL, NULL, NULL);
             size_t next = SIZE_MAX;
             if (total > 0u && event->pos.x >= 0.0f && event->pos.y >= 0.0f &&
                 event->pos.x < bounds.width && event->pos.y < bounds.height) {
@@ -7548,12 +7574,12 @@ static bool console_log_event(wui_tk_widget *widget, const wui_tk_custom_event *
     if (ev->kind == WUI_TK_EVENT_KEY && ev->data.key.pressed) {
         panel_extra_state *ps = panel_extra_for(ide);
         if (ev->data.key.key == WUI_TK_UI_KEY_HOME) {
-            if (ps) ps->console_follow_bottom = false;
+            if (ps) ps->console_follow_bottom[v->python] = false;
             (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, 0 });
             return true;
         }
         if (ev->data.key.key == WUI_TK_UI_KEY_END) {
-            if (ps) ps->console_follow_bottom = true;
+            if (ps) ps->console_follow_bottom[v->python] = true;
             (void)wui_tk_widget_set_scroll_offset(widget, (wui_tk_vec2i){ 0, INT32_MAX });
             return true;
         }
@@ -7574,7 +7600,7 @@ static const char *console_log_tooltip(const wui_tk_widget *widget, wui_tk_vec2f
     }
     size_t count = 0u;
     bool exited = false;
-    size_t total = console_total_rows(v->ide, &count, NULL, &exited);
+    size_t total = console_total_rows(v, &count, NULL, &exited);
     if (total == 0u) {
         return NULL;
     }
@@ -7587,7 +7613,7 @@ static const char *console_log_tooltip(const wui_tk_widget *widget, wui_tk_vec2f
     }
     size_t idx = (size_t)floorf(cy / rh);
     if (idx < count) {
-        const char *line = wsap_dap_console_get(v->ide->dap, idx);
+        const char *line = console_line(v, idx, NULL);
         if (!line || !line[0]) {
             return NULL;
         }
@@ -7612,15 +7638,16 @@ static const wui_tk_widget_ops WSAP_CONSOLE_LOG_VIEW_OPS = {
     .tooltip = console_log_tooltip,
 };
 
-static void build_bottom_console(wsap_ide *ide, wui_tk_widget *parent)
+static void build_console_log(wsap_ide *ide, wui_tk_widget *parent, bool python)
 {
     console_log_view *v = calloc(1u, sizeof(*v));
     if (v) {
         v->ide = ide;
+        v->python = python;
         v->hovered_row = SIZE_MAX;
-        (void)console_total_rows(ide, &v->last_count, &v->last_tail, &v->last_exited);
+        (void)console_total_rows(v, &v->last_count, &v->last_tail, &v->last_exited);
         panel_extra_state *ps = panel_extra_for(ide);
-        v->pending_scroll_bottom = (ps == NULL || ps->console_follow_bottom);
+        v->pending_scroll_bottom = (ps == NULL || ps->console_follow_bottom[v->python]);
 
         wui_tk_widget_init(&v->widget, &WSAP_CONSOLE_LOG_VIEW_OPS, v);
         v->widget.impl.owns_storage = true;
@@ -7634,13 +7661,119 @@ static void build_bottom_console(wsap_ide *ide, wui_tk_widget *parent)
             wui_tk_widget_destroy(&v->widget);
         }
     }
+}
 
+static void build_bottom_console(wsap_ide *ide, wui_tk_widget *parent)
+{
+    build_console_log(ide, parent, false);
     wui_tk_widget *eval_row = wui_tk_row_new(parent);
     wui_tk_widget_set_class(eval_row, "ide-search-bar");
     wui_tk_input *ein = mount_dock_input(ide, eval_row, FIELD_EVALUATE, "Evaluate expression...");
     wui_tk_input_on_submit(ein, console_eval_submit_cb, ide);
     ide->dock_console_input = ein;
     add_btn(eval_row, "Eval", "ide-btn-accent", console_eval_btn_cb, ide, 0u);
+}
+
+static bool python_input_key(wui_tk_widget *widget, const wui_tk_ui_event *event, void *ud)
+{
+    wsap_ide *ide = ud;
+    if (event->kind != WUI_TK_EVENT_KEY || !event->data.key.pressed) return false;
+    struct wsap_python_console *c = wsap_python_current_console(ide);
+    if (!c || widget != wui_tk_input_widget(ide->dock_python_input)) return false;
+    wui_tk_input *in = ide->dock_python_input;
+    uint32_t key = event->data.key.key;
+    if (event->data.key.mods == WUI_TK_UI_MOD_CTRL &&
+        (event->data.key.edit_command == WUI_TK_EDIT_COPY || event->data.key.text == 'c') &&
+        wsap_kernel_busy(c->kernel) && !wui_tk_input_selection(in, NULL, NULL)) {
+        wsap_python_console_action(ide, WSAP_ACT_PYTHON_INTERRUPT_CONSOLE);
+        return true;
+    }
+    if (event->data.key.mods || wsap_kernel_reading(c->kernel) ||
+        (key != WUI_TK_UI_KEY_UP && key != WUI_TK_UI_KEY_DOWN)) return false;
+    if (key == WUI_TK_UI_KEY_DOWN && !c->history.cursor) return false;
+    if (!c->history.cursor) {
+        free(c->pending);
+        c->pending = strdup(wui_tk_input_text(in));
+    }
+    const char *command = key == WUI_TK_UI_KEY_UP ? wsap_search_history_prev(&c->history)
+                                                  : wsap_search_history_next(&c->history);
+    wui_tk_input_set_text(in, command ? command : c->pending ? c->pending : "");
+    return true;
+}
+
+static void python_submit(wui_tk_input *in, void *ud)
+{
+    wsap_ide *ide = ud;
+    panel_extra_state *ps = panel_extra_for(ide);
+    if (!in || in != ide->dock_python_input) return;
+    if (ps) ps->console_follow_bottom[1] = true;
+    if (wsap_python_console_submit(ide, wui_tk_input_text(in))) {
+        wui_tk_input_set_text(in, "");
+        wui_tk_widget_focus(wui_tk_input_widget(in));
+    }
+}
+
+static void python_submit_button(wui_tk_button *button, void *ud)
+{
+    (void)button;
+    wsap_ide *ide = ud;
+    python_submit(ide->dock_python_input, ide);
+}
+
+static void python_cycle(wui_tk_button *button, void *ud)
+{
+    wsap_python_cycle_console(ud, wui_tk_button_widget(button)->userdata ? 1 : -1);
+}
+
+static void build_python_console(wsap_ide *ide, wui_tk_widget *parent)
+{
+    struct wsap_python_console *c = wsap_python_current_console(ide);
+    wui_tk_widget *bar = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(bar, "ide-search-bar ide-console-bar");
+    if (!c) {
+        add_btn(bar, "Start Console", "ide-btn-accent", dispatch_btn_cb, ide, WSAP_ACT_PYTHON_SHOW_CONSOLE);
+        add_empty_state(parent, "Open a Python file and press Alt+Shift+E to run a selection or line.");
+        return;
+    }
+    if (ide->console_count > 1) {
+        add_svg_btn(ide, bar, "Previous Console", WSAP_ICON_ARROW_LEFT, NULL, NULL, python_cycle, ide, 0);
+        add_svg_btn(ide, bar, "Next Console", WSAP_ICON_ARROW_RIGHT, NULL, NULL, python_cycle, ide, 1);
+    }
+    bool reading = wsap_kernel_reading(c->kernel);
+    bool busy = wsap_kernel_busy(c->kernel);
+    const char *status = !c->kernel ? "Stopped" : reading ? "Waiting for input" : busy ? "Running" : "Ready";
+    wui_tk_label *label = wui_tk_label_new(bar, basename_of(c->root));
+    wui_tk_widget_set_class(wui_tk_label_widget(label), "ide-console-project");
+    wui_tk_widget_set_tooltip(wui_tk_label_widget(label), c->root);
+    label = wui_tk_label_new(bar, c->interpreter);
+    wui_tk_widget_set_class(wui_tk_label_widget(label), "ide-console-path");
+    wui_tk_widget_set_tooltip(wui_tk_label_widget(label), c->interpreter);
+    label = wui_tk_label_new(bar, status);
+    wui_tk_widget_set_class(wui_tk_label_widget(label), !c->kernel ? "ide-console-state stopped" :
+                            busy ? "ide-console-state" : "ide-console-state ready");
+    if (busy) add_svg_btn(ide, bar, "Interrupt Python", WSAP_ICON_STOP, NULL, "Interrupt Python (Ctrl+C)",
+                          dispatch_btn_cb, ide, WSAP_ACT_PYTHON_INTERRUPT_CONSOLE);
+    add_svg_btn(ide, bar, "Clear Output", WSAP_ICON_CLEAR_ALL, NULL, NULL,
+                dispatch_btn_cb, ide, WSAP_ACT_PYTHON_CLEAR_CONSOLE);
+    add_svg_btn(ide, bar, "Close Console", WSAP_ICON_TRASH, NULL, "Stop Python and close this console",
+                dispatch_btn_cb, ide, WSAP_ACT_PYTHON_CLOSE_CONSOLE);
+    build_console_log(ide, parent, true);
+    wui_tk_widget *row = wui_tk_row_new(parent);
+    wui_tk_widget_set_class(row, "ide-search-bar ide-console-bar");
+    if (!c->kernel) {
+        add_btn(row, "Start Console", "ide-btn-accent", dispatch_btn_cb, ide, WSAP_ACT_PYTHON_SHOW_CONSOLE);
+        return;
+    }
+    const char *hint = reading ? "Enter a response" : "Python command";
+    wui_tk_input *in = mount_dock_input(ide, row, FIELD_PYTHON, hint);
+    if (!in) return;
+    wui_tk_input_set_placeholder(in, hint);
+    ide->dock_python_input = in;
+    wui_tk_input_on_submit(in, python_submit, ide);
+    wui_tk_widget_set_key_capture(wui_tk_input_widget(in), python_input_key, ide);
+    wui_tk_button *run = add_btn(row, reading ? "Send" : "Run", "ide-btn-accent",
+                                  python_submit_button, ide, 0);
+    if (run) wui_tk_widget_set_disabled(wui_tk_button_widget(run), busy && !reading);
 }
 
 static bool dock_term_side_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void *ud)
@@ -7731,6 +7864,7 @@ static void build_dock_panel_content(wsap_ide *ide, wui_tk_widget *parent,
     case WSAP_PANEL_TERMINAL:       build_panel_terminal(ide, parent); break;
     case WSAP_PANEL_DEBUG:          build_bottom_debug(ide, parent); break;
     case WSAP_PANEL_TESTS:          build_bottom_tests(ide, parent); break;
+    case WSAP_PANEL_PYTHON:         build_python_console(ide, parent); break;
     case WSAP_PANEL_CONSOLE:        build_bottom_console(ide, parent); break;
     case WSAP_PANEL_DIAGNOSTICS:    build_panel_diagnostics(ide, parent); break;
     case WSAP_PANEL_CALL_HIERARCHY: build_panel_call_hierarchy(ide, parent); break;
@@ -7980,8 +8114,8 @@ void wsap_panels_rebuild_slot(wsap_ide *ide, int dock)
         wui_tk_widget_set_class(content, "ide-pane-content");
         wui_tk_widget_set_event_handler(content, dock_focus_cb, ide);
         build_dock_panel_content(ide, content, active_panel);
-        bool keep_console_tail = (active_panel == WSAP_PANEL_CONSOLE &&
-                                  ps && ps->console_follow_bottom);
+        bool keep_console_tail = ps && ((active_panel == WSAP_PANEL_CONSOLE && ps->console_follow_bottom[0]) ||
+                                        (active_panel == WSAP_PANEL_PYTHON && ps->console_follow_bottom[1]));
         wui_tk_vec2i offset = active_panel < WSAP_PANEL_COUNT
             ? ide->dock_scroll[active_panel] : (wui_tk_vec2i){ 0 };
         if (active_panel == WSAP_PANEL_OUTLINE) {
@@ -10429,6 +10563,8 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_ITEM("Switch Session", WSAP_ACT_DEBUGGER_TOGGLE_SESSION_PICKER),
         MENU_SEP(),
         MENU_ITEM("Run Python File", WSAP_ACT_PYTHON_RUN_FILE),
+        MENU_ITEM("Run Selection or Line in Python Console", WSAP_ACT_PYTHON_RUN_SELECTION),
+        MENU_ITEM("Show Python Console", WSAP_ACT_PYTHON_SHOW_CONSOLE),
         MENU_ITEM("Debug Python File", WSAP_ACT_PYTHON_DEBUG_FILE),
         MENU_ITEM("Select Python Interpreter", WSAP_ACT_PYTHON_SELECT_INTERPRETER),
         MENU_SEP(),

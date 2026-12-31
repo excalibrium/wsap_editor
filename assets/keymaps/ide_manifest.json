@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 641,
-  "ide_count": 548,
+  "total_union": 646,
+  "ide_count": 553,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -7699,9 +7699,51 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_PYTHON_CLEAR_CONSOLE",
+      "name": "python::ClearConsole",
+      "label": "Python: Clear Console",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_CLOSE_CONSOLE",
+      "name": "python::CloseConsole",
+      "label": "Python: Close Console",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_PYTHON_DEBUG_FILE",
       "name": "python::DebugFile",
       "label": "Python: Debug File",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_INTERRUPT_CONSOLE",
+      "name": "python::InterruptConsole",
+      "label": "Python: Interrupt Console",
       "namespace": "python",
       "platforms": [
         "linux",
@@ -7730,6 +7772,20 @@
       "enum": "WSAP_ACT_PYTHON_RUN_FILE",
       "name": "python::RunFile",
       "label": "Python: Run File",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_RUN_SELECTION",
+      "name": "python::RunSelection",
+      "label": "Python: Run Selection or Line in Python Console",
       "namespace": "python",
       "platforms": [
         "linux",
@@ -7772,6 +7828,20 @@
       "enum": "WSAP_ACT_PYTHON_SELECT_INTERPRETER",
       "name": "python::SelectInterpreter",
       "label": "Python: Select Interpreter",
+      "namespace": "python",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_PYTHON_SHOW_CONSOLE",
+      "name": "python::ShowConsole",
+      "label": "Python: Show Python Console",
       "namespace": "python",
       "platforms": [
         "linux",

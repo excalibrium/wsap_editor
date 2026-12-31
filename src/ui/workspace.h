@@ -75,6 +75,7 @@ typedef enum wsap_dock_panel_id {
     WSAP_PANEL_DIAGNOSTICS,
     WSAP_PANEL_CALL_HIERARCHY,
     WSAP_PANEL_TESTS,
+    WSAP_PANEL_PYTHON,
     WSAP_PANEL_COUNT,
 } wsap_dock_panel_id;
 
@@ -341,6 +342,8 @@ typedef struct wsap_dock_terminal {
     uint8_t active_side; /* 0=primary, 1=split */
 } wsap_dock_terminal;
 
+/* Maximum number of independent Python consoles in one window. */
+#define WSAP_CONSOLE_MAX 8u
 #define WSAP_LSP_POOL_MAX 4u
 
 /* One warm language-server slot managed by wsap_ide's concurrent LSP pool. */
@@ -486,6 +489,8 @@ typedef struct wsap_ide {
     size_t test_selected;
     uint64_t tests_last_refresh_ms;
     bool tests_dirty;
+    struct wsap_python_console *consoles[WSAP_CONSOLE_MAX];
+    size_t console_count, console_index;
     uint64_t checker_batch;
     wsap_toolchain_registry toolchains;
 
@@ -762,7 +767,7 @@ typedef struct wsap_ide {
     wui_tk_widget *dock_git_change; /* Selected Changes row, owned by its dock. */
     wui_tk_widget *dock_git_commit; /* Selected History row, owned by its dock. */
     wui_tk_input *dock_watch_input;
-    wui_tk_input *dock_console_input;
+    wui_tk_input *dock_console_input, *dock_python_input;
     /* Cached chrome inputs for wsap_ide_sync_chrome() early-return. */
     bool chrome_cache_valid;
     unsigned chrome_state;
@@ -1271,7 +1276,7 @@ bool wsap_ide_poll_io(wsap_ide *ide);
 #define WSAP_IDE_POLL_MS 20u
 
 /* Largest number of descriptors that wsap_ide_poll_fds() reports. */
-#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 5u + WSAP_DAP_CHILD_FD_MAX)
+#define WSAP_IDE_POLL_FD_MAX (4u * WSAP_LSP_POOL_MAX + 5u + WSAP_DAP_CHILD_FD_MAX + WSAP_CONSOLE_MAX)
 
 /* Writes the descriptors whose input wsap_ide_poll_io() reads to fds and returns
  * their number. The set can change with each event and each poll. */

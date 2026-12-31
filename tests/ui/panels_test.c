@@ -452,7 +452,8 @@ static void test_dock_tabs_svg_icons_tooltips_and_dnd(void)
     wsap_panels_rebuild_bottom(&ide);
     wui_tk_widget *bottom_hdr = wui_tk_widget_child_at(bottom, 0u);
     assert(bottom_hdr != NULL);
-    assert(ide.dock_panel_count[WSAP_DOCK_BOTTOM] == 5u);
+    assert(ide.dock_panel_count[WSAP_DOCK_BOTTOM] == 6u);
+    assert(ide.dock_panels[WSAP_DOCK_BOTTOM][5] == WSAP_PANEL_PYTHON);
     assert(ide.dock_panels[WSAP_DOCK_BOTTOM][4] == WSAP_PANEL_TESTS);
     wui_tk_widget *debug_tab = wui_tk_widget_child_at(bottom_hdr, 2u);
     assert(debug_tab != NULL);

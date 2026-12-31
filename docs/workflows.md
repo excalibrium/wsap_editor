@@ -155,6 +155,21 @@ Install [pytest](https://docs.pytest.org/en/stable/how-to/usage.html) in the sel
 | Python → Stop Tests | Cancels the worker and keeps the results already reported |
 | Python → Show Tests | Opens the results without starting a run |
 
+### Python console
+
+Open a Python file and press `Alt+Shift+E` to send the primary selection or current line to the Python panel. The editor runs the unsaved text. For example, select a function definition, run it, then run a call on a separate line. The panel displays the result. Use **Show Python Console** to start an interactive session without running the file.
+
+| Control | Behavior |
+|---|---|
+| `Enter` | Runs a command or supplies a response to `input()`. Responses stay out of command history. |
+| Up and Down | Recall single-line commands and return to the unfinished input. |
+| `Ctrl+C` in the input | Copies a selection. With no selection, interrupts the running command. |
+| Left and right arrows in the header | Switch between project and interpreter sessions. Each keeps its own variables and command history. |
+| Clear Output | Clears visible output and preserves variables. |
+| Close Console | Stops the selected interpreter and discards its session. |
+
+The console requires project trust. It accepts up to 4 MiB per selection. Each window supports eight sessions, each with 32 single-line history entries and up to 1,024 output rows or 1 MiB of scrollback. Closing a project stops its consoles. The editor discards sessions on exit.
+
 ### Debug configurations
 
 To debug a program that needs arguments, such as a web server, describe it in `.wsap/debug.json` or `.zed/debug.json` in the project root. This example starts a Django development server:

@@ -103,6 +103,7 @@ ui_test_src = files(
     'ui/popup_test.c',
     'ui/project_search_test.c',
     'ui/python_test.c',
+    'ui/python_console_test.c',
     'ui/save_test.c',
     'ui/scrollbar_test.c',
     'ui/settings_test.c',

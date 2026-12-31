@@ -157,7 +157,12 @@
 .ide-search-opt:active { background: var(--control-active-bg); color: var(--fg); }
 .ide-search-opt.active { background: var(--control-active-bg); border-color: var(--accent); color: var(--accent); }
 .ide-search-count { color: var(--muted); padding: 0 6px; flex-shrink: 0; font-size: 12px; }
-.ide-test-bar { gap: 6px; min-height: 34px; padding: 3px 8px; }
+.ide-console-project { padding: 0 4px; color: var(--fg); }
+.ide-console-path { width: grow; min-width: 0; padding: 0 4px; color: var(--muted); overflow: clip; }
+.ide-console-state { padding: 0 4px; flex-shrink: 0; color: var(--accent); }
+.ide-console-state.ready { color: var(--git-added); }
+.ide-console-state.stopped { color: var(--danger); }
+.ide-console-bar, .ide-test-bar { gap: 6px; min-height: 34px; padding: 3px 8px; }
 .ide-test-count { flex-shrink: 0; padding: 0 4px; color: var(--muted); }
 .ide-test-count.passed { color: var(--git-added); }
 .ide-test-count.failed { color: var(--danger); }

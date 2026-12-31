@@ -1,5 +1,11 @@
 [
   {
+    "context": "Editor && python && !menu",
+    "bindings": {
+      "alt-shift-e": "python::RunSelection"
+    }
+  },
+  {
     "context": "Pane && !Dock",
     "bindings": {
       "ctrl-alt-pageup": "pane::MoveTabToPreviousSplit",

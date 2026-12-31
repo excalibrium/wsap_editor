@@ -2539,6 +2539,11 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     case WSAP_ACT_PYTHON_SELECT_INTERPRETER:
         wsap_modals_open(ide, WSAP_MODAL_PYTHON_VENVS);
         return true;
+    case WSAP_ACT_PYTHON_RUN_SELECTION:
+    case WSAP_ACT_PYTHON_SHOW_CONSOLE:
+    case WSAP_ACT_PYTHON_CLOSE_CONSOLE:
+    case WSAP_ACT_PYTHON_CLEAR_CONSOLE:
+    case WSAP_ACT_PYTHON_INTERRUPT_CONSOLE:
     case WSAP_ACT_PYTHON_RUN_TEST_AT_CURSOR:
     case WSAP_ACT_PYTHON_RUN_TESTS_IN_FILE:
     case WSAP_ACT_PYTHON_RERUN_FAILED_TESTS:
@@ -4702,6 +4707,10 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
     /* --- REPL --- */
     case WSAP_ACT_REPL_RUN:
     case WSAP_ACT_REPL_RUN_IN_PLACE: {
+        if (wsap_python_source(wsap_ide_active_tab(ide))) {
+            wsap_python_action(ide, WSAP_ACT_PYTHON_RUN_SELECTION);
+            return true;
+        }
         wsap_editor_view *ev = wsap_ide_active_editor(ide);
         if (ev) {
             char *sel = wsap_editor_view_copy_selection(ev);
