@@ -30,7 +30,7 @@
 static uint32_t grid_size_pt_for_px(float font_size_px)
 {
     /* Only the cell grid requires a whole point size. */
-    int pt = (int)lroundf(font_size_px * 0.75f);
+    int pt = (int)lround(wsap_font_from_px(font_size_px, WSAP_FONT_PT));
     if (pt < WUI_TK_FONT_MIN_SIZE_PT) {
         pt = WUI_TK_FONT_MIN_SIZE_PT;
     } else if (pt > WUI_TK_FONT_MAX_SIZE_PT) {

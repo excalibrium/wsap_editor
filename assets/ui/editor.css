@@ -267,6 +267,9 @@
 .ide-overlay.ide-search-picker.preview { width: 1050px; }
 .ide-overlay.ide-search-picker.compact { height: 172px; }
 .ide-search-picker .text-input, .ide-search-picker .text-input:focus { width: grow; height: 37px; min-width: 0; flex-shrink: 0; padding: 0 10px; background: transparent; border-radius: 0; border-width: 0; border-bottom-width: 1px; border-color: var(--picker-border); font-family: var(--buffer-family); font-size: 14px; }
+.ide-btn-compact.ide-font-unit { padding: 0; font-size: 13px; cursor: hand; }
+.ide-btn-compact.ide-font-unit.active { color: var(--accent); background: var(--control-active-bg); border-color: var(--accent); }
+.ide-btn-compact.ide-font-unit:focus-visible { border-color: var(--fg); }
 .ide-btn-compact.ide-align-font { color: var(--accent); font-size: 13px; }
 .ide-btn-compact.ide-align-font:focus-visible { border-color: var(--accent); background: var(--control-active-bg); }
 .ide-btn-accent.ide-font-apply { height: 26px; font-size: 13px; }

@@ -2910,7 +2910,10 @@ static void test_font_controls(void)
         press_button(find_widget_containing(font_controls(settings, titles[i]), values[i]));
         wui_tk_widget *field = ide.modal_list->first_child->first_child;
         wui_tk_input *input = wui_tk_input_of(field);
-        const char *bad[] = { "0", "7.999", i ? "48.01" : "36.01", "10.25pt", "NaN", "1e1", "10..5" };
+        const char *bad[] = {
+            "0", "7.999", i ? "48.01" : "36.01", "5.99pt", i ? "36.01 pt" : "27.01 pt",
+            "10.25em", "10.25 p", "10pxpt", "NaN", "1e1", "10..5",
+        };
         for (size_t j = 0; j < sizeof(bad) / sizeof(bad[0]); ++j) {
             wui_tk_ui_event change = wui_tk_ui_event_text(bad[j], strlen(bad[j]), 0);
             assert(wui_tk_widget_event(field, &change));
@@ -2933,6 +2936,31 @@ static void test_font_controls(void)
         assert(split->font_size_px == (i == 2 ? 10.25f : 14.5f));
     }
     assert(second->editor->font_size_px == 10.25f && grid->font_size_px == 10.25f);
+
+    for (size_t i = 0; i < 3; ++i) {
+        press_button(find_widget_containing(font_controls(settings, titles[i]), "10.25 px"));
+        wui_tk_widget *control = ide.modal_list->first_child;
+        wui_tk_input *input = wui_tk_input_of(control->first_child);
+        press_button(find_widget_containing(control, "pt"));
+        assert(!strcmp(wui_tk_input_text(input), "7.6875"));
+        assert(wsap_modals_font_sample_size(&ide) == 10.25f);
+        assert(wsap_modals_confirm(&ide, false));
+        assert(find_widget_containing(font_controls(settings, titles[i]), "7.6875 pt"));
+        assert(ide.settings.ui_font_size == 10.25f);
+        assert(second->editor->font_size_px == 10.25f && grid->font_size_px == 10.25f);
+    }
+    const char *points[] = { "10", "10.25pt", "10,5 pt" };
+    const char *labels[] = { "10 pt", "10.25 pt", "10.5 pt" };
+    for (size_t i = 0; i < 3; ++i) {
+        press_button(find_widget_containing(font_controls(settings, titles[i]), "7.6875 pt"));
+        wui_tk_widget *field = ide.modal_list->first_child->first_child;
+        wui_tk_ui_event edit = wui_tk_ui_event_text(points[i], strlen(points[i]), 0);
+        assert(wui_tk_widget_event(field, &edit));
+        assert(wsap_modals_confirm(&ide, false));
+        assert(find_widget_containing(font_controls(settings, titles[i]), labels[i]));
+    }
+    assert(ide.settings.ui_font_size == 40.0f / 3.0f && ide.settings.ui_font_unit == WSAP_FONT_PT);
+    assert(second->editor->font_size_px == 41.0f / 3.0f && grid->font_size_px == 14);
     wsap_ide_destroy(&ide);
     wui_tk_font_done_session(fonts);
 }

@@ -8,12 +8,14 @@
 typedef struct wsap_font_picker {
     wui_tk_input *input;
     float size;
+    wsap_font_unit unit;
     bool valid;
 } wsap_font_picker;
 
-/* Adds a size field to the current font picker. The parent owns the result.
- * Returns NULL on allocation failure. */
-wsap_font_picker *wsap_font_picker_new(wui_tk_widget *parent, wsap_ide *ide, float size);
+/* Adds a size field displaying the logical pixel size in unit. The parent
+ * owns the result. Returns NULL on allocation failure. */
+wsap_font_picker *wsap_font_picker_new(wui_tk_widget *parent, wsap_ide *ide, float size,
+                                       wsap_font_unit unit);
 
 /* Copies the selected family for the pixel preview. Pass NULL when the
  * search has no matches. */

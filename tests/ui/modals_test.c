@@ -455,7 +455,16 @@ static void test_font_pixels(wui_tk_font_session *fonts)
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1200, 960));
     wsap_modals_open(&ide, WSAP_MODAL_BUFFER_FONT);
     press_key(&surface, WUI_TK_UI_KEY_TAB);
-    enter_size(&surface, "10.25");
+    enter_size(&surface, "10 pt");
+    assert(wsap_modals_font_sample_size(&ide) == 40.0f / 3.0f);
+    check_pixel_samples(&surface, fonts, 1, "Use 9.75 pt");
+    check_pixel_samples(&surface, fonts, 1.5f, NULL);
+    check_pixel_samples(&surface, fonts, 2, "Use 10.125 pt");
+    press_key(&surface, WUI_TK_UI_KEY_TAB);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER);
+    assert(wsap_modals_font_sample_size(&ide) == 13.5f);
+    check_pixel_samples(&surface, fonts, 2, NULL);
+    enter_size(&surface, "10.25 px");
     assert(wsap_modals_font_sample_size(&ide) == 10.25f);
     assert(ide.settings.buffer_font_size == WSAP_DEFAULT_BUFFER_FONT_SIZE);
     uint64_t first = check_pixel_samples(&surface, fonts, 1, "Use 10 px");

@@ -2717,17 +2717,18 @@ static bool ci_contains(const char *hay, const char *needle)
 typedef struct font_setting {
     char **family;
     float *size;
+    wsap_font_unit *unit;
 } font_setting;
 
 static font_setting picker_font_setting(wsap_settings *settings, wsap_modal_kind kind)
 {
     switch (kind) {
     case WSAP_MODAL_UI_FONT:
-        return (font_setting){ &settings->ui_font_family, &settings->ui_font_size };
+        return (font_setting){ &settings->ui_font_family, &settings->ui_font_size, &settings->ui_font_unit };
     case WSAP_MODAL_BUFFER_FONT:
-        return (font_setting){ &settings->buffer_font_family, &settings->buffer_font_size };
+        return (font_setting){ &settings->buffer_font_family, &settings->buffer_font_size, &settings->buffer_font_unit };
     case WSAP_MODAL_TERMINAL_FONT:
-        return (font_setting){ &settings->terminal_font_family, &settings->terminal_font_size };
+        return (font_setting){ &settings->terminal_font_family, &settings->terminal_font_size, &settings->terminal_font_unit };
     default:
         return (font_setting){0};
     }
@@ -5550,12 +5551,14 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     const wsap_picker_entry *sel = &ide->picker_items[ide->picker_selected];
     wsap_modal_kind kind = ide->modal_kind;
     float font_size = 0;
+    wsap_font_unit font_unit = WSAP_FONT_PX;
     if (ex && ex->font_picker) {
         if (!ex->font_picker->valid) {
             wsap_font_picker_focus(ex->font_picker);
             return false;
         }
         font_size = ex->font_picker->size;
+        font_unit = ex->font_picker->unit;
     }
     if (sel->create) return create_queried_file(ide);
     if ((kind == WSAP_MODAL_THEMES || kind == WSAP_MODAL_COMMAND_PALETTE) &&
@@ -5732,12 +5735,21 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_BUFFER_FONT:
     case WSAP_MODAL_TERMINAL_FONT: {
         font_setting setting = picker_font_setting(&ide->settings, kind);
-        free(*setting.family);
-        *setting.family = payload;
-        payload = NULL;
-        if (font_size > 0) *setting.size = font_size;
-        if (kind != WSAP_MODAL_TERMINAL_FONT) wsap_ide_refresh_style(ide);
-        wsap_ide_sync_fonts(ide);
+        bool changed = !*setting.family || strcmp(*setting.family, payload);
+        if (changed) {
+            free(*setting.family);
+            *setting.family = payload;
+            payload = NULL;
+        }
+        if (font_size > 0) {
+            changed |= *setting.size != font_size;
+            *setting.size = font_size;
+            *setting.unit = font_unit;
+        }
+        if (changed) {
+            if (kind != WSAP_MODAL_TERMINAL_FONT) wsap_ide_refresh_style(ide);
+            wsap_ide_sync_fonts(ide);
+        }
         wsap_panels_refresh_settings(ide);
         ok = true;
         break;
@@ -6489,7 +6501,7 @@ static void ensure_picker_ui(wsap_ide *ide)
     wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
 
     if (setting.size) {
-        ex->font_picker = wsap_font_picker_new(ide->modal_list, ide, *setting.size);
+        ex->font_picker = wsap_font_picker_new(ide->modal_list, ide, *setting.size, *setting.unit);
         if (ex->font_picker)
             wui_tk_widget_set_key_capture(wui_tk_input_widget(ex->font_picker->input),
                                           modal_input_key_capture, ide);

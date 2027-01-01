@@ -9340,9 +9340,10 @@ static void sync_settings_controls(settings_view *view)
         wui_tk_button_set_text(c->theme, ide->theme ? ide->theme->name : "One Dark");
         const char *families[] = { s->ui_font_family, s->buffer_font_family, s->terminal_font_family };
         const float sizes[] = { s->ui_font_size, s->buffer_font_size, s->terminal_font_size };
+        const wsap_font_unit units[] = { s->ui_font_unit, s->buffer_font_unit, s->terminal_font_unit };
         for (size_t i = 0; i <= STEP_TERMINAL_FONT; ++i) {
             char value[32];
-            snprintf(value, sizeof(value), "%.7g px", sizes[i]);
+            wsap_font_size_format(value, sizeof(value), sizes[i], units[i], true);
             wui_tk_button_set_text(c->fonts[i], wsap_font_family_label(font_kinds[i], families[i]));
             wui_tk_button_set_text(c->font_sizes[i], value);
         }

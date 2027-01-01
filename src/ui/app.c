@@ -123,7 +123,7 @@ static void copy_damage(uint32_t *dst, const uint32_t *src, wui_tk_vec2i size,
 /* The window host takes whole points. Widget styles use logical pixels. */
 static int ui_font_points(float size_px)
 {
-    int points = (int)(size_px * 0.75f + 0.5f);
+    int points = (int)(wsap_font_from_px(size_px, WSAP_FONT_PT) + 0.5);
     return points < 7 ? 7 : points;
 }
 
