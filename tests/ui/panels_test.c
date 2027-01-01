@@ -2912,7 +2912,7 @@ static void test_font_controls(void)
         wui_tk_input *input = wui_tk_input_of(field);
         const char *bad[] = {
             "0", "7.999", i ? "48.01" : "36.01", "5.99pt", i ? "36.01 pt" : "27.01 pt",
-            "10.25em", "10.25 p", "10pxpt", "NaN", "1e1", "10..5",
+            "7.99 px", "10.25em", "10.25 p", "10pxpt", "NaN", "1e1", "10..5",
         };
         for (size_t j = 0; j < sizeof(bad) / sizeof(bad[0]); ++j) {
             wui_tk_ui_event change = wui_tk_ui_event_text(bad[j], strlen(bad[j]), 0);

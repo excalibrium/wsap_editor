@@ -233,10 +233,16 @@ static bool load_float_field(yyjson_val *obj, const char *key, float *slot, floa
 static void load_font_size(yyjson_val *obj, const char *key, float *px, wsap_font_unit *unit, int max_px)
 {
     /* Numeric settings predate unit selection and always denote logical pixels. */
-    wsap_font_unit parsed = WSAP_FONT_PX;
-    if (load_float_field(obj, key, px, WSAP_MIN_FONT_SIZE, (float)max_px) ||
-        wsap_font_size_parse(wsap_config_string(yyjson_obj_get(obj, key)), max_px, &parsed, px))
-        *unit = parsed;
+    if (load_float_field(obj, key, px, WSAP_MIN_FONT_SIZE, (float)max_px)) {
+        *unit = WSAP_FONT_PX;
+        return;
+    }
+    const char *text = wsap_config_string(yyjson_obj_get(obj, key));
+    wsap_font_size parsed = wsap_font_size_parse(text, max_px, WSAP_FONT_PX);
+    if (parsed.px) {
+        *px = parsed.px;
+        *unit = parsed.unit;
+    }
 }
 
 static void save_font_size(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
@@ -249,8 +255,7 @@ static void save_font_size(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char 
     char text[32];
     wsap_font_size_format(text, sizeof(text), px, unit, true);
     /* A whole pixel at fractional scale may need more digits than its label. */
-    float restored;
-    if (!wsap_font_size_parse(text, WSAP_MAX_TEXT_FONT_SIZE, &unit, &restored) || restored != px)
+    if (wsap_font_size_parse(text, WSAP_MAX_TEXT_FONT_SIZE, unit).px != px)
         snprintf(text, sizeof(text), "%.9g pt", wsap_font_from_px(px, unit));
     yyjson_mut_obj_add_strcpy(doc, obj, key, text);
 }
@@ -848,7 +853,9 @@ bool wsap_settings_save(wsap_settings *s)
 static float zoom_size(float px, wsap_font_unit unit, float delta, float maximum, float initial)
 {
     if (delta == 0) return initial;
-    return clamp_f((float)(px + wsap_font_to_px(delta, unit)), WSAP_MIN_FONT_SIZE, maximum);
+    /* Step in the displayed unit so 10 pt + 1 pt matches typing 11 pt. */
+    float value = (float)wsap_font_from_px(px, unit);
+    return clamp_f((float)wsap_font_to_px(value + delta, unit), WSAP_MIN_FONT_SIZE, maximum);
 }
 
 void wsap_settings_zoom_buffer(wsap_settings *s, float delta)

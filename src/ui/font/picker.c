@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include <wui_tk/custom.h>
 #include <wui_tk/render.h>
@@ -29,6 +30,7 @@ typedef struct font_control {
     wsap_ide *ide;
     wui_tk_button *align, *units[2];
     int maximum;
+    size_t number_length;
     float suggestion;
     wui_tk_font_role role;
     char family[sizeof(((wui_tk_css_style *)0)->font_family)];
@@ -122,10 +124,10 @@ static void set_size(font_control *control, bool valid, float px, wsap_font_unit
 
 static void read_size(font_control *control, wsap_font_unit unit)
 {
-    float px = 0;
     const char *text = wui_tk_input_text(control->draft.input);
-    bool valid = wsap_font_size_parse(text, control->maximum, &unit, &px);
-    set_size(control, valid, px, unit);
+    wsap_font_size size = wsap_font_size_parse(text, control->maximum, unit);
+    control->number_length = size.number_length;
+    set_size(control, size.px > 0, size.px, size.unit);
 }
 
 static void size_changed(wui_tk_input *input, void *data)
@@ -153,6 +155,16 @@ static void change_unit(wui_tk_button *button, void *data)
     if (control->draft.valid) {
         display_size(control, control->draft.size, unit);
     } else {
+        /* Reinterpret the number in the new unit. A typed suffix would
+         * otherwise override the button, for example when fixing 40 pt. */
+        if (control->number_length) {
+            wui_tk_input *input = control->draft.input;
+            char *number = strndup(wui_tk_input_text(input), control->number_length);
+            if (!number) return;
+            wui_tk_status result = wui_tk_input_set_text(input, number);
+            free(number);
+            if (result != WUI_TK_OK) return;
+        }
         read_size(control, unit);
         wsap_font_picker_focus(&control->draft);
     }

@@ -35,9 +35,18 @@ static inline double wsap_font_to_px(double value, wsap_font_unit unit)
     return unit == WSAP_FONT_PT ? value * (96.0 / 72.0) : value;
 }
 
-/* Parses a decimal size in *unit or the explicit px or pt suffix. Updates *unit
- * and *px only when the result is within the role's logical pixel range. */
-bool wsap_font_size_parse(const char *text, int maximum, wsap_font_unit *unit, float *px);
+/* Parsed size. The logical pixel size is zero for invalid input. An explicit
+ * suffix on a decimal sets the unit and the byte length of the number even
+ * when the value is out of range. Without a suffix, number_length is zero. */
+typedef struct wsap_font_size {
+    float px;
+    wsap_font_unit unit;
+    size_t number_length;
+} wsap_font_size;
+
+/* Parses a decimal size with an optional px or pt suffix. A bare number
+ * uses unit. A null string or malformed input leaves the unit unchanged. */
+wsap_font_size wsap_font_size_parse(const char *text, int maximum, wsap_font_unit unit);
 
 /* Writes a decimal value in unit, appending the unit if suffix is true.
  * A 32-byte buffer suffices for every supported size. */

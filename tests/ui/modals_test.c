@@ -492,6 +492,17 @@ static void test_font_pixels(wui_tk_font_session *fonts)
     enter_size(&surface, "10");
     check_pixel_samples(&surface, fonts, 1.25f, "Use 10.4 px");
     check_pixel_samples(&surface, fonts, 1.5f, NULL);
+    /* Without a suggestion, Tab reaches the other unit and Enter restores
+     * focus to the converted value. */
+    const char *labels[] = { "7.5", "10" };
+    for (size_t i = 0; i < 2; ++i) {
+        press_key(&surface, WUI_TK_UI_KEY_TAB);
+        press_key(&surface, WUI_TK_UI_KEY_ENTER);
+        wui_tk_input *field = wui_tk_input_of(wui_tk_surface_focused(&surface));
+        assert(field && !strcmp(wui_tk_input_text(field), labels[i]));
+        assert(wsap_modals_font_sample_size(&ide) == 10);
+        check_pixel_samples(&surface, fonts, 1.5f, NULL);
+    }
     enter_size(&surface, "10.4");
     check_pixel_samples(&surface, fonts, 1.25f, NULL);
     enter_size(&surface, "9.45");
@@ -502,6 +513,15 @@ static void test_font_pixels(wui_tk_font_session *fonts)
     check_pixel_samples(&surface, fonts, 1.2f, "Use 47.5 px");
     enter_size(&surface, "50");
     check_pixel_samples(&surface, fonts, 2, NULL);
+    enter_size(&surface, "40 pt");
+    check_pixel_samples(&surface, fonts, 2, NULL);
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "Enter 6 to 36 pt"));
+    wui_tk_scene_destroy(&scene);
+    assert(!wsap_modals_confirm(&ide, false));
+    press_key(&surface, WUI_TK_UI_KEY_TAB);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER);
+    assert(wsap_modals_font_sample_size(&ide) == 40);
 
     /* Inserting a whole value at once can shrink the list in the same frame. */
     enter_size(&surface, "12");

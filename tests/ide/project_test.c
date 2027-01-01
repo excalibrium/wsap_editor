@@ -35,6 +35,12 @@ static void test_font_units(const char *root)
            s.terminal_font_unit == WSAP_FONT_PT);
     assert(s.profile_count == 1 && s.profiles[0].buffer_font_size == 16);
     assert(s.profiles[0].ui_font_unit == WSAP_FONT_PT && s.profiles[0].buffer_font_unit == WSAP_FONT_PT);
+    for (int i = 0; i < 3; ++i) {
+        wsap_settings_zoom_ui(&s, 1);
+        assert(s.ui_font_size == 44.0f / 3.0f);
+        wsap_settings_zoom_ui(&s, -1);
+        assert(s.ui_font_size == 40.0f / 3.0f);
+    }
     wsap_settings_zoom_ui(&s, -1);
     wsap_settings_zoom_buffer(&s, 1);
     wsap_settings_zoom_terminal(&s, 3);
