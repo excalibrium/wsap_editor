@@ -49,8 +49,8 @@ static void update_status(wsap_ide *ide)
     wui_tk_widget *widget = wui_tk_button_widget(ide->status_recording);
     wui_tk_session_stats stats = wui_tk_session_get_stats(ide->timing_session);
     wui_tk_widget_set_hidden(widget, !stats.capacity);
-    if (!stats.capacity) return;
     wsap_ide_sync_statusbar_width(ide, ide->chrome_width);
+    if (!stats.capacity) return;
     bool saving = ide->recording_export != NULL;
     const char *name = saving ? "Saving performance recording" :
                        stats.recording ? "Stop and save performance recording" :
