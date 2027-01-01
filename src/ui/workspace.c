@@ -11443,6 +11443,7 @@ void wsap_ide_build_ui(wsap_ide *ide)
     /* Compact single-row status bar. */
     ide->statusbar = wui_tk_row_new(root);
     wui_tk_widget_set_class(ide->statusbar, "ide-statusbar");
+    wsap_recording_build_status(ide);
     ide->status_left = wui_tk_row_new(ide->statusbar);
     wui_tk_widget_set_class(ide->status_left, "ide-status-left");
     wui_tk_widget_set_event_handler(ide->status_left, status_left_event_cb, ide);
@@ -11451,7 +11452,6 @@ void wsap_ide_build_ui(wsap_ide *ide)
     wsap_icon_set_button(ide->icon_cache, term, WSAP_ICON_FILE_TERMINAL);
     wui_tk_button_set_action_id(term, WSAP_ACT_TERMINAL_PANEL_TOGGLE);
     ide->status_term_btn = wui_tk_button_widget(term);
-    wsap_recording_build_status(ide);
     wui_tk_widget *sp = wui_tk_row_new(ide->statusbar);
     wui_tk_widget_set_class(sp, "ide-status-spacer");
     ide->status_pos_btn = add_status_item(ide->statusbar, "Ln 1, Col 1",

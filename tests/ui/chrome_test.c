@@ -1195,8 +1195,7 @@ static void test_recording_button(float font_size)
                 assert(left.width > 0 && left.x + left.width <= term.x);
                 assert(term.x + term.width <= pos.x && pos.width > 0);
                 if (state != IDLE) {
-                    assert(term.x + term.width <= rec.x && rec.width > 0);
-                    assert(rec.x + rec.width <= pos.x);
+                    assert(rec.x >= 0 && rec.width > 0 && rec.x + rec.width <= left.x);
                 }
                 assert(pos.x + pos.width <= width * scale);
                 wui_tk_rect2i vim = wui_tk_widget_bounds(ide.status_vim_btn);
