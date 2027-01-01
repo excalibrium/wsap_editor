@@ -220,21 +220,39 @@ static void load_bool_field(yyjson_val *obj, const char *key, bool *slot)
     }
 }
 
-static void load_float_field(yyjson_val *obj, const char *key, float *slot, float lo, float hi)
+static bool load_float_field(yyjson_val *obj, const char *key, float *slot, float lo, float hi)
 {
     yyjson_val *v = yyjson_obj_get(obj, key);
-    if (v && yyjson_is_num(v)) {
-        double d = yyjson_get_num(v);
-        if (isfinite(d)) {
-            if (d < (double)lo) {
-                *slot = lo;
-            } else if (d > (double)hi) {
-                *slot = hi;
-            } else {
-                *slot = clamp_f((float)d, lo, hi);
-            }
-        }
+    if (!yyjson_is_num(v)) return false;
+    double value = yyjson_get_num(v);
+    if (!isfinite(value)) return false;
+    *slot = value < lo ? lo : value > hi ? hi : (float)value;
+    return true;
+}
+
+static void load_font_size(yyjson_val *obj, const char *key, float *px, wsap_font_unit *unit, int max_px)
+{
+    /* Numeric settings predate unit selection and always denote logical pixels. */
+    wsap_font_unit parsed = WSAP_FONT_PX;
+    if (load_float_field(obj, key, px, WSAP_MIN_FONT_SIZE, (float)max_px) ||
+        wsap_font_size_parse(wsap_config_string(yyjson_obj_get(obj, key)), max_px, &parsed, px))
+        *unit = parsed;
+}
+
+static void save_font_size(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *key,
+                           float px, wsap_font_unit unit)
+{
+    if (unit == WSAP_FONT_PX) {
+        yyjson_mut_obj_add_real(doc, obj, key, (double)px);
+        return;
     }
+    char text[32];
+    wsap_font_size_format(text, sizeof(text), px, unit, true);
+    /* A whole pixel at fractional scale may need more digits than its label. */
+    float restored;
+    if (!wsap_font_size_parse(text, WSAP_MAX_TEXT_FONT_SIZE, &unit, &restored) || restored != px)
+        snprintf(text, sizeof(text), "%.9g pt", wsap_font_from_px(px, unit));
+    yyjson_mut_obj_add_strcpy(doc, obj, key, text);
 }
 
 static void load_u32_field(yyjson_val *obj, const char *key, uint32_t *slot, uint32_t lo, uint32_t hi)
@@ -431,8 +449,8 @@ static void read_profile_fields(yyjson_val *obj, wsap_settings_profile *p)
     }
     if (!theme && inherited_dark == p->dark_mode) theme = p->theme_name;
     p->theme_name = dup_str(theme && *theme ? theme : (p->dark_mode ? "One Dark" : "One Light"));
-    load_float_field(obj, "ui_font_size", &p->ui_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_UI_FONT_SIZE);
-    load_float_field(obj, "buffer_font_size", &p->buffer_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
+    load_font_size(obj, "ui_font_size", &p->ui_font_size, &p->ui_font_unit, WSAP_MAX_UI_FONT_SIZE);
+    load_font_size(obj, "buffer_font_size", &p->buffer_font_size, &p->buffer_font_unit, WSAP_MAX_TEXT_FONT_SIZE);
     load_bool_field(obj, "vim_mode", &p->vim_mode);
     load_bool_field(obj, "soft_wrap", &p->soft_wrap);
     uint32_t lines = p->line_numbers;
@@ -449,6 +467,7 @@ static bool load_profiles(yyjson_val *root, wsap_settings *s)
     wsap_settings_profile base = {
         .theme_name = s->theme_name, .dark_mode = s->dark_mode,
         .ui_font_size = s->ui_font_size, .buffer_font_size = s->buffer_font_size,
+        .ui_font_unit = s->ui_font_unit, .buffer_font_unit = s->buffer_font_unit,
         .vim_mode = s->vim_mode, .soft_wrap = s->soft_wrap, .line_numbers = s->line_numbers,
     };
     read_profile_fields(root, &base);
@@ -599,9 +618,11 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     load_str_field(root, "buffer_font_family", &s->buffer_font_family);
     load_str_field(root, "terminal_font_family", &s->terminal_font_family);
     /* Older configurations used the buffer size in terminals. */
-    if (yyjson_obj_get(root, "buffer_font_size") && !yyjson_obj_get(root, "terminal_font_size"))
+    if (yyjson_obj_get(root, "buffer_font_size") && !yyjson_obj_get(root, "terminal_font_size")) {
         s->terminal_font_size = s->buffer_font_size;
-    load_float_field(root, "terminal_font_size", &s->terminal_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
+        s->terminal_font_unit = s->buffer_font_unit;
+    }
+    load_font_size(root, "terminal_font_size", &s->terminal_font_size, &s->terminal_font_unit, WSAP_MAX_TEXT_FONT_SIZE);
     load_u32_field(root, "tab_size", &s->tab_size, 1u, 16u);
     load_bool_field(root, "soft_tabs", &s->soft_tabs);
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
@@ -694,12 +715,12 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
     yyjson_mut_obj_add_strcpy(mdoc, root, "theme_name", s->theme_name ? s->theme_name : "One Dark");
     yyjson_mut_obj_add_bool(mdoc, root, "dark_mode", s->dark_mode);
     yyjson_mut_obj_add_strcpy(mdoc, root, "ui_font_family", s->ui_font_family ? s->ui_font_family : "sans-serif");
-    yyjson_mut_obj_add_real(mdoc, root, "ui_font_size", (double)s->ui_font_size);
+    save_font_size(mdoc, root, "ui_font_size", s->ui_font_size, s->ui_font_unit);
     yyjson_mut_obj_add_strcpy(mdoc, root, "buffer_font_family", s->buffer_font_family ? s->buffer_font_family : "monospace");
-    yyjson_mut_obj_add_real(mdoc, root, "buffer_font_size", (double)s->buffer_font_size);
+    save_font_size(mdoc, root, "buffer_font_size", s->buffer_font_size, s->buffer_font_unit);
     yyjson_mut_obj_add_strcpy(mdoc, root, "terminal_font_family",
                               s->terminal_font_family ? s->terminal_font_family : "monospace");
-    yyjson_mut_obj_add_real(mdoc, root, "terminal_font_size", (double)s->terminal_font_size);
+    save_font_size(mdoc, root, "terminal_font_size", s->terminal_font_size, s->terminal_font_unit);
     yyjson_mut_obj_add_uint(mdoc, root, "tab_size", s->tab_size);
     yyjson_mut_obj_add_bool(mdoc, root, "soft_tabs", s->soft_tabs);
     yyjson_mut_obj_add_bool(mdoc, root, "soft_wrap", s->soft_wrap);
@@ -783,8 +804,8 @@ bool wsap_settings_save_file(wsap_settings *s, const char *path)
         yyjson_mut_obj_add_strcpy(mdoc, po, "name", p->name ? p->name : "");
         yyjson_mut_obj_add_strcpy(mdoc, po, "theme_name", p->theme_name ? p->theme_name : "One Dark");
         yyjson_mut_obj_add_bool(mdoc, po, "dark_mode", p->dark_mode);
-        yyjson_mut_obj_add_real(mdoc, po, "ui_font_size", (double)p->ui_font_size);
-        yyjson_mut_obj_add_real(mdoc, po, "buffer_font_size", (double)p->buffer_font_size);
+        save_font_size(mdoc, po, "ui_font_size", p->ui_font_size, p->ui_font_unit);
+        save_font_size(mdoc, po, "buffer_font_size", p->buffer_font_size, p->buffer_font_unit);
         yyjson_mut_obj_add_bool(mdoc, po, "vim_mode", p->vim_mode);
         yyjson_mut_obj_add_bool(mdoc, po, "soft_wrap", p->soft_wrap);
         yyjson_mut_obj_add_uint(mdoc, po, "line_numbers", p->line_numbers);
@@ -824,35 +845,28 @@ bool wsap_settings_save(wsap_settings *s)
     return ok;
 }
 
+static float zoom_size(float px, wsap_font_unit unit, float delta, float maximum, float initial)
+{
+    if (delta == 0) return initial;
+    return clamp_f((float)(px + wsap_font_to_px(delta, unit)), WSAP_MIN_FONT_SIZE, maximum);
+}
+
 void wsap_settings_zoom_buffer(wsap_settings *s, float delta)
 {
-    if (!s) {
-        return;
-    }
-    if (delta == 0.0f) {
-        s->buffer_font_size = WSAP_DEFAULT_BUFFER_FONT_SIZE;
-    } else {
-        s->buffer_font_size = clamp_f(s->buffer_font_size + delta, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
-    }
+    if (s) s->buffer_font_size = zoom_size(s->buffer_font_size, s->buffer_font_unit, delta,
+                                           WSAP_MAX_TEXT_FONT_SIZE, WSAP_DEFAULT_BUFFER_FONT_SIZE);
 }
 
 void wsap_settings_zoom_terminal(wsap_settings *s, float delta)
 {
-    if (!s) return;
-    s->terminal_font_size = delta == 0.0f ? WSAP_DEFAULT_TERMINAL_FONT_SIZE
-        : clamp_f(s->terminal_font_size + delta, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
+    if (s) s->terminal_font_size = zoom_size(s->terminal_font_size, s->terminal_font_unit, delta,
+                                             WSAP_MAX_TEXT_FONT_SIZE, WSAP_DEFAULT_TERMINAL_FONT_SIZE);
 }
 
 void wsap_settings_zoom_ui(wsap_settings *s, float delta)
 {
-    if (!s) {
-        return;
-    }
-    if (delta == 0.0f) {
-        s->ui_font_size = WSAP_DEFAULT_UI_FONT_SIZE;
-    } else {
-        s->ui_font_size = clamp_f(s->ui_font_size + delta, WSAP_MIN_FONT_SIZE, WSAP_MAX_UI_FONT_SIZE);
-    }
+    if (s) s->ui_font_size = zoom_size(s->ui_font_size, s->ui_font_unit, delta,
+                                       WSAP_MAX_UI_FONT_SIZE, WSAP_DEFAULT_UI_FONT_SIZE);
 }
 
 void wsap_settings_toggle_mode(wsap_settings *s)
@@ -888,6 +902,8 @@ bool wsap_settings_apply_profile(wsap_settings *s, const wsap_settings_profile *
     s->profile_name = name;
     s->theme_name = theme;
     s->dark_mode = p->dark_mode;
+    s->ui_font_unit = p->ui_font_unit;
+    s->buffer_font_unit = p->buffer_font_unit;
     s->ui_font_size = clamp_f(p->ui_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_UI_FONT_SIZE);
     s->buffer_font_size = clamp_f(p->buffer_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
     s->vim_mode = p->vim_mode;

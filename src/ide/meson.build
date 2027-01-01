@@ -6,6 +6,7 @@ ide_src = files(
     'debug/dap.c',
     'debug/js.c',
     'diff.c',
+    'font_size.c',
     'git.c',
     'icon_pack.c',
     'keymap.c',

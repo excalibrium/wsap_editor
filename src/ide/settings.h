@@ -1,6 +1,7 @@
 #ifndef WSAP_IDE_SETTINGS_H
 #define WSAP_IDE_SETTINGS_H
 
+#include "ide/font_size.h"
 #include "ide/lsp/config.h"
 
 #include <stdbool.h>
@@ -8,13 +9,6 @@
 #include <stdint.h>
 
 struct yyjson_val;
-
-/* Smallest supported font size in logical pixels for every font role. */
-#define WSAP_MIN_FONT_SIZE 8
-/* Largest supported UI font size in logical pixels. */
-#define WSAP_MAX_UI_FONT_SIZE 36
-/* Largest supported buffer or terminal font size in logical pixels. */
-#define WSAP_MAX_TEXT_FONT_SIZE 48
 
 /* Logical pixels, before display scaling. */
 #define WSAP_DEFAULT_UI_FONT_SIZE 16
@@ -55,6 +49,8 @@ typedef struct wsap_settings_profile {
     bool dark_mode;
     float ui_font_size;
     float buffer_font_size;
+    wsap_font_unit ui_font_unit;
+    wsap_font_unit buffer_font_unit;
     bool vim_mode;
     bool soft_wrap;
     uint8_t line_numbers;
@@ -128,10 +124,13 @@ typedef struct wsap_settings {
     bool dark_mode;
     char *ui_font_family;
     float ui_font_size;
+    wsap_font_unit ui_font_unit;
     char *buffer_font_family;
     float buffer_font_size;
+    wsap_font_unit buffer_font_unit;
     char *terminal_font_family;
     float terminal_font_size;
+    wsap_font_unit terminal_font_unit;
     uint32_t tab_size;
     bool soft_tabs;
     bool soft_wrap;
@@ -230,13 +229,16 @@ bool wsap_settings_load(wsap_settings *s);
 /* Saves settings to wsap_settings_config_path(). Returns false on failure. */
 bool wsap_settings_save(wsap_settings *s);
 
-/* Adjusts the buffer size, clamped to [8, 48]. Zero restores the default. */
+/* Adjusts the buffer size in its selected unit. Clamps to 8–48 logical pixels.
+ * Zero restores the default size in the same unit. */
 void wsap_settings_zoom_buffer(wsap_settings *s, float delta);
 
-/* Adjusts the terminal size, clamped to [8, 48]. Zero restores the default. */
+/* Adjusts the terminal size in its selected unit. Clamps to 8–48 logical pixels.
+ * Zero restores the default size in the same unit. */
 void wsap_settings_zoom_terminal(wsap_settings *s, float delta);
 
-/* Adjusts the UI size, clamped to [8, 36]. Zero restores the default. */
+/* Adjusts the UI size in its selected unit. Clamps to 8–36 logical pixels.
+ * Zero restores the default size in the same unit. */
 void wsap_settings_zoom_ui(wsap_settings *s, float delta);
 
 /* Toggles dark_mode between light and dark themes. */

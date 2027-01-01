@@ -19,6 +19,62 @@ static bool exists(const char *path)
     return lstat(path, &st) == 0;
 }
 
+static void test_font_units(const char *root)
+{
+    wsap_settings s;
+    wsap_settings_init_defaults(&s);
+    char path[PATH_MAX];
+    test_path_join(path, sizeof(path), root, "font-units.json");
+    test_write_string(path, "{\"ui_font_size\":\"10 pt\",\"buffer_font_size\":\"10.25px\","
+                            "\"terminal_font_size\":\"10,5 PT\","
+                            "\"profiles\":[{\"name\":\"Reading\",\"buffer_font_size\":\"12pt\"}]}");
+    assert(wsap_settings_load_file(&s, path));
+    assert(s.ui_font_size == 40.0f / 3.0f);
+    assert(s.buffer_font_size == 10.25f && s.terminal_font_size == 14);
+    assert(s.ui_font_unit == WSAP_FONT_PT && s.buffer_font_unit == WSAP_FONT_PX &&
+           s.terminal_font_unit == WSAP_FONT_PT);
+    assert(s.profile_count == 1 && s.profiles[0].buffer_font_size == 16);
+    assert(s.profiles[0].ui_font_unit == WSAP_FONT_PT && s.profiles[0].buffer_font_unit == WSAP_FONT_PT);
+    wsap_settings_zoom_ui(&s, -1);
+    wsap_settings_zoom_buffer(&s, 1);
+    wsap_settings_zoom_terminal(&s, 3);
+    assert(s.ui_font_size == 12 && s.buffer_font_size == 11.25f && s.terminal_font_size == 18);
+    assert(wsap_settings_save_file(&s, path));
+    wsap_settings_clear(&s);
+    wsap_settings_init_defaults(&s);
+    assert(wsap_settings_load_file(&s, path));
+    assert(s.ui_font_size == 12 && s.buffer_font_size == 11.25f && s.terminal_font_size == 18);
+    assert(s.ui_font_unit == WSAP_FONT_PT && s.buffer_font_unit == WSAP_FONT_PX &&
+           s.terminal_font_unit == WSAP_FONT_PT);
+    assert(wsap_settings_cycle_profile(&s));
+    assert(s.ui_font_size == 40.0f / 3.0f && s.buffer_font_size == 16);
+    wsap_settings_zoom_buffer(&s, 3);
+    assert(s.buffer_font_size == 20);
+    test_write_string(path, "{\"ui_font_size\":10,\"buffer_font_size\":\"9 pt\"}");
+    assert(wsap_settings_load_file(&s, path));
+    assert(s.ui_font_size == 10 && s.buffer_font_size == 12 && s.terminal_font_size == 12);
+    wsap_settings_zoom_ui(&s, 1);
+    wsap_settings_zoom_terminal(&s, 3);
+    assert(s.ui_font_size == 11 && s.terminal_font_size == 16);
+    test_write_string(path, "{\"ui_font_size\":\"28pt\",\"buffer_font_size\":\"10em\","
+                            "\"terminal_font_size\":\"10pt\\u0000px\"}");
+    assert(wsap_settings_load_file(&s, path));
+    assert(s.ui_font_size == 11 && s.buffer_font_size == 12 && s.terminal_font_size == 16);
+    assert(s.ui_font_unit == WSAP_FONT_PX && s.buffer_font_unit == WSAP_FONT_PT);
+    wsap_settings_zoom_buffer(&s, 0);
+    assert(s.buffer_font_size == WSAP_DEFAULT_BUFFER_FONT_SIZE && s.buffer_font_unit == WSAP_FONT_PT);
+
+    /* The rounded text in a picker can have fewer digits than a snapped size. */
+    s.buffer_font_size = 18 / 1.75f;
+    for (int i = 0; i < 3; ++i) {
+        assert(wsap_settings_save_file(&s, path));
+        s.buffer_font_size = 8;
+        assert(wsap_settings_load_file(&s, path));
+        assert(s.buffer_font_size == 18 / 1.75f && s.buffer_font_unit == WSAP_FONT_PT);
+    }
+    wsap_settings_clear(&s);
+}
+
 static void test_settings_roundtrip(const char *root)
 {
     wsap_settings s;
@@ -679,6 +735,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "project");
     test_env_isolate(root);
     test_settings_roundtrip(root);
+    test_font_units(root);
     test_config_and_settings_edges(root);
     test_project_tree_and_ops(root);
     test_project_edges(root);
