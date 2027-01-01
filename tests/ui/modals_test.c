@@ -504,6 +504,15 @@ static void test_font_pixels(wui_tk_font_session *fonts)
     const char *selected = ide.picker_items[ide.picker_selected].label;
     assert(scene_has_text(&scene, selected));
     wui_tk_scene_destroy(&scene);
+
+    /* At 200% the preview collapses. Moving back to 100% reopens it
+     * without a size edit or a selection event. */
+    enter_size(&surface, "10.5");
+    check_pixel_samples(&surface, fonts, 2, NULL);
+    check_pixel_samples(&surface, fonts, 1, "Use 11 px");
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, selected));
+    wui_tk_scene_destroy(&scene);
     wsap_modals_move_selection(&ide, 0, -1);
     enter_size(&surface, "47.75");
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(280, 248));

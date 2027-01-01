@@ -91,7 +91,7 @@ typedef struct wsap_picker_list {
     float scroll_y;
     wsap_scrollbar scrollbar;
     ptrdiff_t hovered;
-    bool ensure_selected_visible;
+    bool follow_selection;
     uint32_t hl_replace_toggle;
     wsap_picker_hl_slot hl_cache[WSAP_PICKER_HL_CACHE_SIZE];
 } wsap_picker_list;
@@ -4919,7 +4919,7 @@ void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
     if (ide->picker_selected != prev) update_picker_preview(ide, ex, visible);
     if (ex && ex->picker_list) {
         if (ide->picker_selected != prev || delta != 0 || edge != 0) {
-            ex->picker_list->ensure_selected_visible = true;
+            ex->picker_list->follow_selection = true;
             wui_tk_widget_invalidate_flags(&ex->picker_list->widget,
                                            WUI_TK_WIDGET_INVALIDATE_PAINT);
             if (ide->window) wui_tk_yasl_window_redraw(ide->window);
@@ -5940,12 +5940,12 @@ static void picker_list_sync_scroll(wsap_picker_list *pl, wui_tk_rect2f bounds,
                                     size_t visible, float row_h)
 {
     float content_h = (float)visible * row_h;
-    if (pl->ensure_selected_visible && bounds.height > 0) {
+    if (pl->follow_selection && bounds.height > 0) {
         float top = (float)pl->ide->picker_selected * row_h;
-        float bottom = top + row_h;
-        if (top < pl->scroll_y) pl->scroll_y = top;
-        else if (bottom > pl->scroll_y + bounds.height) pl->scroll_y = bottom - bounds.height;
-        pl->ensure_selected_visible = false;
+        /* A scale change can resize the preview between input events.
+         * Keep the name visible even when a sample is taller than the list. */
+        float height = fminf(row_h, bounds.height);
+        pl->scroll_y = wui_tk_clamp_f(pl->scroll_y, top - (bounds.height - height), top);
     }
     if (bounds.height > 0 || !visible)
         pl->scroll_y = wui_tk_clamp_f(pl->scroll_y, 0, fmaxf(0, content_h - bounds.height));
@@ -6257,7 +6257,7 @@ static bool picker_list_event(wui_tk_widget *widget, const wui_tk_custom_event *
     if (wsap_scrollbar_event(&pl->scrollbar, widget, ev, &offset)) {
         pl->scroll_y = (float)offset;
         pl->hovered = -1;
-        if (ev->data.pointer.kind == WUI_TK_POINTER_PRESS) pl->ensure_selected_visible = false;
+        if (ev->data.pointer.kind == WUI_TK_POINTER_PRESS) pl->follow_selection = false;
         return true;
     }
     if (ev->kind != WUI_TK_EVENT_POINTER) return false;
@@ -6275,7 +6275,7 @@ static bool picker_list_event(wui_tk_widget *widget, const wui_tk_custom_event *
         if (dy == 0.0f) return false;
         if (max_scroll > 0.0f) {
             float next = wui_tk_clamp_f(pl->scroll_y + dy, 0, max_scroll);
-            pl->ensure_selected_visible = false;
+            pl->follow_selection = false;
             if (next != pl->scroll_y) {
                 pl->scroll_y = next;
                 pl->hovered = picker_list_row_at(pl, event->pos);
@@ -6346,7 +6346,7 @@ static wsap_picker_list *wsap_picker_list_new(wui_tk_widget *parent, wsap_ide *i
     if (!pl) return NULL;
     pl->ide = ide;
     pl->hovered = -1;
-    pl->ensure_selected_visible = true;
+    pl->follow_selection = true;
     wui_tk_widget_init(&pl->widget, &WSAP_PICKER_LIST_OPS, pl);
     pl->widget.impl.owns_storage = true;
     wui_tk_widget_set_class(&pl->widget, "ide-pane-col");
@@ -6693,7 +6693,7 @@ void wsap_modals_refresh(wsap_ide *ide)
             wsap_picker_list *pl = ex->picker_list;
             pl->hovered = -1;
             /* The preview can resize the list before the next paint. */
-            pl->ensure_selected_visible = true;
+            pl->follow_selection = true;
             wui_tk_widget_invalidate_flags(&pl->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
         modal_show_overlay(ide);
