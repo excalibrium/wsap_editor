@@ -51,6 +51,7 @@
 #include "ui/git/history.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
+#include "ui/recording/controls.h"
 #include "ui/terminal/links.h"
 #include "ui/theme/import.h"
 
@@ -809,6 +810,7 @@ static void destroy_dock_terminal(wsap_ide *ide, wsap_dock_terminal *dt)
 void wsap_ide_destroy(wsap_ide *ide)
 {
     if (!ide) return;
+    wsap_recording_join(ide);
     /* Pending callbacks can run while the language servers shut down. */
     fmt_save_clear_pending(ide);
     ide->save_all_active = false;
@@ -5655,14 +5657,36 @@ static void continue_pending_close(wsap_ide *ide)
 static bool close_in_progress(const wsap_ide *ide)
 {
     return ide->pending_close_kind != WSAP_CLOSE_NONE || ide->overwrite_target ||
-           ide->prompt_kind == WSAP_PROMPT_SAVE_AS;
+           ide->prompt_kind == WSAP_PROMPT_SAVE_AS ||
+           ide->prompt_kind == WSAP_PROMPT_SAVE_RECORDING;
+}
+
+static void begin_quit(wsap_ide *ide)
+{
+    ide->pending_close_kind = WSAP_CLOSE_QUIT;
+    continue_pending_close(ide);
+}
+
+static void quit_recording_choice(enum wsap_dirty_choice choice, void *ud)
+{
+    wsap_ide *ide = ud;
+    /* Keep the recording until shutdown in case a later tab prompt cancels the quit. */
+    if (choice == WSAP_DIRTY_DISCARD) begin_quit(ide);
+    if (choice == WSAP_DIRTY_SAVE) wsap_recording_request_save(ide, true);
 }
 
 void wsap_ide_request_quit(wsap_ide *ide)
 {
     if (!ide || close_in_progress(ide)) return;
-    ide->pending_close_kind = WSAP_CLOSE_QUIT;
-    continue_pending_close(ide);
+    if (ide->recording_export) {
+        ide->quit_after_recording_save = true;
+    } else if (wsap_recording_pending(ide)) {
+        wsap_modals_confirm_dirty(ide, "Performance Recording",
+                                  "Save the performance recording before quitting?",
+                                  quit_recording_choice, ide);
+    } else {
+        begin_quit(ide);
+    }
 }
 
 static void write_and_close(wsap_ide *ide, wsap_tab *tab)
@@ -9233,6 +9257,7 @@ bool wsap_ide_poll_io(wsap_ide *ide)
 {
     if (!ide) return false;
     bool changed = wsap_ide_poll_terminals(ide), server_ended = false;
+    if (ide->recording_export && wsap_recording_poll(ide)) changed = true;
     if (wsap_ide_poll_blame(ide)) changed = true;
     if (wsap_history_poll(ide)) changed = true;
     if (ide->tests && ide->tests->io && wsap_python_poll_tests(ide)) changed = true;
@@ -9378,7 +9403,7 @@ uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms)
         if (wsap_kernel_needs_poll(ide->consoles[i]->kernel)) return WSAP_IDE_POLL_MS;
     if (now_ms == 0u || (ide->checker && wsap_checker_fd(ide->checker) < 0) ||
         (ide->tests && (ide->tests_dirty || wsap_pytest_needs_poll(ide->tests))) ||
-        ide->icon_install_job || ide->watch_more || ide->blame_job ||
+        ide->icon_install_job || ide->recording_export || ide->watch_more || ide->blame_job ||
         ide->call_preview || wsap_history_pending(ide) || wsap_modals_theme_pending(ide) ||
         (ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS && ide->sym_index) ||
         wsap_dap_needs_poll(ide->dap) || wsap_debug_needs_poll(ide)) {
@@ -11426,6 +11451,7 @@ void wsap_ide_build_ui(wsap_ide *ide)
     wsap_icon_set_button(ide->icon_cache, term, WSAP_ICON_FILE_TERMINAL);
     wui_tk_button_set_action_id(term, WSAP_ACT_TERMINAL_PANEL_TOGGLE);
     ide->status_term_btn = wui_tk_button_widget(term);
+    wsap_recording_build_status(ide);
     wui_tk_widget *sp = wui_tk_row_new(ide->statusbar);
     wui_tk_widget_set_class(sp, "ide-status-spacer");
     ide->status_pos_btn = add_status_item(ide->statusbar, "Ln 1, Col 1",

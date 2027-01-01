@@ -1146,6 +1146,60 @@ static void test_empty_pane_opaque_background(const char *root)
     wsap_ide_destroy(&ide);
 }
 
+static void test_recording_button(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wui_tk_session *session = ide.timing_session = wui_tk_session_create();
+    assert(session);
+    wsap_ide_build_ui(&ide);
+    assert(wsap_ide_open_new_file(&ide));
+    wui_tk_widget *button = wui_tk_button_widget(ide.status_recording);
+    assert(button && wui_tk_widget_is_hidden(button));
+    wui_tk_font_session *fonts = NULL;
+    assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
+    wui_tk_surface surface;
+    wui_tk_css_sheet sheet = {0};
+    mount_workspace(&ide, &surface, &sheet, 1);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_START_PERFORMANCE_RECORDING, NULL));
+    const int widths[] = { 320, 390, 760, 1280 };
+    for (int state = 0; state < 2; ++state) {
+        assert(!wui_tk_widget_is_hidden(button));
+        assert(!strcmp(wui_tk_widget_tooltip(button), state == 0 ?
+                       "Stop and save performance recording" : "Save performance recording"));
+        for (int scale = 1; scale <= 2; ++scale) {
+            wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
+            for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+                int width = widths[i];
+                wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, width, true);
+                wui_tk_surface_resize(&surface, (wui_tk_vec2i){ width * scale, 700 * scale });
+                wui_tk_surface_prepare(&surface);
+                wui_tk_rect2i left = wui_tk_widget_bounds(ide.status_left);
+                wui_tk_rect2i term = wui_tk_widget_bounds(ide.status_term_btn);
+                wui_tk_rect2i rec = wui_tk_widget_bounds(button);
+                wui_tk_rect2i pos = wui_tk_widget_bounds(ide.status_pos_btn);
+                assert(left.width > 0 && left.x + left.width <= term.x);
+                assert(term.x + term.width <= rec.x && rec.width > 0);
+                assert(rec.x + rec.width <= pos.x && pos.width > 0);
+                assert(pos.x + pos.width <= width * scale);
+                wui_tk_rect2i vim = wui_tk_widget_bounds(ide.status_vim_btn);
+                assert(wui_tk_widget_is_hidden(ide.status_vim_btn) ||
+                       vim.x + vim.width <= width * scale);
+            }
+        }
+        click_button(&surface, button);
+        assert(ide.prompt_kind == WSAP_PROMPT_SAVE_RECORDING);
+        assert(!wui_tk_session_get_stats(session).recording);
+        wsap_modals_close(&ide);
+    }
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wui_tk_font_done_session(fonts);
+    wsap_ide_destroy(&ide);
+    wui_tk_session_destroy(session);
+}
+
 static void test_narrow_statusbar_layout(const char *root)
 {
     wsap_ide ide;
@@ -1335,6 +1389,7 @@ int main(void)
     test_live_dock_settings();
     test_dock_tab_visibility();
     test_dock_drop_geometry();
+    test_recording_button();
     test_narrow_statusbar_layout(root);
     test_dock_empty_state_after_animation();
     test_temp_dir_remove(root);

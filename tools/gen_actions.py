@@ -42,6 +42,9 @@ CLOUD_EXACT = {
 
 # Actions that the default keymaps do not bind. editor-shortcuts.json can.
 OWN_ACTIONS = (
+    "dev::DiscardPerformanceRecording",
+    "dev::StartPerformanceRecording",
+    "dev::StopAndSavePerformanceRecording",
     "diagnostics::CheckWorkspace",
     "diagnostics::StopWorkspaceChecks",
     "editor::CopyDiagnosticLocation",
@@ -139,6 +142,7 @@ def camel_to_label(text: str) -> str:
 
 
 ACTION_VERBS = {
+    "dev::StopAndSavePerformanceRecording": "Stop and Save Performance Recording",
     "python::RunSelection": "Run Selection or Line in Python Console",
     "python::ShowConsole": "Show Python Console",
     "python::RunFile": "Run File",

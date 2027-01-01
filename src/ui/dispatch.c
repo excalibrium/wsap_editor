@@ -53,6 +53,7 @@ extern char **environ;
 #include "ui/git/blame.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
+#include "ui/recording/controls.h"
 #include "ui/terminal/view.h"
 #include "ui/theme/theme.h"
 #include "ui/viewer_widgets.h"
@@ -2012,7 +2013,7 @@ static void close_focused_items(wsap_ide *ide, wsap_action_id id, bool include_p
 bool wsap_action_enabled_for_focus(const wsap_ide *ide, wsap_action_id id)
 {
     const wsap_action_info *info = wsap_action_get(id);
-    if (!ide || !info) return false;
+    if (!ide || !info || !wsap_recording_action_enabled(ide, id)) return false;
     bool terminal = ide->focus_part == WSAP_FOCUS_TERMINAL;
     if (!terminal && focused_dock(ide) < 0) return true;
     if (id == WSAP_ACT_EDITOR_CANCEL && ide->modal_kind != WSAP_MODAL_NONE) return true;
@@ -2704,6 +2705,16 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
         }
         return true;
     }
+
+    case WSAP_ACT_DEV_START_PERFORMANCE_RECORDING:
+        wsap_recording_start(ide);
+        return true;
+    case WSAP_ACT_DEV_STOP_AND_SAVE_PERFORMANCE_RECORDING:
+        wsap_recording_request_save(ide, false);
+        return true;
+    case WSAP_ACT_DEV_DISCARD_PERFORMANCE_RECORDING:
+        wsap_recording_request_discard(ide);
+        return true;
 
     /* --- Developer overlays --- */
     case WSAP_ACT_DEV_RESET_FRAME_OVERLAY_STATS:

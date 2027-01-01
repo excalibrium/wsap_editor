@@ -39,6 +39,7 @@
 #include "ui/git/history.h"
 #include "ui/modals.h"
 #include "ui/python/console.h"
+#include "ui/recording/controls.h"
 #include "ui/scrollbar.h"
 #include "ui/text_fit.h"
 
@@ -10678,6 +10679,10 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
         MENU_SEP(),
         MENU_ITEM("Toggle FPS Overlay", WSAP_ACT_DEV_TOGGLE_FPS_OVERLAY),
         MENU_ITEM("Toggle Inspector", WSAP_ACT_DEV_TOGGLE_INSPECTOR),
+        MENU_SEP(),
+        MENU_ITEM("Start Performance Recording", WSAP_ACT_DEV_START_PERFORMANCE_RECORDING),
+        MENU_ITEM("Stop and Save Performance Recording...", WSAP_ACT_DEV_STOP_AND_SAVE_PERFORMANCE_RECORDING),
+        MENU_ITEM("Discard Performance Recording...", WSAP_ACT_DEV_DISCARD_PERFORMANCE_RECORDING),
     };
 
     const wui_tk_menu_item *items = NULL;
@@ -10696,6 +10701,13 @@ void wsap_panels_build_app_menu(wsap_ide *ide, int menu_index, wsap_app_menu *me
 
     if ((size_t)count > sizeof(menu->items) / sizeof(menu->items[0])) return;
     if (items != menu->items) memcpy(menu->items, items, (size_t)count * sizeof(*items));
+    if (items == help_items) {
+        for (int i = 0; i < count; ++i) {
+            wui_tk_menu_item *entry = &menu->items[i];
+            if (!wsap_recording_action_enabled(ide, (wsap_action_id)entry->action))
+                entry->flags |= WUI_TK_LIST_ITEM_DISABLED;
+        }
+    }
     menu->count = count;
 }
 

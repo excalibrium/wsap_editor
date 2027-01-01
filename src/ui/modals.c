@@ -48,6 +48,7 @@
 #include "ui/dispatch.h"
 #include "ui/docking/docking.h"
 #include "ui/panels.h"
+#include "ui/recording/controls.h"
 #include "ui/review.h"
 #include "ui/symbol_picker.h"
 #include "ui/theme/theme.h"
@@ -302,7 +303,9 @@ static void modal_extra_reset_state(wsap_modal_extra *ex)
 static void modal_prepare_open(wsap_ide *ide, wsap_modal_extra *ex)
 {
     /* A replacement dialog dismisses an unresolved save or close prompt. */
-    if (ide->prompt_kind == WSAP_PROMPT_SAVE_AS || (ex && ex->confirm_active && ex->dirty_cb))
+    if (ide->prompt_kind == WSAP_PROMPT_SAVE_AS ||
+        ide->prompt_kind == WSAP_PROMPT_SAVE_RECORDING ||
+        (ex && ex->confirm_active && ex->dirty_cb))
         wsap_modals_close(ide);
     else
         modal_extra_reset_state(ex);
@@ -2823,6 +2826,7 @@ static void populate_picker(wsap_ide *ide, wsap_modal_kind kind)
         size_t total = wsap_action_count();
         for (size_t i = 0u; i < total; i++) {
             const wsap_action_info *info = &all[i];
+            if (!wsap_recording_action_enabled(ide, info->id)) continue;
             char key_buf[96] = { 0 };
             char detail[256];
             if (info->id > WSAP_ACT_NONE && info->id < WSAP_ACT_COUNT && hints[info->id]) {
@@ -3925,6 +3929,7 @@ void wsap_modals_open_references(wsap_ide *ide,
 static const char *prompt_placeholder_for(wsap_prompt_kind kind)
 {
     switch (kind) {
+    case WSAP_PROMPT_SAVE_RECORDING:
     case WSAP_PROMPT_SAVE_AS: return "File path...";
     case WSAP_PROMPT_NEW_FILE: return "New file name...";
     case WSAP_PROMPT_NEW_DIR: return "New folder name...";
@@ -4807,6 +4812,8 @@ void wsap_modals_destroy_overlays(wsap_ide *ide)
 void wsap_modals_close(wsap_ide *ide)
 {
     if (!ide) return;
+    if (ide->prompt_kind == WSAP_PROMPT_SAVE_RECORDING)
+        ide->quit_after_recording_save = false;
     bool save_as_prompt = ide->prompt_kind == WSAP_PROMPT_SAVE_AS;
     int origin = modal_is_picker(ide->modal_kind) ? ide->focused_dock : -1;
     wsap_modal_extra *ex = modal_extra_get(ide);
@@ -5051,6 +5058,8 @@ static bool confirm_prompt(wsap_ide *ide, char *val)
     switch (prompt) {
     case WSAP_PROMPT_SAVE_AS:
         return wsap_ide_confirm_save_as(ide, val);
+    case WSAP_PROMPT_SAVE_RECORDING:
+        return wsap_recording_save(ide, val);
 
     case WSAP_PROMPT_GIT_COMMIT:
     case WSAP_PROMPT_GIT_AMEND:
@@ -5448,6 +5457,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
         char *val = copy_prompt_text(ide);
         if (!val) return false;
         bool normalize = ide->prompt_kind == WSAP_PROMPT_OPEN_FILE ||
+                         ide->prompt_kind == WSAP_PROMPT_SAVE_RECORDING ||
                          ide->prompt_kind == WSAP_PROMPT_OPEN_FOLDER ||
                          ide->prompt_kind == WSAP_PROMPT_PYTHON_VENV;
 #ifdef _WIN32

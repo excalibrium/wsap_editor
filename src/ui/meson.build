@@ -21,6 +21,7 @@ ui_src = files(
     'preview/change.c',
     'python/console.c',
     'python/python.c',
+    'recording/controls.c',
     'review.c',
     'scrollbar.c',
     'symbol_picker.c',

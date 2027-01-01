@@ -10,6 +10,7 @@
 #include <wui_tk/css.h>
 #include <wui_tk/font.h>
 #include <wui_tk/host_yasl.h>
+#include <wui_tk/session.h>
 #include <wui_tk/view.h>
 #include <wui_tk/widgets.h>
 
@@ -318,6 +319,7 @@ typedef struct wsap_picker_entry {
 typedef enum wsap_prompt_kind {
     WSAP_PROMPT_NONE = 0,
     WSAP_PROMPT_SAVE_AS,
+    WSAP_PROMPT_SAVE_RECORDING,
     WSAP_PROMPT_NEW_FILE,
     WSAP_PROMPT_NEW_DIR,
     WSAP_PROMPT_RENAME_FILE,
@@ -747,6 +749,10 @@ typedef struct wsap_ide {
     wui_tk_label *status_warnings;
     wui_tk_label *status_message;
     wui_tk_widget *status_term_btn;
+    wui_tk_session *timing_session; /* Borrowed from the application through wsap_ide_destroy. */
+    wui_tk_button *status_recording;
+    struct wsap_recording_export *recording_export;
+    bool quit_after_recording_save;
     wui_tk_widget *status_pos_btn;
     wui_tk_label *status_pos_lbl;
     wui_tk_widget *status_cursors_btn;
@@ -1130,7 +1136,7 @@ void wsap_ide_pane_search_step(struct wsap_ide *ide, struct wsap_pane *pane,
 /* Returns true when any open tab across all panes contains unsaved modifications. */
 bool wsap_ide_has_dirty_tabs(const struct wsap_ide *ide);
 
-/* Requests application exit, prompting sequentially for unsaved tabs when interactive. */
+/* Requests application exit, prompting for a pending recording and unsaved tabs. */
 void wsap_ide_request_quit(struct wsap_ide *ide);
 
 /* Spawns or fetches the LSP client matching the active editor's language. */

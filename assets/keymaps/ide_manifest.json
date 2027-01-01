@@ -1,7 +1,7 @@
 {
   "source": "zed-industries/zed default-{linux,macos,windows}.json",
-  "total_union": 646,
-  "ide_count": 553,
+  "total_union": 649,
+  "ide_count": 556,
   "excluded_count": 93,
   "ide_actions": [
     {
@@ -693,6 +693,20 @@
       ]
     },
     {
+      "enum": "WSAP_ACT_DEV_DISCARD_PERFORMANCE_RECORDING",
+      "name": "dev::DiscardPerformanceRecording",
+      "label": "Dev: Discard Performance Recording",
+      "namespace": "dev",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
       "enum": "WSAP_ACT_DEV_RESET_FRAME_OVERLAY_STATS",
       "name": "dev::ResetFrameOverlayStats",
       "label": "Dev: Reset Frame Overlay Stats",
@@ -708,6 +722,34 @@
         "macos": "ctrl-alt-shift-o",
         "windows": "ctrl-alt-shift-d"
       },
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_DEV_START_PERFORMANCE_RECORDING",
+      "name": "dev::StartPerformanceRecording",
+      "label": "Dev: Start Performance Recording",
+      "namespace": "dev",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
+      "contexts": []
+    },
+    {
+      "enum": "WSAP_ACT_DEV_STOP_AND_SAVE_PERFORMANCE_RECORDING",
+      "name": "dev::StopAndSavePerformanceRecording",
+      "label": "Dev: Stop and Save Performance Recording",
+      "namespace": "dev",
+      "platforms": [
+        "linux",
+        "macos",
+        "windows"
+      ],
+      "has_arg": false,
+      "sample_bindings": {},
       "contexts": []
     },
     {
