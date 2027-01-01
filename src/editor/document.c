@@ -300,122 +300,82 @@ static void move_marks(struct editor_document *document, uint64_t offset, uint64
     }
 }
 
-/* Edits at one offset collapse into a single group. Only its last edit can
- * remove bytes; the others are inserts at the same offset. `append` is the
- * last edit's insert length when it removes bytes, and `anchor` is the final
- * offset of a staying mark that collapses at this offset. */
-struct mark_group {
-    uint64_t offset, inserts, remove, append;
-    uint64_t inserted_before, removed_before;
-    uint64_t anchor;
+/* The edits are already sorted. Each edit needs its new start and the
+ * position before any inserts at that boundary. A deletion can join
+ * several such boundaries. */
+struct mark_position {
+    uint64_t start, anchor;
 };
 
-static size_t build_mark_groups(const struct editor_replacement *items, size_t count,
-                                struct mark_group *groups)
+/* Consecutive fold boundaries often fall between the same two edits. */
+static size_t mark_upper_bound(const struct editor_replacement *items, size_t count,
+                               uint64_t mark, size_t hint)
 {
-    size_t group_count = 0;
-    uint64_t inserted = 0, removed = 0;
-    for (size_t i = 0; i < count;) {
-        uint64_t offset = items[i].offset;
-        uint64_t inserts = 0;
-        while (i < count && items[i].offset == offset) {
-            if (!items[i].remove) inserts += items[i].length;
-            ++i;
-        }
-        const struct editor_replacement *last = &items[i - 1];
-        struct mark_group *group = &groups[group_count];
-        uint64_t remove = last->remove;
-        uint64_t append = remove ? last->length : 0;
-        group->offset = offset;
-        group->inserts = inserts;
-        group->remove = remove;
-        group->append = append;
-        group->inserted_before = inserted;
-        group->removed_before = removed;
-        if (group_count && groups[group_count - 1].remove &&
-            !groups[group_count - 1].append &&
-            offset == groups[group_count - 1].offset + groups[group_count - 1].remove)
-            group->anchor = groups[group_count - 1].anchor;
-        else
-            group->anchor = (offset - removed) + inserted;
-        inserted += inserts + append;
-        removed += remove;
-        ++group_count;
+    size_t lo = 0, hi = count;
+    if (hint && mark < items[hint - 1].offset) {
+        hi = hint - 1;
+    } else {
+        if (hint == count || mark < items[hint].offset) return hint;
+        lo = hint + 1;
     }
-    return group_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (items[mid].offset <= mark) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
 }
 
-/* Replays every replacement on each marks list at once. Each distinct edit
- * offset is one group; a binary search finds the last group before a mark and
- * the prefix sums of the inserted and removed bytes give the same result as
- * replaying the replacements in descending order with move_marks. */
+static uint64_t moved_mark(const struct editor_replacement *item,
+                           const struct mark_position *pos, uint64_t mark, bool stay)
+{
+    uint64_t end = item->offset + item->remove;
+    if (mark < end) return stay ? pos->anchor : pos->start;
+    if (stay && mark == end && (!item->remove || !item->length)) return pos->anchor;
+    return pos->start + item->length + (mark - end);
+}
+
 static void move_marks_many(struct editor_document *document,
                             const struct editor_replacement *items, size_t count)
 {
-    if (!document->marks || !count) return;
-    enum { local_groups = 16 };
-    struct mark_group local[local_groups];
-    struct mark_group *groups = local;
-    bool heap = count > local_groups;
-    if (heap) {
-        if (count > SIZE_MAX / sizeof(*groups)) {
-            for (size_t i = count; i > 0; --i)
-                move_marks(document, items[i - 1].offset, items[i - 1].remove,
-                           items[i - 1].length);
-            return;
+    struct editor_marks *first = document->marks;
+    while (first && !first->count) first = first->next;
+    if (!first) return;
+    enum { local_count = 16 };
+    struct mark_position local[local_count], *positions = NULL;
+    if (count > 1 && count <= SIZE_MAX / sizeof(*positions))
+        positions = count <= local_count ? local : malloc(count * sizeof(*positions));
+    if (!positions) {
+        /* The document has already changed. Replay the edits if allocation failed. */
+        for (size_t i = count; i > 0; --i) {
+            const struct editor_replacement *item = &items[i - 1];
+            move_marks(document, item->offset, item->remove, item->length);
         }
-        groups = malloc(count * sizeof(*groups));
-        if (!groups) {
-            for (size_t i = count; i > 0; --i)
-                move_marks(document, items[i - 1].offset, items[i - 1].remove,
-                           items[i - 1].length);
-            return;
-        }
+        return;
     }
-    size_t group_count = build_mark_groups(items, count, groups);
-    for (struct editor_marks *marks = document->marks; marks; marks = marks->next) {
+
+    uint64_t old_end = 0, new_end = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const struct editor_replacement *item = &items[i];
+        uint64_t start = new_end + (item->offset - old_end);
+        uint64_t anchor = start;
+        if (i && item->offset == old_end && (!items[i - 1].remove || !items[i - 1].length))
+            anchor = positions[i - 1].anchor;
+        positions[i] = (struct mark_position){start, anchor};
+        old_end = item->offset + item->remove;
+        new_end = start + item->length;
+    }
+    for (struct editor_marks *marks = first; marks; marks = marks->next) {
+        size_t bound = 0;
         for (size_t i = 0; i < marks->count; ++i) {
-            uint64_t *mark = &marks->offsets[i];
-            uint64_t offset = *mark;
-            bool stay = i < marks->stay;
-            size_t lo = 0, hi = group_count;
-            while (lo < hi) {
-                size_t mid = lo + (hi - lo) / 2;
-                if (groups[mid].offset < offset)
-                    lo = mid + 1;
-                else
-                    hi = mid;
-            }
-            uint64_t moved = offset;
-            if (!stay && lo < group_count && groups[lo].offset == offset)
-                moved = offset + groups[lo].inserts;
-            if (!lo) {
-                *mark = moved;
-                continue;
-            }
-            const struct mark_group *group = &groups[lo - 1];
-            uint64_t end = group->offset + group->remove;
-            bool collapse = false;
-            if (group->remove) {
-                if (stay)
-                    collapse = group->append ? moved < end : moved <= end;
-                else
-                    collapse = moved < end;
-            }
-            if (collapse) {
-                if (stay)
-                    *mark = group->anchor;
-                else
-                    *mark = (group->offset - group->removed_before) +
-                            group->inserted_before + group->inserts;
-            } else {
-                uint64_t inserted = group->inserted_before + group->inserts + group->append;
-                uint64_t removed = group->removed_before + group->remove;
-                *mark = (moved - removed) + inserted;
-            }
+            uint64_t mark = marks->offsets[i];
+            bound = mark_upper_bound(items, count, mark, bound);
+            if (bound)
+                marks->offsets[i] = moved_mark(&items[bound - 1], &positions[bound - 1],
+                                               mark, i < marks->stay);
         }
     }
-    if (heap) free(groups);
+    if (positions != local) free(positions);
 }
 
 /* Follows an undo or a redo change by change, so that a mark between two changes
@@ -462,8 +422,7 @@ void editor_document_set_encoding(struct editor_document *document,
 }
 
 static void note_edit(struct editor_document *document, uint64_t total, uint64_t offset,
-                      uint64_t remove, const char *insert, size_t insert_length,
-                      bool update_marks)
+                      uint64_t remove, const char *insert, size_t insert_length)
 {
     uint64_t after = total - offset - remove;
     if (offset < document->utf8_prefix)
@@ -472,8 +431,6 @@ static void note_edit(struct editor_document *document, uint64_t total, uint64_t
         document->utf8_suffix = (size_t)after;
     if (document->snippets)
         wsap_snippets_adjust_edit(document->snippets, offset, remove, insert_length);
-    if (update_marks)
-        move_marks(document, offset, remove, insert_length);
     if (document->journal && document->journal_ok &&
         !editor_journal_edit(document->journal, offset, remove, insert, insert_length))
         document->journal_ok = false;
@@ -489,21 +446,28 @@ bool editor_document_read_only(const struct editor_document *document)
     return document && document->read_only;
 }
 
-bool editor_document_replace(struct editor_document *document, uint64_t offset,
-                             uint64_t remove, const char *insert,
-                             size_t insert_length)
+static bool replace_one(struct editor_document *document, enum editor_edit_kind kind,
+                        uint64_t offset, uint64_t remove, const char *insert, size_t insert_length)
 {
     if (!document || document->read_only)
         return false;
     uint64_t total = editor_text_length(document->text);
     if (offset > total || remove > total - offset)
         return false;
-    if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_TYPING,
+    if (!editor_undo_replace(document->undo, document->text, kind,
                              offset, remove, insert, insert_length))
         return false;
-    note_edit(document, total, offset, remove, insert, insert_length, true);
+    note_edit(document, total, offset, remove, insert, insert_length);
+    move_marks(document, offset, remove, insert_length);
     document->revision++;
     return true;
+}
+
+bool editor_document_replace(struct editor_document *document, uint64_t offset,
+                             uint64_t remove, const char *insert,
+                             size_t insert_length)
+{
+    return replace_one(document, EDITOR_EDIT_TYPING, offset, remove, insert, insert_length);
 }
 
 bool editor_document_insert(struct editor_document *document, uint64_t offset,
@@ -521,8 +485,7 @@ bool editor_document_replace_many(struct editor_document *document,
     /* Replay the same descending offsets for snippets and journal recovery. */
     for (size_t i = count; i > 0; --i) {
         const struct editor_replacement *item = &items[i - 1];
-        note_edit(document, total, item->offset, item->remove, item->bytes, item->length,
-                  false);
+        note_edit(document, total, item->offset, item->remove, item->bytes, item->length);
         total = total - item->remove + item->length;
     }
     move_marks_many(document, items, count);
@@ -533,17 +496,7 @@ bool editor_document_replace_many(struct editor_document *document,
 bool editor_document_delete(struct editor_document *document, uint64_t offset,
                             uint64_t length)
 {
-    if (!document || document->read_only)
-        return false;
-    uint64_t total = editor_text_length(document->text);
-    if (offset > total || length > total - offset)
-        return false;
-    if (!editor_undo_replace(document->undo, document->text, EDITOR_EDIT_DELETE,
-                             offset, length, NULL, 0))
-        return false;
-    note_edit(document, total, offset, length, NULL, 0, true);
-    document->revision++;
-    return true;
+    return replace_one(document, EDITOR_EDIT_DELETE, offset, length, NULL, 0);
 }
 
 /* Journals the whole text as one edit. An undo and a redo change text that

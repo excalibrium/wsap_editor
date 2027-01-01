@@ -822,26 +822,54 @@ static void test_marks(void)
     assert(!more.document && !more.next);
 }
 
-static void replay_marks_reference(const struct editor_replacement *items, size_t count,
-                                   uint64_t *offsets, size_t mark_count, size_t stay)
+/* Compare the batch with edits replayed one at a time. Undo reverses the
+ * order and swaps the inserted and removed lengths. */
+static void check_mark_replay(const struct editor_replacement *items, size_t count,
+                              const struct editor_marks *marks, uint64_t *expected,
+                              bool undo)
 {
-    for (size_t i = count; i > 0; --i) {
-        const struct editor_replacement *item = &items[i - 1];
-        for (size_t m = 0; m < mark_count; ++m) {
-            uint64_t *mark = &offsets[m];
-            if (!item->remove && *mark == item->offset && m < stay) continue;
-            if (*mark >= item->offset + item->remove)
-                *mark = *mark - item->remove + item->length;
+    for (size_t i = 0; i < count; ++i) {
+        const struct editor_replacement *item = &items[undo ? i : count - 1 - i];
+        uint64_t remove = undo ? item->length : item->remove;
+        uint64_t insert = undo ? item->remove : item->length;
+        for (size_t m = 0; m < marks->count; ++m) {
+            uint64_t *mark = &expected[m];
+            if (!remove && *mark == item->offset && m < marks->stay) continue;
+            if (*mark >= item->offset + remove)
+                *mark = *mark - remove + insert;
             else if (*mark > item->offset)
                 *mark = item->offset;
         }
     }
+    for (size_t i = 0; i < marks->count; ++i)
+        assert(marks->offsets[i] == expected[i]);
 }
 
-static void expect_marks(const uint64_t *actual, const uint64_t *expected, size_t count)
+static void check_mark_batch(struct editor_document *doc,
+                             const struct editor_replacement *edits, size_t count,
+                             uint64_t *offsets, size_t mark_count, size_t stay)
 {
-    for (size_t i = 0; i < count; ++i)
-        assert(actual[i] == expected[i]);
+    uint64_t *expected = malloc(mark_count * sizeof(*expected));
+    assert(expected);
+    memcpy(expected, offsets, mark_count * sizeof(*expected));
+    uint64_t other_offsets[] = {1, 7, 16}, other_expected[] = {1, 7, 16};
+    struct editor_marks marks = {.offsets = offsets, .count = mark_count, .stay = stay};
+    struct editor_marks other = {.offsets = other_offsets, .count = 3, .stay = 2};
+    editor_document_track(doc, &marks);
+    editor_document_track(doc, &other);
+    assert(editor_document_replace_many(doc, edits, count));
+    check_mark_replay(edits, count, &marks, expected, false);
+    check_mark_replay(edits, count, &other, other_expected, false);
+    editor_document_track(NULL, &other);
+    assert(!other.document && !other.next);
+    assert(editor_document_undo(doc, NULL));
+    check_mark_replay(edits, count, &marks, expected, true);
+    assert(editor_document_redo(doc, NULL));
+    check_mark_replay(edits, count, &marks, expected, false);
+    assert(!memcmp(other_offsets, other_expected, sizeof(other_offsets)));
+    editor_document_destroy(doc);
+    assert(!marks.document && !marks.next);
+    free(expected);
 }
 
 static void test_replace_many_marks(void)
@@ -862,25 +890,8 @@ static void test_replace_many_marks(void)
             editor_document_create_snapshot("abcdefghijklmnop", 16);
         assert(doc);
         uint64_t actual[sizeof(initial) / sizeof(initial[0])];
-        uint64_t expected[sizeof(initial) / sizeof(initial[0])];
-        uint64_t other_actual[3] = {1, 7, 16};
-        uint64_t other_expected[3] = {1, 7, 16};
         memcpy(actual, initial, sizeof(initial));
-        memcpy(expected, initial, sizeof(initial));
-        replay_marks_reference(edits, sizeof(edits) / sizeof(edits[0]), expected,
-                               marks_count, stay);
-        replay_marks_reference(edits, sizeof(edits) / sizeof(edits[0]), other_expected,
-                               3, 2);
-        struct editor_marks marks = {.offsets = actual, .count = marks_count, .stay = stay};
-        struct editor_marks other = {.offsets = other_actual, .count = 3, .stay = 2};
-        editor_document_track(doc, &marks);
-        editor_document_track(doc, &other);
-        assert(editor_document_replace_many(doc, edits,
-                                            sizeof(edits) / sizeof(edits[0])));
-        expect_marks(actual, expected, marks_count);
-        expect_marks(other_actual, other_expected, 3);
-        editor_document_track(doc, NULL);
-        editor_document_destroy(doc);
+        check_mark_batch(doc, edits, sizeof(edits) / sizeof(edits[0]), actual, marks_count, stay);
     }
 }
 
@@ -897,18 +908,8 @@ static void test_replace_many_marks_touching_chain(void)
         struct editor_document *doc = editor_document_create_snapshot("abcdef", 6);
         assert(doc);
         uint64_t actual[sizeof(initial) / sizeof(initial[0])];
-        uint64_t expected[sizeof(initial) / sizeof(initial[0])];
         memcpy(actual, initial, sizeof(initial));
-        memcpy(expected, initial, sizeof(initial));
-        replay_marks_reference(edits, sizeof(edits) / sizeof(edits[0]), expected,
-                               marks_count, stay);
-        struct editor_marks marks = {.offsets = actual, .count = marks_count, .stay = stay};
-        editor_document_track(doc, &marks);
-        assert(editor_document_replace_many(doc, edits,
-                                            sizeof(edits) / sizeof(edits[0])));
-        expect_marks(actual, expected, marks_count);
-        editor_document_track(doc, NULL);
-        editor_document_destroy(doc);
+        check_mark_batch(doc, edits, sizeof(edits) / sizeof(edits[0]), actual, marks_count, stay);
     }
 }
 
@@ -920,13 +921,10 @@ static void test_replace_many_marks_differential(void)
         uint64_t total = (seed = seed * 1103515245u + 12345u) >> 16;
         total %= sizeof(text) - 1u;
         struct editor_replacement items[20];
-        char payload[64];
-        for (size_t p = 0; p < sizeof(payload); ++p) payload[p] = (char)('a' + p % 26u);
         size_t count = 0;
         uint64_t pos = 0;
         while (count < sizeof(items) / sizeof(items[0])) {
             seed = seed * 1103515245u + 12345u;
-            if (pos > total) pos = total;
             uint64_t gap = (seed >> 16) % 4u;
             if (gap <= total - pos) pos += gap;
             seed = seed * 1103515245u + 12345u;
@@ -934,17 +932,14 @@ static void test_replace_many_marks_differential(void)
             if (pos >= total && kind != 0) break;
             uint64_t room = total - pos;
             uint64_t remove = 0;
-            if (kind == 0 || kind == 1) {
-                /* Zero-remove inserts, including repeated offsets. */
-                remove = 0;
-            } else {
+            if (kind >= 2) {
                 seed = seed * 1103515245u + 12345u;
                 remove = 1u + (seed >> 16) % (room < 3u ? room : 3u);
             }
             seed = seed * 1103515245u + 12345u;
             size_t length = (seed >> 16) % 4u;
             if (!remove && !length) length = 1;
-            const char *bytes = remove && !length ? NULL : payload + (count % 17u);
+            const char *bytes = length ? text + count : NULL;
             items[count++] = (struct editor_replacement){
                 .offset = pos,
                 .remove = remove,
@@ -952,31 +947,22 @@ static void test_replace_many_marks_differential(void)
                 .length = length,
             };
             pos += remove;
-            if (kind == 0 && pos <= total) continue;
-            if (count && (seed & 1u)) break;
+            if (kind && (seed & 1u)) break;
         }
         if (!count) {
-            items[0] = (struct editor_replacement){0, 0, payload, 1};
+            items[0] = (struct editor_replacement){0, 0, text, 1};
             count = 1;
         }
         uint64_t offsets[24];
-        uint64_t expected[24];
         size_t marks_count = 1u + (seed >> 16) % 24u;
         for (size_t m = 0; m < marks_count; ++m) {
             seed = seed * 1103515245u + 12345u;
             offsets[m] = (seed >> 16) % (total + 6u);
         }
-        memcpy(expected, offsets, marks_count * sizeof(offsets[0]));
         size_t stay = (seed >> 8) % (marks_count + 1u);
-        replay_marks_reference(items, count, expected, marks_count, stay);
         struct editor_document *doc = editor_document_create_snapshot(text, total);
         assert(doc);
-        struct editor_marks marks = {.offsets = offsets, .count = marks_count, .stay = stay};
-        editor_document_track(doc, &marks);
-        assert(editor_document_replace_many(doc, items, count));
-        expect_marks(offsets, expected, marks_count);
-        editor_document_track(doc, NULL);
-        editor_document_destroy(doc);
+        check_mark_batch(doc, items, count, offsets, marks_count, stay);
     }
 }
 
@@ -995,23 +981,15 @@ static void test_replace_many_marks_large(void)
         };
     }
     uint64_t offsets[marks_count];
-    uint64_t expected[marks_count];
     for (size_t m = 0; m < marks_count; ++m)
         offsets[m] = (m * 2707u) % (text_length + 7u);
-    memcpy(expected, offsets, sizeof(offsets));
-    replay_marks_reference(items, edit_count, expected, marks_count, 400u);
     char *text = malloc(text_length);
     assert(text);
     memset(text, 'a', text_length);
     struct editor_document *doc = editor_document_create_snapshot(text, text_length);
     free(text);
     assert(doc);
-    struct editor_marks marks = {.offsets = offsets, .count = marks_count, .stay = 400u};
-    editor_document_track(doc, &marks);
-    assert(editor_document_replace_many(doc, items, edit_count));
-    expect_marks(offsets, expected, marks_count);
-    editor_document_track(doc, NULL);
-    editor_document_destroy(doc);
+    check_mark_batch(doc, items, edit_count, offsets, marks_count, 400u);
 }
 
 int main(void)
