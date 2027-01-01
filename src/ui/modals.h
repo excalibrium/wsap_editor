@@ -14,6 +14,13 @@ struct wsap_lsp_location;
 /* Opens a fuzzy picker or modal dialog overlay inside ide. */
 void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind);
 
+/* Opens the UI, buffer, or terminal font picker with its size selected for editing. */
+void wsap_modals_open_font_size(wsap_ide *ide, wsap_modal_kind kind);
+
+/* Returns the active font picker's last valid size in logical pixels, or zero
+ * when the list has no font samples. */
+float wsap_modals_font_sample_size(const wsap_ide *ide);
+
 /* Opens the form for editing binding index. Pass SIZE_MAX to create a binding. */
 void wsap_modals_open_keybinding(wsap_ide *ide, size_t index);
 

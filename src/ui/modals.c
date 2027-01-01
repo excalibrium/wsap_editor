@@ -2,6 +2,7 @@
 
 #include "ui/modals.h"
 #include "ui/debug.h"
+#include "ui/font/picker.h"
 #include "platform/path.h"
 #include "ui/scrollbar.h"
 
@@ -171,9 +172,10 @@ typedef struct wsap_modal_extra {
     wui_tk_widget *np_tabs_row;
     wui_tk_button *np_tab_btns[4];
     wsap_picker_list *picker_list;
+    wsap_font_picker *font_picker;
     wui_tk_widget *symbol_preview;
     wui_tk_button *preview_button;
-    wui_tk_button *split_button, *edit_button;
+    wui_tk_button *split_button, *edit_button, *apply_font;
 
     /* Persistent incremental scoring & bitmask state (survives across refreshes). */
     uint64_t items_gen;
@@ -248,14 +250,17 @@ static void modal_extra_clear_widgets(wsap_modal_extra *ex)
     for (size_t i = 0u; i < 4u; i++) ex->np_tab_btns[i] = NULL;
     ex->picker_list = NULL;
     ex->symbol_preview = NULL;
+    ex->font_picker = NULL;
     ex->preview_button = NULL;
-    ex->split_button = ex->edit_button = NULL;
+    ex->split_button = ex->edit_button = ex->apply_font = NULL;
 }
 
 static void modal_extra_reset_state(wsap_modal_extra *ex)
 {
     if (!ex) return;
     wsap_ide *ide = ex->ide;
+    /* A picker reopened before the closing animation ends needs a fresh draft. */
+    if (ex->font_picker) ex->picker_ui_mounted = false;
     wsap_theme_job_release(ex->theme_job);
     ex->theme_job = NULL;
     ex->theme_response = NULL;
@@ -622,7 +627,7 @@ static void km_save_click(wui_tk_button *btn, void *ud)
     km_form_submit(ud);
 }
 
-static void km_cancel_click(wui_tk_button *btn, void *ud)
+static void close_modal_click(wui_tk_button *btn, void *ud)
 {
     (void)btn;
     wsap_modals_close(ud);
@@ -844,12 +849,6 @@ static void ext_install_vsix_click(wui_tk_button *btn, void *ud)
     if (!ide) return;
     wsap_modals_prompt_text(ide, "Install Local VSIX", "Path to local .vsix archive...",
                             "", ext_vsix_prompt_submit, ide);
-}
-
-static void ext_close_click(wui_tk_button *btn, void *ud)
-{
-    (void)btn;
-    wsap_modals_close(ud);
 }
 
 static bool ext_button_key_capture(wui_tk_widget *w, const wui_tk_ui_event *ev, void *ud)
@@ -2715,14 +2714,29 @@ static bool ci_contains(const char *hay, const char *needle)
     return false;
 }
 
-static char **font_setting(wsap_settings *settings, wsap_modal_kind kind)
+typedef struct font_setting {
+    char **family;
+    float *size;
+} font_setting;
+
+static font_setting picker_font_setting(wsap_settings *settings, wsap_modal_kind kind)
 {
     switch (kind) {
-    case WSAP_MODAL_UI_FONT: return &settings->ui_font_family;
-    case WSAP_MODAL_BUFFER_FONT: return &settings->buffer_font_family;
-    case WSAP_MODAL_TERMINAL_FONT: return &settings->terminal_font_family;
-    default: return NULL;
+    case WSAP_MODAL_UI_FONT:
+        return (font_setting){ &settings->ui_font_family, &settings->ui_font_size };
+    case WSAP_MODAL_BUFFER_FONT:
+        return (font_setting){ &settings->buffer_font_family, &settings->buffer_font_size };
+    case WSAP_MODAL_TERMINAL_FONT:
+        return (font_setting){ &settings->terminal_font_family, &settings->terminal_font_size };
+    default:
+        return (font_setting){0};
     }
+}
+
+float wsap_modals_font_sample_size(const wsap_ide *ide)
+{
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    return ex && ex->font_picker && ex->picker_ui_kind == ide->modal_kind ? ex->font_picker->size : 0;
 }
 
 const char *wsap_font_family_label(wsap_modal_kind kind, const char *family)
@@ -2749,7 +2763,7 @@ static void populate_fonts(wsap_ide *ide, wsap_modal_kind kind, wsap_picker_entr
     const char *title = kind == WSAP_MODAL_UI_FONT ? "UI Font" :
                         kind == WSAP_MODAL_BUFFER_FONT ? "Buffer Font" : "Terminal Font";
     const char *fallback = kind == WSAP_MODAL_UI_FONT ? "sans-serif" : "monospace";
-    const char *current = *font_setting(&ide->settings, kind);
+    const char *current = *picker_font_setting(&ide->settings, kind).family;
     if (!wsap_font_family_valid(current)) current = fallback;
     snprintf(ide->modal_title, sizeof(ide->modal_title), "%s", title);
     picker_push(items, count, cap, wsap_font_family_label(kind, current), NULL, current, 0);
@@ -3495,7 +3509,6 @@ static void toggle_picker_preview(wui_tk_button *button, void *ud)
 
 static bool modal_input_key_capture(wui_tk_widget *widget, const wui_tk_ui_event *event, void *ud)
 {
-    (void)widget;
     wsap_ide *ide = ud;
     if (!ide || !event || event->kind != WUI_TK_EVENT_KEY || !event->data.key.pressed) {
         return false;
@@ -3544,6 +3557,11 @@ static bool modal_input_key_capture(wui_tk_widget *widget, const wui_tk_ui_event
 
     switch ((wui_tk_ui_key)ke->key) {
     case WUI_TK_UI_KEY_TAB:
+        if (!mods && widget == wui_tk_input_widget(ide->modal_input) &&
+            ide->modal_state && ide->modal_state->font_picker) {
+            wsap_font_picker_focus(ide->modal_state->font_picker);
+            return true;
+        }
         if (ide->modal_kind == WSAP_MODAL_LSP_COMMANDS) {
             (void)wsap_modals_toggle_lsp_arguments_focus(ide);
             return true;
@@ -3841,6 +3859,14 @@ void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
     if (kind == WSAP_MODAL_DEBUG_SESSIONS || kind == WSAP_MODAL_NEW_PROCESS)
         (void)wsap_ide_reload_debug_configs(ide);
     open_modal(ide, kind, false);
+}
+
+void wsap_modals_open_font_size(wsap_ide *ide, wsap_modal_kind kind)
+{
+    if (!ide || !picker_font_setting(&ide->settings, kind).size) return;
+    open_modal(ide, kind, false);
+    wsap_modal_extra *ex = modal_extra_get(ide);
+    if (ex) wsap_font_picker_focus(ex->font_picker);
 }
 
 void wsap_modals_open_references(wsap_ide *ide,
@@ -5520,6 +5546,14 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     }
     const wsap_picker_entry *sel = &ide->picker_items[ide->picker_selected];
     wsap_modal_kind kind = ide->modal_kind;
+    float font_size = 0;
+    if (ex && ex->font_picker) {
+        if (!ex->font_picker->valid) {
+            wsap_font_picker_focus(ex->font_picker);
+            return false;
+        }
+        font_size = ex->font_picker->size;
+    }
     if (sel->create) return create_queried_file(ide);
     if ((kind == WSAP_MODAL_THEMES || kind == WSAP_MODAL_COMMAND_PALETTE) &&
         sel->payload && !strcmp(sel->payload, THEME_SEARCH_COMMAND)) {
@@ -5694,16 +5728,15 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_UI_FONT:
     case WSAP_MODAL_BUFFER_FONT:
     case WSAP_MODAL_TERMINAL_FONT: {
-        char **family = font_setting(&ide->settings, kind);
-        if (family) {
-            free(*family);
-            *family = payload;
-            payload = NULL;
-            if (kind != WSAP_MODAL_TERMINAL_FONT) wsap_ide_refresh_style(ide);
-            wsap_ide_sync_fonts(ide);
-            wsap_panels_refresh_settings(ide);
-            ok = true;
-        }
+        font_setting setting = picker_font_setting(&ide->settings, kind);
+        free(*setting.family);
+        *setting.family = payload;
+        payload = NULL;
+        if (font_size > 0) *setting.size = font_size;
+        if (kind != WSAP_MODAL_TERMINAL_FONT) wsap_ide_refresh_style(ide);
+        wsap_ide_sync_fonts(ide);
+        wsap_panels_refresh_settings(ide);
+        ok = true;
         break;
     }
 
@@ -6411,6 +6444,12 @@ static void add_search_modes(wsap_ide *ide)
     }
 }
 
+static void confirm_picker(wui_tk_button *button, void *data)
+{
+    (void)button;
+    wsap_modals_confirm(data, false);
+}
+
 static void confirm_picker_secondary(wui_tk_button *button, void *data)
 {
     (void)button;
@@ -6450,6 +6489,14 @@ static void ensure_picker_ui(wsap_ide *ide)
     wsap_ui_clear_children(ide->modal_list);
     wui_tk_widget_set_class(ide->modal_list, "ide-pane-col");
     wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
+
+    font_setting setting = picker_font_setting(&ide->settings, ide->modal_kind);
+    if (setting.size) {
+        ex->font_picker = wsap_font_picker_new(ide->modal_list, ide, *setting.size);
+        if (ex->font_picker)
+            wui_tk_widget_set_key_capture(wui_tk_input_widget(ex->font_picker->input),
+                                          modal_input_key_capture, ide);
+    }
 
     if (wsap_modal_lists_files(ide->modal_kind) ||
         ide->modal_kind == WSAP_MODAL_PROJECT_SYMBOLS ||
@@ -6536,6 +6583,16 @@ static void ensure_picker_ui(wsap_ide *ide)
             if (ex->picker_status_lbl)
                 wui_tk_widget_set_class(wui_tk_label_widget(ex->picker_status_lbl), "ide-picker-status");
         }
+        if (ex->font_picker) {
+            wui_tk_widget *space = wui_tk_row_new(footer);
+            if (space) wui_tk_widget_set_class(space, "ide-status-spacer");
+            wui_tk_button *cancel = wui_tk_button_new(footer, "Cancel");
+            wui_tk_widget_set_class(wui_tk_button_widget(cancel), "ide-search-mode");
+            wui_tk_button_on_click(cancel, close_modal_click, ide);
+            ex->apply_font = wui_tk_button_new(footer, "Apply");
+            wui_tk_widget_set_class(wui_tk_button_widget(ex->apply_font), "ide-btn-accent ide-font-apply");
+            wui_tk_button_on_click(ex->apply_font, confirm_picker, ide);
+        }
     }
     ex->picker_ui_mounted = (ex->picker_list != NULL);
     ex->picker_ui_kind = ide->modal_kind;
@@ -6613,6 +6670,8 @@ void wsap_modals_refresh(wsap_ide *ide)
             wui_tk_widget_set_hidden(action->parent, ide->modal_kind == WSAP_MODAL_NEW_PROCESS &&
                                                      ide->new_process_tab != 2);
         }
+        if (ex && ex->apply_font)
+            wui_tk_widget_set_disabled(wui_tk_button_widget(ex->apply_font), !visible || !ex->font_picker->valid);
         if (ex && ex->split_button)
             wui_tk_widget_set_disabled(wui_tk_button_widget(ex->split_button), !visible);
         if (ex && ex->picker_status_lbl) {
@@ -6751,7 +6810,7 @@ void wsap_modals_refresh(wsap_ide *ide)
             if (cbtn) {
                 wui_tk_widget *cw = wui_tk_button_widget(cbtn);
                 wui_tk_widget_set_class(cw, "ide-btn-compact");
-                wui_tk_button_on_click(cbtn, km_cancel_click, ide);
+                wui_tk_button_on_click(cbtn, close_modal_click, ide);
                 wui_tk_widget_set_key_capture(cw, km_input_key_capture, ide);
                 ex->km_cancel_btn = cw;
             }
@@ -6908,7 +6967,7 @@ void wsap_modals_refresh(wsap_ide *ide)
             if (cbtn) {
                 wui_tk_widget *cw = wui_tk_button_widget(cbtn);
                 wui_tk_widget_set_class(cw, "ide-btn-compact");
-                wui_tk_button_on_click(cbtn, ext_close_click, ide);
+                wui_tk_button_on_click(cbtn, close_modal_click, ide);
                 wui_tk_widget_set_key_capture(cw, ext_button_key_capture, ide);
                 ex->ext_close_btn = cw;
             }

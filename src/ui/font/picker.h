@@ -1,0 +1,24 @@
+#ifndef WSAP_UI_FONT_PICKER_H
+#define WSAP_UI_FONT_PICKER_H
+
+#include "ui/workspace.h"
+
+/* Size draft owned by the font picker. Invalid input leaves the preview at
+ * the last valid size and prevents confirmation. */
+typedef struct wsap_font_picker {
+    wui_tk_widget widget;
+    wsap_ide *ide;
+    wui_tk_input *input;
+    float size;
+    int maximum;
+    bool valid;
+} wsap_font_picker;
+
+/* Adds a size field to the current font picker. The parent owns the result.
+ * Returns NULL on allocation failure. */
+wsap_font_picker *wsap_font_picker_new(wui_tk_widget *parent, wsap_ide *ide, float size);
+
+/* Focuses the size field and selects its contents. Accepts NULL. */
+void wsap_font_picker_focus(wsap_font_picker *picker);
+
+#endif

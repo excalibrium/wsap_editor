@@ -434,7 +434,7 @@ bool wsap_theme_build_css_with_fonts(const wsap_theme *theme, const char *ui_fon
     }
     const char *family = wsap_font_family_valid(ui_font_family) ? ui_font_family : "sans-serif";
     const char *buffer = wsap_font_family_valid(buffer_font_family) ? buffer_font_family : "monospace";
-    float fsize = (ui_font_size_px >= 8 && ui_font_size_px <= 36)
+    float fsize = (ui_font_size_px >= WSAP_MIN_FONT_SIZE && ui_font_size_px <= WSAP_MAX_UI_FONT_SIZE)
         ? ui_font_size_px : WSAP_DEFAULT_UI_FONT_SIZE;
 
     char bg[10], surface[10], panel[10], elevated[10], border[10], fg[10],

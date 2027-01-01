@@ -431,8 +431,8 @@ static void read_profile_fields(yyjson_val *obj, wsap_settings_profile *p)
     }
     if (!theme && inherited_dark == p->dark_mode) theme = p->theme_name;
     p->theme_name = dup_str(theme && *theme ? theme : (p->dark_mode ? "One Dark" : "One Light"));
-    load_float_field(obj, "ui_font_size", &p->ui_font_size, 8.0f, 36.0f);
-    load_float_field(obj, "buffer_font_size", &p->buffer_font_size, 8.0f, 48.0f);
+    load_float_field(obj, "ui_font_size", &p->ui_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_UI_FONT_SIZE);
+    load_float_field(obj, "buffer_font_size", &p->buffer_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
     load_bool_field(obj, "vim_mode", &p->vim_mode);
     load_bool_field(obj, "soft_wrap", &p->soft_wrap);
     uint32_t lines = p->line_numbers;
@@ -601,7 +601,7 @@ bool wsap_settings_load_file(wsap_settings *s, const char *path)
     /* Older configurations used the buffer size in terminals. */
     if (yyjson_obj_get(root, "buffer_font_size") && !yyjson_obj_get(root, "terminal_font_size"))
         s->terminal_font_size = s->buffer_font_size;
-    load_float_field(root, "terminal_font_size", &s->terminal_font_size, 8.0f, 48.0f);
+    load_float_field(root, "terminal_font_size", &s->terminal_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
     load_u32_field(root, "tab_size", &s->tab_size, 1u, 16u);
     load_bool_field(root, "soft_tabs", &s->soft_tabs);
     load_bool_field(root, "inlay_hints", &s->inlay_hints);
@@ -832,7 +832,7 @@ void wsap_settings_zoom_buffer(wsap_settings *s, float delta)
     if (delta == 0.0f) {
         s->buffer_font_size = WSAP_DEFAULT_BUFFER_FONT_SIZE;
     } else {
-        s->buffer_font_size = clamp_f(s->buffer_font_size + delta, 8.0f, 48.0f);
+        s->buffer_font_size = clamp_f(s->buffer_font_size + delta, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
     }
 }
 
@@ -840,7 +840,7 @@ void wsap_settings_zoom_terminal(wsap_settings *s, float delta)
 {
     if (!s) return;
     s->terminal_font_size = delta == 0.0f ? WSAP_DEFAULT_TERMINAL_FONT_SIZE
-        : clamp_f(s->terminal_font_size + delta, 8.0f, 48.0f);
+        : clamp_f(s->terminal_font_size + delta, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
 }
 
 void wsap_settings_zoom_ui(wsap_settings *s, float delta)
@@ -851,7 +851,7 @@ void wsap_settings_zoom_ui(wsap_settings *s, float delta)
     if (delta == 0.0f) {
         s->ui_font_size = WSAP_DEFAULT_UI_FONT_SIZE;
     } else {
-        s->ui_font_size = clamp_f(s->ui_font_size + delta, 8.0f, 36.0f);
+        s->ui_font_size = clamp_f(s->ui_font_size + delta, WSAP_MIN_FONT_SIZE, WSAP_MAX_UI_FONT_SIZE);
     }
 }
 
@@ -888,8 +888,8 @@ bool wsap_settings_apply_profile(wsap_settings *s, const wsap_settings_profile *
     s->profile_name = name;
     s->theme_name = theme;
     s->dark_mode = p->dark_mode;
-    s->ui_font_size = clamp_f(p->ui_font_size, 8.0f, 36.0f);
-    s->buffer_font_size = clamp_f(p->buffer_font_size, 8.0f, 48.0f);
+    s->ui_font_size = clamp_f(p->ui_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_UI_FONT_SIZE);
+    s->buffer_font_size = clamp_f(p->buffer_font_size, WSAP_MIN_FONT_SIZE, WSAP_MAX_TEXT_FONT_SIZE);
     s->vim_mode = p->vim_mode;
     s->soft_wrap = p->soft_wrap;
     s->line_numbers = p->line_numbers <= 2u ? p->line_numbers : 1u;

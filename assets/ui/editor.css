@@ -62,6 +62,7 @@
 .ide-settings-metric-column { min-width: 155px; }
 .ide-stepper { flex-direction: row; align-items: center; gap: 0; border-width: 1px; border-color: var(--border); border-radius: 5px; background: var(--surface); }
 .ide-stepper-btn { border-width: 0; border-radius: 4px; background: transparent; color: var(--fg); padding: 0; width: 28px; height: 26px; transition-duration: 110ms; }
+.ide-stepper-btn.ide-font-value { width: fit; min-width: 60px; padding: 0 6px; cursor: hand; }
 .ide-stepper-btn:hover { background: var(--control-hover-bg); }
 .ide-stepper-btn:active { background: var(--control-active-bg); }
 .ide-stepper-val { flex-direction: row; align-items: center; justify-content: center; color: var(--fg); min-width: 48px; padding: 0 8px; }
@@ -266,6 +267,10 @@
 .ide-overlay.ide-search-picker.preview { width: 1050px; }
 .ide-overlay.ide-search-picker.compact { height: 172px; }
 .ide-search-picker .text-input, .ide-search-picker .text-input:focus { width: grow; height: 37px; min-width: 0; flex-shrink: 0; padding: 0 10px; background: transparent; border-radius: 0; border-width: 0; border-bottom-width: 1px; border-color: var(--picker-border); font-family: var(--buffer-family); font-size: 14px; }
+.ide-btn-accent.ide-font-apply { height: 26px; font-size: 13px; }
+.ide-font-picker { width: grow; min-width: 0; flex-shrink: 0; }
+.ide-font-picker .text-input, .ide-font-picker .text-input:focus { width: 88px; height: 30px; padding: 0 8px; background: var(--editor-bg); border-color: var(--picker-border); border-width: 1px; border-radius: 5px; font-size: 14px; }
+.ide-font-picker .text-input:focus { border-color: var(--accent); }
 .ide-search-modes { flex-direction: row; width: grow; align-items: center; padding: 3px 6px; gap: 3px; flex-shrink: 0; overflow-x: auto; overflow-y: clip; }
 .ide-search-mode { height: 26px; flex-shrink: 0; border-width: 0; padding: 0 10px; border-radius: 5px; background: transparent; color: var(--muted); font-size: 13px; transition-duration: 110ms; }
 .ide-search-mode:hover { background: var(--control-hover-bg); color: var(--fg); }

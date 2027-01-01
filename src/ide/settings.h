@@ -9,6 +9,13 @@
 
 struct yyjson_val;
 
+/* Smallest supported font size in logical pixels for every font role. */
+#define WSAP_MIN_FONT_SIZE 8
+/* Largest supported UI font size in logical pixels. */
+#define WSAP_MAX_UI_FONT_SIZE 36
+/* Largest supported buffer or terminal font size in logical pixels. */
+#define WSAP_MAX_TEXT_FONT_SIZE 48
+
 /* Logical pixels, before display scaling. */
 #define WSAP_DEFAULT_UI_FONT_SIZE 16
 #define WSAP_DEFAULT_BUFFER_FONT_SIZE 15

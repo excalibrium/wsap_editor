@@ -408,6 +408,12 @@ typedef enum setting_step {
     STEP_COUNT
 } setting_step;
 
+static const wsap_modal_kind font_kinds[] = {
+    [STEP_UI_FONT] = WSAP_MODAL_UI_FONT,
+    [STEP_BUFFER_FONT] = WSAP_MODAL_BUFFER_FONT,
+    [STEP_TERMINAL_FONT] = WSAP_MODAL_TERMINAL_FONT,
+};
+
 /* One language server in the Settings tab. */
 struct server_row {
     struct settings_view *view;
@@ -439,7 +445,7 @@ typedef struct settings_controls {
         bool *value;
     } switches[SET_SWITCH_COUNT];
     wui_tk_label *steps[STEP_COUNT];
-    wui_tk_button *fonts[3];
+    wui_tk_button *fonts[STEP_TERMINAL_FONT + 1], *font_sizes[STEP_TERMINAL_FONT + 1];
     wui_tk_button *theme, *icons;
     wui_tk_widget *line_numbers, *whitespaces, *guide_colors, *guide_background, *vim_style;
     wui_tk_label *venv, *fps_summary;
@@ -1657,7 +1663,8 @@ static const wsap_theme *panel_theme(const wsap_ide *ide)
 
 static float panel_ui_font_size(const wsap_ide *ide)
 {
-    if (ide && ide->settings.ui_font_size >= 8.0f && ide->settings.ui_font_size <= 36.0f) {
+    if (ide && ide->settings.ui_font_size >= WSAP_MIN_FONT_SIZE &&
+        ide->settings.ui_font_size <= WSAP_MAX_UI_FONT_SIZE) {
         return ide->settings.ui_font_size;
     }
     return WSAP_DEFAULT_UI_FONT_SIZE;
@@ -8401,6 +8408,12 @@ static void settings_open_modal(wui_tk_button *btn, void *ud)
     wsap_modals_open(settings_activate(ud, button), (wsap_modal_kind)(uintptr_t)button->userdata);
 }
 
+static void settings_edit_font_size(wui_tk_button *btn, void *ud)
+{
+    wui_tk_widget *button = wui_tk_button_widget(btn);
+    wsap_modals_open_font_size(settings_activate(ud, button), (wsap_modal_kind)(uintptr_t)button->userdata);
+}
+
 static void settings_dispatch(wui_tk_button *btn, void *ud)
 {
     dispatch_btn_cb(btn, settings_activate(ud, wui_tk_button_widget(btn)));
@@ -8593,10 +8606,17 @@ static void add_stepper_controls(settings_view *view, wui_tk_widget *ctrl, setti
     wui_tk_widget_set_class(grp, "ide-stepper");
     add_svg_btn(view->ide, grp, "Decrease", WSAP_ICON_MINUS, "ide-stepper-btn",
                 "Decrease", settings_step_cb, view, 2u * id);
-    wui_tk_widget *val_box = wui_tk_row_new(grp);
-    if (val_box) {
-        wui_tk_widget_set_class(val_box, "ide-stepper-val");
-        view->controls.steps[id] = wui_tk_label_new(val_box, "");
+    if (id <= STEP_TERMINAL_FONT) {
+        wui_tk_button *value = add_btn(grp, "", "ide-stepper-btn ide-font-value",
+                                       settings_edit_font_size, view, (uintptr_t)font_kinds[id]);
+        view->controls.font_sizes[id] = value;
+        wui_tk_widget_set_tooltip(wui_tk_button_widget(value), "Edit font size");
+    } else {
+        wui_tk_widget *val_box = wui_tk_row_new(grp);
+        if (val_box) {
+            wui_tk_widget_set_class(val_box, "ide-stepper-val");
+            view->controls.steps[id] = wui_tk_label_new(val_box, "");
+        }
     }
     add_svg_btn(view->ide, grp, "Increase", WSAP_ICON_PLUS, "ide-stepper-btn",
                 "Increase", settings_step_cb, view, 2u * id + 1u);
@@ -8608,14 +8628,13 @@ static void add_settings_stepper(settings_view *view, const char *label,
     add_stepper_controls(view, add_settings_row(view->body, label, desc), id);
 }
 
-static void add_font_row(settings_view *view, wsap_modal_kind kind,
-                         const char *title, const char *description, setting_step id)
+static void add_font_row(settings_view *view, const char *title, const char *description, setting_step id)
 {
     wui_tk_widget *ctrl = add_settings_row(view->body, title, description);
     if (!ctrl) return;
     wui_tk_widget_set_class(ctrl, "ide-settings-ctrl ide-font-controls");
     view->controls.fonts[id] = add_btn(ctrl, "", "ide-btn-compact ide-font-choice",
-                                       settings_open_modal, view, (uintptr_t)kind);
+                                       settings_open_modal, view, (uintptr_t)font_kinds[id]);
     add_stepper_controls(view, ctrl, id);
 }
 
@@ -9121,11 +9140,11 @@ static void build_settings_body(settings_view *view)
                             "Use compositor-drawn window decorations on next launch",
                             &s->server_side_decorations, SET_SSD);
         add_settings_section(body, "Fonts");
-        add_font_row(view, WSAP_MODAL_UI_FONT, "UI Font", "Menus, tabs, panels, and dialogs",
+        add_font_row(view, "UI Font", "Menus, tabs, panels, and dialogs",
                      STEP_UI_FONT);
-        add_font_row(view, WSAP_MODAL_BUFFER_FONT, "Buffer Font", "Code editors and symbol search",
+        add_font_row(view, "Buffer Font", "Code editors and symbol search",
                      STEP_BUFFER_FONT);
-        add_font_row(view, WSAP_MODAL_TERMINAL_FONT, "Terminal Font",
+        add_font_row(view, "Terminal Font",
                      "Terminal tabs and docked terminals", STEP_TERMINAL_FONT);
         add_settings_fps_overlay(view);
         break;
@@ -9319,15 +9338,14 @@ static void sync_settings_controls(settings_view *view)
         const char *name = ide->icon_pack ? wsap_icon_pack_name(ide->icon_pack) : NULL;
         wui_tk_button_set_text(c->icons, name ? name : "Codicons (built-in)");
         wui_tk_button_set_text(c->theme, ide->theme ? ide->theme->name : "One Dark");
-        wui_tk_button_set_text(c->fonts[STEP_UI_FONT],
-                               wsap_font_family_label(WSAP_MODAL_UI_FONT, s->ui_font_family));
-        wui_tk_button_set_text(c->fonts[STEP_BUFFER_FONT],
-                               wsap_font_family_label(WSAP_MODAL_BUFFER_FONT, s->buffer_font_family));
-        wui_tk_button_set_text(c->fonts[STEP_TERMINAL_FONT],
-                               wsap_font_family_label(WSAP_MODAL_TERMINAL_FONT, s->terminal_font_family));
-        wui_tk_label_set_textf(c->steps[STEP_UI_FONT], "%g px", s->ui_font_size);
-        wui_tk_label_set_textf(c->steps[STEP_BUFFER_FONT], "%g px", s->buffer_font_size);
-        wui_tk_label_set_textf(c->steps[STEP_TERMINAL_FONT], "%g px", s->terminal_font_size);
+        const char *families[] = { s->ui_font_family, s->buffer_font_family, s->terminal_font_family };
+        const float sizes[] = { s->ui_font_size, s->buffer_font_size, s->terminal_font_size };
+        for (size_t i = 0; i <= STEP_TERMINAL_FONT; ++i) {
+            char value[32];
+            snprintf(value, sizeof(value), "%.7g px", sizes[i]);
+            wui_tk_button_set_text(c->fonts[i], wsap_font_family_label(font_kinds[i], families[i]));
+            wui_tk_button_set_text(c->font_sizes[i], value);
+        }
         sync_settings_fps(view);
         break;
     }

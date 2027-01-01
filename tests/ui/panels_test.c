@@ -2886,8 +2886,53 @@ static void test_font_controls(void)
     assert(find_widget_containing(font_controls(settings, "Buffer Font"), "15.75 px"));
     assert(find_widget_containing(font_controls(settings, "Terminal Font"), "14.5 px"));
     assert(first->editor->font_size_px == 15.75f && split->font_size_px == 14.5f);
+
+    /* The value between the stepper buttons opens the size field with the
+     * current value selected. Editing it must not resize open tabs yet. */
+    const char *values[] = { "16.5 px", "15.75 px", "14.5 px" };
+    for (size_t i = 0; i < 3; ++i) {
+        press_button(find_widget_containing(font_controls(settings, titles[i]), values[i]));
+        assert(ide.modal_kind == kinds[i]);
+        wui_tk_widget *field = ide.modal_list->first_child->first_child;
+        wui_tk_input *input = wui_tk_input_of(field);
+        assert(input && wui_tk_input_selection(input, NULL, NULL));
+        wui_tk_ui_event change = wui_tk_ui_event_text("10.25", 5, 0);
+        assert(wui_tk_widget_event(field, &change));
+        assert(!strcmp(wui_tk_input_text(input), "10.25"));
+        assert(first->editor->font_size_px == 15.75f && split->font_size_px == 14.5f);
+        assert(ide.settings.ui_font_size == 16.5f);
+        wsap_modals_close(&ide);
+    }
     wsap_tab *opened = wsap_ide_open_new_file(&ide);
     assert(opened && opened->editor->font_size_px == 15.75f);
+
+    for (size_t i = 0; i < 3; ++i) {
+        press_button(find_widget_containing(font_controls(settings, titles[i]), values[i]));
+        wui_tk_widget *field = ide.modal_list->first_child->first_child;
+        wui_tk_input *input = wui_tk_input_of(field);
+        const char *bad[] = { "0", "7.999", i ? "48.01" : "36.01", "10.25pt", "NaN", "1e1", "10..5" };
+        for (size_t j = 0; j < sizeof(bad) / sizeof(bad[0]); ++j) {
+            wui_tk_ui_event change = wui_tk_ui_event_text(bad[j], strlen(bad[j]), 0);
+            assert(wui_tk_widget_event(field, &change));
+            assert(!wsap_modals_confirm(&ide, false));
+            assert(ide.modal_kind == kinds[i] && wui_tk_input_selection(input, NULL, NULL));
+        }
+        const char *text = i == 1 ? "10,25" : "10.25 px";
+        wui_tk_ui_event change = wui_tk_ui_event_text(text, strlen(text), 0);
+        assert(wui_tk_widget_event(field, &change));
+        assert(wsap_modals_font_sample_size(&ide) == 10.25f);
+        /* The press closes the picker, destroying the button before release. */
+        wui_tk_ui_event apply = wui_tk_ui_event_key((wui_tk_key_event){
+            .key = WUI_TK_UI_KEY_ENTER, .action = WUI_TK_UI_KEY_PRESS, .pressed = true,
+        }, 1);
+        assert(wui_tk_widget_event(find_widget_containing(ide.modal_list->last_child, "Apply"), &apply));
+        assert(ide.modal_kind == WSAP_MODAL_NONE);
+        assert(find_widget_containing(font_controls(settings, titles[i]), "10.25 px"));
+        assert(ide.settings.ui_font_size == 10.25f);
+        assert(first->editor->font_size_px == (i >= 1 ? 10.25f : 15.75f));
+        assert(split->font_size_px == (i == 2 ? 10.25f : 14.5f));
+    }
+    assert(second->editor->font_size_px == 10.25f && grid->font_size_px == 10.25f);
     wsap_ide_destroy(&ide);
     wui_tk_font_done_session(fonts);
 }

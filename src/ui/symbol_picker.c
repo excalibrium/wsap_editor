@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "ui/symbol_picker.h"
+#include "ui/modals.h"
 #include "ui/scrollbar.h"
 
 #include <math.h>
@@ -36,22 +37,12 @@ wui_tk_text_spec wsap_picker_font(const wsap_ide *ide)
     return symbol_font(ide, size > 0 ? size : WSAP_DEFAULT_BUFFER_FONT_SIZE);
 }
 
-static float sample_size(const wsap_ide *ide)
-{
-    switch (ide->modal_kind) {
-    case WSAP_MODAL_UI_FONT: return ide->settings.ui_font_size;
-    case WSAP_MODAL_BUFFER_FONT: return ide->settings.buffer_font_size;
-    case WSAP_MODAL_TERMINAL_FONT: return ide->settings.terminal_font_size;
-    default: return 0;
-    }
-}
-
 float wsap_picker_row_height(const wsap_ide *ide)
 {
     float size = wsap_picker_font(ide).size;
     if (ide->modal_kind == WSAP_MODAL_LANGUAGES || wsap_modal_lists_files(ide->modal_kind))
         return fmaxf(26, ceilf(size * 1.35f) + 6);
-    float detail = fmaxf(location_size(size), sample_size(ide));
+    float detail = fmaxf(location_size(size), wsap_modals_font_sample_size(ide));
     return 8 + ceilf(size * 1.55f) + ceilf(detail * 1.6f);
 }
 
@@ -209,7 +200,7 @@ void wsap_picker_row_text(const wsap_ide *ide, const wui_tk_widget *widget,
     bool symbol = project || ide->modal_kind == WSAP_MODAL_OUTLINE;
     bool compact = ide->modal_kind == WSAP_MODAL_LANGUAGES;
     bool has_detail = e->detail && *e->detail && (project || strcmp(e->label, e->detail));
-    float sample = sample_size(ide);
+    float sample = wsap_modals_font_sample_size(ide);
     if (sample && e->index == 0) {
         wui_tk_canvas_rounded_rect(canvas, (wui_tk_rect2f){box.x, box.y + box.height / 2 - 3, 6, 6},
                                    3, wui_tk_color_opacity(th->accent, opacity));

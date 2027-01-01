@@ -9,6 +9,7 @@ ui_src = files(
     'docking/docking.c',
     'editor/view.c',
     'editor/vim.c',
+    'font/picker.c',
     'git/blame.c',
     'git/history.c',
     'icons/icons.c',
