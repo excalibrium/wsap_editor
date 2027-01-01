@@ -51,6 +51,7 @@ static void test_split_frames(void)
 static void test_header_limit(void)
 {
     enum { limit = 65536 };
+    static const char separator[] = "\r\n\r\n";
     char *header = malloc(limit + 1);
     assert(header);
     memset(header, ' ', limit + 1);
@@ -59,7 +60,7 @@ static void test_header_limit(void)
     assert(wsap_capture_append(&reader.input, header, limit));
     for (size_t i = 0; i < 4; ++i) {
         expect_state(&reader, WSAP_FRAME_WAIT);
-        assert(wsap_capture_append(&reader.input, "\r\n\r\n" + i, 1));
+        assert(wsap_capture_append(&reader.input, &separator[i], 1));
     }
     expect_state(&reader, WSAP_FRAME_WAIT);
     assert(reader.header == limit + 4 && reader.length == 1);
