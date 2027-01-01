@@ -29,7 +29,7 @@ jobs:
             libwayland-dev libwayland-bin wayland-protocols libxkbcommon-dev \
             libx11-dev libxi-dev libxext-dev libxrandr-dev \
             libdbus-1-dev libegl-dev libvulkan-dev libicu-dev \
-            libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-noto-core fonts-noto-mono \
             libpng-dev libjpeg-dev libwebp-dev librsvg2-dev gcc-14 g++-14
           python3 -m pip install --break-system-packages "meson>=1.12.0"
 
