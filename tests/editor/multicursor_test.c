@@ -89,6 +89,19 @@ static void test_normalize_and_utf8(void)
     wsap_cursors_move_right(&cs, doc, true);
     assert(cs.items[0].anchor == 1 && cs.items[0].head == 3);
 
+    editor_document_destroy(doc);
+
+    /* The edit splits a four-byte character across three pieces. The final
+     * byte is a stray continuation and must keep its own cursor position. */
+    doc = editor_document_create_snapshot("\xF0\x9F_\x80\x80", 5);
+    assert(doc && editor_document_replace(doc, 2, 1, "\x98", 1));
+    wsap_cursors_set(&cs, 1, 3);
+    wsap_cursors_normalize(&cs, doc);
+    assert(cs.items[0].anchor == 0 && cs.items[0].head == 0);
+    wsap_cursors_set(&cs, 4, UINT64_MAX);
+    wsap_cursors_normalize(&cs, doc);
+    assert(cs.items[0].anchor == 4 && cs.items[0].head == 5);
+
     wsap_cursors_free(&cs);
     editor_document_destroy(doc);
 }

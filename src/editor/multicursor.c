@@ -163,15 +163,14 @@ static size_t utf8_align_down(const char *s, size_t len, size_t pos)
 
 static uint64_t text_clamp_utf8(const struct editor_text *text, uint64_t offset)
 {
-    uint64_t total = editor_text_length(text);
-    if (offset >= total) {
-        return total;
-    }
+    size_t available;
+    const char *at = editor_text_span(text, offset, &available);
+    if (!at) return editor_text_length(text);
+    if (!is_utf8_cont((unsigned char)*at)) return offset;
     /* A valid UTF-8 code point spans at most four bytes. */
     uint64_t win_start = offset >= 3 ? offset - 3 : 0;
-    uint64_t win_len = u64_min(total - win_start, (offset - win_start) + 4);
-    char buf[8];
-    uint64_t copied = editor_text_copy(text, win_start, win_len, buf);
+    char buf[7];
+    uint64_t copied = editor_text_copy(text, win_start, (offset - win_start) + 4, buf);
     size_t rel = (size_t)(offset - win_start);
     return win_start + utf8_align_down(buf, (size_t)copied, rel);
 }
