@@ -23,6 +23,22 @@ bool wsap_recording_pending(const wsap_ide *ide)
     return ide && wui_tk_session_get_stats(ide->timing_session).capacity != 0;
 }
 
+int wsap_recording_fit_status(wsap_ide *ide, int width)
+{
+    if (!ide->status_recording || wui_tk_widget_is_hidden(wui_tk_button_widget(ide->status_recording)))
+        return 0;
+    /* Leave room for the terminal button and line number on narrow windows. */
+    float em = ide->settings.ui_font_size;
+    bool compact = width > 0 && (float)width < 13.0f * em;
+    bool recording = wui_tk_session_get_stats(ide->timing_session).recording;
+    const char *label = "REC";
+    if (ide->recording_export) label = compact ? "..." : "Saving...";
+    else if (!recording) label = compact ? "↓" : "Save trace";
+    wui_tk_button_set_text(ide->status_recording, label);
+    enum { padding = 5, gap = 4 };
+    return (int)((recording || compact ? 2.0f : 5.5f) * em) + 2 * padding + gap;
+}
+
 static void update_status(wsap_ide *ide)
 {
     if (!ide->status_recording) return;
@@ -30,12 +46,11 @@ static void update_status(wsap_ide *ide)
     wui_tk_session_stats stats = wui_tk_session_get_stats(ide->timing_session);
     wui_tk_widget_set_hidden(widget, !stats.capacity);
     if (!stats.capacity) return;
+    wsap_ide_sync_statusbar_width(ide, ide->chrome_width);
     bool saving = ide->recording_export != NULL;
     const char *name = saving ? "Saving performance recording" :
                        stats.recording ? "Stop and save performance recording" :
                                          "Save performance recording";
-    wui_tk_button_set_text(ide->status_recording,
-                           saving ? "Saving..." : stats.recording ? "REC" : "Save trace");
     wui_tk_widget_set_class(widget, stats.recording ? "ide-status-item recording" :
                                                      "ide-status-item active");
     wui_tk_widget_set_accessible_name(widget, name);

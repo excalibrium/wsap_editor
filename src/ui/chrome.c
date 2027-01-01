@@ -5,6 +5,7 @@
 
 #include "ui/docking/docking.h"
 #include "ui/panels.h"
+#include "ui/recording/controls.h"
 
 const char *const wsap_app_menu_names[WSAP_APP_MENU_COUNT] = {
     "File", "Edit", "Selection", "View", "Go", "Debug", "Terminal", "Help"
@@ -205,6 +206,13 @@ void wsap_ide_sync_statusbar_width(wsap_ide *ide, int width)
     if (!ide) return;
     bool has_ed = ide->status_has_editor;
     bool wide = width <= 0;
+    int reserved = wsap_recording_fit_status(ide, width);
+    if (!wide) {
+        width -= reserved;
+        /* Above 20 px the optional labels outgrow the fixed breakpoints. */
+        if (ide->settings.ui_font_size > 20.0f)
+            width = (int)((float)width * 20.0f / ide->settings.ui_font_size);
+    }
     if (ide->status_branch_btn && ide->status_branch_btn->parent) {
         wui_tk_widget_set_hidden(ide->status_branch_btn->parent,
                                  !ide->git || (!wide && width < 360));
@@ -268,7 +276,7 @@ void wsap_ide_sync_chrome(wsap_ide *ide, unsigned state, int width, bool transpa
         ide->chrome_overlay_ctrl_r != overlay_ctrl_r) {
         size_titlebar(ide, width, controls_hidden, overlay_ctrl_r);
     }
-    if (width_changed) {
+    if (width_changed || ide->chrome_ui_font_size != ui_font_size) {
         wsap_ide_sync_statusbar_width(ide, width);
     }
     wui_tk_widget_set_disabled(ide->title_back, !back);

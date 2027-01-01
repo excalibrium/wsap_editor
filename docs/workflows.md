@@ -95,7 +95,7 @@ Reproduce the delay, including any pauses between actions. The editor keeps the 
 
 Click **REC** or choose **Help → Stop and Save Performance Recording**. Recording stops before the path prompt opens. Press `Enter` to accept the suggested `.wui.json` file in your home directory, or enter a new path. Relative paths start in your home directory. The editor preserves existing files.
 
-If you press `Escape` or the save fails, click **Save trace** in the status bar to retry. To delete the samples, choose **Help → Discard Performance Recording** and confirm. The editor asks about unsaved recordings before quitting.
+If you press `Escape` or the save fails, click **Save trace** in the status bar to retry. On narrow windows the button can appear as **↓**. To delete the samples, choose **Help → Discard Performance Recording** and confirm. The editor asks about unsaved recordings before quitting.
 
 Open `tools/session/viewer.html` from the [wui_tk source tree](https://github.com/wenekar/wui_tk) in a browser and drop the JSON file onto the page. The viewer reads the file locally. Press `Space` to replay the timeline or use the arrow keys to step through events. You can also open the file in a viewer that supports the Chrome Trace Event format.
 

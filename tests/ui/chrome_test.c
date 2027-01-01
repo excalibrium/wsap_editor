@@ -99,14 +99,20 @@ static void check_workspace_scale(wsap_ide *ide)
     wui_tk_surface_destroy(&surface);
 }
 
-static void mount_workspace(wsap_ide *ide, wui_tk_surface *surface,
-                            wui_tk_css_sheet *sheet, float scale)
+static void mount_workspace_font(wsap_ide *ide, wui_tk_surface *surface,
+                                 wui_tk_css_sheet *sheet, float scale, float size)
 {
-    assert(wsap_theme_build_css(ide->theme, "sans-serif", 14, sheet));
+    assert(wsap_theme_build_css(ide->theme, "sans-serif", size, sheet));
     wui_tk_surface_init(surface, NULL, NULL);
     wui_tk_surface_set_sheet(surface, sheet);
     wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
     assert(wui_tk_surface_set_root(surface, ide->ui_root));
+}
+
+static void mount_workspace(wsap_ide *ide, wui_tk_surface *surface,
+                            wui_tk_css_sheet *sheet, float scale)
+{
+    mount_workspace_font(ide, surface, sheet, scale, 14);
 }
 
 static void click_button(wui_tk_surface *surface, wui_tk_widget *button)
@@ -1146,10 +1152,11 @@ static void test_empty_pane_opaque_background(const char *root)
     wsap_ide_destroy(&ide);
 }
 
-static void test_recording_button(void)
+static void test_recording_button(float font_size)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
+    ide.settings.ui_font_size = font_size;
     wui_tk_session *session = ide.timing_session = wui_tk_session_create();
     assert(session);
     wsap_ide_build_ui(&ide);
@@ -1160,14 +1167,20 @@ static void test_recording_button(void)
     assert(wui_tk_font_new_session(&fonts) == WUI_TK_OK);
     wui_tk_surface surface;
     wui_tk_css_sheet sheet = {0};
-    mount_workspace(&ide, &surface, &sheet, 1);
+    mount_workspace_font(&ide, &surface, &sheet, 1, font_size);
     wui_tk_surface_set_fonts(&surface, fonts);
-    assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_START_PERFORMANCE_RECORDING, NULL));
-    const int widths[] = { 320, 390, 760, 1280 };
-    for (int state = 0; state < 2; ++state) {
-        assert(!wui_tk_widget_is_hidden(button));
-        assert(!strcmp(wui_tk_widget_tooltip(button), state == 0 ?
-                       "Stop and save performance recording" : "Save performance recording"));
+    const int widths[] = { 1280, 760, 640, 520, 390, 320 };
+    enum { IDLE, RECORDING, STOPPED };
+    for (int state = IDLE; state <= STOPPED; ++state) {
+        if (state == RECORDING)
+            assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_START_PERFORMANCE_RECORDING, NULL));
+        ide.status_has_lsp = true;
+        wui_tk_label_set_text(ide.status_lsp_lbl, "Pyright");
+        wui_tk_label_set_text(ide.status_lang_lbl, "Python (.venv)");
+        assert(wui_tk_widget_is_hidden(button) == (state == IDLE));
+        if (state != IDLE)
+            assert(!strcmp(wui_tk_widget_tooltip(button), state == RECORDING ?
+                           "Stop and save performance recording" : "Save performance recording"));
         for (int scale = 1; scale <= 2; ++scale) {
             wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
             for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
@@ -1180,14 +1193,18 @@ static void test_recording_button(void)
                 wui_tk_rect2i rec = wui_tk_widget_bounds(button);
                 wui_tk_rect2i pos = wui_tk_widget_bounds(ide.status_pos_btn);
                 assert(left.width > 0 && left.x + left.width <= term.x);
-                assert(term.x + term.width <= rec.x && rec.width > 0);
-                assert(rec.x + rec.width <= pos.x && pos.width > 0);
+                assert(term.x + term.width <= pos.x && pos.width > 0);
+                if (state != IDLE) {
+                    assert(term.x + term.width <= rec.x && rec.width > 0);
+                    assert(rec.x + rec.width <= pos.x);
+                }
                 assert(pos.x + pos.width <= width * scale);
                 wui_tk_rect2i vim = wui_tk_widget_bounds(ide.status_vim_btn);
                 assert(wui_tk_widget_is_hidden(ide.status_vim_btn) ||
                        vim.x + vim.width <= width * scale);
             }
         }
+        if (state == IDLE) continue;
         click_button(&surface, button);
         assert(ide.prompt_kind == WSAP_PROMPT_SAVE_RECORDING);
         assert(!wui_tk_session_get_stats(session).recording);
@@ -1389,7 +1406,9 @@ int main(void)
     test_live_dock_settings();
     test_dock_tab_visibility();
     test_dock_drop_geometry();
-    test_recording_button();
+    test_recording_button(14);
+    test_recording_button(20);
+    test_recording_button(36);
     test_narrow_statusbar_layout(root);
     test_dock_empty_state_after_animation();
     test_temp_dir_remove(root);

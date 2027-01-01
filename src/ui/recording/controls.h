@@ -23,6 +23,10 @@ static inline bool wsap_recording_action_enabled(const wsap_ide *ide, wsap_actio
 /* Adds an initially hidden button owned by the status bar. */
 void wsap_recording_build_status(wsap_ide *ide);
 
+/* Fits the recording button to the status bar. Returns the logical width
+ * reserved for its label, padding, and gap, or zero when hidden. */
+int wsap_recording_fit_status(wsap_ide *ide, int width);
+
 /* Starts a timing recording on the UI thread if no previous recording remains. */
 void wsap_recording_start(wsap_ide *ide);
 
