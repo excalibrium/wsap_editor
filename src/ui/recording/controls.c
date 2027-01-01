@@ -30,12 +30,15 @@ int wsap_recording_fit_status(wsap_ide *ide, int width)
         return 0;
     /* Leave room for the terminal button and line number on narrow windows. */
     float em = ide->settings.ui_font_size;
-    bool compact = width > 0 && (float)width < 13.0f * em;
+    bool compact = width > 0 && (float)width < 14.0f * em;
     bool recording = wui_tk_session_get_stats(ide->timing_session).recording;
-    const char *label = "REC";
-    if (ide->recording_export) label = compact ? "..." : "Saving...";
-    else if (!recording) label = compact ? "↓" : "Save trace";
+    bool saving = ide->recording_export != NULL;
+    const char *label = recording ? "REC" : "Save trace";
+    if (saving) label = compact ? "..." : "Saving...";
+    wui_tk_svg_icon_id icon = WUI_TK_SVG_NONE;
+    if (compact && !saving) icon = recording ? WUI_TK_SVG_STOP : WUI_TK_SVG_SAVE;
     wui_tk_button_set_text(ide->status_recording, label);
+    wui_tk_button_set_icon(ide->status_recording, icon);
     enum { padding = 5, gap = 4 };
     return (int)((recording || compact ? 2.0f : 5.5f) * em) + 2 * padding + gap;
 }
@@ -75,7 +78,7 @@ void wsap_recording_start(wsap_ide *ide)
         return;
     }
     update_status(ide);
-    wsap_ide_show_toast(ide, "Recording timings. Click REC to stop and save.", NULL);
+    wsap_ide_show_toast(ide, "Recording timings. Use the status bar to stop and save.", NULL);
 }
 
 static const char *recording_directory(void)

@@ -209,9 +209,14 @@ void wsap_ide_sync_statusbar_width(wsap_ide *ide, int width)
     int reserved = wsap_recording_fit_status(ide, width);
     if (!wide) {
         width -= reserved;
-        /* Above 20 px the optional labels outgrow the fixed breakpoints. */
-        if (ide->settings.ui_font_size > 20.0f)
-            width = (int)((float)width * 20.0f / ide->settings.ui_font_size);
+        /* The optional labels and the position reserve grow with the UI font. */
+        if (ide->settings.ui_font_size > 18.0f)
+            width = (int)((float)width * 18.0f / ide->settings.ui_font_size);
+    }
+    if (ide->status_pos_lbl) {
+        /* At 36 px, the usual 14ch position reserve can fill a 320 px window. */
+        const char *cls = !wide && width < 240 ? "ide-status-position compact" : "ide-status-position";
+        wui_tk_widget_set_class(wui_tk_label_widget(ide->status_pos_lbl), cls);
     }
     if (ide->status_branch_btn && ide->status_branch_btn->parent) {
         wui_tk_widget_set_hidden(ide->status_branch_btn->parent,

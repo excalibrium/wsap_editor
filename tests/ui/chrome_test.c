@@ -1152,7 +1152,7 @@ static void test_empty_pane_opaque_background(const char *root)
     wsap_ide_destroy(&ide);
 }
 
-static void test_recording_button(float font_size)
+static void test_recording_button(float font_size, float cell_width)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
@@ -1169,7 +1169,7 @@ static void test_recording_button(float font_size)
     wui_tk_css_sheet sheet = {0};
     mount_workspace_font(&ide, &surface, &sheet, 1, font_size);
     wui_tk_surface_set_fonts(&surface, fonts);
-    const int widths[] = { 1280, 760, 640, 520, 390, 320 };
+    const int widths[] = { 1280, 900, 850, 760, 640, 520, 390, 320 };
     enum { IDLE, RECORDING, STOPPED };
     for (int state = IDLE; state <= STOPPED; ++state) {
         if (state == RECORDING)
@@ -1182,7 +1182,9 @@ static void test_recording_button(float font_size)
             assert(!strcmp(wui_tk_widget_tooltip(button), state == RECORDING ?
                            "Stop and save performance recording" : "Save performance recording"));
         for (int scale = 1; scale <= 2; ++scale) {
-            wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){ .dpi_scale = (float)scale });
+            wui_tk_surface_set_scale(&surface, (wui_tk_css_scale_ctx){
+                .dpi_scale = (float)scale, .cell_w = cell_width * scale,
+            });
             for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
                 int width = widths[i];
                 wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, width, true);
@@ -1196,6 +1198,8 @@ static void test_recording_button(float font_size)
                 wui_tk_rect2i rec = wui_tk_widget_bounds(button);
                 wui_tk_rect2i pos = wui_tk_widget_bounds(ide.status_pos_btn);
                 assert(left.width > 0 && left.x + left.width <= term.x);
+                /* Even at the minimum window width, diagnostics need a click target. */
+                if (width == 320) assert(left.width >= term.width);
                 assert(term.x + term.width <= pos.x && pos.width > 0);
                 if (state != IDLE) {
                     assert(rec.x >= 0 && rec.width > 0 && rec.x + rec.width <= left.x);
@@ -1408,9 +1412,13 @@ int main(void)
     test_live_dock_settings();
     test_dock_tab_visibility();
     test_dock_drop_geometry();
-    test_recording_button(14);
-    test_recording_button(20);
-    test_recording_button(36);
+    test_recording_button(14, 0);
+    test_recording_button(20, 0);
+    test_recording_button(36, 0);
+    /* The Wayland host passes the UI font's measured cell width to CSS. */
+    test_recording_button(20, 12);
+    test_recording_button(24, 14);
+    test_recording_button(36, 22);
     test_narrow_statusbar_layout(root);
     test_dock_empty_state_after_animation();
     test_temp_dir_remove(root);
