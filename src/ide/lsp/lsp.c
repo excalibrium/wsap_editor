@@ -96,6 +96,7 @@ struct wsap_lsp_client {
     /* Unversioned rename replies can also name other open documents. */
     int64_t valid_rename_from;
     bytebuf in_buf;
+    size_t in_scan;
     bytebuf out_buf;
     size_t out_pos;
     pending_req *pending;
@@ -1894,7 +1895,7 @@ int wsap_lsp_poll(wsap_lsp_client *client)
 
     char tmp[8192];
     bool hit_eof = false;
-    for (;;) {
+    for (size_t step = 0; step < 64u; step++) {
         if (client->in_buf.len > WSAP_LSP_MAX_MSG_BYTES + 65536u)
             break;
         ssize_t nr = wsap_pipe_read(client->child.out, tmp, sizeof(tmp));
@@ -1917,40 +1918,62 @@ int wsap_lsp_poll(wsap_lsp_client *client)
     }
 
     int dispatched = 0;
-    while (client->in_buf.len > 0) {
-        const char *sep = find_header_sep(client->in_buf.data, client->in_buf.len);
+    size_t read_off = 0u;
+    bool rejected = false;
+    while (read_off < client->in_buf.len) {
+        size_t avail = client->in_buf.len - read_off;
+        size_t start = read_off;
+        if (client->in_scan > read_off) {
+            size_t scanned = client->in_scan - read_off;
+            if (scanned > 3u)
+                start = client->in_scan - 3u;
+        }
+        const char *sep = find_header_sep(client->in_buf.data + start,
+                                          client->in_buf.len - start);
         if (!sep) {
-            if (client->in_buf.len > 65536u) {
+            client->in_scan = client->in_buf.len;
+            if (avail > 65536u) {
                 client->alive = false;
-                return dispatched > 0 ? dispatched : -1;
+                rejected = true;
             }
             break;
         }
-        size_t hdr_len = (size_t)(sep - client->in_buf.data);
+        size_t sep_off = (size_t)(sep - client->in_buf.data);
+        size_t hdr_len = sep_off - read_off;
         if (hdr_len > 65536u) {
             client->alive = false;
-            return dispatched > 0 ? dispatched : -1;
+            rejected = true;
+            break;
         }
         size_t content_len = 0;
-        if (!parse_content_length(client->in_buf.data, hdr_len, &content_len)) {
-            bb_consume(&client->in_buf, hdr_len + 4u);
+        if (!parse_content_length(client->in_buf.data + read_off, hdr_len, &content_len)) {
+            read_off = sep_off + 4u;
+            client->in_scan = read_off;
             continue;
         }
-        size_t body_avail = client->in_buf.len - (hdr_len + 4u);
+        size_t body_off = sep_off + 4u;
+        size_t body_avail = client->in_buf.len - body_off;
         if (body_avail < content_len)
             break;
         /* A callback can stop its own server, including while saving settings. */
         client->dispatching = true;
-        dispatch_message(client, client->in_buf.data + hdr_len + 4u, content_len);
+        dispatch_message(client, client->in_buf.data + body_off, content_len);
         client->dispatching = false;
         dispatched++;
         if (client->destroy_pending) {
             wsap_lsp_destroy(client);
             return dispatched;
         }
-        bb_consume(&client->in_buf, hdr_len + 4u + content_len);
+        read_off = body_off + content_len;
+        client->in_scan = read_off;
+    }
+    if (read_off > 0u) {
+        bb_consume(&client->in_buf, read_off);
+        client->in_scan = client->in_scan >= read_off ? client->in_scan - read_off : 0u;
     }
 
+    if (rejected)
+        return dispatched > 0 ? dispatched : -1;
     if (hit_eof) {
         client->alive = false;
         return dispatched > 0 ? dispatched : -1;
