@@ -135,7 +135,7 @@ endif
 if has_rsvg or use_appkit_icons or use_lunasvg
     ui_test_src += files('ui/icons_test.c')
 endif
-if has_cpu_render and wui_tk_sub.get_variable('font_backend') == 'coretext'
+if has_cpu_render
     ui_test_src += files('ui/text_alignment_test.c')
 endif
 
