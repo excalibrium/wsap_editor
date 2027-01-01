@@ -1186,6 +1186,9 @@ static void test_recording_button(float font_size)
             for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); ++i) {
                 int width = widths[i];
                 wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, width, true);
+                bool eol_hidden = wui_tk_widget_is_hidden(ide.status_eol_btn);
+                wsap_ide_update_editor_status(&ide);
+                assert(wui_tk_widget_is_hidden(ide.status_eol_btn) == eol_hidden);
                 wui_tk_surface_resize(&surface, (wui_tk_vec2i){ width * scale, 700 * scale });
                 wui_tk_surface_prepare(&surface);
                 wui_tk_rect2i left = wui_tk_widget_bounds(ide.status_left);

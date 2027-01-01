@@ -2083,9 +2083,6 @@ static void update_position(wsap_ide *ide, const wsap_editor_view *ev, uint32_t 
     const char *eol = editor_text_line_ending(editor_document_text(ev->doc)) == EDITOR_LINE_CRLF
         ? "CRLF" : "LF";
     if (ide->status_eol_lbl) wui_tk_label_set_text(ide->status_eol_lbl, eol);
-    if (ide->status_eol_btn) {
-        wui_tk_widget_set_hidden(ide->status_eol_btn, ide->chrome_width > 0 && ide->chrome_width < 760);
-    }
 }
 
 /* Repository and diagnostic changes have their own notifications. A diff
