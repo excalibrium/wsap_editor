@@ -252,18 +252,6 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
     yasl_surface *main_surface = wui_tk_yasl_window_surface(w);
     bool main_surf = frame->surface == main_surface;
     bool track_fps = workspace && main_surf && ctx->ide.show_fps;
-#ifdef WUI_TK_HAS_GPU_DURATION_NS
-    if (track_fps && (ctx->ide.settings.fps_overlay_flags & WSAP_FPS_METRIC_GPU_TIME)) {
-        if (render->renderer) {
-            uint64_t gpu_ns = wui_tk_gpu_last_gpu_duration_ns(wui_tk_renderer_gpu(render->renderer));
-            if (gpu_ns > 0u) {
-                ctx->ide.fps_gpu_ms = (float)gpu_ns / 1000000.0f;
-                ctx->ide.fps_gpu_valid = true;
-            }
-        }
-    }
-#endif
-    uint64_t t_start_ns = track_fps ? wui_tk_time_now_ns() : 0u;
     uint64_t now_ms = wui_tk_yasl_window_frame_time_ms(w);
     if (workspace) wsap_ide_tick_dock_anims(&ctx->ide, now_ms);
     struct yasl_surface_info info = { 0 };
@@ -402,13 +390,13 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             wui_tk_damage_add_all(&dmg);
         }
     }
-    if (track_fps) {
-        uint64_t elapsed = wui_tk_time_now_ns() - t_start_ns;
-        ctx->ide.fps_cpu_ms = (float)elapsed / 1000000.0f;
-    }
     bool submitted = wui_tk_yasl_window_present(w, frame, &dmg, presented);
-    if (workspace && main_surf && (submitted || ctx->ide.debug_stats_reset)) {
-        wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
+    if (track_fps && submitted) {
+        uint64_t gpu_ns = 0;
+        if (use_gpu && render->renderer && (ctx->ide.settings.fps_overlay_flags & WSAP_FPS_METRIC_GPU_TIME)) {
+            gpu_ns = wui_tk_gpu_last_gpu_duration_ns(wui_tk_renderer_gpu(render->renderer));
+        }
+        wsap_ide_record_frame_time(&ctx->ide, wui_tk_time_now_ns(), use_gpu, gpu_ns);
     }
     wui_tk_yasl_ui_frame_done(w, frame, now_ms);
 }
@@ -546,7 +534,7 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
             dirty = true;
         }
         bool dev_vis = ctx->ide.show_fps || ctx->ide.show_inspector;
-        if (dev_vis != ctx->ide.dev_overlay_prev_visible || ctx->ide.debug_stats_reset) {
+        if (dev_vis != ctx->ide.dev_overlay_prev_visible) {
             ctx->ide.dev_overlay_prev_visible = dev_vis;
             if (ctx->ide.dev_overlay_host) {
                 wui_tk_widget_invalidate_flags(ctx->ide.dev_overlay_host,

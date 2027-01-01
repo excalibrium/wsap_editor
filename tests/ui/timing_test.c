@@ -9,6 +9,7 @@
 
 #include <wui_tk/session_spi.h>
 
+#include "ui/dispatch.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
 
@@ -64,7 +65,8 @@ static void test_timing_overlay(void)
     ide.timing_session = s;
     ide.settings.show_fps_overlay = true;
     ide.settings.fps_overlay_flags = WSAP_FPS_METRIC_INPUT_PRESENT | WSAP_FPS_METRIC_INPUT_SCREEN |
-                                     WSAP_FPS_METRIC_PRESENT_TIME | WSAP_FPS_METRIC_DISPLAY_TIME;
+                                     WSAP_FPS_METRIC_PRESENT_TIME | WSAP_FPS_METRIC_DISPLAY_TIME |
+                                     WSAP_FPS_METRIC_CPU_TIME | WSAP_FPS_METRIC_GPU_TIME;
     wsap_ide_apply_fps_overlay_settings(&ide);
     wsap_ide_build_ui(&ide);
     wui_tk_css_sheet sheet = {0};
@@ -76,8 +78,14 @@ static void test_timing_overlay(void)
     assert(ide.dev_overlay_host);
     wui_tk_surface_add_overlay(&surface, ide.dev_overlay_host);
     wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 800});
-    wsap_ide_record_frame_time(&ide, 100u, false);
-    wsap_ide_record_frame_time(&ide, 1600u, false);
+    wsap_ide_record_frame_time(&ide, WUI_TK_MS_TO_NS(100), true, 4250000);
+    check_line(&surface, "GPU time", "4.25 ms");
+    wsap_ide_record_frame_time(&ide, WUI_TK_MS_TO_NS(120), true, 0);
+    wsap_ide_apply_fps_overlay_settings(&ide);
+    check_line(&surface, "GPU time", "n/a");
+    wsap_ide_record_frame_time(&ide, WUI_TK_MS_TO_NS(1600), false, 4250000);
+    assert(ide.fps_gpu_ns == 0);
+    check_line(&surface, "UI thread CPU", "n/a");
     check_line(&surface, "refresh", "n/a");
     check_line(&surface, "present->screen", "n/a");
     check_line(&surface, "input->screen", "n/a");
@@ -85,7 +93,7 @@ static void test_timing_overlay(void)
     wui_tk_session_track track;
     wui_tk_session_attach(&track, wui_tk_session_observer(s));
     sample(&track, false, false);
-    wsap_ide_record_frame_time(&ide, 2000u, false);
+    wsap_ide_record_frame_time(&ide, WUI_TK_MS_TO_NS(2000), false, 0);
     wsap_ide_apply_fps_overlay_settings(&ide);
     assert(wui_tk_session_get_timing(s).has_input_present);
     check_line(&surface, "input->screen", "n/a");
@@ -102,8 +110,16 @@ static void test_timing_overlay(void)
                  (double)timing.input_to_screen_ns / 1e6);
         check_line(&surface, "input->screen", expected);
         check_line(&surface, "refresh", "8.33 ms");
+        uint64_t cpu = timing.frame_cpu_ns;
+        snprintf(expected, sizeof(expected), "%.2f ms",
+                 (double)(cpu ? cpu : timing.frame_elapsed_ns) / 1e6);
+        check_line(&surface, cpu ? "UI thread CPU" : "Frame elapsed", expected);
     }
-    wsap_ide_reset_frame_stats(&ide);
+    assert(ide.fps_total_frames == 4);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_RESET_FRAME_OVERLAY_STATS, NULL));
+    assert(!ide.fps_total_frames && !ide.fps_sample_count);
+    assert(wui_tk_session_get_stats(s).recording);
+    check_line(&surface, "UI thread CPU", "n/a");
     check_line(&surface, "input->present", "n/a");
     check_line(&surface, "input->screen", "n/a");
     ide.settings.show_fps_overlay = false;

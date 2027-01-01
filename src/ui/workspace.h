@@ -428,7 +428,6 @@ typedef struct wsap_ide {
     bool fullscreen;
     bool show_fps;
     bool show_inspector;
-    bool debug_stats_reset;
 
     const wsap_theme *theme;
     struct wsap_theme_entry *installed_themes;
@@ -532,7 +531,6 @@ typedef struct wsap_ide {
     float fps_samples[240];
     size_t fps_sample_count;
     size_t fps_sample_idx;
-    uint64_t fps_last_frame_ms;
     uint64_t fps_last_frame_ns;
     uint64_t fps_reset_ns;
     uint64_t fps_total_frames;
@@ -543,9 +541,7 @@ typedef struct wsap_ide {
     float fps_p99_ms;
     float fps_one_pct_low;
     float fps_jitter_ms;
-    float fps_cpu_ms;
-    float fps_gpu_ms;
-    bool fps_gpu_valid;
+    uint64_t fps_gpu_ns;
     uint32_t fps_scene_ops;
     uint32_t fps_damage_rects;
     int32_t fps_viewport_w;
@@ -1298,9 +1294,9 @@ size_t wsap_ide_poll_fds(const wsap_ide *ide, int fds[WSAP_IDE_POLL_FD_MAX]);
  * earlier: WSAP_IDE_POLL_MS while work is pending, and up to one second. */
 uint32_t wsap_ide_poll_delay_ms(const wsap_ide *ide, uint64_t now_ms);
 
-/* Records frame cadence metrics for the live FPS developer overlay. No-op when
- * ide->show_fps is false unless debug_stats_reset is set. */
-void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu);
+/* Records an accepted main frame at its monotonic submission time for the
+ * visible overlay. Pass zero for unavailable GPU execution time. */
+void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ns, bool gpu, uint64_t gpu_ns);
 
 /* Clears accumulated frame counters, latency probes, and pacing ring buffer. */
 void wsap_ide_reset_frame_stats(struct wsap_ide *ide);

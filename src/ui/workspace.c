@@ -1345,13 +1345,17 @@ static float sample_proc_rss_mib(void)
 }
 
 static const uint32_t timing_metrics =
-    WSAP_FPS_METRIC_DISPLAY_TIME | WSAP_FPS_METRIC_PRESENT_TIME |
+    WSAP_FPS_METRIC_CPU_TIME | WSAP_FPS_METRIC_DISPLAY_TIME | WSAP_FPS_METRIC_PRESENT_TIME |
     WSAP_FPS_METRIC_INPUT_PRESENT | WSAP_FPS_METRIC_INPUT_SCREEN;
 
 static void refresh_fps_overlay(wsap_ide *ide)
 {
     bool live = ide->show_fps && (ide->settings.fps_overlay_flags & timing_metrics);
     wui_tk_session_set_live(ide->timing_session, live);
+    if (!ide->show_fps) ide->fps_last_frame_ns = 0;
+    if (!ide->show_fps || !(ide->settings.fps_overlay_flags & WSAP_FPS_METRIC_GPU_TIME)) {
+        ide->fps_gpu_ns = 0;
+    }
     if (ide->dev_overlay_host) {
         wui_tk_widget_invalidate_flags(ide->dev_overlay_host,
                                        WUI_TK_WIDGET_INVALIDATE_PAINT);
@@ -1367,7 +1371,6 @@ void wsap_ide_reset_frame_stats(wsap_ide *ide)
     memset(ide->fps_samples, 0, sizeof(ide->fps_samples));
     ide->fps_sample_count = 0u;
     ide->fps_sample_idx = 0u;
-    ide->fps_last_frame_ms = 0u;
     ide->fps_last_frame_ns = 0u;
     ide->fps_reset_ns = wsap_clock_ns();
     ide->fps_total_frames = 0u;
@@ -1378,11 +1381,8 @@ void wsap_ide_reset_frame_stats(wsap_ide *ide)
     ide->fps_p99_ms = 0.0f;
     ide->fps_one_pct_low = 0.0f;
     ide->fps_jitter_ms = 0.0f;
-    ide->fps_cpu_ms = 0.0f;
-    ide->fps_gpu_ms = 0.0f;
-    ide->fps_gpu_valid = false;
+    ide->fps_gpu_ns = 0u;
     wui_tk_session_set_live(ide->timing_session, false);
-    ide->debug_stats_reset = false;
     refresh_fps_overlay(ide);
 }
 
@@ -1475,7 +1475,7 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
         }
         if ((flags & WSAP_FPS_METRIC_FRAME_TIME) != 0u) {
             snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                     "frame  avg %.2f  p99 %.2f  max %.2f",
+                     "gap ms  avg %.2f  p99 %.2f  max %.2f",
                      (double)ide->fps_avg_ms, (double)ide->fps_p99_ms, (double)ide->fps_max_ms);
             lines[nlines].col = fg;
             lines[nlines].weight = 400u;
@@ -1488,26 +1488,9 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
             lines[nlines].weight = 400u;
             nlines++;
         }
-        if ((flags & WSAP_FPS_METRIC_CPU_TIME) != 0u) {
-            snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                     "CPU compose  %.2f ms", (double)ide->fps_cpu_ms);
-            lines[nlines].col = fg;
-            lines[nlines].weight = 400u;
-            nlines++;
-        }
-        if ((flags & WSAP_FPS_METRIC_GPU_TIME) != 0u) {
-            if (ide->fps_gpu_valid) {
-                snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                         "GPU time  %.2f ms", (double)ide->fps_gpu_ms);
-            } else {
-                snprintf(lines[nlines].text, sizeof(lines[nlines].text), "GPU time  n/a");
-            }
-            lines[nlines].col = ide->fps_gpu_valid ? fg : muted;
-            lines[nlines].weight = 400u;
-            nlines++;
-        }
-        if (flags & timing_metrics) {
+        if (flags & (timing_metrics | WSAP_FPS_METRIC_GPU_TIME)) {
             wui_tk_session_timing timing = wui_tk_session_get_timing(ide->timing_session);
+            bool elapsed = !timing.frame_cpu_ns && timing.frame_elapsed_ns;
             const struct {
                 uint32_t metric;
                 const char *label;
@@ -1515,6 +1498,11 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
                 bool valid;
                 bool estimated;
             } samples[] = {
+                { WSAP_FPS_METRIC_CPU_TIME, elapsed ? "Frame elapsed" : "UI thread CPU",
+                  elapsed ? timing.frame_elapsed_ns : timing.frame_cpu_ns,
+                  timing.frame_cpu_ns || elapsed, false },
+                { WSAP_FPS_METRIC_GPU_TIME, "GPU time", ide->fps_gpu_ns,
+                  ide->fps_gpu_ns != 0, false },
                 { WSAP_FPS_METRIC_DISPLAY_TIME, "refresh", timing.refresh_ns,
                   timing.refresh_ns != 0, false },
                 { WSAP_FPS_METRIC_PRESENT_TIME, "present->screen", timing.present_to_screen_ns,
@@ -1694,19 +1682,11 @@ static const wui_tk_widget_ops DEV_OVERLAY_OPS = {
     .paint = dev_overlay_paint,
 };
 
-void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
+void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ns, bool gpu, uint64_t gpu_ns)
 {
-    if (!ide) return;
+    if (!ide || !ide->show_fps) return;
     ide->dev_renderer_gpu = gpu;
-    if (ide->debug_stats_reset) {
-        wsap_ide_reset_frame_stats(ide);
-    }
-    if (!ide->show_fps) {
-        ide->fps_last_frame_ms = 0u;
-        ide->fps_last_frame_ns = 0u;
-        return;
-    }
-    uint64_t now_ns = wsap_clock_ns();
+    ide->fps_gpu_ns = gpu ? gpu_ns : 0;
     if (ide->fps_reset_ns == 0u) {
         ide->fps_reset_ns = now_ns;
     }
@@ -1716,11 +1696,6 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
         uint64_t dns = now_ns - ide->fps_last_frame_ns;
         if (dns > 0u && dns < 2000000000ULL) {
             dt_ms = (float)dns / 1000000.0f;
-        }
-    } else if (ide->fps_last_frame_ms > 0u && now_ms > ide->fps_last_frame_ms) {
-        uint64_t dms = now_ms - ide->fps_last_frame_ms;
-        if (dms > 0u && dms < 2000u) {
-            dt_ms = (float)dms;
         }
     }
     if (dt_ms > 0.0f) {
@@ -1760,7 +1735,6 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
         ide->fps_rss_mib = sample_proc_rss_mib();
         ide->fps_rss_last_ns = now_ns;
     }
-    ide->fps_last_frame_ms = now_ms;
     ide->fps_last_frame_ns = now_ns;
 }
 

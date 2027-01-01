@@ -2718,7 +2718,7 @@ bool wsap_dispatch_action(wsap_ide *ide, wsap_action_id id, const char *arg_json
 
     /* --- Developer overlays --- */
     case WSAP_ACT_DEV_RESET_FRAME_OVERLAY_STATS:
-        ide->debug_stats_reset = true;
+        wsap_ide_reset_frame_stats(ide);
         wsap_ide_show_toast(ide, "Frame overlay stats reset", NULL);
         return true;
     case WSAP_ACT_DEV_TOGGLE_FPS_OVERLAY:

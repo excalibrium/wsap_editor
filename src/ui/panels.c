@@ -8852,14 +8852,14 @@ static void add_settings_fps_options(settings_view *view)
 
     static const fps_metric_item k_frame_metrics[] = {
         { "FPS", WSAP_FPS_METRIC_FPS },
-        { "Frame Time", WSAP_FPS_METRIC_FRAME_TIME },
+        { "Frame Interval", WSAP_FPS_METRIC_FRAME_TIME },
         { "1% Low FPS", WSAP_FPS_METRIC_ONE_PCT_LOW },
         { "Slow Frames", WSAP_FPS_METRIC_SLOW_FRAMES },
         { "Pacing Jitter", WSAP_FPS_METRIC_PACING_JITTER },
         { "Frame Graph", WSAP_FPS_METRIC_GRAPH },
     };
     static const fps_metric_item k_pipe_metrics[] = {
-        { "CPU Compose", WSAP_FPS_METRIC_CPU_TIME },
+        { "UI Frame Cost", WSAP_FPS_METRIC_CPU_TIME },
         { "GPU Time", WSAP_FPS_METRIC_GPU_TIME },
         { "Present to Screen", WSAP_FPS_METRIC_PRESENT_TIME },
         { "Refresh Interval", WSAP_FPS_METRIC_DISPLAY_TIME },
