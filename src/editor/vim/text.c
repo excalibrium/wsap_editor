@@ -18,17 +18,64 @@ static bool is_any(char c, const char *set)
 /* Bytes that a search for an enclosing pair reads on each side. */
 #define PAIR_WINDOW 65536u
 #define LINE_TOKENS 512u
+/* A scanning motion keeps a centered window of bytes around the last miss,
+ * leaving room for reads in either direction. */
+#define READER_WINDOW 512u
+#define READER_BACK 256u
+
+static bool is_continuation(unsigned char c)
+{
+    return (c & 0xC0u) == 0x80u;
+}
+
+struct vim_reader {
+    const struct editor_text *text;
+    uint64_t total;
+    uint64_t start;
+    uint64_t len;
+    char buf[READER_WINDOW];
+};
+
+static void reader_init(struct vim_reader *reader, const struct editor_text *text)
+{
+    reader->text = text;
+    reader->total = editor_text_length(text);
+    reader->start = 0u;
+    reader->len = 0u;
+}
+
+static unsigned char reader_byte(struct vim_reader *reader, uint64_t off)
+{
+    if (off >= reader->total) return 0u;
+    if (off < reader->start || off - reader->start >= reader->len) {
+        uint64_t start = off > READER_BACK ? off - READER_BACK : 0u;
+        reader->start = start;
+        reader->len = editor_text_copy(reader->text, start, READER_WINDOW, reader->buf);
+    }
+    return (unsigned char)reader->buf[off - reader->start];
+}
+
+static uint64_t reader_next(struct vim_reader *reader, uint64_t off, uint64_t limit)
+{
+    if (off >= limit) return limit;
+    do off++;
+    while (off < limit && is_continuation(reader_byte(reader, off)));
+    return off;
+}
+
+static uint64_t reader_prev(struct vim_reader *reader, uint64_t off)
+{
+    if (!off) return 0u;
+    do off--;
+    while (off && is_continuation(reader_byte(reader, off)));
+    return off;
+}
 
 static const struct editor_language BRACKET_LANG = {
     .name = "vim",
     .quotes = "\"'",
     .indent = "    ",
 };
-
-static bool is_continuation(unsigned char c)
-{
-    return (c & 0xC0u) == 0x80u;
-}
 
 size_t vim_encode(uint32_t cp, char out[4])
 {
@@ -165,27 +212,34 @@ struct vim_range vim_lines(const struct editor_text *text, uint32_t first, uint3
 
 /* --- Words, sentences, and paragraphs --- */
 
-static bool at_empty_line(const struct editor_text *text, uint64_t off)
+static bool at_empty_line(struct vim_reader *reader, uint64_t off)
 {
-    unsigned char c = vim_byte(text, off);
-    return (!off || vim_byte(text, off - 1u) == '\n') &&
-           (c == '\n' || (c == '\r' && vim_byte(text, off + 1u) == '\n'));
+    unsigned char c = reader_byte(reader, off);
+    return (!off || reader_byte(reader, off - 1u) == '\n') &&
+           (c == '\n' || (c == '\r' && reader_byte(reader, off + 1u) == '\n'));
+}
+
+static uint64_t run_end(struct vim_reader *reader, uint64_t off, bool big)
+{
+    int class = char_class(reader_byte(reader, off), big);
+    while (off < reader->total && char_class(reader_byte(reader, off), big) == class)
+        off = reader_next(reader, off, reader->total);
+    return off;
 }
 
 uint64_t vim_run_end(const struct editor_text *text, uint64_t off, bool big)
 {
-    uint64_t total = editor_text_length(text);
-    int class = char_class(vim_byte(text, off), big);
-    while (off < total && char_class(vim_byte(text, off), big) == class) off = vim_next(text, off, total);
-    return off;
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    return run_end(&reader, off, big);
 }
 
-static uint64_t run_start(const struct editor_text *text, uint64_t off, bool big)
+static uint64_t run_start(struct vim_reader *reader, uint64_t off, bool big)
 {
-    int class = char_class(vim_byte(text, off), big);
+    int class = char_class(reader_byte(reader, off), big);
     while (off) {
-        uint64_t before = vim_prev(text, off);
-        if (char_class(vim_byte(text, before), big) != class) break;
+        uint64_t before = reader_prev(reader, off);
+        if (char_class(reader_byte(reader, before), big) != class) break;
         off = before;
     }
     return off;
@@ -193,38 +247,48 @@ static uint64_t run_start(const struct editor_text *text, uint64_t off, bool big
 
 uint64_t vim_word_forward(const struct editor_text *text, uint64_t off, bool big)
 {
-    uint64_t total = editor_text_length(text), start = off;
-    if (off < total && !vim_is_space(vim_byte(text, off))) off = vim_run_end(text, off, big);
-    for (; off < total && vim_is_space(vim_byte(text, off)); off = vim_next(text, off, total))
-        if (off != start && at_empty_line(text, off)) break;
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    uint64_t total = reader.total, start = off;
+    if (off < total && !vim_is_space(reader_byte(&reader, off))) off = run_end(&reader, off, big);
+    for (; off < total && vim_is_space(reader_byte(&reader, off));
+         off = reader_next(&reader, off, total))
+        if (off != start && at_empty_line(&reader, off)) break;
     return off;
 }
 
 uint64_t vim_word_back(const struct editor_text *text, uint64_t off, bool big)
 {
     if (!off) return 0u;
-    off = vim_prev(text, off);
-    for (; off && vim_is_space(vim_byte(text, off)); off = vim_prev(text, off))
-        if (at_empty_line(text, off)) return off;
-    return vim_is_space(vim_byte(text, off)) ? off : run_start(text, off, big);
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    off = reader_prev(&reader, off);
+    for (; off && vim_is_space(reader_byte(&reader, off)); off = reader_prev(&reader, off))
+        if (at_empty_line(&reader, off)) return off;
+    return vim_is_space(reader_byte(&reader, off)) ? off : run_start(&reader, off, big);
 }
 
 uint64_t vim_word_end(const struct editor_text *text, uint64_t off, bool big)
 {
-    uint64_t total = editor_text_length(text);
-    off = vim_next(text, off, total);
-    while (off < total && vim_is_space(vim_byte(text, off))) off = vim_next(text, off, total);
-    return vim_prev(text, off < total ? vim_run_end(text, off, big) : total);
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    uint64_t total = reader.total;
+    off = reader_next(&reader, off, total);
+    while (off < total && vim_is_space(reader_byte(&reader, off)))
+        off = reader_next(&reader, off, total);
+    return reader_prev(&reader, off < total ? run_end(&reader, off, big) : total);
 }
 
 uint64_t vim_word_end_back(const struct editor_text *text, uint64_t off, bool big)
 {
-    unsigned char c = vim_byte(text, off);
-    if (!vim_is_space(c)) off = run_start(text, off, big);
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    unsigned char c = reader_byte(&reader, off);
+    if (!vim_is_space(c)) off = run_start(&reader, off, big);
     if (!off) return 0u;
-    off = vim_prev(text, off);
-    for (; off && vim_is_space(vim_byte(text, off)); off = vim_prev(text, off))
-        if (at_empty_line(text, off)) break;
+    off = reader_prev(&reader, off);
+    for (; off && vim_is_space(reader_byte(&reader, off)); off = reader_prev(&reader, off))
+        if (at_empty_line(&reader, off)) break;
     return off;
 }
 
@@ -247,29 +311,33 @@ uint64_t vim_paragraph(const struct editor_text *text, uint64_t off, bool forwar
 
 /* A sentence starts after a period, question mark, or exclamation mark with a
  * blank, and at both ends of a paragraph. */
-static bool starts_sentence(const struct editor_text *text, uint64_t off)
+static bool starts_sentence(struct vim_reader *reader, uint64_t off)
 {
     if (!off) return true;
-    if (at_empty_line(text, off)) return !at_empty_line(text, vim_line(text, vim_line_of(text, off) - 1u).start);
-    if (vim_is_space(vim_byte(text, off))) return false;
+    if (at_empty_line(reader, off))
+        return !at_empty_line(reader, vim_line(reader->text, vim_line_of(reader->text, off) - 1u).start);
+    if (vim_is_space(reader_byte(reader, off))) return false;
     uint64_t at = off;
     unsigned breaks = 0u;
-    while (at && vim_is_space(vim_byte(text, at - 1u))) breaks += vim_byte(text, --at) == '\n';
+    while (at && vim_is_space(reader_byte(reader, at - 1u)))
+        breaks += reader_byte(reader, --at) == '\n';
     if (at == off) return false;
     if (!at || breaks > 1u) return true;
-    while (at && is_any((char)vim_byte(text, at - 1u), ")]\"'")) at--;
-    return at && is_any((char)vim_byte(text, at - 1u), ".!?");
+    while (at && is_any((char)reader_byte(reader, at - 1u), ")]\"'")) at--;
+    return at && is_any((char)reader_byte(reader, at - 1u), ".!?");
 }
 
 uint64_t vim_sentence(const struct editor_text *text, uint64_t off, bool forward)
 {
-    uint64_t total = editor_text_length(text);
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    uint64_t total = reader.total;
     if (forward) {
-        do off = vim_next(text, off, total);
-        while (off < total && !starts_sentence(text, off));
+        do off = reader_next(&reader, off, total);
+        while (off < total && !starts_sentence(&reader, off));
     } else if (off) {
-        do off = vim_prev(text, off);
-        while (off && !starts_sentence(text, off));
+        do off = reader_prev(&reader, off);
+        while (off && !starts_sentence(&reader, off));
     }
     return off;
 }
@@ -542,20 +610,22 @@ static struct vim_range word_object(const struct editor_text *text, uint64_t off
     struct editor_line ln = vim_line(text, vim_line_of(text, off));
     uint64_t limit = ln.start + ln.length;
     if (off >= limit) return (struct vim_range){off, off, false};
-    uint64_t start = run_start(text, off, big), end = off;
+    struct vim_reader reader;
+    reader_init(&reader, text);
+    uint64_t start = run_start(&reader, off, big), end = off;
     if (start < ln.start) start = ln.start;
-    bool blank = vim_is_space(vim_byte(text, off)), trailing = false;
+    bool blank = vim_is_space(reader_byte(&reader, off)), trailing = false;
     for (uint32_t i = 0u; i < count && end < limit; ++i) {
-        end = vim_run_end(text, end, big);
+        end = run_end(&reader, end, big);
         /* Around a word includes the blanks on one side. */
-        trailing = around && end < limit && (blank || vim_is_space(vim_byte(text, end)));
-        if (trailing) end = vim_run_end(text, end, big);
+        trailing = around && end < limit && (blank || vim_is_space(reader_byte(&reader, end)));
+        if (trailing) end = run_end(&reader, end, big);
         if (end > limit) end = limit;
     }
     if (around && !blank && !trailing) {
-        while (start > ln.start && vim_is_space(vim_byte(text, start - 1u))) start--;
+        while (start > ln.start && vim_is_space(reader_byte(&reader, start - 1u))) start--;
         /* Indentation is not a separator. */
-        if (start == ln.start) start = run_start(text, off, big);
+        if (start == ln.start) start = run_start(&reader, off, big);
     }
     return (struct vim_range){start, end, false};
 }
@@ -619,11 +689,13 @@ static bool bracket_object(const struct editor_text *text, uint64_t off, char ki
 static bool sentence_object(const struct editor_text *text, uint64_t off, bool around,
                             struct vim_range *out)
 {
+    struct vim_reader reader;
+    reader_init(&reader, text);
     uint64_t start = off, end;
-    while (start && !starts_sentence(text, start)) start = vim_prev(text, start);
+    while (start && !starts_sentence(&reader, start)) start = reader_prev(&reader, start);
     end = vim_sentence(text, start, true);
     if (!around)
-        while (end > start && vim_is_space(vim_byte(text, end - 1u))) end--;
+        while (end > start && vim_is_space(reader_byte(&reader, end - 1u))) end--;
     *out = (struct vim_range){start, end, false};
     return end > start;
 }
