@@ -31,9 +31,6 @@ void wsap_modals_cancel_keymap_edit(wsap_ide *ide);
  * does nothing if the recorder is closed. */
 void wsap_modals_keystroke_action(wsap_ide *ide, wsap_action_id action);
 
-/* Returns the display name for a stored font family or its platform default. */
-const char *wsap_font_family_label(wsap_modal_kind kind, const char *family);
-
 /* Opens the References picker for count LSP locations in locs without moving the
  * active editor caret. Borrows locs for the duration of the call. Displays a
  * "No references found" toast instead of opening an empty modal when locs is

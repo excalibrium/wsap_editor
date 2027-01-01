@@ -37,6 +37,35 @@ typedef struct font_control {
     font_sample sample;
 } font_control;
 
+wsap_font_setting wsap_font_picker_setting(wsap_settings *settings, wsap_modal_kind kind)
+{
+    if (!settings) return (wsap_font_setting){0};
+    switch (kind) {
+    case WSAP_MODAL_UI_FONT:
+        return (wsap_font_setting){
+            &settings->ui_font_family, &settings->ui_font_size, &settings->ui_font_unit,
+        };
+    case WSAP_MODAL_BUFFER_FONT:
+        return (wsap_font_setting){
+            &settings->buffer_font_family, &settings->buffer_font_size, &settings->buffer_font_unit,
+        };
+    case WSAP_MODAL_TERMINAL_FONT:
+        return (wsap_font_setting){
+            &settings->terminal_font_family, &settings->terminal_font_size, &settings->terminal_font_unit,
+        };
+    default:
+        return (wsap_font_setting){0};
+    }
+}
+
+const char *wsap_font_family_label(wsap_modal_kind kind, const char *family)
+{
+    if (kind == WSAP_MODAL_UI_FONT) {
+        return family && *family && strcmp(family, "sans-serif") ? family : "System Sans";
+    }
+    return family && *family && strcmp(family, "monospace") ? family : "Default Monospace";
+}
+
 /* Decimal input and nonterminating scale ratios can differ from the
  * displayed integer by a few units in the last place. */
 static float device_size(float size, float scale)

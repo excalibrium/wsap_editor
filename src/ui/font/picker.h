@@ -3,6 +3,20 @@
 
 #include "ui/workspace.h"
 
+/* Pointers to the settings for one font role. The settings own the fields. */
+typedef struct wsap_font_setting {
+    char **family;
+    float *size;
+    wsap_font_unit *unit;
+} wsap_font_setting;
+
+/* Returns the fields for a UI, buffer, or terminal font picker. A null
+ * settings pointer or another modal kind yields three null pointers. */
+wsap_font_setting wsap_font_picker_setting(wsap_settings *settings, wsap_modal_kind kind);
+
+/* Returns the display name for a stored font family or its platform default. */
+const char *wsap_font_family_label(wsap_modal_kind kind, const char *family);
+
 /* Size draft owned by the font picker. Invalid input leaves the preview at
  * the last valid size and prevents confirmation. */
 typedef struct wsap_font_picker {

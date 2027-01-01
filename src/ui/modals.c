@@ -2714,38 +2714,10 @@ static bool ci_contains(const char *hay, const char *needle)
     return false;
 }
 
-typedef struct font_setting {
-    char **family;
-    float *size;
-    wsap_font_unit *unit;
-} font_setting;
-
-static font_setting picker_font_setting(wsap_settings *settings, wsap_modal_kind kind)
-{
-    switch (kind) {
-    case WSAP_MODAL_UI_FONT:
-        return (font_setting){ &settings->ui_font_family, &settings->ui_font_size, &settings->ui_font_unit };
-    case WSAP_MODAL_BUFFER_FONT:
-        return (font_setting){ &settings->buffer_font_family, &settings->buffer_font_size, &settings->buffer_font_unit };
-    case WSAP_MODAL_TERMINAL_FONT:
-        return (font_setting){ &settings->terminal_font_family, &settings->terminal_font_size, &settings->terminal_font_unit };
-    default:
-        return (font_setting){0};
-    }
-}
-
 float wsap_modals_font_sample_size(const wsap_ide *ide)
 {
     wsap_modal_extra *ex = modal_extra_get(ide);
     return ex && ex->font_picker && ex->picker_ui_kind == ide->modal_kind ? ex->font_picker->size : 0;
-}
-
-const char *wsap_font_family_label(wsap_modal_kind kind, const char *family)
-{
-    if (kind == WSAP_MODAL_UI_FONT) {
-        return family && *family && strcmp(family, "sans-serif") ? family : "System Sans";
-    }
-    return family && *family && strcmp(family, "monospace") ? family : "Default Monospace";
 }
 
 /* Rank common coding families first without opening every font on the UI thread.
@@ -2764,7 +2736,7 @@ static void populate_fonts(wsap_ide *ide, wsap_modal_kind kind, wsap_picker_entr
     const char *title = kind == WSAP_MODAL_UI_FONT ? "UI Font" :
                         kind == WSAP_MODAL_BUFFER_FONT ? "Buffer Font" : "Terminal Font";
     const char *fallback = kind == WSAP_MODAL_UI_FONT ? "sans-serif" : "monospace";
-    const char *current = *picker_font_setting(&ide->settings, kind).family;
+    const char *current = *wsap_font_picker_setting(&ide->settings, kind).family;
     if (!wsap_font_family_valid(current)) current = fallback;
     snprintf(ide->modal_title, sizeof(ide->modal_title), "%s", title);
     picker_push(items, count, cap, wsap_font_family_label(kind, current), NULL, current, 0);
@@ -3869,7 +3841,7 @@ void wsap_modals_open(wsap_ide *ide, wsap_modal_kind kind)
 
 void wsap_modals_open_font_size(wsap_ide *ide, wsap_modal_kind kind)
 {
-    if (!ide || !picker_font_setting(&ide->settings, kind).size) return;
+    if (!ide || !wsap_font_picker_setting(&ide->settings, kind).size) return;
     open_modal(ide, kind, false);
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (ex) wsap_font_picker_focus(ex->font_picker);
@@ -5734,7 +5706,7 @@ bool wsap_modals_confirm(wsap_ide *ide, bool secondary)
     case WSAP_MODAL_UI_FONT:
     case WSAP_MODAL_BUFFER_FONT:
     case WSAP_MODAL_TERMINAL_FONT: {
-        font_setting setting = picker_font_setting(&ide->settings, kind);
+        wsap_font_setting setting = wsap_font_picker_setting(&ide->settings, kind);
         bool changed = !*setting.family || strcmp(*setting.family, payload);
         if (changed) {
             free(*setting.family);
@@ -6496,7 +6468,7 @@ static void ensure_picker_ui(wsap_ide *ide)
 
     modal_extra_clear_widgets(ex);
     wsap_ui_clear_children(ide->modal_list);
-    font_setting setting = picker_font_setting(&ide->settings, ide->modal_kind);
+    wsap_font_setting setting = wsap_font_picker_setting(&ide->settings, ide->modal_kind);
     wui_tk_widget_set_class(ide->modal_list, setting.size ? "ide-pane-col ide-font-options" : "ide-pane-col");
     wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
 
