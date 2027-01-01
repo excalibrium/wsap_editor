@@ -5,12 +5,9 @@
 
 #include "ide/process/subprocess.h"
 
-#include <assert.h>
-#include <errno.h>
+#include "../test_support.h"
+
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
