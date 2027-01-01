@@ -10,6 +10,7 @@
 #include "ide/python/python.h"
 #include "editor/position.h"
 #include "ide/glob_internal.h"
+#include "ide/process/framing.h"
 #include "ide/process/subprocess.h"
 #include "platform/program.h"
 #include "platform/path.h"
@@ -33,16 +34,9 @@
 #include <unistd.h>
 #include <yyjson.h>
 
-#define WSAP_LSP_MAX_MSG_BYTES (64u * 1024u * 1024u)
 #define WSAP_LSP_MAX_RECURSION 64
 
 static _Atomic uint64_t g_client_session_counter;
-
-typedef struct bytebuf {
-    char *data;
-    size_t len;
-    size_t cap;
-} bytebuf;
 
 typedef struct pending_req {
     int64_t id;
@@ -95,9 +89,8 @@ struct wsap_lsp_client {
     int64_t next_id;
     /* Unversioned rename replies can also name other open documents. */
     int64_t valid_rename_from;
-    bytebuf in_buf;
-    size_t in_scan;
-    bytebuf out_buf;
+    struct wsap_frame_reader reader;
+    struct wsap_capture out_buf;
     size_t out_pos;
     pending_req *pending;
     size_t pending_count;
@@ -127,48 +120,12 @@ static char *dup_json_str(yyjson_val *v)
     return yyjson_is_str(v) ? dup_str(yyjson_get_str(v)) : NULL;
 }
 
-static bool bb_append(bytebuf *bb, const char *src, size_t len)
-{
-    if (len == 0)
-        return true;
-    if (bb->len >= SIZE_MAX - 1u || len > SIZE_MAX - 1u - bb->len)
-        return false;
-    size_t need = bb->len + len + 1;
-    if (need > bb->cap) {
-        size_t cap = bb->cap ? bb->cap : 4096;
-        while (cap < need)
-            cap = (cap > SIZE_MAX / 2) ? need : cap * 2;
-        char *next = realloc(bb->data, cap);
-        if (!next)
-            return false;
-        bb->data = next;
-        bb->cap = cap;
-    }
-    memcpy(bb->data + bb->len, src, len);
-    bb->len += len;
-    bb->data[bb->len] = '\0';
-    return true;
-}
-
-static void bb_consume(bytebuf *bb, size_t n)
-{
-    if (n >= bb->len) {
-        bb->len = 0;
-        if (bb->data)
-            bb->data[0] = '\0';
-        return;
-    }
-    memmove(bb->data, bb->data + n, bb->len - n);
-    bb->len -= n;
-    bb->data[bb->len] = '\0';
-}
-
 char *wsap_lsp_path_to_uri(const char *path)
 {
     if (!wsap_path_absolute(path)) return NULL;
     bool drive = wsap_drive_path(path);
-    bytebuf bb = { 0 };
-    if (!bb_append(&bb, "file:///", drive ? 8 : 7))
+    struct wsap_capture bb = { 0 };
+    if (!wsap_capture_append(&bb, "file:///", drive ? 8 : 7))
         return NULL;
     static const char hex[] = "0123456789ABCDEF";
     for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
@@ -179,13 +136,13 @@ char *wsap_lsp_path_to_uri(const char *path)
         if ((c < 128 && isalnum(c)) || c == '/' || c == '-' || c == '_' ||
             c == '.' || c == '~' || (c == ':' && drive && p == (const unsigned char *)path + 1)) {
             char ch = (char)c;
-            if (!bb_append(&bb, &ch, 1)) {
+            if (!wsap_capture_append(&bb, &ch, 1)) {
                 free(bb.data);
                 return NULL;
             }
         } else {
             char enc[3] = { '%', hex[c >> 4], hex[c & 0x0f] };
-            if (!bb_append(&bb, enc, 3)) {
+            if (!wsap_capture_append(&bb, enc, 3)) {
                 free(bb.data);
                 return NULL;
             }
@@ -239,7 +196,7 @@ char *wsap_lsp_uri_to_path(const char *uri)
 
 static void flush_out(wsap_lsp_client *client)
 {
-    if (!client->alive || client->child.in == WSAP_NO_PIPE || client->out_pos >= client->out_buf.len)
+    if (!client->alive || client->child.in == WSAP_NO_PIPE || client->out_pos >= client->out_buf.size)
         return;
     struct pollfd pfd = { .fd = wsap_pipe_fd(client->child.in), .events = POLLOUT };
     if (poll(&pfd, 1, 0) <= 0)
@@ -248,10 +205,10 @@ static void flush_out(wsap_lsp_client *client)
         client->alive = false;
         return;
     }
-    while (client->out_pos < client->out_buf.len) {
+    while (client->out_pos < client->out_buf.size) {
         ssize_t nw = wsap_pipe_write(client->child.in,
                                          client->out_buf.data + client->out_pos,
-                                         client->out_buf.len - client->out_pos);
+                                         client->out_buf.size - client->out_pos);
         if (nw > 0) {
             client->out_pos += (size_t)nw;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -263,14 +220,14 @@ static void flush_out(wsap_lsp_client *client)
             break;
         }
     }
-    if (client->out_pos >= client->out_buf.len) {
-        client->out_buf.len = 0;
+    if (client->out_pos >= client->out_buf.size) {
+        client->out_buf.size = 0;
         client->out_pos = 0;
         /* An incremental server receives a large file on open, then small
          * edits. Release the file-sized queue once the pipe drains. */
-        if (client->text_sync_kind == 2 && client->out_buf.cap > 256 * 1024) {
+        if (client->text_sync_kind == 2 && client->out_buf.capacity > 256 * 1024) {
             free(client->out_buf.data);
-            client->out_buf = (bytebuf){0};
+            client->out_buf = (struct wsap_capture){0};
         }
     }
 }
@@ -283,11 +240,7 @@ static bool send_json_doc(wsap_lsp_client *client, yyjson_mut_doc *mdoc)
     char *body = yyjson_mut_write(mdoc, 0, &body_len);
     if (!body)
         return false;
-    char header[64];
-    int hlen = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", body_len);
-    bool ok = (hlen > 0) &&
-              bb_append(&client->out_buf, header, (size_t)hlen) &&
-              bb_append(&client->out_buf, body, body_len);
+    bool ok = wsap_frame_append(&client->out_buf, body, body_len);
     free(body);
     if (ok)
         flush_out(client);
@@ -465,14 +418,14 @@ static char *fence_text(const char *lang, const char *text)
             fence = run + 1;
         p += run ? run : strcspn(p, "`");
     }
-    bytebuf bb = { 0 };
+    struct wsap_capture bb = { 0 };
     bool ok = true;
     for (size_t i = 0; ok && i < fence; i++)
-        ok = bb_append(&bb, "`", 1);
-    ok = ok && bb_append(&bb, lang, strlen(lang)) && bb_append(&bb, "\n", 1) &&
-         bb_append(&bb, text, strlen(text)) && bb_append(&bb, "\n", 1);
+        ok = wsap_capture_append(&bb, "`", 1);
+    ok = ok && wsap_capture_append(&bb, lang, strlen(lang)) && wsap_capture_append(&bb, "\n", 1) &&
+         wsap_capture_append(&bb, text, strlen(text)) && wsap_capture_append(&bb, "\n", 1);
     for (size_t i = 0; ok && i < fence; i++)
-        ok = bb_append(&bb, "`", 1);
+        ok = wsap_capture_append(&bb, "`", 1);
     if (!ok) {
         free(bb.data);
         return NULL;
@@ -501,16 +454,16 @@ static char *parse_markup_depth(yyjson_val *v, bool string_is_markdown, int dept
         return kind && strcmp(kind, "plaintext") == 0 ? fence_text("", text) : dup_str(text);
     }
     if (yyjson_is_arr(v)) {
-        bytebuf bb = { 0 };
+        struct wsap_capture bb = { 0 };
         size_t i, max;
         yyjson_val *el;
         yyjson_arr_foreach(v, i, max, el) {
             char *part = parse_markup_depth(el, string_is_markdown, depth + 1);
             if (!part)
                 continue;
-            if (bb.len > 0)
-                (void)bb_append(&bb, "\n\n", 2);
-            (void)bb_append(&bb, part, strlen(part));
+            if (bb.size > 0)
+                (void)wsap_capture_append(&bb, "\n\n", 2);
+            (void)wsap_capture_append(&bb, part, strlen(part));
             free(part);
         }
         return bb.data;
@@ -1107,13 +1060,13 @@ static void populate_response(wsap_lsp_client *client, wsap_lsp_response *resp, 
                     if (yyjson_is_str(lbl)) {
                         h->label = dup_str(yyjson_get_str(lbl));
                     } else if (yyjson_is_arr(lbl)) {
-                        bytebuf bb = { 0 };
+                        struct wsap_capture bb = { 0 };
                         size_t li, lmax;
                         yyjson_val *part;
                         yyjson_arr_foreach(lbl, li, lmax, part) {
                             yyjson_val *pv = yyjson_is_obj(part) ? yyjson_obj_get(part, "value") : NULL;
                             if (yyjson_is_str(pv))
-                                (void)bb_append(&bb, yyjson_get_str(pv), yyjson_get_len(pv));
+                                (void)wsap_capture_append(&bb, yyjson_get_str(pv), yyjson_get_len(pv));
                         }
                         h->label = bb.data;
                     }
@@ -1782,7 +1735,7 @@ void wsap_lsp_destroy(wsap_lsp_client *client)
     free(client->diagnostic_identifier);
     free(client->root_path);
     free(client->root_uri);
-    free(client->in_buf.data);
+    wsap_frame_clear(&client->reader);
     free(client->out_buf.data);
     free(client->pending);
     for (size_t i = 0; i < client->doc_count; i++) {
@@ -1817,7 +1770,7 @@ const char *wsap_lsp_server_version(const wsap_lsp_client *client)
 
 bool wsap_lsp_has_queued_output(const wsap_lsp_client *client)
 {
-    return client && client->alive && client->out_pos < client->out_buf.len;
+    return client && client->alive && client->out_pos < client->out_buf.size;
 }
 
 bool wsap_lsp_is_alive(const wsap_lsp_client *client)
@@ -1830,60 +1783,6 @@ uint64_t wsap_lsp_client_session_id(const wsap_lsp_client *client)
     return client ? client->session_id : 0u;
 }
 
-static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_len)
-{
-    const char *p = hdr;
-    const char *end = hdr + hdr_len;
-    while (p < end) {
-        const char *eol = memchr(p, '\n', (size_t)(end - p));
-        size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-        if (line_len > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
-            const char *vp = p + 15;
-            const char *line_end = p + line_len;
-            while (vp < line_end && (*vp == ' ' || *vp == '\t'))
-                vp++;
-            if (vp < line_end && isdigit((unsigned char)*vp)) {
-                size_t val = 0u;
-                bool overflow = false;
-                while (vp < line_end && isdigit((unsigned char)*vp)) {
-                    unsigned digit = (unsigned)(*vp - '0');
-                    if (val > (WSAP_LSP_MAX_MSG_BYTES - digit) / 10u) {
-                        overflow = true;
-                        break;
-                    }
-                    val = val * 10u + digit;
-                    vp++;
-                }
-                if (!overflow) {
-                    while (vp < line_end && (*vp == ' ' || *vp == '\t' || *vp == '\r'))
-                        vp++;
-                    if (vp == line_end) {
-                        *out_len = val;
-                        return true;
-                    }
-                }
-            }
-        }
-        if (!eol)
-            break;
-        p = eol + 1;
-    }
-    return false;
-}
-
-static const char *find_header_sep(const char *buf, size_t len)
-{
-    if (len < 4u)
-        return NULL;
-    for (size_t i = 0u; i + 4u <= len; i++) {
-        if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
-            buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
-            return buf + i;
-        }
-    }
-    return NULL;
-}
-
 int wsap_lsp_poll(wsap_lsp_client *client)
 {
     if (!client || !client->alive)
@@ -1893,92 +1792,34 @@ int wsap_lsp_poll(wsap_lsp_client *client)
     flush_out(client);
     read_errors(client, true);
 
-    char tmp[8192];
-    bool hit_eof = false;
-    for (size_t step = 0; step < 64u; step++) {
-        if (client->in_buf.len > WSAP_LSP_MAX_MSG_BYTES + 65536u)
-            break;
-        ssize_t nr = wsap_pipe_read(client->child.out, tmp, sizeof(tmp));
-        if (nr > 0) {
-            if (!bb_append(&client->in_buf, tmp, (size_t)nr)) {
-                client->alive = false;
-                return -1;
-            }
-        } else if (nr == 0) {
-            hit_eof = true;
-            break;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            client->alive = false;
-            return -1;
-        }
+    int status = wsap_frame_receive(&client->reader, client->child.out, 64, false);
+    if (status < 0) {
+        client->alive = false;
+        return -1;
     }
 
     int dispatched = 0;
-    size_t read_off = 0u;
-    bool rejected = false;
-    while (read_off < client->in_buf.len) {
-        size_t avail = client->in_buf.len - read_off;
-        size_t start = read_off;
-        if (client->in_scan > read_off) {
-            size_t scanned = client->in_scan - read_off;
-            if (scanned > 3u)
-                start = client->in_scan - 3u;
-        }
-        const char *sep = find_header_sep(client->in_buf.data + start,
-                                          client->in_buf.len - start);
-        if (!sep) {
-            client->in_scan = client->in_buf.len;
-            if (avail > 65536u) {
-                client->alive = false;
-                rejected = true;
-            }
-            break;
-        }
-        size_t sep_off = (size_t)(sep - client->in_buf.data);
-        size_t hdr_len = sep_off - read_off;
-        if (hdr_len > 65536u) {
+    for (;;) {
+        const char *body;
+        size_t length;
+        enum wsap_frame_result result = wsap_frame_next(&client->reader, &body, &length);
+        if (result == WSAP_FRAME_WAIT) break;
+        if (result == WSAP_FRAME_HEADER_TOO_LARGE) {
             client->alive = false;
-            rejected = true;
             break;
         }
-        size_t content_len = 0;
-        if (!parse_content_length(client->in_buf.data + read_off, hdr_len, &content_len)) {
-            read_off = sep_off + 4u;
-            client->in_scan = read_off;
-            continue;
-        }
-        size_t body_off = sep_off + 4u;
-        size_t body_avail = client->in_buf.len - body_off;
-        if (body_avail < content_len)
-            break;
         /* A callback can stop its own server, including while saving settings. */
         client->dispatching = true;
-        dispatch_message(client, client->in_buf.data + body_off, content_len);
+        dispatch_message(client, body, length);
         client->dispatching = false;
-        dispatched++;
+        ++dispatched;
         if (client->destroy_pending) {
             wsap_lsp_destroy(client);
             return dispatched;
         }
-        read_off = body_off + content_len;
-        client->in_scan = read_off;
     }
-    if (read_off > 0u) {
-        bb_consume(&client->in_buf, read_off);
-        client->in_scan = client->in_scan >= read_off ? client->in_scan - read_off : 0u;
-    }
-
-    if (rejected)
-        return dispatched > 0 ? dispatched : -1;
-    if (hit_eof) {
-        client->alive = false;
-        return dispatched > 0 ? dispatched : -1;
-    }
-    return dispatched;
+    if (!status) client->alive = false;
+    return dispatched || client->alive ? dispatched : -1;
 }
 
 static int32_t doc_set_version(wsap_lsp_client *client, const char *uri,

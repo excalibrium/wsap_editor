@@ -30,28 +30,41 @@ static bool retry_io(void)
     return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
-/* Read one chunk per ready stream so a busy child cannot starve its input. */
-bool wsap_collect_pipe(wsap_pipe *pipe, struct wsap_capture *buf, size_t limit)
+bool wsap_capture_reserve(struct wsap_capture *buf, size_t extra, size_t limit)
 {
-    if (buf->size >= limit) {
+    if (buf->size > limit || extra > limit - buf->size || buf->size + extra == SIZE_MAX) {
         errno = EFBIG;
         return false;
     }
-    if (buf->capacity - buf->size <= 1) {
-        size_t capacity = buf->capacity ? buf->capacity : 4096;
-        if (buf->capacity) capacity = capacity <= SIZE_MAX / 2 ? capacity * 2 : SIZE_MAX;
-        size_t max_cap = limit < SIZE_MAX ? limit + 1 : SIZE_MAX;
-        if (capacity > max_cap) capacity = max_cap;
-        if (capacity - buf->size <= 1) {
-            errno = EFBIG;
-            return false;
-        }
-        char *next = realloc(buf->data, capacity);
-        if (!next) return false;
-        buf->data = next;
-        buf->capacity = capacity;
-    }
+    size_t need = buf->size + extra + 1;
+    if (need <= buf->capacity) return true;
+    size_t cap = buf->capacity ? buf->capacity : 4096;
+    if (cap < need) cap = cap <= SIZE_MAX / 2 ? cap * 2 : SIZE_MAX;
+    if (cap < need) cap = need;
+    if (cap > limit) cap = limit + 1;
+    char *next = realloc(buf->data, cap);
+    if (!next) return false;
+    buf->data = next;
+    buf->capacity = cap;
+    return true;
+}
+
+bool wsap_capture_append(struct wsap_capture *buf, const char *bytes, size_t size)
+{
+    if (!size) return true;
+    if (!wsap_capture_reserve(buf, size, SIZE_MAX)) return false;
+    memcpy(buf->data + buf->size, bytes, size);
+    buf->size += size;
+    buf->data[buf->size] = '\0';
+    return true;
+}
+
+/* Read one chunk per ready stream so a busy child cannot starve its input. */
+bool wsap_collect_pipe(wsap_pipe *pipe, struct wsap_capture *buf, size_t limit)
+{
+    if (!wsap_capture_reserve(buf, 1, limit)) return false;
     size_t room = buf->capacity - buf->size - 1;
+    if (room > limit - buf->size) room = limit - buf->size;
     ssize_t got = wsap_pipe_read(*pipe, buf->data + buf->size, room > 65536 ? 65536 : room);
     if (got < 0) return retry_io();
     buf->size += (size_t)got;

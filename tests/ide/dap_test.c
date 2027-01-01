@@ -339,7 +339,7 @@ static int ending_adapter(const char *start, const char *path)
     return 0;
 }
 
-/* Exercises framing across chunks: an invalid header, a burst, a split separator, and a split body. */
+/* Send an invalid header, a burst, a split separator, and a split body. */
 static int framing_adapter(void)
 {
     use((struct link){stdin, stdout});
@@ -666,14 +666,20 @@ static bool console_line(const wsap_dap_client *c, const char *text)
 static void framing_session(const char *self, const char *root, struct session *s)
 {
     wsap_dap_client *c = s->dap;
-    char *args[] = {"--framing", NULL};
+    char *args[] = {"--framing"};
     wsap_dap_config config = {
-        .label = "framing", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 2,
+        .label = "framing", .adapter = (char *)self, .adapter_args = args, .adapter_arg_count = 1,
         .program = "tool", .cwd = (char *)root,
     };
     assert(wsap_dap_launch(c, &config));
-    WAIT(console_line(c, "burst 0") && console_line(c, "burst 31") &&
-         console_line(c, "split") && console_line(c, "partial body"));
+    WAIT(console_line(c, "partial body"));
+    size_t n = wsap_dap_console_count(c);
+    assert(n >= 34 && !strcmp(wsap_dap_console_get(c, n - 2), "split"));
+    for (int i = 0; i < 32; ++i) {
+        char expected[32];
+        snprintf(expected, sizeof(expected), "burst %d", i);
+        assert(!strcmp(wsap_dap_console_get(c, n - 34 + (size_t)i), expected));
+    }
     assert(wsap_dap_stop(c));
 }
 

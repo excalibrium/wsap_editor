@@ -12,6 +12,7 @@ ide_src = files(
     'lsp/config.c',
     'lsp/lsp.c',
     'problems.c',
+    'process/framing.c',
     'process/subprocess.c',
     'project.c',
     'python/kernel.c',

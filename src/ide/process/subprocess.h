@@ -18,6 +18,14 @@ struct wsap_capture {
     size_t size, capacity;
 };
 
+/* Reserves space for extra bytes and a terminator. The inclusive limit
+ * excludes the terminator. Returns false without changing buf on failure. */
+bool wsap_capture_reserve(struct wsap_capture *buf, size_t extra, size_t limit);
+
+/* Appends size bytes from separate storage and terminates the result.
+ * A zero-length append does nothing. Returns false without changing buf on failure. */
+bool wsap_capture_append(struct wsap_capture *buf, const char *bytes, size_t size);
+
 /* Appends up to 64 KiB without blocking. Closes the pipe and terminates the
  * buffer on EOF. Returns false on an I/O error or at the exclusive limit. */
 bool wsap_collect_pipe(wsap_pipe *pipe, struct wsap_capture *buf, size_t limit);

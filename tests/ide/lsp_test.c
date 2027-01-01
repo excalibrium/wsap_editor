@@ -71,6 +71,57 @@ static const struct {
 };
 #define MARKUP_CASES (sizeof(MARKUP) / sizeof(MARKUP[0]))
 
+static void write_framing_reply(const char *body)
+{
+    static const char diag[] =
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+        "\"params\":{\"uri\":\"file:///framing/x.c\",\"diagnostics\":[]}}";
+    char header[64];
+    int written = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n",
+                           strlen(diag));
+    assert(written >= 11 && (size_t)written < sizeof(header));
+    size_t header_len = (size_t)written;
+    if (strstr(body, "burst.c")) {
+        enum { BURST = 4000 };
+        size_t frame_len = header_len + strlen(diag);
+        char *all = malloc(frame_len * BURST);
+        assert(all);
+        for (int i = 0; i < BURST; i++) {
+            memcpy(all + frame_len * (size_t)i, header, header_len);
+            memcpy(all + frame_len * (size_t)i + header_len, diag, strlen(diag));
+        }
+        assert(fwrite(all, 1u, frame_len * BURST, stdout) == frame_len * BURST);
+        free(all);
+    } else if (strstr(body, "invalid.c")) {
+        static const char bad[] = "Content-Length: 5abc\r\n\r\n";
+        assert(fwrite(bad, 1u, sizeof(bad) - 1u, stdout) == sizeof(bad) - 1u);
+        assert(fwrite(header, 1u, header_len, stdout) == header_len);
+        assert(fwrite(diag, 1u, strlen(diag), stdout) == strlen(diag));
+    } else if (strstr(body, "fragment")) {
+        if (strstr(body, "fragment1.c")) {
+            assert(fwrite(header, 1u, 7u, stdout) == 7u);
+        } else if (strstr(body, "fragment2.c")) {
+            /* Complete a 64 KiB header, then send just three separator bytes. */
+            assert(fwrite(header + 7, 1, header_len - 11, stdout) == header_len - 11);
+            int padding = 65536 - (written - 4);
+            assert(fprintf(stdout, "%*s\r\n\r", padding, "") == padding + 3);
+        } else {
+            assert(fwrite(header + header_len - 1u, 1u, 1u, stdout) == 1u);
+            assert(fwrite(diag, 1u, strlen(diag), stdout) == strlen(diag));
+        }
+    } else if (strstr(body, "partial")) {
+        size_t half = strlen(diag) / 2u;
+        if (strstr(body, "partial1.c")) {
+            assert(fwrite(header, 1u, header_len, stdout) == header_len);
+            assert(fwrite(diag, 1u, half, stdout) == half);
+        } else {
+            assert(fwrite(diag + half, 1u, strlen(diag) - half, stdout) ==
+                   strlen(diag) - half);
+        }
+    }
+    fflush(stdout);
+}
+
 static int fake_lsp_server(int argc, char **argv)
 {
     const char *log_path = argc > 2 ? argv[2] : NULL;
@@ -209,64 +260,16 @@ static int fake_lsp_server(int argc, char **argv)
             write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"id\":\"r2\",\"method\":\"client/unregisterCapability\","
                         "\"params\":{\"unregisterations\":[{\"id\":\"src\","
                         "\"method\":\"workspace/didChangeWatchedFiles\"}]}}");
+        } else if (framing && json_method_is(body, "textDocument/didSave")) {
+            write_framing_reply(body);
         } else if (json_method_is(body, "textDocument/didSave")) {
-            if (framing) {
-                static const char diag[] =
-                    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
-                    "\"params\":{\"uri\":\"file:///framing/x.c\",\"diagnostics\":[]}}";
-                char header[64];
-                int written = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n",
-                                       strlen(diag));
-                assert(written > 9 && (size_t)written < sizeof(header));
-                size_t header_len = (size_t)written;
-                if (strstr(body, "burst.c")) {
-                    enum { BURST = 4000 };
-                    size_t frame_len = header_len + strlen(diag);
-                    char *all = malloc(frame_len * BURST);
-                    assert(all);
-                    for (int i = 0; i < BURST; i++) {
-                        memcpy(all + frame_len * (size_t)i, header, header_len);
-                        memcpy(all + frame_len * (size_t)i + header_len, diag, strlen(diag));
-                    }
-                    assert(fwrite(all, 1u, frame_len * BURST, stdout) == frame_len * BURST);
-                    fflush(stdout);
-                    free(all);
-                } else if (strstr(body, "invalid.c")) {
-                    static const char bad[] = "Content-Length: 5abc\r\n\r\n";
-                    assert(fwrite(bad, 1u, sizeof(bad) - 1u, stdout) == sizeof(bad) - 1u);
-                    assert(fwrite(header, 1u, header_len, stdout) == header_len);
-                    assert(fwrite(diag, 1u, strlen(diag), stdout) == strlen(diag));
-                    fflush(stdout);
-                } else if (strstr(body, "fragment")) {
-                    if (strstr(body, "fragment1.c")) {
-                        assert(fwrite(header, 1u, 7u, stdout) == 7u);
-                    } else if (strstr(body, "fragment2.c")) {
-                        assert(fwrite(header + 7, 1u, header_len - 8u, stdout) == header_len - 8u);
-                    } else {
-                        assert(fwrite(header + header_len - 1u, 1u, 1u, stdout) == 1u);
-                        assert(fwrite(diag, 1u, strlen(diag), stdout) == strlen(diag));
-                    }
-                    fflush(stdout);
-                } else if (strstr(body, "partial")) {
-                    size_t half = strlen(diag) / 2u;
-                    if (strstr(body, "partial1.c")) {
-                        assert(fwrite(header, 1u, header_len, stdout) == header_len);
-                        assert(fwrite(diag, 1u, half, stdout) == half);
-                    } else {
-                        assert(fwrite(diag + half, 1u, strlen(diag) - half, stdout) ==
-                               strlen(diag) - half);
-                    }
-                    fflush(stdout);
-                }
-            } else {
-                write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
-                            "\"params\":{\"uri\":\"file:///project/fix.c\",\"diagnostics\":["
-                            "{\"range\":{\"start\":{\"line\":2,\"character\":4},"
-                            "\"end\":{\"line\":2,\"character\":8}},\"message\":\"a\",\"code\":\"UP032\","
-                            "\"codeDescription\":{\"href\":\"https://x.io/up032\"},\"data\":{\"fix\":7}},"
-                            "{\"range\":{\"start\":{\"line\":3,\"character\":0},"
-                            "\"end\":{\"line\":3,\"character\":1}},\"message\":\"b\"}]}}");
-            }
+            write_frame(stdout, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\","
+                        "\"params\":{\"uri\":\"file:///project/fix.c\",\"diagnostics\":["
+                        "{\"range\":{\"start\":{\"line\":2,\"character\":4},"
+                        "\"end\":{\"line\":2,\"character\":8}},\"message\":\"a\",\"code\":\"UP032\","
+                        "\"codeDescription\":{\"href\":\"https://x.io/up032\"},\"data\":{\"fix\":7}},"
+                        "{\"range\":{\"start\":{\"line\":3,\"character\":0},"
+                        "\"end\":{\"line\":3,\"character\":1}},\"message\":\"b\"}]}}");
         } else if (json_method_is(body, "textDocument/codeAction")) {
             /* The title reports which of the published diagnostics came back intact. */
             char reply[256];
@@ -415,14 +418,19 @@ static int fake_lsp_server(int argc, char **argv)
     return 0;
 }
 
-static void pump_until(wsap_lsp_client *client, const int *flag)
+static void pump_count(wsap_lsp_client *client, const int *count, int target)
 {
-    for (int i = 0; i < 400 && !*flag; i++) {
-        if (wsap_lsp_poll(client) < 0 || *flag) break;
+    for (int i = 0; i < 400 && *count < target; ++i) {
+        if (wsap_lsp_poll(client) < 0 || *count >= target) break;
         struct pollfd server = { .fd = wsap_lsp_poll_fd(client), .events = POLLIN };
         poll(&server, 1, 5);
     }
-    assert(*flag);
+    assert(*count >= target);
+}
+
+static void pump_until(wsap_lsp_client *client, const int *flag)
+{
+    pump_count(client, flag, 1);
 }
 
 static void on_init(const wsap_lsp_response *resp, void *ud)
@@ -1290,87 +1298,50 @@ static void test_extra_requests(const char *self_exe, const char *root)
     wsap_lsp_describe_exit(NULL, NULL, 0);
 }
 
-struct framing_fixture {
-    wsap_lsp_client *client;
-    int reports;
-};
-
 static void on_framing_diag(const char *uri, const wsap_lsp_diagnostic *diags,
                             size_t count, void *ud)
 {
-    (void)uri;
     (void)diags;
-    assert(count == 0u);
-    ((struct framing_fixture *)ud)->reports++;
+    assert(!strcmp(uri, "file:///framing/x.c") && !count);
+    ++*(int *)ud;
 }
 
-static void poll_framing(wsap_lsp_client *client, int rounds, bool sleep)
-{
-    for (int i = 0; i < rounds; i++) {
-        assert(wsap_lsp_poll(client) >= 0);
-        struct pollfd server = { .fd = wsap_lsp_poll_fd(client), .events = POLLIN };
-        poll(&server, 1, 5);
-        if (sleep) nanosleep(&(struct timespec){ 0, 2000000L }, NULL);
-    }
-}
-
-static void pump_framing(wsap_lsp_client *client, const int *reports, int target)
-{
-    for (int i = 0; i < 400 && *reports < target; i++) {
-        assert(wsap_lsp_poll(client) >= 0);
-        struct pollfd server = { .fd = wsap_lsp_poll_fd(client), .events = POLLIN };
-        poll(&server, 1, 5);
-    }
-    assert(*reports >= target);
-}
-
-/* Polling drains bursts, fragmented headers, and split bodies across calls. */
 static void test_poll_framing(const char *self_exe, const char *root)
 {
-    struct framing_fixture f = {0};
-    int init_calls = 0;
-    wsap_lsp_callbacks callbacks = { .on_diagnostics = on_framing_diag, .user_data = &f };
+    int reports = 0, init_calls = 0;
+    wsap_lsp_callbacks callbacks = { .on_diagnostics = on_framing_diag, .user_data = &reports };
     const char *args[] = {"--fake-lsp", "none", "framing"};
-    assert(wsap_lsp_start(self_exe, args, 3u, root, &callbacks, &f.client));
-    assert(wsap_lsp_initialize(f.client, on_init, &init_calls) > 0);
-    pump_until(f.client, &init_calls);
+    wsap_lsp_client *client;
+    assert(wsap_lsp_start(self_exe, args, 3, root, &callbacks, &client));
+    assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
+    pump_until(client, &init_calls);
 
-    /* A burst larger than one poll's read cap drains over several polls. */
-    assert(wsap_lsp_did_save(f.client, "file:///framing/burst.c", NULL));
-    pump_framing(f.client, &f.reports, 4000);
-    assert(f.reports == 4000);
-
-    /* An invalid header is skipped before the valid message after it. */
-    f.reports = 0;
-    assert(wsap_lsp_did_save(f.client, "file:///framing/invalid.c", NULL));
-    pump_framing(f.client, &f.reports, 1);
-    poll_framing(f.client, 5, false);
-    assert(f.reports == 1);
-
-    /* A header split across polls, including the final separator byte. */
-    f.reports = 0;
-    assert(wsap_lsp_did_save(f.client, "file:///framing/fragment1.c", NULL));
-    poll_framing(f.client, 10, true);
-    assert(f.reports == 0);
-    assert(wsap_lsp_did_save(f.client, "file:///framing/fragment2.c", NULL));
-    poll_framing(f.client, 10, true);
-    assert(f.reports == 0);
-    assert(wsap_lsp_did_save(f.client, "file:///framing/fragment3.c", NULL));
-    pump_framing(f.client, &f.reports, 1);
-    poll_framing(f.client, 5, false);
-    assert(f.reports == 1);
-
-    /* A partial body waits in the buffer until the rest arrives. */
-    f.reports = 0;
-    assert(wsap_lsp_did_save(f.client, "file:///framing/partial1.c", NULL));
-    poll_framing(f.client, 10, true);
-    assert(f.reports == 0);
-    assert(wsap_lsp_did_save(f.client, "file:///framing/partial2.c", NULL));
-    pump_framing(f.client, &f.reports, 1);
-    poll_framing(f.client, 5, false);
-    assert(f.reports == 1);
-
-    wsap_lsp_destroy(f.client);
+    static const struct {
+        const char *uri;
+        int expected;
+    } steps[] = {
+        {"file:///framing/burst.c", 4000},
+        {"file:///framing/invalid.c", 1},
+        {"file:///framing/fragment1.c", 0},
+        {"file:///framing/fragment2.c", 0},
+        {"file:///framing/fragment3.c", 1},
+        {"file:///framing/partial1.c", 0},
+        {"file:///framing/partial2.c", 1},
+    };
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        reports = 0;
+        assert(wsap_lsp_did_save(client, steps[i].uri, NULL));
+        if (steps[i].expected) {
+            pump_count(client, &reports, steps[i].expected);
+        } else {
+            /* Wait for the fragment to arrive before sending its continuation. */
+            struct pollfd server = { .fd = wsap_lsp_poll_fd(client), .events = POLLIN };
+            assert(poll(&server, 1, 2000) > 0);
+        }
+        assert(wsap_lsp_poll(client) >= 0);
+        assert(reports == steps[i].expected);
+    }
+    wsap_lsp_destroy(client);
 }
 
 int main(int argc, char **argv)

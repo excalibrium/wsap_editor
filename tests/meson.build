@@ -41,6 +41,7 @@ ide_test_src = files(
     'ide/dap_test.c',
     'ide/debug_config_test.c',
     'ide/diff_test.c',
+    'ide/framing_test.c',
     'ide/git_test.c',
     'ide/icon_pack_test.c',
     'ide/js_debug_test.c',

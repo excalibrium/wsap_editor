@@ -9,6 +9,7 @@
 #include "ide/debug/js.h"
 #include "ide/python/python.h"
 #include "editor/multicursor.h"
+#include "ide/process/framing.h"
 #include "ide/process/subprocess.h"
 #include "ide/project.h"
 #include "platform/clock.h"
@@ -29,14 +30,7 @@
 
 #define WSAP_DAP_CONSOLE_CAP 512u
 #define WSAP_DAP_MAX_CONFIG_BYTES (16u * 1024u * 1024u)
-#define WSAP_DAP_MAX_MSG_BYTES (64u * 1024u * 1024u)
 #define INSPECTOR_TIMEOUT_NS (UINT64_C(5) * 1000000000)
-
-typedef struct bytebuf {
-    char *data;
-    size_t len;
-    size_t cap;
-} bytebuf;
 
 typedef struct pending_eval {
     int64_t seq;
@@ -64,9 +58,8 @@ typedef struct session {
     char *arguments;
     bool launch;
     int64_t next_seq;
-    bytebuf in_buf;
-    size_t in_scan;
-    bytebuf out_buf;
+    struct wsap_frame_reader reader;
+    struct wsap_capture out_buf;
     size_t out_pos;
     bool initialized;
     bool configuring;
@@ -160,42 +153,6 @@ static char *dup_str(const char *src)
 static char *dup_json_str(yyjson_val *v)
 {
     return yyjson_is_str(v) ? dup_str(yyjson_get_str(v)) : NULL;
-}
-
-static bool bb_append(bytebuf *bb, const char *src, size_t len)
-{
-    if (len == 0)
-        return true;
-    if (bb->len >= SIZE_MAX - 1u || len > SIZE_MAX - 1u - bb->len)
-        return false;
-    size_t need = bb->len + len + 1;
-    if (need > bb->cap) {
-        size_t cap = bb->cap ? bb->cap : 4096;
-        while (cap < need)
-            cap = (cap > SIZE_MAX / 2) ? need : cap * 2;
-        char *next = realloc(bb->data, cap);
-        if (!next)
-            return false;
-        bb->data = next;
-        bb->cap = cap;
-    }
-    memcpy(bb->data + bb->len, src, len);
-    bb->len += len;
-    bb->data[bb->len] = '\0';
-    return true;
-}
-
-static void bb_consume(bytebuf *bb, size_t n)
-{
-    if (n >= bb->len) {
-        bb->len = 0;
-        if (bb->data)
-            bb->data[0] = '\0';
-        return;
-    }
-    memmove(bb->data, bb->data + n, bb->len - n);
-    bb->len -= n;
-    bb->data[bb->len] = '\0';
 }
 
 void wsap_dap_config_clear(wsap_dap_config *cfg)
@@ -461,14 +418,14 @@ static void push_console(wsap_dap_client *c, const char *category, const char *t
 
 static void flush_out(session *s)
 {
-    if (*s->in == WSAP_NO_PIPE || s->out_pos >= s->out_buf.len)
+    if (*s->in == WSAP_NO_PIPE || s->out_pos >= s->out_buf.size)
         return;
     struct pollfd pfd = { .fd = wsap_pipe_fd(*s->in), .events = POLLOUT };
     if (poll(&pfd, 1, 0) <= 0 || (pfd.revents & (POLLERR | POLLHUP)))
         return;
-    while (s->out_pos < s->out_buf.len) {
+    while (s->out_pos < s->out_buf.size) {
         ssize_t nw = wsap_pipe_write(*s->in, s->out_buf.data + s->out_pos,
-                                         s->out_buf.len - s->out_pos);
+                                         s->out_buf.size - s->out_pos);
         if (nw > 0) {
             s->out_pos += (size_t)nw;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -479,8 +436,8 @@ static void flush_out(session *s)
             break;
         }
     }
-    if (s->out_pos >= s->out_buf.len) {
-        s->out_buf.len = 0;
+    if (s->out_pos >= s->out_buf.size) {
+        s->out_buf.size = 0;
         s->out_pos = 0;
     }
 }
@@ -500,11 +457,7 @@ static int64_t send_message(session *s, yyjson_mut_doc *mdoc, yyjson_mut_val *ro
     yyjson_mut_doc_free(mdoc);
     if (!body)
         return -1;
-    char header[64];
-    int hlen = snprintf(header, sizeof(header), "Content-Length: %zu\r\n\r\n", body_len);
-    bool ok = (hlen > 0) &&
-              bb_append(&s->out_buf, header, (size_t)hlen) &&
-              bb_append(&s->out_buf, body, body_len);
+    bool ok = wsap_frame_append(&s->out_buf, body, body_len);
     free(body);
     if (!ok)
         return -1;
@@ -536,7 +489,7 @@ static void free_session(session *s)
     wsap_pipe_close(&s->streams[0]);
     wsap_pipe_close(&s->streams[1]);
     free(s->arguments);
-    free(s->in_buf.data);
+    wsap_frame_clear(&s->reader);
     free(s->out_buf.data);
     free(s);
 }
@@ -555,9 +508,8 @@ static void close_process(wsap_dap_client *c)
     wsap_pipe_close(&s->streams[1]);
     s->in = &c->child.in;
     s->out = &c->child.out;
-    s->in_buf.len = 0;
-    s->in_scan = 0;
-    s->out_buf.len = 0;
+    wsap_frame_clear(&s->reader);
+    s->out_buf.size = 0;
     s->out_pos = 0;
     s->initialize_seq = 0;
     s->initialized = s->configuring = s->configured = s->stopped = false;
@@ -597,7 +549,6 @@ void wsap_dap_destroy(wsap_dap_client *c)
     for (size_t i = 0; i < WSAP_DAP_CONSOLE_CAP; i++)
         free(c->console[i]);
     free(c->evals);
-    free(c->main.in_buf.data);
     free(c->main.out_buf.data);
     free(c);
 }
@@ -706,13 +657,13 @@ static char *variable_value(const char *name, size_t length, const char *root, c
 static char *expand_variables(char *raw, size_t *length, const char *root, const char *file)
 {
     if (!strstr(raw, "$ZED_") && !strstr(raw, "${ZED_")) return raw;
-    bytebuf out = {0};
+    struct wsap_capture out = {0};
     bool ok = true;
     for (const char *p = raw; ok && *p;) {
         bool braces = !strncmp(p, "${ZED_", 6);
         if (!braces && strncmp(p, "$ZED_", 5)) {
             size_t plain = 1 + strcspn(p + 1, "$");
-            ok = bb_append(&out, p, plain);
+            ok = wsap_capture_append(&out, p, plain);
             p += plain;
             continue;
         }
@@ -727,12 +678,12 @@ static char *expand_variables(char *raw, size_t *length, const char *root, const
             if (next) next++;
         }
         if (!value || !next) {
-            ok = bb_append(&out, p, (size_t)(end - p));
+            ok = wsap_capture_append(&out, p, (size_t)(end - p));
             p = end;
         } else {
             for (const char *c = value; ok && *c; c++) {
-                if (*c == '"' || *c == '\\') ok = bb_append(&out, "\\", 1);
-                ok = ok && bb_append(&out, c, 1);
+                if (*c == '"' || *c == '\\') ok = wsap_capture_append(&out, "\\", 1);
+                ok = ok && wsap_capture_append(&out, c, 1);
             }
             p = next;
         }
@@ -743,7 +694,7 @@ static char *expand_variables(char *raw, size_t *length, const char *root, const
         free(out.data);
         return NULL;
     }
-    *length = out.len;
+    *length = out.size;
     return out.data;
 }
 
@@ -1047,7 +998,7 @@ bool wsap_dap_needs_poll(const wsap_dap_client *c)
     if (c->inspector_due_ns) return true;
     size_t n = 0;
     for (const session *s = &c->main; s; s = s == &c->main ? c->children : s->next)
-        if (s->out_pos < s->out_buf.len || n++ > WSAP_DAP_CHILD_FD_MAX) return true;
+        if (s->out_pos < s->out_buf.size || n++ > WSAP_DAP_CHILD_FD_MAX) return true;
     return false;
 }
 
@@ -1608,7 +1559,7 @@ static void push_js_output(wsap_dap_client *c, const char *category, const char 
             return;
         }
     }
-    bytebuf kept = {0};
+    struct wsap_capture kept = {0};
     bool ok = true;
     for (const char *line = text; ok && *line;) {
         size_t length = strcspn(line, "\n");
@@ -1616,7 +1567,7 @@ static void push_js_output(wsap_dap_client *c, const char *category, const char 
         bool notice = false;
         for (size_t i = 0; !notice && i < sizeof(notices) / sizeof(*notices); i++)
             notice = !strncmp(line, notices[i], strlen(notices[i]));
-        ok = notice || bb_append(&kept, line, length);
+        ok = notice || wsap_capture_append(&kept, line, length);
         line += length;
     }
     push_output(c, category, ok ? kept.data : text);
@@ -1691,60 +1642,6 @@ static void dispatch_message(wsap_dap_client *c, session *s, const char *json, s
     yyjson_doc_free(doc);
 }
 
-static bool parse_content_length(const char *hdr, size_t hdr_len, size_t *out_len)
-{
-    const char *p = hdr;
-    const char *end = hdr + hdr_len;
-    while (p < end) {
-        const char *eol = memchr(p, '\n', (size_t)(end - p));
-        size_t line_len = eol ? (size_t)(eol - p) : (size_t)(end - p);
-        if (line_len > 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
-            const char *vp = p + 15;
-            const char *line_end = p + line_len;
-            while (vp < line_end && (*vp == ' ' || *vp == '\t'))
-                vp++;
-            if (vp < line_end && isdigit((unsigned char)*vp)) {
-                size_t val = 0u;
-                bool overflow = false;
-                while (vp < line_end && isdigit((unsigned char)*vp)) {
-                    unsigned digit = (unsigned)(*vp - '0');
-                    if (val > (WSAP_DAP_MAX_MSG_BYTES - digit) / 10u) {
-                        overflow = true;
-                        break;
-                    }
-                    val = val * 10u + digit;
-                    vp++;
-                }
-                if (!overflow) {
-                    while (vp < line_end && (*vp == ' ' || *vp == '\t' || *vp == '\r'))
-                        vp++;
-                    if (vp == line_end) {
-                        *out_len = val;
-                        return true;
-                    }
-                }
-            }
-        }
-        if (!eol)
-            break;
-        p = eol + 1;
-    }
-    return false;
-}
-
-static const char *find_header_sep(const char *buf, size_t len)
-{
-    if (len < 4u)
-        return NULL;
-    for (size_t i = 0u; i + 4u <= len; i++) {
-        if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
-            buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
-            return buf + i;
-        }
-    }
-    return NULL;
-}
-
 bool wsap_dap_take_inspector_change(wsap_dap_client *c)
 {
     if (!c || !c->inspector_changed) return false;
@@ -1753,78 +1650,27 @@ bool wsap_dap_take_inspector_change(wsap_dap_client *c)
 }
 
 /* Reads and dispatches the available messages of s. Sets *open to false at the end of its
- * stream and after an error, in which case errno_out holds the error or zero. */
+ * stream and after an error. Writes the I/O error number or zero to error. */
 static int read_session(wsap_dap_client *c, session *s, bool *open, int *error)
 {
-    char tmp[8192];
-    int dispatched = 0;
-    *open = true;
-    *error = 0;
-    for (unsigned i = 0; i < 32; ++i) {
-        ssize_t nr = wsap_pipe_read(*s->out, tmp, sizeof(tmp));
-        if (nr > 0) {
-            if (s->out == &s->streams[1]) wsap_socket_acknowledge(*s->out);
-            if (s->in_buf.len > WSAP_DAP_MAX_MSG_BYTES + sizeof(tmp) ||
-                !bb_append(&s->in_buf, tmp, (size_t)nr)) {
-                session_failed(c, s, "Debugger message too large");
-                *open = false;
-                break;
-            }
-        } else if (nr == 0) {
-            *open = false;
-            break;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            break;
-        } else if (errno != EINTR) {
-            *open = false;
-            *error = errno;
-            return 0;
-        }
-    }
+    int status = wsap_frame_receive(&s->reader, *s->out, 32, s->out == &s->streams[1]);
+    *open = status > 0;
+    *error = status < 0 ? errno : 0;
+    if (status < 0) return 0;
 
-    size_t read_off = 0u;
-    while (read_off < s->in_buf.len && !s->ended) {
-        size_t avail = s->in_buf.len - read_off;
-        size_t start = read_off;
-        if (s->in_scan > read_off) {
-            size_t scanned = s->in_scan - read_off;
-            if (scanned > 3u)
-                start = s->in_scan - 3u;
-        }
-        const char *sep = find_header_sep(s->in_buf.data + start, s->in_buf.len - start);
-        if (!sep) {
-            s->in_scan = s->in_buf.len;
-            if (avail > 65536u) {
-                session_failed(c, s, "Debugger message header too large");
-                *open = false;
-            }
-            break;
-        }
-        size_t sep_off = (size_t)(sep - s->in_buf.data);
-        size_t hdr_len = sep_off - read_off;
-        if (hdr_len > 65536u) {
+    int dispatched = 0;
+    while (!s->ended) {
+        const char *body;
+        size_t length;
+        enum wsap_frame_result result = wsap_frame_next(&s->reader, &body, &length);
+        if (result == WSAP_FRAME_WAIT) break;
+        if (result == WSAP_FRAME_HEADER_TOO_LARGE) {
             session_failed(c, s, "Debugger message header too large");
             *open = false;
             break;
         }
-        size_t content_len = 0;
-        if (!parse_content_length(s->in_buf.data + read_off, hdr_len, &content_len)) {
-            read_off = sep_off + 4u;
-            s->in_scan = read_off;
-            continue;
-        }
-        size_t body_off = sep_off + 4u;
-        size_t body_avail = s->in_buf.len - body_off;
-        if (body_avail < content_len)
-            break;
-        dispatch_message(c, s, s->in_buf.data + body_off, content_len);
-        read_off = body_off + content_len;
-        s->in_scan = read_off;
-        dispatched++;
-    }
-    if (read_off > 0u) {
-        bb_consume(&s->in_buf, read_off);
-        s->in_scan = s->in_scan >= read_off ? s->in_scan - read_off : 0u;
+        dispatch_message(c, s, body, length);
+        ++dispatched;
     }
     return dispatched;
 }
@@ -1845,11 +1691,12 @@ static int read_listener(wsap_dap_client *c, bool *open)
             push_output(c, "stdout", tmp);
             continue;
         }
-        if (s->in_buf.len > sizeof(tmp) || !bb_append(&s->in_buf, tmp, (size_t)nr)) {
+        struct wsap_capture *input = &s->reader.input;
+        if (input->size > sizeof(tmp) || !wsap_capture_append(input, tmp, (size_t)nr)) {
             *open = false;
             break;
         }
-        const char *address = strstr(s->in_buf.data, "listening at");
+        const char *address = strstr(input->data, "listening at");
         const char *end = address ? strchr(address, '\n') : NULL;
         if (!end) continue;
         const char *colon = end;
@@ -1858,9 +1705,9 @@ static int read_listener(wsap_dap_client *c, bool *open)
         errno = 0;
         long port = *colon == ':' ? strtol(colon + 1, &port_end, 10) : 0;
         c->port = (errno == 0 && port_end != colon + 1 && port > 0 && port <= UINT16_MAX) ? (int)port : 0;
-        s->in_buf.len = 0;
-        s->in_scan = 0;
-        if (!wsap_connect_loopback(c->port, strstr(address, "[::1]") != NULL, s->in, s->out) ||
+        bool ipv6 = strstr(address, "[::1]") != NULL;
+        wsap_frame_clear(&s->reader);
+        if (!wsap_connect_loopback(c->port, ipv6, s->in, s->out) ||
             !send_initialize(c, s)) {
             *open = false;
             break;
