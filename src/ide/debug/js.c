@@ -297,11 +297,12 @@ static const char *unpack(struct wsap_install *install)
     if (install->child.code) return "The download failed. Check your connection.";
     wsap_sha256(install->archive.data, install->archive.size, checksum);
     if (strcmp(checksum, install->sha256)) return "The download is damaged.";
+    /* bsdtar accepts a zero-byte file as an archive with no entries. */
+    if (!install->archive.size) return "Could not unpack an empty archive.";
     (void)wsap_project_remove_tree(install->stage);
     install->staged = true;
     FILE *file = join(path, install->stage, "archive.tar.gz") && wsap_config_prepare_path(path) ? fopen(path, "wb") : NULL;
-    bool written = file && (!install->archive.size ||
-                            (install->archive.data && fwrite(install->archive.data, 1, install->archive.size, file) == install->archive.size));
+    bool written = file && fwrite(install->archive.data, 1, install->archive.size, file) == install->archive.size;
     if (file && fclose(file)) written = false;
     if (!written) return "Could not write to the data folder.";
     char *command[] = {"tar", "-xzf", "archive.tar.gz", NULL};

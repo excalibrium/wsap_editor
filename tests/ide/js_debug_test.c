@@ -193,11 +193,12 @@ static void test_install(const char *root)
     assert(install && finish(install, &error) == WSAP_INSTALL_FAILED && strstr(error, "download failed"));
     assert(wsap_install_poll(install, &error) == WSAP_INSTALL_FAILED && error);
     wsap_install_free(install);
-    /* A 0-byte archive matching the empty SHA-256 must not pass NULL to fwrite(). */
+    /* Even a matching checksum must not send an empty download to the staging directory. */
     install = wsap_install_start("https://example.com/empty",
                                  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                                  "tool", target);
     assert(install && finish(install, &error) == WSAP_INSTALL_FAILED && strstr(error, "unpack"));
+    assert(!entries(data));
     wsap_install_free(install);
     char wrong[65];
     memcpy(wrong, sum, sizeof(wrong));
