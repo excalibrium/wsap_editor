@@ -187,9 +187,12 @@ static void test_save_retry(const char *root)
     assert(!strcmp(data, "retain me"));
     fclose(fp);
 
-    test_path_join(path, sizeof(path), root, "recording 1.wui.json");
+    const char *home = getenv("HOME");
+    const char *relative = "timing \xc3\xa9 1.wui.json";
+    test_path_join(path, sizeof(path), home, relative);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_STOP_AND_SAVE_PERFORMANCE_RECORDING, NULL));
-    submit(&ide, path);
+    assert(!strncmp(wui_tk_input_text(ide.modal_input), home, strlen(home)));
+    submit(&ide, relative);
     finish(&ide);
     assert(check_trace(path) == count);
     check_controls(&ide, false);

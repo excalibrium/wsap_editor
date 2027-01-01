@@ -83,11 +83,11 @@ void wsap_recording_start(wsap_ide *ide)
 
 static const char *recording_directory(void)
 {
+    const char *home = getenv("HOME");
 #ifdef _WIN32
-    return getenv("USERPROFILE");
-#else
-    return getenv("HOME");
+    if (!home || !*home) home = getenv("USERPROFILE");
 #endif
+    return home;
 }
 
 void wsap_recording_request_save(wsap_ide *ide, bool quit_after_save)
