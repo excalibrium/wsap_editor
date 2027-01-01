@@ -62,9 +62,13 @@ Accepting a completion applies both the text and any [additional text edits](htt
 
 | Key | Behavior |
 |---|---|
-| `path` | Optional path starting with `/` or `~/`, or a command name resolved through `PATH` |
+| `path` | Optional command name resolved through `PATH` or an absolute path such as `C:/Tools/ty.exe` or `/usr/bin/ty`. The editor expands `~/` when `HOME` is set. |
 | `arguments` | Optional array replacing the default server arguments |
 | `env` | Optional environment map taking precedence over editor and Python environment variables |
+
+On Windows, enter a server name such as `pyright-langserver` or `typescript-language-server` even if npm installed a `.cmd` file. The editor uses `PATH` and `PATHEXT` to find the server. It launches `.exe` and `.com` files directly, supports App Execution Aliases, and runs `.cmd` and `.bat` files through the system `cmd.exe`. Keep server arguments in `arguments`.
+
+Windows treats environment names as case-insensitive. If you set both `PATH` and `Path`, the last value controls both detection and startup.
 
 `wsap_editor` ignores unrecognized keys under `lsp` and omits those keys when saving `settings.json`.
 
