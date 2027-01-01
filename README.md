@@ -39,6 +39,7 @@ build/src/app/wsap_editor --dir .
 - [Documentation index](docs/README.md)
 - [Build and run](docs/build.md)
 - [Local workflows](docs/workflows.md)
+- [Record and inspect frame timings](docs/workflows.md#record-and-inspect-frame-timings)
 - [Vim navigation and Zed shortcuts](docs/vim-and-shortcuts.md)
 - [Language servers](docs/language-servers.md)
 - [Color theme downloads](docs/themes.md)

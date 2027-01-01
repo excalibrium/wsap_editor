@@ -97,7 +97,26 @@ Click **REC** or choose **Help → Stop and Save Performance Recording**. Record
 
 If you press `Escape` or the save fails, click **Save trace** in the status bar to retry. In narrow windows, the status bar shows Stop and Save icons in place of **REC** and **Save trace**. To delete the samples, choose **Help → Discard Performance Recording** and confirm. The editor asks about unsaved recordings before quitting.
 
-Open `tools/session/viewer.html` from the [wui_tk source tree](https://github.com/wenekar/wui_tk) in a browser and drop the JSON file onto the page. The viewer reads the file locally. Press `Space` to replay the timeline or use the arrow keys to step through events. You can also open the file in a viewer that supports the Chrome Trace Event format.
+Open `viewer.html` in a browser and drop the JSON file onto the page. The viewer reads the file locally and works offline. You can share the HTML file and the recording together. The recording also opens in tools that support Chrome Trace Event JSON, including Perfetto.
+
+| Installation | Viewer location |
+|---|---|
+| Linux | `share/wsap_editor/session/viewer.html` under the installation prefix |
+| Windows or macOS portable archive | `viewer.html` alongside `README.txt` |
+| Source checkout after setup | [`subprojects/wui_tk/tools/session/viewer.html`](https://github.com/wenekar/wui_tk/blob/main/tools/session/viewer.html) |
+
+Press `Space` to play or pause, or use the arrow keys to step through events. Select **Longest stall** or a percentile to inspect a sample. Press `F` to zoom to its frame. Search for a frame number such as `#10` or a reason such as `Waiting for compositor`.
+
+| Observation | Interpretation |
+|---|---|
+| `No redraw requested` | The input changed no visible content. Hovering without requesting a redraw leaves the next click's timing independent of the pause. |
+| Long `Input dispatch` or `I/O poll` | The UI was processing an event or polling for work. Compare elapsed time with the UI thread's CPU time when available. |
+| `Timer overdue` | A scheduled callback started late. It can overlap the work that delayed it. |
+| Long `Redraw wait` | Inspect the planned start, actual frame start, and any deferrals. The renderer may have started on schedule after waiting for a refresh. |
+| Long `Frame work` | Inspect the render calls. The difference between elapsed and CPU time can include blocking and time waiting to run. |
+| Long `Display wait` | The presentation timestamp came more than two refresh intervals after submission. The feedback delivery marker can arrive even later. |
+
+The overlay and timeline measure input from the first dispatched event that requested a redraw for that frame. The measurement excludes device polling and time before dispatch. `input->present` ends at submission. `input->screen` uses the corresponding presentation timestamp. The overlay marks estimates with `~` and missing samples with `n/a`. The viewer groups estimates separately. The frame gap measures time between frames and can include ordinary idle time.
 
 ## Terminals
 
