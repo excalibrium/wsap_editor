@@ -89,6 +89,8 @@ Session restore preserves dock groups, active tabs, window sizes, available desk
 
 ## Record and inspect frame timings
 
+Try the [timing demo](../demos/timing/README.md) to inspect a recorded click and a delayed callback before recording your own session.
+
 Choose **Help → Start Performance Recording** or run `Dev: Start Performance Recording` in the command palette. The **REC** button appears in the status bar. The performance overlay can stay off.
 
 Reproduce the delay, including any pauses between actions. The editor keeps the latest 65,536 timing events in memory. It records input, frame, rendering, and presentation timestamps without capturing screenshots, typed text, or document paths.
