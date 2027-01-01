@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wui_tk/session_spi.h>
 #include <yyjson.h>
 
 #include "editor/document.h"
@@ -44,8 +45,12 @@ struct feedback {
 static struct feedback begin_frame(wsap_ide *ide)
 {
     const wui_tk_host_observer *observer = wui_tk_session_observer(ide->timing_session);
+    wui_tk_session_track track;
+    wui_tk_session_attach(&track, observer);
+    assert(wui_tk_session_track_begin(&track) == ide->timing_session);
     uint64_t token = observer->begin_present(observer->userdata);
     assert(token);
+    wui_tk_session_frame_end(ide->timing_session, true);
     return (struct feedback){ observer, token };
 }
 
