@@ -129,6 +129,50 @@ static void click_button(wui_tk_surface *surface, wui_tk_widget *button)
     wui_tk_surface_prepare(surface);
 }
 
+static void menu_key(wui_tk_surface *surface, wui_tk_ui_key key)
+{
+    wui_tk_ui_event ev = wui_tk_ui_event_key((wui_tk_key_event){
+        .key = key, .pressed = true, .action = WUI_TK_UI_KEY_PRESS,
+    }, 1);
+    assert(wui_tk_surface_dispatch(surface, &ev));
+    wui_tk_surface_prepare(surface);
+}
+
+static void test_compact_menu(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    wsap_ide_build_ui(&ide);
+    /* A window without a native surface hosts both menus inline. */
+    ide.window = wui_tk_yasl_window_create(NULL, NULL);
+    assert(ide.window && wui_tk_yasl_ui_mount(ide.window, &(wui_tk_yasl_ui_spec){
+        .root = ide.ui_root, .content = &ide, .ui_font_size = 14,
+    }));
+    wsap_ide_refresh_style(&ide);
+    wsap_ide_sync_chrome(&ide, YASL_STATE_CSD, 800, true);
+    wui_tk_surface *surface = wui_tk_yasl_ui_surface(ide.window);
+    wui_tk_surface_resize(surface, (wui_tk_vec2i){800, 600});
+    wui_tk_surface_prepare(surface);
+    click_button(surface, ide.menu_toggle);
+    assert(wui_tk_yasl_menu_is_open(ide.window) && !ide.app_menu_active);
+    menu_key(surface, WUI_TK_UI_KEY_DOWN);
+    menu_key(surface, WUI_TK_UI_KEY_ENTER);
+    assert(wui_tk_yasl_menu_is_open(ide.window) && ide.app_menu_active && ide.app_menu_index == 0);
+    menu_key(surface, WUI_TK_UI_KEY_RIGHT);
+    assert(ide.app_menu_index == 1);
+    menu_key(surface, WUI_TK_UI_KEY_LEFT);
+    assert(ide.app_menu_index == 0 && !wsap_ide_active_tab(&ide));
+    menu_key(surface, WUI_TK_UI_KEY_DOWN);
+    menu_key(surface, WUI_TK_UI_KEY_ENTER);
+    assert(!wui_tk_yasl_menu_is_open(ide.window) && !ide.app_menu_active);
+    assert(wsap_ide_active_editor(&ide));
+    const char *title = wui_tk_yasl_window_title(ide.window);
+    assert(title && !strcmp(title, "Untitled"));
+    wui_tk_yasl_window_close(ide.window);
+    ide.window = NULL;
+    wsap_ide_destroy(&ide);
+}
+
 static void check_modified_mark(wui_tk_surface *surface, wui_tk_widget *button,
                                 wui_tk_color accent, bool visible)
 {
@@ -1352,6 +1396,7 @@ int main(void)
     test_temp_dir_create(root, sizeof(root), "chrome");
     test_env_isolate(root);
     test_modified_tab();
+    test_compact_menu();
     test_title_actions(root);
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));

@@ -7483,7 +7483,9 @@ void wsap_ide_update_title(wsap_ide *ide)
         snprintf(title, sizeof(title), "wsap_editor");
     }
     wui_tk_label_set_text(ide->title_label, ide->title_compact ? "" : title);
-    if (ide->window && strcmp(wui_tk_yasl_window_title(ide->window), title) != 0) {
+    if (!ide->window) return;
+    const char *current = wui_tk_yasl_window_title(ide->window);
+    if (!current || strcmp(current, title) != 0) {
         wui_tk_yasl_window_set_title(ide->window, title);
     }
 }
