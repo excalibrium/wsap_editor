@@ -385,6 +385,136 @@ static void test_virtualized_16k_picker_and_zero_churn(wui_tk_font_session *font
     wui_tk_css_sheet_destroy(&sheet);
 }
 
+static void enter_size(wui_tk_surface *surface, const char *value)
+{
+    wui_tk_input *input = wui_tk_input_of(wui_tk_surface_focused(surface));
+    assert(input);
+    wui_tk_input_select_all(input);
+    wui_tk_ui_event edit = wui_tk_ui_event_text(value, strlen(value), 1);
+    assert(wui_tk_surface_dispatch(surface, &edit));
+}
+
+static uint64_t check_pixel_samples(wui_tk_surface *surface, wui_tk_font_session *fonts,
+                                    float scale, const char *action)
+{
+    wui_tk_font_begin_frame(fonts, scale);
+    wui_tk_surface_set_scale(surface, (wui_tk_css_scale_ctx){ .dpi_scale = scale });
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    unsigned count = 0;
+    int zoom = 0;
+    uint64_t generation = 0;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        const wui_tk_image_ref *image = wui_tk_scene_op_cpu_image(&scene, op);
+        if (!image) continue;
+        assert((op->flags & WUI_TK_OP_FLAG_IMAGE_LINEAR) == 0);
+        assert(op->uv_px.width > 0 && op->uv_px.height > 0);
+        if (!count) {
+            generation = image->gen;
+            zoom = op->bounds_px.width / op->uv_px.width;
+        }
+        assert(zoom > 1 && op->bounds_px.width == zoom * op->uv_px.width);
+        assert(op->bounds_px.height == zoom * op->uv_px.height);
+        bool ink = false;
+        for (int y = op->uv_px.y; y < op->uv_px.y + op->uv_px.height; ++y)
+            for (int x = op->uv_px.x; x < op->uv_px.x + op->uv_px.width; ++x)
+                if (image->pixels[y * image->size.x + x] != image->pixels[0]) ink = true;
+        assert(ink);
+        ++count;
+    }
+    assert(count == (action ? 2u : 0u));
+    if (action) {
+        assert(scene_has_text(&scene, action));
+        const wui_tk_scene_op *apply = scene_text(&scene, "Apply");
+        assert(apply && apply->bounds_px.y + apply->bounds_px.height <= wui_tk_surface_viewport(surface).y);
+    }
+    wui_tk_scene_destroy(&scene);
+    return generation;
+}
+
+static void press_key(wui_tk_surface *surface, wui_tk_ui_key code)
+{
+    wui_tk_ui_event key = wui_tk_ui_event_key((wui_tk_key_event){ .key = code, .pressed = true }, 0);
+    assert(wui_tk_surface_dispatch(surface, &key));
+}
+
+static void test_font_pixels(wui_tk_font_session *fonts)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, true));
+    ide.fonts = fonts;
+    wsap_modals_build_overlays(&ide);
+    wui_tk_css_sheet sheet = {0};
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface surface;
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_fonts(&surface, fonts);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.modal_backdrop));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(1200, 960));
+    wsap_modals_open(&ide, WSAP_MODAL_BUFFER_FONT);
+    press_key(&surface, WUI_TK_UI_KEY_TAB);
+    enter_size(&surface, "10.25");
+    assert(wsap_modals_font_sample_size(&ide) == 10.25f);
+    assert(ide.settings.buffer_font_size == WSAP_DEFAULT_BUFFER_FONT_SIZE);
+    uint64_t first = check_pixel_samples(&surface, fonts, 1, "Use 10 px");
+    assert(first && check_pixel_samples(&surface, fonts, 1, "Use 10 px") == first);
+    assert(check_pixel_samples(&surface, fonts, 2, "Use 10.5 px") != first);
+    press_key(&surface, WUI_TK_UI_KEY_TAB);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER);
+    assert(ide.modal_kind == WSAP_MODAL_BUFFER_FONT && wsap_modals_font_sample_size(&ide) == 10.5f);
+    check_pixel_samples(&surface, fonts, 2, NULL);
+    check_pixel_samples(&surface, fonts, 1, "Use 11 px");
+
+    /* A repeating decimal still denotes a whole pixel after applying the
+     * suggestion and parsing the rounded label. */
+    check_pixel_samples(&surface, fonts, 1.75f, "Use 10.28571 px");
+    press_key(&surface, WUI_TK_UI_KEY_TAB);
+    press_key(&surface, WUI_TK_UI_KEY_ENTER);
+    assert(wsap_modals_font_sample_size(&ide) == 18 / 1.75f);
+    enter_size(&surface, "10.28571");
+    check_pixel_samples(&surface, fonts, 1.75f, NULL);
+    wui_tk_scene scene = {0};
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    assert(scene_has_text(&scene, "18 device px at 175%"));
+    wui_tk_scene_destroy(&scene);
+
+    enter_size(&surface, "10");
+    check_pixel_samples(&surface, fonts, 1.25f, "Use 10.4 px");
+    check_pixel_samples(&surface, fonts, 1.5f, NULL);
+    enter_size(&surface, "10.4");
+    check_pixel_samples(&surface, fonts, 1.25f, NULL);
+    enter_size(&surface, "9.45");
+    check_pixel_samples(&surface, fonts, 2, "Use 9.5 px");
+    enter_size(&surface, "8");
+    check_pixel_samples(&surface, fonts, 1.28f, "Use 8.59375 px");
+    enter_size(&surface, "48");
+    check_pixel_samples(&surface, fonts, 1.2f, "Use 47.5 px");
+    enter_size(&surface, "50");
+    check_pixel_samples(&surface, fonts, 2, NULL);
+
+    /* Inserting a whole value at once can shrink the list in the same frame. */
+    enter_size(&surface, "12");
+    check_pixel_samples(&surface, fonts, 1, NULL);
+    wsap_modals_move_selection(&ide, 0, 1);
+    enter_size(&surface, "10.25");
+    check_pixel_samples(&surface, fonts, 1, "Use 10 px");
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    const char *selected = ide.picker_items[ide.picker_selected].label;
+    assert(scene_has_text(&scene, selected));
+    wui_tk_scene_destroy(&scene);
+    wsap_modals_move_selection(&ide, 0, -1);
+    enter_size(&surface, "47.75");
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(280, 248));
+    check_pixel_samples(&surface, fonts, 1, "Use 48 px");
+    press_key(&surface, WUI_TK_UI_KEY_ESCAPE);
+    assert(ide.modal_kind == WSAP_MODAL_NONE && ide.settings.buffer_font_size == WSAP_DEFAULT_BUFFER_FONT_SIZE);
+    assert(wui_tk_surface_finish(&surface));
+    wsap_ide_destroy(&ide);
+    wui_tk_css_sheet_destroy(&sheet);
+}
+
 /* 2. Verify mouse wheel scrolling, hover cursor/leave, and primary click across HiDPI scales. */
 static void test_mouse_scroll_and_click_hidpi(wui_tk_font_session *fonts)
 {
@@ -1464,6 +1594,7 @@ int main(void)
 
     test_virtualized_16k_picker_and_zero_churn(fonts);
     test_mouse_scroll_and_click_hidpi(fonts);
+    test_font_pixels(fonts);
     test_file_finder_cache_freshness(root);
     test_file_finder_queries(fonts, root);
     test_picker_and_non_picker_transitions(fonts);

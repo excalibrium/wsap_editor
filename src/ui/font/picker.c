@@ -1,16 +1,40 @@
 #include "ui/font/picker.h"
 
 #include <ctype.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <wui_tk/custom.h>
+#include <wui_tk/render.h>
 
 #include "ui/modals.h"
 #include "ui/theme/theme.h"
 
-enum { SIZE_ROW = 46 };
+enum { SIZE_ROW = 46, PREVIEW_HEIGHT = 146 };
+
+typedef struct font_sample {
+    uint32_t *pixels;
+    wui_tk_vec2i size;
+    wui_tk_rect2i crop;
+    uint64_t generation, epoch;
+    float scale, logical;
+    wui_tk_color fg, bg;
+} font_sample;
+
+typedef struct font_control {
+    wui_tk_widget widget;
+    wsap_font_picker draft;
+    wsap_ide *ide;
+    wui_tk_button *align;
+    int maximum;
+    float suggestion;
+    wui_tk_font_role role;
+    char family[sizeof(((wui_tk_css_style *)0)->font_family)];
+    font_sample sample;
+} font_control;
 
 /* Keep the decimal separator independent of the process locale. A pasted
  * value can include the unit shown in Settings. */
@@ -39,19 +63,94 @@ static bool parse_size(const char *text, int maximum, float *out)
     return true;
 }
 
+/* Decimal input and nonterminating scale ratios can differ from the
+ * displayed integer by a few units in the last place. */
+static float device_size(float size, float scale)
+{
+    float px = size * scale;
+    float nearest = roundf(px);
+    return fabsf(nearest - px) <= px * (8 * FLT_EPSILON) ? nearest : px;
+}
+
+/* Round in device space. Clamp to whole pixels inside the role's size
+ * range before converting back, including at fractional display scales. */
+static float aligned_size(const font_control *control)
+{
+    if (!control->draft.valid || !control->family[0]) return 0;
+    float scale = wui_tk_widget_scale(&control->widget);
+    float px = device_size(control->draft.size, scale);
+    float nearest = roundf(px);
+    if (!isfinite(px) || nearest == px) return 0;
+    float low = ceilf(device_size(WSAP_MIN_FONT_SIZE, scale));
+    float high = floorf(device_size((float)control->maximum, scale));
+    if (high < low || high < 1) return 0;
+    return wui_tk_clamp_f(nearest, low, high) / scale;
+}
+
+static void update_alignment(wui_tk_widget *widget)
+{
+    font_control *control = WUI_TK_CONTAINER_OF(widget, font_control, widget);
+    float size = aligned_size(control);
+    if (size == control->suggestion) return;
+    bool visible = control->suggestion > 0;
+    control->suggestion = size;
+    if (size > 0) {
+        char action[40];
+        snprintf(action, sizeof(action), "Use %.7g px", size);
+        wui_tk_button_set_text(control->align, action);
+    }
+    if (visible != (size > 0)) {
+        wui_tk_widget_set_hidden(wui_tk_button_widget(control->align), !size);
+        wui_tk_widget_invalidate_flags(widget, WUI_TK_WIDGET_INVALIDATE_MEASURE);
+    }
+}
+
+void wsap_font_picker_select(wsap_font_picker *picker, const char *family)
+{
+    font_control *control = WUI_TK_CONTAINER_OF(picker, font_control, draft);
+    if (!family) family = "";
+    if (!strcmp(control->family, family)) return;
+    snprintf(control->family, sizeof(control->family), "%s", family);
+    control->sample.logical = 0;
+    update_alignment(&control->widget);
+    wui_tk_widget_invalidate_flags(&control->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+}
+
+static void set_size(font_control *control, bool valid, float size)
+{
+    wsap_font_picker *draft = &control->draft;
+    if (draft->valid == valid && (!valid || draft->size == size)) return;
+    draft->valid = valid;
+    if (valid) draft->size = size;
+    update_alignment(&control->widget);
+    wui_tk_widget_invalidate_flags(&control->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
+    wsap_modals_refresh(control->ide);
+}
+
 static void size_changed(wui_tk_input *input, void *data)
 {
-    wsap_font_picker *picker = data;
-    picker->valid = parse_size(wui_tk_input_text(input), picker->maximum, &picker->size);
-    wui_tk_widget_invalidate_flags(&picker->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
-    wsap_modals_refresh(picker->ide);
+    font_control *control = data;
+    float size = 0;
+    bool valid = parse_size(wui_tk_input_text(input), control->maximum, &size);
+    set_size(control, valid, size);
+}
+
+static void use_aligned_size(wui_tk_button *button, void *data)
+{
+    (void)button;
+    font_control *control = data;
+    if (!control->suggestion) return;
+    char value[32];
+    snprintf(value, sizeof(value), "%.7g", control->suggestion);
+    if (wui_tk_input_set_text(control->draft.input, value) != WUI_TK_OK) return;
+    wsap_font_picker_focus(&control->draft);
+    set_size(control, true, control->suggestion);
 }
 
 static void size_submitted(wui_tk_input *input, void *data)
 {
     (void)input;
-    wsap_font_picker *picker = data;
-    wsap_modals_confirm(picker->ide, false);
+    wsap_modals_confirm(data, false);
 }
 
 void wsap_font_picker_focus(wsap_font_picker *picker)
@@ -63,43 +162,222 @@ void wsap_font_picker_focus(wsap_font_picker *picker)
 
 static wui_tk_vec2f size_measure(const wui_tk_widget *widget, wui_tk_constraintsf limits)
 {
-    (void)widget;
-    return (wui_tk_vec2f){ limits.min.x, SIZE_ROW };
+    const font_control *control = WUI_TK_CONTAINER_OF(widget, font_control, widget);
+    float h = SIZE_ROW;
+    if (control->suggestion) h += PREVIEW_HEIGHT;
+    return (wui_tk_vec2f){ limits.min.x, fminf(h, limits.max.y) };
+}
+
+static float action_x(float width)
+{
+    return fmaxf(width - 146, fminf(168, width * 0.5f));
 }
 
 static void size_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
 {
-    wsap_font_picker *picker = WUI_TK_CONTAINER_OF(widget, wsap_font_picker, widget);
-    wui_tk_custom_place_child(wui_tk_input_widget(picker->input),
-                              (wui_tk_rect2f){ 46, 8, 88, 30 });
-    (void)bounds;
+    font_control *control = WUI_TK_CONTAINER_OF(widget, font_control, widget);
+    float x = action_x(bounds.width);
+    float input_width = wui_tk_clamp_f(x - 54, 0, 88);
+    wui_tk_custom_place_child(wui_tk_input_widget(control->draft.input),
+                              (wui_tk_rect2f){ 46, 8, input_width, 30 });
+    if (control->suggestion)
+        wui_tk_custom_place_child(wui_tk_button_widget(control->align),
+                                  (wui_tk_rect2f){ x, 8, fmaxf(0, bounds.width - x - 12), 30 });
 }
 
-static void caption(const wui_tk_widget *widget, wui_tk_canvas *canvas, const char *text,
+static bool caption(const wui_tk_widget *widget, wui_tk_canvas *canvas, const char *text,
                     wui_tk_color color, wui_tk_rect2f rect)
 {
-    if (rect.width <= 0) return;
+    if (rect.width <= 0) return false;
     wui_tk_text_spec font = { .family = widget->style.font_family, .size = 13 };
-    wui_tk_canvas_text(canvas, rect, wui_tk_str_from(text, strlen(text)), color, font);
+    wui_tk_str label = wui_tk_str_from(text, strlen(text));
+    if (wui_tk_widget_measure_text(widget, font, label).x > rect.width) return false;
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    return wui_tk_canvas_text(canvas, rect, label, wui_tk_color_opacity(color, opacity), font);
+}
+
+/* Both rows use the same origin, line height, crop, and integer zoom.
+ * Preserve the ink's displacement as well as its coverage. */
+static wui_tk_rect2i sample_crop(const uint32_t *pixels, int width, int height, uint32_t bg)
+{
+    int left = width, top = height, right = 0, bottom = 0;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int i = y * width + x;
+            if (pixels[i] == bg && pixels[i + width * height] == bg) continue;
+            if (x < left) left = x;
+            if (x > right) right = x;
+            if (y < top) top = y;
+            if (y > bottom) bottom = y;
+        }
+    }
+    if (right < left) return (wui_tk_rect2i){0};
+    return wui_tk_rect2i_intersect((wui_tk_rect2i){0, 0, width, height},
+        (wui_tk_rect2i){left - 1, top - 1, right - left + 3, bottom - top + 3});
+}
+
+static bool render_samples(font_control *control, const wsap_theme *theme, float scale)
+{
+    wui_tk_font_session *fonts = control->ide->fonts;
+    uint64_t epoch;
+    if (!fonts || wui_tk_font_get_epoch(fonts, &epoch) != WUI_TK_OK) return false;
+    font_sample *sample = &control->sample;
+    if (sample->logical == control->draft.size && sample->scale == scale &&
+        sample->epoch == epoch && wui_tk_color_eq(sample->fg, theme->fg) &&
+        wui_tk_color_eq(sample->bg, theme->bg)) return true;
+
+    float sizes[] = { control->draft.size * scale, roundf(control->suggestion * scale) };
+    float em = fmaxf(sizes[0], sizes[1]);
+    /* Bound both the allocation and the conversion from the window scale. */
+    if (!(em > 0 && em <= 256)) return false;
+    int width = (int)ceilf(4 * em) + 8;
+    int height = (int)ceilf(1.7f * em) + 4;
+    wui_tk_scene scene = {0};
+    wui_tk_rect2f area = { 0, 0, (float)width, (float)(height * 2) };
+    bool ok = wui_tk_scene_reset(&scene, area) == WUI_TK_OK;
+    for (int i = 0; ok && i < 2; ++i) {
+        wui_tk_scene_text_style style = {
+            .family = control->family, .role = control->role,
+            .size_px = sizes[i], .line_height_px = (float)height, .color = theme->fg,
+        };
+        wui_tk_rect2i bounds = { 4, i * height, width - 4, height };
+        ok = wui_tk_scene_add_text_run_px(&scene, bounds, WUI_TK_LIT("Hint"), &style) == WUI_TK_OK;
+    }
+    int count = width * 2 * height;
+    uint32_t *pixels = ok ? malloc((size_t)count * sizeof(*pixels)) : NULL;
+    if (pixels) {
+        uint32_t bg = wui_tk_color_to_argb32(theme->bg) | 0xff000000u;
+        for (int i = 0; i < count; ++i) pixels[i] = bg;
+        wui_tk_render_scene_cpu_clipped(&scene, fonts, NULL, pixels, width, 2 * height, width,
+                                        (wui_tk_rect2i){ 0, 0, width, 2 * height });
+        wui_tk_rect2i crop = sample_crop(pixels, width, height, bg);
+        if (crop.width > 0) {
+            static uint64_t generation;
+            free(sample->pixels);
+            *sample = (font_sample){
+                .pixels = pixels, .size = { width, height }, .crop = crop,
+                .generation = ++generation, .epoch = epoch, .scale = scale,
+                .logical = control->draft.size, .fg = theme->fg, .bg = theme->bg,
+            };
+        } else {
+            free(pixels);
+            pixels = NULL;
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    return pixels != NULL;
+}
+
+static void paint_sample(wui_tk_paint_context *paint, const font_sample *sample, int index,
+                         wui_tk_rect2i box, wui_tk_rect2i crop, int zoom, wui_tk_color lines)
+{
+    int w = crop.width * zoom, h = crop.height * zoom;
+    int x = box.x + (box.width - w) / 2, y = box.y + (box.height - h) / 2;
+    wui_tk_image_ref image = {
+        .pixels = sample->pixels + index * sample->size.x * sample->size.y,
+        .size = sample->size, .gen = sample->generation,
+    };
+    /* The canvas scales images with a linear filter. Sample the physical
+     * bitmap directly to preserve a hard boundary between adjacent pixels. */
+    float opacity = wui_tk_css_effective_opacity(&paint->widget->style);
+    uint8_t alpha = (uint8_t)roundf(opacity * 255);
+    if (!alpha) return;
+    wui_tk_cpu_image_options options = { .uv = crop, .opacity = alpha };
+    wui_tk_scene_add_cpu_image_rect_px(paint->scene, (wui_tk_rect2i){x, y, w, h}, &image, &options);
+    if (zoom < 5) return;
+    lines = wui_tk_color_opacity(lines, opacity);
+    for (int dx = 0; dx <= w; dx += zoom)
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){x + dx, y, 1, h}, lines);
+    for (int dy = 0; dy <= h; dy += zoom)
+        wui_tk_paint_rect(paint, (wui_tk_rect2i){x, y + dy, w, 1}, lines);
+}
+
+static int paint_comparison(font_control *control, wui_tk_canvas *canvas, const wsap_theme *theme)
+{
+    const wui_tk_widget *widget = &control->widget;
+    float scale = wui_tk_widget_scale(widget);
+    float w = (canvas->bounds.width - 34) / 2, h = canvas->bounds.height - SIZE_ROW - 36;
+    if (w < 16 || h < 14) return 0;
+    if (!render_samples(control, theme, scale)) {
+        caption(widget, canvas, "Pixel preview unavailable", theme->fg_muted,
+                (wui_tk_rect2f){ 12, SIZE_ROW, canvas->bounds.width - 24, 26 });
+        return 0;
+    }
+    const font_sample *sample = &control->sample;
+    wui_tk_rect2i crop = sample->crop;
+    int width = (int)((w - 10) * scale), height = (int)((h - 8) * scale);
+    /* For large fonts in small windows, magnify the first strokes of both
+     * words instead of shrinking a source pixel below two display pixels. */
+    int zoom = wui_tk_max_i32(2, wui_tk_min_i32(width / crop.width, height / crop.height));
+    crop.width = wui_tk_min_i32(crop.width, width / zoom);
+    int rows = wui_tk_min_i32(crop.height, height / zoom);
+    crop.y += (crop.height - rows) / 2;
+    crop.height = rows;
+    if (crop.width < 1 || crop.height < 1) return 0;
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    /* The fractional label is wider. Use the same units on both cards. */
+    enum { LABEL_FULL, LABEL_SHORT, LABEL_NUMBER } format = LABEL_FULL;
+    for (int i = 0; i < 2; ++i) {
+        float x = i ? w + 22 : 12;
+        wui_tk_rect2f card = { x, SIZE_ROW, w, h };
+        wui_tk_canvas_rounded_rect(canvas, card, 5, wui_tk_color_opacity(theme->bg, opacity));
+        wui_tk_canvas_stroke(canvas, card, 5, 1, wui_tk_color_opacity(theme->border, opacity));
+        paint_sample(canvas->pixels, sample, i, wui_tk_rect_to_px(scale, card), crop, zoom,
+                     wui_tk_color_scale_alpha(theme->fg, 0.15f));
+        float device = i ? roundf(control->suggestion * scale) : control->draft.size * scale;
+        char label[80];
+        const char *kind = i ? "Aligned" : "Fractional";
+        wui_tk_rect2f rect = { x, SIZE_ROW + h, w, 29 };
+        wui_tk_color color = i ? theme->accent : theme->fg;
+        for (; format <= LABEL_NUMBER; ++format) {
+            const char *unit = format == LABEL_SHORT ? "px" : "device px";
+            const char *prefix = format == LABEL_NUMBER ? "" : kind;
+            const char *space = format == LABEL_NUMBER ? "" : "  ";
+            snprintf(label, sizeof(label), "%s%s%.7g %s", prefix, space, device, unit);
+            if (caption(widget, canvas, label, color, rect)) break;
+        }
+    }
+    return zoom;
 }
 
 static void size_paint(const wui_tk_widget *widget, wui_tk_canvas *canvas)
 {
-    const wsap_font_picker *picker = WUI_TK_CONTAINER_OF(widget, wsap_font_picker, widget);
-    const wsap_theme *theme = picker->ide->theme;
+    font_control *control = WUI_TK_CONTAINER_OF((wui_tk_widget *)widget, font_control, widget);
+    const wsap_theme *theme = control->ide->theme;
     if (!theme) theme = wsap_theme_at(0);
+    float opacity = wui_tk_css_effective_opacity(&widget->style);
+    if (opacity <= 0) return;
     float width = canvas->bounds.width;
     float scale = wui_tk_widget_scale(widget);
     caption(widget, canvas, "Size", theme->fg, (wui_tk_rect2f){ 12, 0, 34, SIZE_ROW });
-    caption(widget, canvas, "px", theme->fg_muted, (wui_tk_rect2f){ 142, 0, 24, SIZE_ROW });
-    char status[80];
-    if (picker->valid)
-        snprintf(status, sizeof(status), "%g device px at %g%%", picker->size * scale, scale * 100);
-    else
-        snprintf(status, sizeof(status), "Enter %d to %d px", WSAP_MIN_FONT_SIZE, picker->maximum);
-    caption(widget, canvas, status, picker->valid ? theme->fg_muted : theme->error,
-            (wui_tk_rect2f){ 176, 0, width - 188, SIZE_ROW });
-    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, canvas->bounds.height - 1, width, 1 }, theme->border);
+    float end = width - 12;
+    if (control->suggestion) end = action_x(width) - 8;
+    caption(widget, canvas, "px", theme->fg_muted, (wui_tk_rect2f){ 142, 0, end - 142, SIZE_ROW });
+    char status[80], brief[40];
+    if (!control->draft.valid) {
+        snprintf(brief, sizeof(brief), "%d to %d px", WSAP_MIN_FONT_SIZE, control->maximum);
+        snprintf(status, sizeof(status), "Enter %s", brief);
+    } else if (control->suggestion) {
+        int zoom = paint_comparison(control, canvas, theme);
+        snprintf(brief, sizeof(brief), "%g%%", scale * 100);
+        if (zoom) snprintf(status, sizeof(status), "%s scale   ·   %d× zoom", brief, zoom);
+        else snprintf(status, sizeof(status), "%s display scale", brief);
+    } else {
+        snprintf(brief, sizeof(brief), "%.7g device px", device_size(control->draft.size, scale));
+        snprintf(status, sizeof(status), "%s at %g%%", brief, scale * 100);
+    }
+    wui_tk_color color = control->draft.valid ? theme->fg_muted : theme->error;
+    wui_tk_rect2f rect = { 176, 0, end - 176, SIZE_ROW };
+    if (!caption(widget, canvas, status, color, rect))
+        caption(widget, canvas, brief, color, rect);
+    wui_tk_canvas_rect(canvas, (wui_tk_rect2f){ 0, canvas->bounds.height - 1, width, 1 },
+                       wui_tk_color_opacity(theme->border, opacity));
+}
+
+static void size_destroy(wui_tk_widget *widget)
+{
+    font_control *control = WUI_TK_CONTAINER_OF(widget, font_control, widget);
+    free(control->sample.pixels);
 }
 
 static const wui_tk_widget_ops SIZE_OPS = {
@@ -107,29 +385,39 @@ static const wui_tk_widget_ops SIZE_OPS = {
     .measure = size_measure,
     .layout = size_layout,
     .paint = size_paint,
+    .destroy = size_destroy,
+    .style_changed = update_alignment,
     .clip_children = true,
 };
 
 wsap_font_picker *wsap_font_picker_new(wui_tk_widget *parent, wsap_ide *ide, float size)
 {
-    wsap_font_picker *picker = calloc(1, sizeof(*picker));
-    if (!picker) return NULL;
-    picker->ide = ide;
-    picker->size = size;
-    picker->valid = true;
-    picker->maximum = ide->modal_kind == WSAP_MODAL_UI_FONT ? WSAP_MAX_UI_FONT_SIZE : WSAP_MAX_TEXT_FONT_SIZE;
-    wui_tk_widget_init(&picker->widget, &SIZE_OPS, picker);
-    picker->widget.impl.owns_storage = true;
-    wui_tk_widget_set_class(&picker->widget, "ide-font-picker");
+    font_control *control = calloc(1, sizeof(*control));
+    if (!control) return NULL;
+    bool ui = ide->modal_kind == WSAP_MODAL_UI_FONT;
+    control->ide = ide;
+    control->draft.size = size;
+    control->draft.valid = true;
+    control->maximum = ui ? WSAP_MAX_UI_FONT_SIZE : WSAP_MAX_TEXT_FONT_SIZE;
+    control->role = ui ? WUI_TK_FONT_REGULAR : WUI_TK_FONT_MONO;
+    wui_tk_widget_init(&control->widget, &SIZE_OPS, control);
+    control->widget.impl.owns_storage = true;
+    wui_tk_widget_set_class(&control->widget, "ide-font-picker");
     char value[32];
     snprintf(value, sizeof(value), "%.7g", size);
-    picker->input = wui_tk_input_new(&picker->widget, value);
-    if (!picker->input || !wui_tk_widget_add_child(parent, &picker->widget)) {
-        wui_tk_widget_destroy(&picker->widget);
+    wui_tk_input *input = control->draft.input = wui_tk_input_new(&control->widget, value);
+    control->align = wui_tk_button_new(&control->widget, "");
+    if (!input || !control->align || !wui_tk_widget_add_child(parent, &control->widget)) {
+        wui_tk_widget_destroy(&control->widget);
         return NULL;
     }
-    wui_tk_widget_set_accessible_name(wui_tk_input_widget(picker->input), "Font size in pixels");
-    wui_tk_input_on_change(picker->input, size_changed, picker);
-    wui_tk_input_on_submit(picker->input, size_submitted, picker);
-    return picker;
+    wui_tk_widget_set_accessible_name(wui_tk_input_widget(input), "Font size in pixels");
+    wui_tk_input_on_change(input, size_changed, control);
+    wui_tk_input_on_submit(input, size_submitted, ide);
+    wui_tk_widget *action = wui_tk_button_widget(control->align);
+    wui_tk_widget_set_class(action, "ide-btn-compact ide-align-font");
+    wui_tk_widget_set_tooltip(action, "Preview the nearest whole device pixel size");
+    wui_tk_widget_set_hidden(action, true);
+    wui_tk_button_on_click(control->align, use_aligned_size, control);
+    return &control->draft;
 }

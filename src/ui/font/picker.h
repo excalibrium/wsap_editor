@@ -6,17 +6,18 @@
 /* Size draft owned by the font picker. Invalid input leaves the preview at
  * the last valid size and prevents confirmation. */
 typedef struct wsap_font_picker {
-    wui_tk_widget widget;
-    wsap_ide *ide;
     wui_tk_input *input;
     float size;
-    int maximum;
     bool valid;
 } wsap_font_picker;
 
 /* Adds a size field to the current font picker. The parent owns the result.
  * Returns NULL on allocation failure. */
 wsap_font_picker *wsap_font_picker_new(wui_tk_widget *parent, wsap_ide *ide, float size);
+
+/* Copies the selected family for the pixel preview. Pass NULL when the
+ * search has no matches. */
+void wsap_font_picker_select(wsap_font_picker *picker, const char *family);
 
 /* Focuses the size field and selects its contents. Accepts NULL. */
 void wsap_font_picker_focus(wsap_font_picker *picker);

@@ -3482,6 +3482,11 @@ static bool picker_has_preview(wsap_modal_kind kind)
 
 static void update_picker_preview(wsap_ide *ide, wsap_modal_extra *ex, size_t visible)
 {
+    if (ex && ex->font_picker) {
+        const char *family = ide->picker_selected < visible ? ide->picker_items[ide->picker_selected].payload : NULL;
+        wsap_font_picker_select(ex->font_picker, family);
+        return;
+    }
     if (!ex || !ide->settings.finder_preview || !ex->symbol_preview) return;
     if (ide->picker_selected >= visible || ide->picker_items[ide->picker_selected].create) {
         wsap_symbol_preview_update(ex->symbol_preview, NULL);
@@ -4881,8 +4886,6 @@ void wsap_modals_close(wsap_ide *ide)
     if (save_as_prompt) wsap_ide_cancel_save_as(ide);
 }
 
-static void picker_list_scroll_to_selected(wsap_picker_list *pl);
-
 void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
 {
     if (!ide) return;
@@ -4915,8 +4918,8 @@ void wsap_modals_move_selection(wsap_ide *ide, int delta, int edge)
     wsap_modal_extra *ex = modal_extra_get(ide);
     if (ide->picker_selected != prev) update_picker_preview(ide, ex, visible);
     if (ex && ex->picker_list) {
-        picker_list_scroll_to_selected(ex->picker_list);
         if (ide->picker_selected != prev || delta != 0 || edge != 0) {
+            ex->picker_list->ensure_selected_visible = true;
             wui_tk_widget_invalidate_flags(&ex->picker_list->widget,
                                            WUI_TK_WIDGET_INVALIDATE_PAINT);
             if (ide->window) wui_tk_yasl_window_redraw(ide->window);
@@ -5956,12 +5959,6 @@ static void picker_list_layout(wui_tk_widget *widget, wui_tk_rect2f bounds)
     picker_list_sync_scroll(pl, bounds, modal_visible_count(pl->ide), wsap_picker_row_height(pl->ide));
 }
 
-static void picker_list_scroll_to_selected(wsap_picker_list *pl)
-{
-    pl->ensure_selected_visible = true;
-    picker_list_layout(&pl->widget, wui_tk_custom_bounds(&pl->widget));
-}
-
 static ptrdiff_t picker_list_row_at(const wsap_picker_list *pl, wui_tk_vec2f pos)
 {
     if (!pl || !pl->ide || pl->ide->modal_kind == WSAP_MODAL_NONE) return -1;
@@ -6487,10 +6484,10 @@ static void ensure_picker_ui(wsap_ide *ide)
 
     modal_extra_clear_widgets(ex);
     wsap_ui_clear_children(ide->modal_list);
-    wui_tk_widget_set_class(ide->modal_list, "ide-pane-col");
+    font_setting setting = picker_font_setting(&ide->settings, ide->modal_kind);
+    wui_tk_widget_set_class(ide->modal_list, setting.size ? "ide-pane-col ide-font-options" : "ide-pane-col");
     wui_tk_widget_set_scroll_offset(ide->modal_list, wui_tk_vec2i_make(0, 0));
 
-    font_setting setting = picker_font_setting(&ide->settings, ide->modal_kind);
     if (setting.size) {
         ex->font_picker = wsap_font_picker_new(ide->modal_list, ide, *setting.size);
         if (ex->font_picker)
@@ -6659,11 +6656,11 @@ void wsap_modals_refresh(wsap_ide *ide)
         ex = modal_extra_get(ide);
         if (ex && ex->symbol_preview) {
             wui_tk_widget_set_hidden(ex->symbol_preview, !preview);
-            update_picker_preview(ide, ex, visible);
             if (ex->preview_button)
                 wui_tk_widget_set_class(wui_tk_button_widget(ex->preview_button),
                                         preview ? "ide-picker-toggle active" : "ide-picker-toggle");
         }
+        update_picker_preview(ide, ex, visible);
         if (ex && ex->edit_button) {
             wui_tk_widget *action = wui_tk_button_widget(ex->edit_button);
             wui_tk_widget_set_disabled(action, !visible);
@@ -6695,7 +6692,8 @@ void wsap_modals_refresh(wsap_ide *ide)
         if (ex && ex->picker_list) {
             wsap_picker_list *pl = ex->picker_list;
             pl->hovered = -1;
-            picker_list_scroll_to_selected(pl);
+            /* The preview can resize the list before the next paint. */
+            pl->ensure_selected_visible = true;
             wui_tk_widget_invalidate_flags(&pl->widget, WUI_TK_WIDGET_INVALIDATE_PAINT);
         }
         modal_show_overlay(ide);

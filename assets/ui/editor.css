@@ -267,8 +267,11 @@
 .ide-overlay.ide-search-picker.preview { width: 1050px; }
 .ide-overlay.ide-search-picker.compact { height: 172px; }
 .ide-search-picker .text-input, .ide-search-picker .text-input:focus { width: grow; height: 37px; min-width: 0; flex-shrink: 0; padding: 0 10px; background: transparent; border-radius: 0; border-width: 0; border-bottom-width: 1px; border-color: var(--picker-border); font-family: var(--buffer-family); font-size: 14px; }
+.ide-btn-compact.ide-align-font { color: var(--accent); font-size: 13px; }
+.ide-btn-compact.ide-align-font:focus-visible { border-color: var(--accent); background: var(--control-active-bg); }
 .ide-btn-accent.ide-font-apply { height: 26px; font-size: 13px; }
-.ide-font-picker { width: grow; min-width: 0; flex-shrink: 0; }
+.ide-font-options { min-height: 0; }
+.ide-font-picker { width: grow; min-width: 0; max-height: 60%; flex-shrink: 0; }
 .ide-font-picker .text-input, .ide-font-picker .text-input:focus { width: 88px; height: 30px; padding: 0 8px; background: var(--editor-bg); border-color: var(--picker-border); border-width: 1px; border-radius: 5px; font-size: 14px; }
 .ide-font-picker .text-input:focus { border-color: var(--accent); }
 .ide-search-modes { flex-direction: row; width: grow; align-items: center; padding: 3px 6px; gap: 3px; flex-shrink: 0; overflow-x: auto; overflow-y: clip; }
