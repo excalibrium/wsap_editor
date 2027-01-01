@@ -456,8 +456,11 @@ static void arm_poll(wsap_app_ctx *ctx, uint64_t due_ns)
 {
     if (ctx->poll_timer && ctx->poll_due_ns <= due_ns) return;
     uint64_t now = yasl_time_ns();
-    uint64_t timer = yasl_loop_add_timer(ctx->loop, due_ns > now ? due_ns - now : 0u,
-                                         on_poll_timer, ctx);
+    if (ctx->poll_timer && ctx->poll_due_ns <= now) return;
+    /* A new request after an idle interval is due now. Do not count the
+     * time before the request as a missed timer deadline. */
+    if (due_ns < now) due_ns = now;
+    uint64_t timer = yasl_loop_add_timer(ctx->loop, due_ns - now, on_poll_timer, ctx);
     if (!timer) return;
     if (ctx->poll_timer) yasl_loop_del_timer(ctx->loop, ctx->poll_timer);
     ctx->poll_timer = timer;
@@ -524,6 +527,8 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
         return 0u;
     }
     ctx->last_poll_ns = yasl_time_ns();
+    wui_tk_session_task task;
+    bool timed = wui_tk_session_task_begin(ctx->ide.timing_session, &task);
     bool dirty = wsap_ide_poll_io(&ctx->ide);
     uint64_t now_ms = ctx->ide.window ? wui_tk_yasl_window_frame_time_ms(ctx->ide.window) : 0u;
     if (ctx->ide.window) {
@@ -549,6 +554,10 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
     uint32_t wait_ms = sync_io_watches(ctx) ? wsap_ide_poll_delay_ms(&ctx->ide, now_ms)
                                             : WSAP_IDE_POLL_MS;
     uint64_t wait_ns = wait_ms * UINT64_C(1000000);
+    if (timed) {
+        wui_tk_session_task_end(ctx->ide.timing_session, &task,
+                                WUI_TK_SESSION_IO_POLL, ctx->poll_due_ns);
+    }
     ctx->poll_due_ns = yasl_time_ns() + wait_ns;
     return wait_ns;
 }
