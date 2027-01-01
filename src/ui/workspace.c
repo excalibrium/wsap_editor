@@ -2057,7 +2057,9 @@ static void add_inline_icon(wsap_ide *ide, wui_tk_widget *parent, wsap_icon_id i
     if (wsap_icon_cache_get(ide->icon_cache, id, color, size, &image)) {
         wsap_icon_add_widget(ide->icon_cache, parent, id, color, size, cls);
     } else if (fallback) {
-        wui_tk_label_new(parent, fallback);
+        wui_tk_label *marker = wui_tk_label_new(parent, fallback);
+        wui_tk_widget_set_class(wui_tk_label_widget(marker), "ide-inline-icon-fallback");
+        wui_tk_label_set_wrap(marker, WUI_TK_LABEL_CLIP);
     }
 }
 

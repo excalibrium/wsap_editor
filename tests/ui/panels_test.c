@@ -1148,7 +1148,7 @@ static void test_settings_nav_collapse_expand_and_state_cleanup(void)
     wsap_ide_destroy(&ide);
 }
 
-static void test_status_icons_after_theme_change(void)
+static void test_status_icons_after_theme_change(bool fallback)
 {
     wsap_ide ide;
     assert(wsap_ide_init(&ide, true));
@@ -1161,17 +1161,25 @@ static void test_status_icons_after_theme_change(void)
     wsap_ide_build_ui(&ide);
     assert(wui_tk_surface_set_root(&surface, ide.ui_root));
     assert(wsap_ide_open_new_file(&ide));
+    wsap_icon_cache *icons = ide.icon_cache;
+    if (fallback) ide.icon_cache = NULL;
     wsap_ide_apply_theme(&ide, "One Light");
+    ide.icon_cache = icons;
     wui_tk_surface_resize(&surface, wui_tk_vec2i_make(620, 380));
     int height = ide.statusbar->bounds.height;
     assert(height > 0 && height <= 32);
+    wui_tk_widget *marker = wui_tk_label_widget(ide.status_warnings)->prev_sibling;
+    assert(marker && marker->bounds.width > 0);
+    if (fallback) assert(widget_text_contains(marker, "W:"));
+    int marker_width = marker->bounds.width;
 
-    /* A long message in a narrow window must not wrap the branch vertically. */
+    /* A long message must leave the complete warning marker on one line. */
     memset(ide.last_status_msg, 'a', sizeof(ide.last_status_msg) - 1);
     ide.last_status_msg[sizeof(ide.last_status_msg) - 1] = 0;
     wsap_ide_update_statusbar(&ide);
     wui_tk_surface_prepare(&surface);
     assert(ide.statusbar->bounds.height == height);
+    assert(marker->bounds.width == marker_width);
     assert(strstr(wui_tk_widget_tooltip(ide.status_left), ide.last_status_msg));
     assert(!strcmp(wui_tk_label_text(ide.status_errors), "0"));
     assert(!strcmp(wui_tk_label_text(ide.status_warnings), "0"));
@@ -3043,7 +3051,8 @@ int main(void)
     test_outline_panel_selected_entry_expand_collapse(root);
     test_outline_rows(root);
     test_settings_nav_collapse_expand_and_state_cleanup();
-    test_status_icons_after_theme_change();
+    test_status_icons_after_theme_change(false);
+    test_status_icons_after_theme_change(true);
     test_settings_resize();
     test_settings_in_splits();
     test_settings_overlay_controls();
