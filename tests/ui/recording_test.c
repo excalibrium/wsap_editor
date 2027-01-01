@@ -152,8 +152,12 @@ static void test_save_retry(const char *root)
     palette(&ide, "dev::StopAndSavePerformanceRecording");
     assert(ide.prompt_kind == WSAP_PROMPT_SAVE_RECORDING);
     assert(!wui_tk_session_get_stats(ide.timing_session).recording);
+    wui_tk_input_set_text(ide.modal_input, "chosen.wui.json");
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_STOP_AND_SAVE_PERFORMANCE_RECORDING, NULL));
+    assert(!strcmp(wui_tk_input_text(ide.modal_input), "chosen.wui.json"));
     wsap_modals_close(&ide);
     check_controls(&ide, true);
+    assert(strstr(ide.last_status_msg, "Recording stopped"));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_START_PERFORMANCE_RECORDING, NULL));
     assert(!wui_tk_session_get_stats(ide.timing_session).recording);
     assert(wui_tk_session_get_stats(ide.timing_session).count == count);
@@ -166,8 +170,11 @@ static void test_save_retry(const char *root)
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_DISCARD_PERFORMANCE_RECORDING, NULL));
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_START_PERFORMANCE_RECORDING, NULL));
     assert(ide.modal_kind == WSAP_MODAL_NONE);
+    wsap_ide_request_quit(&ide);
+    assert(ide.quit_after_recording_save && !ide.quit_requested);
     finish(&ide);
     check_controls(&ide, true);
+    assert(!ide.quit_after_recording_save && !ide.quit_requested);
     assert(wui_tk_session_get_stats(ide.timing_session).count == count);
     FILE *fp = fopen(path, "rb");
     char data[16] = {0};
@@ -192,6 +199,14 @@ static void test_save_retry(const char *root)
     assert(wsap_modals_confirm(&ide, false));
     check_controls(&ide, false);
     check_trace(path);
+
+    /* A tiny ring forces eviction without relying on frame rate or input timing. */
+    assert(wui_tk_session_start(ide.timing_session, 1) == WUI_TK_OK);
+    assert(record_frame(&ide) == 1);
+    assert(wui_tk_session_get_stats(ide.timing_session).dropped > 0);
+    assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_STOP_AND_SAVE_PERFORMANCE_RECORDING, NULL));
+    wsap_modals_close(&ide);
+    assert(strstr(ide.last_status_msg, "Dropped"));
     destroy(&ide);
 }
 

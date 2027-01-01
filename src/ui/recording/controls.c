@@ -3,6 +3,7 @@
 #include "ui/recording/controls.h"
 #include "ui/modals.h"
 
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -88,9 +89,20 @@ static const char *recording_directory(void)
 
 void wsap_recording_request_save(wsap_ide *ide, bool quit_after_save)
 {
-    if (ide->recording_export || !wsap_recording_pending(ide)) return;
+    if (ide->recording_export || ide->prompt_kind == WSAP_PROMPT_SAVE_RECORDING ||
+        !wsap_recording_pending(ide)) return;
     wui_tk_session_stop(ide->timing_session);
     update_status(ide);
+    wui_tk_session_stats stats = wui_tk_session_get_stats(ide->timing_session);
+    char summary[128];
+    if (stats.dropped) {
+        snprintf(summary, sizeof(summary), "Recording stopped. Dropped %" PRIu64 " older %s.",
+                 stats.dropped, stats.dropped == 1 ? "event" : "events");
+    } else {
+        snprintf(summary, sizeof(summary), "Recording stopped. %zu %s ready to save.",
+                 stats.count, stats.count == 1 ? "event" : "events");
+    }
+    wsap_ide_show_toast(ide, summary, NULL);
     char name[64] = "session.wui.json";
     time_t now = time(NULL);
     struct tm local;
@@ -120,6 +132,7 @@ bool wsap_recording_save(wsap_ide *ide, const char *path)
     wui_tk_session_stats stats = wui_tk_session_get_stats(ide->timing_session);
     if (!stats.capacity || stats.recording || ide->recording_export) return false;
     if (!path || !*path) {
+        ide->quit_after_recording_save = false;
         wsap_ide_show_toast(ide, "Enter a new file path to save the recording", NULL);
         return false;
     }
@@ -136,7 +149,8 @@ bool wsap_recording_save(wsap_ide *ide, const char *path)
         free(job->path);
         free(job);
     }
-    wsap_ide_show_toast(ide, "Could not start the save. Click Save trace to retry.", NULL);
+    ide->quit_after_recording_save = false;
+    wsap_ide_show_toast(ide, "Could not start the save. Click the status button to retry.", NULL);
     return false;
 }
 
