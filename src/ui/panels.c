@@ -8861,8 +8861,8 @@ static void add_settings_fps_options(settings_view *view)
     static const fps_metric_item k_pipe_metrics[] = {
         { "CPU Compose", WSAP_FPS_METRIC_CPU_TIME },
         { "GPU Time", WSAP_FPS_METRIC_GPU_TIME },
-        { "Present Time", WSAP_FPS_METRIC_PRESENT_TIME },
-        { "Display Time", WSAP_FPS_METRIC_DISPLAY_TIME },
+        { "Present to Screen", WSAP_FPS_METRIC_PRESENT_TIME },
+        { "Refresh Interval", WSAP_FPS_METRIC_DISPLAY_TIME },
         { "Input to Present", WSAP_FPS_METRIC_INPUT_PRESENT },
         { "Input to Screen", WSAP_FPS_METRIC_INPUT_SCREEN },
     };

@@ -1319,17 +1319,6 @@ static void dev_overlay_draw_card(const wsap_ide *ide, wui_tk_canvas *canvas, wu
     wui_tk_canvas_stroke(canvas, card, 6, 1, border);
 }
 
-static void fps_note_input_event(wsap_ide *ide)
-{
-    if (!ide || !ide->show_fps) return;
-    if (ide->fps_input_await_present || ide->fps_input_await_screen) return;
-    uint64_t now_ns = wsap_clock_ns();
-    if (now_ns == 0u) return;
-    ide->fps_input_pending_ns = now_ns;
-    ide->fps_input_await_present = true;
-    ide->fps_input_await_screen = true;
-}
-
 static int cmp_float_asc(const void *a, const void *b)
 {
     float fa = *(const float *)a;
@@ -1355,6 +1344,23 @@ static float sample_proc_rss_mib(void)
 #endif
 }
 
+static const uint32_t timing_metrics =
+    WSAP_FPS_METRIC_DISPLAY_TIME | WSAP_FPS_METRIC_PRESENT_TIME |
+    WSAP_FPS_METRIC_INPUT_PRESENT | WSAP_FPS_METRIC_INPUT_SCREEN;
+
+static void refresh_fps_overlay(wsap_ide *ide)
+{
+    bool live = ide->show_fps && (ide->settings.fps_overlay_flags & timing_metrics);
+    wui_tk_session_set_live(ide->timing_session, live);
+    if (ide->dev_overlay_host) {
+        wui_tk_widget_invalidate_flags(ide->dev_overlay_host,
+                                       WUI_TK_WIDGET_INVALIDATE_PAINT);
+        if (ide->dev_overlay_host->impl.surface) {
+            wui_tk_surface_request_frame(ide->dev_overlay_host->impl.surface);
+        }
+    }
+}
+
 void wsap_ide_reset_frame_stats(wsap_ide *ide)
 {
     if (!ide) return;
@@ -1375,23 +1381,9 @@ void wsap_ide_reset_frame_stats(wsap_ide *ide)
     ide->fps_cpu_ms = 0.0f;
     ide->fps_gpu_ms = 0.0f;
     ide->fps_gpu_valid = false;
-    ide->fps_display_ms = 0.0f;
-    ide->fps_present_ms = 0.0f;
-    ide->fps_input_pending_ns = 0u;
-    ide->fps_input_await_present = false;
-    ide->fps_input_await_screen = false;
-    ide->fps_input_present_ms = 0.0f;
-    ide->fps_input_present_valid = false;
-    ide->fps_input_screen_ms = 0.0f;
-    ide->fps_input_screen_valid = false;
+    wui_tk_session_set_live(ide->timing_session, false);
     ide->debug_stats_reset = false;
-    if (ide->dev_overlay_host) {
-        wui_tk_widget_invalidate_flags(ide->dev_overlay_host,
-                                       WUI_TK_WIDGET_INVALIDATE_PAINT);
-        if (ide->dev_overlay_host->impl.surface) {
-            wui_tk_surface_request_frame(ide->dev_overlay_host->impl.surface);
-        }
-    }
+    refresh_fps_overlay(ide);
 }
 
 void wsap_ide_apply_fps_overlay_settings(wsap_ide *ide)
@@ -1402,13 +1394,7 @@ void wsap_ide_apply_fps_overlay_settings(wsap_ide *ide)
     if (ide->show_fps && ide->fps_reset_ns == 0u) {
         ide->fps_reset_ns = wsap_clock_ns();
     }
-    if (ide->dev_overlay_host) {
-        wui_tk_widget_invalidate_flags(ide->dev_overlay_host,
-                                       WUI_TK_WIDGET_INVALIDATE_PAINT);
-        if (ide->dev_overlay_host->impl.surface) {
-            wui_tk_surface_request_frame(ide->dev_overlay_host->impl.surface);
-        }
-    }
+    refresh_fps_overlay(ide);
 }
 
 static void dev_overlay_draw_sparkline(const wsap_ide *ide, wui_tk_canvas *canvas,
@@ -1520,41 +1506,37 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
             lines[nlines].weight = 400u;
             nlines++;
         }
-        if ((flags & WSAP_FPS_METRIC_DISPLAY_TIME) != 0u) {
-            snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                     "display  %.2f ms", (double)ide->fps_display_ms);
-            lines[nlines].col = fg;
-            lines[nlines].weight = 400u;
-            nlines++;
-        }
-        if ((flags & WSAP_FPS_METRIC_PRESENT_TIME) != 0u) {
-            snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                     "present  %.2f ms", (double)ide->fps_present_ms);
-            lines[nlines].col = fg;
-            lines[nlines].weight = 400u;
-            nlines++;
-        }
-        if ((flags & WSAP_FPS_METRIC_INPUT_PRESENT) != 0u) {
-            if (ide->fps_input_present_valid) {
-                snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                         "input->present  %.2f ms", (double)ide->fps_input_present_ms);
-            } else {
-                snprintf(lines[nlines].text, sizeof(lines[nlines].text), "input->present  n/a");
+        if (flags & timing_metrics) {
+            wui_tk_session_timing timing = wui_tk_session_get_timing(ide->timing_session);
+            const struct {
+                uint32_t metric;
+                const char *label;
+                uint64_t ns;
+                bool valid;
+                bool estimated;
+            } samples[] = {
+                { WSAP_FPS_METRIC_DISPLAY_TIME, "refresh", timing.refresh_ns,
+                  timing.refresh_ns != 0, false },
+                { WSAP_FPS_METRIC_PRESENT_TIME, "present->screen", timing.present_to_screen_ns,
+                  timing.has_present_screen, timing.present_screen_estimated },
+                { WSAP_FPS_METRIC_INPUT_PRESENT, "input->present", timing.input_to_present_ns,
+                  timing.has_input_present, false },
+                { WSAP_FPS_METRIC_INPUT_SCREEN, "input->screen", timing.input_to_screen_ns,
+                  timing.has_input_screen, timing.input_screen_estimated },
+            };
+            for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+                if (!(flags & samples[i].metric)) continue;
+                hud_line *line = &lines[nlines++];
+                if (samples[i].valid) {
+                    snprintf(line->text, sizeof(line->text), "%s  %s%.2f ms",
+                             samples[i].label, samples[i].estimated ? "~" : "",
+                             (double)samples[i].ns / 1000000.0);
+                } else {
+                    snprintf(line->text, sizeof(line->text), "%s  n/a", samples[i].label);
+                }
+                line->col = samples[i].valid ? fg : muted;
+                line->weight = 400u;
             }
-            lines[nlines].col = ide->fps_input_present_valid ? fg : muted;
-            lines[nlines].weight = 400u;
-            nlines++;
-        }
-        if ((flags & WSAP_FPS_METRIC_INPUT_SCREEN) != 0u) {
-            if (ide->fps_input_screen_valid) {
-                snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                         "input->screen  %.2f ms", (double)ide->fps_input_screen_ms);
-            } else {
-                snprintf(lines[nlines].text, sizeof(lines[nlines].text), "input->screen  n/a");
-            }
-            lines[nlines].col = ide->fps_input_screen_valid ? fg : muted;
-            lines[nlines].weight = 400u;
-            nlines++;
         }
         if ((flags & WSAP_FPS_METRIC_FRAME_COUNT) != 0u) {
             snprintf(lines[nlines].text, sizeof(lines[nlines].text),
@@ -1729,13 +1711,6 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ms, bool gpu)
         ide->fps_reset_ns = now_ns;
     }
     ide->fps_total_frames++;
-    if (ide->fps_display_ms <= 0.0f &&
-        ide->fps_last_frame_ms > 0u && now_ms > ide->fps_last_frame_ms) {
-        uint64_t dms = now_ms - ide->fps_last_frame_ms;
-        if (dms > 0u && dms < 2000u) {
-            ide->fps_display_ms = (float)dms;
-        }
-    }
     float dt_ms = 0.0f;
     if (ide->fps_last_frame_ns > 0u && now_ns > ide->fps_last_frame_ns) {
         uint64_t dns = now_ns - ide->fps_last_frame_ns;
@@ -10890,7 +10865,6 @@ static bool root_key_capture_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev
         return false;
     }
     const wui_tk_key_event *k = &ev->data.key;
-    fps_note_input_event(ide);
     if (k->key == WUI_TK_UI_KEY_ESCAPE && cancel_sash_drag(wui_tk_widget_surface(widget)))
         return true;
     if (wsap_dnd_is_tracking(ide->dnd) && k->key == WUI_TK_UI_KEY_ESCAPE) {
@@ -11018,7 +10992,6 @@ static bool root_event_cb(wui_tk_widget *widget, const wui_tk_ui_event *ev, void
     wsap_ide *ide = ud;
     if (!ide || !ev) return false;
     if (ev->kind == WUI_TK_EVENT_POINTER) {
-        fps_note_input_event(ide);
         const wui_tk_pointer_event *p = &ev->data.pointer;
         if (p->kind == WUI_TK_POINTER_PRESS &&
             (p->button == WUI_TK_POINTER_BUTTON_EXTRA_1 || p->button == WUI_TK_POINTER_BUTTON_EXTRA_2) &&

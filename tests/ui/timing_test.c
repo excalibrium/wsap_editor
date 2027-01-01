@@ -1,0 +1,132 @@
+#define _POSIX_C_SOURCE 200809L
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <wui_tk/session_spi.h>
+
+#include "ui/workspace.h"
+#include "../test_support.h"
+
+static void check_line(wui_tk_surface *surface, const char *label, const char *value)
+{
+    wui_tk_scene scene = {0};
+    wui_tk_surface_prepare(surface);
+    assert(wui_tk_surface_build_scene(surface, &scene) == WUI_TK_OK);
+    char expected[96];
+    int len = snprintf(expected, sizeof(expected), "%s  %s", label, value);
+    assert(len > 0 && (size_t)len < sizeof(expected));
+    bool found = false;
+    for (uint32_t i = 0; i < scene.op_count; ++i) {
+        const wui_tk_scene_op *op = &scene.ops[i];
+        wui_tk_str text = wui_tk_scene_op_text(&scene, op);
+        if (text.data && text.len == (size_t)len && !memcmp(text.data, expected, text.len)) {
+            found = true;
+            break;
+        }
+    }
+    wui_tk_scene_destroy(&scene);
+    if (!found) fprintf(stderr, "Missing overlay line '%s'\n", expected);
+    assert(found);
+}
+
+static void sample(wui_tk_session_track *track, bool tracked, bool estimated)
+{
+    wui_tk_session_input input;
+    assert(wui_tk_session_input_begin(track, &input));
+    wui_tk_session_note_redraw(track);
+    wui_tk_session_input_end(track, &input, WUI_TK_SESSION_POINTER_PRESS);
+    wui_tk_session *s = wui_tk_session_track_begin(track);
+    assert(s);
+    const wui_tk_host_observer *o = wui_tk_session_observer(s);
+    uint64_t token = tracked ? o->begin_present(o->userdata) : 0;
+    wui_tk_session_frame_end(s, true);
+    if (tracked) {
+        uint64_t shown = wui_tk_time_now_ns() + WUI_TK_MS_TO_NS(2100);
+        o->on_presented(o->userdata, &(wui_tk_host_presentation){
+            .token = token, .presented_ns = shown, .received_ns = shown + WUI_TK_MS_TO_NS(400),
+            .refresh_ns = 8333333u,
+            .flags = estimated ? WUI_TK_HOST_PRESENT_ESTIMATED : 0,
+        });
+    }
+}
+
+static void test_timing_overlay(void)
+{
+    wsap_ide ide;
+    assert(wsap_ide_init(&ide, false));
+    wui_tk_session *s = wui_tk_session_create();
+    assert(s);
+    ide.timing_session = s;
+    ide.settings.show_fps_overlay = true;
+    ide.settings.fps_overlay_flags = WSAP_FPS_METRIC_INPUT_PRESENT | WSAP_FPS_METRIC_INPUT_SCREEN |
+                                     WSAP_FPS_METRIC_PRESENT_TIME | WSAP_FPS_METRIC_DISPLAY_TIME;
+    wsap_ide_apply_fps_overlay_settings(&ide);
+    wsap_ide_build_ui(&ide);
+    wui_tk_css_sheet sheet = {0};
+    wui_tk_surface surface;
+    assert(wsap_theme_build_css(ide.theme, "sans-serif", 14, &sheet));
+    wui_tk_surface_init(&surface, NULL, NULL);
+    wui_tk_surface_set_sheet(&surface, &sheet);
+    assert(wui_tk_surface_set_root(&surface, ide.ui_root));
+    assert(ide.dev_overlay_host);
+    wui_tk_surface_add_overlay(&surface, ide.dev_overlay_host);
+    wui_tk_surface_resize(&surface, (wui_tk_vec2i){1280, 800});
+    wsap_ide_record_frame_time(&ide, 100u, false);
+    wsap_ide_record_frame_time(&ide, 1600u, false);
+    check_line(&surface, "refresh", "n/a");
+    check_line(&surface, "present->screen", "n/a");
+    check_line(&surface, "input->screen", "n/a");
+
+    wui_tk_session_track track;
+    wui_tk_session_attach(&track, wui_tk_session_observer(s));
+    sample(&track, false, false);
+    wsap_ide_record_frame_time(&ide, 2000u, false);
+    wsap_ide_apply_fps_overlay_settings(&ide);
+    assert(wui_tk_session_get_timing(s).has_input_present);
+    check_line(&surface, "input->screen", "n/a");
+    assert(wui_tk_session_start(s, 128u) == WUI_TK_OK);
+    for (int i = 0; i < 2; ++i) {
+        bool estimated = i != 0;
+        sample(&track, true, estimated);
+        wsap_ide_apply_fps_overlay_settings(&ide);
+        wui_tk_session_timing timing = wui_tk_session_get_timing(s);
+        assert(timing.has_input_screen && timing.input_to_screen_ns >= WUI_TK_MS_TO_NS(2100));
+        assert(timing.input_screen_estimated == estimated);
+        char expected[64];
+        snprintf(expected, sizeof(expected), "%s%.2f ms", estimated ? "~" : "",
+                 (double)timing.input_to_screen_ns / 1e6);
+        check_line(&surface, "input->screen", expected);
+        check_line(&surface, "refresh", "8.33 ms");
+    }
+    wsap_ide_reset_frame_stats(&ide);
+    check_line(&surface, "input->present", "n/a");
+    check_line(&surface, "input->screen", "n/a");
+    ide.settings.show_fps_overlay = false;
+    wsap_ide_apply_fps_overlay_settings(&ide);
+    size_t before = wui_tk_session_get_stats(s).count;
+    sample(&track, true, false);
+    assert(!wui_tk_session_get_timing(s).has_input_screen);
+    assert(wui_tk_session_get_stats(s).count > before);
+    ide.settings.show_fps_overlay = true;
+    wsap_ide_apply_fps_overlay_settings(&ide);
+    check_line(&surface, "input->screen", "n/a");
+    assert(wui_tk_surface_finish(&surface));
+    wui_tk_css_sheet_destroy(&sheet);
+    wsap_ide_destroy(&ide);
+    wui_tk_session_destroy(s);
+}
+
+int main(void)
+{
+    char root[PATH_MAX];
+    test_temp_dir_create(root, sizeof(root), "timing");
+    test_env_isolate(root);
+    test_timing_overlay();
+    test_temp_dir_remove(root);
+    return 0;
+}

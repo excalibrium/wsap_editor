@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,27 +24,8 @@
 #include "ui/dnd.h"
 #include "ui/modals.h"
 #include "ui/panels.h"
+#include "ui/recording/controls.h"
 #include "ui/workspace.h"
-
-#define WSAP_PRESENT_RING_SIZE 16u
-
-typedef struct wsap_present_slot {
-    _Atomic uint64_t token;
-    _Atomic uint64_t begin_ns;
-    _Atomic uint64_t input_ns;
-} wsap_present_slot;
-
-typedef struct wsap_present_telemetry {
-    wsap_present_slot ring[WSAP_PRESENT_RING_SIZE];
-    _Atomic uint64_t next_token;
-    _Atomic uint64_t last_key_ns;
-    _Atomic uint64_t last_present_screen_ns;
-    _Atomic uint64_t last_input_present_ns;
-    _Atomic uint64_t last_input_screen_ns;
-    _Atomic uint32_t last_refresh_ns;
-    _Atomic uint32_t last_flags;
-    _Atomic bool enabled;
-} wsap_present_telemetry;
 
 /* Loop watch for one descriptor of wsap_ide_poll_fds(). */
 typedef struct wsap_io_watch {
@@ -61,7 +41,6 @@ typedef struct wsap_app_ctx {
     wui_tk_yasl_config host_cfg;
     wui_tk_font_session *fonts;
     struct wsap_window_render *windows;
-    wsap_present_telemetry telemetry;
     uint64_t poll_timer;
     uint64_t poll_due_ns;
     uint64_t last_poll_ns;
@@ -138,68 +117,6 @@ static void copy_damage(uint32_t *dst, const uint32_t *src, wui_tk_vec2i size,
             size_t at = (size_t)y * (size_t)size.x + (size_t)r.x;
             memcpy(dst + at, src + at, (size_t)r.width * sizeof(*dst));
         }
-    }
-}
-
-static void obs_on_key_input(void *ud)
-{
-    wsap_app_ctx *ctx = ud;
-    if (!ctx || !atomic_load_explicit(&ctx->telemetry.enabled, memory_order_relaxed)) {
-        return;
-    }
-    atomic_store_explicit(&ctx->telemetry.last_key_ns, wui_tk_time_now_ns(),
-                          memory_order_release);
-}
-
-static uint64_t obs_begin_present(void *ud)
-{
-    wsap_app_ctx *ctx = ud;
-    if (!ctx || !atomic_load_explicit(&ctx->telemetry.enabled, memory_order_relaxed)) {
-        return 0u;
-    }
-    uint64_t tok = atomic_fetch_add_explicit(&ctx->telemetry.next_token, 1u,
-                                             memory_order_relaxed) + 1u;
-    uint64_t now = wui_tk_time_now_ns();
-    uint64_t in = atomic_exchange_explicit(&ctx->telemetry.last_key_ns, 0u,
-                                           memory_order_acq_rel);
-    wsap_present_slot *slot = &ctx->telemetry.ring[tok % WSAP_PRESENT_RING_SIZE];
-    atomic_store_explicit(&slot->begin_ns, now, memory_order_relaxed);
-    atomic_store_explicit(&slot->input_ns, in, memory_order_relaxed);
-    atomic_store_explicit(&slot->token, tok, memory_order_release);
-    if (in > 0u && now >= in) {
-        atomic_store_explicit(&ctx->telemetry.last_input_present_ns, now - in,
-                              memory_order_release);
-    }
-    return tok;
-}
-
-static void obs_on_presented(void *ud, const wui_tk_host_presentation *info)
-{
-    wsap_app_ctx *ctx = ud;
-    if (!ctx || !info || info->discarded || info->presented_ns == 0u) {
-        return;
-    }
-    if (info->refresh_ns > 0u) {
-        atomic_store_explicit(&ctx->telemetry.last_refresh_ns, info->refresh_ns,
-                              memory_order_relaxed);
-    }
-    atomic_store_explicit(&ctx->telemetry.last_flags, info->flags, memory_order_relaxed);
-    if (info->token == 0u) {
-        return;
-    }
-    wsap_present_slot *slot = &ctx->telemetry.ring[info->token % WSAP_PRESENT_RING_SIZE];
-    if (atomic_load_explicit(&slot->token, memory_order_acquire) != info->token) {
-        return;
-    }
-    uint64_t begin = atomic_load_explicit(&slot->begin_ns, memory_order_relaxed);
-    uint64_t in = atomic_load_explicit(&slot->input_ns, memory_order_relaxed);
-    if (begin > 0u && info->presented_ns >= begin) {
-        atomic_store_explicit(&ctx->telemetry.last_present_screen_ns,
-                              info->presented_ns - begin, memory_order_release);
-    }
-    if (in > 0u && info->presented_ns >= in) {
-        atomic_store_explicit(&ctx->telemetry.last_input_screen_ns,
-                              info->presented_ns - in, memory_order_release);
     }
 }
 
@@ -332,39 +249,11 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
     wsap_window_render *render = ud;
     wsap_app_ctx *ctx = render->app;
     bool workspace = w == ctx->ide.window;
-    bool track_fps = workspace && ctx->ide.show_fps;
-    if (workspace) atomic_store_explicit(&ctx->telemetry.enabled, track_fps, memory_order_release);
-    if (workspace && (ctx->ide.debug_stats_reset || (track_fps && ctx->ide.fps_total_frames == 0u))) {
-        atomic_store_explicit(&ctx->telemetry.last_key_ns, 0u, memory_order_relaxed);
-        atomic_store_explicit(&ctx->telemetry.last_input_present_ns, 0u, memory_order_relaxed);
-        atomic_store_explicit(&ctx->telemetry.last_input_screen_ns, 0u, memory_order_relaxed);
-        atomic_store_explicit(&ctx->telemetry.last_present_screen_ns, 0u, memory_order_relaxed);
-        atomic_store_explicit(&ctx->telemetry.last_refresh_ns, 0u, memory_order_relaxed);
-    }
-    if (track_fps) {
-        uint64_t obs_ip = atomic_load_explicit(&ctx->telemetry.last_input_present_ns,
-                                               memory_order_acquire);
-        uint64_t obs_is = atomic_load_explicit(&ctx->telemetry.last_input_screen_ns,
-                                               memory_order_acquire);
-        uint64_t obs_ps = atomic_load_explicit(&ctx->telemetry.last_present_screen_ns,
-                                               memory_order_acquire);
-        uint32_t obs_ref = atomic_load_explicit(&ctx->telemetry.last_refresh_ns,
-                                                memory_order_relaxed);
-        if (obs_ip > 0u) {
-            ctx->ide.fps_input_present_ms = (float)obs_ip / 1000000.0f;
-            ctx->ide.fps_input_present_valid = true;
-        }
-        if (obs_is > 0u) {
-            ctx->ide.fps_input_screen_ms = (float)obs_is / 1000000.0f;
-            ctx->ide.fps_input_screen_valid = true;
-        }
-        if (obs_ps > 0u) {
-            ctx->ide.fps_present_ms = (float)obs_ps / 1000000.0f;
-        }
-        if (obs_ref > 0u) {
-            ctx->ide.fps_display_ms = (float)obs_ref / 1000000.0f;
-        }
+    yasl_surface *main_surface = wui_tk_yasl_window_surface(w);
+    bool main_surf = frame->surface == main_surface;
+    bool track_fps = workspace && main_surf && ctx->ide.show_fps;
 #ifdef WUI_TK_HAS_GPU_DURATION_NS
+    if (track_fps && (ctx->ide.settings.fps_overlay_flags & WSAP_FPS_METRIC_GPU_TIME)) {
         if (render->renderer) {
             uint64_t gpu_ns = wui_tk_gpu_last_gpu_duration_ns(wui_tk_renderer_gpu(render->renderer));
             if (gpu_ns > 0u) {
@@ -372,19 +261,11 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
                 ctx->ide.fps_gpu_valid = true;
             }
         }
+    }
 #endif
-    }
     uint64_t t_start_ns = track_fps ? wui_tk_time_now_ns() : 0u;
-    if (track_fps && ctx->ide.fps_input_await_screen && !ctx->ide.fps_input_await_present &&
-        t_start_ns > ctx->ide.fps_input_pending_ns) {
-        ctx->ide.fps_input_screen_ms = (float)(t_start_ns - ctx->ide.fps_input_pending_ns) / 1000000.0f;
-        ctx->ide.fps_input_screen_valid = true;
-        ctx->ide.fps_input_await_screen = false;
-    }
     uint64_t now_ms = wui_tk_yasl_window_frame_time_ms(w);
     if (workspace) wsap_ide_tick_dock_anims(&ctx->ide, now_ms);
-    yasl_surface *main_surface = wui_tk_yasl_window_surface(w);
-    bool main_surf = frame->surface == main_surface;
     struct yasl_surface_info info = { 0 };
     if (workspace && main_surf) {
         info = yasl_surface_get_info(main_surface);
@@ -521,23 +402,13 @@ static void compose_frame(wui_tk_yasl_window *w, wui_tk_yasl_frame *frame, void 
             wui_tk_damage_add_all(&dmg);
         }
     }
-    if (workspace && main_surf && (presented || ctx->ide.debug_stats_reset)) {
-        wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
-    }
-    uint64_t t_pres0 = track_fps ? wui_tk_time_now_ns() : 0u;
-    wui_tk_yasl_window_present(w, frame, &dmg, presented);
     if (track_fps) {
-        uint64_t t_pres1 = wui_tk_time_now_ns();
-        if (t_pres0 >= t_start_ns) ctx->ide.fps_cpu_ms = (float)(t_pres0 - t_start_ns) / 1000000.0f;
-        if (atomic_load_explicit(&ctx->telemetry.last_present_screen_ns, memory_order_relaxed) == 0u &&
-            t_pres1 >= t_pres0) {
-            ctx->ide.fps_present_ms = (float)(t_pres1 - t_pres0) / 1000000.0f;
-        }
-        if (ctx->ide.fps_input_await_present && t_pres1 >= ctx->ide.fps_input_pending_ns) {
-            ctx->ide.fps_input_present_ms = (float)(t_pres1 - ctx->ide.fps_input_pending_ns) / 1000000.0f;
-            ctx->ide.fps_input_present_valid = true;
-            ctx->ide.fps_input_await_present = false;
-        }
+        uint64_t elapsed = wui_tk_time_now_ns() - t_start_ns;
+        ctx->ide.fps_cpu_ms = (float)elapsed / 1000000.0f;
+    }
+    bool submitted = wui_tk_yasl_window_present(w, frame, &dmg, presented);
+    if (workspace && main_surf && (submitted || ctx->ide.debug_stats_reset)) {
+        wsap_ide_record_frame_time(&ctx->ide, now_ms, use_gpu);
     }
     wui_tk_yasl_ui_frame_done(w, frame, now_ms);
 }
@@ -697,7 +568,8 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
 static bool host_quit_req_cb(void *ud)
 {
     wsap_app_ctx *ctx = ud;
-    if (!ctx->ide.quit_requested && wsap_ide_has_dirty_tabs(&ctx->ide)) {
+    if (!ctx->ide.quit_requested &&
+        (wsap_ide_has_dirty_tabs(&ctx->ide) || wsap_recording_pending(&ctx->ide))) {
         wsap_ide_request_quit(&ctx->ide);
         return false;
     }
@@ -812,13 +684,6 @@ int wsap_app_run(int argc, char **argv)
         .ud = &ctx,
     };
     wui_tk_yasl_host_init(&ctx.host, ctx.loop, &ctx.host_cfg, &hooks);
-    wui_tk_host_observer obs = {
-        .on_key_input = obs_on_key_input,
-        .begin_present = obs_begin_present,
-        .on_presented = obs_on_presented,
-        .userdata = &ctx,
-    };
-    wui_tk_yasl_host_set_observer(&ctx.host, &obs);
     /* Keep the host keymap empty so wsap_editor's Zed-compatible keymap owns all shortcuts. */
     wui_tk_keymap_init(&ctx.host.keymap);
     ctx.host.keymap_loaded = true;
@@ -827,10 +692,17 @@ int wsap_app_run(int argc, char **argv)
     }
 
     int rc = 1;
+    wui_tk_session *timing = NULL;
     bool initialized = wsap_ide_init(&ctx.ide, false);
     if (!initialized) {
         fprintf(stderr, "wsap_editor: failed to initialize IDE state\n");
         goto cleanup;
+    }
+    timing = wui_tk_session_create();
+    wui_tk_yasl_host_set_observer(&ctx.host, wui_tk_session_observer(timing));
+    if (ctx.host.observer) {
+        ctx.ide.timing_session = timing;
+        wsap_ide_apply_fps_overlay_settings(&ctx.ide);
     }
     ctx.ide.loop = ctx.loop;
     ctx.ide.host = &ctx.host;
@@ -957,6 +829,7 @@ cleanup:
         ctx.ide.window = NULL;
         wsap_ide_destroy(&ctx.ide);
     }
+    wui_tk_session_destroy(timing);
     wui_tk_font_done_session(ctx.fonts);
     yasl_loop_destroy(ctx.loop);
     return rc;

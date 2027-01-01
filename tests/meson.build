@@ -120,6 +120,7 @@ ui_test_src = files(
     'ui/terminal_links_test.c',
     'ui/terminal_scale_test.c',
     'ui/theme_test.c',
+    'ui/timing_test.c',
     'ui/viewer_scale_test.c',
 )
 

@@ -546,15 +546,6 @@ typedef struct wsap_ide {
     float fps_cpu_ms;
     float fps_gpu_ms;
     bool fps_gpu_valid;
-    float fps_display_ms;
-    float fps_present_ms;
-    uint64_t fps_input_pending_ns;
-    bool fps_input_await_present;
-    bool fps_input_await_screen;
-    float fps_input_present_ms;
-    bool fps_input_present_valid;
-    float fps_input_screen_ms;
-    bool fps_input_screen_valid;
     uint32_t fps_scene_ops;
     uint32_t fps_damage_rects;
     int32_t fps_viewport_w;
