@@ -271,24 +271,33 @@ Configure language servers through "Settings → Language & Tools → Language S
 
 | Setting or file | Default, range, or path |
 |---|---|
-| UI font size | 16 px (8–36 px) |
-| Buffer font size | 15 px (8–48 px) |
-| Terminal font size | 14 px (8–48 px) |
+| UI font size | 16 px (8–36 px or 6–27 pt) |
+| Buffer font size | 15 px (8–48 px or 6–36 pt) |
+| Terminal font size | 14 px (8–48 px or 6–36 pt) |
 | VSync | Enabled (synchronizes frames with the display refresh rate) |
 | Settings file | `$XDG_CONFIG_HOME/wsap_editor/settings.json` (defaults to `~/.config/wsap_editor/settings.json`) |
 | User keymap file | `$XDG_CONFIG_HOME/wsap_editor/keymap.json` (defaults to `~/.config/wsap_editor/keymap.json`) |
 
-In "Settings → Appearance → Fonts", click the size to enter a decimal value, or click the font name to search installed families. Press `Tab` from the search field to edit the size. The up and down arrows change the selected family. The sample below each name uses the size you entered.
+In "Settings → Appearance → Fonts", click a size to edit it or a font name to search installed families. Press `Tab` from the search field to edit the size. The arrow keys move up and down the family list. Each family shows a sample at the draft size.
 
-The picker multiplies the font size by the window's display scale. When the result falls between device pixels, the popup compares the selected font at your size and at the nearest whole device pixel size within range. The samples use the same magnification. Each grid square represents one source pixel. Alignment refers to the font's em size. Individual strokes can still have antialiased edges.
+Choose `px` (logical pixels) or `pt` (points) separately for each font. Switching units keeps the text the same size. For example, `10 px` becomes `7.5 pt`. Type `10 pt` to change the size to ten points. A bare number uses the selected unit. The `+` and `−` buttons and zoom shortcuts step in that unit. Reset restores the default size and keeps the unit.
 
-| Display scale | `10.25 px` in device pixels | Suggested size | Result in device pixels |
-|---|---:|---:|---:|
-| 100% | 10.25 | 10 px | 10 |
-| 125% | 12.8125 | 10.4 px | 13 |
-| 200% | 20.5 | 10.5 px | 21 |
+The editor converts points at 96 logical pixels per inch, then multiplies the logical size by the window's display scale. When the result falls between device pixels, the picker compares your size with the nearest whole device pixel size in range. Both samples use the same magnification. Each grid square represents one source pixel. Alignment applies to the font's em size. Individual strokes can still have antialiased edges.
 
-At an exact half pixel, the picker suggests the larger size when both choices fit. Click "Use 10.5 px" at 200% to try the suggestion, or leave your entry unchanged. Click "Apply", press `Enter` in either field, or click a family to apply the size and family together. Press `Escape` or click "Cancel" to discard the draft. Click "Save Settings" to keep changes across launches. The terminal uses whole point sizes for its cell grid, so cell spacing can differ from the sample.
+| Entry | Display scale | Device pixels | Suggested size | Device pixels after alignment |
+|---|---:|---:|---:|---:|
+| 10 pt | 100% | 13⅓ | 9.75 pt | 13 |
+| 10 pt | 150% | 20 | Already aligned | 20 |
+| 10 pt | 200% | 26⅔ | 10.125 pt | 27 |
+| 10.25 px | 100% | 10.25 | 10 px | 10 |
+| 10.25 px | 125% | 12.8125 | 10.4 px | 13 |
+| 10.25 px | 200% | 20.5 | 10.5 px | 21 |
+
+At an exact half pixel, the picker suggests the larger size when both choices fit. Click the suggestion or press `Tab` and `Enter` from the size field to try it. The picker keeps your original size unless you select the suggestion. The terminal uses whole points for its cell grid, so cell spacing can differ from the sample.
+
+Click "Apply", press `Enter` in either field, or click a family to apply the family, size, and unit together. Press `Escape` or click "Cancel" to discard the draft. Click "Save Settings" to keep changes across launches.
+
+In `settings.json`, numeric sizes keep their original meaning in logical pixels. The editor also accepts strings with a unit, such as `"10 pt"` and `"10.25 px"`. It saves pixel sizes as numbers and point sizes as strings. Named profiles keep the UI and buffer units.
 
 To change VSync, toggle "Settings → Appearance → VSync", save settings, and relaunch, or override per launch with `--vsync` and `--no-vsync`.
 
