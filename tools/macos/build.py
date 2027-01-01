@@ -206,6 +206,7 @@ def _package(work, build):
     for notice in (ROOT / "subprojects/wui_tk/LICENSES").iterdir():
         shutil.copy(notice, resources / "licenses/wui_tk" / notice.name)
     shutil.copy(ROOT / "tools/macos/README.txt", folder)
+    shutil.copy(ROOT / "subprojects/wui_tk/tools/session/viewer.html", folder)
 
     # "-" is an ad-hoc signature, which needs no certificate.
     identity = os.environ.get("MACOS_SIGN_IDENTITY", "-")

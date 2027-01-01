@@ -139,6 +139,7 @@ def _package(work, prefix, build, revision):
             z.write(redist / dll, f"{folder}/{dll}")
         z.write(ROOT / "assets/wsap_editor.svg", f"{folder}/wsap_editor.svg")
         z.write(ROOT / "tools/windows/README.txt", f"{folder}/README.txt")
+        z.write(ROOT / "subprojects/wui_tk/tools/session/viewer.html", f"{folder}/viewer.html")
         z.writestr(f"{folder}/SOURCES.txt", "\r\n".join(sources) + "\r\n")
         for name, path in _notices(work, prefix):
             z.write(path, f"{folder}/licenses/{name}")

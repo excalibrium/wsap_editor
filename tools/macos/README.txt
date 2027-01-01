@@ -18,4 +18,8 @@ editor.
 Inside the app, Contents/Resources/SOURCES.txt identifies the source revision,
 and the licenses folder contains the editor license and third-party notices.
 
+Choose Help > Start Performance Recording and click REC to save a timing trace.
+Open viewer.html in a browser and drop the .wui.json file onto the page.
+Playback works offline.
+
 https://github.com/wenekar/wsap_editor

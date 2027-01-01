@@ -258,6 +258,8 @@ if get_option('tests')
 endif
 
 install_subdir('assets/keymaps', install_dir: get_option('datadir') / 'wsap_editor')
+install_data(wui_tk_sub.get_variable('session_viewer'),
+             install_dir: get_option('datadir') / 'wsap_editor' / 'session')
 install_data('assets/icons/LICENSE', 'assets/icons/NOTICE.md',
              install_dir: get_option('datadir') / 'wsap_editor' / 'icons')
 if system == 'linux'
