@@ -1276,7 +1276,15 @@ static void test_audit_edges(const char *root_base)
     assert(wsap_search_project(dir, "", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
     assert(count == 0u);
     opts.regex = true;
+#ifdef WSAP_HAS_PCRE2
     assert(!wsap_search_project(dir, "[unclosed", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
+#else
+    test_write_string(file, "[unclosed\n");
+    assert(wsap_search_project(dir, "[unclosed", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
+    assert(count == 1u);
+    wsap_search_project_hits_free(hits, count);
+    hits = NULL;
+#endif
     opts.regex = false;
     assert(wsap_search_project("/no/such/wsap/dir", "x", &opts, 0u, NULL, &hits, &count, err, sizeof(err)));
     assert(count == 0u);
