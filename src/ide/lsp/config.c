@@ -142,18 +142,6 @@ bool wsap_lsp_env_valid(const char *entry)
     return entry && env_name(entry);
 }
 
-#ifndef _WIN32
-static const char *env_value(const struct wsap_lsp_config *config, const char *name)
-{
-    size_t length = strlen(name);
-    for (size_t i = 0; config && i < config->env_count; ++i) {
-        if (!strncmp(config->env[i], name, length) && config->env[i][length] == '=')
-            return config->env[i] + length + 1;
-    }
-    return NULL;
-}
-#endif
-
 void wsap_lsp_config_clear(struct wsap_lsp_config *config)
 {
     free(config->name);
@@ -236,13 +224,12 @@ static bool set_path(struct wsap_lsp_config *config, const char *path)
 static void drop_repeated_names(struct wsap_lsp_config *config)
 {
     size_t kept = 0;
+    const char *const *env = (const char *const *)config->env;
     for (size_t i = 0; i < config->env_count; ++i) {
-        size_t length = env_name(config->env[i]) + 1;
-        bool repeated = false;
-        for (size_t j = i + 1; j < config->env_count && !repeated; ++j)
-            repeated = !strncmp(config->env[i], config->env[j], length);
-        if (repeated) free(config->env[i]);
-        else config->env[kept++] = config->env[i];
+        if (wsap_host_env(env + i + 1, config->env_count - i - 1, env[i]))
+            free(config->env[i]);
+        else
+            config->env[kept++] = config->env[i];
     }
     config->env_count = kept;
 }
@@ -330,40 +317,19 @@ bool wsap_lsp_installed(const wsap_lsp_server_spec *spec, const struct wsap_lsp_
 {
     char *program = wsap_lsp_program(spec, config);
     if (!program) return false;
+    const char *const *env = config ? (const char *const *)config->env : NULL;
+    size_t count = config ? config->env_count : 0;
 #ifdef _WIN32
-    bool found = false;
-    if (!wsap_task_win_is_explicit_path(program) || wsap_path_absolute(program)) {
-        size_t count = config ? config->env_count : 0;
-        char **env = NULL;
-        bool env_ok = true;
-        if (count) {
-            env_ok = count <= SIZE_MAX / sizeof(*env) - 1u;
-            if (env_ok) env = calloc(count + 1u, sizeof(*env));
-            if (env_ok && env)
-                for (size_t i = 0; i < count; ++i) env[i] = config->env[i];
-            env_ok = env_ok && env != NULL;
-        }
-        if (env_ok) {
-            char *resolved = NULL;
-            bool shell = false;
-            bool builtin = false;
-            if (wsap_task_resolve_program(program, NULL, env, &resolved, &shell, &builtin) &&
-                !builtin)
-                found = true;
-            free(resolved);
-        }
-        free(env);
-    }
-    free(program);
-    return found;
+    bool allowed = !wsap_task_win_is_explicit_path(program) || wsap_path_absolute(program);
+    char *file = allowed ? wsap_win_resolve_tool(program, NULL, env, count, NULL) : NULL;
 #else
     bool allowed = !strchr(program, '/') || wsap_path_absolute(program);
-    char *file = allowed ? wsap_find_program(program, env_value(config, "PATH")) : NULL;
+    char *file = allowed ? wsap_find_program(program, wsap_host_env(env, count, "PATH")) : NULL;
+#endif
     bool found = file != NULL;
     free(file);
     free(program);
     return found;
-#endif
 }
 
 const wsap_lsp_server_spec *wsap_lsp_find_secondary_server(const char *lang, const char *primary_cmd,

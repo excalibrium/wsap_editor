@@ -1572,53 +1572,47 @@ static void dispatch_message(wsap_lsp_client *client, const char *json, size_t l
     yyjson_doc_free(doc);
 }
 
+static bool launch_server(struct wsap_process *child, struct wsap_spawn spec,
+                          const char *command, const char *const *args, size_t count)
+{
+#ifdef _WIN32
+    bool batch;
+    char *program = wsap_win_resolve_tool(command, spec.cwd, spec.env, spec.env_count, &batch);
+    if (!program) return false;
+    bool ok;
+    if (batch) {
+        char *line = wsap_win_batch_line(program, args, count);
+        spec.input = spec.output = true;
+        ok = line && wsap_win_start_cmd(child, &spec, line);
+        free(line);
+    } else {
+        ok = wsap_start_tool(child, spec, program, args, count);
+    }
+    free(program);
+    return ok;
+#else
+    return wsap_start_tool(child, spec, command, args, count);
+#endif
+}
+
 /* Starts a server in root_path. Each NAME=value entry of env replaces a
  * variable of the editor. */
 static bool start_process(const char *command, const char *const *args, size_t arg_count,
                           const char *root_path, const char *const *env, size_t env_count,
                           const wsap_lsp_callbacks *callbacks, wsap_lsp_client **out_client)
 {
-    if (!command || !command[0] || !out_client || (arg_count && !args))
-        return false;
+    if (!out_client) return false;
     *out_client = NULL;
+    if (!command || !*command || (arg_count && !args) ||
+        arg_count > SIZE_MAX / sizeof(*args) - 2 || (env_count && !env)) return false;
+    for (size_t i = 0; i < arg_count; ++i)
+        if (!args[i]) return false;
 
     wsap_lsp_client *client = calloc(1, sizeof(*client));
     if (!client) return false;
     struct wsap_spawn spec = {.cwd = root_path, .env = env, .env_count = env_count,
-                              .input = true, .output = true, .errors = WSAP_CAPTURE};
-#ifdef _WIN32
-    char **env_array = NULL;
-    char *resolved = NULL;
-    bool shell = false;
-    bool builtin = false;
-    bool started = false;
-    bool env_ok = true;
-    if (env_count) {
-        env_ok = env_count <= SIZE_MAX / sizeof(*env_array) - 1u;
-        if (env_ok) env_array = calloc(env_count + 1u, sizeof(*env_array));
-        if (env_ok && env_array)
-            for (size_t i = 0; i < env_count; ++i) env_array[i] = (char *)env[i];
-        env_ok = env_ok && env_array != NULL;
-    }
-    if (env_ok &&
-        wsap_task_resolve_program(command, root_path, env_array, &resolved, &shell, &builtin) &&
-        !builtin) {
-        if (!shell) {
-            started = wsap_start_tool(&client->child, spec, resolved, args, arg_count);
-        } else {
-            wsap_task task = {.args = (char **)(void *)args, .arg_count = arg_count};
-            char *cmdline = wsap_task_win_build_cmd_line(resolved, false, &task,
-                                                         wsap_task_win_cmd_max_units());
-            if (cmdline) started = wsap_win_start_cmd(&client->child, &spec, cmdline);
-            free(cmdline);
-        }
-    }
-    free(resolved);
-    free(env_array);
-#else
-    bool started = wsap_start_tool(&client->child, spec, command, args, arg_count);
-#endif
-    if (!started) {
+                              .errors = WSAP_CAPTURE};
+    if (!launch_server(&client->child, spec, command, args, arg_count)) {
         free(client);
         return false;
     }
@@ -1645,31 +1639,33 @@ bool wsap_lsp_start(const char *command, const char *const *args,
     return start_process(command, args, arg_count, root_path, NULL, 0, callbacks, out_client);
 }
 
-static bool sets_variable(const struct wsap_lsp_config *config, const char *entry)
-{
-    size_t length = strcspn(entry, "=") + 1;
-    for (size_t i = 0; config && i < config->env_count; ++i)
-        if (!strncmp(config->env[i], entry, length)) return true;
-    return false;
-}
-
 bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_lsp_config *config,
                            const char *root_dir, const char *python_venv,
                            const wsap_lsp_callbacks *cbs, wsap_lsp_client **out_client)
 {
     if (out_client) *out_client = NULL;
     if (!spec || !spec->language) return false;
-    size_t set = config ? config->env_count : 0, count = 0;
-    if (set > SIZE_MAX / sizeof(char *) - 2u) return false;
+    size_t count = config ? config->env_count : 0;
+    const char *const *env = config ? (const char *const *)config->env : NULL;
+    if ((count && !env) || count > SIZE_MAX / sizeof(*env) - 2u) return false;
+
     char *command = wsap_lsp_program(spec, config);
-    const char **env = calloc(set + 2u, sizeof(*env));
-    char *python[3] = {0};
+    if (!command) return false;
+    char *python[3];
     const char *venv = !strcasecmp(spec->language, "python") ? python_venv : NULL;
-    bool ok = wsap_python_environment(venv, python) && command && env;
+    bool ok = wsap_python_environment(venv, python);
+    const char **combined = NULL;
+    if (ok && python[0]) {
+        combined = malloc((count + 2u) * sizeof(*combined));
+        ok = combined != NULL;
+        if (ok) {
+            if (count) memcpy(combined, env, count * sizeof(*combined));
+            for (size_t i = 0; python[i]; ++i)
+                if (!wsap_host_env(combined, count, python[i])) combined[count++] = python[i];
+            env = combined;
+        }
+    }
     if (ok) {
-        for (size_t i = 0; python[i]; ++i)
-            if (!sets_variable(config, python[i])) env[count++] = python[i];
-        for (size_t i = 0; i < set; ++i) env[count++] = config->env[i];
         bool own_args = config && config->has_args;
         ok = start_process(command, own_args ? (const char *const *)config->args : spec->args,
                            own_args ? config->arg_count : spec->arg_count, root_dir, env, count,
@@ -1677,7 +1673,7 @@ bool wsap_lsp_start_server(const wsap_lsp_server_spec *spec, const struct wsap_l
     }
     free(python[0]);
     free(python[1]);
-    free(env);
+    free(combined);
     free(command);
     return ok;
 }

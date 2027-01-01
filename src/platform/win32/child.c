@@ -118,9 +118,7 @@ bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
     if (!command && !strpbrk(spec->argv[0], "/\\")) {
         /* CreateProcess searches the parent's environment, ignoring a PATH
          * override passed to a language server. Resolve the image explicitly. */
-        const char *path = NULL;
-        for (size_t i = 0; i < spec->env_count; ++i)
-            if (spec->env[i] && !_strnicmp(spec->env[i], "PATH=", 5)) path = spec->env[i] + 5;
+        const char *path = wsap_host_env(spec->env, spec->env_count, "PATH");
         char *file = wsap_find_program(spec->argv[0], path);
         if (!file) {
             errno = ENOENT;
@@ -243,41 +241,50 @@ bool wsap_process_start(struct wsap_process *child, const struct wsap_spawn *spe
     return start_with_line(child, spec, NULL);
 }
 
-bool wsap_win_start_cmd(struct wsap_process *child, const struct wsap_spawn *spec,
-                        const char *command)
+wchar_t *wsap_win_shell_line(const char *command)
 {
-    if (!child || !spec || !command || !*command) return false;
     wchar_t system[MAX_PATH];
     UINT n = GetSystemDirectoryW(system, ARRAYSIZE(system));
     if (!n || n >= ARRAYSIZE(system)) {
         errno = ENOENT;
-        return false;
+        return NULL;
     }
-    wchar_t *cmd = wsap_wide(command);
-    if (!cmd) return false;
-    size_t cmd_len = wcslen(cmd);
-    if (cmd_len > 32768u - 48u || (size_t)n > 32768u - 48u - cmd_len) {
+    bool interactive = !command || !*command;
+    wchar_t *cmd = interactive ? NULL : wsap_wide(command);
+    if (!interactive && !cmd) return NULL;
+
+    /* /E:ON enables the percent escape used for batch arguments. /V:OFF
+     * keeps exclamation marks literal regardless of the user's defaults. */
+    const wchar_t suffix[] = L"\\cmd.exe\" /D /E:ON /V:OFF /S /C \"";
+    size_t overhead = n + ARRAYSIZE(suffix) + 1;
+    size_t length = cmd ? wcslen(cmd) : 0;
+    if (length >= 32768u - overhead) {
         free(cmd);
         errno = E2BIG;
-        return false;
+        return NULL;
     }
-    size_t capacity = (size_t)n + cmd_len + 48u;
+    size_t capacity = overhead + length + 1;
     wchar_t *line = malloc(capacity * sizeof(*line));
-    if (!line) {
-        free(cmd);
-        errno = ENOMEM;
-        return false;
+    if (line) {
+        int written = cmd
+            ? swprintf(line, capacity, L"\"%ls%ls%ls\"", system, suffix, cmd)
+            : swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D", system);
+        if (written < 0 || (size_t)written >= capacity) {
+            free(line);
+            line = NULL;
+            errno = E2BIG;
+        }
     }
-    /* /E:ON guarantees %cd:~,% expansion even when the registry disables
-     * Command Extensions; /V:OFF keeps '!' literal under registry overrides. */
-    int wrote = swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /E:ON /V:OFF /S /C \"%ls\"",
-                         system, cmd);
     free(cmd);
-    if (wrote < 0 || (size_t)wrote >= capacity) {
-        free(line);
-        errno = E2BIG;
-        return false;
-    }
+    return line;
+}
+
+bool wsap_win_start_cmd(struct wsap_process *child, const struct wsap_spawn *spec,
+                        const char *command)
+{
+    if (!child || !spec || !command || !*command) return false;
+    wchar_t *line = wsap_win_shell_line(command);
+    if (!line) return false;
     bool ok = start_with_line(child, spec, line);
     free(line);
     return ok;

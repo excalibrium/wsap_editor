@@ -283,9 +283,11 @@ char *wsap_lsp_path_to_uri(const char *path);
  * file:// URI. */
 char *wsap_lsp_uri_to_path(const char *uri);
 
-/* Spawns command with optional argv arguments (excluding argv[0]), connects
- * non-blocking stdio pipes, and stores the owned client handle in *out_client.
- * Release *out_client with wsap_lsp_destroy. Returns true on success. */
+/* Spawns command with arg_count borrowed arguments (excluding argv[0]) and
+ * connects nonblocking stdio pipes. Windows runs .exe and .com directly and
+ * uses the system cmd.exe for .cmd and .bat files. Returns true with an owned
+ * client on success. Release it with wsap_lsp_destroy. Clears *out_client
+ * on failure. */
 bool wsap_lsp_start(const char *command, const char *const *args,
                     size_t arg_count, const char *root_path,
                     const wsap_lsp_callbacks *callbacks,

@@ -1098,6 +1098,12 @@ static void test_server_config(const char *self_exe, const char *root)
     assert(!wsap_lsp_is_alive(client));
     wsap_lsp_describe_exit(client, error, sizeof(error));
     assert(!strcmp(error, "Exited with code 2: error: 3 two words [a = b] [/venv] [/opt/tools]"));
+    /* An invalid argument vector must clear a previous client pointer. */
+    wsap_lsp_client *output = client;
+    assert(!wsap_lsp_start(self_exe, NULL, 1, root, NULL, &output) && !output);
+    const char *missing[] = {NULL};
+    assert(!wsap_lsp_start(self_exe, missing, 1, root, NULL, &output) && !output);
+    assert(!wsap_lsp_start(self_exe, missing, SIZE_MAX, root, NULL, &output) && !output);
     wsap_lsp_destroy(client);
     wsap_settings_clear(&settings);
     wsap_settings_clear(&loaded);
@@ -1345,36 +1351,65 @@ static void test_poll_framing(const char *self_exe, const char *root)
 }
 
 #ifdef _WIN32
+static bool batch_arguments(int argc, char **argv)
+{
+    const char *extension = getenv("EXPECTED_SHIM");
+    if (!extension || argc < 5 || _stricmp(argv[3], extension) || strcmp(argv[4], "--stdio"))
+        return false;
+    if (!strcmp(extension, ".cmd")) return argc == 5;
+    static const char *const expected[] = {
+        "two words", "", "a & (b) | !", "%PATH%", "a\"b", "ends in \\",
+    };
+    if (argc != 5 + (int)(sizeof(expected) / sizeof(expected[0]))) return false;
+    for (int i = 5; i < argc; ++i)
+        if (strcmp(argv[i], expected[i - 5])) return false;
+    return true;
+}
+
 static void test_windows_cmd_server(const char *self_exe, const char *root)
 {
     char bin[PATH_MAX], shim[PATH_MAX], script_path[PATH_MAX], script[PATH_MAX * 2];
-    char exe[PATH_MAX], env[PATH_MAX + 32], error[256];
-    test_path_join(bin, sizeof(bin), root, "win-lsp");
+    char exe[PATH_MAX], env[PATH_MAX + 128], error[256];
+    test_path_join(bin, sizeof(bin), root, "win lsp & tools-\xC3\xA9");
     test_mkdir_p(bin);
     test_path_join(shim, sizeof(shim), bin, "pyright-langserver");
     test_write_string(shim, "#!/bin/sh\nexit 0\n");
     snprintf(exe, sizeof(exe), "%s", self_exe);
     for (char *p = exe; *p; ++p)
         if (*p == '/') *p = '\\';
-    int n = snprintf(script, sizeof(script), "@echo off\r\n\"%s\" --fake-lsp %%*\r\n", exe);
+    int n = snprintf(script, sizeof(script), "@echo off\r\n\"%s\" --fake-lsp --batch %%~x0 %%*\r\n", exe);
     assert(n > 0 && (size_t)n < sizeof(script));
     test_path_join(script_path, sizeof(script_path), bin, "pyright-langserver.cmd");
     test_write_string(script_path, script);
-    snprintf(env, sizeof(env), "PATH='%s'", bin);
+    test_path_join(script_path, sizeof(script_path), bin, "pyright-langserver.bat");
+    test_write_string(script_path, script);
 
     const wsap_lsp_server_spec *pyright = wsap_lsp_server_named("pyright-langserver", "python");
     assert(pyright);
     struct wsap_lsp_config config;
-    assert(wsap_lsp_config_parse(pyright, "pyright-langserver", "--stdio", env, &config,
-                                 error, sizeof(error)));
-    assert(wsap_lsp_installed(pyright, &config));
     wsap_lsp_client *client = NULL;
-    assert(wsap_lsp_start_server(pyright, &config, root, NULL, NULL, &client));
-    int init_calls = 0;
-    assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
-    pump_until(client, &init_calls);
-    wsap_lsp_destroy(client);
-    wsap_lsp_config_clear(&config);
+    static const struct {
+        const char *extensions;
+        const char *expected;
+        const char *args;
+    } cases[] = {
+        {".CMD;.BAT", ".cmd", "--stdio"},
+        {".BAT;.CMD", ".bat", "--stdio 'two words' '' 'a & (b) | !' '%PATH%' 'a\"b' 'ends in \\'"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        n = snprintf(env, sizeof(env), "PATH=ignored Path='%s' PATHEXT=.EXE PathExt=%s EXPECTED_SHIM=%s", bin,
+                     cases[i].extensions, cases[i].expected);
+        assert(n > 0 && (size_t)n < sizeof(env));
+        assert(wsap_lsp_config_parse(pyright, "pyright-langserver", cases[i].args, env, &config,
+                                     error, sizeof(error)));
+        assert(config.env_count == 3 && wsap_lsp_installed(pyright, &config));
+        assert(wsap_lsp_start_server(pyright, &config, root, root, NULL, &client));
+        int init_calls = 0;
+        assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
+        pump_until(client, &init_calls);
+        wsap_lsp_destroy(client);
+        wsap_lsp_config_clear(&config);
+    }
 
     /* Extensionless shims and cmd.exe builtins are never servers. */
     test_path_join(shim, sizeof(shim), bin, "onlyextless");
@@ -1388,6 +1423,8 @@ static void test_windows_cmd_server(const char *self_exe, const char *root)
     const char *args[] = {"--fake-lsp"};
     assert(!wsap_lsp_start("echo", args, 1, root, NULL, &client) && !client);
     assert(!wsap_lsp_start(shim, args, 1, root, NULL, &client) && !client);
+    const char *bad[] = {"line\nbreak"};
+    assert(!wsap_lsp_start(script_path, bad, 1, root, NULL, &client) && !client);
 }
 #endif
 
@@ -1396,6 +1433,10 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
+    if (argc >= 3 && !strcmp(argv[2], "--batch") && !batch_arguments(argc, argv)) {
+        fprintf(stderr, "Unexpected batch arguments (%d)\n", argc);
+        return 7;
+    }
 #endif
     if (argc >= 2 && strcmp(argv[1], "--fake-lsp") == 0) {
         return fake_lsp_server(argc, argv);

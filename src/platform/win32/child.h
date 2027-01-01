@@ -17,7 +17,13 @@ void wsap_win_socket_close(HANDLE socket);
 bool wsap_win_launch(struct wsap_process *child, const struct wsap_spawn *spec,
                      HANDLE stdio[3], HPCON console, wchar_t *command);
 
-/* Starts command through cmd.exe /D /E:ON /V:OFF /S /C with spec's pipes. */
+/* Builds a writable command line for the system cmd.exe. A nonempty command
+ * must already be escaped for cmd.exe. NULL or empty starts an interactive
+ * shell. The caller frees the result. Returns NULL on failure. */
+wchar_t *wsap_win_shell_line(const char *command);
+
+/* Starts a nonempty, pre-escaped batch command with spec's pipes and
+ * environment. Returns true if the caller owns a running child. */
 bool wsap_win_start_cmd(struct wsap_process *child, const struct wsap_spawn *spec,
                         const char *command);
 

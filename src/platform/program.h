@@ -3,6 +3,7 @@
 
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,34 @@
 #define WSAP_PYTHON_BIN "bin"
 #define WSAP_PYTHON_EXE "python3"
 #endif
+
+/* Borrows the last value assigned to key among at most count NAME=value
+ * entries. The key can be a name or another assignment. A NULL entry ends the
+ * list. Pass SIZE_MAX for a NULL-terminated list. Returns NULL if absent. */
+static inline const char *wsap_program_env(const char *const *env, size_t count,
+                                            const char *key, bool ignore_case)
+{
+    if (!env || !key || !*key) return NULL;
+    size_t n = strcspn(key, "=");
+    if (!n) return NULL;
+    const char *value = NULL;
+    for (size_t i = 0; i < count && env[i]; ++i) {
+        int cmp = ignore_case ? strncasecmp(env[i], key, n) : strncmp(env[i], key, n);
+        if (!cmp && env[i][n] == '=') value = env[i] + n + 1;
+    }
+    return value;
+}
+
+/* Looks up a name or assignment using the host's environment name rules.
+ * The result is borrowed from env and can be NULL. */
+static inline const char *wsap_host_env(const char *const *env, size_t count, const char *key)
+{
+#ifdef _WIN32
+    return wsap_program_env(env, count, key, true);
+#else
+    return wsap_program_env(env, count, key, false);
+#endif
+}
 
 /* Tests an executable file at a specific path. Directories never qualify. */
 static inline bool wsap_program_file(const char *path)

@@ -9,35 +9,6 @@ static SHORT dimension(int value, int fallback)
     return (SHORT)(value <= 0 ? fallback : value > SHRT_MAX ? SHRT_MAX : value);
 }
 
-static wchar_t *shell_command(const char *command)
-{
-    wchar_t system[MAX_PATH];
-    UINT n = GetSystemDirectoryW(system, ARRAYSIZE(system));
-    if (!n || n >= ARRAYSIZE(system)) return NULL;
-    wchar_t *cmd = command && *command ? wsap_wide(command) : NULL;
-    if (command && *command && !cmd) return NULL;
-    size_t cmd_len = cmd ? wcslen(cmd) : 0;
-    if (cmd_len > 32768u - 48u || (size_t)n > 32768u - 48u - cmd_len) {
-        free(cmd);
-        return NULL;
-    }
-    size_t capacity = (size_t)n + cmd_len + 48u;
-    wchar_t *line = malloc(capacity * sizeof(*line));
-    if (line) {
-        /* /E:ON guarantees %cd:~,% expansion even when the registry disables
-         * Command Extensions; /V:OFF keeps '!' literal under registry overrides. */
-        int wrote = cmd
-            ? swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D /E:ON /V:OFF /S /C \"%ls\"", system, cmd)
-            : swprintf(line, capacity, L"\"%ls\\cmd.exe\" /D", system);
-        if (wrote < 0 || (size_t)wrote >= capacity) {
-            free(line);
-            line = NULL;
-        }
-    }
-    free(cmd);
-    return line;
-}
-
 int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
 {
     if (!pty) return -1;
@@ -45,14 +16,15 @@ int wsap_pty_spawn(struct wsap_pty *pty, const struct wsap_pty_spec *spec)
     *pty = (struct wsap_pty){.master_fd = -1, .pid = -1, .child.code = -1};
     HANDLE input = NULL, output = NULL;
     if (spec->argv && (!spec->argv[0] || !*spec->argv[0])) return -1;
-    wchar_t *line = spec->argv ? NULL : shell_command(spec->shell_or_cmd);
+    wchar_t *line = spec->argv ? NULL : wsap_win_shell_line(spec->shell_or_cmd);
     const char *term = spec->term_env && *spec->term_env ? spec->term_env : "xterm-256color";
     size_t length = strlen(term) + sizeof("TERM=");
     char *term_pair = malloc(length);
+    const char **env = NULL;
     size_t extra = 0;
     if (spec->extra_env) while (spec->extra_env[extra]) ++extra;
     if (extra > SIZE_MAX - 2u) goto failed;
-    const char **env = calloc(extra + 2, sizeof(*env));
+    env = calloc(extra + 2, sizeof(*env));
     if ((!spec->argv && !line) || !term_pair || !env) goto failed;
     snprintf(term_pair, length, "TERM=%s", term);
     env[0] = term_pair;

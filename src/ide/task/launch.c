@@ -10,6 +10,7 @@
 #endif
 
 #include "ide/task/launch.h"
+#include "platform/program.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -89,16 +90,7 @@ wsap_task_env_status wsap_task_build_env(const wsap_task *task, char ***out_env,
 const char *wsap_task_env_value(char *const *env, const char *key,
                                 bool case_insensitive)
 {
-    if (!env || !key || !key[0]) return NULL;
-    size_t klen = strlen(key);
-    const char *found = NULL;
-    for (size_t i = 0u; env[i]; ++i) {
-        bool match = case_insensitive
-                         ? strncasecmp(env[i], key, klen) == 0
-                         : strncmp(env[i], key, klen) == 0;
-        if (match && env[i][klen] == '=') found = env[i] + klen + 1u;
-    }
-    return found;
+    return wsap_program_env((const char *const *)env, SIZE_MAX, key, case_insensitive);
 }
 
 const char **wsap_task_build_argv(const wsap_task *task, const char *program)
@@ -434,8 +426,7 @@ size_t wsap_task_win_cmd_max_units(void)
     wchar_t system[MAX_PATH];
     UINT n = GetSystemDirectoryW(system, ARRAYSIZE(system));
     if (!n || n >= ARRAYSIZE(system)) return 0u;
-    /* Matches shell_command() in pty/win32.c:
-     * "<system>\cmd.exe" /D /E:ON /V:OFF /S /C "<cmdline>" */
+    /* Account for the system path, switches, and quotes in wsap_win_shell_line. */
     size_t overhead = (size_t)n + (sizeof("\\cmd.exe") - 1u) +
                       (sizeof(" /D /E:ON /V:OFF /S /C ") - 1u) + 4u;
     if (overhead >= (size_t)WSAP_TASK_MAX_SHELL_LINE) return 0u;
@@ -595,13 +586,12 @@ static void cmd_write_arg(char *out, size_t *pos, const char *arg, bool force_qu
     }
 }
 
-char *wsap_task_win_build_cmd_line(const char *command, bool is_builtin,
-                                   const wsap_task *task,
-                                   size_t max_utf16_units)
+static char *build_cmd_line(const char *command, bool is_builtin,
+                            const char *const *args, size_t arg_count, size_t max_utf16_units)
 {
-    if (!task || !command || !command[0] || !max_utf16_units) return NULL;
+    if ((arg_count && !args) || !command || !command[0] || !max_utf16_units) return NULL;
     /* Quote resolved batch paths so leading '@', ':', or '/' cannot be parsed
-     * as cmd.exe operators or switches; bare builtins must stay unquoted. */
+     * as cmd.exe operators or switches. Bare builtins must stay unquoted. */
     bool quote_command = !is_builtin;
     size_t total_bytes = 0u;
     size_t total_units = 0u;
@@ -609,11 +599,11 @@ char *wsap_task_win_build_cmd_line(const char *command, bool is_builtin,
                          &total_bytes, &total_units)) {
         return NULL;
     }
-    for (size_t i = 0u; i < task->arg_count; ++i) {
-        if (!task->args || !task->args[i]) continue;
+    for (size_t i = 0u; i < arg_count; ++i) {
+        if (!args[i]) continue;
         size_t arg_bytes = 0u;
         size_t arg_units = 0u;
-        if (!cmd_arg_measure(task->args[i], false, max_utf16_units,
+        if (!cmd_arg_measure(args[i], false, max_utf16_units,
                              &arg_bytes, &arg_units)) {
             return NULL;
         }
@@ -628,13 +618,21 @@ char *wsap_task_win_build_cmd_line(const char *command, bool is_builtin,
     if (!out) return NULL;
     size_t pos = 0u;
     cmd_write_arg(out, &pos, command, quote_command);
-    for (size_t i = 0u; i < task->arg_count; ++i) {
-        if (!task->args || !task->args[i]) continue;
+    for (size_t i = 0u; i < arg_count; ++i) {
+        if (!args[i]) continue;
         out[pos++] = ' ';
-        cmd_write_arg(out, &pos, task->args[i], false);
+        cmd_write_arg(out, &pos, args[i], false);
     }
     out[pos] = '\0';
     return out;
+}
+
+char *wsap_task_win_build_cmd_line(const char *command, bool is_builtin,
+                                   const wsap_task *task, size_t max_utf16_units)
+{
+    if (!task) return NULL;
+    return build_cmd_line(command, is_builtin, (const char *const *)task->args,
+                          task->arg_count, max_utf16_units);
 }
 
 /* --- Host platform task program resolution --- */
@@ -683,17 +681,16 @@ static char *win_normalize_path(const char *path, void *ctx)
     return utf8;
 }
 
-bool wsap_task_resolve_program(const char *command, const char *cwd,
-                               char *const *env, char **out_program,
-                               bool *out_shell, bool *out_builtin)
+static bool win_resolve(const char *command, const char *cwd, const char *const *env,
+                        size_t env_count, char **out_program, bool *out_shell, bool *out_builtin)
 {
     if (!out_program || !out_shell || !out_builtin) return false;
     *out_program = NULL;
     *out_shell = false;
     *out_builtin = false;
-    const char *path_env = wsap_task_env_value(env, "PATH", true);
+    const char *path_env = wsap_host_env(env, env_count, "PATH");
     if (!path_env) path_env = getenv("PATH");
-    const char *pathext_env = wsap_task_env_value(env, "PATHEXT", true);
+    const char *pathext_env = wsap_host_env(env, env_count, "PATHEXT");
     if (!pathext_env) pathext_env = getenv("PATHEXT");
     wsap_task_win_kind kind = WSAP_TASK_WIN_NONE;
     if (!wsap_task_win_resolve_with_probe(command, cwd, path_env, pathext_env,
@@ -703,6 +700,33 @@ bool wsap_task_resolve_program(const char *command, const char *cwd,
     }
     *out_shell = (kind == WSAP_TASK_WIN_SHELL);
     return true;
+}
+
+bool wsap_task_resolve_program(const char *command, const char *cwd,
+                               char *const *env, char **out_program,
+                               bool *out_shell, bool *out_builtin)
+{
+    return win_resolve(command, cwd, (const char *const *)env, SIZE_MAX,
+                       out_program, out_shell, out_builtin);
+}
+
+char *wsap_win_resolve_tool(const char *command, const char *cwd, const char *const *env,
+                            size_t env_count, bool *batch)
+{
+    char *program;
+    bool shell, builtin;
+    if (!win_resolve(command, cwd, env, env_count, &program, &shell, &builtin)) return NULL;
+    if (builtin) {
+        free(program);
+        return NULL;
+    }
+    if (batch) *batch = shell;
+    return program;
+}
+
+char *wsap_win_batch_line(const char *program, const char *const *args, size_t count)
+{
+    return build_cmd_line(program, false, args, count, wsap_task_win_cmd_max_units());
 }
 #else
 static char *posix_getcwd(void)

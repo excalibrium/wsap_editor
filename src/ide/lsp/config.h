@@ -64,8 +64,8 @@ const wsap_lsp_server_spec *wsap_lsp_server_named(const char *command, const cha
 /* Returns the program that starts a server, with ~/ expanded. The caller frees
  * it. config can be NULL. */
 char *wsap_lsp_program(const wsap_lsp_server_spec *spec, const struct wsap_lsp_config *config);
-/* Returns true if that program exists. A PATH in the environment of config
- * replaces the one of the editor. */
+/* Checks the configured server using its PATH override. Windows honors
+ * PATHEXT for .exe, .com, .bat, and .cmd files and excludes shell builtins. */
 bool wsap_lsp_installed(const wsap_lsp_server_spec *spec, const struct wsap_lsp_config *config);
 
 /* Returns the first installed server for lang, or NULL. */

@@ -112,4 +112,18 @@ char *wsap_task_win_build_cmd_line(const char *command, bool is_builtin,
                                    const wsap_task *task,
                                    size_t max_utf16_units);
 
+#ifdef _WIN32
+/* Resolves a tool using cwd and env_count borrowed overrides for PATH and
+ * PATHEXT. Returns an owned absolute executable or batch path, or NULL for
+ * shell builtins, unsupported programs, and failures. On success, writes
+ * whether the tool needs cmd.exe to batch if supplied. */
+char *wsap_win_resolve_tool(const char *command, const char *cwd, const char *const *env,
+                            size_t env_count, bool *batch);
+
+/* Quotes an absolute batch path and count borrowed arguments for cmd.exe.
+ * Returns an owned line or NULL for invalid input, excessive length, or
+ * allocation failure. */
+char *wsap_win_batch_line(const char *program, const char *const *args, size_t count);
+#endif
+
 #endif /* WSAP_IDE_TASK_LAUNCH_H */
