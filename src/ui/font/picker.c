@@ -210,7 +210,9 @@ static size_row size_positions(float width, bool suggestion)
     float button = narrow ? 27 : 34;
     float action = width - (suggestion ? (narrow ? 122 : 146) : 12);
     float available = action - field - (2 * button + 18);
-    float input = wui_tk_clamp_f(available, 42, 88);
+    /* Leave room for a two-decimal size and the caret before shrinking
+     * the alignment button. */
+    float input = wui_tk_clamp_f(available, 66, 88);
     float units = field + input + 6;
     float info = units + 2 * button + 16;
     return (size_row){ field, input, units, button, info, fmaxf(action, info - 6) };

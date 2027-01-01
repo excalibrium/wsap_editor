@@ -544,8 +544,14 @@ static void test_font_pixels(wui_tk_font_session *fonts)
     wui_tk_scene_destroy(&scene);
     wsap_modals_move_selection(&ide, 0, -1);
     enter_size(&surface, "47.75");
-    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(280, 248));
+    wui_tk_surface_resize(&surface, wui_tk_vec2i_make(274, 245));
     check_pixel_samples(&surface, fonts, 1, "Use 48 px");
+    assert(wui_tk_surface_build_scene(&surface, &scene) == WUI_TK_OK);
+    const wui_tk_scene_op *number = scene_text(&scene, "47.75");
+    wui_tk_widget *input = wui_tk_surface_focused(&surface);
+    assert(input && wui_tk_input_of(input));
+    assert(number && number->bounds_px.x >= input->bounds.x + 8);
+    wui_tk_scene_destroy(&scene);
     press_key(&surface, WUI_TK_UI_KEY_ESCAPE);
     assert(ide.modal_kind == WSAP_MODAL_NONE && ide.settings.buffer_font_size == WSAP_DEFAULT_BUFFER_FONT_SIZE);
     assert(wui_tk_surface_finish(&surface));
