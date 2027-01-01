@@ -11,6 +11,7 @@
 
 #include <wui_tk/session_spi.h>
 
+#include "ui/app.h"
 #include "ui/dispatch.h"
 #include "ui/workspace.h"
 #include "../test_support.h"
@@ -182,6 +183,19 @@ static void test_cadence(void)
     assert(ide.fps_p99_ms == last && ide.fps_intervals == 5u * CAP);
 }
 
+static void test_poll_deadline(void)
+{
+    uint64_t interval = WUI_TK_MS_TO_NS(20);
+    uint64_t due = WUI_TK_MS_TO_NS(100);
+    assert(wsap_app_next_poll_ns(due, due + 1, interval) == due + interval);
+    assert(wsap_app_next_poll_ns(due, due + interval, interval) == due + 2 * interval);
+    /* The first 55 ms callback leaves the next 20 ms poll 35 ms overdue. */
+    uint64_t next = wsap_app_next_poll_ns(due, due, interval);
+    uint64_t end = due + WUI_TK_MS_TO_NS(55);
+    assert(end - next == WUI_TK_MS_TO_NS(35));
+    assert(wsap_app_next_poll_ns(next, end, interval) == end + interval);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
@@ -189,6 +203,7 @@ int main(void)
     test_env_isolate(root);
     test_timing_overlay();
     test_cadence();
+    test_poll_deadline();
     test_temp_dir_remove(root);
     return 0;
 }

@@ -558,7 +558,7 @@ static uint64_t on_poll_timer(void *ud, uint64_t id, uint64_t delay_ns)
         wui_tk_session_task_end(ctx->ide.timing_session, &task,
                                 WUI_TK_SESSION_IO_POLL, ctx->poll_due_ns);
     }
-    ctx->poll_due_ns = yasl_time_ns() + wait_ns;
+    ctx->poll_due_ns = wsap_app_next_poll_ns(ctx->poll_due_ns, ctx->last_poll_ns, wait_ns);
     return wait_ns;
 }
 
