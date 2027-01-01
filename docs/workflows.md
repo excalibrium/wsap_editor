@@ -269,18 +269,30 @@ Configure language servers through "Settings → Language & Tools → Language S
 
 ## Fonts, themes, icons, and keymaps
 
-| Setting or file | Default or path |
+| Setting or file | Default, range, or path |
 |---|---|
-| UI font size | 16 px |
-| Buffer font size | 15 px |
-| Terminal font size | 14 px |
+| UI font size | 16 px (8–36 px) |
+| Buffer font size | 15 px (8–48 px) |
+| Terminal font size | 14 px (8–48 px) |
 | VSync | Enabled (synchronizes frames with the display refresh rate) |
 | Settings file | `$XDG_CONFIG_HOME/wsap_editor/settings.json` (defaults to `~/.config/wsap_editor/settings.json`) |
 | User keymap file | `$XDG_CONFIG_HOME/wsap_editor/keymap.json` (defaults to `~/.config/wsap_editor/keymap.json`) |
 
-In "Settings → Appearance → Fonts", click a font name to search installed families and compare samples. Font changes apply immediately and persist after clicking "Save Settings". To change VSync, toggle "Settings → Appearance → VSync", save settings, and relaunch, or override per launch with `--vsync` and `--no-vsync`.
+In "Settings → Appearance → Fonts", click the size to enter a decimal value, or click the font name to search installed families. Press `Tab` from the search field to edit the size. The up and down arrows change the selected family. The sample below each name uses the size you entered.
 
-Each Settings tab preserves its category and scroll position; save with `Cmd+S` on macOS or `Ctrl+S` on Linux and Windows. Removing a key from `settings.json` restores its default on reload. Edit `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the Keymap tab to customize keyboard shortcuts.
+The picker multiplies the font size by the window's display scale. When the result falls between device pixels, the popup compares the selected font at your size and at the nearest whole device pixel size within range. The samples use the same magnification. Each grid square represents one source pixel. Alignment refers to the font's em size. Individual strokes can still have antialiased edges.
+
+| Display scale | `10.25 px` in device pixels | Suggested size | Result in device pixels |
+|---|---:|---:|---:|
+| 100% | 10.25 | 10 px | 10 |
+| 125% | 12.8125 | 10.4 px | 13 |
+| 200% | 20.5 | 10.5 px | 21 |
+
+At an exact half pixel, the picker suggests the larger size when both choices fit. Click "Use 10.5 px" at 200% to try the suggestion, or leave your entry unchanged. Click "Apply", press `Enter` in either field, or click a family to apply the size and family together. Press `Escape` or click "Cancel" to discard the draft. Click "Save Settings" to keep changes across launches. The terminal uses whole point sizes for its cell grid, so cell spacing can differ from the sample.
+
+To change VSync, toggle "Settings → Appearance → VSync", save settings, and relaunch, or override per launch with `--vsync` and `--no-vsync`.
+
+Each Settings tab preserves its category and scroll position. You can also save with `Cmd+S` on macOS or `Ctrl+S` on Linux and Windows. Removing a key from `settings.json` restores its default on reload. Edit `$XDG_CONFIG_HOME/wsap_editor/keymap.json` or use the Keymap tab to customize keyboard shortcuts.
 
 Install color themes through "Theme Selector → Search Themes on Web..." or "Search Themes on Web..." in the command palette ([color theme downloads](themes.md)). Change file and directory icons through "Settings → Appearance → Icon Pack", or return to "Codicons (built-in)". UI controls retain the bundled [Microsoft Codicons](../assets/icons/NOTICE.md) and follow the active color theme.
 
