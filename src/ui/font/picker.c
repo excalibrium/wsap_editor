@@ -235,9 +235,9 @@ typedef struct size_row {
 static size_row size_positions(float width, bool suggestion)
 {
     bool narrow = width < 356;
-    float field = narrow ? 8 : 46;
-    float button = narrow ? 27 : 34;
-    float action = width - (suggestion ? (narrow ? 122 : 146) : 12);
+    float field = narrow ? 8.0f : 46.0f;
+    float button = narrow ? 27.0f : 34.0f;
+    float action = width - (suggestion ? (narrow ? 122.0f : 146.0f) : 12.0f);
     float available = action - field - (2 * button + 18);
     /* Leave room for a two-decimal size and the caret before shrinking
      * the alignment button. */
