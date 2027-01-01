@@ -8854,7 +8854,7 @@ static void add_settings_fps_options(settings_view *view)
         { "FPS", WSAP_FPS_METRIC_FPS },
         { "Frame Interval", WSAP_FPS_METRIC_FRAME_TIME },
         { "1% Low FPS", WSAP_FPS_METRIC_ONE_PCT_LOW },
-        { "Slow Frames", WSAP_FPS_METRIC_SLOW_FRAMES },
+        { "Gaps Over 16.7 ms", WSAP_FPS_METRIC_SLOW_FRAMES },
         { "Pacing Jitter", WSAP_FPS_METRIC_PACING_JITTER },
         { "Frame Graph", WSAP_FPS_METRIC_GRAPH },
     };

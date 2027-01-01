@@ -4,7 +4,9 @@
 #endif
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <wui_tk/session_spi.h>
@@ -116,8 +118,10 @@ static void test_timing_overlay(void)
         check_line(&surface, cpu ? "UI thread CPU" : "Frame elapsed", expected);
     }
     assert(ide.fps_total_frames == 4);
+    assert(ide.fps_intervals == 3 && ide.fps_long_gaps == 3);
     assert(wsap_dispatch_action(&ide, WSAP_ACT_DEV_RESET_FRAME_OVERLAY_STATS, NULL));
     assert(!ide.fps_total_frames && !ide.fps_sample_count);
+    assert(!ide.fps_intervals && !ide.fps_long_gaps);
     assert(wui_tk_session_get_stats(s).recording);
     check_line(&surface, "UI thread CPU", "n/a");
     check_line(&surface, "input->present", "n/a");
@@ -137,12 +141,54 @@ static void test_timing_overlay(void)
     wui_tk_session_destroy(s);
 }
 
+static int ascending(const void *a, const void *b)
+{
+    float x = *(const float *)a, y = *(const float *)b;
+    return (x > y) - (x < y);
+}
+
+static void test_cadence(void)
+{
+    wsap_ide ide = {0};
+    ide.show_fps = true;
+    ide.settings.fps_overlay_flags = WSAP_FPS_METRIC_FRAME_TIME | WSAP_FPS_METRIC_PACING_JITTER |
+                                     WSAP_FPS_METRIC_ONE_PCT_LOW;
+    uint64_t now = 1;
+    wsap_ide_record_frame_time(&ide, now, false, 0);
+    enum { CAP = sizeof(ide.fps_samples) / sizeof(ide.fps_samples[0]) };
+    float history[CAP] = {0}, sorted[CAP];
+    for (size_t i = 0; i < CAP * 5; ++i) {
+        size_t n = i < CAP ? i + 1 : CAP;
+        if (i >= CAP) memmove(history, history + 1, (CAP - 1) * sizeof(float));
+        unsigned ms = i < CAP ? (unsigned)(i + 1u) : (unsigned)(i * 79u % 47u + 1u);
+        history[n - 1] = (float)ms;
+        now += WUI_TK_MS_TO_NS(ms);
+        wsap_ide_record_frame_time(&ide, now, false, 0);
+        memcpy(sorted, history, n * sizeof(float));
+        qsort(sorted, n, sizeof(float), ascending);
+        float sum = 0, jitter = 0;
+        for (size_t j = 0; j < n; ++j) {
+            sum += history[j];
+            if (j) jitter += fabsf(history[j] - history[j - 1]);
+        }
+        assert(ide.fps_sample_count == n);
+        assert(ide.fps_p99_ms == sorted[(size_t)((double)(n - 1) * 0.99)]);
+        assert(ide.fps_max_ms == sorted[n - 1]);
+        assert(ide.fps_avg_ms == sum / (float)n);
+        assert(ide.fps_jitter_ms == (n > 1 ? jitter / (float)(n - 1) : 0.0f));
+    }
+    float last = ide.fps_p99_ms;
+    wsap_ide_record_frame_time(&ide, now + WUI_TK_MS_TO_NS(2400), false, 0);
+    assert(ide.fps_p99_ms == last && ide.fps_intervals == 5u * CAP);
+}
+
 int main(void)
 {
     char root[PATH_MAX];
     test_temp_dir_create(root, sizeof(root), "timing");
     test_env_isolate(root);
     test_timing_overlay();
+    test_cadence();
     test_temp_dir_remove(root);
     return 0;
 }

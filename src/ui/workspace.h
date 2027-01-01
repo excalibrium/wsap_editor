@@ -534,7 +534,8 @@ typedef struct wsap_ide {
     uint64_t fps_last_frame_ns;
     uint64_t fps_reset_ns;
     uint64_t fps_total_frames;
-    uint64_t fps_slow_frames;
+    uint64_t fps_intervals;
+    uint64_t fps_long_gaps;
     float fps_cur;
     float fps_avg_ms;
     float fps_max_ms;

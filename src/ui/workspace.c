@@ -1319,13 +1319,6 @@ static void dev_overlay_draw_card(const wsap_ide *ide, wui_tk_canvas *canvas, wu
     wui_tk_canvas_stroke(canvas, card, 6, 1, border);
 }
 
-static int cmp_float_asc(const void *a, const void *b)
-{
-    float fa = *(const float *)a;
-    float fb = *(const float *)b;
-    return (fa > fb) - (fa < fb);
-}
-
 static float sample_proc_rss_mib(void)
 {
 #ifdef _WIN32
@@ -1374,7 +1367,8 @@ void wsap_ide_reset_frame_stats(wsap_ide *ide)
     ide->fps_last_frame_ns = 0u;
     ide->fps_reset_ns = wsap_clock_ns();
     ide->fps_total_frames = 0u;
-    ide->fps_slow_frames = 0u;
+    ide->fps_intervals = 0u;
+    ide->fps_long_gaps = 0u;
     ide->fps_cur = 0.0f;
     ide->fps_avg_ms = 0.0f;
     ide->fps_max_ms = 0.0f;
@@ -1534,13 +1528,13 @@ static void dev_overlay_paint(const wui_tk_widget *w, wui_tk_canvas *canvas)
             nlines++;
         }
         if ((flags & WSAP_FPS_METRIC_SLOW_FRAMES) != 0u) {
-            double pct = ide->fps_total_frames > 0u
-                ? (100.0 * (double)ide->fps_slow_frames / (double)ide->fps_total_frames)
+            double pct = ide->fps_intervals > 0u
+                ? (100.0 * (double)ide->fps_long_gaps / (double)ide->fps_intervals)
                 : 0.0;
             snprintf(lines[nlines].text, sizeof(lines[nlines].text),
-                     "slow >16.7ms  %llu (%.1f%%)",
-                     (unsigned long long)ide->fps_slow_frames, pct);
-            lines[nlines].col = ide->fps_slow_frames > 0u && th ? th->warning : muted;
+                     "gaps >16.7 ms  %llu (%.1f%%)",
+                     (unsigned long long)ide->fps_long_gaps, pct);
+            lines[nlines].col = ide->fps_long_gaps > 0u && th ? th->warning : muted;
             lines[nlines].weight = 400u;
             nlines++;
         }
@@ -1682,6 +1676,46 @@ static const wui_tk_widget_ops DEV_OVERLAY_OPS = {
     .paint = dev_overlay_paint,
 };
 
+static void record_interval(wsap_ide *ide, float ms)
+{
+    enum { CAP = sizeof(ide->fps_samples) / sizeof(ide->fps_samples[0]) };
+    ide->fps_intervals++;
+    if (ms > 16.7f) ide->fps_long_gaps++;
+    ide->fps_samples[ide->fps_sample_idx] = ms;
+    ide->fps_sample_idx = (ide->fps_sample_idx + 1u) % CAP;
+    if (ide->fps_sample_count < CAP) ide->fps_sample_count++;
+
+    /* The sample at floor(0.99 * (n - 1)) is ceil((n - 1) / 100)
+     * positions below the maximum. Keep at most four of 240 intervals. */
+    size_t n = ide->fps_sample_count;
+    size_t last = (n + 98u) / 100u;
+    float largest[1 + (CAP + 98) / 100] = {0};
+    float sum = 0, jitter = 0;
+    size_t index = n == CAP ? ide->fps_sample_idx : 0;
+    float previous = ide->fps_samples[index];
+    for (size_t i = 0; i < n; ++i) {
+        float v = ide->fps_samples[index];
+        if (++index == CAP) index = 0;
+        sum += v;
+        jitter += fabsf(v - previous);
+        previous = v;
+        if (v > largest[last]) {
+            size_t j = last;
+            while (j && v > largest[j - 1]) {
+                largest[j] = largest[j - 1];
+                --j;
+            }
+            largest[j] = v;
+        }
+    }
+    ide->fps_avg_ms = sum / (float)n;
+    ide->fps_max_ms = largest[0];
+    ide->fps_cur = 1000.0f / ide->fps_avg_ms;
+    ide->fps_jitter_ms = n > 1u ? jitter / (float)(n - 1u) : 0.0f;
+    ide->fps_p99_ms = largest[last];
+    ide->fps_one_pct_low = 1000.0f / largest[last];
+}
+
 void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ns, bool gpu, uint64_t gpu_ns)
 {
     if (!ide || !ide->show_fps) return;
@@ -1691,44 +1725,10 @@ void wsap_ide_record_frame_time(wsap_ide *ide, uint64_t now_ns, bool gpu, uint64
         ide->fps_reset_ns = now_ns;
     }
     ide->fps_total_frames++;
-    float dt_ms = 0.0f;
-    if (ide->fps_last_frame_ns > 0u && now_ns > ide->fps_last_frame_ns) {
-        uint64_t dns = now_ns - ide->fps_last_frame_ns;
-        if (dns > 0u && dns < 2000000000ULL) {
-            dt_ms = (float)dns / 1000000.0f;
-        }
-    }
-    if (dt_ms > 0.0f) {
-        if (dt_ms > 16.7f) ide->fps_slow_frames++;
-        const size_t cap = sizeof(ide->fps_samples) / sizeof(ide->fps_samples[0]);
-        ide->fps_samples[ide->fps_sample_idx] = dt_ms;
-        ide->fps_sample_idx = (ide->fps_sample_idx + 1u) % cap;
-        if (ide->fps_sample_count < cap) ide->fps_sample_count++;
-
-        float sum = 0.0f, mx = 0.0f, jitter_sum = 0.0f;
-        size_t n = ide->fps_sample_count;
-        size_t start = (ide->fps_sample_idx + cap - n) % cap;
-        float prev = 0.0f;
-        float sorted[240];
-        for (size_t i = 0u; i < n; i++) {
-            float v = ide->fps_samples[(start + i) % cap];
-            sorted[i] = v;
-            sum += v;
-            if (v > mx) mx = v;
-            if (i > 0u) jitter_sum += fabsf(v - prev);
-            prev = v;
-        }
-        float avg = sum / (float)n;
-        ide->fps_avg_ms = avg;
-        ide->fps_max_ms = mx;
-        ide->fps_cur = avg > 0.0f ? (1000.0f / avg) : 0.0f;
-        ide->fps_jitter_ms = n > 1u ? (jitter_sum / (float)(n - 1u)) : 0.0f;
-
-        qsort(sorted, n, sizeof(sorted[0]), cmp_float_asc);
-        size_t p99_idx = (size_t)((double)(n - 1u) * 0.99);
-        if (p99_idx >= n) p99_idx = n - 1u;
-        ide->fps_p99_ms = sorted[p99_idx];
-        ide->fps_one_pct_low = ide->fps_p99_ms > 0.0f ? (1000.0f / ide->fps_p99_ms) : 0.0f;
+    if (ide->fps_last_frame_ns && now_ns > ide->fps_last_frame_ns) {
+        uint64_t gap = now_ns - ide->fps_last_frame_ns;
+        /* Long idle periods affect cadence only. Input latency is uncapped. */
+        if (gap < WUI_TK_MS_TO_NS(2000)) record_interval(ide, (float)gap / 1000000.0f);
     }
     if ((ide->settings.fps_overlay_flags & WSAP_FPS_METRIC_MEMORY_RSS) != 0u &&
         (ide->fps_rss_last_ns == 0u || now_ns - ide->fps_rss_last_ns >= 500000000ULL)) {
