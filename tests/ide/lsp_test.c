@@ -1344,6 +1344,53 @@ static void test_poll_framing(const char *self_exe, const char *root)
     wsap_lsp_destroy(client);
 }
 
+#ifdef _WIN32
+static void test_windows_cmd_server(const char *self_exe, const char *root)
+{
+    char bin[PATH_MAX], shim[PATH_MAX], script_path[PATH_MAX], script[PATH_MAX * 2];
+    char exe[PATH_MAX], env[PATH_MAX + 32], error[256];
+    test_path_join(bin, sizeof(bin), root, "win-lsp");
+    test_mkdir_p(bin);
+    test_path_join(shim, sizeof(shim), bin, "pyright-langserver");
+    test_write_string(shim, "#!/bin/sh\nexit 0\n");
+    snprintf(exe, sizeof(exe), "%s", self_exe);
+    for (char *p = exe; *p; ++p)
+        if (*p == '/') *p = '\\';
+    int n = snprintf(script, sizeof(script), "@echo off\r\n\"%s\" --fake-lsp %%*\r\n", exe);
+    assert(n > 0 && (size_t)n < sizeof(script));
+    test_path_join(script_path, sizeof(script_path), bin, "pyright-langserver.cmd");
+    test_write_string(script_path, script);
+    snprintf(env, sizeof(env), "PATH='%s'", bin);
+
+    const wsap_lsp_server_spec *pyright = wsap_lsp_server_named("pyright-langserver", "python");
+    assert(pyright);
+    struct wsap_lsp_config config;
+    assert(wsap_lsp_config_parse(pyright, "pyright-langserver", "--stdio", env, &config,
+                                 error, sizeof(error)));
+    assert(wsap_lsp_installed(pyright, &config));
+    wsap_lsp_client *client = NULL;
+    assert(wsap_lsp_start_server(pyright, &config, root, NULL, NULL, &client));
+    int init_calls = 0;
+    assert(wsap_lsp_initialize(client, on_init, &init_calls) > 0);
+    pump_until(client, &init_calls);
+    wsap_lsp_destroy(client);
+    wsap_lsp_config_clear(&config);
+
+    /* Extensionless shims and cmd.exe builtins are never servers. */
+    test_path_join(shim, sizeof(shim), bin, "onlyextless");
+    test_write_string(shim, "#!/bin/sh\nexit 0\n");
+    test_path_join(script_path, sizeof(script_path), bin, "echo.cmd");
+    test_write_string(script_path, "@echo off\r\n");
+    assert(!wsap_lsp_config_parse(pyright, "onlyextless", "--stdio", env, &config,
+                                  error, sizeof(error)));
+    assert(!wsap_lsp_config_parse(pyright, "echo", "--stdio", env, &config,
+                                  error, sizeof(error)));
+    const char *args[] = {"--fake-lsp"};
+    assert(!wsap_lsp_start("echo", args, 1, root, NULL, &client) && !client);
+    assert(!wsap_lsp_start(shim, args, 1, root, NULL, &client) && !client);
+}
+#endif
+
 int main(int argc, char **argv)
 {
 #ifdef _WIN32
@@ -1379,6 +1426,9 @@ int main(int argc, char **argv)
 
     test_words();
     test_server_config(self_exe, root);
+#ifdef _WIN32
+    test_windows_cmd_server(self_exe, root);
+#endif
     test_closed_pipe();
     test_uri_conversion();
     test_editor_text_sync(self_exe, root);

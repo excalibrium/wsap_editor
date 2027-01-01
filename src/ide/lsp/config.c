@@ -3,6 +3,7 @@
 #include "ide/lsp/config.h"
 #include "platform/path.h"
 #ifdef _WIN32
+#include "ide/task/launch.h"
 #include "platform/win32/utf.h"
 #endif
 #include "platform/program.h"
@@ -141,6 +142,7 @@ bool wsap_lsp_env_valid(const char *entry)
     return entry && env_name(entry);
 }
 
+#ifndef _WIN32
 static const char *env_value(const struct wsap_lsp_config *config, const char *name)
 {
     size_t length = strlen(name);
@@ -150,6 +152,7 @@ static const char *env_value(const struct wsap_lsp_config *config, const char *n
     }
     return NULL;
 }
+#endif
 
 void wsap_lsp_config_clear(struct wsap_lsp_config *config)
 {
@@ -327,12 +330,40 @@ bool wsap_lsp_installed(const wsap_lsp_server_spec *spec, const struct wsap_lsp_
 {
     char *program = wsap_lsp_program(spec, config);
     if (!program) return false;
+#ifdef _WIN32
+    bool found = false;
+    if (!wsap_task_win_is_explicit_path(program) || wsap_path_absolute(program)) {
+        size_t count = config ? config->env_count : 0;
+        char **env = NULL;
+        bool env_ok = true;
+        if (count) {
+            env_ok = count <= SIZE_MAX / sizeof(*env) - 1u;
+            if (env_ok) env = calloc(count + 1u, sizeof(*env));
+            if (env_ok && env)
+                for (size_t i = 0; i < count; ++i) env[i] = config->env[i];
+            env_ok = env_ok && env != NULL;
+        }
+        if (env_ok) {
+            char *resolved = NULL;
+            bool shell = false;
+            bool builtin = false;
+            if (wsap_task_resolve_program(program, NULL, env, &resolved, &shell, &builtin) &&
+                !builtin)
+                found = true;
+            free(resolved);
+        }
+        free(env);
+    }
+    free(program);
+    return found;
+#else
     bool allowed = !strchr(program, '/') || wsap_path_absolute(program);
     char *file = allowed ? wsap_find_program(program, env_value(config, "PATH")) : NULL;
     bool found = file != NULL;
     free(file);
     free(program);
     return found;
+#endif
 }
 
 const wsap_lsp_server_spec *wsap_lsp_find_secondary_server(const char *lang, const char *primary_cmd,
