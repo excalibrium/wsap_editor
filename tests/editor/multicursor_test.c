@@ -64,6 +64,19 @@ static void test_normalize_and_utf8(void)
     assert(wsap_cursors_add(&cs, (struct wsap_cursor){1, 1, 0, false}, doc));
     assert(cs.count == 1);
 
+    /* Sorting and merging preserve the primary selection's direction and column. */
+    cs.items[0] = (struct wsap_cursor){5, 5, 0, false};
+    cs.items[1] = (struct wsap_cursor){3, 1, 0, false};
+    cs.items[2] = (struct wsap_cursor){0, 4, 4, true};
+    cs.items[3] = (struct wsap_cursor){3, 1, 11, true};
+    cs.count = 4;
+    cs.primary = 3;
+    wsap_cursors_normalize(&cs, doc);
+    assert(cs.count == 2 && cs.primary == 0);
+    assert(cs.items[0].anchor == 4 && cs.items[0].head == 0);
+    assert(cs.items[0].has_preferred_col && cs.items[0].preferred_col == 11);
+    assert(cs.items[1].head == 5);
+
     /* Empty cursor count always stays >= 1. */
     cs.count = 0;
     wsap_cursors_normalize(&cs, doc);
@@ -436,6 +449,32 @@ static void test_multicursor_select_and_edit(void)
     editor_document_destroy(doc);
 }
 
+static void test_insert_rejected_batch_preserves_cursors(void)
+{
+    struct wsap_cursors cs;
+    assert(wsap_cursors_init(&cs));
+    struct editor_document *doc = doc_with("abc");
+    cs.items[0] = (struct wsap_cursor){2, 2, 7, true};
+    cs.items[1] = (struct wsap_cursor){0, 0, 8, true};
+    cs.items[2] = (struct wsap_cursor){2, 2, 9, true};
+    cs.count = 3;
+    cs.primary = 2;
+    uint64_t rev = editor_document_revision(doc);
+    /* This length cannot fit in the undo record, even before copying bytes. */
+    assert(!wsap_edit_insert(&cs, doc, "x", SIZE_MAX));
+    assert_doc_eq(doc, "abc");
+    assert(editor_document_revision(doc) == rev);
+    assert(cs.count == 3 && cs.primary == 2);
+    assert(cs.items[0].head == 2 && cs.items[0].preferred_col == 7);
+    assert(cs.items[1].head == 0 && cs.items[1].preferred_col == 8);
+    assert(cs.items[2].head == 2 && cs.items[2].preferred_col == 9);
+    assert(wsap_edit_insert(&cs, doc, "x", 1));
+    assert_doc_eq(doc, "xabxc");
+    assert(cs.count == 2 && cs.primary == 1);
+    wsap_cursors_free(&cs);
+    editor_document_destroy(doc);
+}
+
 static void test_insert_batches_and_read_only(void)
 {
     struct editor_document *doc;
@@ -522,21 +561,19 @@ static void test_insert_batches_and_read_only(void)
     editor_document_destroy(doc);
 
     /* More than eight cursors use the heap batch path with one undo step. */
-    enum { BATCH = 200 };
+    enum { BATCH = 1000 };
     char *original = malloc(2 * BATCH + 1);
     char *expected = malloc(4 * BATCH + 1);
     assert(original && expected);
     for (size_t i = 0; i < BATCH; ++i) {
         original[2 * i] = 'a';
         original[2 * i + 1] = '\n';
-        memcpy(expected + 4 * i, "XYa\n", 4);
+        memcpy(expected + 4 * i, "aXY\n", 4);
     }
     original[2 * BATCH] = '\0';
     expected[4 * BATCH] = '\0';
     doc = doc_with(original);
-    wsap_cursors_set(&cs, 0, 0);
-    for (size_t i = 1; i < BATCH; ++i)
-        assert(wsap_cursors_add(&cs, (struct wsap_cursor){2 * i, 2 * i, 0, false}, doc));
+    assert(wsap_cursors_set_line_ends(&cs, doc, 0, 2 * BATCH - 1));
     cs.items[0].preferred_col = 7;
     cs.items[0].has_preferred_col = true;
     rev = editor_document_revision(doc);
@@ -545,7 +582,7 @@ static void test_insert_batches_and_read_only(void)
     assert_doc_eq(doc, expected);
     assert(cs.count == BATCH);
     for (size_t i = 0; i < BATCH; ++i) {
-        assert(cs.items[i].anchor == 4 * i + 2 && cs.items[i].head == 4 * i + 2);
+        assert(cs.items[i].anchor == 4 * i + 3 && cs.items[i].head == 4 * i + 3);
         assert(!cs.items[i].has_preferred_col);
     }
     assert(editor_document_undo(doc, NULL));
@@ -599,31 +636,6 @@ static void test_insert_batches_and_read_only(void)
     assert(cs.count == 2);
     assert(cs.items[0].head == 2 && cs.items[1].head == 7);
     editor_document_destroy(doc);
-
-    /* One thousand cursors verify exact bytes and offsets. */
-    enum { LARGE = 1000 };
-    original = malloc(2 * LARGE + 1);
-    expected = malloc(4 * LARGE + 1);
-    assert(original && expected);
-    for (size_t i = 0; i < LARGE; ++i) {
-        original[2 * i] = 'a';
-        original[2 * i + 1] = '\n';
-        memcpy(expected + 4 * i, "xya\n", 4);
-    }
-    original[2 * LARGE] = '\0';
-    expected[4 * LARGE] = '\0';
-    doc = doc_with(original);
-    wsap_cursors_set(&cs, 0, 0);
-    for (size_t i = 1; i < LARGE; ++i)
-        assert(wsap_cursors_add(&cs, (struct wsap_cursor){2 * i, 2 * i, 0, false}, doc));
-    assert(wsap_edit_insert(&cs, doc, "xy", 2));
-    assert_doc_eq(doc, expected);
-    assert(cs.count == LARGE);
-    for (size_t i = 0; i < LARGE; ++i)
-        assert(cs.items[i].anchor == 4 * i + 2 && cs.items[i].head == 4 * i + 2);
-    editor_document_destroy(doc);
-    free(original);
-    free(expected);
 
     wsap_cursors_free(&cs);
 }
@@ -1717,6 +1729,7 @@ int main(void)
     test_word_and_enclosing_bracket();
     test_skip_match();
     test_multicursor_select_and_edit();
+    test_insert_rejected_batch_preserves_cursors();
     test_insert_batches_and_read_only();
     test_line_edits_comments_and_kill_ring();
     test_delete_word_overlaps();

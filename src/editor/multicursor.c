@@ -534,135 +534,90 @@ const struct wsap_cursor *wsap_cursors_primary_const(
     return &cursors->items[cursors->primary < cursors->count ? cursors->primary : 0];
 }
 
-struct sort_cursor {
-    struct wsap_cursor c;
-    bool primary;
-};
-
-static int cmp_sort_cursor(const void *pa, const void *pb)
+static int cmp_cursor(const void *pa, const void *pb)
 {
-    const struct sort_cursor *a = (const struct sort_cursor *)pa;
-    const struct sort_cursor *b = (const struct sort_cursor *)pb;
-    uint64_t as = wsap_cursor_start(a->c);
-    uint64_t bs = wsap_cursor_start(b->c);
-    if (as != bs) {
-        return as < bs ? -1 : 1;
-    }
-    uint64_t ae = wsap_cursor_end(a->c);
-    uint64_t be = wsap_cursor_end(b->c);
-    if (ae != be) {
-        return ae < be ? -1 : 1;
-    }
-    if (a->c.head != b->c.head) {
-        return a->c.head < b->c.head ? -1 : 1;
-    }
+    const struct wsap_cursor *a = pa, *b = pb;
+    uint64_t start_a = wsap_cursor_start(*a), start_b = wsap_cursor_start(*b);
+    if (start_a != start_b) return start_a < start_b ? -1 : 1;
+    uint64_t end_a = wsap_cursor_end(*a), end_b = wsap_cursor_end(*b);
+    if (end_a != end_b) return end_a < end_b ? -1 : 1;
+    if (a->head != b->head) return a->head < b->head ? -1 : 1;
     return 0;
+}
+
+/* Adjacent selections stay distinct. Duplicate carets and interior overlaps merge. */
+static bool cursor_follows(struct wsap_cursor a, struct wsap_cursor b)
+{
+    uint64_t last = wsap_cursor_end(a), next = wsap_cursor_start(b);
+    return next > last || (next == last && (!wsap_cursor_empty(a) || !wsap_cursor_empty(b)));
+}
+
+/* A pending edit borrows its input until clamping or sorting requires a copy.
+ * In-place normalization cannot fail. Both callers supply a nonempty set. */
+static bool normalize_items(struct wsap_cursor_snapshot *set,
+                            const struct editor_text *text, bool borrowed)
+{
+    if (set->primary >= set->count) set->primary = set->count - 1;
+    bool sorted = true;
+    for (size_t i = 0; i < set->count; ++i) {
+        struct wsap_cursor cur = set->items[i];
+        if (text) {
+            bool empty = wsap_cursor_empty(cur);
+            cur.head = text_clamp_utf8(text, cur.head);
+            cur.anchor = empty ? cur.head : text_clamp_utf8(text, cur.anchor);
+        }
+        if (i && !cursor_follows(set->items[i - 1], cur)) sorted = false;
+        if (borrowed && (!sorted || cur.head != set->items[i].head ||
+                         cur.anchor != set->items[i].anchor)) {
+            if (set->count > SIZE_MAX / sizeof(cur)) return false;
+            struct wsap_cursor *copy = malloc(set->count * sizeof(cur));
+            if (!copy) return false;
+            memcpy(copy, set->items, set->count * sizeof(cur));
+            set->items = copy;
+            borrowed = false;
+        }
+        if (!borrowed) set->items[i] = cur;
+    }
+    if (sorted) return true;
+
+    struct wsap_cursor primary = set->items[set->primary];
+    qsort(set->items, set->count, sizeof(*set->items), cmp_cursor);
+    size_t out = 0;
+    set->primary = SIZE_MAX;
+    for (size_t i = 0; i < set->count; ++i) {
+        struct wsap_cursor cur = set->items[i];
+        bool selected = cur.anchor == primary.anchor && cur.head == primary.head;
+        if (selected) cur = primary;
+        if (out && !cursor_follows(set->items[out - 1], cur)) {
+            struct wsap_cursor *prev = &set->items[out - 1];
+            uint64_t start = wsap_cursor_start(*prev);
+            uint64_t end = u64_max(wsap_cursor_end(*prev), wsap_cursor_end(cur));
+            if (set->primary != out - 1) *prev = cur;
+            bool forward = prev->head >= prev->anchor;
+            prev->anchor = forward ? start : end;
+            prev->head = forward ? end : start;
+        } else {
+            set->items[out++] = cur;
+        }
+        if (selected) set->primary = out - 1;
+    }
+    set->count = out;
+    return true;
 }
 
 void wsap_cursors_normalize(struct wsap_cursors *cursors,
                             const struct editor_document *doc)
 {
-    if (!cursors) {
+    if (!cursors) return;
+    if (!cursors->count) {
+        if (grow_array((void **)&cursors->items, &cursors->capacity, 1,
+                       sizeof(*cursors->items))) wsap_cursors_set(cursors, 0, 0);
         return;
     }
-    if (cursors->count == 0) {
-        if (!grow_array((void **)&cursors->items, &cursors->capacity, 1,
-                        sizeof(*cursors->items))) {
-            return;
-        }
-        cursors->items[0] = (struct wsap_cursor){0, 0, 0, false};
-        cursors->count = 1;
-        cursors->primary = 0;
-        return;
-    }
-    if (cursors->primary >= cursors->count) {
-        cursors->primary = cursors->count - 1;
-    }
-    const struct editor_text *text = doc ? editor_document_text(doc) : NULL;
-    if (text) {
-        for (size_t i = 0; i < cursors->count; i++) {
-            struct wsap_cursor *c = &cursors->items[i];
-            bool empty = c->anchor == c->head;
-            c->head = text_clamp_utf8(text, c->head);
-            c->anchor = empty ? c->head : text_clamp_utf8(text, c->anchor);
-        }
-    }
-    if (cursors->count == 1) {
-        cursors->primary = 0;
-        return;
-    }
-
-    size_t i = 1;
-    for (; i < cursors->count; ++i) {
-        struct wsap_cursor a = cursors->items[i - 1], b = cursors->items[i];
-        uint64_t next = wsap_cursor_start(b), last = wsap_cursor_end(a);
-        if (next < last || (next == last && wsap_cursor_empty(a) && wsap_cursor_empty(b))) break;
-    }
-    if (i == cursors->count) return;
-    if (cursors->count > SIZE_MAX / sizeof(struct sort_cursor)) {
-        return;
-    }
-    struct sort_cursor *tmp = malloc(cursors->count * sizeof(*tmp));
-    if (!tmp) {
-        return;
-    }
-    for (size_t k = 0; k < cursors->count; k++) {
-        tmp[k].c = cursors->items[k];
-        tmp[k].primary = (k == cursors->primary);
-    }
-    qsort(tmp, cursors->count, sizeof(*tmp), cmp_sort_cursor);
-
-    size_t out = 0;
-    size_t primary_idx = 0;
-    for (size_t k = 0; k < cursors->count; k++) {
-        struct wsap_cursor cur = tmp[k].c;
-        bool cur_primary = tmp[k].primary;
-        if (out == 0) {
-            cursors->items[out] = cur;
-            if (cur_primary) {
-                primary_idx = out;
-            }
-            out++;
-            continue;
-        }
-        struct wsap_cursor *prev = &cursors->items[out - 1];
-        uint64_t ps = wsap_cursor_start(*prev);
-        uint64_t pe = wsap_cursor_end(*prev);
-        uint64_t cs = wsap_cursor_start(cur);
-        uint64_t ce = wsap_cursor_end(cur);
-        bool both_empty = (ps == pe && cs == ce && ps == cs);
-        /* Strict interior overlap merges while adjacent non-empty line
-         * selections stay distinct. */
-        if (both_empty || cs < pe) {
-            bool prev_primary = (primary_idx == out - 1);
-            bool forward = cur.head >= cur.anchor;
-            uint64_t pref = cur.preferred_col;
-            bool has_pref = cur.has_preferred_col;
-            if (prev_primary && !cur_primary) {
-                forward = prev->head >= prev->anchor;
-                pref = prev->preferred_col;
-                has_pref = prev->has_preferred_col;
-            }
-            uint64_t ns = u64_min(ps, cs);
-            uint64_t ne = u64_max(pe, ce);
-            prev->anchor = forward ? ns : ne;
-            prev->head = forward ? ne : ns;
-            prev->preferred_col = pref;
-            prev->has_preferred_col = has_pref;
-            if (cur_primary) {
-                primary_idx = out - 1;
-            }
-        } else {
-            cursors->items[out] = cur;
-            if (cur_primary) {
-                primary_idx = out;
-            }
-            out++;
-        }
-    }
-    free(tmp);
-    cursors->count = out;
-    cursors->primary = primary_idx;
+    struct wsap_cursor_snapshot set = {cursors->items, cursors->count, cursors->primary};
+    normalize_items(&set, editor_document_text(doc), false);
+    cursors->count = set.count;
+    cursors->primary = set.primary;
 }
 
 bool wsap_cursors_add(struct wsap_cursors *cursors, struct wsap_cursor cursor,
@@ -1837,93 +1792,65 @@ bool wsap_edit_wrap_selections(struct wsap_cursor *items, size_t count,
     return true;
 }
 
+static bool insert_many(struct wsap_cursors *cursors, struct editor_document *doc,
+                        const char *utf8, size_t len)
+{
+    struct wsap_cursor_snapshot set = {cursors->items, cursors->count, cursors->primary};
+    struct editor_replacement local[8];
+    if (set.count > SIZE_MAX / sizeof(*local) ||
+        !normalize_items(&set, editor_document_text(doc), true)) return false;
+
+    size_t capacity = set.count;
+    if (!len) {
+        for (size_t i = 0; i < set.count; ++i)
+            capacity -= wsap_cursor_empty(set.items[i]);
+    }
+    struct editor_replacement *edits =
+        capacity <= 8 ? local : malloc(capacity * sizeof(*edits));
+    bool ok = false;
+    if (edits) {
+        size_t count = 0;
+        for (size_t i = 0; i < set.count; ++i) {
+            uint64_t start = wsap_cursor_start(set.items[i]);
+            uint64_t remove = wsap_cursor_end(set.items[i]) - start;
+            if (remove || len)
+                edits[count++] = (struct editor_replacement){start, remove, utf8, len};
+        }
+        ok = !count || editor_document_replace_many(doc, edits, count);
+        if (edits != local) free(edits);
+    }
+    if (ok) {
+        uint64_t removed = 0, inserted = 0;
+        for (size_t i = 0; i < set.count; ++i) {
+            uint64_t start = wsap_cursor_start(set.items[i]);
+            inserted += len;
+            uint64_t caret = start - removed + inserted;
+            removed += wsap_cursor_end(set.items[i]) - start;
+            cursors->items[i] = (struct wsap_cursor){.anchor = caret, .head = caret};
+        }
+        cursors->count = set.count;
+        cursors->primary = set.primary;
+        wsap_cursors_normalize(cursors, doc);
+    }
+    if (set.items != cursors->items) free(set.items);
+    return ok;
+}
+
 bool wsap_edit_insert(struct wsap_cursors *cursors,
                       struct editor_document *doc, const char *utf8,
                       size_t len)
 {
-    if (!cursors || !doc || editor_document_read_only(doc)) {
-        return false;
-    }
-    if (!utf8 && len > 0) {
-        return false;
-    }
-    if (len == 0) {
-        bool any = false;
-        for (size_t i = 0; i < cursors->count; i++) {
-            if (!wsap_cursor_empty(cursors->items[i])) {
-                any = true;
-                break;
-            }
-        }
-        if (!any) {
-            for (size_t i = 0; i < cursors->count; i++) {
-                cursors->items[i].has_preferred_col = false;
-            }
-            wsap_cursors_normalize(cursors, doc);
-            return true;
-        }
-    }
-    if (cursors->count <= 1) {
-        /* A single cursor keeps typing edits so adjacent keystrokes coalesce. */
-        bool ok = true;
-        for (size_t i = cursors->count; i > 0; i--) {
-            size_t idx = i - 1;
-            uint64_t s = wsap_cursor_start(cursors->items[idx]);
-            uint64_t e = wsap_cursor_end(cursors->items[idx]);
-            if (!apply_cursor_replace(cursors, doc, idx, s, e, utf8, len,
-                                      s + len, s + len)) {
-                ok = false;
-                break;
-            }
-        }
-        wsap_cursors_normalize(cursors, doc);
-        return ok;
+    if (!cursors || !doc || editor_document_read_only(doc) || (!utf8 && len)) return false;
+    if (cursors->count > 1) return insert_many(cursors, doc, utf8, len);
+    /* Keep consecutive single-cursor keystrokes in the same typing undo group. */
+    if (cursors->count) {
+        uint64_t start = wsap_cursor_start(cursors->items[0]);
+        uint64_t end = wsap_cursor_end(cursors->items[0]);
+        if (!apply_cursor_replace(cursors, doc, 0, start, end, utf8, len,
+                                  start + len, start + len)) return false;
     }
     wsap_cursors_normalize(cursors, doc);
-    size_t n = cursors->count;
-    struct editor_replacement local_edits[8];
-    if (n > SIZE_MAX / sizeof(*local_edits)) return false;
-    struct editor_replacement *edits =
-        n <= 8 ? local_edits : malloc(n * sizeof(*edits));
-    if (!edits) return false;
-    size_t count = 0;
-    for (size_t i = 0; i < n; ++i) {
-        uint64_t s = wsap_cursor_start(cursors->items[i]);
-        uint64_t e = wsap_cursor_end(cursors->items[i]);
-        uint64_t remove = e - s;
-        if (remove == 0 && len == 0) continue;
-        edits[count++] = (struct editor_replacement){
-            .offset = s,
-            .remove = remove,
-            .bytes = utf8,
-            .length = len,
-        };
-    }
-    bool ok = count == 0 || editor_document_replace_many(doc, edits, count);
-    if (ok) {
-        uint64_t removed_before = 0;
-        uint64_t inserted_before = 0;
-        for (size_t i = 0; i < cursors->count; ++i) {
-            struct wsap_cursor *c = &cursors->items[i];
-            uint64_t s = wsap_cursor_start(*c);
-            uint64_t e = wsap_cursor_end(*c);
-            uint64_t remove = e - s;
-            uint64_t offset;
-            if (remove == 0 && len == 0) {
-                offset = s - removed_before;
-            } else {
-                offset = s - removed_before + inserted_before + len;
-                removed_before += remove;
-                inserted_before += len;
-            }
-            c->anchor = offset;
-            c->head = offset;
-            c->has_preferred_col = false;
-        }
-        wsap_cursors_normalize(cursors, doc);
-    }
-    if (edits != local_edits) free(edits);
-    return ok;
+    return true;
 }
 
 static int cmp_replacement(const void *pa, const void *pb)
@@ -2037,15 +1964,8 @@ static bool edit_delete_ranges(struct wsap_cursors *cursors,
     if (ok) {
         size_t e = 0;
         uint64_t removed = 0;
-        uint64_t prev = 0;
         for (size_t i = 0; i < cursors->count; ++i) {
             uint64_t p = wsap_cursor_start(cursors->items[i]);
-            /* Reset the scan if normalization skipped sorting on allocation failure. */
-            if (p < prev) {
-                e = 0;
-                removed = 0;
-            }
-            prev = p;
             while (e < count && edits[e].offset + edits[e].remove < p) {
                 removed += edits[e].remove;
                 ++e;
