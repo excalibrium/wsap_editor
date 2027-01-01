@@ -1863,20 +1863,66 @@ bool wsap_edit_insert(struct wsap_cursors *cursors,
             return true;
         }
     }
-    size_t undo = cursors->count > 1 ? editor_document_mark_undo(doc) : 0;
-    bool ok = true;
-    for (size_t i = cursors->count; i > 0; i--) {
-        size_t idx = i - 1;
-        uint64_t s = wsap_cursor_start(cursors->items[idx]);
-        uint64_t e = wsap_cursor_end(cursors->items[idx]);
-        if (!apply_cursor_replace(cursors, doc, idx, s, e, utf8, len,
-                                  s + len, s + len)) {
-            ok = false;
-            break;
+    if (cursors->count <= 1) {
+        /* A single cursor keeps typing edits so adjacent keystrokes coalesce. */
+        bool ok = true;
+        for (size_t i = cursors->count; i > 0; i--) {
+            size_t idx = i - 1;
+            uint64_t s = wsap_cursor_start(cursors->items[idx]);
+            uint64_t e = wsap_cursor_end(cursors->items[idx]);
+            if (!apply_cursor_replace(cursors, doc, idx, s, e, utf8, len,
+                                      s + len, s + len)) {
+                ok = false;
+                break;
+            }
         }
+        wsap_cursors_normalize(cursors, doc);
+        return ok;
     }
-    if (cursors->count > 1) editor_document_join_undo(doc, undo);
     wsap_cursors_normalize(cursors, doc);
+    size_t n = cursors->count;
+    struct editor_replacement local_edits[8];
+    if (n > SIZE_MAX / sizeof(*local_edits)) return false;
+    struct editor_replacement *edits =
+        n <= 8 ? local_edits : malloc(n * sizeof(*edits));
+    if (!edits) return false;
+    size_t count = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t s = wsap_cursor_start(cursors->items[i]);
+        uint64_t e = wsap_cursor_end(cursors->items[i]);
+        uint64_t remove = e - s;
+        if (remove == 0 && len == 0) continue;
+        edits[count++] = (struct editor_replacement){
+            .offset = s,
+            .remove = remove,
+            .bytes = utf8,
+            .length = len,
+        };
+    }
+    bool ok = count == 0 || editor_document_replace_many(doc, edits, count);
+    if (ok) {
+        uint64_t removed_before = 0;
+        uint64_t inserted_before = 0;
+        for (size_t i = 0; i < cursors->count; ++i) {
+            struct wsap_cursor *c = &cursors->items[i];
+            uint64_t s = wsap_cursor_start(*c);
+            uint64_t e = wsap_cursor_end(*c);
+            uint64_t remove = e - s;
+            uint64_t offset;
+            if (remove == 0 && len == 0) {
+                offset = s - removed_before;
+            } else {
+                offset = s - removed_before + inserted_before + len;
+                removed_before += remove;
+                inserted_before += len;
+            }
+            c->anchor = offset;
+            c->head = offset;
+            c->has_preferred_col = false;
+        }
+        wsap_cursors_normalize(cursors, doc);
+    }
+    if (edits != local_edits) free(edits);
     return ok;
 }
 
