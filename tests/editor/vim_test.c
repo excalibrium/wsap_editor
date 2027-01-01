@@ -1260,7 +1260,7 @@ static void test_chunk_boundaries(void)
     assert(vim_word_end(text, 0u, false) == 0u);
     assert(vim_word_end_back(text, 0u, false) == 0u);
 
-    /* 600 spaces + word: every chunk boundary crossed in both directions. */
+    /* Scan long runs of whitespace in both directions. */
     char spaces[604];
     memset(spaces, ' ', 600);
     memcpy(spaces + 600, "word", 4);
@@ -1283,13 +1283,13 @@ static void test_chunk_boundaries(void)
     assert(vim_word_end_back(text, 600u, false) == 0u);
     assert(vim_word_end_back(text, 604u, false) == 603u);
 
-    /* UTF-8 characters straddling the 255/256 and 511/512 boundaries. */
-    char utf8[604];
-    memset(utf8, ' ', sizeof(utf8));
-    memcpy(utf8 + 255, "\xC3\xA9", 2);       /* é at 255..256 */
-    memcpy(utf8 + 511, "\xE2\x82\xAC", 3);   /* € at 511..513 */
-    memcpy(utf8 + 600, "word", 4);
-    assert(editor_text_set(text, utf8, sizeof(utf8)));
+    /* Split the bytes of é and € across the original and inserted text. */
+    spaces[255] = (char)0xC3;
+    spaces[511] = (char)0xE2;
+    spaces[513] = (char)0xAC;
+    assert(editor_text_set(text, spaces, sizeof(spaces)));
+    assert(editor_text_replace(text, 256, 1, "\xA9", 1));
+    assert(editor_text_replace(text, 512, 1, "\x82", 1));
     assert(vim_byte(text, 255u) == 0xC3u && vim_byte(text, 256u) == 0xA9u);
     assert(vim_byte(text, 511u) == 0xE2u && vim_byte(text, 512u) == 0x82u &&
            vim_byte(text, 513u) == 0xACu && vim_byte(text, 604u) == 0u);
@@ -1319,6 +1319,29 @@ static void test_chunk_boundaries(void)
     assert(vim_word_end(text, 511u, false) == 603u);
     assert(vim_word_end_back(text, 600u, false) == 511u);
     assert(vim_word_end_back(text, 511u, false) == 255u);
+    editor_text_destroy(text);
+}
+
+static void test_fragmented_motions(void)
+{
+    static const char line[] = "First.  Next\r\n\r\n\"ab\\\"c\" z";
+    struct editor_text *text = editor_text_create();
+    assert(text);
+    for (size_t i = sizeof(line) - 1; i; --i)
+        assert(editor_text_insert(text, 0, line + i - 1, 1));
+
+    assert(vim_sentence(text, 0, true) == 8);
+    assert(vim_sentence(text, 8, true) == 14);
+    assert(vim_sentence(text, 16, false) == 14);
+    struct vim_range range;
+    assert(vim_object(text, NULL, 2, 's', false, 1, &range));
+    assert(range.start == 0 && range.end == 6);
+    assert(vim_object(text, NULL, 20, '"', false, 1, &range));
+    assert(range.start == 17 && range.end == 22);
+    uint64_t hit;
+    assert(vim_find_char(text, 16, '"', true, false, 2, &hit) && hit == 22);
+    assert(vim_find_char(text, 24, '"', false, true, 2, &hit) && hit == 21);
+    assert(!vim_find_char(text, 8, '"', true, false, 1, &hit));
     editor_text_destroy(text);
 }
 
@@ -1385,6 +1408,7 @@ int main(void)
     test_bound_comments();
     test_host_requests();
     test_chunk_boundaries();
+    test_fragmented_motions();
     test_edge_cases();
     assert(!failed);
     printf("PASS: vim tests\n");

@@ -263,8 +263,17 @@ static void model_check(const struct editor_text *text, const struct model *mode
         assert(!memcmp(span, model->bytes + at, n));
         at += n;
     }
-    char local[32], *heap;
+    uint64_t start;
     size_t n;
+    for (uint64_t end = model->length; end;) {
+        const char *chunk = editor_text_chunk(text, end - 1, &start, &n);
+        assert(chunk && start < end && n >= end - start && n <= model->length - start);
+        assert(!memcmp(chunk, model->bytes + start, n));
+        end = start;
+    }
+    assert(!editor_text_chunk(text, model->length, &start, &n) && !n && start == model->length);
+    assert(!editor_text_chunk(text, UINT64_MAX, &start, &n) && !n && start == UINT64_MAX);
+    char local[32], *heap;
     assert(!editor_text_span(text, model->length, &n) && !n);
     assert(!editor_text_read(text, model->length, 1, local, sizeof(local), &heap) && !heap);
     const char *bytes = editor_text_read(text, 0, model->length, local, sizeof(local), &heap);

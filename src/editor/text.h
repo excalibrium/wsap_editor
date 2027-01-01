@@ -75,6 +75,13 @@ bool editor_text_change_since(const struct editor_text *text, uint64_t revision,
  * Writes its byte count to length. Returns NULL and zero at or past EOF. */
 const char *editor_text_span(const struct editor_text *text, uint64_t offset, size_t *length);
 
+/* Borrows a contiguous run containing offset for scans in either direction.
+ * Writes its starting byte offset and length. The next mutation or rebase
+ * invalidates the pointer. Returns NULL with start = offset and length = 0 at
+ * or past the end of the text. */
+const char *editor_text_chunk(const struct editor_text *text, uint64_t offset,
+                              uint64_t *start, size_t *length);
+
 /* Reads exactly length bytes at offset. Borrows a contiguous span when
  * possible. Otherwise copies into local or a new allocation. Returns NULL
  * for an invalid range or allocation failure. Free *heap after use. The

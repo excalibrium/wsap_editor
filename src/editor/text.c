@@ -634,15 +634,20 @@ static void record_change(struct editor_text *text, uint64_t offset, uint64_t re
     text->revision++;
 }
 
-const char *editor_text_span(const struct editor_text *text, uint64_t offset, size_t *length)
+/* Return the requested byte and the extent of its contiguous storage in
+ * both directions. Forward-only callers need no extra tree traversal. */
+static inline const char *span_at(const struct editor_text *text, uint64_t offset,
+                                  size_t *before, size_t *length)
 {
     if (text && offset < node_bytes(text->root)) {
         if (offset < text->prefix) {
+            *before = (size_t)offset;
             *length = (size_t)(text->prefix - offset);
             return text->original.bytes + offset;
         }
         uint64_t remaining = node_bytes(text->root) - offset;
         if (remaining <= text->suffix) {
+            *before = (size_t)(text->suffix - remaining);
             *length = (size_t)remaining;
             return text->original.bytes + (text->original.length - remaining);
         }
@@ -655,6 +660,7 @@ const char *editor_text_span(const struct editor_text *text, uint64_t offset, si
             }
             offset -= left;
             if (offset < node->piece.length) {
+                *before = (size_t)offset;
                 *length = (size_t)(node->piece.length - offset);
                 return source_data(text, node->piece.added) + node->piece.start + offset;
             }
@@ -662,8 +668,24 @@ const char *editor_text_span(const struct editor_text *text, uint64_t offset, si
             node = node->right;
         }
     }
-    *length = 0;
+    *before = *length = 0;
     return NULL;
+}
+
+const char *editor_text_span(const struct editor_text *text, uint64_t offset, size_t *length)
+{
+    size_t before;
+    return span_at(text, offset, &before, length);
+}
+
+const char *editor_text_chunk(const struct editor_text *text, uint64_t offset,
+                              uint64_t *start, size_t *length)
+{
+    size_t before;
+    const char *at = span_at(text, offset, &before, length);
+    *start = offset - before;
+    *length += before;
+    return at ? at - before : NULL;
 }
 
 uint64_t editor_text_newline_count(const struct editor_text *text)
